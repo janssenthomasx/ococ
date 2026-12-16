@@ -1,0 +1,952 @@
+(* TUI component integration: one state machine composing the
+   already-aligned pieces, interface 1:1 opencode.
+   - Tui_live: turn lifecycle, streaming fold, spinner, two-stage
+     esc interrupt, permission footer (routes/session).
+   - Tui_input: prompt textarea editing, history, paste folding,
+     @// autocomplete (component/prompt).
+   - Tui_dialog: command palette and model/agent/session select
+     dialogs (component/command-palette and dialog components);
+     the theme list
+     (dialog-theme-list) is built here from Tui_themes.
+   - Tui_sidebar: session sidebar, vertical session tabs and the
+     composer tabs (routes/session/sidebar, session-tabs, composer).
+   - Tui_themes: theme registry/resolution; applying a theme fans
+     the resolved Tui_theme.t out to every component so no piece
+     renders with a stale theme.
+   Key routing follows the original layering: permission footer,
+   then dialog, then composer, then leader/global bindings, then
+   the prompt (autocomplete claims its keys before ctrl+p opens
+   the palette). Rendering composes columns tabs | content |
+   sidebar with the ui/layout.ts widths; a dialog takes the whole
+   screen, exactly as Tui_live renders it. Pure state/step/render;
+   the caller owns transport, session switching effects and the
+   terminal loop. *)
+
+type dialog_kind = Palette | Models | Agents | Sessions | Themes
+
+type state = {
+  live : Tui_live.state;
+  input : Tui_input.state;
+  sidebar : Tui_sidebar.sidebar;
+  tabs : Tui_sidebar.tabs_state;
+  composer : Tui_sidebar.composer;
+  dialog : (dialog_kind * Tui_dialog.state) option;
+  candidates : Tui_input.candidates;
+  commands : Tui_dialog.command list;
+  models : Tui_dialog.model_entry list;
+  agents : (string * string option) list;
+  sessions : Tui_dialog.session_entry list;
+  themes : Tui_themes.registry;
+  theme_name : string;
+  theme_mode : Tui_theme.mode;
+  theme_error : string option;
+  queued : string list;
+  paste_buffer : string;
+}
+
+type action =
+  | Continue
+  | Exit
+  | Submit of string
+  | Shell_command of string
+  | Command of string
+  | Interrupt
+  | Permission_reply of Mini_service.permission_reply
+  | Activate_session of string
+  | Model_selected of string
+  | Agent_selected of string
+  | Theme_selected of string
+  | Composer_select of Tui_sidebar.composer_tab_id * int
+  | Composer_interrupt of Tui_sidebar.composer_tab_id * int
+  | Open_editor of string
+
+let tui state = state.live.app.tui
+let width state = state.live.app.width
+let height state = state.live.app.height
+let is_running state = Tui_live.is_running state.live
+let dialog_open state = state.dialog <> None
+
+(* --- layout (ui/layout.ts via Tui_sidebar constants) --- *)
+
+type layout = {
+  tabs_width : int;
+  sidebar_width : int;
+  content_width : int;
+}
+
+let layout_of ~width state =
+  let width = max 1 width in
+  let tabs_width =
+    if state.tabs.tabs = [] then 0
+    else if Tui_sidebar.tabs_fit_vertically width then
+      Tui_sidebar.sidebar_width
+    else Tui_sidebar.tabs_compact_width
+  in
+  let sidebar_width =
+    if
+      state.sidebar.visible
+      && width - tabs_width - Tui_sidebar.sidebar_width
+         >= Tui_sidebar.content_min_width
+    then Tui_sidebar.sidebar_width
+    else 0
+  in
+  {
+    tabs_width;
+    sidebar_width;
+    content_width = max 1 (width - tabs_width - sidebar_width);
+  }
+
+let layout state = layout_of ~width:(width state) state
+
+(* Prompt textarea inner width: content minus border and padding
+   (component/prompt padding 2, narrow <44 padding 1). *)
+let input_width_of content_width =
+  let padding = if content_width < 44 then 1 else 2 in
+  max 1 (content_width - 1 - padding)
+
+(* --- theme fan-out --- *)
+
+let apply_theme_to_state state theme =
+  let app = state.live.app in
+  let tui = { app.tui with Tui.theme } in
+  let color_enabled = tui.Tui.color_enabled in
+  {
+    state with
+    live = { state.live with app = { app with tui } };
+    sidebar = { state.sidebar with theme; color_enabled };
+    tabs = { state.tabs with theme; color_enabled };
+    composer = { state.composer with theme; color_enabled };
+    dialog =
+      Option.map
+        (fun (kind, dialog) ->
+          (kind, { dialog with Tui_dialog.theme; color_enabled }))
+        state.dialog;
+  }
+
+let set_theme state name =
+  match Tui_themes.resolve state.themes name state.theme_mode with
+  | Ok theme ->
+      ( { (apply_theme_to_state state theme) with
+          theme_name = name;
+          theme_error = None;
+        },
+        Theme_selected name )
+  | Error message -> ({ state with theme_error = Some message }, Continue)
+
+let set_theme_mode state mode =
+  let state = { state with theme_mode = mode } in
+  match Tui_themes.resolve state.themes state.theme_name mode with
+  | Ok theme ->
+      ({ (apply_theme_to_state state theme) with theme_error = None }, Continue)
+  | Error message -> ({ state with theme_error = Some message }, Continue)
+
+let toggle_theme_mode state =
+  set_theme_mode state
+    (match state.theme_mode with
+     | Tui_theme.Dark -> Tui_theme.Light
+     | Tui_theme.Light -> Tui_theme.Dark)
+
+(* --- construction --- *)
+
+let sync_input state =
+  let app = state.live.app in
+  let mode =
+    match state.input.mode with
+    | Tui_input.Normal -> Tui.Normal
+    | Tui_input.Shell -> Tui.Shell
+  in
+  let tui = { app.tui with Tui.input = state.input.text; mode } in
+  { state with live = { state.live with app = { app with tui } } }
+
+let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
+    ?(candidates = Tui_input.no_candidates)
+    ?(commands = Tui_dialog.default_commands) ?(models = []) ?(agents = [])
+    ?(sessions = []) ?(themes = Tui_themes.empty_registry)
+    ?(theme_name = "opencode") ?(theme_mode = Tui_theme.Dark) tui =
+  let session_id = Session.id tui.Tui.session in
+  let sidebar =
+    match sidebar with
+    | Some sidebar -> sidebar
+    | None ->
+        Tui_sidebar.create_sidebar
+          ~title:
+            (Option.value tui.Tui.session.title ~default:"Untitled session")
+          ?directory:
+            (if tui.Tui.directory = "" then None else Some tui.Tui.directory)
+          ~theme:tui.Tui.theme ~color_enabled:tui.Tui.color_enabled ()
+  in
+  let tabs =
+    match tabs with
+    | Some tabs -> tabs
+    | None ->
+        Tui_sidebar.create_tabs ~theme:tui.Tui.theme
+          ~color_enabled:tui.Tui.color_enabled
+          [
+            Tui_sidebar.make_tab
+              ?title:tui.Tui.session.title session_id;
+          ]
+          session_id
+  in
+  let composer =
+    match composer with
+    | Some composer -> composer
+    | None ->
+        Tui_sidebar.create_composer ~theme:tui.Tui.theme
+          ~color_enabled:tui.Tui.color_enabled ()
+  in
+  let state =
+    {
+      live = Tui_live.create ~width ~height tui;
+      input = Tui_input.create ~width:(max 1 (width - 3)) ();
+      sidebar;
+      tabs;
+      composer;
+      dialog = None;
+      candidates;
+      commands;
+      models;
+      agents;
+      sessions;
+      themes;
+      theme_name;
+      theme_mode;
+      theme_error = None;
+      queued = [];
+      paste_buffer = "";
+    }
+  in
+  let state, _ = set_theme state theme_name in
+  let content = (layout state).content_width in
+  {
+    state with
+    input = { state.input with width = input_width_of content };
+  }
+
+(* --- data setters (caller-fed snapshots) --- *)
+
+let set_candidates state candidates = { state with candidates }
+let set_commands state commands = { state with commands }
+let set_models state models = { state with models }
+let set_agents state agents = { state with agents }
+let set_sessions state sessions = { state with sessions }
+let set_themes state themes = { state with themes }
+let update_sidebar state update = { state with sidebar = update state.sidebar }
+let set_composer state composer = { state with composer }
+
+let set_usage state ?tokens ?percent ?cost () =
+  update_sidebar state (fun sidebar ->
+      {
+        sidebar with
+        tokens = (match tokens with Some _ -> tokens | None -> sidebar.tokens);
+        percent =
+          (match percent with Some _ -> percent | None -> sidebar.percent);
+        cost = Option.value cost ~default:sidebar.cost;
+      })
+
+(* Caller performed the session switch effect: point the shell at
+   the new session, retitle the sidebar, activate its tab. *)
+let switch_session state session =
+  let app = state.live.app in
+  let tui = { app.tui with Tui.session; input = "" } in
+  let state =
+    {
+      state with
+      live =
+        {
+          (Tui_live.of_app { app with tui; dialog = None }) with
+          last_error = state.live.last_error;
+        };
+      input = Tui_input.create ~width:state.input.width ();
+      dialog = None;
+      queued = [];
+    }
+  in
+  let state =
+    update_sidebar state (fun sidebar ->
+        {
+          sidebar with
+          title = Option.value session.title ~default:"Untitled session";
+          title_pending = session.title = None;
+        })
+  in
+  let tabs, _ = Tui_sidebar.activate state.tabs (Session.id session) in
+  { state with tabs }
+
+(* --- dialogs --- *)
+
+let open_dialog state kind =
+  let tui = tui state in
+  let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
+  let dialog =
+    match kind with
+    | Palette ->
+        Tui_dialog.command_palette ~theme ~color_enabled
+          ~commands:state.commands ()
+    | Models ->
+        let current =
+          if tui.Tui.model = "" then None
+          else Some (tui.Tui.provider ^ "/" ^ tui.Tui.model)
+        in
+        Tui_dialog.model_dialog ~theme ~color_enabled ?current state.models
+    | Agents ->
+        Tui_dialog.agent_dialog ~theme ~color_enabled
+          ~current:tui.Tui.agent state.agents
+    | Sessions ->
+        Tui_dialog.session_dialog ~theme ~color_enabled
+          ~current:(Session.id tui.Tui.session) state.sessions
+    | Themes ->
+        let options =
+          Tui_themes.theme_list state.themes
+          |> List.map (fun name ->
+                 Tui_dialog.make_item ~value:name ~title:name
+                   ~current:(name = state.theme_name) ())
+        in
+        Tui_dialog.create ~theme ~color_enabled ~current:state.theme_name
+          ~kind:Tui_dialog.Commands ~title:Tui_themes.theme_list_title
+          ~title_placeholder:Tui_themes.theme_list_placeholder options
+  in
+  { state with dialog = Some (kind, dialog) }
+
+let close_dialog state = { state with dialog = None }
+
+(* agent.cycle (shift+tab): next selectable agent in list order. *)
+let cycle_agent state =
+  match state.agents with
+  | [] -> (state, Command "agent.cycle")
+  | agents ->
+      let ids = List.map fst agents in
+      let current = (tui state).Tui.agent in
+      let rec next = function
+        | [] -> List.hd ids
+        | [ _ ] -> List.hd ids
+        | id :: (following :: _ as rest) ->
+            if id = current then following else next rest
+      in
+      let agent =
+        if List.mem current ids then next ids else List.hd ids
+      in
+      let app = state.live.app in
+      let tui = { app.tui with Tui.agent } in
+      ( { state with live = { state.live with app = { app with tui } } },
+        Agent_selected agent )
+
+(* Command dispatch: commands this layer can perform itself
+   (dialogs, sidebar, composer, theme, exit, editor) are done;
+   everything else is returned for the caller, as Tui_live does. *)
+let rec dispatch_command state command =
+  match command with
+  | "app.exit" -> (state, Exit)
+  | "command.palette.show" -> (open_dialog state Palette, Continue)
+  | "model.list" -> (open_dialog state Models, Continue)
+  | "agent.list" -> (open_dialog state Agents, Continue)
+  | "session.list" -> (open_dialog state Sessions, Continue)
+  | "theme.switch" -> (open_dialog state Themes, Continue)
+  | "theme.mode" -> toggle_theme_mode state
+  | "session.sidebar.toggle" ->
+      ( update_sidebar state (fun sidebar ->
+            { sidebar with visible = not sidebar.visible }),
+        Continue )
+  | "composer.toggle" ->
+      ( { state with
+          composer =
+            { state.composer with open_ = not state.composer.open_ };
+        },
+        Continue )
+  | "agent.cycle" -> cycle_agent state
+  | "prompt.editor" ->
+      (state, Open_editor (Tui_input.expanded_text state.input))
+  | _ -> (state, Command command)
+
+and dispatch_slash state name =
+  match name with
+  | "exit" | "quit" | "q" -> (state, Exit)
+  | "editor" -> dispatch_command state "prompt.editor"
+  | "new" -> (state, Command "session.new")
+  | "compact" -> (state, Command "session.compact")
+  | "model" | "models" -> dispatch_command state "model.list"
+  | "agent" | "agents" -> dispatch_command state "agent.list"
+  | "session" | "sessions" -> dispatch_command state "session.list"
+  | "theme" | "themes" -> dispatch_command state "theme.switch"
+  | "help" -> dispatch_command state "help.show"
+  | other -> (state, Command other)
+
+let select_dialog state kind value =
+  let state = close_dialog state in
+  match kind with
+  | Palette -> dispatch_command state value
+  | Models ->
+      let provider, model =
+        match String.index_opt value '/' with
+        | Some index ->
+            ( String.sub value 0 index,
+              String.sub value (index + 1)
+                (String.length value - index - 1) )
+        | None -> ("", value)
+      in
+      let app = state.live.app in
+      let tui = { app.tui with Tui.provider; model } in
+      ( { state with live = { state.live with app = { app with tui } } },
+        Model_selected value )
+  | Agents ->
+      let app = state.live.app in
+      let tui = { app.tui with Tui.agent = value } in
+      ( { state with live = { state.live with app = { app with tui } } },
+        Agent_selected value )
+  | Sessions ->
+      let tabs, _ = Tui_sidebar.activate state.tabs value in
+      ({ state with tabs }, Activate_session value)
+  | Themes -> set_theme state value
+
+(* --- submit / turn passthrough --- *)
+
+let submit_prompt state text =
+  if is_running state then
+    (* runtime.queue: a prompt submitted mid-turn queues, it does
+       not start a parallel turn *)
+    ({ state with queued = state.queued @ [ text ] }, Continue)
+  else begin
+    Session.add_user (tui state).Tui.session text;
+    let app = state.live.app in
+    let tui =
+      { app.tui with placeholder_index = app.tui.placeholder_index + 1 }
+    in
+    let live =
+      Tui_live.begin_turn
+        { state.live with app = { app with tui } }
+        text
+    in
+    ({ state with live }, Submit text)
+  end
+
+let on_turn_event state event =
+  { state with live = Tui_live.on_turn_event state.live event }
+
+let request_permission state request =
+  { state with live = Tui_live.request_permission state.live request }
+
+let tick ?now state = { state with live = Tui_live.tick ?now state.live }
+
+(* After a turn settles, the next queued prompt submits at once. *)
+let dequeue state =
+  match state.queued with
+  | [] -> (state, Continue)
+  | text :: rest -> submit_prompt { state with queued = rest } text
+
+let finish_turn state =
+  let live, error = Tui_live.finish_turn state.live in
+  let state = { state with live } in
+  match error with
+  | Some _ -> (state, Continue)
+  | None -> dequeue state
+
+let fail_turn state message =
+  let live, _ = Tui_live.fail_turn state.live message in
+  ({ state with live }, Continue)
+
+let interrupt_turn state =
+  dequeue { state with live = Tui_live.interrupt_turn state.live }
+
+(* Synchronous drive with a mock/real transport, draining the
+   queue; on_render sees the composed app state. *)
+let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ~transport state
+    prompt =
+  let state = ref state in
+  let rec run prompt =
+    let live, result =
+      Tui_live.drive
+        ~on_render:(fun live ->
+          state := { !state with live };
+          on_render !state)
+        ?ask ?poll_interrupt ~transport !state.live prompt
+    in
+    state := { !state with live };
+    match (result, !state.queued) with
+    | Ok (), text :: rest ->
+        state := { !state with queued = rest };
+        Session.add_user (tui !state).Tui.session text;
+        state :=
+          { !state with live = Tui_live.begin_turn !state.live text };
+        run text
+    | _ -> result
+  in
+  let result = run prompt in
+  (!state, result)
+
+(* --- notty event -> prompt key --- *)
+
+let input_key_of_event (event : Notty.Unescape.event) : Tui_input.key =
+  let ctrl letter = Tui_notty.is_ctrl letter event in
+  if Tui_notty.is_return event then Tui_input.Enter
+  else if Tui_notty.is_newline event then Tui_input.Newline
+  else if ctrl 'c' then Tui_input.Ctrl_c
+  else if ctrl 'p' then Tui_input.Ctrl_p
+  else if ctrl 'n' then Tui_input.Ctrl_n
+  else if ctrl 'a' then Tui_input.Line_home
+  else if ctrl 'e' then Tui_input.Line_end
+  else if ctrl 'k' then Tui_input.Delete_to_line_end
+  else if ctrl 'u' then Tui_input.Delete_to_line_start
+  else if ctrl 'w' then Tui_input.Delete_word_backward
+  else if ctrl 'b' then Tui_input.Left
+  else if ctrl 'f' then Tui_input.Right
+  else
+    match event with
+    | `Key (`Escape, _) -> Tui_input.Escape
+    | `Key (`Backspace, _) -> Tui_input.Backspace
+    | `Key (`Delete, _) -> Tui_input.Delete
+    | `Key (`Tab, _) -> Tui_input.Tab
+    | `Key (`Home, _) -> Tui_input.Line_home
+    | `Key (`End, _) -> Tui_input.Line_end
+    | `Key (`Arrow `Left, mods) ->
+        if Tui_notty.has_mod mods `Meta then Tui_input.Word_backward
+        else if Tui_notty.has_mod mods `Shift then Tui_input.Select_left
+        else Tui_input.Left
+    | `Key (`Arrow `Right, mods) ->
+        if Tui_notty.has_mod mods `Meta then Tui_input.Word_forward
+        else if Tui_notty.has_mod mods `Shift then Tui_input.Select_right
+        else Tui_input.Right
+    | `Key (`Arrow `Up, mods) ->
+        if Tui_notty.has_mod mods `Shift then Tui_input.Select_up
+        else Tui_input.Up
+    | `Key (`Arrow `Down, mods) ->
+        if Tui_notty.has_mod mods `Shift then Tui_input.Select_down
+        else Tui_input.Down
+    | _ -> (
+        match Tui_notty.text_of_event event with
+        | Some text -> Tui_input.Char text
+        | None -> Tui_input.Other)
+
+let composer_key_of_event (event : Notty.Unescape.event) =
+  if Tui_notty.is_return event then Tui_sidebar.Return
+  else if Tui_notty.is_ctrl 'd' event then Tui_sidebar.Ctrl_d
+  else if Tui_notty.is_ctrl 'c' event then Tui_sidebar.Composer_ctrl_c
+  else
+    match event with
+    | `Key (`Escape, _) -> Tui_sidebar.Composer_escape
+    | `Key (`Arrow `Left, _) -> Tui_sidebar.Left
+    | `Key (`Arrow `Right, _) -> Tui_sidebar.Right
+    | `Key (`Arrow `Up, _) -> Tui_sidebar.Up
+    | `Key (`Arrow `Down, _) -> Tui_sidebar.Down
+    | _ -> Tui_sidebar.Other_composer_key
+
+(* Session-tab bindings (config/keybind.ts): ctrl+tab/alt+down
+   next, ctrl+shift+tab/alt+up previous, alt+shift+down/up unread,
+   ctrl+shift+t reopen, ctrl+i history forward. *)
+let tab_key_of_event (event : Notty.Unescape.event) =
+  match event with
+  | `Key (`Tab, mods) when Tui_notty.has_mod mods `Ctrl ->
+      Some
+        (if Tui_notty.has_mod mods `Shift then Tui_sidebar.Ctrl_shift_tab
+         else Tui_sidebar.Ctrl_tab)
+  | `Key (`Arrow `Down, mods) when Tui_notty.has_mod mods `Meta ->
+      Some
+        (if Tui_notty.has_mod mods `Shift then Tui_sidebar.Alt_shift_down
+         else Tui_sidebar.Alt_down)
+  | `Key (`Arrow `Up, mods) when Tui_notty.has_mod mods `Meta ->
+      Some
+        (if Tui_notty.has_mod mods `Shift then Tui_sidebar.Alt_shift_up
+         else Tui_sidebar.Alt_up)
+  | _ ->
+      if Tui_notty.is_ctrl 't' event then
+        match event with
+        | `Key (`ASCII _, mods) when Tui_notty.has_mod mods `Shift ->
+            Some Tui_sidebar.Ctrl_shift_t
+        | _ -> None
+      else None
+
+let step_tabs_key state key =
+  let tabs, action = Tui_sidebar.step_tabs state.tabs key in
+  let state = { state with tabs } in
+  match action with
+  | Tui_sidebar.Activate session_id -> (state, Activate_session session_id)
+  | Tui_sidebar.Reopened session_id -> (state, Activate_session session_id)
+  | Tui_sidebar.Closed session_id ->
+      (state, Command ("session.tab.closed:" ^ session_id))
+  | Tui_sidebar.No_tab_action -> (state, Continue)
+
+let step_input state key =
+  let input, action =
+    Tui_input.step_with_candidates state.input state.candidates key
+  in
+  let state = sync_input { state with input } in
+  match action with
+  | Tui_input.Continue -> (state, Continue)
+  | Tui_input.Exit -> (state, Exit)
+  | Tui_input.Open_editor text -> (state, Open_editor text)
+  | Tui_input.Run_command name -> dispatch_slash state name
+  | Tui_input.Submit { text; mode } -> (
+      match mode with
+      | Tui_input.Shell -> (state, Shell_command text)
+      | Tui_input.Normal -> submit_prompt state text)
+
+(* --- main step --- *)
+
+let step_term_event ?(now = Unix.gettimeofday ()) state
+    (event : Tui_notty.term_event) =
+  match event with
+  | `Resize (width, height) ->
+      let app = state.live.app in
+      let state =
+        {
+          state with
+          live =
+            {
+              state.live with
+              app =
+                { app with width = max 1 width; height = max 1 height };
+            };
+        }
+      in
+      let content = (layout state).content_width in
+      ( { state with
+          input = { state.input with width = input_width_of content };
+        },
+        Continue )
+  | `End -> (state, Exit)
+  | `Mouse (_, pos, _) ->
+      let app = state.live.app in
+      ( { state with
+          live = { state.live with app = { app with mouse = Some pos } };
+        },
+        Continue )
+  | `Paste `Start ->
+      let app = state.live.app in
+      ( { state with
+          live = { state.live with app = { app with pasting = true } };
+          paste_buffer = "";
+        },
+        Continue )
+  | `Paste `End ->
+      let app = state.live.app in
+      let state =
+        {
+          state with
+          live = { state.live with app = { app with pasting = false } };
+        }
+      in
+      let text = state.paste_buffer in
+      let state = { state with paste_buffer = "" } in
+      if text = "" then (state, Continue)
+      else
+        (match state.dialog with
+         | Some (kind, dialog) ->
+             let dialog, _ =
+               Tui_dialog.step dialog (Tui_dialog.Char text)
+             in
+             ({ state with dialog = Some (kind, dialog) }, Continue)
+         | None -> step_input state (Tui_input.Paste text))
+  | `Key _ as event ->
+      if state.live.app.pasting then
+        (* bracketed paste: literal text, no keybinding meaning *)
+        let text =
+          if Tui_notty.is_return event || Tui_notty.is_newline event then
+            Some "\n"
+          else Tui_notty.text_of_event event
+        in
+        (match text with
+         | Some text ->
+             ({ state with paste_buffer = state.paste_buffer ^ text }, Continue)
+         | None -> (state, Continue))
+      else if Tui_live.awaiting_permission state.live then
+        let live, action = Tui_live.step_term_event ~now state.live event in
+        let state = { state with live } in
+        (match action with
+         | Tui_live.Permission_reply reply -> (state, Permission_reply reply)
+         | Tui_live.Exit -> (state, Exit)
+         | _ -> (state, Continue))
+      else
+        match state.dialog with
+        | Some (kind, dialog) -> (
+            let dialog, action =
+              Tui_dialog.step dialog (Tui_notty.dialog_key_of_event event)
+            in
+            match action with
+            | Tui_dialog.Continue ->
+                ({ state with dialog = Some (kind, dialog) }, Continue)
+            | Tui_dialog.Close -> (close_dialog state, Continue)
+            | Tui_dialog.Select value -> select_dialog state kind value)
+        | None ->
+            if state.composer.open_ then
+              let composer, action =
+                Tui_sidebar.step_composer state.composer
+                  (composer_key_of_event event)
+              in
+              let state = { state with composer } in
+              (match action with
+               | Tui_sidebar.Composer_continue -> (state, Continue)
+               | Tui_sidebar.Close_composer -> (state, Continue)
+               | Tui_sidebar.Select_entry (tab, index) ->
+                   (state, Composer_select (tab, index))
+               | Tui_sidebar.Interrupt_entry (tab, index) ->
+                   (state, Composer_interrupt (tab, index)))
+            else if state.live.app.leader = Tui_dialog.Leader_pending then
+              (* leader layer: digits/w are tab bindings, the rest go
+                 through the shared leader table *)
+              let text = Tui_notty.text_of_event event in
+              let app = state.live.app in
+              let state =
+                {
+                  state with
+                  live =
+                    {
+                      state.live with
+                      app = { app with leader = Tui_dialog.Idle };
+                    };
+                }
+              in
+              (match text with
+               | Some digit
+                 when String.length digit = 1
+                      && digit.[0] >= '0' && digit.[0] <= '9' ->
+                   let n =
+                     if digit = "0" then 10
+                     else Char.code digit.[0] - Char.code '0'
+                   in
+                   step_tabs_key state (Tui_sidebar.Leader_digit n)
+               | Some "w" -> step_tabs_key state Tui_sidebar.Leader_w
+               | Some key -> (
+                   match List.assoc_opt key Tui_dialog.leader_commands with
+                   | Some command -> dispatch_command state command
+                   | None -> (state, Continue))
+               | None -> (state, Continue))
+            else
+              match tab_key_of_event event with
+              | Some key -> step_tabs_key state key
+              | None ->
+                  if
+                    Tui_notty.is_ctrl 'p' event
+                    && state.input.autocomplete = None
+                  then (open_dialog state Palette, Continue)
+                  else if Tui_notty.is_ctrl 'x' event then
+                    let app = state.live.app in
+                    ( { state with
+                        live =
+                          {
+                            state.live with
+                            app =
+                              { app with leader = Tui_dialog.Leader_pending };
+                          };
+                      },
+                      Continue )
+                  else if Tui_notty.is_shift_tab event then cycle_agent state
+                  else if
+                    event = `Key (`Escape, [])
+                    && state.input.autocomplete = None
+                    && is_running state
+                  then
+                    let live, action =
+                      Tui_live.step_term_event ~now state.live event
+                    in
+                    let state = { state with live } in
+                    (match action with
+                     | Tui_live.Interrupt -> (state, Interrupt)
+                     | _ -> (state, Continue))
+                  else if
+                    event = `Key (`Escape, [])
+                    && state.input.autocomplete = None
+                    && state.input.mode = Tui_input.Normal
+                    && state.sidebar.visible
+                  then
+                    (* sidebar overlay close (routes/session) *)
+                    let sidebar =
+                      Tui_sidebar.step_sidebar ~total_width:(width state)
+                        ~tabs_width:(layout state).tabs_width state.sidebar
+                        Tui_sidebar.Escape
+                    in
+                    ({ state with sidebar }, Continue)
+                  else if
+                    Tui_notty.is_ctrl 'c' event
+                    && state.input.text = ""
+                    && state.input.mode = Tui_input.Normal
+                  then (state, Exit)
+                  else if
+                    Tui_notty.is_ctrl 'd' event && state.input.text = ""
+                  then (state, Exit)
+                  else step_input state (input_key_of_event event)
+
+(* --- rendering --- *)
+
+let styled ?color state =
+  Tui_theme.style
+    ~enabled:(Option.value color ~default:(tui state).Tui.color_enabled)
+
+let autocomplete_lines ?color ~width state =
+  match state.input.autocomplete with
+  | None -> []
+  | Some ac ->
+      let theme = (tui state).Tui.theme in
+      let bg = theme.background_raised_base in
+      let line fg bold visible =
+        let visible = Tui.truncate width visible in
+        styled ?color state ~fg ~bg ~bold visible
+        ^ styled ?color state ~bg
+            (String.make (max 0 (width - Tui.text_width visible)) ' ')
+      in
+      if ac.options = [] then
+        [
+          line theme.text_muted false
+            ("  " ^ Tui_input.autocomplete_empty_message ac.mode);
+        ]
+      else
+        ac.options
+        |> List.filteri (fun i _ -> i < 10)
+        |> List.mapi (fun i (option : Tui_input.completion_option) ->
+               let selected = i = ac.selected in
+               let description =
+                 match option.description with
+                 | Some description -> "  " ^ description
+                 | None -> ""
+               in
+               line
+                 (if selected then theme.text_base else theme.text_muted)
+                 selected
+                 ((if selected then "┃ " else "  ") ^ option.display
+                  ^ description))
+
+(* Prompt area from the input state: multiline textarea lines
+   (maxHeight max(6, height/3), component/prompt), metadata row,
+   bottomLeft ╹. Same border/padding/background as Tui.prompt_lines. *)
+let prompt_lines ?color ~width ~height state =
+  let tui = tui state in
+  let theme = tui.Tui.theme in
+  let padding = if width < 44 then 1 else 2 in
+  let inner = max 0 (width - 1 - padding) in
+  let bg = Tui_theme.decrease theme theme.background_raised_base 1 in
+  let border_color =
+    match state.input.mode with
+    | Tui_input.Shell -> Tui_theme.hue_get theme.hue.purple 400
+    | Tui_input.Normal -> theme.border_base
+  in
+  let line visible rendered =
+    styled ?color state ~fg:border_color ~bg "┃"
+    ^ styled ?color state ~bg
+        (String.make padding ' ' ^ rendered
+         ^ String.make (max 0 (inner - Tui.text_width visible)) ' ')
+  in
+  let max_lines = max 6 (height / 3) in
+  let text_lines =
+    if state.input.text = "" then
+      let placeholder = Tui.placeholder_text tui in
+      [
+        line
+          (Tui.truncate inner placeholder)
+          (styled ?color state ~fg:theme.text_muted ~bg
+             (Tui.truncate inner placeholder));
+      ]
+    else
+      let lines = String.split_on_char '\n' state.input.text in
+      let shown =
+        let len = List.length lines in
+        if len > max_lines then
+          List.filteri (fun i _ -> i >= len - max_lines) lines
+        else lines
+      in
+      List.map
+        (fun text ->
+          let visible = Tui.truncate inner text in
+          line visible (styled ?color state ~fg:theme.text_base ~bg visible))
+        shown
+  in
+  let metadata_visible = Tui.truncate inner (Tui.metadata_line tui) in
+  text_lines
+  @ [
+      line metadata_visible
+        (if metadata_visible = Tui.metadata_line tui then
+           Tui.metadata_segments ?color tui
+         else
+           styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
+      styled ?color state ~fg:bg "╹" ^ String.make (max 0 (width - 1)) ' ';
+    ]
+
+let content_lines ?color ~width ~height state =
+  let live_lines =
+    Tui_live.render_lines ?color ~width ~height state.live
+  in
+  if Tui_live.awaiting_permission state.live then live_lines
+  else
+    let len = List.length live_lines in
+    let footer = if len = 0 then Tui.pad width "" else List.nth live_lines (len - 1) in
+    let body =
+      List.filteri (fun i _ -> i < len - 4) live_lines
+    in
+    let bottom =
+      autocomplete_lines ?color ~width state
+      @ Tui_sidebar.render_composer ?color ~width state.composer
+      @ prompt_lines ?color ~width ~height state
+      @ [ footer ]
+    in
+    let body_height = max 0 (height - List.length bottom) in
+    let body =
+      let len = List.length body in
+      if len > body_height then
+        List.filteri (fun i _ -> i >= len - body_height) body
+      else
+        body
+        @ List.init (body_height - len) (fun _ -> Tui.pad width "")
+    in
+    body @ bottom
+
+let render_lines ?color ~width ~height state =
+  let width = max 1 width and height = max 1 height in
+  match state.dialog with
+  | Some (_, dialog) -> Tui_dialog.render_lines ?color ~width ~height dialog
+  | None ->
+      let layout = layout_of ~width state in
+      let tabs_lines =
+        if layout.tabs_width = 0 then List.init height (fun _ -> "")
+        else
+          Tui_sidebar.render_tabs ?color ~width:layout.tabs_width ~height
+            state.tabs
+      in
+      let content =
+        content_lines ?color ~width:layout.content_width ~height state
+      in
+      let sidebar_lines =
+        if layout.sidebar_width = 0 then List.init height (fun _ -> "")
+        else
+          Tui_sidebar.render_sidebar ?color ~width:layout.sidebar_width
+            ~height state.sidebar
+      in
+      List.init height (fun i ->
+          List.nth tabs_lines i ^ List.nth content i
+          ^ List.nth sidebar_lines i)
+
+let image_of_state state =
+  Tui_notty.image_of_lines
+    (render_lines ~width:(width state) ~height:(height state) state)
+
+(* Cursor cell (0-based): prompt textarea position inside the
+   content column. Hidden under a dialog or permission footer. *)
+let cursor_of_state state =
+  if state.dialog <> None || Tui_live.awaiting_permission state.live then
+    None
+  else
+    let layout = layout state in
+    let content = layout.content_width in
+    let padding = if content < 44 then 1 else 2 in
+    let before =
+      String.sub state.input.text 0
+        (min state.input.cursor (String.length state.input.text))
+    in
+    let lines = String.split_on_char '\n' before in
+    let cursor_line = List.length lines - 1 in
+    let col = Tui.text_width (List.nth lines cursor_line) in
+    let total_lines =
+      List.length (String.split_on_char '\n' state.input.text)
+    in
+    let max_lines = max 6 (height state / 3) in
+    let shown = min total_lines max_lines in
+    let hidden = total_lines - shown in
+    let visible_index = max 0 (cursor_line - hidden) in
+    let autocomplete =
+      List.length (autocomplete_lines ~width:content state)
+    in
+    let composer =
+      List.length
+        (Tui_sidebar.render_composer ~width:content state.composer)
+    in
+    ignore (autocomplete, composer);
+    let row = height state - 4 - (shown - 1 - visible_index) in
+    let x = layout.tabs_width + 1 + padding + col in
+    Some
+      ( min x (max 0 (width state - 1)),
+        max 0 (min row (height state - 1)) )
