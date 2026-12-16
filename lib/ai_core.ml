@@ -2208,3 +2208,285 @@ let partial_of_json = function
       | Some (Json.String text) -> Some { text }
       | _ -> None)
   | _ -> None
+
+(* --- Extraction (experimental/extraction.ts +
+   experimental/cloudflare-run-extraction.ts) ---
+   Clairic typed extraction: request body shaping and per-field
+   answer decoding. Transport stays with the caller; errors carry
+   the original AIError reason tags. *)
+
+module Extraction = struct
+  type error = { tag : string; message : string }
+
+  let invalid_output message = Error { tag = "InvalidOutput"; message }
+  let invalid_request message = Error { tag = "InvalidRequest"; message }
+
+  let route_name = "Cloudflare Run"
+  let provider = "cloudflare-workers-ai"
+
+  let answer_types =
+    [ "text"; "number"; "date"; "time"; "datetime"; "duration"; "list";
+      "estimate"; "forecast" ]
+
+  let is_answer_type type_ = List.mem type_ answer_types
+
+  (* Empty field map is rejected before the network. *)
+  let validate_fields fields =
+    if fields = [] then
+      invalid_request "Extraction fields must not be empty"
+    else Ok ()
+
+  (* Body: native/http merge under model/state/fields; each field's
+     nullThreshold is renamed to null_threshold, rest verbatim. *)
+  let body ~model_id ~input ~fields ?reference_date ?(native = [])
+      ?(http_body = []) () =
+    let merged =
+      List.fold_left
+        (fun acc (k, v) -> (k, v) :: List.remove_assoc k acc)
+        native http_body
+      |> List.rev
+    in
+    let field_json field =
+      match field with
+      | Json.Object entries -> (
+          match List.assoc_opt "nullThreshold" entries with
+          | None -> field
+          | Some threshold ->
+              Json.Object
+                (List.remove_assoc "nullThreshold" entries
+                @ [ ("null_threshold", threshold) ]))
+      | other -> other
+    in
+    let base =
+      List.filter
+        (fun (k, _) ->
+          not (List.mem k [ "model"; "state"; "fields"; "reference_date" ]))
+        merged
+    in
+    Json.Object
+      (base
+      @ [
+          ("model", Json.String model_id);
+          ("state", Json.String input);
+          ( "fields",
+            Json.Object
+              (List.map (fun (name, field) -> (name, field_json field)) fields)
+          );
+        ]
+      @
+      match reference_date with
+      | None -> []
+      | Some date -> [ ("reference_date", Json.String date) ])
+
+  let endpoint_path model_id = "/" ^ model_id
+
+  let is_number = function Json.Number _ -> true | _ -> false
+  let is_string = function Json.String _ -> true | _ -> false
+  let is_span = function
+    | Json.Array [ Json.Number _; Json.Number _ ] -> true
+    | _ -> false
+
+  let number_or_date v = is_number v || is_string v
+
+  (* Decode one typed answer: keep only schema fields, rename wire
+     keys (p_null/p_below/p_above), validate value shapes. Extra
+     wire fields (type, calendar, ...) are dropped, as Schema.Struct
+     decoding does. *)
+  let decode_answer type_ answer =
+    let fields =
+      match answer with Json.Object f -> f | _ -> []
+    in
+    let get k = List.assoc_opt k fields in
+    let opt_number out_key wire_key acc =
+      match get wire_key with
+      | None -> Ok acc
+      | Some (Json.Number _ as v) -> Ok (acc @ [ (out_key, v) ])
+      | Some _ -> Error ()
+    in
+    let ( let* ) = Result.bind in
+    let value_answer value_ok =
+      match get "value" with
+      | None -> Error ()
+      | Some value ->
+          if value <> Json.Null && not (value_ok value) then Error ()
+          else
+            let* acc = Ok [ ("value", value) ] in
+            let* acc =
+              match get "guess" with
+              | None -> Ok acc
+              | Some guess ->
+                  if value_ok guess then Ok (acc @ [ ("guess", guess) ])
+                  else Error ()
+            in
+            let* acc = opt_number "nullProbability" "p_null" acc in
+            let* acc = opt_number "confidence" "confidence" acc in
+            let* acc =
+              match get "span" with
+              | None -> Ok acc
+              | Some span ->
+                  if is_span span then Ok (acc @ [ ("span", span) ])
+                  else Error ()
+            in
+            Ok (Json.Object acc)
+    in
+    let estimate fields =
+      let get k = List.assoc_opt k fields in
+      match (get "value", get "median", get "p10", get "p90") with
+      | Some value, Some median, Some p10, Some p90
+        when number_or_date value && number_or_date median
+             && number_or_date p10 && number_or_date p90 ->
+          let acc = [ ("value", value) ] in
+          let acc =
+            match get "mean" with
+            | Some mean when number_or_date mean -> acc @ [ ("mean", mean) ]
+            | Some _ -> acc
+            | None -> acc
+          in
+          let acc = acc @ [ ("median", median); ("p10", p10); ("p90", p90) ] in
+          let* acc =
+            match get "p_below" with
+            | None -> Ok acc
+            | Some (Json.Number _ as v) ->
+                Ok (acc @ [ ("belowProbability", v) ])
+            | Some _ -> Error ()
+          in
+          let* acc =
+            match get "p_above" with
+            | None -> Ok acc
+            | Some (Json.Number _ as v) ->
+                Ok (acc @ [ ("aboveProbability", v) ])
+            | Some _ -> Error ()
+          in
+          let* acc =
+            match get "quantiles" with
+            | None -> Ok acc
+            | Some (Json.Array items as v)
+              when List.for_all number_or_date items ->
+                Ok (acc @ [ ("quantiles", v) ])
+            | Some _ -> Error ()
+          in
+          Ok (Json.Object acc)
+      | _ -> Error ()
+    in
+    match type_ with
+    | "text" | "date" | "time" | "datetime" -> value_answer is_string
+    | "number" | "duration" -> value_answer is_number
+    | "list" -> (
+        match get "value" with
+        | Some Json.Null -> Ok (Json.Object [ ("value", Json.Null) ])
+        | Some (Json.Array items as value)
+          when List.for_all (fun v -> is_string v || is_number v) items ->
+            let* acc = Ok [ ("value", value) ] in
+            let* acc =
+              match get "spans" with
+              | None -> Ok acc
+              | Some (Json.Array spans as v)
+                when List.for_all is_span spans ->
+                  Ok (acc @ [ ("spans", v) ])
+              | Some _ -> Error ()
+            in
+            let* acc = opt_number "confidence" "confidence" acc in
+            Ok (Json.Object acc)
+        | _ -> Error ())
+    | "estimate" -> estimate fields
+    | "forecast" -> (
+        match (get "value", get "steps") with
+        | Some (Json.Array values as value), Some (Json.Array steps)
+          when List.for_all number_or_date values ->
+            let rec decode_steps acc = function
+              | [] -> Ok (List.rev acc)
+              | Json.Object step :: rest -> (
+                  match estimate step with
+                  | Ok decoded -> decode_steps (decoded :: acc) rest
+                  | Error () -> Error ())
+              | _ :: _ -> Error ()
+            in
+            let* steps = decode_steps [] steps in
+            Ok
+              (Json.Object
+                 [ ("value", value); ("steps", Json.Array steps) ])
+        | _ -> Error ())
+    | _ -> Error ()
+
+  type response = {
+    answers : (string * Json.t) list;
+    usage : Turn.usage option;
+    usage_native : Json.t option;
+    native : Json.t;
+  }
+
+  (* Decode the Cloudflare envelope result. Each requested field
+     decodes as its type; unknown types pass through verbatim and
+     extra answers are dropped. *)
+  let decode_response ~fields envelope =
+    let ( let* ) = Result.bind in
+    let result =
+      match Json.find "result" envelope with
+      | Some (Json.Object _ as r) -> r
+      | _ -> Json.Object []
+    in
+    let answers_json =
+      match Json.find "answers" result with
+      | Some (Json.Object a) -> a
+      | _ -> []
+    in
+    let* answers =
+      List.fold_left
+        (fun acc (name, field) ->
+          let* acc = acc in
+          match List.assoc_opt name answers_json with
+          | None ->
+              invalid_output
+                (Printf.sprintf "%s returned no answer for %s" route_name
+                   name)
+          | Some answer ->
+              let type_ =
+                match Json.find "type" field with
+                | Some (Json.String t) -> t
+                | _ -> ""
+              in
+              if not (is_answer_type type_) then Ok (acc @ [ (name, answer) ])
+              else
+                match decode_answer type_ answer with
+                | Ok decoded -> Ok (acc @ [ (name, decoded) ])
+                | Error () ->
+                    invalid_output
+                      (Printf.sprintf "%s returned an invalid answer for %s"
+                         route_name name))
+        (Ok []) fields
+    in
+    let usage_json = Json.find "usage" result in
+    let usage =
+      Option.map
+        (fun usage ->
+          let input = Json.find "input_tokens" usage |> Option.map Json.as_float |> Option.join in
+          let output = Json.find "output_tokens" usage |> Option.map Json.as_float |> Option.join in
+          {
+            Turn.empty_usage with
+            inputTokens = input;
+            outputTokens = output;
+            totalTokens = sum_tokens [ input; output ];
+          })
+        usage_json
+    in
+    let native =
+      let model =
+        match Json.find "model" result with
+        | Some (Json.String m) -> m
+        | _ -> ""
+      in
+      let entries = [ ("model", Json.String model) ] in
+      let entries =
+        match Json.find "truncated" result with
+        | Some (Json.Bool _ as v) -> entries @ [ ("truncated", v) ]
+        | _ -> entries
+      in
+      let entries =
+        match Json.find "state_text" result with
+        | Some (Json.String _ as v) -> entries @ [ ("stateText", v) ]
+        | _ -> entries
+      in
+      Json.Object [ (provider, Json.Object entries) ]
+    in
+    Ok { answers; usage; usage_native = usage_json; native }
+end
