@@ -972,6 +972,7 @@ let seed_with_mcp_prompts state input mcp_prompts =
   Server_gap.seed state "plugin" (plugins input.plugin_infos);
   Server_gap.seed state "shell" input.shells;
   Server_gap.seed state "pty" input.ptys;
+  state.Server_gap.project_id <- input.project_id;
   Server_gap.seed state "worktree" (git_worktrees input.directory);
   Server_gap.seed state "permission" input.permission_requests;
   Server_gap.seed state "permission_saved"

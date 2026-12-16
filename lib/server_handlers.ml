@@ -913,7 +913,7 @@ let server_info ctx =
         ("urls", Json.Array (List.map (fun url -> Json.String url) ctx.urls));
         ("paths", Json.Object [ ("tmp", Json.String ctx.tmp) ]);
         ( "capabilities",
-          Json.Object [ ("persistentPty", Json.Bool false) ] );
+          Json.Object [ ("persistentPty", Json.Bool true) ] );
       ]
   in
   Ok (Http_server.json_response (Json.Object fields))

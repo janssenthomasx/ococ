@@ -673,13 +673,27 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
     ?should_stop ~ctx producer fd =
   let stopped () = match should_stop with Some f -> f () | None -> false in
   let connections = ref [] in
+  let sockets = ref [] in
   let drop conn =
     Server_sse.close producer.bus conn.sub;
     (try Unix.close conn.fd with _ -> ());
     connections := List.filter (fun other -> other != conn) !connections
   in
+  let drop_socket conn =
+    Pty_socket.close conn;
+    sockets := List.filter (fun other -> other != conn) !sockets
+  in
+  let publish_registry_events () =
+    Server_gap.poll_registries Server_gap.default_state;
+    List.iter
+      (fun (type_, data) -> publish producer ~type_ ~data)
+      (Server_gap.drain_events Server_gap.default_state)
+  in
   while not (stopped ()) do
-    let fds = fd :: List.map (fun conn -> conn.fd) !connections in
+    let fds =
+      fd :: List.map (fun conn -> conn.fd) !connections
+      @ List.map Pty_socket.fd !sockets
+    in
     let readable, _, _ = Unix.select fds [] [] 0.02 in
     if List.mem fd readable then begin
       let client, _ = Unix.accept fd in
@@ -687,14 +701,36 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
         let raw = Http_server.read_request client in
         match Http_server.parse_request raw with
         | Ok request -> (
+            let matched =
+              Protocol.match_route ~method_:request.method_
+                ~path:request.path
+            in
             let is_event =
-              match
-                Protocol.match_route ~method_:request.method_
-                  ~path:request.path
-              with
+              match matched with
               | Some (route, _) -> route.operation = "event.subscribe"
               | None -> false
             in
+            let socket_result =
+              match matched with
+              | Some (route, params)
+                when route.operation = "pty.connect"
+                     || route.operation
+                        = "experimental.persistentPty.connect" ->
+                  Server_gap.socket_connect Server_gap.default_state
+                    ~password request route
+                    (List.map
+                       (fun (k, v) -> (k, Http_server.percent_decode v))
+                       params)
+                    client
+              | _ -> None
+            in
+            match socket_result with
+            | Some (Ok conn) -> sockets := conn :: !sockets
+            | Some (Error response) ->
+                Http_server.write_all client
+                  (Http_server.render_response response);
+                Unix.close client
+            | None ->
             if is_event && Http_server.authorized ?password request then
               match Server_sse.types_of_request request with
               | Some types when Server_sse.invalid_types types <> [] ->
@@ -737,6 +773,16 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
             Unix.close client
       with _ -> (try Unix.close client with _ -> ())
     end;
+    publish_registry_events ();
+    List.iter
+      (fun conn ->
+        if List.mem (Pty_socket.fd conn) readable then
+          Pty_socket.readable conn;
+        Pty_socket.tick conn;
+        if Pty_socket.is_closed conn && not (Pty_socket.wants_write conn)
+        then drop_socket conn)
+      !sockets;
+    publish_registry_events ();
     let now = Unix.gettimeofday () in
     List.iter
       (fun conn ->
@@ -752,6 +798,7 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
         then drop conn)
       !connections
   done;
+  List.iter drop_socket !sockets;
   List.iter drop !connections
 
 let serve ?password ?heartbeat ?should_stop ~ctx producer ?host ~port () =

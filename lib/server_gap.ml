@@ -5,9 +5,12 @@
    and the remaining groups' handler surface (list/get/create/update/
    remove envelopes and tagged errors from packages/protocol/src/
    groups/*.ts + errors.ts). Deep service semantics that need a live
-   worker/runner (machine link frames, generate, voice, space sync,
-   pty sockets) answer with the original tagged errors instead of
-   inventing payloads. No route, name or wording is invented here. *)
+   worker/runner (machine link frames, generate, voice, space sync)
+   answer with the original tagged errors instead of inventing
+   payloads. PTY / persistent-PTY / shell routes run on the real
+   registries (lib/pty.ml, lib/shell_registry.ml) with websocket
+   connect handled in lib/pty_socket.ml. No route, name or wording
+   is invented here. *)
 
 type machine = {
   name : string;
@@ -20,6 +23,7 @@ type state = {
   mutable machines_enabled : bool;
   mutable pair_denied : string option;
   mutable directory : string;
+  mutable project_id : string;
   pair_codes : (string, float) Hashtbl.t;
   machines : (string, machine) Hashtbl.t;
   collections : (string, Json.t list ref) Hashtbl.t;
@@ -28,15 +32,78 @@ type state = {
   mutable flags : Json.t;
   mutable registry : Machine_link.registry option;
   mutable handshakes : int;
+  (* Real PTY / persistent-PTY / shell registries. Lifecycle events
+     queue here for the serve loop to publish on the event bus. *)
+  mutable events : (string * Json.t) list;
+  mutable pty : Pty.registry option;
+  mutable persistent_pty : Pty.Persistent.registry option;
+  mutable shell : Shell_registry.registry option;
+  tickets : Pty.Ticket.t;
 }
 
+let record_event state type_ data =
+  state.events <- state.events @ [ (type_, data) ]
+
+let drain_events state =
+  let events = state.events in
+  state.events <- [];
+  events
+
+let pty_registry state =
+  match state.pty with
+  | Some registry -> registry
+  | None ->
+      let registry =
+        Pty.make_registry ~on_event:(record_event state)
+          ~directory:state.directory ()
+      in
+      state.pty <- Some registry;
+      registry
+
+let persistent_registry state =
+  match state.persistent_pty with
+  | Some registry -> registry
+  | None ->
+      let registry =
+        Pty.Persistent.make ~on_event:(record_event state) ()
+      in
+      state.persistent_pty <- Some registry;
+      registry
+
+let shell_registry state =
+  match state.shell with
+  | Some registry -> registry
+  | None ->
+      let output_dir =
+        Filename.concat
+          (Filename.concat (Global_paths.current ()).data
+             Shell_registry.directory_name)
+          (if state.project_id = "" then "global" else state.project_id)
+      in
+      let registry =
+        Shell_registry.make ~on_event:(record_event state) ~output_dir
+          ~directory:state.directory ()
+      in
+      state.shell <- Some registry;
+      registry
+
+let poll_registries state =
+  (match state.pty with Some registry -> Pty.poll registry | None -> ());
+  (match state.persistent_pty with
+   | Some registry -> Pty.Persistent.poll registry
+   | None -> ());
+  match state.shell with
+  | Some registry -> Shell_registry.poll registry
+  | None -> ()
+
 let make_state ?(password = None) ?(machines_enabled = false)
-    ?pair_denied ?(directory = Sys.getcwd ()) () =
+    ?pair_denied ?(directory = Sys.getcwd ()) ?(project_id = "") () =
   {
     auth = { Server_auth.password; username = "opencode" };
     machines_enabled;
     pair_denied;
     directory;
+    project_id;
     pair_codes = Hashtbl.create 16;
     machines = Hashtbl.create 16;
     collections = Hashtbl.create 32;
@@ -45,11 +112,17 @@ let make_state ?(password = None) ?(machines_enabled = false)
     flags = Json.Object [];
     registry = None;
     handshakes = 0;
+    events = [];
+    pty = None;
+    persistent_pty = None;
+    shell = None;
+    tickets = Pty.Ticket.make ();
   }
 
 let default_state = make_state ()
 
-let configure ?password ?machines_enabled ?pair_denied ?directory () =
+let configure ?password ?machines_enabled ?pair_denied ?directory
+    ?project_id () =
   (match password with
    | Some password ->
        default_state.auth <-
@@ -61,8 +134,11 @@ let configure ?password ?machines_enabled ?pair_denied ?directory () =
   (match pair_denied with
    | Some message -> default_state.pair_denied <- Some message
    | None -> ());
-  match directory with
-  | Some directory -> default_state.directory <- directory
+  (match directory with
+   | Some directory -> default_state.directory <- directory
+   | None -> ());
+  match project_id with
+  | Some project_id -> default_state.project_id <- project_id
   | None -> ()
 
 (* --- envelopes / errors (same shapes as Server_handlers) --- *)
@@ -913,6 +989,285 @@ let heap_dump state request =
            [ ("ref", Json.String (unknown_error_ref ())) ]
            ("Failed to write heap snapshot: " ^ Unix.error_message err))
 
+
+(* --- pty / persistentPty / shell (handlers/{pty,persistent-pty,
+   shell}.ts over the real registries) --- *)
+
+let pty_not_found pty_id =
+  error "PtyNotFoundError"
+    [ ("ptyID", Json.String pty_id) ]
+    ("PTY session not found: " ^ pty_id)
+
+let shell_not_found id =
+  error "ShellNotFoundError"
+    [ ("id", Json.String id) ]
+    ("Shell command not found: " ^ id)
+
+let strings_field payload name =
+  match Json.find name payload with
+  | Some (Json.Array items) ->
+      List.filter_map (function Json.String s -> Some s | _ -> None) items
+  | _ -> []
+
+let env_field payload =
+  match Json.find "env" payload with
+  | Some (Json.Object fields) ->
+      List.filter_map
+        (fun (key, value) ->
+          match value with Json.String s -> Some (key, s) | _ -> None)
+        fields
+  | _ -> []
+
+let size_field payload =
+  match Json.find "size" payload with
+  | Some size -> (
+      match
+        ( Option.bind (Json.find "cols" size) Json.as_int,
+          Option.bind (Json.find "rows" size) Json.as_int )
+      with
+      | Some cols, Some rows when cols > 0 && rows > 0 -> Some (cols, rows)
+      | _ -> None)
+  | None -> None
+
+let connect_token state request ~pty_id ~scope ~message ~exists =
+  let header_ok =
+    Http_server.header request "x-opencode-ticket" = Some "1"
+    && Pty_socket.origin_allowed request
+  in
+  if not header_ok then forbidden message
+  else if not exists then pty_not_found pty_id
+  else
+    let token = Pty.Ticket.issue state.tickets scope in
+    location_data state (Pty.Ticket.json token)
+
+let pty_handler state request operation params =
+  let registry = pty_registry state in
+  let pty_id = Option.value (List.assoc_opt "ptyID" params) ~default:"" in
+  match operation with
+  | "pty.list" ->
+      Some
+        (location_data state
+           (Json.Array (List.map Pty.info_json (Pty.list registry))))
+  | "pty.create" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match
+            Pty.create registry
+              {
+                Pty.command = string_field payload "command";
+                args = strings_field payload "args";
+                cwd = string_field payload "cwd";
+                title = string_field payload "title";
+                env = env_field payload;
+              }
+          with
+          | Ok info -> Some (location_data state (Pty.info_json info))
+          | Error message -> Some (unavailable "pty" message)))
+  | "pty.get" -> (
+      match Pty.get registry pty_id with
+      | Some info -> Some (location_data state (Pty.info_json info))
+      | None -> Some (pty_not_found pty_id))
+  | "pty.update" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match
+            Pty.update registry pty_id
+              ~title:(string_field payload "title")
+              ~size:(size_field payload)
+          with
+          | Some info -> Some (location_data state (Pty.info_json info))
+          | None -> Some (pty_not_found pty_id)))
+  | "pty.remove" ->
+      if Pty.remove registry pty_id then Some no_content
+      else Some (pty_not_found pty_id)
+  | "pty.connectToken" ->
+      Some
+        (connect_token state request ~pty_id
+           ~scope:(Pty.Ticket.scope ~directory:state.directory pty_id)
+           ~message:"Invalid PTY connect token request"
+           ~exists:(Pty.get registry pty_id <> None))
+  | _ -> None
+
+let persistent_handler state request operation params =
+  let registry = persistent_registry state in
+  let pty_id = Option.value (List.assoc_opt "ptyID" params) ~default:"" in
+  let session_id =
+    Option.value (List.assoc_opt "sessionID" params) ~default:""
+  in
+  match operation with
+  | "experimental.persistentPty.read" -> (
+      match Http_server.query_param request "lines" with
+      | Some text
+        when (match int_of_string_opt text with
+              | Some lines -> lines < 1 || lines > 65535
+              | None -> true) ->
+          Some (invalid ~field:"lines" "lines must be an integer between 1 and 65535")
+      | lines ->
+          let lines = Option.bind lines int_of_string_opt in
+          Some
+            (data
+               (Option.value
+                  (Pty.Persistent.read registry ~session_id ~lines)
+                  ~default:Json.Null)))
+  | "experimental.persistentPty.list" ->
+      Some
+        (data
+           (Json.Array
+              (Pty.Persistent.list registry (Some session_id))))
+  | "experimental.persistentPty.create" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          let size = size_field payload in
+          match
+            Pty.Persistent.create registry ~session_id
+              {
+                Pty.Persistent.command = string_field payload "command";
+                args = strings_field payload "args";
+                cwd = string_field payload "cwd";
+                title =
+                  Option.value (string_field payload "title") ~default:"";
+                env = env_field payload;
+                cols = Option.map fst size;
+                rows = Option.map snd size;
+              }
+          with
+          | Ok info -> Some (data info)
+          | Error (`Invalid_cwd (_, message)) ->
+              Some (invalid ~kind:"invalid_cwd" ~field:"cwd" message)
+          | Error (`Unavailable message) ->
+              Some (unavailable "opencode-pty" message)))
+  | "experimental.persistentPty.shutdown" ->
+      Pty.Persistent.shutdown registry;
+      Some no_content
+  | "experimental.persistentPty.handoff" ->
+      (* No external daemon to hand off to; the original answers
+         {handoff: null} when none is prepared. *)
+      Some (json (Json.Object [ ("handoff", Json.Null) ]))
+  | "experimental.persistentPty.get" -> (
+      match Pty.Persistent.get registry pty_id with
+      | Some info -> Some (data info)
+      | None -> Some (pty_not_found pty_id))
+  | "experimental.persistentPty.update" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          let resized =
+            match size_field payload with
+            | Some (cols, rows) ->
+                Pty.Persistent.resize registry pty_id ~cols ~rows
+                  ~attachment_id:(string_field payload "attachmentID")
+            | None -> Pty.Persistent.get registry pty_id <> None
+          in
+          if not resized then Some (pty_not_found pty_id)
+          else
+            match Json.find "title" payload with
+            | None -> (
+                match Pty.Persistent.get registry pty_id with
+                | Some info -> Some (data info)
+                | None -> Some (pty_not_found pty_id))
+            | Some Json.Null -> (
+                match Pty.Persistent.rename registry pty_id None with
+                | Some info -> Some (data info)
+                | None -> Some (pty_not_found pty_id))
+            | Some (Json.String title) -> (
+                match Pty.Persistent.rename registry pty_id (Some title) with
+                | Some info -> Some (data info)
+                | None -> Some (pty_not_found pty_id))
+            | Some _ -> Some (invalid ~field:"title" "title must be a string or null")))
+  | "experimental.persistentPty.snapshot" -> (
+      match Pty.Persistent.snapshot registry pty_id with
+      | Some snapshot -> Some (data snapshot)
+      | None -> Some (pty_not_found pty_id))
+  | "experimental.persistentPty.remove" ->
+      if Pty.Persistent.remove registry pty_id then Some no_content
+      else Some (pty_not_found pty_id)
+  | "experimental.persistentPty.connectToken" ->
+      Some
+        (connect_token state request ~pty_id
+           ~scope:(Pty.Ticket.scope pty_id)
+           ~message:"Invalid persistent PTY connect token request"
+           ~exists:(Pty.Persistent.get registry pty_id <> None)
+        |> fun response ->
+        (* Persistent tokens use the {data} envelope, not Location. *)
+        match Json.parse response.Http_server.body with
+        | Ok body -> (
+            match Json.find "data" body with
+            | Some token -> data token
+            | None -> response)
+        | Error _ -> response)
+  | _ -> None
+
+let shell_handler state request operation params =
+  let registry = shell_registry state in
+  let id = Option.value (List.assoc_opt "id" params) ~default:"" in
+  match operation with
+  | "shell.list" ->
+      Some
+        (location_data state
+           (Json.Array
+              (List.map Shell_registry.info_json
+                 (Shell_registry.list registry))))
+  | "shell.create" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match string_field payload "command" with
+          | None -> Some (invalid ~field:"command" "command is required")
+          | Some command -> (
+              match
+                Shell_registry.create registry
+                  {
+                    Shell_registry.command;
+                    cwd = string_field payload "cwd";
+                    timeout_ms =
+                      Option.bind (Json.find "timeout" payload) Json.as_int;
+                    metadata =
+                      Option.value (Json.find "metadata" payload)
+                        ~default:(Json.Object []);
+                  }
+              with
+              | Ok info ->
+                  Some (location_data state (Shell_registry.info_json info))
+              | Error message -> Some (unavailable "shell" message))))
+  | "shell.get" -> (
+      match Shell_registry.get registry id with
+      | Some info -> Some (location_data state (Shell_registry.info_json info))
+      | None -> Some (shell_not_found id))
+  | "shell.output" -> (
+      let int_param name =
+        Option.bind (Http_server.query_param request name) int_of_string_opt
+      in
+      match
+        Shell_registry.output registry id ~cursor:(int_param "cursor")
+          ~limit:(int_param "limit")
+      with
+      | Some output -> Some (location_data state output)
+      | None -> Some (shell_not_found id))
+  | "shell.remove" ->
+      ignore (Shell_registry.remove registry id);
+      Some no_content
+  | _ -> None
+
+(* Websocket connect entry for the serve loop. Returns the live
+   connection, or the HTTP response to send instead. *)
+let socket_connect state ~password request route params fd =
+  let pty_id = Option.value (List.assoc_opt "ptyID" params) ~default:"" in
+  match route.Protocol.operation with
+  | "pty.connect" ->
+      Some
+        (Pty_socket.connect_pty ~registry:(pty_registry state)
+           ~tickets:state.tickets ~password ~directory:state.directory
+           request pty_id fd)
+  | "experimental.persistentPty.connect" ->
+      Some
+        (Pty_socket.connect_persistent
+           ~registry:(persistent_registry state) ~tickets:state.tickets
+           ~password request pty_id fd)
+  | _ -> None
+
 (* --- dispatch --- *)
 
 let handler state (request : Http_server.request)
@@ -941,9 +1296,25 @@ let handler state (request : Http_server.request)
          upgrade itself is taken over by the hook below. *)
       Some { Http_server.status = 404; headers = []; body = "" }
   (* location-scoped list endpoints *)
+  | "pty.list" | "pty.create" | "pty.get" | "pty.update" | "pty.remove"
+  | "pty.connectToken" ->
+      pty_handler state request operation params
+  | "experimental.persistentPty.read" | "experimental.persistentPty.list"
+  | "experimental.persistentPty.create"
+  | "experimental.persistentPty.shutdown"
+  | "experimental.persistentPty.handoff"
+  | "experimental.persistentPty.get"
+  | "experimental.persistentPty.update"
+  | "experimental.persistentPty.snapshot"
+  | "experimental.persistentPty.remove"
+  | "experimental.persistentPty.connectToken" ->
+      persistent_handler state request operation params
+  | "shell.list" | "shell.create" | "shell.get" | "shell.output"
+  | "shell.remove" ->
+      shell_handler state request operation params
   | "command.list" | "reference.list" | "skill.list" | "form.list"
-  | "websearch.providers" | "mcp.list" | "plugin.list" | "shell.list"
-  | "pty.list" | "worktree.list" | "permission.request.list"
+  | "websearch.providers" | "mcp.list" | "plugin.list"
+  | "worktree.list" | "permission.request.list"
   | "permission.saved.list" | "integration.list" ->
       crud state request route params ~wrap:loc
   | "experimental.flag.get" -> Some (loc state.flags)

@@ -395,6 +395,9 @@ let other_event_types =
     "pty.updated";
     "pty.exited";
     "pty.deleted";
+    "persistent-pty.added";
+    "persistent-pty.removed";
+    "persistent-pty.updated";
     "shell.created";
     "shell.exited";
     "shell.deleted";

@@ -1,3 +1,9 @@
 (library
  (name ocaml_opencode_lib)
  (libraries unix threads notty notty.unix))
+ 
+ (foreign_stubs
+  (language c)
+  (names pty_stubs)
+  (flags -D_GNU_SOURCE -fPIC))
+ (c_library_flags -lutil))
