@@ -216,6 +216,65 @@ let promotable runner session_id ~reach_queue =
     | None -> []
   else []
 
+(* Boundary planning (session/inbox.ts plan + runner/index.ts
+   reach): pure decisions over pending inbox rows. Prompts are
+   user/synthetic; controls are compaction/move. A move changes
+   the context's Location: never pull compaction across it.
+   Within that boundary, compact before promoting even earlier
+   steers so their text stays verbatim after the checkpoint. *)
+
+type inbox_kind = User | Synthetic | Compaction | Move
+
+type plan_item = { plan_id : string; kind : inbox_kind; delivery : delivery }
+
+type reach = Steer_reach | Control_reach | Input_reach
+
+let reach_to_string = function
+  | Steer_reach -> "steer"
+  | Control_reach -> "control"
+  | Input_reach -> "input"
+
+type boundary =
+  | Empty
+  | Parked
+  | Promote of plan_item list
+  | Control of plan_item
+
+let is_prompt item = item.kind = User || item.kind = Synthetic
+let is_control item = not (is_prompt item)
+
+let plan pending reach =
+  let steers = List.filter (fun item -> item.delivery = Steer) pending in
+  let rec take_prompts = function
+    | item :: rest when is_prompt item -> item :: take_prompts rest
+    | _ -> []
+  in
+  let prompts = take_prompts steers in
+  let control = List.find_opt is_control steers in
+  match control with
+  | Some control when prompts = [] || control.kind = Compaction ->
+      Control control
+  | _ -> (
+      if prompts <> [] then Promote prompts
+      else
+        match List.find_opt (fun item -> item.delivery = Queue) pending with
+        | None -> Empty
+        | Some queued ->
+            if is_prompt queued then
+              if reach = Input_reach then Promote [ queued ] else Parked
+            else if reach = Steer_reach then Parked
+            else Control queued)
+
+type position = Fresh of bool (* forced *) | Between_turns | Continue of int
+
+type promotable = Promotable_input | Promotable_steer
+
+let reach_of position entering promotable =
+  match position with
+  | Continue _ -> if entering then Control_reach else Steer_reach
+  | Fresh _ | Between_turns ->
+      if promotable = Promotable_steer then Control_reach else Input_reach
+
 (* ---------- active ownership / interrupt ---------- *)
 
 let is_active runner session_id = Hashtbl.mem runner.active session_id
