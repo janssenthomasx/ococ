@@ -928,6 +928,6 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
     | _ -> None
   in
   match result with
-  | None -> None
+  | None -> Server_gap.default_handler request route params
   | Some (Ok response) -> Some response
   | Some (Error response) -> Some response

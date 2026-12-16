@@ -123,11 +123,13 @@ let routes =
     route "server.location" "GET" "location.get" "/api/location";
     route "server.location" "POST" "location.reload" "/api/location/reload";
     route "server.experimental" "POST" "location.scratch" "/api/experimental/location/scratch";
+    route "server.experimental" "GET" "machine.link" "/api/experimental/machine/link";
     route "server.experimental" "GET" "machine.list" "/api/experimental/machine";
     route "server.experimental" "POST" "machine.add" "/api/experimental/machine";
     route "server.experimental" "DELETE" "machine.remove" "/api/experimental/machine/:name";
     route "server.experimental" "POST" "machine.update" "/api/experimental/machine/:name/update";
     route "server.experimental" "POST" "machine.file.ticket" "/api/experimental/machine/file/ticket";
+    route "server.experimental" "GET" "machine.file.read" "/api/experimental/machine/file/read";
     route "server.experimental" "GET" "machine.file.list" "/api/experimental/machine/file/list";
     route "server.mcp" "GET" "mcp.list" "/api/mcp";
     route "server.mcp" "PUT" "mcp.add" "/api/experimental/mcp/:server";
@@ -137,6 +139,8 @@ let routes =
     route "server.mcp" "GET" "mcp.resource.catalog" "/api/mcp/resource";
     route "server.mcp" "POST" "mcp.app.resource" "/api/experimental/mcp/:server/app/resource";
     route "server.mcp" "POST" "mcp.app.call" "/api/experimental/mcp/:server/app/call";
+    route "server.mcp" "POST" "mcp.clientToken" "/api/experimental/client-mcp/token";
+    route "server.mcp" "GET" "mcp.client" "/api/experimental/client-mcp";
     route "server.experimental" "GET" "media.get" "/api/experimental/media/:hash";
     route "server.message" "GET" "session.messages" "/api/session/:sessionID/message";
     route "server.migration" "GET" "migration.v1.status" "/api/experimental/migration/v1";
@@ -160,6 +164,7 @@ let routes =
     route "server.experimental" "GET" "persistentPty.snapshot" "/api/experimental/persistent-pty/:ptyID/snapshot";
     route "server.experimental" "DELETE" "persistentPty.remove" "/api/experimental/persistent-pty/:ptyID";
     route "server.experimental" "POST" "persistentPty.connectToken" "/api/experimental/persistent-pty/:ptyID/connect-token";
+    route "server.experimental" "GET" "persistentPty.connect" "/api/experimental/persistent-pty/:ptyID/connect";
     route "server.plugin" "GET" "plugin.list" "/api/plugin";
     route "server.plugin" "GET" "plugin.gui" "/api/plugin/gui";
     route "server.plugin" "POST" "plugin.check" "/api/plugin/check";
@@ -174,6 +179,7 @@ let routes =
     route "server.pty" "PUT" "pty.update" "/api/pty/:ptyID";
     route "server.pty" "DELETE" "pty.remove" "/api/pty/:ptyID";
     route "server.pty" "POST" "pty.connectToken" "/api/pty/:ptyID/connect-token";
+    route "server.pty" "GET" "pty.connect" "/api/pty/:ptyID/connect";
     route "server.experimental" "GET" "push.get" "/api/experimental/push";
     route "server.experimental" "PUT" "push.device.register" "/api/experimental/push/device/:deviceID";
     route "server.experimental" "DELETE" "push.device.remove" "/api/experimental/push/device/:deviceID";
@@ -187,6 +193,7 @@ let routes =
     route "server.rpc" "POST" "rpc.call" "/api/rpc/:rpcID/:method";
     route "server.server" "GET" "server.info" "/api/info";
     route "server.server" "POST" "server.pair" "/api/pair";
+    route "server.server" "GET" "server.connect" "/auth/connect/:code";
     route "server.session" "GET" "session.list" "/api/session";
     route "server.session" "GET" "session.stats" "/api/experimental/session/stats";
     route "server.session" "POST" "session.create" "/api/session";
