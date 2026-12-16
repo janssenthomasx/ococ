@@ -24,9 +24,14 @@
    The registry is synchronous: connect_all walks the configured
    servers in config order and records each outcome as a status
    instead of failing the whole set, like the original where one
-   broken server does not hold back the others. Pooling, the
-   2026-07-28 protocol, prompts/resources, elicitation and
-   identity sign-in are later sections. *)
+   broken server does not hold back the others. Prompts are listed
+   on connect and refreshed after notifications/prompts/list_changed
+   (connection.ts refreshPrompts; the synchronous registry marks the
+   list stale and relists on the next prompts read instead of in a
+   background fiber), resources are read on demand as a catalog
+   (templates failing list empty), and elicitation/create asks the
+   injected form handler with index.ts field mapping. Pooling, the
+   2026-07-28 protocol and identity sign-in are later sections. *)
 
 (* ---------- SHA-1 (integration id suffix) ---------- *)
 
@@ -143,6 +148,8 @@ type server_state = {
   mutable status : Mcp.status;
   mutable title : string option;
   mutable tools : Mcp.tool list;
+  mutable prompts : Mcp.prompt list;
+  mutable prompts_stale : bool;
   mutable connection : connection option;
   mutable credential_id : string option;
 }
@@ -158,17 +165,30 @@ type t = {
      exactly like a server with no refresh token. *)
   refresh_send :
     Oauth_refresh.token_request -> (int * string, string) result;
+  (* forms.ask seam: elicitation is only advertised when a form
+     handler is injected (index.ts always has the Form service). *)
+  elicitation_ask : (Mcp.form_request -> Mcp.form_state) option;
+  elicitation_reply : (string -> unit) option;
+  mutable form_counter : int;
+  url_elicitations : (string, string) Hashtbl.t;
+  mutable changed_events : (string * string) list;
   servers : server_state list;
 }
 
 let create ~directory ?(version = "unknown") ~credentials
-    ?(refresh_send = fun _ -> Error "no refresh transport") (config : Mcp.config) =
+    ?(refresh_send = fun _ -> Error "no refresh transport")
+    ?elicitation_ask ?elicitation_reply (config : Mcp.config) =
   {
     directory;
     version;
     global_timeout = config.timeout;
     credentials;
     refresh_send;
+    elicitation_ask;
+    elicitation_reply;
+    form_counter = 0;
+    url_elicitations = Hashtbl.create 8;
+    changed_events = [];
     servers =
       List.map
         (fun (name, server) ->
@@ -180,14 +200,18 @@ let create ~directory ?(version = "unknown") ~credentials
               (if Mcp.server_disabled server then Mcp.Disabled else Mcp.Pending);
             title = None;
             tools = [];
+            prompts = [];
+            prompts_stale = false;
             connection = None;
             credential_id = None;
           })
         config.servers;
   }
 
-let of_config ~directory ?version ~credentials ?refresh_send config =
-  create ~directory ?version ~credentials ?refresh_send (Mcp.of_config config)
+let of_config ~directory ?version ~credentials ?refresh_send ?elicitation_ask
+    ?elicitation_reply config =
+  create ~directory ?version ~credentials ?refresh_send ?elicitation_ask
+    ?elicitation_reply (Mcp.of_config config)
 
 let find registry name =
   List.find_opt (fun server -> server.name = name) registry.servers
@@ -321,12 +345,63 @@ let close_connection = function
   | Local_client client -> Mcp.close client
   | Remote_client client -> Mcp_remote.close client
 
+(* index.ts elicitation handler over the injected form ask: URL
+   forms are remembered by server + elicitationID so the legacy
+   completion notification replies {elicitation: true}. *)
+let elicitation_handler registry =
+  Option.map
+    (fun ask ->
+      {
+        Mcp.ask =
+          (fun request ->
+            (match
+               ( request.Mcp.id,
+                 Json.find "elicitationID" request.metadata,
+                 Json.find "server" request.metadata )
+             with
+            | Some form_id, Some (Json.String elicitation_id),
+              Some (Json.String server) ->
+                Hashtbl.replace registry.url_elicitations
+                  (server ^ "\x00" ^ elicitation_id) form_id
+            | _ -> ());
+            let state = ask request in
+            (match
+               ( Json.find "elicitationID" request.metadata,
+                 Json.find "server" request.metadata )
+             with
+            | Some (Json.String elicitation_id), Some (Json.String server) ->
+                Hashtbl.remove registry.url_elicitations
+                  (server ^ "\x00" ^ elicitation_id)
+            | _ -> ());
+            state);
+        complete =
+          (fun ~server ~elicitation_id ->
+            match
+              Hashtbl.find_opt registry.url_elicitations
+                (server ^ "\x00" ^ elicitation_id)
+            with
+            | Some form_id ->
+                Option.iter (fun reply -> reply form_id)
+                  registry.elicitation_reply
+            | None -> ());
+        new_form_id =
+          (fun () ->
+            registry.form_counter <- registry.form_counter + 1;
+            "frm_mcp" ^ string_of_int registry.form_counter);
+      })
+    registry.elicitation_ask
+
+let record_changed registry kind server =
+  registry.changed_events <- registry.changed_events @ [ (kind, server) ]
+
 let disconnect server =
   (match server.connection with
    | Some connection -> close_connection connection
    | None -> ());
   server.connection <- None;
   server.tools <- [];
+  server.prompts <- [];
+  server.prompts_stale <- false;
   if server.status = Mcp.Connected then server.status <- Mcp.Pending
 
 let close_all registry = List.iter disconnect registry.servers
@@ -346,6 +421,34 @@ let connect registry server =
       Option.value ~default:Mcp.default_catalog_timeout
         (Mcp.resolve_timeout registry.global_timeout timeout).catalog
     in
+    let on_prompts_changed () =
+      server.prompts_stale <- true;
+      record_changed registry "mcp.prompts.changed" server.name
+    in
+    let on_resources_changed () =
+      record_changed registry "mcp.resources.changed" server.name
+    in
+    let elicitation = elicitation_handler registry in
+    (* connection.ts refreshPrompts after connected: a failed list
+       keeps the empty list, never fails the connection. *)
+    let load_prompts connection =
+      let timeout =
+        catalog_timeout
+          (match server.config with
+           | Mcp.Local local -> local.timeout
+           | Mcp.Remote remote -> remote.timeout)
+      in
+      let result =
+        match connection with
+        | Local_client client -> Mcp.prompts_list ~timeout_ms:timeout client
+        | Remote_client client ->
+            Result.map_error Mcp_remote.error_to_string
+              (Mcp_remote.prompts_list ~timeout_ms:timeout client)
+      in
+      server.prompts <- Result.value ~default:[] result;
+      server.prompts_stale <- false;
+      record_changed registry "mcp.prompts.changed" server.name
+    in
     let finish connection title tools_result =
       match tools_result with
       | Ok tools ->
@@ -353,6 +456,7 @@ let connect registry server =
           server.title <- title;
           server.tools <- tools;
           server.status <- Mcp.Connected;
+          load_prompts connection;
           Ok ()
       | Error message ->
           close_connection connection;
@@ -362,7 +466,8 @@ let connect registry server =
     match server.config with
     | Mcp.Local local -> (
         match
-          Mcp.connect_local ~version:registry.version
+          Mcp.connect_local ~version:registry.version ?elicitation
+            ~on_prompts_changed ~on_resources_changed
             ~directory:registry.directory ~name:server.name
             ~global_timeout:registry.global_timeout local
         with
@@ -383,7 +488,8 @@ let connect registry server =
            | None -> None);
         match
           Mcp_remote.connect_remote ~version:registry.version
-            ~provider:(auth_provider registry server)
+            ~provider:(auth_provider registry server) ?elicitation
+            ~on_prompts_changed ~on_resources_changed
             ~directory:registry.directory ~name:server.name
             ~global_timeout:registry.global_timeout remote
         with
@@ -744,3 +850,377 @@ let logout registry name =
               server.status <- Mcp.Pending;
               server.credential_id <- None;
               Ok (Mcp_remote.logout_removed name)))
+
+(* ---------- prompts / resources service (index.ts Interface) ---------- *)
+
+let not_found name = "MCP server not found: " ^ name
+
+let timeouts registry server =
+  let server_timeout =
+    match server.config with
+    | Mcp.Local local -> local.timeout
+    | Mcp.Remote remote -> remote.timeout
+  in
+  Mcp.resolve_timeout registry.global_timeout server_timeout
+
+let catalog_timeout registry server =
+  Option.value ~default:Mcp.default_catalog_timeout
+    (timeouts registry server).catalog
+
+let execution_timeout registry server =
+  Option.value ~default:Mcp.default_execution_timeout
+    (timeouts registry server).execution
+
+let refresh_prompts registry server =
+  match server.connection with
+  | None -> ()
+  | Some connection ->
+      let timeout = catalog_timeout registry server in
+      let result =
+        match connection with
+        | Local_client client -> Mcp.prompts_list ~timeout_ms:timeout client
+        | Remote_client client ->
+            Result.map_error Mcp_remote.error_to_string
+              (Mcp_remote.prompts_list ~timeout_ms:timeout client)
+      in
+      (match result with
+       | Ok prompts -> server.prompts <- prompts
+       | Error _ -> ());
+      server.prompts_stale <- false
+
+(* MCP.prompts: every connected server's listed prompts, sorted by
+   server then name. A list-changed notification relists first. *)
+let prompts registry =
+  List.iter
+    (fun server -> if server.prompts_stale then refresh_prompts registry server)
+    registry.servers;
+  List.concat_map (fun server -> server.prompts) registry.servers
+  |> List.sort (fun (a : Mcp.prompt) (b : Mcp.prompt) ->
+         match String.compare a.server b.server with
+         | 0 -> String.compare a.name b.name
+         | order -> order)
+
+(* MCP.prompt: unknown server is NotFound, a known but unconnected
+   server resolves to None. *)
+let prompt registry ~server ~name ~args =
+  match find registry server with
+  | None -> Error (not_found server)
+  | Some entry -> (
+      match entry.connection with
+      | None -> Ok None
+      | Some connection ->
+          let timeout = execution_timeout registry entry in
+          let result =
+            match connection with
+            | Local_client client ->
+                Mcp.prompt_get ~timeout_ms:timeout client ~name ~args
+            | Remote_client client ->
+                Result.map_error Mcp_remote.error_to_string
+                  (Mcp_remote.prompt_get ~timeout_ms:timeout client ~name ~args)
+          in
+          Result.map Option.some result)
+
+type resource_catalog = {
+  resources : Mcp.resource list;
+  templates : Mcp.resource_template list;
+}
+
+let empty_catalog = { resources = []; templates = [] }
+
+let sort_catalog catalog =
+  {
+    resources =
+      List.sort
+        (fun (a : Mcp.resource) (b : Mcp.resource) ->
+          match String.compare a.server b.server with
+          | 0 -> (
+              match String.compare a.name b.name with
+              | 0 -> String.compare a.uri b.uri
+              | order -> order)
+          | order -> order)
+        catalog.resources;
+    templates =
+      List.sort
+        (fun (a : Mcp.resource_template) (b : Mcp.resource_template) ->
+          match String.compare a.server b.server with
+          | 0 -> (
+              match String.compare a.name b.name with
+              | 0 -> String.compare a.uri_template b.uri_template
+              | order -> order)
+          | order -> order)
+        catalog.templates;
+  }
+
+(* connection.ts readCatalog: resources and templates together,
+   templates failing lists empty (some servers declare resources
+   without implementing template listing). *)
+let catalog_of registry entry connection =
+  let timeout = catalog_timeout registry entry in
+  let resources, templates =
+    match connection with
+    | Local_client client ->
+        ( Mcp.resources_list ~timeout_ms:timeout client,
+          Result.value ~default:[]
+            (Mcp.resource_templates_list ~timeout_ms:timeout client) )
+    | Remote_client client ->
+        ( Result.map_error Mcp_remote.error_to_string
+            (Mcp_remote.resources_list ~timeout_ms:timeout client),
+          Result.value ~default:[]
+            (Mcp_remote.resource_templates_list ~timeout_ms:timeout client) )
+  in
+  Result.map (fun resources -> sort_catalog { resources; templates }) resources
+
+(* MCP.resources: unknown server is NotFound, unconnected is the
+   empty catalog. *)
+let resources registry ~server =
+  match find registry server with
+  | None -> Error (not_found server)
+  | Some entry -> (
+      match entry.connection with
+      | None -> Ok empty_catalog
+      | Some connection -> catalog_of registry entry connection)
+
+(* MCP.resourceCatalog: every connected server, a failing catalog
+   reads empty, merged and sorted. *)
+let resource_catalog registry =
+  registry.servers
+  |> List.concat_map (fun entry ->
+         match entry.connection with
+         | None -> []
+         | Some connection -> (
+             match catalog_of registry entry connection with
+             | Ok catalog -> [ catalog ]
+             | Error _ -> []))
+  |> List.fold_left
+       (fun acc catalog ->
+         {
+           resources = acc.resources @ catalog.resources;
+           templates = acc.templates @ catalog.templates;
+         })
+       empty_catalog
+  |> sort_catalog
+
+(* MCP.readResource: unknown server is NotFound, unconnected or
+   resources unadvertised resolves to None. *)
+let read_resource registry ~server ~uri =
+  match find registry server with
+  | None -> Error (not_found server)
+  | Some entry -> (
+      match entry.connection with
+      | None -> Ok None
+      | Some connection ->
+          let timeout = execution_timeout registry entry in
+          (match connection with
+           | Local_client client -> Mcp.read_resource ~timeout_ms:timeout client ~uri
+           | Remote_client client ->
+               Result.map_error Mcp_remote.error_to_string
+                 (Mcp_remote.read_resource ~timeout_ms:timeout client ~uri)))
+
+(* schema/mcp.ts Resource / ResourceTemplate / ResourceContent. *)
+let resource_json (resource : Mcp.resource) =
+  Json.Object
+    ([
+       ("server", Json.String resource.server);
+       ("name", Json.String resource.name);
+       ("uri", Json.String resource.uri);
+     ]
+    @ (match resource.description with
+       | Some text -> [ ("description", Json.String text) ]
+       | None -> [])
+    @
+    match resource.mime_type with
+    | Some text -> [ ("mimeType", Json.String text) ]
+    | None -> [])
+
+let resource_template_json (template : Mcp.resource_template) =
+  Json.Object
+    ([
+       ("server", Json.String template.server);
+       ("name", Json.String template.name);
+       ("uriTemplate", Json.String template.uri_template);
+     ]
+    @ (match template.description with
+       | Some text -> [ ("description", Json.String text) ]
+       | None -> [])
+    @
+    match template.mime_type with
+    | Some text -> [ ("mimeType", Json.String text) ]
+    | None -> [])
+
+let catalog_json catalog =
+  Json.Object
+    [
+      ("resources", Json.Array (List.map resource_json catalog.resources));
+      ("templates", Json.Array (List.map resource_template_json catalog.templates));
+    ]
+
+let resource_content_json (content : Mcp.resource_content) =
+  let part_json = function
+    | Mcp.Resource_text { uri; text; mime_type; meta } ->
+        Json.Object
+          ([
+             ("type", Json.String "text");
+             ("uri", Json.String uri);
+             ("text", Json.String text);
+           ]
+          @ (match mime_type with
+             | Some text -> [ ("mimeType", Json.String text) ]
+             | None -> [])
+          @ (match meta with Some meta -> [ ("_meta", meta) ] | None -> []))
+    | Mcp.Resource_blob { uri; blob; mime_type; meta } ->
+        Json.Object
+          ([
+             ("type", Json.String "blob");
+             ("uri", Json.String uri);
+             ("blob", Json.String blob);
+           ]
+          @ (match mime_type with
+             | Some text -> [ ("mimeType", Json.String text) ]
+             | None -> [])
+          @ (match meta with Some meta -> [ ("_meta", meta) ] | None -> []))
+  in
+  Json.Object
+    [
+      ("server", Json.String content.server);
+      ("uri", Json.String content.uri);
+      ("contents", Json.Array (List.map part_json content.contents));
+    ]
+
+(* ---------- MCP prompt commands (plugin/command.ts) ---------- *)
+
+let sanitize_command_part value =
+  String.map
+    (fun c ->
+      if
+        (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c = '_' || c = '-'
+      then c
+      else '_')
+    value
+
+let prompt_command_name (prompt : Mcp.prompt) =
+  sanitize_command_part prompt.server ^ ":"
+  ^ sanitize_command_part prompt.name
+
+(* command.ts parseArguments: whitespace split keeping quoted
+   strings and [Image N] placeholders whole, quotes trimmed. *)
+let parse_arguments input =
+  let length = String.length input in
+  let is_space c = c = ' ' || c = '\t' || c = '\n' || c = '\r' in
+  let image_placeholder start =
+    let prefix = "[image" in
+    let rec matches index =
+      index >= String.length prefix
+      || (start + index < length
+          && Char.lowercase_ascii input.[start + index] = prefix.[index]
+          && matches (index + 1))
+    in
+    if not (matches 0) then None
+    else
+      let index = ref (start + String.length prefix) in
+      let spaces = ref 0 in
+      while !index < length && is_space input.[!index] do
+        incr spaces;
+        incr index
+      done;
+      let digits = ref 0 in
+      while
+        !index < length && input.[!index] >= '0' && input.[!index] <= '9'
+      do
+        incr digits;
+        incr index
+      done;
+      if !spaces > 0 && !digits > 0 && !index < length && input.[!index] = ']'
+      then Some (!index + 1)
+      else None
+  in
+  let trim_quotes token =
+    let length = String.length token in
+    let start = if length > 0 && (token.[0] = '"' || token.[0] = '\'') then 1 else 0 in
+    let stop =
+      if length > start && (token.[length - 1] = '"' || token.[length - 1] = '\'')
+      then length - 1
+      else length
+    in
+    String.sub token start (stop - start)
+  in
+  let rec scan index acc =
+    if index >= length then List.rev acc
+    else if is_space input.[index] then scan (index + 1) acc
+    else
+      match image_placeholder index with
+      | Some stop ->
+          scan stop (trim_quotes (String.sub input index (stop - index)) :: acc)
+      | None ->
+          let stop =
+            if input.[index] = '"' || input.[index] = '\'' then
+              let quote = input.[index] in
+              let rec close j =
+                if j >= length then length
+                else if input.[j] = quote then j + 1
+                else close (j + 1)
+              in
+              close (index + 1)
+            else
+              let rec word j =
+                if j >= length || is_space input.[j] || input.[j] = '"'
+                   || input.[j] = '\''
+                then j
+                else word (j + 1)
+              in
+              word index
+          in
+          scan stop (trim_quotes (String.sub input index (stop - index)) :: acc)
+  in
+  scan 0 []
+
+(* plugin/command.ts MCP prompt execute: positional arguments map
+   onto the declared arguments, missing required ones fail with
+   usage, optional leftovers are omitted, the result messages join
+   by newline and trim. *)
+let execute_prompt_command registry (entry : Mcp.prompt) input =
+  let name = prompt_command_name entry in
+  let args = parse_arguments input in
+  let declared = entry.arguments in
+  let missing =
+    List.filteri
+      (fun index (argument : Mcp.prompt_argument) ->
+        argument.required = Some true && List.nth_opt args index = None)
+      declared
+  in
+  if missing <> [] then
+    Error
+      (Printf.sprintf "/%s needs %s. Usage: /%s %s" name
+         (String.concat ", "
+            (List.map (fun (a : Mcp.prompt_argument) -> a.name) missing))
+         name
+         (String.concat " "
+            (List.map
+               (fun (a : Mcp.prompt_argument) ->
+                 if a.required = Some true then "<" ^ a.name ^ ">"
+                 else "[" ^ a.name ^ "]")
+               declared)))
+  else
+    let supplied =
+      List.filter_map
+        (fun (index, (argument : Mcp.prompt_argument)) ->
+          Option.map
+            (fun value -> (argument.name, value))
+            (List.nth_opt args index))
+        (List.mapi (fun index argument -> (index, argument)) declared)
+    in
+    match prompt registry ~server:entry.server ~name:entry.name ~args:supplied with
+    | Error message ->
+        Error
+          (Printf.sprintf "MCP prompt %s:%s failed: %s" entry.server
+             entry.name message)
+    | Ok None ->
+        Error (Printf.sprintf "MCP prompt not found: %s:%s" entry.server entry.name)
+    | Ok (Some result) ->
+        Ok
+          (result.messages
+          |> List.map (fun (message : Mcp.prompt_message) ->
+                 Mcp.prompt_message_text message.content)
+          |> String.concat "\n" |> String.trim)

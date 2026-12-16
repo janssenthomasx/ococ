@@ -1166,6 +1166,9 @@ type client = {
   mutable capabilities : Json.t option;
   mutable closed : bool;
   mutable session_reported : bool;
+  mutable elicitation : Mcp.elicitation_handler option;
+  mutable on_prompts_changed : (unit -> unit) option;
+  mutable on_resources_changed : (unit -> unit) option;
 }
 
 let terminate_timeout_ms = 1_000
@@ -1300,7 +1303,9 @@ let notify client ~timeout_ms method_name params =
   | Error _ as error -> error
 
 (* Answer server-initiated requests that arrive in a response stream
-   (ping, roots/list), mirroring the stdio client's handlers. *)
+   (ping, roots/list, elicitation/create), mirroring the stdio
+   client's handlers; list-changed and elicitation-complete
+   notifications reach their callbacks. *)
 let answer_server_request client ~timeout_ms message =
   match message with
   | Json.Object fields -> (
@@ -1340,6 +1345,49 @@ let answer_server_request client ~timeout_ms message =
                  ])
           in
           ignore (post client ~timeout_ms body)
+      | Some id, Some (Json.String "elicitation/create") -> (
+          let reply =
+            match client.elicitation with
+            | Some handler ->
+                let params =
+                  Option.value ~default:(Json.Object [])
+                    (List.assoc_opt "params" fields)
+                in
+                (try
+                   Json.Object
+                     [
+                       ("jsonrpc", Json.String "2.0");
+                       ("id", id);
+                       ( "result",
+                         Mcp.handle_elicitation ~server:client.name handler
+                           params );
+                     ]
+                 with exn ->
+                   Json.Object
+                     [
+                       ("jsonrpc", Json.String "2.0");
+                       ("id", id);
+                       ( "error",
+                         Json.Object
+                           [
+                             ("code", Json.Number "-32603");
+                             ("message", Json.String (Printexc.to_string exn));
+                           ] );
+                     ])
+            | None ->
+                Json.Object
+                  [
+                    ("jsonrpc", Json.String "2.0");
+                    ("id", id);
+                    ( "error",
+                      Json.Object
+                        [
+                          ("code", Json.Number "-32601");
+                          ("message", Json.String "Method not found");
+                        ] );
+                  ]
+          in
+          ignore (post client ~timeout_ms (Json.to_string reply)))
       | Some id, Some (Json.String _) ->
           let body =
             Json.to_string
@@ -1356,6 +1404,18 @@ let answer_server_request client ~timeout_ms message =
                  ])
           in
           ignore (post client ~timeout_ms body)
+      | None, Some (Json.String "notifications/elicitation/complete") -> (
+          match (client.elicitation, List.assoc_opt "params" fields) with
+          | Some handler, Some (Json.Object params) -> (
+              match Mcp.string_field params "elicitationId" with
+              | Some elicitation_id ->
+                  handler.complete ~server:client.name ~elicitation_id
+              | None -> ())
+          | _ -> ())
+      | None, Some (Json.String "notifications/prompts/list_changed") ->
+          Option.iter (fun callback -> callback ()) client.on_prompts_changed
+      | None, Some (Json.String "notifications/resources/list_changed") ->
+          Option.iter (fun callback -> callback ()) client.on_resources_changed
       | _ -> ())
   | _ -> ()
 
@@ -1447,7 +1507,8 @@ let initialize ?(version = "unknown") ?(elicitation = false) ~timeout_ms client 
        | _ -> ());
       notify client ~timeout_ms "notifications/initialized" (Json.Object [])
 
-let connect_remote ?version ?(provider = anonymous_provider) ~directory ~name
+let connect_remote ?version ?(provider = anonymous_provider) ?elicitation
+    ?on_prompts_changed ?on_resources_changed ~directory ~name
     ~global_timeout (config : Mcp.remote) =
   if config.disabled = Some true then
     Error (Transport "disabled")
@@ -1465,13 +1526,19 @@ let connect_remote ?version ?(provider = anonymous_provider) ~directory ~name
         capabilities = None;
         closed = false;
         session_reported = false;
+        elicitation;
+        on_prompts_changed;
+        on_resources_changed;
       }
     in
     let timeout = Mcp.resolve_timeout global_timeout config.timeout in
     let startup =
       Option.value ~default:Mcp.default_startup_timeout timeout.startup
     in
-    match initialize ?version ~timeout_ms:startup client with
+    match
+      initialize ?version ~elicitation:(elicitation <> None)
+        ~timeout_ms:startup client
+    with
     | Ok () -> Ok client
     | Error _ as error -> error
 
@@ -1574,3 +1641,102 @@ let close client =
              ~timeout_ms:terminate_timeout_ms ())
     | _ -> ()
   end
+
+(* ---------- prompts / resources catalog ---------- *)
+
+let catalog_list ~capability ~method_name ~key ~decode ~timeout_ms client =
+  if not (advertised client capability) then Ok []
+  else
+    let rec page cursor acc =
+      let params =
+        match cursor with
+        | Some cursor -> Json.Object [ ("cursor", Json.String cursor) ]
+        | None -> Json.Object []
+      in
+      match request client ~timeout_ms method_name params with
+      | Error _ as error -> error
+      | Ok (Json.Object fields) ->
+          let items =
+            match List.assoc_opt key fields with
+            | Some (Json.Array items) ->
+                List.filter_map (decode ~server:client.name) items
+            | _ -> []
+          in
+          let acc = acc @ items in
+          (match string_field fields "nextCursor" with
+           | Some cursor when cursor <> "" -> page (Some cursor) acc
+           | _ -> Ok acc)
+      | Ok _ -> Ok acc
+    in
+    page None []
+
+let prompts_list ~timeout_ms client =
+  catalog_list ~capability:"prompts" ~method_name:"prompts/list"
+    ~key:"prompts" ~decode:Mcp.decode_prompt ~timeout_ms client
+
+let resources_list ~timeout_ms client =
+  catalog_list ~capability:"resources" ~method_name:"resources/list"
+    ~key:"resources" ~decode:Mcp.decode_resource ~timeout_ms client
+
+let resource_templates_list ~timeout_ms client =
+  catalog_list ~capability:"resources"
+    ~method_name:"resources/templates/list" ~key:"resourceTemplates"
+    ~decode:Mcp.decode_resource_template ~timeout_ms client
+
+let prompt_get ~timeout_ms client ~name ~args =
+  let params =
+    Json.Object
+      [
+        ("name", Json.String name);
+        ( "arguments",
+          Json.Object
+            (List.map (fun (key, value) -> (key, Json.String value)) args) );
+      ]
+  in
+  match request client ~timeout_ms "prompts/get" params with
+  | Error _ as error -> error
+  | Ok (Json.Object fields as raw) ->
+      Ok
+        {
+          Mcp.description = string_field fields "description";
+          messages =
+            (match List.assoc_opt "messages" fields with
+             | Some (Json.Array items) ->
+                 List.filter_map
+                   (function
+                     | Json.Object message -> (
+                         match
+                           ( string_field message "role",
+                             List.assoc_opt "content" message )
+                         with
+                         | Some role, Some content ->
+                             Some { Mcp.role; content }
+                         | _ -> None)
+                     | _ -> None)
+                   items
+             | _ -> []);
+          raw;
+        }
+  | Ok raw -> Ok { Mcp.description = None; messages = []; raw }
+
+let read_resource ~timeout_ms client ~uri =
+  if not (advertised client "resources") then Ok None
+  else
+    match
+      request client ~timeout_ms "resources/read"
+        (Json.Object [ ("uri", Json.String uri) ])
+    with
+    | Error _ as error -> error
+    | Ok (Json.Object fields) ->
+        Ok
+          (Some
+             {
+               Mcp.server = client.name;
+               uri;
+               contents =
+                 (match List.assoc_opt "contents" fields with
+                  | Some (Json.Array items) ->
+                      List.filter_map Mcp.decode_resource_part items
+                  | _ -> []);
+             })
+    | Ok _ -> Ok (Some { Mcp.server = client.name; uri; contents = [] })

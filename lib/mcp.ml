@@ -19,9 +19,13 @@
      save are ["*"], metadata carries the input.
    - CLI text: cli/src/commands/handlers/mcp/list.ts and add.ts.
 
-   Remote (HTTP) transport, OAuth, the 2026-07-28 protocol
-   revision, pooling, prompts/resources and elicitation are later
-   sections; remote servers decode and list, but do not connect. *)
+   Prompts/resources (prompts/list, prompts/get, resources/list,
+   resources/templates/list, resources/read) and elicitation
+   (elicitation/create form + url, notifications/elicitation/complete)
+   mirror core/src/mcp/client.ts + index.ts: unadvertised catalogs
+   list empty without a request, readResource resolves to None when
+   resources are unadvertised, prompt arguments default to {}.
+   The 2026-07-28 protocol revision and pooling are later sections. *)
 
 (* ---------- config ---------- *)
 
@@ -772,6 +776,338 @@ type call_result = {
   meta : Json.t option;
 }
 
+
+(* ---------- prompts / resources (client.ts Connection) ---------- *)
+
+type prompt_argument = {
+  name : string;
+  title : string option;
+  description : string option;
+  required : bool option;
+}
+
+type prompt = {
+  server : string;
+  name : string;
+  title : string option;
+  description : string option;
+  arguments : prompt_argument list;
+  raw : Json.t;
+}
+
+type resource = {
+  server : string;
+  name : string;
+  uri : string;
+  title : string option;
+  description : string option;
+  mime_type : string option;
+  raw : Json.t;
+}
+
+type resource_template = {
+  server : string;
+  name : string;
+  uri_template : string;
+  title : string option;
+  description : string option;
+  mime_type : string option;
+  raw : Json.t;
+}
+
+type prompt_message = { role : string; content : Json.t }
+
+type prompt_result = {
+  description : string option;
+  messages : prompt_message list;
+  raw : Json.t;
+}
+
+(* schema/mcp.ts ResourceContentPart; _meta is carried verbatim
+   (MCP Apps keep a view's CSP/permissions there). *)
+type resource_content_part =
+  | Resource_text of {
+      uri : string;
+      text : string;
+      mime_type : string option;
+      meta : Json.t option;
+    }
+  | Resource_blob of {
+      uri : string;
+      blob : string;
+      mime_type : string option;
+      meta : Json.t option;
+    }
+
+type resource_content = {
+  server : string;
+  uri : string;
+  contents : resource_content_part list;
+}
+
+(* ---------- elicitation (index.ts elicitation handler) ---------- *)
+
+(* Location-scoped, not Session-scoped: the sentinel owner. *)
+let global_elicitation_session_id = "global"
+let url_elicitation_field_key = "elicitation"
+
+type form_request = {
+  id : string option;
+  session_id : string;
+  title : string;
+  metadata : Json.t;
+  fields : Auth_login.form_field list;
+}
+
+type form_state =
+  | Answered of (string * Json.t) list
+  | Not_answered
+
+type elicitation_handler = {
+  ask : form_request -> form_state;
+  complete : server:string -> elicitation_id:string -> unit;
+  new_form_id : unit -> string;
+}
+
+let machine_title text =
+  let lower = String.lowercase_ascii (String.trim text) in
+  List.exists
+    (fun word ->
+      lower = word
+      || (String.length lower > String.length word
+          && String.sub lower 0 (String.length word) = word
+          && (let rest =
+                String.sub lower (String.length word)
+                  (String.length lower - String.length word)
+              in
+              String.length rest > 5
+              && (String.sub rest 0 6 = " with "
+                  || String.sub rest 0 4 = " in "))))
+    [ "boolean"; "string"; "number"; "integer"; "array"; "object" ]
+
+(* index.ts toElicitationField. *)
+let to_elicitation_field key property required =
+  let fields =
+    match property with Json.Object fields -> fields | _ -> []
+  in
+  let opt_string name = string_field fields name in
+  let title =
+    match opt_string "title" with
+    | Some title when not (machine_title title) -> Some title
+    | _ -> (
+        match opt_string "description" with
+        | Some _ as description -> description
+        | None -> Some key)
+  in
+  let description =
+    match opt_string "description" with
+    | Some description when Some description <> title -> Some description
+    | _ -> None
+  in
+  let base =
+    Auth_login.form_field ~key ?title ?description ~required
+      (Option.value ~default:"string" (opt_string "type"))
+  in
+  let opt_int name =
+    match List.assoc_opt name fields with
+    | Some value -> Json.as_int value
+    | None -> None
+  in
+  let opt_float name =
+    match List.assoc_opt name fields with
+    | Some (Json.Number text) -> float_of_string_opt text
+    | _ -> None
+  in
+  match opt_string "type" with
+  | Some "boolean" ->
+      { base with Auth_login.default = List.assoc_opt "default" fields }
+  | Some ("number" | "integer" as kind) ->
+      {
+        base with
+        Auth_login.field_type = kind;
+        minimum = opt_float "minimum";
+        maximum = opt_float "maximum";
+        default = List.assoc_opt "default" fields;
+      }
+  | Some "array" ->
+      let items =
+        match List.assoc_opt "items" fields with
+        | Some (Json.Object items) -> items
+        | _ -> []
+      in
+      let options =
+        match List.assoc_opt "anyOf" items with
+        | Some (Json.Array choices) ->
+            List.filter_map
+              (function
+                | Json.Object choice -> (
+                    match
+                      ( string_field choice "const",
+                        string_field choice "title" )
+                    with
+                    | Some value, Some label -> Some (value, label)
+                    | _ -> None)
+                | _ -> None)
+              choices
+        | _ -> (
+            match List.assoc_opt "enum" items with
+            | Some (Json.Array values) ->
+                List.filter_map
+                  (function
+                    | Json.String value -> Some (value, value) | _ -> None)
+                  values
+            | _ -> [])
+      in
+      {
+        base with
+        Auth_login.field_type = "multiselect";
+        options;
+        custom = false;
+        min_items = opt_int "minItems";
+        max_items = opt_int "maxItems";
+        default = List.assoc_opt "default" fields;
+      }
+  | _ ->
+      let options =
+        match List.assoc_opt "oneOf" fields with
+        | Some (Json.Array choices) ->
+            List.filter_map
+              (function
+                | Json.Object choice -> (
+                    match
+                      ( string_field choice "const",
+                        string_field choice "title" )
+                    with
+                    | Some value, Some label -> Some (value, label)
+                    | _ -> None)
+                | _ -> None)
+              choices
+        | _ -> (
+            match List.assoc_opt "enum" fields with
+            | Some (Json.Array values) ->
+                let names =
+                  match List.assoc_opt "enumNames" fields with
+                  | Some (Json.Array names) ->
+                      List.map
+                        (function Json.String name -> Some name | _ -> None)
+                        names
+                  | _ -> []
+                in
+                List.mapi
+                  (fun index value ->
+                    match value with
+                    | Json.String value ->
+                        Some
+                          ( value,
+                            Option.value
+                              (Option.join (List.nth_opt names index))
+                              ~default:value )
+                    | _ -> None)
+                  values
+                |> List.filter_map Fun.id
+            | _ -> [])
+      in
+      {
+        base with
+        Auth_login.field_type = "string";
+        format = opt_string "format";
+        min_length = opt_int "minLength";
+        max_length = opt_int "maxLength";
+        default = List.assoc_opt "default" fields;
+        options;
+        custom = false;
+      }
+
+(* elicitation/create params -> ElicitResult JSON. URL mode asks an
+   external field; form mode maps requestedSchema properties in
+   order, an empty schema accepts with empty content unasked. *)
+let handle_elicitation ~server handler params =
+  let fields = match params with Json.Object fields -> fields | _ -> [] in
+  let message = Option.value ~default:"" (string_field fields "message") in
+  let title = server ^ " is requesting input" in
+  match string_field fields "mode" with
+  | Some "url" ->
+      let elicitation_id = string_field fields "elicitationId" in
+      let state =
+        handler.ask
+          {
+            id = Some (handler.new_form_id ());
+            session_id = global_elicitation_session_id;
+            title;
+            metadata =
+              Json.Object
+                ([
+                   ("kind", Json.String "mcp-elicitation");
+                   ("server", Json.String server);
+                 ]
+                @ (match elicitation_id with
+                   | Some id -> [ ("elicitationID", Json.String id) ]
+                   | None -> [])
+                @ [ ("message", Json.String message) ]);
+            fields =
+              [
+                Auth_login.form_field ~key:url_elicitation_field_key
+                  ?url:(string_field fields "url") "external";
+              ];
+          }
+      in
+      Json.Object
+        [
+          ( "action",
+            Json.String
+              (match state with Answered _ -> "accept" | Not_answered -> "cancel") );
+        ]
+  | _ ->
+      let schema =
+        match List.assoc_opt "requestedSchema" fields with
+        | Some (Json.Object schema) -> schema
+        | _ -> []
+      in
+      let properties =
+        match List.assoc_opt "properties" schema with
+        | Some (Json.Object properties) -> properties
+        | _ -> []
+      in
+      (match properties with
+      | [] ->
+          Json.Object
+            [ ("action", Json.String "accept"); ("content", Json.Object []) ]
+      | _ ->
+          let required =
+            match List.assoc_opt "required" schema with
+            | Some (Json.Array items) ->
+                List.filter_map
+                  (function Json.String name -> Some name | _ -> None)
+                  items
+            | _ -> []
+          in
+          let state =
+            handler.ask
+              {
+                id = None;
+                session_id = global_elicitation_session_id;
+                title;
+                metadata =
+                  Json.Object
+                    [
+                      ("kind", Json.String "mcp-elicitation");
+                      ("server", Json.String server);
+                      ("message", Json.String message);
+                    ];
+                fields =
+                  List.map
+                    (fun (key, property) ->
+                      to_elicitation_field key property
+                        (List.mem key required))
+                    properties;
+              }
+          in
+          (match state with
+          | Not_answered -> Json.Object [ ("action", Json.String "cancel") ]
+          | Answered answer ->
+              Json.Object
+                [ ("action", Json.String "accept"); ("content", Json.Object answer) ]))
+
 type client = {
   name : string;
   directory : string;
@@ -786,6 +1122,9 @@ type client = {
   mutable server_info : Json.t option;
   mutable capabilities : Json.t option;
   mutable closed : bool;
+  mutable elicitation : elicitation_handler option;
+  mutable on_prompts_changed : (unit -> unit) option;
+  mutable on_resources_changed : (unit -> unit) option;
 }
 
 let max_frame_bytes = 16 * 1024 * 1024
@@ -892,8 +1231,10 @@ let file_uri path =
   "file://" ^ path
 
 (* Answer server-initiated requests the way client.ts does:
-   roots/list returns the workspace directory; anything else is
-   method-not-found. Notifications are dropped. *)
+   roots/list returns the workspace directory, elicitation/create
+   goes to the elicitation handler, ping answers empty; anything
+   else is method-not-found. List-changed and elicitation-complete
+   notifications reach their callbacks; the rest are dropped. *)
 let handle_server_message client message =
   match message with
   | Json.Object fields -> (
@@ -927,6 +1268,52 @@ let handle_server_message client message =
                     ("id", id);
                     ("result", Json.Object []);
                   ]))
+      | Some id, Some (Json.String "elicitation/create") -> (
+          match client.elicitation with
+          | Some handler ->
+              let params =
+                Option.value ~default:(Json.Object [])
+                  (List.assoc_opt "params" fields)
+              in
+              let reply =
+                try
+                  Json.Object
+                    [
+                      ("jsonrpc", Json.String "2.0");
+                      ("id", id);
+                      ( "result",
+                        handle_elicitation ~server:client.name handler params );
+                    ]
+                with exn ->
+                  Json.Object
+                    [
+                      ("jsonrpc", Json.String "2.0");
+                      ("id", id);
+                      ( "error",
+                        Json.Object
+                          [
+                            ("code", Json.Number "-32603");
+                            ("message", Json.String (Printexc.to_string exn));
+                          ] );
+                    ]
+              in
+              ignore (send_json client reply)
+          | None ->
+              ignore
+                (send_json client
+                   (Json.Object
+                      [
+                        ("jsonrpc", Json.String "2.0");
+                        ("id", id);
+                        ( "error",
+                          Json.Object
+                            [
+                              ("code", Json.Number "-32601");
+                              ( "message",
+                                Json.String
+                                  "Method not found: elicitation/create" );
+                            ] );
+                      ])))
       | Some id, Some (Json.String method_name) ->
           ignore
             (send_json client
@@ -941,6 +1328,18 @@ let handle_server_message client message =
                           ("message", Json.String ("Method not found: " ^ method_name));
                         ] );
                   ]))
+      | None, Some (Json.String "notifications/elicitation/complete") -> (
+          match (client.elicitation, List.assoc_opt "params" fields) with
+          | Some handler, Some (Json.Object params) -> (
+              match string_field params "elicitationId" with
+              | Some elicitation_id ->
+                  handler.complete ~server:client.name ~elicitation_id
+              | None -> ())
+          | _ -> ())
+      | None, Some (Json.String "notifications/prompts/list_changed") ->
+          Option.iter (fun callback -> callback ()) client.on_prompts_changed
+      | None, Some (Json.String "notifications/resources/list_changed") ->
+          Option.iter (fun callback -> callback ()) client.on_resources_changed
       | _ -> ())
   | _ -> ()
 
@@ -1081,6 +1480,9 @@ let spawn ~directory ~name (local : local) =
               server_info = None;
               capabilities = None;
               closed = false;
+              elicitation = None;
+              on_prompts_changed = None;
+              on_resources_changed = None;
             }
       | exception Unix.Unix_error (error, _, _) ->
           List.iter
@@ -1136,15 +1538,22 @@ let server_title client =
       | _ -> None)
   | _ -> None
 
-let connect_local ?version ~directory ~name ~global_timeout (local : local) =
+let connect_local ?version ?elicitation ?on_prompts_changed
+    ?on_resources_changed ~directory ~name ~global_timeout (local : local) =
   if local.disabled = Some true then Error "disabled"
   else
     match spawn ~directory ~name local with
     | Error _ as error -> error
     | Ok client ->
+        client.elicitation <- elicitation;
+        client.on_prompts_changed <- on_prompts_changed;
+        client.on_resources_changed <- on_resources_changed;
         let timeout = resolve_timeout global_timeout local.timeout in
         let startup = Option.value ~default:default_startup_timeout timeout.startup in
-        (match initialize ?version ~timeout_ms:startup client with
+        (match
+           initialize ?version ~elicitation:(elicitation <> None)
+             ~timeout_ms:startup client
+         with
         | Ok () -> Ok client
         | Error message ->
             (try Unix.close client.stdin with _ -> ());
@@ -1406,3 +1815,223 @@ let execute_tool ~authorize ?session_id ~timeout_ms client ~tool ~input =
             in
             Error message
           else Ok result)
+
+(* ---------- prompts / resources catalog ---------- *)
+
+let decode_prompt ~server value =
+  match value with
+  | Json.Object fields -> (
+      match string_field fields "name" with
+      | Some name when name <> "" ->
+          Some
+            {
+              server;
+              name;
+              title = string_field fields "title";
+              description = string_field fields "description";
+              arguments =
+                (match List.assoc_opt "arguments" fields with
+                 | Some (Json.Array items) ->
+                     List.filter_map
+                       (function
+                         | Json.Object argument -> (
+                             match string_field argument "name" with
+                             | Some name ->
+                                 Some
+                                   {
+                                     name;
+                                     title = string_field argument "title";
+                                     description =
+                                       string_field argument "description";
+                                     required = bool_field argument "required";
+                                   }
+                             | None -> None)
+                         | _ -> None)
+                       items
+                 | _ -> []);
+              raw = value;
+            }
+      | _ -> None)
+  | _ -> None
+
+let decode_resource ~server value =
+  match value with
+  | Json.Object fields -> (
+      match (string_field fields "name", string_field fields "uri") with
+      | Some name, Some uri ->
+          Some
+            {
+              server;
+              name;
+              uri;
+              title = string_field fields "title";
+              description = string_field fields "description";
+              mime_type = string_field fields "mimeType";
+              raw = value;
+            }
+      | _ -> None)
+  | _ -> None
+
+let decode_resource_template ~server value =
+  match value with
+  | Json.Object fields -> (
+      match (string_field fields "name", string_field fields "uriTemplate") with
+      | Some name, Some uri_template ->
+          Some
+            {
+              server;
+              name;
+              uri_template;
+              title = string_field fields "title";
+              description = string_field fields "description";
+              mime_type = string_field fields "mimeType";
+              raw = value;
+            }
+      | _ -> None)
+  | _ -> None
+
+(* Cursor-paginated catalog list; unadvertised capability lists
+   empty without a request (client.ts advertised). *)
+let catalog_list ~capability ~method_name ~key ~decode ~timeout_ms client =
+  if not (advertised client capability) then Ok []
+  else
+    let rec page cursor acc =
+      let params =
+        match cursor with
+        | Some cursor -> Json.Object [ ("cursor", Json.String cursor) ]
+        | None -> Json.Object []
+      in
+      match request client ~timeout_ms method_name params with
+      | Error _ as error -> error
+      | Ok (Json.Object fields) ->
+          let items =
+            match List.assoc_opt key fields with
+            | Some (Json.Array items) ->
+                List.filter_map (decode ~server:client.name) items
+            | _ -> []
+          in
+          let acc = acc @ items in
+          (match string_field fields "nextCursor" with
+           | Some cursor when cursor <> "" -> page (Some cursor) acc
+           | _ -> Ok acc)
+      | Ok _ -> Ok acc
+    in
+    page None []
+
+let prompts_list ~timeout_ms client =
+  catalog_list ~capability:"prompts" ~method_name:"prompts/list"
+    ~key:"prompts" ~decode:decode_prompt ~timeout_ms client
+
+let resources_list ~timeout_ms client =
+  catalog_list ~capability:"resources" ~method_name:"resources/list"
+    ~key:"resources" ~decode:decode_resource ~timeout_ms client
+
+let resource_templates_list ~timeout_ms client =
+  catalog_list ~capability:"resources"
+    ~method_name:"resources/templates/list" ~key:"resourceTemplates"
+    ~decode:decode_resource_template ~timeout_ms client
+
+(* prompts/get; arguments default to {} (client.ts prompt). *)
+let prompt_get ~timeout_ms client ~name ~args =
+  let params =
+    Json.Object
+      [
+        ("name", Json.String name);
+        ( "arguments",
+          Json.Object
+            (List.map (fun (key, value) -> (key, Json.String value)) args) );
+      ]
+  in
+  match request client ~timeout_ms "prompts/get" params with
+  | Error _ as error -> error
+  | Ok (Json.Object fields as raw) ->
+      Ok
+        {
+          description = string_field fields "description";
+          messages =
+            (match List.assoc_opt "messages" fields with
+             | Some (Json.Array items) ->
+                 List.filter_map
+                   (function
+                     | Json.Object message -> (
+                         match
+                           ( string_field message "role",
+                             List.assoc_opt "content" message )
+                         with
+                         | Some role, Some content -> Some { role; content }
+                         | _ -> None)
+                     | _ -> None)
+                   items
+             | _ -> []);
+          raw;
+        }
+  | Ok raw -> Ok { description = None; messages = []; raw }
+
+let decode_resource_part value =
+  match value with
+  | Json.Object fields -> (
+      let meta =
+        match List.assoc_opt "_meta" fields with
+        | Some (Json.Object _ as meta) -> Some meta
+        | _ -> None
+      in
+      match string_field fields "uri" with
+      | None -> None
+      | Some uri -> (
+          match string_field fields "text" with
+          | Some text ->
+              Some
+                (Resource_text
+                   { uri; text; mime_type = string_field fields "mimeType"; meta })
+          | None -> (
+              match string_field fields "blob" with
+              | Some blob ->
+                  Some
+                    (Resource_blob
+                       {
+                         uri;
+                         blob;
+                         mime_type = string_field fields "mimeType";
+                         meta;
+                       })
+              | None -> None)))
+  | _ -> None
+
+(* resources/read; None when the server does not advertise
+   resources (client.ts readResource). *)
+let read_resource ~timeout_ms client ~uri =
+  if not (advertised client "resources") then Ok None
+  else
+    match
+      request client ~timeout_ms "resources/read"
+        (Json.Object [ ("uri", Json.String uri) ])
+    with
+    | Error _ as error -> error
+    | Ok (Json.Object fields) ->
+        Ok
+          (Some
+             {
+               server = client.name;
+               uri;
+               contents =
+                 (match List.assoc_opt "contents" fields with
+                  | Some (Json.Array items) ->
+                      List.filter_map decode_resource_part items
+                  | _ -> []);
+             })
+    | Ok _ -> Ok (Some { server = client.name; uri; contents = [] })
+
+(* plugin/command.ts promptMessageText: text, or an embedded text
+   resource; binary resources and media have no text to send. *)
+let prompt_message_text content =
+  match content with
+  | Json.Object fields -> (
+      match string_field fields "type" with
+      | Some "text" -> Option.value ~default:"" (string_field fields "text")
+      | Some "resource" -> (
+          match List.assoc_opt "resource" fields with
+          | Some (Json.Object resource) ->
+              Option.value ~default:"" (string_field resource "text")
+          | _ -> "")
+      | _ -> "")
+  | _ -> ""

@@ -38,9 +38,255 @@ let builtin_commands =
 let command_info name description =
   obj (("name", str name) :: opt_string "description" description)
 
-let commands (config : Config.t) =
-  let configured =
-    Option.value config.commands ~default:[]
+(* config/plugin/command.ts loadDirectory: {command,commands}/**/*.md
+   under each config directory, sorted, name is the relative path
+   minus the command(s)/ prefix and .md suffix; frontmatter decodes
+   as ConfigCommand.Info with template = trimmed body, invalid
+   files are skipped. Document commands and directory commands
+   interleave in entry order. *)
+type markdown_command = {
+  name : string;
+  description : string option;
+  template : string;
+  agent : string option;
+  model : string option;
+  subagent : bool option;
+  info : Json.t;
+}
+
+let join_legacy_variant fields =
+  match (List.assoc_opt "model" fields, List.assoc_opt "variant" fields) with
+  | Some (Json.String model), Some (Json.String variant)
+    when not (String.contains model '#')
+         && variant <> "" && not (String.contains variant '#') ->
+      List.map
+        (fun (key, value) ->
+          if key = "model" then (key, Json.String (model ^ "#" ^ variant))
+          else (key, value))
+        fields
+  | _ -> fields
+
+let decode_markdown_command ~name content =
+  match Instructions.parse_markdown content with
+  | None -> None
+  | Some (frontmatter, body) ->
+      let fields =
+        frontmatter.Instructions.fields
+        |> List.map (fun (key, value) -> (key, Instructions.yaml_to_json value))
+        |> join_legacy_variant
+      in
+      let string_opt key =
+        match List.assoc_opt key fields with
+        | None -> Ok None
+        | Some (Json.String text) -> Ok (Some text)
+        | Some _ -> Error ()
+      in
+      let bool_opt key =
+        match List.assoc_opt key fields with
+        | None -> Ok None
+        | Some (Json.Bool flag) -> Ok (Some flag)
+        | Some _ -> Error ()
+      in
+      (match
+         ( string_opt "description",
+           string_opt "agent",
+           string_opt "model",
+           bool_opt "subagent",
+           bool_opt "subtask" )
+       with
+      | Ok description, Ok agent, Ok model, Ok subagent, Ok subtask ->
+          let template = String.trim body in
+          let info =
+            obj
+              ((List.filter
+                  (fun (key, _) -> key <> "template")
+                  fields)
+              @ [ ("template", str template) ])
+          in
+          Some
+            {
+              name;
+              description;
+              template;
+              agent;
+              model;
+              subagent =
+                (match subagent with Some _ -> subagent | None -> subtask);
+              info;
+            }
+      | _ -> None)
+
+let scan_markdown_commands directory =
+  let rec walk dir relative acc =
+    let entries =
+      try Array.to_list (Sys.readdir dir) with Sys_error _ -> []
+    in
+    List.fold_left
+      (fun acc entry ->
+        let path = Filename.concat dir entry in
+        let relative = if relative = "" then entry else relative ^ "/" ^ entry in
+        let is_dir =
+          try (Unix.stat path).Unix.st_kind = Unix.S_DIR with _ -> false
+        in
+        if is_dir then walk path relative acc
+        else if Filename.check_suffix entry ".md" then (relative, path) :: acc
+        else acc)
+      acc entries
+  in
+  [ "command"; "commands" ]
+  |> List.concat_map (fun source ->
+         walk (Filename.concat directory source) source [])
+  |> List.sort (fun (_, a) (_, b) -> String.compare a b)
+  |> List.filter_map (fun (relative, path) ->
+         let content =
+           try
+             let channel = open_in_bin path in
+             let text = really_input_string channel (in_channel_length channel) in
+             close_in channel;
+             Some text
+           with Sys_error _ -> None
+         in
+         Option.bind content (fun content ->
+             let name =
+               relative
+               |> (fun text ->
+                    match String.index_opt text '/' with
+                    | Some index ->
+                        String.sub text (index + 1)
+                          (String.length text - index - 1)
+                    | None -> text)
+               |> fun text ->
+               if Filename.check_suffix text ".md" then
+                 String.sub text 0 (String.length text - 3)
+               else text
+             in
+             decode_markdown_command ~name content))
+
+(* config/plugin/command.ts evaluateTemplate: $ARGUMENTS and $n
+   placeholders (the last placeholder takes the remaining
+   arguments), bare input appended when the template has no
+   placeholder, !`command` shell interpolation through the
+   injected runner. *)
+let evaluate_template ~run_shell template input =
+  let args = Mcp_wiring.parse_arguments input in
+  let length = String.length template in
+  let placeholder_at index =
+    if index + 1 < length && template.[index] = '$' then
+      if
+        index + 10 <= length
+        && String.sub template (index + 1) 9 = "ARGUMENTS"
+      then Some (`Arguments, index + 10)
+      else if template.[index + 1] >= '1' && template.[index + 1] <= '9' then
+        let rec digits j =
+          if j < length && template.[j] >= '0' && template.[j] <= '9' then
+            digits (j + 1)
+          else j
+        in
+        let stop = digits (index + 1) in
+        Some
+          ( `Position
+              (int_of_string (String.sub template (index + 1) (stop - index - 1))),
+            stop )
+      else None
+    else None
+  in
+  let positions = ref [] in
+  let rec collect index =
+    if index < length then
+      match placeholder_at index with
+      | Some (`Position position, stop) ->
+          positions := position :: !positions;
+          collect stop
+      | Some (`Arguments, stop) -> collect stop
+      | None -> collect (index + 1)
+  in
+  collect 0;
+  let last = List.fold_left max 0 !positions in
+  let has_arguments =
+    let rec find index =
+      index + 10 <= length
+      && (String.sub template index 10 = "$ARGUMENTS" || find (index + 1))
+    in
+    find 0
+  in
+  let buffer = Buffer.create length in
+  let rec substitute index =
+    if index < length then
+      match placeholder_at index with
+      | Some (`Arguments, stop) ->
+          Buffer.add_string buffer input;
+          substitute stop
+      | Some (`Position position, stop) ->
+          let arg_index = position - 1 in
+          if arg_index < List.length args then
+            Buffer.add_string buffer
+              (if position = last then
+                 args
+                 |> List.filteri (fun i _ -> i >= arg_index)
+                 |> String.concat " "
+               else List.nth args arg_index);
+          substitute stop
+      | None ->
+          Buffer.add_char buffer template.[index];
+          substitute (index + 1)
+  in
+  substitute 0;
+  let with_arguments = Buffer.contents buffer in
+  let text =
+    if !positions = [] && not has_arguments && String.trim input <> "" then
+      String.trim (with_arguments ^ "\n\n" ^ input)
+    else String.trim with_arguments
+  in
+  (* shellRegex !`([^`]+)` *)
+  let rec shell_matches index acc =
+    if index + 2 < String.length text && text.[index] = '!'
+       && text.[index + 1] = '`'
+    then
+      match String.index_from_opt text (index + 2) '`' with
+      | Some stop when stop > index + 2 ->
+          shell_matches (stop + 1)
+            ((index, stop, String.sub text (index + 2) (stop - index - 2))
+             :: acc)
+      | _ -> shell_matches (index + 1) acc
+    else if index < String.length text then shell_matches (index + 1) acc
+    else List.rev acc
+  in
+  match shell_matches 0 [] with
+  | [] -> Ok text
+  | matches ->
+      let rec run_all acc = function
+        | [] -> Ok (List.rev acc)
+        | (_, _, source) :: rest -> (
+            match run_shell source with
+            | Ok output -> run_all (output :: acc) rest
+            | Error message ->
+                Error
+                  (Printf.sprintf "Shell interpolation failed for %s: %s"
+                     (Json.to_string (Json.String source))
+                     message))
+      in
+      (match run_all [] matches with
+       | Error _ as error -> error
+       | Ok outputs ->
+           let buffer = Buffer.create (String.length text) in
+           let cursor = ref 0 in
+           List.iter2
+             (fun (start, stop, _) output ->
+               Buffer.add_substring buffer text !cursor (start - !cursor);
+               Buffer.add_string buffer output;
+               cursor := stop + 1)
+             matches outputs;
+           Buffer.add_substring buffer text !cursor
+             (String.length text - !cursor);
+           Ok (Buffer.contents buffer))
+
+(* command.list order: builtins and MCP prompt commands from
+   plugin/command.ts, then config documents and markdown
+   directories in entry order (config/plugin/command.ts).
+   Editor.add replaces by name, keeping first insertion order. *)
+let commands_with ~entries ~mcp_prompts (config : Config.t) =
+  let configured_of info =
+    Option.value info.Config.commands ~default:[]
     |> List.map (fun (name, info) ->
            let description =
              match Json.find "description" info with
@@ -49,7 +295,24 @@ let commands (config : Config.t) =
            in
            (name, description))
   in
-  (* Editor.add replaces by name, keeping first insertion order. *)
+  let from_entries =
+    List.concat_map
+      (function
+        | Config_load.Document { info; _ } -> configured_of info
+        | Config_load.Directory directory ->
+            scan_markdown_commands directory
+            |> List.map (fun command -> (command.name, command.description)))
+      entries
+  in
+  (* The merged config carries the documents' commands; entry order
+     then decides markdown vs document precedence. *)
+  let configured = configured_of config @ from_entries in
+  let mcp_commands =
+    List.map
+      (fun (prompt : Mcp.prompt) ->
+        (Mcp_wiring.prompt_command_name prompt, prompt.description))
+      mcp_prompts
+  in
   let merged =
     List.fold_left
       (fun acc (name, description) ->
@@ -59,9 +322,12 @@ let commands (config : Config.t) =
               if key = name then (key, description) else (key, value))
             acc
         else acc @ [ (name, description) ])
-      builtin_commands configured
+      (builtin_commands @ mcp_commands)
+      configured
   in
   List.map (fun (name, description) -> command_info name description) merged
+
+let commands config = commands_with ~entries:[] ~mcp_prompts:[] config
 
 (* --- reference.list (Reference.Info; config/plugin/reference.ts) --- *)
 
@@ -694,8 +960,9 @@ type input = {
   ptys : Json.t list;
 }
 
-let seed state input =
-  Server_gap.seed state "command" (commands input.config);
+let seed_with_mcp_prompts state input mcp_prompts =
+  Server_gap.seed state "command"
+    (commands_with ~entries:input.entries ~mcp_prompts input.config);
   Server_gap.seed state "reference"
     (references ~directory:input.directory ~home:input.home
        ~repos:input.repos input.entries);
@@ -713,6 +980,8 @@ let seed state input =
   Server_gap.set_policies state (policies input.entries);
   Server_gap.set_flags state
     (flag_ui_json (resolve_flags ~channel:input.channel input.entries))
+
+let seed state input = seed_with_mcp_prompts state input []
 
 (* config.get: Config.Entry array (schema/config.ts Document /
    Directory), info carrying policies and experimental verbatim. *)
