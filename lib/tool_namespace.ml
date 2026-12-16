@@ -690,3 +690,71 @@ let validate ~session_id definition input =
 let unavailable definition =
   Printf.sprintf "Unable to run %s: no host service is available in this session."
     (qualified_path definition)
+
+(* opencode.models output assembly: page grouped by provider in
+   first-appearance order (own provider first from the sort),
+   entries carry variants/cost/status. *)
+let models_output_json ~own ~query ~provider ~all ~limit ~offset entries =
+  let page, total, next =
+    models_search ~own ~query ~provider ~all ~limit ~offset
+      (List.map (fun (entry, _, _, _) -> entry) entries)
+  in
+  let lookup entry =
+    List.find
+      (fun (candidate, _, _, _) ->
+        candidate.provider_id = entry.provider_id && candidate.id = entry.id)
+      entries
+  in
+  let provider_ids =
+    List.fold_left
+      (fun acc entry ->
+        if List.mem entry.provider_id acc then acc
+        else acc @ [ entry.provider_id ])
+      [] page
+  in
+  Message.Object
+    [
+      ( "providers",
+        Message.Array
+          (List.map
+             (fun provider_id ->
+               let models =
+                 List.filter
+                   (fun entry -> entry.provider_id = provider_id)
+                   page
+               in
+               Message.Object
+                 [
+                   ("id", Message.String provider_id);
+                   ( "name",
+                     Message.String
+                       (match models with
+                       | entry :: _ -> entry.provider_name
+                       | [] -> provider_id) );
+                   ( "models",
+                     Message.Array
+                       (List.map
+                          (fun entry ->
+                            let _, variants, cost, status = lookup entry in
+                            Message.Object
+                              [
+                                ( "id",
+                                  Message.String
+                                    (entry.provider_id ^ "/" ^ entry.id) );
+                                ("name", Message.String entry.name);
+                                ("released", Message.Int entry.released);
+                                ( "variants",
+                                  Message.Array
+                                    (List.map
+                                       (fun variant -> Message.String variant)
+                                       variants) );
+                                ("cost", cost);
+                                ("status", Message.String status);
+                              ])
+                          models) );
+                 ])
+             provider_ids) );
+      ("total", Message.Int total);
+      ( "next",
+        match next with Some next -> Message.Int next | None -> Message.Null );
+    ]

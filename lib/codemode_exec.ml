@@ -3968,7 +3968,8 @@ let input_schema ?(mode = Codemode.plain_mode) () =
    (name -> schema) generate the exact signatures and searchable
    parameter names. Patch is freeform, as in the original. *)
 let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
-    ?(output_schemas = []) ?(gates = Tool_namespace.all_gates) () =
+    ?(output_schemas = []) ?(gates = Tool_namespace.all_gates)
+    ?artifact_description () =
   List.filter
     (fun (d : Tool_loop.definition) ->
       (match d.codemode with
@@ -3982,13 +3983,21 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
     Tool_loop.registry
   |> List.map
     (fun (d : Tool_loop.definition) ->
-      entry ~path:(Tool_loop.qualified_path d) ~description:d.description
+      entry ~path:(Tool_loop.qualified_path d)
+        ~description:
+          (if d.name = "opencode_artifact_create" then
+             Option.value artifact_description ~default:d.description
+           else d.description)
         ~namespace_description:
           (match d.namespace with
           | Some namespace ->
               List.filter_map
                 (fun (name, description) ->
-                  if name = namespace then Some description else None)
+                  if
+                    name = namespace
+                    || String.starts_with ~prefix:(name ^ ".") namespace
+                  then Some description
+                  else None)
                 Tool_namespace.namespace_descriptions
           | None -> [])
         ~freeform:(d.name = "patch")

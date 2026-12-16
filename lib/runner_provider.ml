@@ -733,7 +733,8 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?structured_schema ?(execute_denied = false) ?(todo_enabled = false)
     ?(websearch = false) ?(env_secrets = false) ?(subagent_join = false)
     ?subagent_description ?model ?(delegate = true) ?(hidden = [])
-    ?(denied_actions = []) ?(gates = Tool_namespace.all_gates) () =
+    ?(denied_actions = []) ?(gates = Tool_namespace.all_gates)
+    ?artifact_description () =
   let policy_hidden =
     Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
   in
@@ -767,7 +768,9 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
            (* subagent description is wait/join-shaped and the
               session context hook appends available subagents. *)
            let description =
-             if definition.name = "subagent" then
+             if definition.name = "opencode_artifact_create" then
+               artifact_description
+             else if definition.name = "subagent" then
                Some
                  (Option.value subagent_description
                     ~default:

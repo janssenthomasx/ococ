@@ -2010,6 +2010,17 @@ let empty_model_ref : Message.model_ref =
 let codemode_hosts : (string, Codemode_exec.host) Hashtbl.t =
   Hashtbl.create 8
 
+(* worktree_wiring lives with the run command below; the namespace
+   tool handler reaches it through this hook, filled at module
+   load before any command runs. *)
+let worktree_wiring_hook :
+    (context -> directory:string -> Worktree_wire.wiring * Worktree.project)
+    option
+    ref =
+  ref None
+
+let namespace_mcp_registry : Mcp_wiring.t option ref = ref None
+
 (* Compaction wiring hooks (runner/llm.ts advanceToStep boundary +
    runStep auto/overflow), filled where compaction_executor is
    defined below. Boundary consumes a manual compaction control;
@@ -3197,6 +3208,144 @@ let env_secret_handler_of ctx ~session =
       ~list:(fun () -> env_secret_summaries ctx)
       ~ask input
 
+
+(* ---------- namespace tools wiring (opencode.*/machine/
+   automation) ----------
+
+   Gates from the flag registry + config automations (plugin
+   registration conditions); services are the location's session
+   store/deep state, worktree wiring, catalog, server-gap
+   artifact/automation/machine state and the MCP wiring. *)
+
+let namespace_gates ctx =
+  Tool_namespace_wire.gates_of ~machines:(flag_of ctx "machines")
+    ~automations:(Option.value ctx.config.Config.automations ~default:true)
+    ~artifacts:(flag_of ctx "artifacts")
+    ~session_search:(flag_of ctx "sqlite_fts")
+
+let namespace_handler_of ctx ~session ~run_child =
+  let env : Tool_namespace_wire.env =
+    {
+      session_id = session.Session.id;
+      store = ctx.store;
+      deep = ctx.deep;
+      agents = ctx.agents;
+      catalog = ctx.catalog;
+      project_id = session.Session.projectID;
+      directory = Sys.getcwd ();
+      home = (Global_paths.current ()).home;
+      gates = namespace_gates ctx;
+      persist = persist_session ctx;
+      deliver_prompt =
+        (fun ~session_id ~text ~delivery ~origin ->
+          (match Session_store.get ctx.store session_id with
+          | Some target ->
+              ignore
+                (Session.add_message target
+                   (Message.user
+                      ~metadata:
+                        [
+                          ( "sessionOrigin",
+                            Message.Object
+                              [ ("sessionID", Message.String origin) ] );
+                        ]
+                      text));
+              persist_session ctx target
+          | None -> ());
+          ignore
+            (Session_deep.admit ctx.deep ~session_id
+               ~id:("msg_" ^ Message.Identifier.ascending ()) ~kind:"user"
+               ~payload:
+                 (Json.Object
+                    [
+                      ("text", Json.String text);
+                      ( "metadata",
+                        Json.Object
+                          [
+                            ( "sessionOrigin",
+                              Json.Object
+                                [ ("sessionID", Json.String origin) ] );
+                          ] );
+                    ])
+               ~delivery ~admitted_after:0);
+          if
+            delivery = "steer"
+            && not (Session_deep.is_active ctx.deep session_id)
+          then
+            match Session_store.get ctx.store session_id with
+            | Some target ->
+                ignore
+                  (Thread.create
+                     (fun () -> ignore (run_child target))
+                     ())
+            | None -> ());
+      interrupt_session =
+        (fun session_id ->
+          List.iter
+            (fun (job : Codemode_exec.job_snapshot) ->
+              if job.status = "running" then
+                ignore (Codemode_exec.cancel_job job.id))
+            (Codemode_exec.job_snapshots session_id);
+          with_subagent_jobs (fun () ->
+              match Hashtbl.find_opt subagent_jobs session_id with
+              | Some job when job.status = "running" ->
+                  job.status <- "cancelled";
+                  job.completed_ms <-
+                    Some (int_of_float (Unix.gettimeofday () *. 1000.))
+              | _ -> ());
+          Session_deep.mark_active ctx.deep session_id false);
+      worktree =
+        (fun () ->
+          match !worktree_wiring_hook with
+          | Some wiring ->
+              let wiring, project =
+                wiring ctx ~directory:(Sys.getcwd ())
+              in
+              (wiring.Worktree_wire.service, project)
+          | None ->
+              let service =
+                {
+                  Worktree.store = Worktree.store_create ();
+                  local = true;
+                  load_settings =
+                    (fun _ ->
+                      Error
+                        (Worktree.Operation
+                           {
+                             message = "Worktrees require a local environment";
+                             force_required = None;
+                           }));
+                  on_updated = (fun _ -> ());
+                }
+              in
+              ( service,
+                {
+                  Worktree.id = session.Session.projectID;
+                  worktree = Sys.getcwd ();
+                  start_command = None;
+                } ));
+      server_state = Server_gap.default_state;
+      mcp =
+        (fun () ->
+          match !namespace_mcp_registry with
+          | Some registry -> registry
+          | None ->
+              let registry =
+                Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
+                  ~credentials:ctx.credentials
+                  ?identity_service:(identity_service_of ctx)
+                  ~identities:
+                    (Identity_wire.configured
+                       (Cli_wire.entries_configs ctx.config_entries))
+                  ctx.config
+              in
+              ignore (Mcp_wiring.connect_all registry);
+              namespace_mcp_registry := Some registry;
+              registry);
+    }
+  in
+  Tool_namespace_wire.handler env
+
 (* ---------- assembled hooks ---------- *)
 
 let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
@@ -3221,6 +3370,8 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
              Tool_hooks.Env_secret.create_redactor
                (env_secret_resolved ctx) !env_secret_retired)
        else None);
+    namespace_handler =
+      Some (namespace_handler_of ctx ~session ~run_child);
   }
 
 
@@ -3394,7 +3545,8 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         ?skill_resolve:hooks.skill_resolve ?wait_handler:hooks.wait_handler
         ?cancel_handler:hooks.cancel_handler
         ?env_secret_handler:hooks.env_secret_handler
-        ?shell_env:hooks.shell_env ?redactor:hooks.redactor ()
+        ?shell_env:hooks.shell_env ?redactor:hooks.redactor
+        ?namespace_handler:hooks.namespace_handler ()
     in
     let handler =
       Codemode_exec.registry_handler
@@ -3404,7 +3556,13 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         context
     in
     let host =
-      Codemode_exec.spawn ~entries:(Codemode_exec.registry_entries ~mode ())
+      Codemode_exec.spawn
+        ~entries:
+          (Codemode_exec.registry_entries ~mode
+             ~gates:(namespace_gates ctx)
+             ~artifact_description:
+               (Tool_namespace_wire.artifact_create_description ())
+             ())
         ~handler ()
     in
     Hashtbl.replace codemode_hosts session.id host;
@@ -3480,6 +3638,9 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
              (fun (output : Codemode_exec.output_schema) -> output.json)
              (Codemode_agents_wire.expected_output session)
          else None)
+      ~gates:(namespace_gates ctx)
+      ~artifact_description:
+        (Tool_namespace_wire.artifact_create_description ())
       ~execute_denied:
         (Permission.is_action_denied
            (Permission.from_rules [ agent.Agent.permissions ])
@@ -3943,6 +4104,8 @@ let worktree_wiring ctx ~directory =
   in
   Worktree_wire.seed_root wiring project;
   (wiring, project)
+
+let () = worktree_wiring_hook := Some worktree_wiring
 
 let run_command args =
   if has_help args then begin

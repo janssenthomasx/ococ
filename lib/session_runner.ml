@@ -116,6 +116,13 @@ type tool_hooks = {
     option;
   shell_env : (unit -> (string * string) list) option;
   redactor : (unit -> Tool_hooks.Env_secret.redactor) option;
+  namespace_handler :
+    (string ->
+    Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
 }
 
 let no_tool_hooks =
@@ -129,6 +136,7 @@ let no_tool_hooks =
     env_secret_handler = None;
     shell_env = None;
     redactor = None;
+    namespace_handler = None;
   }
 
 type t = {
@@ -660,6 +668,7 @@ let drain runner ~session_id ?(reach_queue = true) () =
                             ?env_secret_handler:hooks.env_secret_handler
                             ?shell_env:hooks.shell_env
                             ?redactor:hooks.redactor
+                            ?namespace_handler:hooks.namespace_handler
                             ?ends_turn_tool:
                               (Option.map
                                  (fun _ -> "structured_output")
