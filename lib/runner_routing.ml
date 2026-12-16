@@ -1,0 +1,1252 @@
+(* Runner protocol routing extension: the packages Runner_provider
+   does not route (OpenAI Responses, Gemini generate-content, Amazon
+   Bedrock Converse, Google Vertex Gemini/Messages/Responses) wired
+   into the session runner with the same model selection, settings
+   merge, session headers, timeouts and error mapping, aligned with
+   opencode packages/ai/src/providers/{openai/responses,
+   openai-compatible/responses,google,amazon-bedrock,google-vertex}
+   and packages/core/src/model-resolver.ts. Chat Completions and
+   Anthropic Messages packages keep delegating to Runner_provider
+   unchanged; unknown packages keep its unsupported-package wording.
+
+   Auth follows each provider: Responses bearer, Gemini
+   x-goog-api-key, Bedrock bearer-or-SigV4 (settings/env/shared
+   credentials file), Vertex express api key or OAuth bearer.
+   Application-default-credentials token minting and the AWS default
+   chain beyond env/shared-credentials are not implemented; those
+   paths fail as provider.auth instead of sending unauthenticated
+   requests. *)
+
+module RP = Runner_provider
+module Vertex = Provider_bedrock.Vertex
+
+type route =
+  | Openai_responses
+  | Gemini
+  | Bedrock_converse
+  | Vertex_gemini
+  | Vertex_messages
+  | Vertex_responses
+
+let route_to_string = function
+  | Openai_responses -> Provider_responses.adapter
+  | Gemini -> Provider_gemini.adapter
+  | Bedrock_converse -> Provider_bedrock.adapter
+  | Vertex_gemini -> "google-vertex/gemini"
+  | Vertex_messages -> "google-vertex/messages"
+  | Vertex_responses -> "google-vertex/responses"
+
+let route_of_package package =
+  let package = RP.normalize_package package in
+  let responses =
+    [
+      "@opencode/ai/providers/openai/responses";
+      "@opencode/ai/providers/openai-compatible/responses";
+      "@opencode/ai/providers/openai-compatible-responses";
+      "@opencode/ai/providers/azure/responses";
+      "@opencode/ai/providers/xai/responses";
+      "aisdk:@ai-sdk/openai";
+      "@ai-sdk/openai";
+    ]
+  in
+  let gemini =
+    [
+      "@opencode/ai/providers/google";
+      "@opencode/ai/providers/google/gemini";
+      "aisdk:@ai-sdk/google";
+      "@ai-sdk/google";
+    ]
+  in
+  let bedrock =
+    [
+      "@opencode/ai/providers/amazon-bedrock";
+      "@opencode/ai/providers/amazon-bedrock/converse";
+      "aisdk:@ai-sdk/amazon-bedrock";
+      "@ai-sdk/amazon-bedrock";
+    ]
+  in
+  let vertex_gemini =
+    [
+      "@opencode/ai/providers/google-vertex";
+      "@opencode/ai/providers/google-vertex/gemini";
+      "aisdk:@ai-sdk/google-vertex";
+      "@ai-sdk/google-vertex";
+    ]
+  in
+  let vertex_messages =
+    [
+      "@opencode/ai/providers/google-vertex/messages";
+      "@opencode/ai/providers/google-vertex-messages";
+      "aisdk:@ai-sdk/google-vertex/anthropic";
+      "@ai-sdk/google-vertex/anthropic";
+    ]
+  in
+  let vertex_responses =
+    [ "@opencode/ai/providers/google-vertex/responses" ]
+  in
+  if List.mem package responses then Some Openai_responses
+  else if List.mem package gemini then Some Gemini
+  else if List.mem package bedrock then Some Bedrock_converse
+  else if List.mem package vertex_gemini then Some Vertex_gemini
+  else if List.mem package vertex_messages then Some Vertex_messages
+  else if List.mem package vertex_responses then Some Vertex_responses
+  else None
+
+(* ---------- errors ---------- *)
+
+let error_of_provider (e : Provider_openai.error) =
+  RP.make_provider_error ?code:e.code
+    ~retryable:
+      (Provider_transport.retryable_of ~problem:e.problem ~status:e.status
+         ~headers:[] ~message:e.message ~code:e.code)
+    ~type_:e.problem ~message:e.message ?status:e.status ()
+
+let auth_error message =
+  RP.make_provider_error ~type_:"provider.auth" ~message ()
+
+let incomplete_stream () =
+  error_of_provider
+    {
+      Provider_openai.message = "The stream ended without a finish event.";
+      problem = "incomplete-stream";
+      status = None;
+      code = None;
+    }
+
+(* ---------- resolved ---------- *)
+
+type resolved = {
+  snapshot : Models_catalog.snapshot;
+  model : Models_catalog.model_info;
+  variant : Models_catalog.variant option;
+  package : string;
+  route : route;
+  base_url : string;
+  url : string;
+  auth : Provider_transport.auth;
+  auth_source : RP.auth_source;
+  credential_id : string option;
+  settings : Json.t option;
+  headers : (string * string) list;
+  body_overlay : Json.t option;
+  timeouts : Provider_transport.timeouts;
+  bedrock_auth : Provider_bedrock.auth_plan option;
+  vertex_auth : Vertex.auth_plan option;
+}
+
+type prepared =
+  | Legacy of RP.resolved * Provider_transport.request
+  | Extended of resolved * Provider_transport.request
+
+let env_assoc config names =
+  List.filter_map
+    (fun name ->
+      match config.RP.getenv name with
+      | Some value when value <> "" -> Some (name, value)
+      | _ -> None)
+    names
+
+let setting_string settings names =
+  match List.find_map (fun name -> RP.json_string_field name settings) names with
+  | Some value when value <> "" -> Some value
+  | _ -> None
+
+(* Stored credential, then environment, then settings secrets, in the
+   same precedence Runner_provider.resolve_auth uses. Returns the
+   secret plus whether it arrived as a bearer-style token. *)
+let resolve_secret config snapshot (model : Models_catalog.model_info) settings
+    ~env_names =
+  let provider = snapshot.Models_catalog.provider in
+  let credential =
+    Credential.active_entry config.RP.credentials (RP.integration_id snapshot)
+  in
+  match credential with
+  | Some entry -> (
+      match entry.value with
+      | Credential.Key { key; _ } when key <> "" ->
+          Ok (Some (key, `Api_key), RP.Stored_credential entry.id, Some entry.id)
+      | Credential.OAuth { access; _ } when access <> "" ->
+          Ok
+            ( Some (access, `Bearer),
+              RP.Stored_credential entry.id,
+              Some entry.id )
+      | Credential.External _
+        when provider.activation = Models_catalog.Enabled ->
+          Ok (None, RP.Keyless, Some entry.id)
+      | _ -> Error (auth_error "Authorization failed"))
+  | None -> (
+      match Provider_env.lookup ~getenv:config.RP.getenv env_names with
+      | Some (name, secret) ->
+          Ok (Some (secret, `Api_key), RP.Environment name, None)
+      | None -> (
+          let configured =
+            match
+              setting_string settings [ "apiKey"; "gatewayApiKey" ]
+            with
+            | Some secret -> Some (secret, `Api_key)
+            | None ->
+                Option.map
+                  (fun secret -> (secret, `Bearer))
+                  (setting_string settings [ "authToken"; "accessToken" ])
+          in
+          match configured with
+          | Some secret -> Ok (Some secret, RP.Configured_settings, None)
+          | None ->
+              if provider.activation = Models_catalog.Enabled then
+                Ok (None, RP.Keyless, None)
+              else
+                Error
+                  (RP.model_unavailable provider.id model.id)))
+
+let trim_trailing_slashes = RP.trim_trailing_slashes
+
+let join_path base path =
+  let base = trim_trailing_slashes (String.trim base) in
+  if RP.ends_with path base then base else base ^ path
+
+(* ---------- Bedrock credentials ---------- *)
+
+let bedrock_env_names =
+  [
+    "AWS_BEARER_TOKEN_BEDROCK";
+    "AWS_ACCESS_KEY_ID";
+    "AWS_SECRET_ACCESS_KEY";
+    "AWS_SESSION_TOKEN";
+    "AWS_REGION";
+    "AWS_DEFAULT_REGION";
+    "AWS_PROFILE";
+  ]
+
+let shared_credentials config profile =
+  let path =
+    match config.RP.getenv "AWS_SHARED_CREDENTIALS_FILE" with
+    | Some path when path <> "" -> path
+    | _ ->
+        Filename.concat
+          (Option.value (config.RP.getenv "HOME") ~default:"")
+          ".aws/credentials"
+  in
+  if not (Sys.file_exists path) then None
+  else
+    let ic = open_in path in
+    let section = ref "" in
+    let values = ref [] in
+    (try
+       while true do
+         let line = String.trim (input_line ic) in
+         if String.length line >= 2 && line.[0] = '[' then
+           section :=
+             String.trim
+               (String.sub line 1
+                  (max 0 (String.length line - 2)))
+         else if !section = profile then
+           match String.index_opt line '=' with
+           | Some i ->
+               values :=
+                 ( String.trim (String.sub line 0 i),
+                   String.trim
+                     (String.sub line (i + 1) (String.length line - i - 1)) )
+                 :: !values
+           | None -> ()
+       done
+     with End_of_file -> ());
+    close_in ic;
+    match
+      ( List.assoc_opt "aws_access_key_id" !values,
+        List.assoc_opt "aws_secret_access_key" !values )
+    with
+    | Some access_key_id, Some secret_access_key ->
+        Some
+          {
+            Provider_bedrock.region = "";
+            access_key_id;
+            secret_access_key;
+            session_token = List.assoc_opt "aws_session_token" !values;
+          }
+    | _ -> None
+
+let bedrock_credentials config settings =
+  let from_settings =
+    match RP.json_field "credentials" settings with
+    | Some (Json.Object _ as json) -> (
+        let field name = RP.json_string_field name (Some json) in
+        match (field "accessKeyId", field "secretAccessKey") with
+        | Some access_key_id, Some secret_access_key ->
+            Some
+              {
+                Provider_bedrock.region =
+                  Option.value (field "region") ~default:"";
+                access_key_id;
+                secret_access_key;
+                session_token = field "sessionToken";
+              }
+        | _ -> None)
+    | _ -> None
+  in
+  match from_settings with
+  | Some _ as credentials -> credentials
+  | None -> (
+      match
+        ( config.RP.getenv "AWS_ACCESS_KEY_ID",
+          config.RP.getenv "AWS_SECRET_ACCESS_KEY" )
+      with
+      | Some access_key_id, Some secret_access_key
+        when access_key_id <> "" && secret_access_key <> "" ->
+          Some
+            {
+              Provider_bedrock.region = "";
+              access_key_id;
+              secret_access_key;
+              session_token = config.RP.getenv "AWS_SESSION_TOKEN";
+            }
+      | _ -> None)
+
+(* ---------- resolve ---------- *)
+
+(* Model selection: Runner_provider availability only counts stored
+   credentials, environment keys and settings.apiKey. Bedrock SigV4
+   credentials/profile and Vertex project/accessToken also make the
+   provider usable in the original, so an explicit extended-route
+   model with those present selects from the raw catalog. *)
+let select_model config (request : Session_runner.request) =
+  match RP.select_model config request with
+  | Ok _ as ok -> ok
+  | Error _ as error ->
+      if request.model.providerID = "" || request.model.id = "" then error
+      else
+        match
+          RP.find_available config.RP.catalog request.model.providerID
+            request.model.id
+        with
+        | None -> error
+        | Some (snapshot, model) -> (
+            match RP.package_of snapshot model with
+            | Some package when route_of_package package <> None ->
+                let settings =
+                  RP.merge_json_options
+                    [ snapshot.provider.settings; model.settings ]
+                in
+                let has_settings =
+                  List.exists
+                    (fun name -> RP.json_string_field name settings <> None)
+                    [ "apiKey"; "accessToken"; "authToken"; "project"; "profile" ]
+                  || RP.json_field "credentials" settings <> None
+                in
+                let has_env =
+                  List.exists
+                    (fun name ->
+                      match config.RP.getenv name with
+                      | Some value -> value <> ""
+                      | None -> false)
+                    (bedrock_env_names
+                    @ [
+                        "GOOGLE_VERTEX_PROJECT";
+                        "GOOGLE_CLOUD_PROJECT";
+                        "GOOGLE_VERTEX_API_KEY";
+                        "GOOGLE_GENERATIVE_AI_API_KEY";
+                        "GEMINI_API_KEY";
+                        "GOOGLE_API_KEY";
+                      ])
+                in
+                let has_credential =
+                  Credential.list config.RP.credentials
+                    (RP.integration_id snapshot)
+                  <> []
+                in
+                if has_settings || has_env || has_credential then
+                  Ok (snapshot, model, request.model.variant)
+                else error
+            | _ -> error)
+
+
+let resolve config (request : Session_runner.request) =
+  match select_model config request with
+  | Error _ as error -> error
+  | Ok (snapshot, model, variant_id) -> (
+      match RP.resolve_variant model variant_id with
+      | Error _ as error -> error
+      | Ok variant -> (
+          match RP.package_of snapshot model with
+          | None ->
+              Error
+                (RP.no_route
+                   (Printf.sprintf "Unsupported package for %s/%s: %s"
+                      model.provider_id model.id "unknown"))
+          | Some package -> (
+              match route_of_package package with
+              | None ->
+                  Error
+                    (RP.no_route
+                       (Printf.sprintf "Unsupported package for %s/%s: %s"
+                          model.provider_id model.id package))
+              | Some route ->
+                  let settings =
+                    RP.merge_json_options
+                      [
+                        snapshot.provider.settings;
+                        model.settings;
+                        Option.bind variant (fun v -> v.settings);
+                        Some request.agent.request.settings;
+                      ]
+                  in
+                  let headers =
+                    RP.merge_header_options
+                      [
+                        snapshot.provider.headers;
+                        model.headers;
+                        Option.bind variant (fun v -> v.headers);
+                        Some request.agent.request.headers;
+                      ]
+                  in
+                  let body_overlay =
+                    RP.merge_json_options
+                      [
+                        snapshot.provider.body;
+                        model.body;
+                        Option.bind variant (fun v -> v.body);
+                        Some request.agent.request.body;
+                      ]
+                  in
+                  let configured_base = RP.json_string_field "baseURL" settings in
+                  let substitute base_url =
+                    RP.substitute_variables config
+                      ~provider_id:model.provider_id ~model_id:model.id
+                      settings base_url
+                  in
+                  let base_required () =
+                    Error
+                      (RP.no_route
+                         (Printf.sprintf
+                            "Cannot initialize %s/%s: baseURL is required"
+                            model.provider_id model.id))
+                  in
+                  let finish ~base_url ~url ~auth ~auth_source ~credential_id
+                      ?bedrock_auth ?vertex_auth () =
+                    Ok
+                      {
+                        snapshot;
+                        model;
+                        variant;
+                        package;
+                        route;
+                        base_url;
+                        url;
+                        auth;
+                        auth_source;
+                        credential_id;
+                        settings;
+                        headers;
+                        body_overlay;
+                        timeouts = RP.timeouts_of config settings model;
+                        bedrock_auth;
+                        vertex_auth;
+                      }
+                  in
+                  let with_secret ~env_names ~make_auth ~base_url ~url =
+                    match
+                      resolve_secret config snapshot model settings ~env_names
+                    with
+                    | Error _ as error -> error
+                    | Ok (secret, auth_source, credential_id) ->
+                        finish ~base_url ~url
+                          ~auth:(make_auth secret)
+                          ~auth_source ~credential_id ()
+                  in
+                  (match route with
+                   | Openai_responses -> (
+                       let base =
+                         RP.first_some
+                           [
+                             configured_base;
+                             (if
+                                package
+                                = "@opencode/ai/providers/openai/responses"
+                                || model.provider_id = "openai"
+                              then Some Provider_responses.default_base_url
+                              else None);
+                           ]
+                       in
+                       match base with
+                       | None -> base_required ()
+                       | Some base -> (
+                           match substitute base with
+                           | Error _ as error -> error
+                           | Ok base_url ->
+                               with_secret
+                                 ~env_names:
+                                   (if snapshot.environment = [] then
+                                      Provider_env.env_names model.provider_id
+                                    else snapshot.environment)
+                                 ~make_auth:(function
+                                   | Some (secret, _) ->
+                                       Provider_transport.openai_auth secret
+                                   | None -> Provider_transport.No_auth)
+                                 ~base_url
+                                 ~url:(join_path base_url Provider_responses.path)))
+                   | Gemini -> (
+                       let base =
+                         Option.value configured_base
+                           ~default:Provider_gemini.default_base_url
+                       in
+                       match substitute base with
+                       | Error _ as error -> error
+                       | Ok base_url ->
+                           with_secret
+                             ~env_names:
+                               (if snapshot.environment = [] then
+                                  [
+                                    "GOOGLE_GENERATIVE_AI_API_KEY";
+                                    "GEMINI_API_KEY";
+                                    "GOOGLE_API_KEY";
+                                  ]
+                                else snapshot.environment)
+                             ~make_auth:(function
+                               | Some (secret, `Bearer) ->
+                                   Provider_transport.api_key secret
+                               | Some (secret, `Api_key) ->
+                                   Provider_transport.api_key
+                                     ~header:"x-goog-api-key" secret
+                               | None -> Provider_transport.No_auth)
+                             ~base_url
+                             ~url:
+                               (join_path base_url
+                                  (Provider_gemini.path model.model_id)))
+                   | Bedrock_converse -> (
+                       let env = env_assoc config bedrock_env_names in
+                       let stored_key =
+                         match
+                           Credential.active_entry config.RP.credentials
+                             (RP.integration_id snapshot)
+                         with
+                         | Some { value = Credential.Key { key; _ }; _ }
+                           when key <> "" ->
+                             Some key
+                         | _ -> None
+                       in
+                       let api_key =
+                         RP.first_some
+                           [ setting_string settings [ "apiKey" ]; stored_key ]
+                       in
+                       let mode =
+                         match setting_string settings [ "auth" ] with
+                         | Some "bearer" -> Some Provider_bedrock.Bearer
+                         | Some "sigv4" -> Some Provider_bedrock.Sigv4
+                         | _ -> None
+                       in
+                       let profile =
+                         RP.first_some
+                           [
+                             setting_string settings [ "profile" ];
+                             config.RP.getenv "AWS_PROFILE";
+                           ]
+                       in
+                       let credentials = bedrock_credentials config settings in
+                       match
+                         Provider_bedrock.resolve_auth ?api_key ?credentials
+                           ?profile
+                           ?region:(setting_string settings [ "region" ])
+                           ?mode ~env ()
+                       with
+                       | Error e -> Error (error_of_provider e)
+                       | Ok plan -> (
+                           let plan =
+                             match plan with
+                             | Provider_bedrock.Default_chain
+                                 { region; profile } -> (
+                                 match
+                                   shared_credentials config
+                                     (Option.value profile ~default:"default")
+                                 with
+                                 | Some credentials ->
+                                     Provider_bedrock.Sigv4_auth
+                                       { credentials with region }
+                                 | None -> plan)
+                             | plan -> plan
+                           in
+                           let region =
+                             match plan with
+                             | Provider_bedrock.Sigv4_auth credentials ->
+                                 credentials.region
+                             | Provider_bedrock.Default_chain { region; _ } ->
+                                 region
+                             | Provider_bedrock.Bearer_auth _ ->
+                                 Provider_bedrock.resolve_region
+                                   ?region:
+                                     (setting_string settings [ "region" ])
+                                   ~env ()
+                           in
+                           let base =
+                             Option.value configured_base
+                               ~default:(Provider_bedrock.base_url region)
+                           in
+                           match substitute base with
+                           | Error _ as error -> error
+                           | Ok base_url ->
+                               finish ~base_url
+                                 ~url:
+                                   (join_path base_url
+                                      (Provider_bedrock.path model.model_id))
+                                 ~auth:Provider_transport.No_auth
+                                 ~auth_source:
+                                   (if stored_key <> None then
+                                      RP.Configured_settings
+                                    else RP.Keyless)
+                                 ~credential_id:None ~bedrock_auth:plan ()))
+                   | Vertex_gemini | Vertex_messages | Vertex_responses -> (
+                       let env =
+                         env_assoc config
+                           [
+                             "GOOGLE_VERTEX_API_KEY";
+                             "GOOGLE_VERTEX_PROJECT";
+                             "GOOGLE_CLOUD_PROJECT";
+                             "GCP_PROJECT";
+                             "GCLOUD_PROJECT";
+                             "GOOGLE_VERTEX_LOCATION";
+                             "GOOGLE_CLOUD_LOCATION";
+                             "VERTEX_LOCATION";
+                           ]
+                       in
+                       let project =
+                         Vertex.resolve_project
+                           ?project:(setting_string settings [ "project" ])
+                           ~env ()
+                       in
+                       let location =
+                         Vertex.resolve_location
+                           ?location:(setting_string settings [ "location" ])
+                           ~env ()
+                       in
+                       let stored =
+                         Credential.active_entry config.RP.credentials
+                           (RP.integration_id snapshot)
+                       in
+                       let stored_key, stored_token =
+                         match stored with
+                         | Some { value = Credential.Key { key; _ }; _ }
+                           when key <> "" ->
+                             (Some key, None)
+                         | Some { value = Credential.OAuth { access; _ }; _ }
+                           when access <> "" ->
+                             (None, Some access)
+                         | _ -> (None, None)
+                       in
+                       let api_key =
+                         RP.first_some
+                           [ setting_string settings [ "apiKey" ]; stored_key ]
+                       in
+                       let access_token =
+                         RP.first_some
+                           [
+                             setting_string settings
+                               [ "accessToken"; "authToken" ];
+                             stored_token;
+                           ]
+                       in
+                       match
+                         Vertex.resolve_auth ?access_token ?api_key ?project
+                           ?location:(setting_string settings [ "location" ])
+                           ~env ()
+                       with
+                       | Error e -> Error (error_of_provider e)
+                       | Ok plan -> (
+                           let oauth_only label =
+                             match plan with
+                             | Vertex.Express_api_key _ ->
+                                 Error
+                                   (error_of_provider
+                                      (Vertex.oauth_only_error label))
+                             | _ -> Ok ()
+                           in
+                           let located =
+                             match route with
+                             | Vertex_gemini -> (
+                                 match
+                                   Vertex.publisher_base_url
+                                     ?base_url:configured_base ?api_key
+                                     ~project ~location
+                                     ~model_id:model.model_id ()
+                                 with
+                                 | Error e -> Error (error_of_provider e)
+                                 | Ok base ->
+                                     Ok
+                                       ( base,
+                                         join_path base
+                                           (Vertex.gemini_path model.model_id)
+                                       ))
+                             | Vertex_messages -> (
+                                 match oauth_only "Anthropic Messages" with
+                                 | Error _ as error -> error
+                                 | Ok () -> (
+                                     match
+                                       Vertex.messages_base_url
+                                         ?base_url:configured_base ~project
+                                         ~location ()
+                                     with
+                                     | Error e -> Error (error_of_provider e)
+                                     | Ok base ->
+                                         Ok
+                                           ( base,
+                                             join_path base
+                                               (Vertex.messages_path
+                                                  model.model_id) )))
+                             | Vertex_responses -> (
+                                 match oauth_only "Responses" with
+                                 | Error _ as error -> error
+                                 | Ok () -> (
+                                     match (configured_base, project) with
+                                     | Some base, _ ->
+                                         Ok (base, join_path base "/responses")
+                                     | None, Some project ->
+                                         let base =
+                                           Vertex.openapi_base_url ~project
+                                             ~location
+                                         in
+                                         Ok (base, join_path base "/responses")
+                                     | None, None ->
+                                         Error
+                                           (error_of_provider
+                                              (Provider_openai.classify
+                                                 ~message:
+                                                   "Google Vertex requires a \
+                                                    project when baseURL is \
+                                                    not configured"
+                                                 ()))))
+                             | _ -> assert false
+                           in
+                           match located with
+                           | Error _ as error -> error
+                           | Ok (base, url) -> (
+                               match substitute base with
+                               | Error _ as error -> error
+                               | Ok base_url ->
+                                   finish ~base_url ~url
+                                     ~auth:Provider_transport.No_auth
+                                     ~auth_source:RP.Configured_settings
+                                     ~credential_id:
+                                       (Option.map
+                                          (fun (entry : Credential.entry) ->
+                                            entry.id)
+                                          stored)
+                                     ~vertex_auth:plan ())))))))
+
+(* ---------- history lowering ---------- *)
+
+let tool_names (request : Session_runner.request) =
+  List.concat_map
+    (function
+      | Message.Assistant { content; _ } ->
+          List.filter_map
+            (function
+              | Message.Tool { id; name; _ } -> Some (id, name) | _ -> None)
+            content
+      | _ -> [])
+    request.history
+
+let gemini_messages (request : Session_runner.request) =
+  let names = tool_names request in
+  List.concat_map
+    (function
+      | Message.User _ as message ->
+          let text = RP.user_text message in
+          if text = "" then [] else [ Provider_gemini.User text ]
+      | Message.Synthetic { text; _ } -> [ Provider_gemini.User text ]
+      | Message.System { text; _ } -> [ Provider_gemini.System text ]
+      | Message.Assistant { content; _ } ->
+          let text, reasoning, signature, calls, results =
+            RP.assistant_parts content
+          in
+          let assistant =
+            if text = "" && reasoning = None && calls = [] then []
+            else
+              [
+                Provider_gemini.Assistant
+                  {
+                    text;
+                    text_signature = None;
+                    reasoning;
+                    reasoning_signature = signature;
+                    tool_calls =
+                      List.map
+                        (fun (call : Provider_openai.tool_call) ->
+                          {
+                            Provider_gemini.id = call.id;
+                            name = call.name;
+                            input = call.input;
+                            signature = None;
+                          })
+                        calls;
+                  };
+              ]
+          in
+          assistant
+          @ List.map
+              (fun (id, content, _is_error) ->
+                Provider_gemini.Tool_result
+                  {
+                    id;
+                    name = Option.value (List.assoc_opt id names) ~default:id;
+                    content;
+                  })
+              results
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+          [])
+    request.history
+
+let bedrock_messages (request : Session_runner.request) =
+  List.concat_map
+    (function
+      | Message.User _ as message ->
+          let text = RP.user_text message in
+          if text = "" then [] else [ Provider_bedrock.User text ]
+      | Message.Synthetic { text; _ } -> [ Provider_bedrock.User text ]
+      | Message.System _ -> []
+      | Message.Assistant { content; _ } ->
+          let text, reasoning, signature, calls, results =
+            RP.assistant_parts content
+          in
+          let assistant =
+            if text = "" && reasoning = None && calls = [] then []
+            else
+              [
+                Provider_bedrock.Assistant
+                  { text; reasoning; signature; redacted = None; tool_calls = calls };
+              ]
+          in
+          assistant
+          @ List.map
+              (fun (id, content, is_error) ->
+                Provider_bedrock.Tool_result
+                  { id; content; json = None; is_error })
+              results
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+          [])
+    request.history
+
+(* ---------- request construction ---------- *)
+
+let remove_fields names = function
+  | Message.Object fields ->
+      Message.Object
+        (List.filter (fun (name, _) -> not (List.mem name names)) fields)
+  | body -> body
+
+let set_field name value body =
+  match remove_fields [ name ] body with
+  | Message.Object fields -> Message.Object (fields @ [ (name, value) ])
+  | body -> body
+
+let effort_of resolved settings overlay =
+  match
+    RP.generation_string [ "reasoningEffort"; "reasoning_effort"; "effort" ]
+      settings overlay
+  with
+  | Some _ as value -> value
+  | None -> (
+      match resolved.variant with
+      | Some variant
+        when List.mem variant.id
+               [ "none"; "minimal"; "low"; "medium"; "high"; "xhigh"; "max" ] ->
+          Some variant.id
+      | _ -> None)
+
+let body_of config (request : Session_runner.request) resolved =
+  let settings = resolved.settings in
+  let overlay = resolved.body_overlay in
+  let max_tokens =
+    match
+      RP.generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]
+        settings overlay
+    with
+    | Some value when value > 0 -> Some value
+    | _ ->
+        Some
+          (min
+             (if resolved.model.limit_output > 0 then
+                resolved.model.limit_output
+              else 32_000)
+             256_000)
+  in
+  let temperature =
+    if resolved.model.capabilities.temperature = Some false then None
+    else RP.generation_float [ "temperature" ] settings overlay
+  in
+  let tools =
+    if resolved.model.capabilities.tools then config.RP.tools else []
+  in
+  let top_p = RP.generation_float [ "topP"; "top_p" ] settings overlay in
+  let body =
+    match resolved.route with
+    | Openai_responses | Vertex_responses ->
+        let options =
+          {
+            Provider_responses.default_options with
+            store = RP.json_bool_field "store" settings;
+            reasoning_effort = effort_of resolved settings overlay;
+            reasoning_summary =
+              RP.generation_string [ "reasoningSummary" ] settings overlay;
+            text_verbosity =
+              RP.generation_string [ "textVerbosity"; "verbosity" ] settings
+                overlay;
+            service_tier =
+              RP.generation_string [ "serviceTier" ] settings overlay;
+            truncation =
+              RP.generation_string [ "truncation" ] settings overlay;
+            parallel_tool_calls =
+              RP.json_bool_field "parallelToolCalls" settings;
+          }
+        in
+        Provider_responses.body
+          {
+            (Provider_responses.default_request
+               ~provider:resolved.model.provider_id
+               ~model:resolved.model.model_id
+               (RP.openai_messages request))
+            with
+            Provider_responses.tools;
+            max_output_tokens = max_tokens;
+            temperature;
+            top_p;
+            presence_penalty =
+              RP.generation_float
+                [ "presencePenalty"; "presence_penalty" ]
+                settings overlay;
+            frequency_penalty =
+              RP.generation_float
+                [ "frequencyPenalty"; "frequency_penalty" ]
+                settings overlay;
+            prompt_cache_key = Some request.session_id;
+            options;
+          }
+    | Gemini | Vertex_gemini ->
+        let thinking_config =
+          let budget =
+            RP.generation_int [ "thinkingBudget" ] settings overlay
+          in
+          let level =
+            match
+              RP.generation_string [ "thinkingLevel" ] settings overlay
+            with
+            | Some _ as level -> level
+            | None -> (
+                match effort_of resolved settings overlay with
+                | Some ("minimal" | "low" | "medium" | "high" as level) ->
+                    Some level
+                | _ -> None)
+          in
+          if budget = None && level = None then None
+          else
+            Some
+              {
+                Provider_gemini.thinking_budget = budget;
+                include_thoughts = Some true;
+                thinking_level = level;
+              }
+        in
+        Provider_gemini.body
+          {
+            (Provider_gemini.default_request
+               ~provider:resolved.model.provider_id
+               ~model:resolved.model.model_id (gemini_messages request))
+            with
+            Provider_gemini.system =
+              List.filter (fun text -> text <> "") request.system;
+            tools;
+            max_tokens;
+            temperature;
+            top_p;
+            top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
+            frequency_penalty =
+              RP.generation_float
+                [ "frequencyPenalty"; "frequency_penalty" ]
+                settings overlay;
+            presence_penalty =
+              RP.generation_float
+                [ "presencePenalty"; "presence_penalty" ]
+                settings overlay;
+            seed = RP.generation_int [ "seed" ] settings overlay;
+            stop = RP.generation_stop settings overlay;
+            options =
+              {
+                Provider_gemini.default_options with
+                cached_content =
+                  RP.generation_string [ "cachedContent" ] settings overlay;
+                service_tier =
+                  RP.generation_string [ "serviceTier" ] settings overlay;
+                thinking_config;
+              };
+          }
+    | Bedrock_converse ->
+        let thinking =
+          match RP.generation_int [ "thinkingBudget" ] settings overlay with
+          | Some budget -> Some (Provider_bedrock.Thinking_enabled budget)
+          | None -> None
+        in
+        Provider_bedrock.body
+          {
+            (Provider_bedrock.default_request ~model:resolved.model.model_id
+               (bedrock_messages request))
+            with
+            Provider_bedrock.system = RP.anthropic_system request;
+            tools;
+            max_tokens;
+            temperature;
+            top_p;
+            top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
+            stop_sequences = RP.generation_stop settings overlay;
+            options =
+              {
+                Provider_bedrock.default_options with
+                thinking;
+                effort = effort_of resolved settings overlay;
+                service_tier =
+                  RP.generation_string [ "serviceTier" ] settings overlay;
+              };
+          }
+    | Vertex_messages ->
+        Vertex.messages_body
+          {
+            (Provider_anthropic.default_request
+               ~model:resolved.model.model_id
+               (RP.anthropic_messages request))
+            with
+            Provider_anthropic.system = RP.anthropic_system request;
+            tools;
+            max_tokens;
+            temperature;
+            top_p;
+            top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
+            stop_sequences = RP.generation_stop settings overlay;
+          }
+  in
+  let body = RP.apply_body_overlay body overlay in
+  match resolved.route with
+  | Openai_responses | Vertex_responses ->
+      RP.force_stream_and_model body resolved.model.model_id
+  | Gemini | Vertex_gemini -> remove_fields [ "model"; "stream" ] body
+  | Bedrock_converse ->
+      body |> remove_fields [ "model"; "stream" ]
+      |> set_field "modelId" (Message.String resolved.model.model_id)
+  | Vertex_messages ->
+      body |> remove_fields [ "model" ]
+      |> set_field "anthropic_version" (Message.String Vertex.anthropic_version)
+      |> set_field "stream" (Message.Bool true)
+
+let datetime_now () =
+  let tm = Unix.gmtime (Unix.time ()) in
+  Printf.sprintf "%04d%02d%02dT%02d%02d%02dZ" (tm.tm_year + 1900)
+    (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min tm.tm_sec
+
+let prepare_extended config (request : Session_runner.request) resolved =
+  let body = Provider_openai.json_to_string (body_of config request resolved) in
+  let headers =
+    RP.merge_header_options
+      [
+        (match resolved.route with
+         | Vertex_messages -> Some Provider_anthropic.headers
+         | _ -> None);
+        Some resolved.headers;
+        Some (RP.session_headers config request);
+      ]
+  in
+  let headers, auth =
+    match (resolved.route, resolved.bedrock_auth, resolved.vertex_auth) with
+    | Bedrock_converse, Some (Provider_bedrock.Bearer_auth token), _ ->
+        (headers, Provider_transport.openai_auth token)
+    | Bedrock_converse, Some (Provider_bedrock.Sigv4_auth credentials), _ ->
+        ( Provider_bedrock.sign_request ~url:resolved.url
+            ~headers:(("content-type", "application/json") :: headers)
+            ~body ~credentials ~datetime:(datetime_now ()) (),
+          Provider_transport.No_auth )
+    | Bedrock_converse, Some (Provider_bedrock.Default_chain _), _ ->
+        (headers, Provider_transport.No_auth)
+    | (Vertex_gemini | Vertex_messages | Vertex_responses), _, Some plan ->
+        ( RP.merge_header_options
+            [ Some headers; Some (Vertex.auth_headers plan) ],
+          Provider_transport.No_auth )
+    | _ -> (headers, resolved.auth)
+  in
+  let transport_request =
+    Provider_transport.make_request ~url:resolved.url ~body ~headers ~auth
+      ~timeouts:resolved.timeouts ~curl_path:config.RP.curl_path ()
+  in
+  (resolved, transport_request)
+
+let prepare config (request : Session_runner.request) =
+  let extended =
+    match select_model config request with
+    | Ok (snapshot, model, _) -> (
+        match RP.package_of snapshot model with
+        | Some package -> route_of_package package <> None
+        | None -> false)
+    | Error _ -> false
+  in
+  if not extended then
+    match RP.prepare config request with
+    | Ok (resolved, transport_request) -> Ok (Legacy (resolved, transport_request))
+    | Error _ as error -> error
+  else
+    match resolve config request with
+    | Error _ as error -> error
+    | Ok resolved ->
+        (* Credential-chain plans that cannot produce auth fail here
+           instead of sending an unauthenticated request. *)
+        (match (resolved.bedrock_auth, resolved.vertex_auth) with
+         | Some (Provider_bedrock.Default_chain _), _ ->
+             Error
+               (auth_error
+                  "Amazon Bedrock credentials could not be resolved from \
+                   the default credential chain")
+         | _, Some Vertex.Application_default_credentials ->
+             Error
+               (auth_error
+                  "Google Vertex application default credentials are not \
+                   available; configure accessToken or apiKey")
+         | _ -> let resolved, transport_request =
+             prepare_extended config request resolved
+           in
+           Ok (Extended (resolved, transport_request)))
+
+(* ---------- transport wrappers ---------- *)
+
+exception Provider_failure of Provider_openai.error
+
+let stream_sse_parser transport_request ~step ~finish ~on_event =
+  let emit events = List.iter on_event events in
+  try
+    match
+      Provider_transport.send_sse transport_request ~on_payload:(fun payload ->
+          match step payload with
+          | Ok events -> emit events
+          | Error e -> raise (Provider_failure e))
+    with
+    | Error e -> Error (RP.error_of_transport e)
+    | Ok _ -> (
+        match finish () with
+        | Ok events ->
+            emit events;
+            Ok ()
+        | Error e -> Error (error_of_provider e))
+  with Provider_failure e -> Error (error_of_provider e)
+
+let stream_responses ?(metadata_key = "openresponses") transport_request
+    ~on_event =
+  let parser = Provider_responses.create_parser ~metadata_key () in
+  stream_sse_parser transport_request
+    ~step:(Provider_responses.step parser)
+    ~finish:(fun () ->
+      if parser.finished then Ok []
+      else
+        Error
+          {
+            Provider_openai.message =
+              "The stream ended without a finish event.";
+            problem = "incomplete-stream";
+            status = None;
+            code = None;
+          })
+    ~on_event
+
+let stream_gemini ?(metadata_key = "google") ?route transport_request ~on_event =
+  let parser = Provider_gemini.create_parser ~metadata_key ?route () in
+  stream_sse_parser transport_request
+    ~step:(Provider_gemini.step parser)
+    ~finish:(fun () ->
+      let events = Provider_gemini.finish_events parser in
+      if events = [] && not parser.finished then
+        Error
+          {
+            Provider_openai.message =
+              "The stream ended without a finish event.";
+            problem = "incomplete-stream";
+            status = None;
+            code = None;
+          }
+      else Ok events)
+    ~on_event
+
+let stream_bedrock transport_request ~on_event =
+  let parser = Provider_bedrock.create_parser () in
+  let decoder = Provider_bedrock.create_frame_decoder () in
+  let failure = ref None in
+  let feed chunk =
+    match Provider_bedrock.feed_frames decoder chunk with
+    | Error e -> failure := Some e
+    | Ok frames ->
+        List.iter
+          (fun frame ->
+            if !failure = None then
+              match Provider_bedrock.frame_to_json frame with
+              | Error e -> failure := Some e
+              | Ok None -> ()
+              | Ok (Some json) -> (
+                  match Provider_bedrock.step parser json with
+                  | Ok events -> List.iter on_event events
+                  | Error e -> failure := Some e))
+          frames
+  in
+  match Provider_transport.send_stream transport_request ~on_chunk:feed with
+  | Error e -> Error (RP.error_of_transport e)
+  | Ok _ -> (
+      match !failure with
+      | Some e -> Error (error_of_provider e)
+      | None -> (
+          match Provider_bedrock.finish_frames decoder with
+          | Error e -> Error (error_of_provider e)
+          | Ok _ ->
+              let events = Provider_bedrock.finish_events parser in
+              if events = [] then Error (incomplete_stream ())
+              else begin
+                List.iter on_event events;
+                Ok ()
+              end))
+
+let stream_vertex_messages transport_request ~on_event =
+  let parser =
+    Provider_anthropic.create_parser ~metadata_key:Vertex.metadata_key ()
+  in
+  try
+    match
+      Provider_transport.send_sse ~events:Provider_anthropic.sse_events
+        transport_request
+        ~on_payload:(fun payload ->
+          match Provider_anthropic.step parser payload with
+          | Ok events -> List.iter on_event events
+          | Error e -> raise (Provider_failure e))
+    with
+    | Error e -> Error (RP.error_of_transport e)
+    | Ok _ -> Ok ()
+  with Provider_failure e -> Error (error_of_provider e)
+
+let stream ?on_event config request =
+  match prepare config request with
+  | Error _ as error -> error
+  | Ok (Legacy _) -> RP.stream ?on_event config request
+  | Ok (Extended (resolved, transport_request)) ->
+      let events = ref [] in
+      let emit event =
+        events := event :: !events;
+        config.RP.on_event event;
+        Option.iter (fun callback -> callback event) on_event
+      in
+      let result =
+        match resolved.route with
+        | Openai_responses ->
+            stream_responses transport_request ~on_event:emit
+        | Vertex_responses ->
+            stream_responses ~metadata_key:Vertex.metadata_key
+              transport_request ~on_event:emit
+        | Gemini -> stream_gemini transport_request ~on_event:emit
+        | Vertex_gemini ->
+            stream_gemini ~metadata_key:Vertex.metadata_key
+              ~route:"google-vertex/gemini" transport_request ~on_event:emit
+        | Bedrock_converse -> stream_bedrock transport_request ~on_event:emit
+        | Vertex_messages ->
+            stream_vertex_messages transport_request ~on_event:emit
+      in
+      (match result with
+       | Ok () -> Ok (List.rev !events)
+       | Error _ as error -> error)
+
+let provider config request = stream config request
+
+let make_provider = provider
