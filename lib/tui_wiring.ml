@@ -288,7 +288,12 @@ type hooks = {
   on_theme_selected : string -> unit;
   on_shell : string -> (unit, string) result;
   on_connect_selected : string -> unit;
-  on_connect_action : Tui_app.action -> unit;
+  (* Connect executor: performs the action and returns the next
+     state (attempt fed in, toast, dialog closed, model picker);
+     on_connect_poll is the 500ms attempt poll tick, returning
+     whether to keep waking. *)
+  on_connect_action : Tui_app.state -> Tui_app.action -> Tui_app.state;
+  on_connect_poll : Tui_app.state -> Tui_app.state * bool;
   on_setting_changed : string -> Tui_dialogs.setting_value -> unit;
   on_mcp_toggle : string -> unit;
   on_mcp_sign_in : string -> unit;
@@ -312,7 +317,8 @@ let default_hooks =
     on_theme_selected = (fun _ -> ());
     on_shell = (fun _ -> Ok ());
     on_connect_selected = (fun _ -> ());
-    on_connect_action = (fun _ -> ());
+    on_connect_action = (fun state _ -> state);
+    on_connect_poll = (fun state -> (state, false));
     on_setting_changed = (fun _ _ -> ());
     on_mcp_toggle = (fun _ -> ());
     on_mcp_sign_in = (fun _ -> ());
@@ -435,10 +441,29 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       in
       state := next
     in
+    (* Connect attempt polling: while the executor reports an
+       attempt in flight, wake every 500ms (OAuthAuto /
+       CommandPending poll interval) even without terminal input. *)
+    let connect_polling = ref false in
     (try
        let rec loop () =
          draw ();
-         let event = Notty_unix.Term.event term in
+         let event =
+           if !connect_polling && not (Notty_unix.Term.pending term) then
+             match Unix.select [ Unix.stdin ] [] [] 0.5 with
+             | [], _, _ -> None
+             | _ -> Some (Notty_unix.Term.event term)
+             | exception Unix.Unix_error _ ->
+                 Some (Notty_unix.Term.event term)
+           else Some (Notty_unix.Term.event term)
+         in
+         match event with
+         | None ->
+             let next, active = hooks.on_connect_poll !state in
+             state := next;
+             connect_polling := active;
+             loop ()
+         | Some event ->
          let next, action = Tui_app.step_term_event !state event in
          state := next;
          match action with
@@ -474,7 +499,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            | Connect_account_delete _ | Connect_oauth_open _
            | Connect_oauth_copy _ | Connect_oauth_complete _
            | Connect_form_answer _ ) as action ->
-             hooks.on_connect_action action;
+             state := hooks.on_connect_action !state action;
+             let next, active = hooks.on_connect_poll !state in
+             state := next;
+             connect_polling := active;
              loop ()
          | Composer_select _ | Composer_interrupt _ -> loop ()
          | Variant_selected _ | Mcp_selected _ | Skill_selected _

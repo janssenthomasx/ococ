@@ -1877,6 +1877,11 @@ let identity_service_hook : (context -> Identity.service) option ref =
 
 let goal_hook : (context -> Goal_wire.t) option ref = ref None
 
+(* The /connect executor builder lives with the auth section
+   below (auth_client); the root TUI reaches it through this hook. *)
+let connect_executor_hook : (context -> Connect_exec.t) option ref =
+  ref None
+
 let identity_service_of ctx =
   match !(ctx.identity_service) with
   | Some service -> Some service
@@ -4746,6 +4751,9 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
       cost;
     }
   in
+  let connect_executor =
+    Option.map (fun build -> build ctx) !connect_executor_hook
+  in
   let code =
     Tui_wiring.run ?model ?provider ?variant ~directory
       ~data:
@@ -4754,10 +4762,24 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
            ~screens:(Tui_data.screens_of_env env)
            ~usage_view:(Tui_data.usage_view_of_env env)
            ~settings_stored:(Tui_data.settings_stored_of_env env)
+           ~integrations:
+             (match connect_executor with
+              | Some executor -> Connect_exec.integrations executor
+              | None -> [])
            ())
       ~hooks:
         {
           (Tui_wiring.hooks_of_env env) with
+          on_connect_action =
+            (fun state action ->
+              match connect_executor with
+              | Some executor -> Connect_exec.handle executor state action
+              | None -> state);
+          on_connect_poll =
+            (fun state ->
+              match connect_executor with
+              | Some executor -> Connect_exec.poll executor state
+              | None -> (state, false));
           on_command =
             (fun name ->
               if name = "goal" then
@@ -5502,6 +5524,63 @@ let auth_client ctx : Auth_login.client =
     sleep_ms = (fun ms -> Unix.sleepf (float_of_int ms /. 1000.));
     emit = auth_emit;
   }
+
+(* /connect executor over the auth client: oauth/command/key/
+   external attempts poll through the wiring loop, accounts
+   activate/rename/remove persist through the credential store,
+   connected opens the model picker (openAfterSignIn). *)
+let auth_credential_rename ctx id label =
+  match ctx.wired with
+  | Some wired ->
+      Store_wiring.credential_update wired id ~label ()
+      |> Result.map_error Store_wiring.error_to_string
+      |> Result.map ignore
+  | None ->
+      if Credential.update ctx.credentials id ~label () then Ok ()
+      else Error "Credential not found"
+
+let connect_open_url url =
+  let opener =
+    if Sys.file_exists "/usr/bin/xdg-open" then Some "xdg-open"
+    else if Sys.file_exists "/usr/bin/open" then Some "open"
+    else None
+  in
+  match opener with
+  | None -> Error "Could not open the browser"
+  | Some program -> (
+      match Unix.fork () with
+      | 0 ->
+          let devnull =
+            Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0o600
+          in
+          Unix.dup2 devnull Unix.stdout;
+          Unix.dup2 devnull Unix.stderr;
+          (try Unix.execvp program [| program; url |] with _ -> ());
+          exit 127
+      | _ -> Ok ()
+      | exception _ -> Error "Could not open the browser")
+
+let build_connect_executor ctx =
+  Connect_exec.create
+    {
+      Connect_exec.client = auth_client ctx;
+      integrations =
+        (fun () ->
+          List.map Connect.of_auth_login (auth_integrations ctx));
+      open_url = connect_open_url;
+      copy = Tui_effects.copy_to_clipboard;
+      rename_credential = auth_credential_rename ctx;
+      remove_credential = auth_credential_remove ctx;
+      activate_credential = auth_credential_activate ctx;
+      on_connected =
+        Some
+          (fun _integration_id state ->
+            Tui_app.open_dialog state Tui_app.Models);
+      now_ms =
+        (fun () -> int_of_float (Unix.gettimeofday () *. 1000.));
+    }
+
+let () = connect_executor_hook := Some build_connect_executor
 
 let auth_parse_positionals ~help ~command ~value_flags args =
   if has_help args then begin

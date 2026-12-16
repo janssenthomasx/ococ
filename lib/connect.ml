@@ -615,6 +615,468 @@ let boolean_options ~default =
   if default = Some (Json.Bool false) then [ ("No", false); ("Yes", true) ]
   else [ ("Yes", true); ("No", false) ]
 
+(* util/form.ts formValidateValue, wording verbatim. The CLI form
+   (Auth_login.validate_value) has its own messages; the TUI form
+   fields validate with these. Pattern uses the JS RegExp syntax;
+   the replica matches the common subset (literals, classes,
+   anchors, quantifiers, alternation) through a small backtracker
+   and reports an unparseable pattern the same way. *)
+let form_pattern_match pattern value =
+  (* Translate the JS pattern subset to a matcher over bytes:
+     ^ $ . * + ? {n} {n,} {n,m} [...] [^...] (?:...) (...) | \d \w
+     \s and escaped literals. Returns None for a pattern outside
+     the subset (the caller reports Invalid pattern). *)
+  let plen = String.length pattern in
+  let vlen = String.length value in
+  let pos = ref 0 in
+  let fail = ref false in
+  (* node: matcher list; each matcher is char -> bool, with
+     quantifier bounds; groups/alternation flatten to a choice of
+     sequences, so parse into (sequence list) alternatives. *)
+  let rec parse_alt () =
+    let first = parse_seq () in
+    if !pos < plen && pattern.[!pos] = '|' then (
+      incr pos;
+      first :: parse_alt ())
+    else [ first ]
+  and parse_seq () =
+    if !pos >= plen || pattern.[!pos] = '|' || pattern.[!pos] = ')' then []
+    else
+      let atom = parse_atom () in
+      let lo, hi = parse_quantifier () in
+      (atom, lo, hi) :: parse_seq ()
+  and parse_quantifier () =
+    if !pos >= plen then (1, 1)
+    else
+      match pattern.[!pos] with
+      | '*' ->
+          incr pos;
+          if !pos < plen && pattern.[!pos] = '?' then incr pos;
+          (0, max_int)
+      | '+' ->
+          incr pos;
+          if !pos < plen && pattern.[!pos] = '?' then incr pos;
+          (1, max_int)
+      | '?' ->
+          incr pos;
+          if !pos < plen && pattern.[!pos] = '?' then incr pos;
+          (0, 1)
+      | '{' -> (
+          let start = !pos in
+          incr pos;
+          let read_int () =
+            let n = ref None in
+            while
+              !pos < plen && pattern.[!pos] >= '0' && pattern.[!pos] <= '9'
+            do
+              n :=
+                Some
+                  ((Option.value !n ~default:0 * 10)
+                  + (Char.code pattern.[!pos] - Char.code '0'));
+              incr pos
+            done;
+            !n
+          in
+          match read_int () with
+          | Some lo when !pos < plen && pattern.[!pos] = '}' ->
+              incr pos;
+              (lo, lo)
+          | Some lo when !pos < plen && pattern.[!pos] = ',' -> (
+              incr pos;
+              match read_int () with
+              | hi when !pos < plen && pattern.[!pos] = '}' ->
+                  incr pos;
+                  (lo, Option.value hi ~default:max_int)
+              | _ ->
+                  pos := start;
+                  (1, 1))
+          | _ ->
+              pos := start;
+              (1, 1))
+      | _ -> (1, 1)
+  and parse_atom () =
+    if !pos >= plen then (
+      fail := true;
+      `Char (fun _ -> false))
+    else
+      match pattern.[!pos] with
+      | '^' ->
+          incr pos;
+          `Anchor_start
+      | '$' ->
+          incr pos;
+          `Anchor_end
+      | '.' ->
+          incr pos;
+          `Char (fun c -> c <> '\n')
+      | '(' ->
+          incr pos;
+          if !pos + 1 < plen && pattern.[!pos] = '?' && pattern.[!pos + 1] = ':'
+          then pos := !pos + 2
+          else if !pos < plen && pattern.[!pos] = '?' then fail := true;
+          let alternatives = parse_alt () in
+          if !pos < plen && pattern.[!pos] = ')' then incr pos
+          else fail := true;
+          `Group alternatives
+      | '[' ->
+          incr pos;
+          let negated =
+            if !pos < plen && pattern.[!pos] = '^' then (
+              incr pos;
+              true)
+            else false
+          in
+          let ranges = ref [] in
+          let first = ref true in
+          while
+            !pos < plen && (pattern.[!pos] <> ']' || !first)
+          do
+            first := false;
+            let lo = class_char () in
+            if
+              !pos + 1 < plen && pattern.[!pos] = '-'
+              && pattern.[!pos + 1] <> ']'
+            then (
+              incr pos;
+              let hi = class_char () in
+              ranges := (lo, hi) :: !ranges)
+            else ranges := (lo, lo) :: !ranges
+          done;
+          if !pos < plen && pattern.[!pos] = ']' then incr pos
+          else fail := true;
+          let ranges = !ranges in
+          `Char
+            (fun c ->
+              let inside =
+                List.exists (fun (lo, hi) -> c >= lo && c <= hi) ranges
+              in
+              if negated then not inside else inside)
+      | '\\' ->
+          incr pos;
+          if !pos >= plen then (
+            fail := true;
+            `Char (fun _ -> false))
+          else
+            let c = pattern.[!pos] in
+            incr pos;
+            (match c with
+             | 'd' -> `Char (fun c -> c >= '0' && c <= '9')
+             | 'D' -> `Char (fun c -> not (c >= '0' && c <= '9'))
+             | 'w' ->
+                 `Char
+                   (fun c ->
+                     (c >= 'a' && c <= 'z')
+                     || (c >= 'A' && c <= 'Z')
+                     || (c >= '0' && c <= '9')
+                     || c = '_')
+             | 'W' ->
+                 `Char
+                   (fun c ->
+                     not
+                       ((c >= 'a' && c <= 'z')
+                       || (c >= 'A' && c <= 'Z')
+                       || (c >= '0' && c <= '9')
+                       || c = '_'))
+             | 's' ->
+                 `Char
+                   (fun c ->
+                     c = ' ' || c = '\t' || c = '\n' || c = '\r'
+                     || c = '\012')
+             | 'S' ->
+                 `Char
+                   (fun c ->
+                     not
+                       (c = ' ' || c = '\t' || c = '\n' || c = '\r'
+                       || c = '\012'))
+             | 'n' -> `Char (fun c -> c = '\n')
+             | 'r' -> `Char (fun c -> c = '\r')
+             | 't' -> `Char (fun c -> c = '\t')
+             | other -> `Char (fun c -> c = other))
+      | c ->
+          incr pos;
+          `Char (fun x -> x = c)
+  and class_char () =
+    if !pos >= plen then (
+      fail := true;
+      '\000')
+    else
+      let c = pattern.[!pos] in
+      incr pos;
+      if c = '\\' && !pos < plen then (
+        let escaped = pattern.[!pos] in
+        incr pos;
+        match escaped with 'n' -> '\n' | 'r' -> '\r' | 't' -> '\t' | x -> x)
+      else c
+  in
+  let alternatives = parse_alt () in
+  if !fail || !pos <> plen then None
+  else
+    (* Backtracking match of one alternative sequence against the
+       value starting at [start]; JS RegExp.test is unanchored. *)
+    let rec match_seq seq index k =
+      match seq with
+      | [] -> k index
+      | (atom, lo, hi) :: rest ->
+          let rec repeat count index =
+            let can_more =
+              count < hi
+              &&
+              match atom with
+              | `Anchor_start -> index = 0 && count = 0
+              | `Anchor_end -> index = vlen && count = 0
+              | `Char test -> index < vlen && test value.[index]
+              | `Group _ -> true
+            in
+            let step () =
+              match atom with
+              | `Anchor_start | `Anchor_end -> repeat (count + 1) index
+              | `Char _ -> repeat (count + 1) (index + 1)
+              | `Group alternatives ->
+                  List.exists
+                    (fun alt ->
+                      match_seq alt index (fun next ->
+                          next > index && repeat (count + 1) next))
+                    alternatives
+            in
+            (count >= lo && match_seq rest index k)
+            || (can_more && step ())
+          in
+          repeat 0 index
+    in
+    let rec search start =
+      if start > vlen then false
+      else if
+        List.exists
+          (fun alt -> match_seq alt start (fun _ -> true))
+          alternatives
+      then true
+      else search (start + 1)
+    in
+    Some (search 0)
+
+let form_valid_url value =
+  (* validURL: new URL succeeds (any scheme with an authority or
+     opaque part); the replica accepts scheme:rest with a non-empty
+     rest and no whitespace. *)
+  let len = String.length value in
+  let rec scheme_end i =
+    if i >= len then None
+    else if value.[i] = ':' then Some i
+    else if
+      (value.[i] >= 'a' && value.[i] <= 'z')
+      || (value.[i] >= 'A' && value.[i] <= 'Z')
+      || (i > 0
+          && ((value.[i] >= '0' && value.[i] <= '9')
+             || value.[i] = '+' || value.[i] = '-' || value.[i] = '.'))
+    then scheme_end (i + 1)
+    else None
+  in
+  match scheme_end 0 with
+  | Some index when index > 0 && index + 1 < len ->
+      not
+        (String.exists
+           (fun c -> c = ' ' || c = '\t' || c = '\n')
+           value)
+  | _ -> false
+
+let form_valid_date_time value =
+  (* new Date(value) parses ISO-ish date-times; accept
+     YYYY-MM-DD with an optional time part. *)
+  String.length value >= 10
+  && Auth_login.valid_date (String.sub value 0 10)
+  && (String.length value = 10
+     || value.[10] = 'T' || value.[10] = ' ')
+
+let form_validate_value (field : Auth_login.form_field) value =
+  match value with
+  | None -> if field.required then Some "Answer required" else None
+  | Some value ->
+      if
+        field.required
+        && (value = Json.String ""
+           || value = Json.Array [])
+      then
+        Some
+          (if field.field_type = "multiselect" then
+             "Select at least one option"
+           else "Answer required")
+      else
+        (match field.field_type with
+         | "string" -> (
+             match value with
+             | Json.String text ->
+                 if
+                   match field.min_length with
+                   | Some min -> String.length text < min
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Must be at least %d characters"
+                        (Option.get field.min_length))
+                 else if
+                   match field.max_length with
+                   | Some max -> String.length text > max
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Must be at most %d characters"
+                        (Option.get field.max_length))
+                 else if
+                   match field.pattern with
+                   | Some pattern -> (
+                       match form_pattern_match pattern text with
+                       | Some true -> false
+                       | Some false -> true
+                       | None -> true)
+                   | None -> false
+                 then
+                   let pattern = Option.get field.pattern in
+                   Some
+                     (match form_pattern_match pattern text with
+                      | None -> "Invalid pattern: " ^ pattern
+                      | _ -> "Must match pattern: " ^ pattern)
+                 else if
+                   field.format = Some "email"
+                   && not (Auth_login.valid_email text)
+                 then Some "Expected an email address"
+                 else if
+                   field.format = Some "uri" && not (form_valid_url text)
+                 then Some "Expected a URL"
+                 else if
+                   field.format = Some "date"
+                   && not (Auth_login.valid_date text)
+                 then Some "Expected a date (YYYY-MM-DD)"
+                 else if
+                   field.format = Some "date-time"
+                   && not (form_valid_date_time text)
+                 then Some "Expected a date and time"
+                 else if
+                   field.options <> [] && not field.custom
+                   && not
+                        (List.exists
+                           (fun (option, _) -> option = text)
+                           field.options)
+                 then Some "Select an available option"
+                 else None
+             | _ -> Some "Expected text")
+         | "number" | "integer" -> (
+             match Json.as_float value with
+             | None -> Some "Expected a number"
+             | Some number ->
+                 if not (Float.is_finite number) then
+                   Some "Expected a number"
+                 else if
+                   field.field_type = "integer"
+                   && not (Float.is_integer number)
+                 then Some "Expected an integer"
+                 else if
+                   match field.minimum with
+                   | Some minimum -> number < minimum
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Must be at least %g"
+                        (Option.get field.minimum))
+                 else if
+                   match field.maximum with
+                   | Some maximum -> number > maximum
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Must be at most %g"
+                        (Option.get field.maximum))
+                 else None)
+         | "boolean" -> (
+             match value with
+             | Json.Bool _ -> None
+             | _ -> Some "Expected yes or no")
+         | "multiselect" -> (
+             match value with
+             | Json.Array items ->
+                 if
+                   match field.min_items with
+                   | Some min -> List.length items < min
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Select at least %d"
+                        (Option.get field.min_items))
+                 else if
+                   match field.max_items with
+                   | Some max -> List.length items > max
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Select at most %d"
+                        (Option.get field.max_items))
+                 else if
+                   (not field.custom)
+                   && List.exists
+                        (fun item ->
+                          not
+                            (List.exists
+                               (fun (option, _) ->
+                                 Json.String option = item)
+                               field.options))
+                        items
+                 then Some "Select only available options"
+                 else None
+             | _ -> Some "Expected selections")
+         | _ -> None)
+
+(* util/form.ts formInitialValues/formSelected: a field starts from
+   its default — text prefilled, choice row selected (custom row
+   when the default is not an option), multiselect pre-checked. *)
+let form_text_initial (field : Auth_login.form_field) =
+  match field.default with
+  | Some (Json.String text) -> text
+  | Some (Json.Number text) -> text
+  | Some (Json.Bool value) -> string_of_bool value
+  | _ -> ""
+
+let form_custom_initial (field : Auth_login.form_field) =
+  match field.default with
+  | Some (Json.String text)
+    when field.field_type = "string" && field.options <> []
+         && field.custom
+         && not (List.exists (fun (option, _) -> option = text) field.options) ->
+      text
+  | _ -> ""
+
+let form_selected_initial (field : Auth_login.form_field) =
+  if field.field_type = "boolean" then
+    match field.default with
+    | Some (Json.Bool value) ->
+        let options = boolean_options ~default:field.default in
+        let rec find index = function
+          | [] -> 0
+          | (_, option) :: _ when option = value -> index
+          | _ :: rest -> find (index + 1) rest
+        in
+        find 0 options
+    | _ -> 0
+  else if field.field_type = "string" && field.options <> [] then
+    match field.default with
+    | Some (Json.String text) -> (
+        let rec find index = function
+          | [] -> None
+          | (option, _) :: _ when option = text -> Some index
+          | _ :: rest -> find (index + 1) rest
+        in
+        match find 0 field.options with
+        | Some index -> index
+        | None -> if field.custom then List.length field.options else 0)
+    | _ -> 0
+  else 0
+
+let form_multi_initial (field : Auth_login.form_field) =
+  match field.default with
+  | Some (Json.Array items) ->
+      List.filter_map
+        (function Json.String text -> Some text | _ -> None)
+        items
+  | _ -> []
+
 let skip_title = "Skip"
 let type_your_own_title = "Type your own answer"
 let continue_title = "Continue"

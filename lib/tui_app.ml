@@ -51,6 +51,7 @@ type connect_form = {
   cf_title : string;
   cf_fields : Auth_login.form_field list;
   cf_answers : (string * Json.t) list;
+  cf_done : string list; (* answered or skipped field keys *)
   cf_selected : int;
   cf_editing : bool;
   cf_text : string;
@@ -168,7 +169,8 @@ type action =
   | Connect_oauth_open of string
   | Connect_oauth_copy of string
   | Connect_oauth_complete of string * string
-  | Connect_form_answer of string * (string * Json.t) list
+  | Connect_form_answer of string * string * (string * Json.t) list
+    (* integration, method, answers *)
   | Variant_selected of string option
   | Mcp_selected of string
   | Skill_selected of string
@@ -846,6 +848,18 @@ let set_connect_command_output state ~output ~message =
         (Some (Connect_command { view with output; message }))
   | _ -> state
 
+(* External form field: the executor reports whether opening the
+   link succeeded; "I finished" stays disabled until it has
+   (externalAnswer opened ||= result). *)
+let set_connect_external_opened state opened =
+  match state.connect_view with
+  | Some (Connect_form form) ->
+      set_connect_view state
+        (Some
+           (Connect_form
+              { form with cf_opened = form.cf_opened || opened }))
+  | _ -> state
+
 let set_connect_error state error =
   match state.connect_view with
   | Some (Connect_key prompt) ->
@@ -862,6 +876,36 @@ let set_connect_error state error =
            (Connect_oauth_paste
               ({ prompt with cp_error = Some error }, attempt)))
   | _ -> state
+
+(* A form field starts from its default (formInitialValues /
+   formSelected / multiselect default / text initial). *)
+let connect_form_current_of form =
+  Connect.form_plan form.cf_fields form.cf_answers
+  |> List.find_map (function
+       | `Ask field when not (List.mem field.Auth_login.key form.cf_done) ->
+           Some field
+       | _ -> None)
+
+let connect_form_init form =
+  let current = connect_form_current_of form in
+  match current with
+  | None -> form
+  | Some field ->
+      let text =
+        if field.field_type = "string" && field.options <> [] && field.custom
+        then Connect.form_custom_initial field
+        else Connect.form_text_initial field
+      in
+      {
+        form with
+        cf_selected = Connect.form_selected_initial field;
+        cf_editing = false;
+        cf_text = text;
+        cf_cursor = String.length text;
+        cf_error = None;
+        cf_opened = false;
+        cf_multi = Connect.form_multi_initial field;
+      }
 
 let rec open_connect_method state (choice : Connect.choice) =
   let integration = choice.integration in
@@ -885,20 +929,22 @@ let rec open_connect_method state (choice : Connect.choice) =
       ( set_connect_view state
           (Some
              (Connect_form
-                {
-                  cf_integration = integration.id;
-                  cf_method = Connect.method_value method_;
-                  cf_title = title;
-                  cf_fields = fields;
-                  cf_answers = [];
-                  cf_selected = 0;
-                  cf_editing = false;
-                  cf_text = "";
-                  cf_cursor = 0;
-                  cf_error = None;
-                  cf_opened = false;
-                  cf_multi = [];
-                })),
+                (connect_form_init
+                   {
+                     cf_integration = integration.id;
+                     cf_method = Connect.method_value method_;
+                     cf_title = title;
+                     cf_fields = fields;
+                     cf_answers = [];
+                     cf_done = [];
+                     cf_selected = 0;
+                     cf_editing = false;
+                     cf_text = "";
+                     cf_cursor = 0;
+                     cf_error = None;
+                     cf_opened = false;
+                     cf_multi = [];
+                   }))),
         Continue )
   | _ -> open_connect_method_direct state choice
 
@@ -1367,9 +1413,7 @@ let connect_prompt_edit prompt key =
         }
   | _ -> None
 
-let connect_form_current form =
-  Connect.form_plan form.cf_fields form.cf_answers
-  |> List.find_map (function `Ask field -> Some field | `Default _ -> None)
+let connect_form_current form = connect_form_current_of form
 
 let connect_form_finish state form =
   let answers =
@@ -1396,11 +1440,13 @@ let connect_form_finish state form =
       with
       | None -> (close_connect state, Continue)
       | Some choice ->
-          let state, action = open_connect_method_direct state choice in
-          (match action with
-           | Continue ->
-               (state, Connect_form_answer (form.cf_integration, answers))
-           | _ -> (state, action)))
+          (* The method view opens now; the executor receives the
+             answers with the method and starts the attempt (key
+             methods stash them for the key submit). *)
+          let state, _action = open_connect_method_direct state choice in
+          ( state,
+            Connect_form_answer
+              (form.cf_integration, form.cf_method, List.rev answers) ))
 
 let connect_form_answer state form value =
   match connect_form_current form with
@@ -1412,17 +1458,8 @@ let connect_form_answer state form value =
         | None -> form.cf_answers
       in
       let form =
-        {
-          form with
-          cf_answers = answers;
-          cf_selected = 0;
-          cf_editing = false;
-          cf_text = "";
-          cf_cursor = 0;
-          cf_error = None;
-          cf_opened = false;
-          cf_multi = [];
-        }
+        connect_form_init
+          { form with cf_answers = answers; cf_done = field.key :: form.cf_done }
       in
       if connect_form_current form = None then
         connect_form_finish state form
@@ -1473,12 +1510,36 @@ let step_connect_form state form key =
                 in
                 match key with
                 | Tui_dialog.Enter ->
-                    let value = String.trim form.cf_text in
-                    connect_form_answer state form
-                      (if value = "" then None else Some (Json.String value))
+                    (* StringChoiceField submit: formValidateValue
+                       gates, error stays under the rows. *)
+                    let text = String.trim form.cf_text in
+                    let value =
+                      if text = "" then None else Some (Json.String text)
+                    in
+                    (match Connect.form_validate_value field value with
+                     | Some error ->
+                         ( set_connect_view state
+                             (Some
+                                (Connect_form
+                                   { form with cf_error = Some error })),
+                           Continue )
+                     | None -> connect_form_answer state form value)
                 | _ -> (
                     match connect_prompt_edit prompt key with
                     | Some prompt ->
+                        let text = String.trim prompt.cp_text in
+                        let value =
+                          if text = "" then None
+                          else Some (Json.String text)
+                        in
+                        let cf_error =
+                          match form.cf_error with
+                          | Some _
+                            when Connect.form_validate_value field value
+                                 = None ->
+                              None
+                          | error -> error
+                        in
                         ( set_connect_view state
                             (Some
                                (Connect_form
@@ -1486,6 +1547,7 @@ let step_connect_form state form key =
                                     form with
                                     cf_text = prompt.cp_text;
                                     cf_cursor = prompt.cp_cursor;
+                                    cf_error;
                                   })),
                           Continue )
                     | None -> (state, Continue))
@@ -1596,14 +1658,23 @@ let step_connect_form state form key =
                  | Tui_dialog.Enter ->
                      if form.cf_selected < List.length options then
                        let value = fst (List.nth options form.cf_selected) in
-                       let multi =
-                         if List.mem value form.cf_multi then
-                           List.filter (( <> ) value) form.cf_multi
-                         else form.cf_multi @ [ value ]
-                       in
-                       ( set_connect_view state
-                           (Some (Connect_form { form with cf_multi = multi })),
-                         Continue )
+                       (* maxItems disables unselected rows *)
+                       if
+                         (not (List.mem value form.cf_multi))
+                         && (match field.max_items with
+                             | Some max -> List.length form.cf_multi >= max
+                             | None -> false)
+                       then (state, Continue)
+                       else
+                         let multi =
+                           if List.mem value form.cf_multi then
+                             List.filter (( <> ) value) form.cf_multi
+                           else form.cf_multi @ [ value ]
+                         in
+                         ( set_connect_view state
+                             (Some
+                                (Connect_form { form with cf_multi = multi })),
+                           Continue )
                      else if field.custom
                              && form.cf_selected = List.length options
                      then
@@ -1612,12 +1683,16 @@ let step_connect_form state form key =
                               (Connect_form { form with cf_editing = true })),
                          Continue )
                      else
-                       connect_form_answer state form
-                         (Some
-                            (Json.Array
-                               (List.map
-                                  (fun value -> Json.String value)
-                                  form.cf_multi)))
+                       (* Continue is disabled while invalid *)
+                       let value =
+                         Json.Array
+                           (List.map
+                              (fun value -> Json.String value)
+                              form.cf_multi)
+                       in
+                       if Connect.form_validate_value field (Some value) <> None
+                       then (state, Continue)
+                       else connect_form_answer state form (Some value)
                  | _ -> (state, Continue))
           | "external" -> (
               match key with
@@ -1633,8 +1708,9 @@ let step_connect_form state form key =
                     Continue )
               | Tui_dialog.Enter ->
                   if form.cf_selected = 0 then
-                    ( set_connect_view state
-                        (Some (Connect_form { form with cf_opened = true })),
+                    (* opened flips only when the executor reports
+                       the browser opened (externalAnswer retry) *)
+                    ( state,
                       Connect_oauth_open
                         (Option.value field.url ~default:"") )
                   else if form.cf_opened then
@@ -1654,22 +1730,52 @@ let step_connect_form state form key =
               in
               (match key with
                | Tui_dialog.Enter ->
+                   (* textAnswer: trim, empty optional skips,
+                      number fields parse, formValidateValue gates
+                      with the error under the description. *)
                    let text = String.trim form.cf_text in
-                   if text = "" && not field.required then
-                     connect_form_answer state form None
-                   else
-                     let value =
-                       match field.field_type with
-                       | "number" | "integer" -> (
-                           match float_of_string_opt text with
-                           | Some _ -> Json.Number text
-                           | None -> Json.String text)
-                       | _ -> Json.String text
-                     in
-                     connect_form_answer state form (Some value)
+                   let value =
+                     if text = "" && not field.required then None
+                     else
+                       Some
+                         (match field.field_type with
+                          | "number" | "integer" -> (
+                              match float_of_string_opt text with
+                              | Some _ -> Json.Number text
+                              | None -> Json.String text)
+                          | _ -> Json.String text)
+                   in
+                   (match Connect.form_validate_value field value with
+                    | Some error ->
+                        ( set_connect_view state
+                            (Some
+                               (Connect_form
+                                  { form with cf_error = Some error })),
+                          Continue )
+                    | None -> connect_form_answer state form value)
                | _ -> (
                    match connect_prompt_edit prompt key with
                    | Some prompt ->
+                       let text = String.trim prompt.cp_text in
+                       let value =
+                         if text = "" && not field.required then None
+                         else
+                           Some
+                             (match field.field_type with
+                              | "number" | "integer" -> (
+                                  match float_of_string_opt text with
+                                  | Some _ -> Json.Number text
+                                  | None -> Json.String text)
+                              | _ -> Json.String text)
+                       in
+                       let cf_error =
+                         match form.cf_error with
+                         | Some _
+                           when Connect.form_validate_value field value
+                                = None ->
+                             None
+                         | error -> error
+                       in
                        ( set_connect_view state
                            (Some
                               (Connect_form
@@ -1677,9 +1783,98 @@ let step_connect_form state form key =
                                    form with
                                    cf_text = prompt.cp_text;
                                    cf_cursor = prompt.cp_cursor;
+                                   cf_error;
                                  })),
                          Continue )
                    | None -> (state, Continue)))))
+
+(* The DialogSelect a form field renders as (boolean/string
+   options, multiselect, external); shared by the pixel image and
+   the mouse layer so geometry cannot drift. String-choice custom
+   and text fields render as their own views (None here). *)
+let connect_form_dialog state form (field : Auth_login.form_field) =
+  let title = Option.value field.title ~default:form.cf_title in
+  let tui = tui state in
+  let build options =
+    let dialog =
+      Tui_dialog.create ~theme:tui.Tui.theme
+        ~color_enabled:tui.Tui.color_enabled ~kind:Tui_dialog.Commands
+        ~title ~title_placeholder:title options
+    in
+    { dialog with Tui_dialog.selected = form.cf_selected }
+  in
+  match field.field_type with
+  | "boolean" | "string"
+    when (field.options <> [] || field.field_type = "boolean")
+         && not (field.custom && field.field_type = "string") ->
+      let options =
+        if field.field_type = "boolean" then
+          Connect.boolean_options ~default:field.default
+          |> List.map (fun (label, value) ->
+                 Tui_dialog.make_item ~value:(string_of_bool value)
+                   ~title:label ())
+        else
+          List.map
+            (fun (value, label) ->
+              Tui_dialog.make_item ~value ~title:label ())
+            field.options
+      in
+      let options =
+        options
+        @
+        if field.required then []
+        else [ Tui_dialog.make_item ~value:"" ~title:Connect.skip_title () ]
+      in
+      Some (build options)
+  | "multiselect" when not form.cf_editing ->
+      let invalid =
+        Connect.form_validate_value field
+          (Some
+             (Json.Array
+                (List.map (fun value -> Json.String value) form.cf_multi)))
+      in
+      let options =
+        List.map
+          (fun (value, label) ->
+            Tui_dialog.make_item ~value
+              ~title:
+                (Printf.sprintf "[%s] %s"
+                   (if List.mem value form.cf_multi then "x" else " ")
+                   label)
+              ~disabled:
+                (not (List.mem value form.cf_multi)
+                && (match field.max_items with
+                    | Some max -> List.length form.cf_multi >= max
+                    | None -> false))
+              ())
+          field.options
+        @ (if field.custom then
+             [
+               Tui_dialog.make_item ~value:"\000custom"
+                 ~title:Connect.type_your_own_title ();
+             ]
+           else [])
+        @ [
+            Tui_dialog.make_item ~value:"\000continue"
+              ~title:Connect.continue_title ?description:invalid
+              ~disabled:(invalid <> None) ();
+          ]
+      in
+      Some (build options)
+  | "external" ->
+      let options =
+        [
+          Tui_dialog.make_item ~value:"open"
+            ~title:(Connect.open_link_title ~opened:form.cf_opened)
+            ?description:field.url ();
+          Tui_dialog.make_item ~value:"finished"
+            ~title:Connect.i_finished_title
+            ?description:field.description
+            ~disabled:(not form.cf_opened) ();
+        ]
+      in
+      Some (build options)
+  | _ -> None
 
 let step_connect_view state view key =
   match view with
@@ -1925,6 +2120,288 @@ let step_connect_view state view key =
           | None -> (state, Continue)))
   | Connect_form form -> step_connect_form state form key
 
+(* --- connect subview mouse layer ---
+   DialogSelect rows/footer/backdrop for accounts, methods and
+   form selects; OAuthView footer copy/open + link rows;
+   DialogPrompt Submit/backdrop; StringChoiceField numbered rows
+   and footer. notty Drag is the hover-move. *)
+let step_connect_mouse state view kind ~x ~y =
+  let w = width state and h = height state in
+  let theme = (tui state).Tui.theme in
+  let mouse_kind =
+    match kind with
+    | `Drag -> Some Tui_dialog.Mouse_move
+    | `Press `Left -> Some Tui_dialog.Mouse_down
+    | `Release -> Some Tui_dialog.Mouse_up
+    | _ -> None
+  in
+  let scroll_delta =
+    match kind with
+    | `Press (`Scroll `Down) -> Some 3
+    | `Press (`Scroll `Up) -> Some (-3)
+    | _ -> None
+  in
+  (* medium prompt/dialog box shared geometry *)
+  let bw = Tui_pixel.box_width ~width:w Tui_dialog.Medium in
+  let box_x = max 0 ((w - bw) / 2) in
+  let box_y = int_of_float (Float.ceil (float_of_int h /. 4.0)) in
+  let inner = max 0 (bw - (2 * Tui_dialog.dialog_inset)) in
+  let backdrop_close =
+    kind = `Release
+    && (x < box_x || x >= box_x + bw || y < box_y
+       || (y = box_y + 1
+           && x >= box_x + bw - Tui_dialog.dialog_inset - 3
+           && x < box_x + bw - Tui_dialog.dialog_inset))
+  in
+  let wrap_lines text = Tui_dialog.wrap_line_count (max 1 inner) text in
+  let description_height parts =
+    match parts with
+    | [] -> 0
+    | _ ->
+        List.fold_left ( + ) 0 parts + (List.length parts - 1) + 1
+  in
+  let prompt_mouse description_parts =
+    let lay = Tui_pixel.prompt_layout ~width:w ~height:h () in
+    let button_y =
+      lay.prompt_button_y + description_height description_parts
+    in
+    match kind with
+    | `Release
+      when y = button_y && x >= lay.prompt_button_x
+           && x < lay.prompt_button_x + lay.prompt_button_width ->
+        step_connect_view state view Tui_dialog.Enter
+    | _ when backdrop_close -> (close_connect state, Continue)
+    | _ -> (state, Continue)
+  in
+  match view with
+  | ( Connect_accounts { integration_id; dialog; deleting = _ }
+    | Connect_methods { integration_id; dialog } ) -> (
+      let deleting =
+        match view with
+        | Connect_accounts { deleting; _ } -> deleting
+        | _ -> None
+      in
+      let footer_hover =
+        Tui_dialog.footer_action_at ~width:w ~height:h dialog ~x ~y
+      in
+      let state = { state with footer_hover } in
+      match scroll_delta with
+      | Some delta ->
+          let dialog = Tui_dialog.move dialog delta in
+          let view =
+            match view with
+            | Connect_accounts _ ->
+                Connect_accounts { integration_id; dialog; deleting }
+            | _ -> Connect_methods { integration_id; dialog }
+          in
+          (set_connect_view state (Some view), Continue)
+      | None -> (
+          match mouse_kind with
+          | None -> (state, Continue)
+          | Some mouse_kind -> (
+              let dialog, action =
+                Tui_dialog.mouse_step ~width:w ~height:h dialog
+                  mouse_kind ~x ~y
+              in
+              let view =
+                match view with
+                | Connect_accounts _ ->
+                    Connect_accounts { integration_id; dialog; deleting }
+                | _ -> Connect_methods { integration_id; dialog }
+              in
+              let state = set_connect_view state (Some view) in
+              match action with
+              | Tui_dialog.Mouse_continue -> (state, Continue)
+              | Tui_dialog.Mouse_close -> (close_connect state, Continue)
+              | Tui_dialog.Mouse_select _ ->
+                  step_connect_view state view Tui_dialog.Enter
+              | Tui_dialog.Mouse_footer index -> (
+                  match List.nth_opt dialog.footer_actions index with
+                  | Some (_, "ctrl+r") ->
+                      step_connect_view state view Tui_dialog.Ctrl_r
+                  | Some (_, "ctrl+d") ->
+                      step_connect_view state view Tui_dialog.Ctrl_d
+                  | _ -> (state, Continue)))))
+  | Connect_key prompt ->
+      prompt_mouse
+        (match prompt.cp_error with
+         | Some error -> [ wrap_lines error ]
+         | None -> [])
+  | Connect_oauth_code (prompt, attempt)
+  | Connect_oauth_paste (prompt, attempt) ->
+      let paste =
+        match view with Connect_oauth_paste _ -> true | _ -> false
+      in
+      prompt_mouse
+        ([ wrap_lines attempt.instructions ]
+        @ (match attempt.notice with
+           | Some notice -> [ wrap_lines notice ]
+           | None -> [])
+        @ [ List.length (Connect.link_rows ~terminal_width:w attempt.url) ]
+        @ (if paste then [ wrap_lines Connect.paste_waiting_text ] else [])
+        @
+        match prompt.cp_error with
+        | Some error -> [ wrap_lines error ]
+        | None -> [])
+  | Connect_rename_account _ -> prompt_mouse []
+  | Connect_oauth { attempt; message; _ } -> (
+      match attempt with
+      | None ->
+          if backdrop_close then (close_connect state, Continue)
+          else (state, Continue)
+      | Some attempt ->
+          let footer_hover =
+            Tui_pixel.connect_oauth_footer_at ~theme ~width:w ~height:h
+              ~attempt ~message ~x ~y
+          in
+          let state = { state with footer_hover } in
+          (match kind with
+           | `Release -> (
+               match footer_hover with
+               | Some 0 ->
+                   ( state,
+                     Connect_oauth_copy (Connect.copy_value attempt) )
+               | Some _ -> (state, Connect_oauth_open attempt.url)
+               | None ->
+                   if
+                     Tui_pixel.connect_oauth_link_at ~theme ~width:w
+                       ~height:h ~attempt ~message ~x ~y
+                   then (state, Connect_oauth_open attempt.url)
+                   else if backdrop_close then
+                     (close_connect state, Continue)
+                   else (state, Continue))
+           | _ -> (state, Continue)))
+  | Connect_command _ ->
+      (* large dialog, esc close label *)
+      let bw = Tui_pixel.box_width ~width:w Tui_dialog.Large in
+      let box_x = max 0 ((w - bw) / 2) in
+      if
+        kind = `Release
+        && (x < box_x || x >= box_x + bw || y < box_y
+           || (y = box_y + 1
+               && x >= box_x + bw - Tui_dialog.dialog_inset - 3
+               && x < box_x + bw - Tui_dialog.dialog_inset))
+      then (close_connect state, Continue)
+      else (state, Continue)
+  | Connect_form form -> (
+      match connect_form_current form with
+      | None ->
+          if backdrop_close then (close_connect state, Continue)
+          else (state, Continue)
+      | Some field -> (
+          match connect_form_dialog state form field with
+          | Some dialog -> (
+              let footer_hover =
+                Tui_dialog.footer_action_at ~width:w ~height:h dialog ~x ~y
+              in
+              let state = { state with footer_hover } in
+              match scroll_delta with
+              | Some delta ->
+                  let count = List.length dialog.options in
+                  let selected =
+                    max 0 (min (count - 1) (form.cf_selected + delta))
+                  in
+                  ( set_connect_view state
+                      (Some
+                         (Connect_form
+                            { form with cf_selected = selected })),
+                    Continue )
+              | None -> (
+                  match mouse_kind with
+                  | None -> (state, Continue)
+                  | Some mouse_kind -> (
+                      let dialog, action =
+                        Tui_dialog.mouse_step ~width:w ~height:h dialog
+                          mouse_kind ~x ~y
+                      in
+                      let form =
+                        { form with cf_selected = dialog.selected }
+                      in
+                      let state =
+                        set_connect_view state (Some (Connect_form form))
+                      in
+                      match action with
+                      | Tui_dialog.Mouse_continue -> (state, Continue)
+                      | Tui_dialog.Mouse_close ->
+                          (close_connect state, Continue)
+                      | Tui_dialog.Mouse_select _ ->
+                          step_connect_form state form Tui_dialog.Enter
+                      | Tui_dialog.Mouse_footer _ -> (state, Continue))))
+          | None ->
+              if
+                field.field_type = "string" && field.options <> []
+                && field.custom
+              then
+                (* StringChoiceField numbered rows *)
+                let rows = field.options in
+                let body_y =
+                  box_y + 3
+                  + (match field.description with
+                     | Some text -> wrap_lines text + 1
+                     | None -> 0)
+                in
+                let row_at =
+                  if x < box_x + Tui_dialog.dialog_inset
+                     || x >= box_x + bw - Tui_dialog.dialog_inset
+                  then None
+                  else
+                    (* entries: option rows gap-separated, custom
+                       and skip appended directly (render shape) *)
+                    let option_y index = body_y + (2 * index) in
+                    let custom_y =
+                      if rows = [] then body_y
+                      else option_y (List.length rows - 1) + 1
+                    in
+                    if y >= body_y && y < custom_y && (y - body_y) mod 2 = 0
+                    then Some ((y - body_y) / 2)
+                    else if y = custom_y then Some (List.length rows)
+                    else if (not field.required) && y = custom_y + 1 then
+                      Some (List.length rows + 1)
+                    else None
+                in
+                (match (kind, row_at) with
+                 | (`Drag | `Press `Left), Some index ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               { form with cf_selected = index })),
+                       Continue )
+                 | `Release, Some index ->
+                     let form = { form with cf_selected = index } in
+                     let state =
+                       set_connect_view state (Some (Connect_form form))
+                     in
+                     if form.cf_editing then
+                       (* editing: custom row submit, others back *)
+                       if index = List.length rows then
+                         step_connect_form state form Tui_dialog.Enter
+                       else
+                         ( set_connect_view state
+                             (Some
+                                (Connect_form
+                                   { form with cf_editing = false })),
+                           Continue )
+                     else step_connect_form state form Tui_dialog.Enter
+                 | _ when backdrop_close ->
+                     if form.cf_editing then
+                       ( set_connect_view state
+                           (Some
+                              (Connect_form
+                                 { form with cf_editing = false })),
+                         Continue )
+                     else (close_connect state, Continue)
+                 | _ -> (state, Continue))
+              else
+                (* text / multiselect custom prompt *)
+                prompt_mouse
+                  ((match field.description with
+                    | Some text -> [ wrap_lines text ]
+                    | None -> [])
+                  @
+                  match form.cf_error with
+                  | Some error -> [ wrap_lines error ]
+                  | None -> [])))
+
 (* --- main step --- *)
 
 let rec step_term_event ?(now = Unix.gettimeofday ()) state
@@ -1962,7 +2439,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       in
       let w = width state and h = height state in
       let theme = (tui state).Tui.theme in
-      (match (state.panel, state.dialog) with
+      (match state.connect_view with
+       | Some view -> step_connect_mouse state view kind ~x ~y
+       | None -> (
+      match (state.panel, state.dialog) with
        | Some (Rename, _), _ -> (
            let lay = Tui_pixel.prompt_layout ~width:w ~height:h () in
            match kind with
@@ -2101,7 +2581,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                      Tui_screens.toast_resume
                        ~now_ms:(now *. 1000.0) state.toast_queue;
                  },
-                 Continue )))
+                 Continue ))))
   | `Paste `Start ->
       let app = state.live.app in
       ( { state with
@@ -2887,9 +3367,16 @@ let connect_view_image state view =
             ~message:Connect.connecting_external ()
       | Some field ->
           let title = Option.value field.title ~default:form.cf_title in
-          (match field.field_type with
-           | "boolean" | "string" when field.options <> [] || field.field_type = "boolean" ->
-               if field.custom && field.field_type = "string" then
+          (match connect_form_dialog state form field with
+           | Some dialog ->
+               Tui_pixel.connect_form_select_image ~base ~new_designs
+                 ~theme ~width ~height
+                 ?footer_hovered:state.footer_hover dialog
+           | None ->
+               if
+                 field.field_type = "string" && field.options <> []
+                 && field.custom
+               then
                  let rows =
                    List.map (fun (_, label) -> (label, None)) field.options
                  in
@@ -2899,112 +3386,14 @@ let connect_view_image state view =
                    ~selected:form.cf_selected ~editing:form.cf_editing
                    ~value:form.cf_text ~required:field.required
                    ?error:form.cf_error ()
-               else
-                 let options =
-                   if field.field_type = "boolean" then
-                     Connect.boolean_options ~default:field.default
-                     |> List.map (fun (label, value) ->
-                            Tui_dialog.make_item
-                              ~value:(string_of_bool value) ~title:label ())
-                   else
-                     List.map
-                       (fun (value, label) ->
-                         Tui_dialog.make_item ~value ~title:label ())
-                       field.options
-                 in
-                 let options =
-                   options
-                   @
-                   if field.required then []
-                   else
-                     [
-                       Tui_dialog.make_item ~value:"" ~title:Connect.skip_title
-                         ();
-                     ]
-                 in
-                 let dialog =
-                   Tui_dialog.create ~theme
-                     ~color_enabled:(tui state).Tui.color_enabled
-                     ~kind:Tui_dialog.Commands ~title
-                     ~title_placeholder:title options
-                 in
-                 let dialog =
-                   { dialog with Tui_dialog.selected = form.cf_selected }
-                 in
-                 Tui_pixel.connect_form_select_image ~base ~new_designs
-                   ~theme ~width ~height dialog
-           | "multiselect" ->
-               let options =
-                 List.map
-                   (fun (value, label) ->
-                     Tui_dialog.make_item ~value
-                       ~title:
-                         (Printf.sprintf "[%s] %s"
-                            (if List.mem value form.cf_multi then "x"
-                             else " ")
-                            label)
-                       ~disabled:
-                         (not (List.mem value form.cf_multi)
-                         && (match field.max_items with
-                             | Some max ->
-                                 List.length form.cf_multi >= max
-                             | None -> false))
-                       ())
-                   field.options
-                 @ (if field.custom then
-                      [
-                        Tui_dialog.make_item ~value:"\000custom"
-                          ~title:Connect.type_your_own_title ();
-                      ]
-                    else [])
-                 @ [
-                     Tui_dialog.make_item ~value:"\000continue"
-                       ~title:Connect.continue_title ();
-                   ]
-               in
-               if form.cf_editing then
+               else if field.field_type = "multiselect" && form.cf_editing
+               then
                  Tui_pixel.connect_form_text_image ~base ~new_designs
                    ~theme ~width ~height ~title:form.cf_title
                    ~placeholder:Connect.type_your_own_title
                    ~value:form.cf_text ~cursor:form.cf_cursor ()
                else
-                 let dialog =
-                   Tui_dialog.create ~theme
-                     ~color_enabled:(tui state).Tui.color_enabled
-                     ~kind:Tui_dialog.Commands ~title
-                     ~title_placeholder:title options
-                 in
-                 let dialog =
-                   { dialog with Tui_dialog.selected = form.cf_selected }
-                 in
-                 Tui_pixel.connect_form_select_image ~base ~new_designs
-                   ~theme ~width ~height dialog
-           | "external" ->
-               let options =
-                 [
-                   Tui_dialog.make_item ~value:"open"
-                     ~title:
-                       (Connect.open_link_title ~opened:form.cf_opened)
-                     ?description:field.url ();
-                   Tui_dialog.make_item ~value:"finished"
-                     ~title:Connect.i_finished_title
-                     ?description:field.description
-                     ~disabled:(not form.cf_opened) ();
-                 ]
-               in
-               let dialog =
-                 Tui_dialog.create ~theme
-                   ~color_enabled:(tui state).Tui.color_enabled
-                   ~kind:Tui_dialog.Commands ~title
-                   ~title_placeholder:title options
-               in
-               let dialog =
-                 { dialog with Tui_dialog.selected = form.cf_selected }
-               in
-               Tui_pixel.connect_form_select_image ~base ~new_designs
-                 ~theme ~width ~height dialog
-           | _ ->
-               Tui_pixel.connect_form_text_image ~base ~new_designs ~theme
+                 Tui_pixel.connect_form_text_image ~base ~new_designs ~theme
                  ~width ~height ~title
                  ?placeholder:
                    (if field.field_type = "string" then None else None)
@@ -3112,6 +3501,72 @@ let cursor_of_state state =
       (Tui_pixel.prompt_cursor ~width:(width state)
          ~height:(height state) ~value:state.rename_text
          ~cursor:state.rename_cursor)
+  else if state.connect_view <> None then
+    (* DialogPrompt textarea cursor, description rows above it *)
+    let w = width state and h = height state in
+    let bw = Tui_pixel.box_width ~width:w Tui_dialog.Medium in
+    let inner = max 1 (bw - (2 * Tui_dialog.dialog_inset)) in
+    let wrap text = Tui_dialog.wrap_line_count inner text in
+    let cursor_at description_parts value cursor =
+      let lay = Tui_pixel.prompt_layout ~width:w ~height:h () in
+      let offset =
+        match description_parts with
+        | [] -> 0
+        | parts ->
+            List.fold_left ( + ) 0 parts + (List.length parts - 1) + 1
+      in
+      let x, _y =
+        Tui_pixel.prompt_cursor ~width:w ~height:h ~value ~cursor
+      in
+      Some (x, lay.prompt_input_y + offset)
+    in
+    (match state.connect_view with
+     | Some (Connect_key prompt) ->
+         cursor_at
+           (match prompt.cp_error with
+            | Some error -> [ wrap error ]
+            | None -> [])
+           prompt.cp_text prompt.cp_cursor
+     | Some (Connect_oauth_code (prompt, attempt))
+     | Some (Connect_oauth_paste (prompt, attempt)) ->
+         let paste =
+           match state.connect_view with
+           | Some (Connect_oauth_paste _) -> true
+           | _ -> false
+         in
+         cursor_at
+           ([ wrap attempt.instructions ]
+           @ (match attempt.notice with
+              | Some notice -> [ wrap notice ]
+              | None -> [])
+           @ [ List.length (Connect.link_rows ~terminal_width:w attempt.url) ]
+           @ (if paste then [ wrap Connect.paste_waiting_text ] else [])
+           @
+           match prompt.cp_error with
+           | Some error -> [ wrap error ]
+           | None -> [])
+           prompt.cp_text prompt.cp_cursor
+     | Some (Connect_rename_account rename) ->
+         cursor_at [] rename.text rename.cursor
+     | Some (Connect_form form) -> (
+         match connect_form_current form with
+         | Some field
+           when form.cf_editing
+                || (field.field_type <> "boolean"
+                   && field.field_type <> "multiselect"
+                   && field.field_type <> "external"
+                   && field.options = []) ->
+             cursor_at
+               ((match field.description with
+                 | Some text -> [ wrap text ]
+                 | None -> [])
+               @
+               match form.cf_error with
+               | Some error -> [ wrap error ]
+               | None -> [])
+               form.cf_text form.cf_cursor
+         | _ -> None)
+     | _ -> None)
   else if dialog_open state then
     match state.dialog with
     | Some (_, dialog) ->

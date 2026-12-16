@@ -1811,6 +1811,88 @@ let connect_description_image ~(theme : Tui_theme.t) ~width ?instructions ?notic
   in
   gap_rows ~bg ~width parts
 
+let connect_oauth_body_image ~(theme : Tui_theme.t) ~width ?url
+    ?instructions ?notice ~message () =
+  let bg = theme.Tui_theme.dialog_background_base in
+  gap_rows ~bg ~width
+    ((match url with
+      | Some _ ->
+          [
+            connect_description_image ~theme ~width ?instructions ?notice
+              ?url ();
+          ]
+      | None -> [])
+    @ [ paragraph ~fg:theme.text_muted ~bg ~width message ])
+
+(* Mouse geometry for OAuthView, sharing the rendered body height:
+   footer band content row and primary action spans (copy, open),
+   and the link rows at the top of the body. *)
+let connect_oauth_geometry ~theme ~width ~height
+    ~(attempt : Connect.attempt) ~message =
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let box_x = max 0 ((width - bw) / 2) in
+  let box_y = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
+  let body =
+    connect_oauth_body_image ~theme ~width:inner ~url:attempt.url
+      ~instructions:attempt.instructions ?notice:attempt.notice ~message
+      ()
+  in
+  (* pad 1 + header 1 + gap 1, body, footer gap 1, band top 1 *)
+  let footer_y = box_y + 3 + I.height body + 2 in
+  let actions =
+    [ (Connect.copy_action_title attempt, "c"); ("open link", "enter") ]
+  in
+  let widths =
+    List.map
+      (fun (title, key) -> Tui.text_width title + Tui.text_width key + 3)
+      actions
+  in
+  let total =
+    List.fold_left ( + ) 0 widths + max 0 (List.length widths - 1)
+  in
+  let footer_x = box_x + bw - (inset - 1) - total in
+  let link_rows =
+    List.length (Connect.link_rows ~terminal_width:width attempt.url)
+  in
+  (box_x, box_y, bw, footer_x, footer_y, widths, box_y + 3, link_rows)
+
+let connect_oauth_footer_at ~theme ~width ~height ~attempt ~message ~x ~y =
+  let _box_x, _box_y, _bw, footer_x, footer_y, widths, _link_y, _rows =
+    connect_oauth_geometry ~theme ~width ~height ~attempt ~message
+  in
+  if y <> footer_y then None
+  else
+    let rec go index cursor = function
+      | [] -> None
+      | w :: rest ->
+          if x >= cursor && x < cursor + w then Some index
+          else go (index + 1) (cursor + w + 1) rest
+    in
+    go 0 footer_x widths
+
+let connect_oauth_link_at ~theme ~width ~height ~attempt ~message ~x ~y =
+  let box_x, _box_y, bw, _fx, _fy, _widths, link_y, link_rows =
+    connect_oauth_geometry ~theme ~width ~height ~attempt ~message
+  in
+  (* description parts: instructions, notice, then link rows *)
+  let inner = max 0 (bw - (2 * inset)) in
+  let lines text =
+    I.height
+      (paragraph ~fg:theme.text_muted
+         ~bg:theme.Tui_theme.dialog_background_base ~width:inner text)
+  in
+  let offset =
+    lines attempt.instructions + 1
+    + (match attempt.notice with
+       | Some notice -> lines notice + 1
+       | None -> 0)
+  in
+  x >= box_x + inset
+  && x < box_x + bw - inset
+  && y >= link_y + offset
+  && y < link_y + offset + link_rows
+
 (* OAuthView: link rows, instructions, notice, waiting message;
    primary copy/open actions in the band, legacy secondary
    open o / copy c. Also the external/starting message view. *)
@@ -1818,19 +1900,11 @@ let connect_oauth_view_image ?base ?(new_designs = true) ~(theme : Tui_theme.t) 
     ~height ~title ?url ?instructions ?notice ~message
     ?(copy_title = "copy link") ?(can_copy = false) ?(can_open = false)
     ?footer_hovered () =
-  let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width Tui_dialog.Medium in
   let inner = max 0 (bw - (2 * inset)) in
   let body =
-    gap_rows ~bg ~width:inner
-      ((match url with
-        | Some _ ->
-            [
-              connect_description_image ~(theme : Tui_theme.t) ~width:inner ?instructions
-                ?notice ?url ();
-            ]
-        | None -> [])
-      @ [ paragraph ~fg:theme.text_muted ~bg ~width:inner message ])
+    connect_oauth_body_image ~theme ~width:inner ?url ?instructions
+      ?notice ~message ()
   in
   let primary =
     (if can_copy then [ (copy_title, "c") ] else [])
