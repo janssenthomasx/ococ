@@ -582,7 +582,7 @@ let message_to_text = function
       |> String.concat "\n"
   | Message (Message.Synthetic synthetic) ->
       "[Synthetic context]: " ^ synthetic.text
-  | Message (Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _)
+  | Message (Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ | Message.Compaction _)
     ->
       ""
 
@@ -1050,7 +1050,7 @@ let flatten_entry level entry =
                           ]
                     | Message.Streaming _ | Message.Running _ -> [ call ]))
           |> String.concat "\n"
-    | Message (Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _)
+    | Message (Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ | Message.Compaction _)
       ->
         ""
 
@@ -1202,3 +1202,73 @@ let plan ?(jobs = false) ~settings ~limit ~model ~reason ~estimate entries =
               ~jobs ();
           update = previous <> None;
         }
+
+(* ---------- history window (history.ts + to-llm-message.ts) ---------- *)
+
+let entry_of_message = function
+  | Message.Compaction { base; reason; status } ->
+      Compaction
+        {
+          base;
+          reason = (if reason = "manual" then Manual else Auto);
+          status =
+            (match status with
+             | Message.Compaction_running { summary } -> Running { summary }
+             | Message.Compaction_completed c ->
+                 Completed
+                   {
+                     model = c.model;
+                     credentialID = c.credentialID;
+                     native_messages = c.native_messages;
+                     summary = c.summary;
+                     cost = c.cost;
+                     tokens = c.tokens;
+                   }
+             | Message.Compaction_failed f ->
+                 Failed { error = f.error; cost = f.cost; tokens = f.tokens });
+        }
+  | message -> Message message
+
+let entries_of_history history = List.map entry_of_message history
+
+(* History loads from the latest completed compaction: earlier
+   messages drop, the checkpoint opens the window as a synthetic
+   user text, and the kept tail (metadata.keepID onward, or the
+   stored recent text) follows it. Running/failed compactions
+   carry no window and drop out of the model history. *)
+let window_history history =
+  let entries = entries_of_history history in
+  let latest =
+    last_index_where is_completed_compaction entries
+  in
+  if latest < 0 then
+    List.filter
+      (function Message.Compaction _ -> false | _ -> true)
+      history
+  else
+    let checkpoint = List.nth entries latest in
+    let summary = Option.value (previous_summary [ checkpoint ]) ~default:"" in
+    let kept =
+      match checkpoint with
+      | Compaction message -> (
+          match keep_id message with
+          | Some keep ->
+              let rec from_keep = function
+                | [] -> []
+                | entry :: rest ->
+                    if entry_id entry = keep then entry :: rest
+                    else from_keep rest
+              in
+              from_keep (List.filteri (fun i _ -> i < latest) entries)
+              |> List.map message_to_text
+              |> List.filter (fun text -> text <> "")
+              |> String.concat "\n\n"
+          | None -> kept_text message)
+      | Message _ -> ""
+    in
+    let after =
+      history
+      |> List.filteri (fun i _ -> i > latest)
+      |> List.filter (function Message.Compaction _ -> false | _ -> true)
+    in
+    Message.synthetic (checkpoint_text ~summary ~kept) :: after

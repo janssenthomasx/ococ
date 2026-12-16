@@ -1642,6 +1642,83 @@ and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
    onto the server event bus when serving. *)
 let goal_event_producer : Server_events.t option ref = ref None
 
+(* Compaction execution (session/compaction.ts): the summary call
+   runs through the same runner routing as a turn, with the
+   flattened transcript and summary prompt as the request; events
+   publish on the server bus when serving. *)
+let compaction_executor ctx =
+  let summarize ~session_id ~transcript ~prompt =
+    let session = Session_store.get ctx.store session_id in
+    let agent_id =
+      Option.value
+        (Option.bind session (fun session -> session.Session.agent))
+        ~default:Session.default_agent
+    in
+    let model =
+      match Option.bind session (fun session -> session.Session.model) with
+      | Some model -> model
+      | None -> (
+          match default_model_ref ctx with
+          | Some model -> model
+          | None -> { Message.id = ""; providerID = ""; variant = None })
+    in
+    let text = Buffer.create 256 in
+    let request : Session_runner.request =
+      {
+        session_id;
+        agent = agent_info ctx agent_id;
+        model;
+        step = 1;
+        attempt = 1;
+        last_step = false;
+        system = [];
+        history =
+          [
+            Message.user transcript;
+            Message.user prompt;
+          ];
+      }
+    in
+    match
+      Runner_routing.stream
+        ~on_event:(function
+          | Turn.Text_delta { text = delta; _ } ->
+              Buffer.add_string text delta
+          | _ -> ())
+        (runner_config ?session ctx) request
+    with
+    | Ok _ -> Ok (Buffer.contents text)
+    | Error error -> Error error.Session_runner.error
+  in
+  let limit =
+    match default_model_ref ctx with
+    | Some model -> (
+        match Models_catalog.find_model ctx.catalog model.providerID model.id with
+        | Some info ->
+            {
+              Compaction.context = info.limit_context;
+              input = Option.value info.limit_input ~default:0;
+              output = info.limit_output;
+            }
+        | None -> { Compaction.context = 0; input = 0; output = 0 })
+    | None -> { Compaction.context = 0; input = 0; output = 0 }
+  in
+  Compaction_exec.create ~deep:ctx.deep ~store:ctx.store
+    ~ops:
+      {
+        (Compaction_exec.default_ops ~summarize) with
+        publish =
+          (fun event ->
+            match !goal_event_producer with
+            | Some producer ->
+                Server_events.publish_compaction_event producer event
+            | None -> ());
+        persist = persist_session ctx;
+        clear_media = Media_limit_wire.clear_session;
+        settings = Compaction.settings_of_config ctx.config;
+        limit;
+      }
+
 let build_goal ctx =
   let generate ~session_id ~prompt =
     let session = Session_store.get ctx.store session_id in
@@ -1710,6 +1787,9 @@ let build_goal ctx =
       ignore
         (Cli_wire.compact_admission ~deep:ctx.deep ~store:ctx.store
            ~session_id);
+      (* execution.wake: drain consumes the compaction control
+         and runs the summary now. *)
+      Compaction_exec.wake (compaction_executor ctx) ~session_id ();
       match Session_store.get ctx.store session_id with
       | Some session -> persist_session ctx session
       | None -> ())
@@ -4559,6 +4639,9 @@ let serve_command args =
                    Server_handlers.make_context ~directory
                      ~project_id:(project_id_of directory) ~version
                      ~tmp:paths.tmp ~worktree ~deep:ctx.deep
+                     ~compaction_wake:(fun session_id ->
+                       Compaction_exec.wake (compaction_executor ctx)
+                         ~session_id ())
                      ~config_entries:
                        (Server_seed.entries_json ctx.config_entries)
                      ctx.store

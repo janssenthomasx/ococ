@@ -9,8 +9,8 @@
    object of DateTimeUtcFromMillis numbers (milliseconds). Assistant
    [content] items are tagged by [type] (text/reasoning/tool) and
    tool [state] by [status] (streaming/running/completed/error).
-   Variants not yet in Message.t (location-switched, skill, shell,
-   compaction) decode to an error rather than being invented here. *)
+   Variants not yet in Message.t (location-switched, skill, shell)
+   decode to an error rather than being invented here. *)
 
 type json = Message.json
 
@@ -482,6 +482,52 @@ let to_json message =
         @ (("type", Message.String "idle")
            :: ("outcome", Message.String m.outcome)
            :: opt_field "error" (Option.map error_to_json m.error) [])
+    | Message.Compaction m ->
+        let status, extra =
+          match m.status with
+          | Message.Compaction_running { summary } ->
+              ("running", [ ("summary", Message.String summary) ])
+          | Message.Compaction_completed c ->
+              let fields = [ ("summary", Message.String c.summary) ] in
+              let fields =
+                opt_field "model" (Option.map model_ref_to_json c.model) fields
+              in
+              let fields =
+                opt_field "credentialID"
+                  (Option.map (fun v -> Message.String v) c.credentialID)
+                  fields
+              in
+              let fields =
+                opt_field "native"
+                  (Option.map
+                     (fun messages ->
+                       Message.Object [ ("messages", Message.Array messages) ])
+                     c.native_messages)
+                  fields
+              in
+              let fields =
+                opt_field "cost" (Option.map (fun v -> Message.Float v) c.cost)
+                  fields
+              in
+              let fields =
+                opt_field "tokens" (Option.map tokens_to_json c.tokens) fields
+              in
+              ("completed", fields)
+          | Message.Compaction_failed f ->
+              let fields = [ ("error", error_to_json f.error) ] in
+              let fields =
+                opt_field "cost" (Option.map (fun v -> Message.Float v) f.cost)
+                  fields
+              in
+              let fields =
+                opt_field "tokens" (Option.map tokens_to_json f.tokens) fields
+              in
+              ("failed", fields)
+        in
+        base
+        @ (("type", Message.String "compaction")
+           :: ("status", Message.String status)
+           :: ("reason", Message.String m.reason) :: extra)
   in
   Message.Object fields
 
@@ -571,6 +617,64 @@ let of_json value =
       else
         let* error = opt_error fields "error" in
         Ok (Message.Idle { base; outcome; error })
+  | "compaction" ->
+      let* status = Result.bind (required "status" fields) as_string in
+      let* reason = Result.bind (required "reason" fields) as_string in
+      if not (List.mem reason [ "auto"; "manual" ]) then
+        Error ("invalid compaction reason: " ^ reason)
+      else
+        let opt_tokens =
+          match field "tokens" fields with
+          | None -> Ok None
+          | Some value ->
+              let* parsed = tokens_of_json value in
+              Ok (Some parsed)
+        in
+        let* status =
+          match status with
+          | "running" ->
+              let* summary =
+                Result.bind (required "summary" fields) as_string
+              in
+              Ok (Message.Compaction_running { summary })
+          | "completed" ->
+              let* model =
+                match field "model" fields with
+                | None -> Ok None
+                | Some value ->
+                    let* parsed = model_ref_of_json value in
+                    Ok (Some parsed)
+              in
+              let* credentialID = opt_string fields "credentialID" in
+              let* native_messages =
+                match field "native" fields with
+                | None -> Ok None
+                | Some (Message.Object native) -> (
+                    match List.assoc_opt "messages" native with
+                    | Some (Message.Array messages) -> Ok (Some messages)
+                    | _ -> Error "expected native.messages array")
+                | Some _ -> Error "expected native object"
+              in
+              let* summary =
+                Result.bind (required "summary" fields) as_string
+              in
+              let* cost = opt_float fields "cost" in
+              let* tokens = opt_tokens in
+              Ok
+                (Message.Compaction_completed
+                   { model; credentialID; native_messages; summary; cost; tokens })
+          | "failed" ->
+              let* error =
+                match field "error" fields with
+                | Some value -> error_of_json value
+                | None -> Error "missing field: error"
+              in
+              let* cost = opt_float fields "cost" in
+              let* tokens = opt_tokens in
+              Ok (Message.Compaction_failed { error; cost; tokens })
+          | other -> Error ("invalid compaction status: " ^ other)
+        in
+        Ok (Message.Compaction { base; reason; status })
   | other -> Error ("unknown message type: " ^ other)
 
 (* --- JSON text --- *)

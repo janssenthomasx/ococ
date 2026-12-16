@@ -764,7 +764,7 @@ let tool_names (request : Session_runner.request) =
               | Message.Tool { id; name; _ } -> Some (id, name) | _ -> None)
             content
       | _ -> [])
-    request.history
+    (Compaction.window_history request.history)
 
 let gemini_messages (request : Session_runner.request) =
   let names = tool_names request in
@@ -818,9 +818,10 @@ let gemini_messages (request : Session_runner.request) =
                 | None ->
                     Provider_gemini.Tool_result { id; name; content })
               results
-      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
+      | Message.Compaction _ ->
           [])
-    request.history
+    (Compaction.window_history request.history)
 
 let bedrock_messages (request : Session_runner.request) =
   List.concat_map
@@ -856,9 +857,10 @@ let bedrock_messages (request : Session_runner.request) =
                     Provider_bedrock.Tool_result
                       { id; content; json = None; is_error })
               results
-      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
+      | Message.Compaction _ ->
           [])
-    request.history
+    (Compaction.window_history request.history)
 
 (* ---------- request construction ---------- *)
 

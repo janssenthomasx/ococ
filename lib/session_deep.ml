@@ -409,6 +409,7 @@ let copy_message new_id message =
   | Message.ModelSelected m ->
       Message.ModelSelected { m with base = base m.base }
   | Message.Idle m -> Message.Idle { m with base = base m.base }
+  | Message.Compaction m -> Message.Compaction { m with base = base m.base }
 
 type fork_error =
   | Fork_message_not_found of string

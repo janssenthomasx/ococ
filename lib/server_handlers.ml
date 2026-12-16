@@ -41,13 +41,16 @@ type context = {
   config_entries : Json.t list;
   worktree : Worktree_wire.wiring option;
   deep : Session_deep.state;
+  (* execution.wake after a compaction admission: drains the
+     compaction control (summary execution) when wired. *)
+  compaction_wake : (string -> unit) option;
 }
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(version = "unknown") ?(urls = []) ?(tmp = "/tmp/opencode") ?hostname
     ?(models = []) ?default_model ?(providers = []) ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
-    store =
+    ?compaction_wake store =
   {
     store;
     directory;
@@ -63,6 +66,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     config_entries;
     worktree;
     deep;
+    compaction_wake;
   }
 
 (* --- envelopes --- *)
@@ -1095,6 +1099,11 @@ let session_compact ctx request params =
           ~delivery ()
       with
       | Session_deep.Compaction_admitted item ->
+          (* Session.compact wakes execution after admission; the
+             drain consumes the control and runs the summary. *)
+          (match ctx.compaction_wake with
+           | Some wake -> wake session_id
+           | None -> ());
           Ok (data_response (Session_deep.inbox_item_json item))
       | Session_deep.Compaction_conflict input_id ->
           Error

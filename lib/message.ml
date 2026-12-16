@@ -187,8 +187,23 @@ let base ?metadata () =
   { id = create_id (); metadata; time_created = now_ms () }
 
 (* Session.Message.Info variants used by the core chain so far.
-   Remaining original variants (location-switched, skill, shell,
-   compaction) join when their segments land; see report gaps. *)
+   Remaining original variants (location-switched, skill, shell)
+   join when their segments land; see report gaps. *)
+type compaction_status =
+  | Compaction_running of { summary : string }
+  | Compaction_completed of {
+      model : model_ref option;
+      credentialID : string option;
+      native_messages : json list option;
+      summary : string;
+      cost : float option;
+      tokens : tokens option;
+    }
+  | Compaction_failed of {
+      error : error;
+      cost : float option;
+      tokens : tokens option;
+    }
 type t =
   | User of {
       base : base;
@@ -225,6 +240,11 @@ type t =
       previous : model_ref option;
     }
   | Idle of { base : base; outcome : string; error : error option }
+  | Compaction of {
+      base : base;
+      reason : string; (* auto | manual *)
+      status : compaction_status;
+    }
 
 let type_name = function
   | User _ -> "user"
@@ -234,6 +254,7 @@ let type_name = function
   | AgentSelected _ -> "agent-switched"
   | ModelSelected _ -> "model-switched"
   | Idle _ -> "idle"
+  | Compaction _ -> "compaction"
 
 let base_of = function
   | User m -> m.base
@@ -243,6 +264,7 @@ let base_of = function
   | AgentSelected m -> m.base
   | ModelSelected m -> m.base
   | Idle m -> m.base
+  | Compaction m -> m.base
 
 let id message = (base_of message).id
 
@@ -297,4 +319,4 @@ let text_of = function
            | Text t -> Some t.text
            | Reasoning _ | Tool _ -> None)
       |> String.concat ""
-  | AgentSelected _ | ModelSelected _ | Idle _ -> ""
+  | AgentSelected _ | ModelSelected _ | Idle _ | Compaction _ -> ""

@@ -98,7 +98,7 @@ let of_history history =
               content
           in
           { Media_limit.role = "assistant"; content = parts }
-      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ | Message.Compaction _ ->
           { Media_limit.role = "user"; content = [] })
     history
 

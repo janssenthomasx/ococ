@@ -429,10 +429,36 @@ let compaction_started producer ~session_id ~reason ?input_id () =
          (base session_id @ [ ("reason", Json.String reason) ]
          |> opt_string "inputID" input_id))
 
+let compaction_failed producer ~session_id ~reason ?input_id ~error () =
+  publish producer ~type_:"session.compaction.failed"
+    ~data:
+      (Json.Object
+         (base session_id
+          @ [ ("reason", Json.String reason) ]
+          |> opt_string "inputID" input_id
+          |> fun fields ->
+          fields
+          @ [
+              ( "error",
+                Session_cmd.json_of_message_json
+                  (Message_json.error_to_json error) );
+            ]))
+
 let compaction_ended producer ~session_id ~summary =
   publish producer ~type_:"session.compaction.ended"
     ~data:
       (Json.Object (base session_id @ [ ("summary", Json.String summary) ]))
+
+let publish_compaction_event producer (event : Compaction_exec.event) =
+  match event with
+  | Compaction_exec.Inbox_delivered { session_id; inbox_id } ->
+      inbox_delivered producer ~session_id ~inbox_id
+  | Compaction_exec.Compaction_started { session_id; reason; input_id } ->
+      compaction_started producer ~session_id ~reason ?input_id ()
+  | Compaction_exec.Compaction_ended { session_id; summary; _ } ->
+      compaction_ended producer ~session_id ~summary
+  | Compaction_exec.Compaction_failed { session_id; reason; input_id; error } ->
+      compaction_failed producer ~session_id ~reason ?input_id ~error ()
 
 let usage_updated producer ~session_id ~cost ~tokens =
   publish producer ~type_:"session.usage.updated"

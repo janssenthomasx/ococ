@@ -1413,6 +1413,18 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
             ^ styled ~color theme.Tui_theme.text_feedback_error.base
                 ("Error: " ^ e.message) ]
       | None -> [])
+  | Message.Compaction { status; _ } -> (
+      match status with
+      | Message.Compaction_running _ ->
+          inline_tool_row ~color ~theme ~icon:"◈" ~pending:"Compaction"
+            ~complete:false "Compaction"
+      | Message.Compaction_completed _ ->
+          inline_tool_row ~color ~theme ~icon:"◈" ~pending:"Compaction"
+            ~complete:true "Compaction"
+      | Message.Compaction_failed { error; _ } ->
+          [ "   "
+            ^ styled ~color theme.Tui_theme.text_feedback_error.base
+                ("Error: " ^ error.message) ])
 
 let render_messages ?color ?theme ?thinking ?expanded_reasoning ?markdown
     ?animations ?frame ?agent_index ?model_name ?duration ~width messages =

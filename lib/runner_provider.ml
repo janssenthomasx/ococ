@@ -1215,9 +1215,10 @@ let openai_messages (request : Session_runner.request) =
                         { id; content = parts }
                   | None -> Provider_openai.Tool_result { id; content })
                 results
-        | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+        | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
+        | Message.Compaction _ ->
             [])
-      request.history
+      (Compaction.window_history request.history)
   in
   system @ history
 
@@ -1254,9 +1255,10 @@ let anthropic_messages (request : Session_runner.request) =
                 | None ->
                     Provider_anthropic.Tool_result { id; content; is_error })
               results
-      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
+      | Message.Compaction _ ->
           [])
-    request.history
+    (Compaction.window_history request.history)
 
 let anthropic_system (request : Session_runner.request) =
   let from_history =

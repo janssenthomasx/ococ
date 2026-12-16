@@ -274,6 +274,21 @@ let sanitize_message message =
   | Message.AgentSelected m -> Message.AgentSelected { m with base = meta m.base }
   | Message.ModelSelected m -> Message.ModelSelected { m with base = meta m.base }
   | Message.Idle m -> Message.Idle { m with base = meta m.base }
+  | Message.Compaction m ->
+      Message.Compaction
+        {
+          m with
+          base = meta m.base;
+          status =
+            (match m.status with
+             | Message.Compaction_running { summary } ->
+                 Message.Compaction_running
+                   { summary = redact "summary" id summary }
+             | Message.Compaction_completed c ->
+                 Message.Compaction_completed
+                   { c with summary = redact "summary" id c.summary }
+             | Message.Compaction_failed _ as status -> status);
+        }
 
 let export entry ?(sanitize = false) () =
   let session = entry.session in
