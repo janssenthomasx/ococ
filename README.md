@@ -13,11 +13,13 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-17, batches 1–10 + audit/gap 1–4/wiring batches integrated)
+## Status (2026-12-17, batches 1–10 + audit/gap 1–7/wiring batches integrated)
 
-- 135 library modules, 140 tests, all passing (`dune runtest --force`);
-  conformance vs the original binary 73/73 byte-identical
-  (stdout+stderr+exit code), and all 46 help entries diffed identical.
+- 161 library modules (~162k lines), 159 tests; conformance vs
+  the original binary 380/380 byte-identical (stdout+stderr+exit
+  code), and all 46 help entries diffed identical. CLI argument
+  parsing (missing-value suffixes, Did-you-mean, unexpected
+  positionals, combined short flags) aligned.
 - CLI: every command executes for real (no stubs) — root TUI, `run`,
   `mini`, `acp`, `api` (incl. streaming), `auth` login/logout/export/
   import/switch, `login`, `mcp` (+ auth/logout), `plugin`
@@ -50,15 +52,23 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   runner and `auth logout`.
 - Tools: read/glob/grep/edit/write/patch/shell, webfetch (full
   html-markdown port)/websearch, subagent/question/todowrite,
-  skill, image resize normalization, codemode `execute` (JS host,
-  BM25 field-weighted search, tool-schema JSON→TS signatures, repl
-  persistence, async jobs, agents handler) registered in the tool
-  loop; multi-step runner shared by run/TUI/ACP.
+  skill, image resize normalization, codemode `execute` (JS host
+  with context-realm sandbox confinement, BM25 field-weighted
+  search, tool-schema JSON→TS signatures, repl persistence, async
+  jobs, agents handler, suspend/resume journal replay) plus
+  execute/structured_output and the remaining built-ins in the
+  model tool table with model-policy filtering; compaction
+  admission/wake/boundary drain, auto/overflow triggers,
+  prompt-cache prefix reuse, usage/cost; media lowering into all
+  adapters with unsupportedParts, cache-policy and media-limit
+  wired; multi-step runner shared by run/TUI/ACP.
 - Server: 217 protocol routes with handlers (incl. pair/connect,
   machine link WebSocket + Noise XX handshake + protocol-4 mux-v1
-  channels/credits/bulk + driver processes, session deep handlers
+  channels/credits/bulk + driver processes, iroh carrier/relay
+  policy, link hibernate persist/resume, session deep handlers
   fork/move/compact/revert/form/inbox with SQLite persistence,
-  pty/persistent-pty/shell registries with websocket connect,
+  pty daemon (protocol v9, handoff ticket, pipe processes) +
+  shell registries with websocket connect,
   generate/voice/space routes with real ops, location-scoped lists
   seeded with real data), SSE event stream, service lifecycle.
   Space rows and machine registry/invitations persist in SQLite.
@@ -68,7 +78,8 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   Stream/interrupt, reverse RPC with schema validation, generation
   activation/restart, transform editors + State group/batch/notify,
   exports-map resolution). ACP stdio JSON-RPC.
-- TUI: notty backend, shell layout, message/markdown/diff, 39 slash
+- TUI: notty backend with cell-exact dialog/panel/toast/image
+  rendering, shell layout, message/markdown/diff, 39 slash
   commands incl. singular aliases (`/model` `/agent` `/session`
   `/theme` `/q` `/quit` `/connect`), all dialogs (help/settings/
   status/debug/usage/mcp/variant/skill/rename plus open/workspaces/
@@ -80,10 +91,14 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   blockers.
 - Original unit tests ported in part (session/permission/ai-core/
   tool/tui/provider/server/config groups, plus ai cache-policy/
-  media-input/image-sizing/auth/error-partial and core mime/
-  oauth-page/flag/model/media-limit).
+  media-input/image-sizing/auth/error-partial/request-encoding/
+  raw-events/compaction/generation/adapter and core mime/
+  oauth-page/flag/model/media-limit/repository/error-summary/
+  which/handoff/fetch/inventory/provider-options/shell-result/
+  private-executable/fs-util).
 - Release packaging aligned with the original installer shape
-  (see `docs/RELEASE.md`). Bench vs original: `docs/BENCH.md`.
+  (channel/version/target/pack/install; see `docs/RELEASE.md`).
+  Bench vs original: `docs/BENCH.md`.
 
 Known gaps are summarized in `docs/ALIGNMENT.md`. The replica is
 not yet complete; official free-model inference is the success
@@ -168,3 +183,16 @@ reported; then the next batch opens automatically.
   interrupt + RPC schema validation, generate/voice real ops,
   space/machine SQLite persistence, machine mux-v1 + driver,
   cleanup (invented REPL deleted, YAML/WHATWG URL/legacy config)
+- [x] Gap batch 5: cache-policy + media-limit wiring, agents-cli
+  real child sessions, server attach_db + registry seed,
+  conformance 73→171, ai/core unit-test ports
+- [x] Gap batch 6: CLI parse alignment (conformance 374), media
+  lowering + unsupportedParts, execute/structured_output tool
+  table, compaction execution, TUI cell-exact dialogs/toast/
+  image, release shapes, ai/core unit-test ports
+- [x] Gap batch 7: remaining built-ins in model tool table,
+  compaction boundary/auto/overflow wiring, TUI panels cell-exact,
+  machine iroh/hibernate/pty-daemon, codemode sandbox/suspend,
+  provider media/raw/encoding/ai.compact, ai/core unit-test ports
+- [x] Gap batch 8 (docs line): full gap census, README/ALIGNMENT/
+  GAP-AUDIT refresh, conformance handler-error cases (380)

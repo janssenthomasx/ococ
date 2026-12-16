@@ -67,9 +67,9 @@
   自创的 REPL 斜杠命令界面不作为产品界面，后续由原版
   `mini`/TUI 行为替代，`run` 按原版非交互语义实现。
 
-## 当前状态（2026-12-17，批次 1–10 + 审计/差距 1–4/接线批已集成）
+## 当前状态（2026-12-17，批次 1–10 + 审计/差距 1–7/接线批已集成）
 
-135 个 lib 模块、140 个测试全部通过。工作方式：8 线并发小节、
+161 个 lib 模块（约 162k 行）、159 个测试。工作方式：8 线并发小节、
 串行集成/测试/提交/推送/汇报，自动开下一批。禁止原创、禁止
 误删原版功能（grep 不到不等于原版没有，先核对再动）。
 
@@ -144,10 +144,25 @@
   interrupt + RPC schema 校验、generate/voice 真实 ops、
   space/machine SQLite 持久化、machine mux-v1 + driver、
   清理（删发明 REPL、YAML/WHATWG URL/legacy config 补齐）
+- [x] 差距批 5：cache-policy/media-limit 接线、agents-cli 真实
+  子 session、server attach_db + registry seed、conformance
+  73→171、ai/core 单元测试移植
+- [x] 差距批 6：CLI 解析对版（conformance 374）、media lowering
+  + unsupportedParts、execute/structured_output 工具表、
+  compaction 执行、TUI 像素级 dialog/toast/image、release
+  形状、ai/core 单元测试移植
+- [x] 差距批 7：剩余内置工具进模型工具表、compaction
+  boundary/auto/overflow 接线、TUI panel 像素级、machine
+  iroh/hibernate/pty-daemon、codemode sandbox/suspend、
+  provider media/raw/encoding/ai.compact、ai/core 单测移植
+- [x] 差距批 8（docs 线）：全量差距普查、文档刷新、
+  conformance handler 错误扩例（380）
 
 一致性对照（`conformance/run.sh`，与原版 v2.5.1 二进制逐字
-比较 stdout+stderr+退出码）：73/73 PASS；46 个 help 条目
-stdout/stderr/退出码全部一致。
+比较 stdout+stderr+退出码）：380/380 PASS；46 个 help 条目
+stdout/stderr/退出码全部一致。已探明未覆盖的差异（handler
+stack trace、max-count 0/-1、stats --limit 溢出文案、run
+--agent 校验顺序）记录在 run.sh 头部。
 
 对照测量见 `docs/BENCH.md`（`bench/compare.sh` 可复现）。
 
@@ -157,51 +172,67 @@ stdout/stderr/退出码全部一致。
   真实推理是成功标准，按用户指令待全部完成后再以指定 free
   模型实测（不用 big-pickle 测试，不行换下一个，并与原版
   二进制同条件对照）。
+- CLI handler 错误：原版 stack trace 未复刻（mcp logout、
+  plugin check/update、service 未知 key、session import 缺
+  文件）；session list --max-count 0/-1 本版接受、原版 schema
+  拒绝；stats --limit 溢出文案；run --agent 未知校验顺序。
+- 工具：skill/wait/cancel/env-secret 与 namespace 工具无 leaf
+  实现未进 registry；question/subagent/websearch host hook 未
+  在 cli 接线（form UI、子 session、search provider）；websearch
+  集成开关与 model 参数未喂入；subagent 描述缺
+  available-subagents hook 与 wait/join 变体。
+- compaction：ai.compact 已在 provider 层实现未接 session 路径；
+  precompute/background/idle resume、compaction_jobs、Delta
+  事件、deliver 内 retry、fitOutput 上限未做；estimate 近似。
 - codemode：vm 子进程宿主，guest globals 全 context-realm；
-  program suspend/resume 为 journal replay（plain 阻断、
-  idempotent 同 key 重跑、durable start/wait/cancel、limits/
-  active time 跨 resume、snapshot 拒绝）；replay 重执行程序，
-  非确定程序可分叉；LostNative、session unload/trim blob
-  store、snapshot hooks 未实现；cli 未把 program suspend/
-  durable shell phases 接进 execute 工具
-  执行；job notice 未投递 session。
-- cache-policy/media-limit：纯层已移植，未接 anthropic/bedrock/
-  chat body lowering 与 runner 请求路径（granular/ttl/manual
-  cache、bound_media/record 未喂入）。
-- goal/identity/worktree/plugin：cli 接线已汇总，仍有近似——
-  goal compact 为 synthetic 近似、/goal 无服务端 handler；
-  identity discovery/token 端点 auth 协商近似；plugin 每次
-  load_context 加载（无 generation 复用）、transform 快照级合并、
-  已安装包 exports 解析未做。
-- TUI：对话框与数据喂入已齐，渲染为行模型（pair 分栏、update
-  按钮、image 真实像素、hover/鼠标未完）；open 数据来自本地
-  store 而非 server 同步；usage Console limits 真实拉取未接；
-  connect 子视图未逐屏渲染。
-- server：machine mux pty/mcp/forward 通道类未做；iroh 载体/relay
-  策略与 link persist/hibernate/resume 已做（无原生 @number0/iroh
-  QUIC binding，listen 报 no Iroh build、link 走 WebSocket）；pty
-  外部 daemon 已做（协议 v9、ownership、handoff ticket、pipe
-  进程，VT 模拟为物理行模型）；space/machine 持久化
-  attach_db 需 cli serve 调用；generate speech 非流式、video
-  专有字段/blob 未完；单线程 server/runner。
+  program suspend/resume 为 journal replay，非确定程序可分叉；
+  LostNative、session unload/trim blob store、snapshot hooks
+  未实现；cli 未把 program suspend/durable shell phases 接进
+  execute 工具；fetch 无 permission/redirect 逐跳检查。
+- media：AttachmentPaths 未喂入；PDF R6 needsPassword 未实现；
+  alibaba/cohere/mistral runner 仍走通用 Chat 路由；Bedrock
+  SigV4 路由不压缩；ChatGPT zstd 默认未接。
+- goal/identity/worktree/plugin：goal compact synthetic 近似、
+  /goal 无服务端 handler；identity discovery/token 端点 auth
+  协商近似；plugin 每次 load_context 加载、transform 快照级
+  合并、已安装包 exports 解析未做；AISDKNative.rewrite 未做；
+  worktree.transform 回调未暴露、行存内存、fuzzy 子串。
+- TUI：dialog/panel/toast/image 已像素级；backdrop rgba 压暗、
+  鼠标 hover/点击、kitty/sixel 图片协议、media:/http 图片源、
+  滚动条/sticky scroll、OSC8、select dialog 行模型、usage
+  结构化行近似、rename 输入框、legacy footer 未完；open 数据
+  来自本地 store；usage Console limits 未真实拉取；connect
+  子视图未逐屏渲染。
+- server：machine mux pty/mcp/forward 通道类未做；iroh 载体/
+  relay 策略与 link persist/hibernate/resume 已做（无原生
+  QUIC binding，listen 报 no Iroh build、link 走 WebSocket；
+  machine_relays 配置未喂入；handoff 喂入需 cli serve 接线）；
+  pty 外部 daemon 已做（协议 v9、handoff ticket、pipe 进程，
+  VT 物理行模型，shell registry 未改走 pipe）；generate
+  speech 非流式、video 专有字段/blob 未完；单线程。
 - plugin Effect：Schema 子集、interrupt 为 Promise race 近似、
-  Stream 无背压/并发 merge、Schedule 无 cron；transform
-  AISDKNative.rewrite 未做。
-- MCP：elicitation form ask 未接真实 Form 服务/TUI；list_changed
-  同步 relist；markdown/config 命令执行未接 session。
+  Stream 无背压/并发 merge、Schedule 无 cron。
+- MCP：elicitation form ask 未接真实 Form 服务/TUI；
+  list_changed 同步 relist；markdown/config 命令执行未接
+  session；2026-07-28 协议修订与 pooling 未实现。
 - 协议细节：Responses hosted tools、Gemini continuation、
-  Bedrock Mantle、媒体 lowering 未完；proxy CONNECT 在
-  mcp_remote/catalog_fetch/web 路径未全修；HTML 实体表子集、
-  图片 resize 字节非 Photon 一致、heap 快照为 Gc 统计非 V8 格式。
+  Bedrock Mantle 未完；proxy CONNECT 在 mcp_remote/
+  catalog_fetch/web 路径未全修；HTML 实体表子集、图片 resize
+  字节非 Photon 一致、YAML/WHATWG URL 边缘、message 变体
+  location-switched/skill/shell 未进 Message.t、heap 快照为
+  Gc 统计非 V8 格式。
 - 原版 624 个 ai+core 单元测试仍只移植子集（Effect/HTTP
   harness 与 cassette 类未移植）。
-- 发布：只构建当前机器 target，无交叉编译/签名；未发布到
-  原版 npm/opencode.ai 更新接口。
+- 发布：channel/version/target/pack/install 形状已对版；只
+  构建当前机器 target，无交叉编译/签名/Homebrew/scoop；未
+  发布到原版 npm/opencode.ai 更新接口；install 下载需
+  OPENCODE_RELEASE_BASE_URL；release.ml 未接 cli。
 
 ## 后续顺序
 
-1. 上述剩余差距逐段补齐（cache-policy/media-limit 接线、
-   attach_db/agents cli 喂入、单元测试继续移植、conformance
-   扩面），每段以原版源码/二进制核对为准，禁止原创、禁止误删。
+1. 上述剩余差距逐段补齐（工具 leaf/host hook 接线、compaction
+   native 路径、codemode cli 接线、handler stack trace、单元
+   测试继续移植、conformance 扩面），每段以原版源码/二进制
+   核对为准，禁止原创、禁止误删。
 2. 全部完成后 free 模型真实推理验证（指定模型优先，
    不行换下一个，与原版二进制对照）。

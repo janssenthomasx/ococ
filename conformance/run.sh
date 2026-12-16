@@ -4,8 +4,15 @@
 # unknown flags/commands, --completions, and argument-validation
 # errors that exit before any action. Never starts TUI or logs in.
 #
-# Known remaining diff: handler errors lack the original's stack
-# traces (not covered by cases here).
+# Known remaining diffs (probed 2026-12-17, not covered by cases
+# here): handler errors lack the original's stack traces (mcp
+# logout/plugin check+update/service get+set+unset unknown key,
+# session import missing file); session list --max-count 0/-1 is
+# accepted here but rejected by the original schema; stats --limit
+# overflow wording differs (integer vs finite number); run --agent
+# <unknown> validates after model resolution here, before it in
+# the original. State/network-dependent surfaces (api, upgrade,
+# machine remove, stats content, auth logout) are excluded by design.
 #
 # Usage: sh conformance/run.sh [ours-binary] [original-binary]
 # Defaults: ./_build/default/bin/main.exe and ~/.opencode/bin/opencode
@@ -455,6 +462,14 @@ run_case auth-log-level-list-extra auth --log-level info list extra
 run_case auth-server-list-extra auth --server list extra
 run_case auth-help-list auth --help list
 
+
+# Handler errors that match byte-identically (exit before action)
+run_case models-provider-unknown models --provider nope
+run_case mcp-auth-unknown mcp auth nope
+run_case run-model-unknown run --model nope/nope hi
+run_case mini-model-unknown mini --model nope/nope --prompt hi
+run_case pair-url-invalid pair --url notaurl
+run_case serve-hostname-missing serve --hostname
 
 echo "----"
 echo "pass=$pass fail=$fail"
