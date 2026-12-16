@@ -1881,17 +1881,35 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
     stream_turn ctx ~session ~agent_id:request.agent ~model:request.model
       ~emit
   in
+  let paths = Global_paths.current () in
+  let tokens, cost = Tui_wiring.usage_of_session session in
+  let env : Tui_data.env =
+    {
+      paths;
+      directory;
+      version;
+      channel = app_channel;
+      store = ctx.store;
+      current_session_id = Some session.id;
+      server_urls = Tui_data.server_urls ~port:0xc0de ();
+      signed_in = ctx.connected;
+      fetch_limits = (fun () -> None);
+      fetch_update = Tui_data.curl_fetch;
+      model_name = model;
+      tokens;
+      cost;
+    }
+  in
   let code =
     Tui_wiring.run ?model ?provider ?variant ~directory
       ~data:
         (Tui_wiring.data_of ~directory ~catalog:ctx.catalog
-           ~agents:ctx.agents ~store:ctx.store ())
-      ~hooks:
-        {
-          Tui_wiring.default_hooks with
-          on_activate_session =
-            (fun id -> Session_store.get ctx.store id);
-        }
+           ~agents:ctx.agents ~store:ctx.store
+           ~screens:(Tui_data.screens_of_env env)
+           ~usage_lines:(Tui_data.usage_lines_of_env env)
+           ~settings_stored:(Tui_data.settings_stored_of_env env)
+           ())
+      ~hooks:(Tui_wiring.hooks_of_env env)
       ~transport session
   in
   persist_session ctx session;

@@ -1,0 +1,520 @@
+(* TUI real-data feeding, 1:1 opencode data sources:
+   - DialogOpen: session.list {limit:50, order:desc, parentID:null,
+     archived:false} + project sync (dialog-open.tsx); matched
+     session id lookup exempt from child/archived filtering.
+   - DialogPair: Promise.all([server.info(), server.pair()])
+     (dialog-pair.tsx) over the in-process server handlers.
+   - DialogUpdate: update-notification check against the updater
+     release endpoint (services/updater.ts release()).
+   - DialogExperiments: config.experimental in the TUI config,
+     flag entries resolved through flagEnabled / env lock
+     (dialog-experiments.tsx + config/flag.ts).
+   - DialogStash: <state>/prompt-stash.jsonl, JSONL entries
+     {prompt, timestamp}, capped at 50 (prompt/stash.tsx).
+   - DialogShellOutput: shell.get + shell.output paging, 64KiB
+     tail, 1s poll (dialog-shell-output.tsx).
+   - DialogUsage: location usage limits; null (signed out) vs
+     loaded limits vs loading (component/usage.tsx).
+   Fetchers are injectable for tests; defaults hit the real store,
+   files and HTTP endpoints. *)
+
+(* ---------- DialogOpen ---------- *)
+
+let open_sessions_of_store ?(directory = Sys.getcwd ()) ?current_id
+    ?(tabs = []) ?(attention = []) store =
+  Session_store.list store ~parent:Session_store.Root ~limit:50 ()
+  |> List.map (fun (session : Session.t) ->
+         {
+           Tui_screens.session_id = session.id;
+           title =
+             Option.value session.title ~default:"Untitled session";
+           directory;
+           project_name = Some (Filename.basename directory);
+           project_canonical = Some directory;
+           updated_ms = Int64.to_float session.time_updated;
+           attention = List.mem session.id attention;
+           running = Some session.id = current_id;
+           in_tab = List.mem session.id tabs;
+           parent_id = session.parentID;
+           archived = false;
+         })
+
+(* project.sync(): the current project plus every distinct
+   directory the recent sessions belong to; canonical dedupe and
+   "/" exclusion happen in Tui_screens. *)
+let open_projects_of ~directory sessions =
+  let dirs =
+    directory
+    :: List.map (fun (s : Tui_screens.open_session) -> s.directory) sessions
+  in
+  let seen = ref [] in
+  dirs
+  |> List.filter (fun dir ->
+         if List.mem dir !seen then false
+         else begin
+           seen := dir :: !seen;
+           true
+         end)
+  |> List.map (fun dir ->
+         {
+           Tui_screens.project_id = Some (Project_id.resolve dir);
+           canonical = dir;
+           name = Some (Filename.basename dir);
+           vcs_git = Sys.file_exists (Filename.concat dir ".git");
+         })
+
+let open_matched_id_of_filter store filter =
+  (* parseSessionID + session.get; only an exact id match counts *)
+  let id = String.trim filter in
+  if String.length id > 4 && String.sub id 0 4 = "ses_" then
+    match Session_store.get store id with
+    | Some session when session.id = id -> Some id
+    | _ -> None
+  else None
+
+(* ---------- DialogPair ---------- *)
+
+(* server.info urls + server.pair code/expires_in through the same
+   handlers the HTTP server exposes; errors surface verbatim. *)
+let pair_load_of ~urls ?(issue = fun () -> Server_gap.pair_issue Server_gap.default_state) () =
+  let response = issue () in
+  let body =
+    match Json.parse response.Http_server.body with
+    | Ok json -> json
+    | Error _ -> Json.Null
+  in
+  let field name = Json.find name body in
+  match (response.status, field "code", field "expires_in") with
+  | 200, Some (Json.String code), Some (Json.Number raw) ->
+      Tui_screens.Pair_loaded
+        (Tui_screens.pair_info_of ~urls ~code
+           ~expires_in:(int_of_float (float_of_string raw)))
+  | _ ->
+      let message =
+        match field "message" with
+        | Some (Json.String message) -> message
+        | _ -> (
+            match Json.find "error" body with
+            | Some error -> (
+                match Json.find "message" error with
+                | Some (Json.String message) -> message
+                | _ -> "Pairing is unavailable")
+            | None -> "Pairing is unavailable")
+      in
+      Tui_screens.Pair_failed message
+
+let server_urls ?hostname ~port () =
+  Service.connection_urls
+    (Printf.sprintf "http://%s:%d"
+       (Option.value hostname ~default:"127.0.0.1") port)
+    ?requested_hostname:hostname
+    ~interfaces:(fun () -> []) ()
+
+(* ---------- DialogUpdate ---------- *)
+
+type update_check = {
+  fetch : string -> (string, string) result;
+  current : string;
+  channel : string;
+}
+
+let curl_fetch url =
+  let command =
+    Printf.sprintf "curl -fsSL --max-time 10 %s" (Filename.quote url)
+  in
+  match Unix.open_process_in command with
+  | exception _ -> Error "curl unavailable"
+  | channel ->
+      let buffer = Buffer.create 1024 in
+      (try
+         while true do
+           Buffer.add_channel buffer channel 4096
+         done
+       with End_of_file -> ());
+      (match Unix.close_process_in channel with
+       | Unix.WEXITED 0 -> Ok (Buffer.contents buffer)
+       | _ -> Error "update check failed")
+
+(* updater release(): GET .../update/api/<channel>/cli/npm?current=
+   returns {version, package?}; same version = current, newer =
+   available, fetch/parse failure = check-failed wording. *)
+let update_state_of_check check =
+  let url =
+    Stats_debug.release_url ~channel:check.channel ~artifact:"cli"
+      ~method_:None ~current:check.current ~brew_core:false
+  in
+  match check.fetch url with
+  | Error message -> Tui_screens.Update_check_failed message
+  | Ok body -> (
+      match Json.parse body with
+      | Ok json -> (
+          match Json.find "version" json with
+          | Some (Json.String latest) ->
+              if
+                Stats_debug.update_action ~current:check.current ~latest
+                  Stats_debug.Policy_notify
+                = Stats_debug.Action_notify
+              then Tui_screens.Update_available
+              else Tui_screens.Update_current
+          | _ -> Tui_screens.Update_check_failed "Invalid update response")
+      | Error _ -> Tui_screens.Update_check_failed "Invalid update response")
+
+(* ---------- DialogExperiments / TUI config ---------- *)
+
+let tui_config_path (paths : Global_paths.t) =
+  Filename.concat paths.config "tui.json"
+
+let experiments_config_of config =
+  match Tui_effects.get_path config [ "experimental" ] with
+  | Some (Json.Object fields) ->
+      List.filter_map
+        (function
+          | key, Json.Bool value -> Some (key, value) | _ -> None)
+        fields
+  | _ -> []
+
+(* flagEnabled / flagState source: OPENCODE_FLAGS env wins, then
+   config.experimental, then channel default (local/dev on). *)
+let flag_source_env ?(getenv = Sys.getenv_opt) flag =
+  match getenv "OPENCODE_FLAGS" with
+  | None -> false
+  | Some raw ->
+      raw |> String.split_on_char ','
+      |> List.exists (fun item ->
+             let item = String.trim item in
+             item = flag || item = "-" ^ flag || item = "all")
+
+let flag_enabled_of ?getenv ~config ~channel flag =
+  match getenv with
+  | _ when flag_source_env ?getenv flag -> (
+      match (match getenv with Some f -> f | None -> Sys.getenv_opt)
+              "OPENCODE_FLAGS"
+      with
+      | Some raw ->
+          let items =
+            raw |> String.split_on_char ',' |> List.map String.trim
+          in
+          if List.mem ("-" ^ flag) items then false
+          else List.mem flag items || List.mem "all" items
+      | None -> false)
+  | _ -> (
+      match List.assoc_opt flag (experiments_config_of config) with
+      | Some value -> value
+      | None -> channel = "local" || channel = "dev")
+
+(* config.update draft: experimental.<id> = next, persisted. *)
+let save_experiment ~path config id next =
+  let config =
+    Tui_effects.set_path config [ "experimental"; id ] (Json.Bool next)
+  in
+  Tui_effects.mkdir_p (Filename.dirname path);
+  let tmp = path ^ ".tmp" in
+  let channel = open_out_bin tmp in
+  Fun.protect
+    ~finally:(fun () -> close_out_noerr channel)
+    (fun () ->
+      output_string channel (Json.to_string config);
+      output_char channel '\n');
+  Unix.rename tmp path;
+  config
+
+(* ---------- DialogStash ---------- *)
+
+let max_stash_entries = 50
+
+let stash_path (paths : Global_paths.t) =
+  Filename.concat paths.state "prompt-stash.jsonl"
+
+(* parsePromptStash: JSONL {prompt:{text,...}, timestamp}, invalid
+   lines dropped, last 50 kept. Prompt text is the dialog surface. *)
+let parse_stash text =
+  text |> String.split_on_char '\n'
+  |> List.filter (fun line -> String.trim line <> "")
+  |> List.filter_map (fun line ->
+         match Json.parse line with
+         | Error _ -> None
+         | Ok json -> (
+             match (Json.find "prompt" json, Json.find "timestamp" json) with
+             | Some prompt, Some (Json.Number raw) -> (
+                 match Json.find "text" prompt with
+                 | Some (Json.String text) ->
+                     Some
+                       {
+                         Tui_screens.stash_id =
+                           Printf.sprintf "stash-%s-%d" raw
+                             (Hashtbl.hash text);
+                         text;
+                         timestamp_ms = float_of_string raw;
+                       }
+                 | _ -> None)
+             | _ -> None))
+  |> fun entries ->
+  let count = List.length entries in
+  if count <= max_stash_entries then entries
+  else
+    List.filteri (fun i _ -> i >= count - max_stash_entries) entries
+
+let load_stash ~path =
+  match Tui_effects.read_file path with
+  | None -> []
+  | Some text -> parse_stash text
+
+let write_stash ~path entries =
+  Tui_effects.mkdir_p (Filename.dirname path);
+  let kept =
+    let count = List.length entries in
+    if count <= max_stash_entries then entries
+    else List.filteri (fun i _ -> i >= count - max_stash_entries) entries
+  in
+  let tmp = path ^ ".tmp" in
+  let channel = open_out_bin tmp in
+  Fun.protect
+    ~finally:(fun () -> close_out_noerr channel)
+    (fun () ->
+      List.iter
+        (fun (entry : Tui_screens.stash_entry) ->
+          let json =
+            Json.Object
+              [
+                ( "prompt",
+                  Json.Object [ ("text", Json.String entry.text) ] );
+                ( "timestamp",
+                  Json.Number
+                    (Printf.sprintf "%.0f" entry.timestamp_ms) );
+              ]
+          in
+          output_string channel (Json.to_string json);
+          output_char channel '\n')
+        kept);
+  Unix.rename tmp path;
+  kept
+
+(* push/pop/remove re-read the file first (never write a cached
+   list back), exactly like prompt/stash.tsx update(). *)
+let stash_push ~path ~now_ms text =
+  let entries = load_stash ~path in
+  write_stash ~path
+    (entries
+    @ [
+        {
+          Tui_screens.stash_id =
+            Printf.sprintf "stash-%.0f-%d" now_ms (Hashtbl.hash text);
+          text;
+          timestamp_ms = now_ms;
+        };
+      ])
+
+let stash_remove ~path stash_id =
+  let entries = load_stash ~path in
+  write_stash ~path
+    (List.filter
+       (fun (entry : Tui_screens.stash_entry) -> entry.stash_id <> stash_id)
+       entries)
+
+(* ---------- DialogShellOutput polling ---------- *)
+
+let shell_page_bytes = 64 * 1024
+let shell_poll_interval_ms = 1000
+
+type shell_poll = {
+  cursor : int option;
+  output : string;
+  omitted : bool;
+  missing : bool;
+  error : string option;
+}
+
+let shell_poll_init =
+  { cursor = None; output = ""; omitted = false; missing = false; error = None }
+
+type shell_page = { page_output : string; page_cursor : int; page_size : int }
+
+(* load(): first read seeks to size-PAGE_BYTES (omitted when >0),
+   then appends pages, tail-capped at PAGE_BYTES. Returns the next
+   poll state and whether more data is immediately available. *)
+let shell_poll_step poll ~head_size page =
+  let cursor, omitted =
+    match poll.cursor with
+    | Some cursor -> (cursor, poll.omitted)
+    | None ->
+        let start = max 0 (head_size - shell_page_bytes) in
+        (start, start > 0)
+  in
+  let advanced = page.page_cursor > cursor in
+  let joined = poll.output ^ page.page_output in
+  let omitted = omitted || String.length joined > shell_page_bytes in
+  let output =
+    if String.length joined > shell_page_bytes then
+      String.sub joined
+        (String.length joined - shell_page_bytes)
+        shell_page_bytes
+    else joined
+  in
+  ( {
+      cursor = Some page.page_cursor;
+      output;
+      omitted;
+      missing = false;
+      error = None;
+    },
+    advanced && page.page_cursor < page.page_size )
+
+let shell_poll_error poll ~not_found =
+  {
+    poll with
+    missing = not_found;
+    error =
+      Some
+        (if not_found then "Shell output is no longer available."
+         else "Unable to read shell output. Retrying…");
+  }
+
+let shell_view_of ~command ~status poll =
+  {
+    Tui_screens.shell_command = command;
+    shell_status = status;
+    shell_output = (if poll.output = "" then None else Some poll.output);
+    shell_omitted = poll.omitted;
+    shell_error = poll.error;
+  }
+
+(* ---------- DialogUsage ---------- *)
+
+(* usage.limits: null = not signed in to Console; an object with
+   workspace/go/limits = loaded. Model rows come from the limits
+   entries (name + footer), Go windows first. *)
+let usage_state_of_json = function
+  | Json.Null -> Tui_effects.Usage_signed_out
+  | Json.Object _ as json ->
+      let workspace =
+        match Json.find "workspace" json with
+        | Some workspace -> (
+            match Json.find "name" workspace with
+            | Some (Json.String name) -> Some name
+            | _ -> None)
+        | None -> None
+      in
+      let go =
+        match Json.find "go" json with
+        | Some (Json.Object windows) ->
+            windows
+            |> List.filter_map (fun (window, meter) ->
+                   match
+                     ( Json.find "percent" meter,
+                       Json.find "resetsAt" meter )
+                   with
+                   | Some (Json.Number percent), resets ->
+                       let title =
+                         match window with
+                         | "fiveHour" -> "5-hour limit"
+                         | "weekly" -> "Weekly limit"
+                         | "monthly" -> "Monthly limit"
+                         | other -> other
+                       in
+                       let description =
+                         match resets with
+                         | Some (Json.Number raw) ->
+                             "resets " ^ raw
+                         | _ -> ""
+                       in
+                       Some
+                         ( title,
+                           description,
+                           Printf.sprintf "%d%% used"
+                             (int_of_float
+                                (Float.round (float_of_string percent))) )
+                   | _ -> None)
+        | _ -> []
+      in
+      let rows =
+        match Json.find "limits" json with
+        | Some (Json.Array entries) ->
+            entries
+            |> List.filter_map (fun entry ->
+                   match Json.find "name" entry with
+                   | Some (Json.String name) ->
+                       let footer =
+                         match Json.find "left" entry with
+                         | Some (Json.Number raw) ->
+                             Some
+                               (Printf.sprintf "$%.2f left"
+                                  (float_of_string raw))
+                         | _ -> None
+                       in
+                       Some (name, footer)
+                   | _ -> None)
+            |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+        | _ -> []
+      in
+      Tui_effects.Usage_limits { workspace; resets = None; go; rows }
+  | _ -> Tui_effects.Usage_loading
+
+(* Signed-in check mirrors usage.tsx: no Console credential means
+   limits resolve to null without a request. *)
+let usage_lines_of ~signed_in ~fetch_limits ~tokens ~cost ~model_name =
+  if not signed_in then Tui_effects.usage_lines Tui_effects.Usage_signed_out
+  else
+    match fetch_limits () with
+    | None ->
+        Tui_effects.usage_lines_of_session ~tokens ~cost ~model_name
+    | Some json -> Tui_effects.usage_lines (usage_state_of_json json)
+
+(* ---------- assembled screens snapshot ---------- *)
+
+type env = {
+  paths : Global_paths.t;
+  directory : string;
+  version : string;
+  channel : string;
+  store : Session_store.t;
+  current_session_id : string option;
+  server_urls : string list;
+  signed_in : bool;
+  fetch_limits : unit -> Json.t option;
+  fetch_update : string -> (string, string) result;
+  model_name : string option;
+  tokens : int option;
+  cost : float;
+}
+
+let screens_of_env env =
+  let config = Tui_effects.load_config (tui_config_path env.paths) in
+  let sessions =
+    open_sessions_of_store ~directory:env.directory
+      ?current_id:env.current_session_id
+      ~tabs:
+        (match env.current_session_id with
+         | Some id -> [ id ]
+         | None -> [])
+      env.store
+  in
+  {
+    Tui_screens.default_data with
+    home = env.paths.home;
+    open_sessions = sessions;
+    open_projects = open_projects_of ~directory:env.directory sessions;
+    workspace_current_directory = Some env.directory;
+    workspace_project_id = Project_id.resolve env.directory;
+    highlights_version = env.version;
+    pair_load = pair_load_of ~urls:env.server_urls ();
+    update_state =
+      update_state_of_check
+        {
+          fetch = env.fetch_update;
+          current = env.version;
+          channel = env.channel;
+        };
+    experiments_config = experiments_config_of config;
+    experiments_flag_enabled =
+      flag_enabled_of ~config ~channel:env.channel;
+    experiments_flag_source_env = flag_source_env;
+    stash_entries = load_stash ~path:(stash_path env.paths);
+  }
+
+let usage_lines_of_env env =
+  usage_lines_of ~signed_in:env.signed_in ~fetch_limits:env.fetch_limits
+    ~tokens:env.tokens ~cost:env.cost ~model_name:env.model_name
+
+let settings_stored_of_env env =
+  let config = Tui_effects.load_config (tui_config_path env.paths) in
+  Tui_effects.stored_lookup config

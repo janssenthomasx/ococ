@@ -23,6 +23,13 @@ type data = {
   themes : Tui_themes.registry;
   theme_name : string;
   theme_mode : Tui_theme.mode;
+  screens : Tui_screens.data;
+  usage_lines : string list;
+  settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
+  integrations : Connect.integration list;
+  mcp_servers : Tui_dialogs.mcp_server list;
+  skills : Tui_dialogs.skill_load;
+  debug_entries : Tui_dialogs.debug_entry list;
 }
 
 let empty_data =
@@ -35,6 +42,13 @@ let empty_data =
     themes = Tui_themes.empty_registry;
     theme_name = "opencode";
     theme_mode = Tui_theme.Dark;
+    screens = Tui_screens.default_data;
+    usage_lines = [];
+    settings_stored = (fun _ -> None);
+    integrations = [];
+    mcp_servers = [];
+    skills = Tui_dialogs.Loaded [];
+    debug_entries = [];
   }
 
 (* dialog-model.tsx entries from the usable catalog: enabled chat
@@ -192,7 +206,10 @@ let sidebar_of ~directory ~theme ~color_enabled session =
 
 let data_of ?(commands = Tui_dialog.default_commands)
     ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
-    ?(theme_mode = Tui_theme.Dark) ~directory ~catalog ~agents ~store () =
+    ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = [])
+    ?(settings_stored = fun _ -> None) ?(integrations = [])
+    ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
+    ?(debug_entries = []) ~directory ~catalog ~agents ~store () =
   let agent_list = agents_of_registry agents in
   {
     models = models_of_catalog catalog;
@@ -203,6 +220,13 @@ let data_of ?(commands = Tui_dialog.default_commands)
     themes;
     theme_name;
     theme_mode;
+    screens = Option.value screens ~default:Tui_screens.default_data;
+    usage_lines;
+    settings_stored;
+    integrations;
+    mcp_servers;
+    skills;
+    debug_entries;
   }
 
 (* --- state construction --- *)
@@ -223,7 +247,11 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
   in
   Tui_app.create ?width ?height ~sidebar ~candidates:data.candidates
     ~commands:data.commands ~models:data.models ~agents:data.agents
-    ~sessions:data.sessions ~themes:data.themes
+    ~sessions:data.sessions ~integrations:data.integrations
+    ~mcp_servers:data.mcp_servers ~skills:data.skills
+    ~settings_stored:data.settings_stored ~usage_lines:data.usage_lines
+    ~debug_entries:data.debug_entries ~screens:data.screens
+    ~themes:data.themes
     ~theme_name:data.theme_name ~theme_mode:data.theme_mode tui
 
 (* Refresh the caller-fed snapshots in place (catalog/store may
@@ -236,6 +264,13 @@ let refresh_data state data =
   |> fun s -> Tui_app.set_candidates s data.candidates
   |> fun s -> Tui_app.set_commands s data.commands
   |> fun s -> Tui_app.set_themes s data.themes
+  |> fun s -> Tui_app.set_screens s data.screens
+  |> fun s -> Tui_app.set_usage_lines s data.usage_lines
+  |> fun s -> Tui_app.set_settings_stored s data.settings_stored
+  |> fun s -> Tui_app.set_integrations s data.integrations
+  |> fun s -> Tui_app.set_mcp_servers s data.mcp_servers
+  |> fun s -> Tui_app.set_skills s data.skills
+  |> fun s -> Tui_app.set_debug_entries s data.debug_entries
 
 (* --- terminal run loop --- *)
 
@@ -252,6 +287,13 @@ type hooks = {
   on_mcp_sign_in : string -> unit;
   on_debug_copy : string -> bool;
   on_rename_submit : string -> string -> (unit, string) result;
+  on_open_selected : Tui_screens.open_target -> Session.t option;
+  on_experiment_changed : string -> bool -> unit;
+  on_stash_selected : string -> string option;
+  on_stash_delete : string -> unit;
+  on_update_action : Tui_screens.update_action -> unit;
+  on_workspace_delete : string -> unit;
+  on_workspace_refresh : unit -> unit;
 }
 
 let default_hooks =
@@ -268,6 +310,59 @@ let default_hooks =
     on_mcp_sign_in = (fun _ -> ());
     on_debug_copy = (fun text -> Tui_effects.copy_to_clipboard text);
     on_rename_submit = (fun _ _ -> Ok ());
+    on_open_selected = (fun _ -> None);
+    on_experiment_changed = (fun _ _ -> ());
+    on_stash_selected = (fun _ -> None);
+    on_stash_delete = (fun _ -> ());
+    on_update_action = (fun _ -> ());
+    on_workspace_delete = (fun _ -> ());
+    on_workspace_refresh = (fun () -> ());
+  }
+
+(* Real hooks over a Tui_data.env: settings/experiments persist to
+   the TUI config, stash reads/writes prompt-stash.jsonl, rename
+   updates the store, open activates the stored session. *)
+let hooks_of_env (env : Tui_data.env) =
+  let config_path = Tui_data.tui_config_path env.paths in
+  let config = ref (Tui_effects.load_config config_path) in
+  {
+    default_hooks with
+    on_activate_session = (fun id -> Session_store.get env.store id);
+    on_open_selected =
+      (function
+       | Tui_screens.Open_session id -> Session_store.get env.store id
+       | Tui_screens.Open_project _ -> None);
+    on_setting_changed =
+      (fun id value ->
+        match Tui_effects.find_setting id with
+        | Some setting ->
+            config :=
+              Tui_effects.save_setting ~path:config_path !config setting
+                value
+        | None -> ());
+    on_experiment_changed =
+      (fun id next ->
+        config := Tui_data.save_experiment ~path:config_path !config id next);
+    on_stash_selected =
+      (fun stash_id ->
+        Tui_data.load_stash ~path:(Tui_data.stash_path env.paths)
+        |> List.find_opt
+             (fun (entry : Tui_screens.stash_entry) ->
+               entry.stash_id = stash_id)
+        |> Option.map (fun (entry : Tui_screens.stash_entry) -> entry.text));
+    on_stash_delete =
+      (fun stash_id ->
+        ignore
+          (Tui_data.stash_remove ~path:(Tui_data.stash_path env.paths)
+             stash_id));
+    on_rename_submit =
+      (fun session_id title ->
+        match Session_store.get env.store session_id with
+        | Some session ->
+            session.title <- Some title;
+            Session.touch session;
+            Ok ()
+        | None -> Error ("Session not found: " ^ session_id));
   }
 
 (* Drop-in for Tui_live.run: same transport, same non-tty line
@@ -393,12 +488,44 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                     Tui_app.set_toast !state
                       (Some (Tui_dialogs.rename_error message)));
              loop ()
-         | Open_selected _ | Workspace_selected _ | Workspace_new
-         | Workspace_delete _ | Workspace_refresh | Workspace_move _
-         | Experiment_changed _ | Stash_selected _ | Stash_delete _
-         | Update_action _ | Error_back | Toast_action _ ->
-             (* caller-owned effects; state already reflects the screen *)
+         | Open_selected target ->
+             (match hooks.on_open_selected target with
+              | Some session ->
+                  state := Tui_app.switch_session !state session
+              | None -> ());
              loop ()
+         | Experiment_changed (id, next) ->
+             hooks.on_experiment_changed id next;
+             loop ()
+         | Stash_selected stash_id ->
+             (match hooks.on_stash_selected stash_id with
+              | Some text ->
+                  state :=
+                    {
+                      !state with
+                      input =
+                        {
+                          (Tui_input.create ~width:!state.input.width ()) with
+                          text;
+                          cursor = String.length text;
+                        };
+                    }
+              | None -> ());
+             loop ()
+         | Stash_delete stash_id ->
+             hooks.on_stash_delete stash_id;
+             loop ()
+         | Update_action action ->
+             hooks.on_update_action action;
+             loop ()
+         | Workspace_delete directory ->
+             hooks.on_workspace_delete directory;
+             loop ()
+         | Workspace_refresh ->
+             hooks.on_workspace_refresh ();
+             loop ()
+         | Workspace_selected _ | Workspace_new | Workspace_move _
+         | Error_back | Toast_action _ -> loop ()
          | Shell_copy (_, text) | Error_copy text ->
              ignore (Tui_effects.copy_to_clipboard text);
              loop ()
