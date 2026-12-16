@@ -11,7 +11,8 @@ let () =
   assert
     (tools
     = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
-        "question"; "subagent"; "todowrite"; "webfetch"; "websearch" ]);
+        "question"; "subagent"; "todowrite"; "webfetch"; "websearch" ]
+      @ List.map Tool_namespace.effective_name Tool_namespace.definitions);
   let baseline = System_prompt.make tools in
   (* Baseline prompt verbatim head/tail, placeholder substituted. *)
   assert (

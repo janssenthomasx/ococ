@@ -19,7 +19,8 @@ let () =
     = [
         "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
         "question"; "subagent"; "todowrite"; "webfetch"; "websearch";
-      ]);
+      ]
+      @ List.map Tool_namespace.effective_name Tool_namespace.definitions);
   let codemode_of name =
     (Option.get (Tool_loop.find name)).Tool_loop.codemode
   in
@@ -93,10 +94,13 @@ let () =
     (names
        (Runner_provider.model_tools ~mode:full_mode ~execute_denied:true
           ~todo_enabled:true ~websearch:true ())
-    = [
-        "edit"; "patch"; "question"; "read"; "shell"; "subagent";
-        "todowrite"; "websearch"; "write";
-      ]);
+    = List.sort String.compare
+        ([
+           "edit"; "patch"; "question"; "read"; "shell"; "subagent";
+           "todowrite"; "websearch"; "write";
+         ]
+        @ List.map Tool_namespace.effective_name
+            Tool_namespace.definitions));
 
   (* Schemas carry the original field descriptions. *)
   let tool name =
@@ -123,14 +127,19 @@ let () =
   check "webfetch schema"
     ((tool "webfetch").description = Tool_web.Webfetch.description);
 
-  (* Codemode catalog entries: only codemode tools, full-gated. *)
-  check "plain catalog empty"
-    (Codemode_exec.registry_entries () = []);
+  (* Codemode catalog entries: namespace tools by dotted path in
+     plain mode; full adds the pinned direct tools. *)
+  check "plain catalog namespace"
+    (List.map
+       (fun (entry : Codemode_exec.tool_entry) -> entry.path)
+       (Codemode_exec.registry_entries ())
+    = List.map Tool_namespace.qualified_path Tool_namespace.definitions);
   check "full catalog pinned"
     (List.map
        (fun (entry : Codemode_exec.tool_entry) -> entry.path)
        (Codemode_exec.registry_entries ~mode:full_mode ())
-    = [ "read"; "edit"; "write"; "patch"; "shell"; "websearch" ]);
+    = [ "read"; "edit"; "write"; "patch"; "shell"; "websearch" ]
+      @ List.map Tool_namespace.qualified_path Tool_namespace.definitions);
 
   (* Dispatch: todowrite settles and replaces state. *)
   let allow_all =

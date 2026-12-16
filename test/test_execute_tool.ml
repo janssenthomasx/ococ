@@ -110,8 +110,10 @@ let () =
   in
   check "denied names"
     (names denied
-    = [ "edit"; "patch"; "question"; "read"; "shell"; "subagent";
-        "write" ]);
+    = List.sort String.compare
+        ([ "edit"; "patch"; "question"; "read"; "shell"; "subagent"; "write" ]
+        @ List.map Tool_namespace.effective_name
+            Tool_namespace.definitions));
 
   (* structured_output joins direct tools with the child's schema. *)
   let with_structured =

@@ -3835,6 +3835,10 @@ let definition ?(mode = Codemode.plain_mode) ?(wait = false) () : Tool_loop.defi
       Codemode.execute_description ~full:mode.full ~repl:mode.repl ~wait;
     permission_action = "execute";
     codemode = Tool_loop.Direct;
+    namespace = None;
+    leaf_name = tool_name;
+    idempotent = false;
+    pinned = false;
   }
 
 let input_schema ?(mode = Codemode.plain_mode) () =
@@ -3883,17 +3887,29 @@ let input_schema ?(mode = Codemode.plain_mode) () =
    (name -> schema) generate the exact signatures and searchable
    parameter names. Patch is freeform, as in the original. *)
 let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
-    ?(output_schemas = []) () =
+    ?(output_schemas = []) ?(gates = Tool_namespace.all_gates) () =
   List.filter
     (fun (d : Tool_loop.definition) ->
-      match d.codemode with
+      (match d.codemode with
       | Tool_loop.Direct -> false
       | Tool_loop.Codemode -> true
       | Tool_loop.Full_codemode -> mode.full)
+      &&
+      match Tool_namespace.find_effective d.name with
+      | Some definition -> Tool_namespace.enabled gates definition
+      | None -> true)
     Tool_loop.registry
   |> List.map
     (fun (d : Tool_loop.definition) ->
-      entry ~path:d.name ~description:d.description
+      entry ~path:(Tool_loop.qualified_path d) ~description:d.description
+        ~namespace_description:
+          (match d.namespace with
+          | Some namespace ->
+              List.filter_map
+                (fun (name, description) ->
+                  if name = namespace then Some description else None)
+                Tool_namespace.namespace_descriptions
+          | None -> [])
         ~freeform:(d.name = "patch")
         ?input_schema:(List.assoc_opt d.name input_schemas)
         ?output_schema:(List.assoc_opt d.name output_schemas)
@@ -3912,8 +3928,13 @@ let registry_handler ?agents (context : Tool_loop.context) =
   {
     call_tool =
       (fun path input ->
+        let name =
+          match Tool_namespace.find_path path with
+          | Some definition -> Tool_namespace.effective_name definition
+          | None -> path
+        in
         let call =
-          Tool_loop.call ~id:("codemode:" ^ path) ~name:path input
+          Tool_loop.call ~id:("codemode:" ^ path) ~name input
         in
         let settled = Tool_loop.execute_call context call in
         match settled.outcome with

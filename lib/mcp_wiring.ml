@@ -604,6 +604,10 @@ let definitions registry : Tool_loop.definition list =
         description = Option.value ~default:"" tool.description;
         permission_action = effective_name tool;
         codemode = Tool_loop.Codemode;
+        namespace = None;
+        leaf_name = effective_name tool;
+        idempotent = false;
+        pinned = false;
       })
     (all_tools registry)
 

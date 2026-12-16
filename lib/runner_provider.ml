@@ -118,6 +118,28 @@ let boolean_schema description =
       ("description", Message.String description);
     ]
 
+let any_schema description =
+  Message.Object [ ("description", Message.String description) ]
+
+let enum_schema description values =
+  Message.Object
+    [
+      ("type", Message.String "string");
+      ("description", Message.String description);
+      ("enum", Message.Array (List.map (fun v -> Message.String v) values));
+    ]
+
+let object_schema description properties required =
+  Message.Object
+    [
+      ("type", Message.String "object");
+      ("description", Message.String description);
+      ("properties", Message.Object properties);
+      ( "required",
+        Message.Array (List.map (fun name -> Message.String name) required) );
+      ("additionalProperties", Message.Bool false);
+    ]
+
 let tool_schemas =
   [
     ( "read",
@@ -290,6 +312,338 @@ let tool_schemas =
       schema
         [ ("query", string_schema Tool_web.Websearch.query_parameter) ]
         [ "query" ] );
+    (* Namespace tools (tool/plugin/{opencode,cross-session,
+       session-search,session-interrupt,artifact,mcp-resource,
+       mcp-events,machine,automation}.ts), keyed by effective name. *)
+    ( "opencode_session_rename",
+      schema
+        [
+          ("sessionID", string_schema "Omit to rename the current session.");
+          ("title", string_schema "New session title.");
+        ]
+        [ "title" ] );
+    ( "opencode_session_move",
+      schema
+        [
+          ("sessionID", string_schema "Omit to move the current session.");
+          ( "directory",
+            string_schema
+              "Destination directory, relative to the target session's \
+               directory or absolute. Supports ~." );
+        ]
+        [ "directory" ] );
+    ( "opencode_worktree_create",
+      schema [ ("name", string_schema "Worktree name.") ] [ "name" ] );
+    ("opencode_worktree_list", schema [] []);
+    ( "opencode_worktree_remove",
+      schema
+        [
+          ( "directory",
+            string_schema "Absolute path of the worktree to remove." );
+          ( "force",
+            boolean_schema
+              "Discard modified and untracked files. Only set this when the \
+               user has confirmed forced removal." );
+        ]
+        [ "directory" ] );
+    ( "opencode_models",
+      schema
+        [
+          ( "query",
+            string_schema "Text to search for in model names and IDs." );
+          ( "provider",
+            string_schema
+              "Provider ID or name to filter by. Try your own provider first." );
+          ( "type",
+            enum_schema
+              "Which kind of model to list. Defaults to \"chat\".\n\"chat\": a \
+               language model (LLM). Powers sessions, agents and subagents, \
+               and can call tools.\n\"image\": generates or edits images from \
+               a prompt. It can't chat or call tools.\n\"video\": generates \
+               videos from a prompt. It can't chat or call tools.\n\"decision\": \
+               a classifier that answers questions with probabilities, for \
+               the classify tool. It can't chat or call tools."
+              [ "chat"; "image"; "video"; "decision" ] );
+          ( "all",
+            boolean_schema
+              "Include older versions of each model family. By default only \
+               the newest version is listed." );
+          ( "limit",
+            integer_schema "Maximum number of models to return. Defaults to 20." );
+          ( "offset",
+            integer_schema "Number of models to skip, for paging through results." );
+        ]
+        [] );
+    ( "opencode_session_create",
+      schema
+        [
+          ("title", string_schema "");
+          ( "directory",
+            string_schema
+              "Existing directory for the new session, relative to this \
+               session's directory or absolute. Supports ~." );
+          ("agent", string_schema "");
+          ( "model",
+            string_schema
+              "Model reference: \"providerID/modelID\" or \
+               \"providerID/modelID#variant\". Defaults to this session's." );
+          ("prompt", string_schema "");
+        ]
+        [] );
+    ( "opencode_session_prompt",
+      schema
+        [
+          ("sessionID", string_schema "");
+          ("text", string_schema "");
+          ( "queue",
+            boolean_schema "Wait until the session's current work is done." );
+        ]
+        [ "sessionID"; "text" ] );
+    ( "opencode_session_search",
+      schema
+        [
+          ( "query",
+            string_schema
+              "Distinctive keywords, names, numbers or phrases. Omit to list \
+               sessions." );
+          ( "scope",
+            enum_schema
+              "Which sessions to cover: \"project\" (default) for this \
+               project, \"all\" for every project."
+              [ "project"; "all" ] );
+          ( "sessionID",
+            string_schema "Search only inside this session, in any project." );
+          ( "directory",
+            string_schema "Only sessions in this directory or below it." );
+          ( "subagents",
+            boolean_schema
+              "When listing, include subagent sessions (default false). \
+               Searches include them by default." );
+          ( "limit",
+            integer_schema
+              "Max sessions. Default 5 when searching (max 20), 20 when \
+               listing (max 100)." );
+          ( "offset",
+            integer_schema "When listing, skip this many sessions." );
+        ]
+        [] );
+    ( "opencode_session_read",
+      schema
+        [
+          ("sessionID", string_schema "Session to read.");
+          ( "messageID",
+            string_schema
+              "Anchor message, from session.search or a cursor. Omit to start \
+               from the newest or oldest message." );
+          ( "direction",
+            enum_schema
+              "Which messages to read relative to the anchor (default \
+               \"around\"). Without messageID, \"around\" and \"before\" read \
+               the newest messages and \"after\" the oldest."
+              [ "around"; "before"; "after" ] );
+          ( "limit",
+            integer_schema "Number of messages. Default 7, at most 50." );
+          ( "full",
+            boolean_schema
+              "Show each tool call's full input, output and error, and include \
+               system messages. Default false." );
+        ]
+        [ "sessionID" ] );
+    ( "opencode_session_interrupt",
+      schema [ ("sessionID", string_schema "The session to interrupt.") ]
+        [ "sessionID" ] );
+    ( "opencode_artifact_create",
+      schema
+        [
+          ("title", string_schema "Human-readable artifact title.");
+          ( "files",
+            object_schema
+              "UTF-8 file map keyed by relative path (for example index.html \
+               and assets/app.js). Pass this or directory, not both."
+              [] [] );
+          ( "directory",
+            string_schema
+              "Folder to publish, such as a build's output. Dotfiles and \
+               node_modules are skipped. Pass this or files, not both." );
+          ( "entry",
+            string_schema
+              "Entry file path relative to the artifact root, or to the assets \
+               folder with artifact.json. Defaults to index.html, index.md, or \
+               the sole file." );
+          ( "provider",
+            string_schema
+              "Artifact provider ID to override the default provider for this \
+               request." );
+          ( "visibility",
+            string_schema
+              "Who can open it: one of the provider's audiences. Defaults to \
+               the provider's default audience." );
+        ]
+        [ "title" ] );
+    ( "opencode_artifact_read",
+      schema [ ("id", string_schema "Artifact ID (art_...) to read.") ] [ "id" ] );
+    ( "opencode_artifact_update",
+      schema
+        [
+          ("id", string_schema "Artifact ID (art_...) to update.");
+          ( "title",
+            string_schema "Updated title, or omit to keep the current title." );
+          ( "files",
+            object_schema
+              "Replacement UTF-8 file map keyed by relative path. Pass this or \
+               directory, not both."
+              [] [] );
+          ( "directory",
+            string_schema
+              "Folder to publish, such as a build's output. Dotfiles and \
+               node_modules are skipped. Pass this or files, not both." );
+          ("entry", string_schema "Updated entry file path.");
+        ]
+        [ "id" ] );
+    ( "opencode_artifact_delete",
+      schema [ ("id", string_schema "Artifact ID (art_...) to delete.") ] [ "id" ] );
+    ( "opencode_list_mcp_resources",
+      schema
+        [
+          ( "server",
+            string_schema "MCP server name as configured. Omit to list every server." );
+        ]
+        [] );
+    ( "opencode_read_mcp_resource",
+      schema
+        [
+          ("server", string_schema "The server field of the discovered resource.");
+          ( "uri",
+            string_schema
+              "Exact resource URI from discovery, an expanded uriTemplate, or \
+               the user." );
+        ]
+        [ "server"; "uri" ] );
+    ( "opencode_list_mcp_events",
+      schema [ ("server", string_schema "MCP server name as configured") ]
+        [ "server" ] );
+    ("machine_list", schema [] []);
+    ( "machine_copy",
+      schema
+        [
+          ( "from",
+            string_schema
+              "The file to read: a machine path such as `gpu:~/data.bin`, or \
+               on this server such as `/tmp/data.bin`." );
+          ( "to",
+            string_schema
+              "Where it goes: on a machine such as `pro:/srv/data.bin`, or on \
+               this server such as `/tmp/data.bin` (or `local:~/data.bin`). Its \
+               directory must exist; a file there is replaced." );
+        ]
+        [ "from"; "to" ] );
+    ( "machine_move",
+      schema
+        [
+          ( "from",
+            string_schema
+              "The file to read: a machine path such as `gpu:~/data.bin`, or \
+               on this server such as `/tmp/data.bin`." );
+          ( "to",
+            string_schema
+              "Where it goes: on a machine such as `pro:/srv/data.bin`, or on \
+               this server such as `/tmp/data.bin` (or `local:~/data.bin`). Its \
+               directory must exist; a file there is replaced." );
+        ]
+        [ "from"; "to" ] );
+    ( "machine_forward",
+      schema
+        [
+          ( "from",
+            object_schema "The machine and loopback port to listen on"
+              [
+                ("machine", string_schema "");
+                ("port", integer_schema "");
+              ]
+              [ "machine"; "port" ] );
+          ( "to",
+            object_schema "The machine and loopback port each connection reaches"
+              [
+                ("machine", string_schema "");
+                ("port", integer_schema "");
+              ]
+              [ "machine"; "port" ] );
+        ]
+        [ "from"; "to" ] );
+    ( "machine_unforward",
+      schema [ ("id", string_schema "The id `machine.forward` returned") ]
+        [ "id" ] );
+    ( "automation_create",
+      schema
+        [
+          ("name", string_schema "A short label shown in lists.");
+          ( "trigger",
+            any_schema
+              "When it runs: { type: \"at\", at: \"in 20 minutes\" | \
+               \"2026-10-27T09:00\" }, { type: \"every\", every: \"1 hour\" } or \
+               { type: \"cron\", cron: \"0 9 * * 1-5\" }, each with an optional \
+               tz. Or { type: \"event\", server, event, args? } for a \
+               connected MCP server advertising push delivery." );
+          ( "action",
+            any_schema
+              "What it does: { type: \"prompt\", prompt, to? } sends a prompt; \
+               { type: \"code\", code, args? } runs Code Mode; { type: \
+               \"shell\", command } runs a fixed shell command." );
+          ( "expires",
+            string_schema
+              "When it stops for good: an instant, a wall-clock time in tz, or \
+               \"in 8 hours\"." );
+          ( "timeout",
+            string_schema
+              "Max run duration for code and shell only, like \"10 minutes\" \
+               (no limit if unset)." );
+          ( "state",
+            any_schema
+              "Initial JSON state (`input.state` for code actions). Defaults \
+               to `null`." );
+        ]
+        [ "name"; "trigger"; "action" ] );
+    ( "automation_update",
+      schema
+        [
+          ("id", string_schema "Automation id from automation.list.");
+          ("name", string_schema "A short label shown in lists.");
+          ( "trigger",
+            any_schema
+              "When it runs: { type: \"at\", at: \"in 20 minutes\" | \
+               \"2026-10-27T09:00\" }, { type: \"every\", every: \"1 hour\" } or \
+               { type: \"cron\", cron: \"0 9 * * 1-5\" }, each with an optional \
+               tz. Or { type: \"event\", server, event, args? } for a \
+               connected MCP server advertising push delivery." );
+          ( "action",
+            any_schema
+              "What it does: { type: \"prompt\", prompt, to? } sends a prompt; \
+               { type: \"code\", code, args? } runs Code Mode; { type: \
+               \"shell\", command } runs a fixed shell command." );
+          ( "expires",
+            any_schema
+              "When it stops for good: an instant, a wall-clock time in tz, \
+               \"in 8 hours\", or false to remove." );
+          ( "timeout",
+            any_schema
+              "Max run duration for code and shell only, like \"10 minutes\", \
+               or false to remove." );
+          ( "state",
+            any_schema
+              "Replace saved JSON state (`input.state` for code actions). Pass \
+               `null` to reset." );
+        ]
+        [ "id" ] );
+    ("automation_list", schema [] []);
+    ( "automation_pause",
+      schema [ ("id", string_schema "Automation id from automation.list.") ]
+        [ "id" ] );
+    ( "automation_resume",
+      schema [ ("id", string_schema "Automation id from automation.list.") ]
+        [ "id" ] );
+    ( "automation_delete",
+      schema [ ("id", string_schema "Automation id from automation.list.") ]
+        [ "id" ] );
   ]
 
 let direct_tool (definition : Tool_loop.definition) : Provider_openai.tool =
@@ -340,7 +694,7 @@ let structured_output_tool schema : Provider_openai.tool =
 let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?structured_schema ?(execute_denied = false) ?(todo_enabled = false)
     ?(websearch = false) ?model ?(delegate = true) ?(hidden = [])
-    ?(denied_actions = []) () =
+    ?(denied_actions = []) ?(gates = Tool_namespace.all_gates) () =
   let policy_hidden =
     Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
   in
@@ -354,6 +708,11 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     |> List.filter (fun (definition : Tool_loop.definition) ->
            (not (List.mem definition.name hidden))
            && (not (List.mem definition.permission_action denied_actions))
+           &&
+           (match Tool_namespace.find_effective definition.name with
+           | Some namespace_definition ->
+               Tool_namespace.enabled gates namespace_definition
+           | None -> true)
            &&
            match definition.codemode with
            | Tool_loop.Direct -> true

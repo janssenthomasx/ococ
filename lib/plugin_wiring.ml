@@ -378,6 +378,10 @@ let definitions wiring : Tool_loop.definition list =
              description = tool.info.description;
              permission_action = tool.info.name;
              codemode = Tool_loop.Codemode;
+             namespace = None;
+             leaf_name = tool.info.name;
+             idempotent = false;
+             pinned = false;
            })
   in
   Tool_loop.registry @ extra

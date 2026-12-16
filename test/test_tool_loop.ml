@@ -76,7 +76,8 @@ let () =
   assert (
     Tool_loop.names
     = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
-        "question"; "subagent"; "todowrite"; "webfetch"; "websearch" ]);
+        "question"; "subagent"; "todowrite"; "webfetch"; "websearch" ]
+      @ List.map Tool_namespace.effective_name Tool_namespace.definitions);
   assert (
     List.map (fun (d : Tool_loop.definition) -> d.id) Tool_loop.registry
     = [
@@ -92,7 +93,10 @@ let () =
         "opencode.tool.todo";
         "opencode.tool.webfetch";
         "opencode.tool.websearch";
-      ]);
+      ]
+      @ List.map
+          (fun (d : Tool_namespace.definition) -> d.id)
+          Tool_namespace.definitions);
   assert (
     (Option.get (Tool_loop.find "write")).permission_action = "edit");
   assert (Tool_loop.find "bash" = None);

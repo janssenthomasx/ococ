@@ -26,15 +26,38 @@
 type codemode_option = Direct | Codemode | Full_codemode
 
 type definition = {
+  (* Effective (direct model) name: namespace tools flatten to
+     [<namespace with dots as underscores>_<leaf>] (tool/runtime.ts
+     effectiveName). *)
   name : string;
   id : string;
   description : string;
   permission_action : string;
   codemode : codemode_option;
+  namespace : string option;
+  leaf_name : string;
+  idempotent : bool;
+  pinned : bool;
 }
 
 let definition ~name ~id ~description ~permission_action ~codemode =
-  { name; id; description; permission_action; codemode }
+  {
+    name;
+    id;
+    description;
+    permission_action;
+    codemode;
+    namespace = None;
+    leaf_name = name;
+    idempotent = false;
+    pinned = false;
+  }
+
+(* Code Mode path: tools.<namespace>.<leaf>, or the bare name. *)
+let qualified_path (definition : definition) =
+  match definition.namespace with
+  | Some namespace -> namespace ^ "." ^ definition.leaf_name
+  | None -> definition.name
 
 let registry =
   [
@@ -81,6 +104,20 @@ let registry =
       ~description:(Tool_web.Websearch.description ())
       ~permission_action:"websearch" ~codemode:Full_codemode;
   ]
+  @ List.map
+      (fun (d : Tool_namespace.definition) ->
+        {
+          name = Tool_namespace.effective_name d;
+          id = d.id;
+          description = d.description;
+          permission_action = d.permission_action;
+          codemode = Codemode;
+          namespace = Some d.namespace;
+          leaf_name = d.name;
+          idempotent = d.idempotent;
+          pinned = d.pinned;
+        })
+      Tool_namespace.definitions
 
 let names = List.map (fun definition -> definition.name) registry
 
@@ -161,6 +198,18 @@ type context = {
      string)
     result)
     option;
+  (* Host services for namespace tools (opencode.*/machine/
+     automation): receives the qualified path and raw input, returns
+     model content, structured output and metadata, or the
+     model-facing failure message. [None] settles with
+     Tool_namespace.unavailable. *)
+  namespace_handler :
+    (string ->
+    Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
@@ -169,7 +218,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
     ?(last_step = false) ?ends_turn_tool ?formatter ?(codemode = false)
     ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
-    ?question_ask ?subagent_handler ?websearch_handler () =
+    ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler () =
   {
     cwd;
     session_id;
@@ -187,6 +236,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     question_ask;
     subagent_handler;
     websearch_handler;
+    namespace_handler;
   }
 
 let format_file context path =
@@ -1176,12 +1226,34 @@ let execute_call context call =
           | None ->
               failed call "tool.execution"
                 "No tool named \"execute\" is currently available. Please use a tool from the available tool list.")
-      | name ->
-          failed call "tool.execution"
+      | name -> (
+          match Tool_namespace.find_effective name with
+          | Some definition -> (
+              match
+                Tool_namespace.validate ~session_id:context.session_id
+                  definition call.input
+              with
+              | Error message -> failed call "tool.execution" message
+              | Ok () -> (
+                  match context.namespace_handler with
+                  | None ->
+                      failed call "tool.execution"
+                        (Tool_namespace.unavailable definition)
+                  | Some handler -> (
+                      match
+                        handler
+                          (Tool_namespace.qualified_path definition)
+                          call.input
+                      with
+                      | Error message -> failed call "tool.execution" message
+                      | Ok (content, output, metadata) ->
+                          completed_text call ~content ~metadata ~output)))
+          | None ->
+              failed call "tool.execution"
             (Printf.sprintf
                "No tool named \"%s\" is currently available. Please use a \
                 tool from the available tool list."
-               name)
+                 name))
   with
   | Blocked_call blocked ->
       failed call "permission.rejected" (Permission.blocked_message blocked)
