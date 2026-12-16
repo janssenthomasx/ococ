@@ -1,0 +1,549 @@
+(* Config.Info decoding and merging, mirroring opencode:
+   - schema: packages/schema/src/config.ts and config/*.ts
+   - loading: packages/core/src/config.ts parses JSONC with trailing
+     commas, normalizes (core/src/config/normalize.ts) and decodes
+     with onExcessProperty "ignore": unknown fields are dropped,
+     invalid fields are dropped with a diagnostic, and a document
+     whose root is not an object is rejected.
+   - entries are ordered lowest to highest priority; scalar fields
+     take the latest defined value (Config.latest), permission /
+     plugin / skill / instruction lists concatenate in order, and
+     agents / providers maps overlay per key. *)
+
+type diagnostic_kind = Conflict | Invalid | Removed | Unsupported
+
+type diagnostic = {
+  kind : diagnostic_kind;
+  path : string list;
+  message : string;
+}
+
+type permission_effect = Allow | Deny | Ask
+
+type permission_rule = {
+  action : string;
+  resource : string;
+  effect : permission_effect;
+}
+
+type agent = {
+  model : Model_ref.t option;
+  request : Json.t option;
+  system : string option;
+  description : string option;
+  mode : string option;
+  hidden : bool option;
+  color : string option;
+  steps : int option;
+  disabled : bool option;
+  permissions : permission_rule list option;
+}
+
+type provider = {
+  canonical : string option;
+  name : string option;
+  env : string list option;
+  package : string option;
+  settings : Json.t option;
+  headers : (string * string) list option;
+  body : Json.t option;
+  identity : string option;
+  discovery : Json.t option;
+  models : (string * Json.t) list option;
+  compatibility : Json.t option;
+}
+
+type t = {
+  schema : string option;
+  shell : string option;
+  model : Model_ref.t option;
+  default_agent : string option;
+  update : string option;
+  share : string option;
+  enterprise_url : string option;
+  username : string option;
+  timezone : string option;
+  automations : bool option;
+  permissions : permission_rule list option;
+  policies : Json.t list option;
+  agents : (string * agent) list option;
+  snapshots : bool option;
+  skills : string list option;
+  commands : (string * Json.t) list option;
+  instructions : string list option;
+  plugins : Json.t list option;
+  providers : (string * provider) list option;
+  (* Known top-level fields whose nested schema is owned by later
+     sections (watcher, formatter, lsp, media, tool_output, mcp,
+     compaction, references, websearch, worktree, warming,
+     identities, experimental) are preserved verbatim. *)
+  extra : (string * Json.t) list;
+}
+
+let empty =
+  {
+    schema = None;
+    shell = None;
+    model = None;
+    default_agent = None;
+    update = None;
+    share = None;
+    enterprise_url = None;
+    username = None;
+    timezone = None;
+    automations = None;
+    permissions = None;
+    policies = None;
+    agents = None;
+    snapshots = None;
+    skills = None;
+    commands = None;
+    instructions = None;
+    plugins = None;
+    providers = None;
+    extra = [];
+  }
+
+let extra_fields =
+  [
+    "watcher";
+    "formatter";
+    "lsp";
+    "media";
+    "tool_output";
+    "mcp";
+    "compaction";
+    "references";
+    "websearch";
+    "worktree";
+    "warming";
+    "identities";
+    "experimental";
+  ]
+
+(* --- decoding helpers: invalid values drop with a diagnostic --- *)
+
+let diagnostics = ref []
+
+let diagnose kind path message =
+  diagnostics := { kind; path; message } :: !diagnostics
+
+let invalid path =
+  diagnose Invalid path "dropped invalid configuration value";
+  None
+
+let decode_string path = function
+  | Json.String s -> Some s
+  | _ -> invalid path
+
+let decode_bool path = function
+  | Json.Bool b -> Some b
+  | _ -> invalid path
+
+let decode_literals path allowed = function
+  | Json.String s when List.mem s allowed -> Some s
+  | _ -> invalid path
+
+let decode_string_list path = function
+  | Json.Array items ->
+      let kept =
+        List.filter_map
+          (fun item ->
+            match item with
+            | Json.String s -> Some s
+            | _ ->
+                diagnose Invalid path "dropped invalid configuration value";
+                None)
+          items
+      in
+      Some kept
+  | _ -> invalid path
+
+let decode_model path = function
+  | Json.String s -> (
+      match Model_ref.parse s with
+      | Ok ref -> Some ref
+      | Error _ -> invalid path)
+  | Json.Object _ as value -> (
+      match
+        ( Option.bind (Json.find "providerID" value) Json.as_string,
+          Option.bind (Json.find "model" value) Json.as_string )
+      with
+      | Some provider_id, Some model_id
+        when provider_id <> ""
+             && (not (String.contains provider_id '/'))
+             && not (String.contains provider_id '#') ->
+          let variant =
+            Option.bind (Json.find "variant" value) Json.as_string
+          in
+          Some (Model_ref.make ~provider_id ~model_id ?variant ())
+      | _ -> invalid path)
+  | _ -> invalid path
+
+let decode_permission_rule path = function
+  | Json.Object _ as value -> (
+      match
+        ( Option.bind (Json.find "action" value) Json.as_string,
+          Option.bind (Json.find "resource" value) Json.as_string,
+          Option.bind (Json.find "effect" value) Json.as_string )
+      with
+      | Some action, Some resource, Some "allow" ->
+          Some { action; resource; effect = Allow }
+      | Some action, Some resource, Some "deny" ->
+          Some { action; resource; effect = Deny }
+      | Some action, Some resource, Some "ask" ->
+          Some { action; resource; effect = Ask }
+      | _ -> invalid path)
+  | _ -> invalid path
+
+let decode_permissions path = function
+  | Json.Array items ->
+      Some (List.filter_map (decode_permission_rule path) items)
+  | _ -> invalid path
+
+let valid_color s =
+  String.length s = 7
+  && s.[0] = '#'
+  &&
+  let rec go i =
+    i >= 7
+    ||
+    (match s.[i] with
+     | '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' -> go (i + 1)
+     | _ -> false)
+  in
+  go 1
+
+let decode_agent path = function
+  | Json.Object _ as value ->
+      let field name decode =
+        match Json.find name value with
+        | None -> None
+        | Some raw -> decode (path @ [ name ]) raw
+      in
+      Some
+        {
+          model = field "model" decode_model;
+          request = Json.find "request" value;
+          system = field "system" decode_string;
+          description = field "description" decode_string;
+          mode =
+            field "mode" (fun p v ->
+                decode_literals p [ "subagent"; "primary"; "all" ] v);
+          hidden = field "hidden" decode_bool;
+          (* An unsupported color drops the color, not the agent. *)
+          color =
+            (match field "color" decode_string with
+             | Some color when valid_color color -> Some color
+             | _ -> None);
+          steps =
+            (match Json.find "steps" value with
+             | None -> None
+             | Some raw -> (
+                 match Json.as_int raw with
+                 | Some n when n > 0 -> Some n
+                 | _ -> invalid (path @ [ "steps" ])));
+          disabled = field "disabled" decode_bool;
+          permissions = field "permissions" decode_permissions;
+        }
+  | _ -> invalid path
+
+let decode_provider path = function
+  | Json.Object _ as value ->
+      let field name decode =
+        match Json.find name value with
+        | None -> None
+        | Some raw -> decode (path @ [ name ]) raw
+      in
+      Some
+        {
+          canonical = field "canonical" decode_string;
+          name = field "name" decode_string;
+          env = field "env" decode_string_list;
+          package = field "package" decode_string;
+          settings = Json.find "settings" value;
+          headers =
+            (match Json.find "headers" value with
+             | Some (Json.Object fields) ->
+                 Some
+                   (List.filter_map
+                      (fun (key, raw) ->
+                        match raw with
+                        | Json.String s -> Some (key, s)
+                        | _ -> None)
+                      fields)
+             | Some _ -> invalid (path @ [ "headers" ])
+             | None -> None);
+          body = Json.find "body" value;
+          identity = field "identity" decode_string;
+          discovery = Json.find "discovery" value;
+          models =
+            (match Json.find "models" value with
+             | Some (Json.Object fields) -> Some fields
+             | Some _ -> invalid (path @ [ "models" ])
+             | None -> None);
+          compatibility = Json.find "compatibility" value;
+        }
+  | _ -> invalid path
+
+let decode_map path decode = function
+  | Json.Object fields ->
+      Some
+        (List.filter_map
+           (fun (name, raw) ->
+             match decode (path @ [ name ]) raw with
+             | Some value -> Some (name, value)
+             | None -> None)
+           fields)
+  | _ -> invalid path
+
+let decode value =
+  diagnostics := [];
+  match value with
+  | Json.Object fields ->
+      let get name = List.assoc_opt name fields in
+      let field name decode =
+        match get name with
+        | None -> None
+        | Some raw -> decode [ name ] raw
+      in
+      let config =
+        {
+          schema = field "$schema" decode_string;
+          shell = field "shell" decode_string;
+          model = field "model" decode_model;
+          default_agent = field "default_agent" decode_string;
+          update =
+            field "update" (fun p v ->
+                decode_literals p [ "disable"; "notify"; "auto" ] v);
+          share =
+            field "share" (fun p v ->
+                decode_literals p [ "manual"; "auto"; "disabled" ] v);
+          enterprise_url =
+            (match get "enterprise" with
+             | Some (Json.Object _ as enterprise) ->
+                 Option.bind (Json.find "url" enterprise) Json.as_string
+             | Some _ -> invalid [ "enterprise" ]
+             | None -> None);
+          username = field "username" decode_string;
+          timezone = field "timezone" decode_string;
+          automations = field "automations" decode_bool;
+          permissions = field "permissions" decode_permissions;
+          policies =
+            (match get "policies" with
+             | Some (Json.Array items) -> Some items
+             | Some _ -> invalid [ "policies" ]
+             | None -> None);
+          agents = field "agents" (fun _ raw -> decode_map [ "agents" ] decode_agent raw);
+          snapshots = field "snapshots" decode_bool;
+          skills = field "skills" decode_string_list;
+          commands =
+            (match get "commands" with
+             | Some (Json.Object entries) -> Some entries
+             | Some _ -> invalid [ "commands" ]
+             | None -> None);
+          instructions = field "instructions" decode_string_list;
+          plugins =
+            (match get "plugins" with
+             | Some (Json.Array items) -> Some items
+             | Some _ -> invalid [ "plugins" ]
+             | None -> None);
+          providers =
+            field "providers" (fun _ raw -> decode_map [ "providers" ] decode_provider raw);
+          extra =
+            List.filter (fun (name, _) -> List.mem name extra_fields) fields;
+        }
+      in
+      Ok (config, List.rev !diagnostics)
+  | _ ->
+      Error
+        [
+          {
+            kind = Invalid;
+            path = [ "$" ];
+            message = "rejected configuration because its root is not an object";
+          };
+        ]
+
+(* {env:VAR} substitution, mirroring config/variable.ts: raw values
+   first, JSON-escaped only when raw substitution breaks parsing.
+   A missing variable substitutes the empty string. *)
+let substitute_env ?(getenv = Sys.getenv_opt) text =
+  let replace escape =
+    let buf = Buffer.create (String.length text) in
+    let len = String.length text in
+    let rec loop i =
+      if i >= len then Buffer.contents buf
+      else if
+        i + 5 <= len && String.sub text i 5 = "{env:"
+      then
+        match String.index_from_opt text i '}' with
+        | Some close ->
+            let name = String.sub text (i + 5) (close - i - 5) in
+            let value = Option.value (getenv name) ~default:"" in
+            let value =
+              if escape then
+                let printed = Json.to_string (Json.String value) in
+                String.sub printed 1 (String.length printed - 2)
+              else value
+            in
+            Buffer.add_string buf value;
+            loop (close + 1)
+        | None ->
+            Buffer.add_char buf text.[i];
+            loop (i + 1)
+      else begin
+        Buffer.add_char buf text.[i];
+        loop (i + 1)
+      end
+    in
+    loop 0
+  in
+  if not (String.contains text '{') then text
+  else
+    let raw = replace false in
+    match Json.parse raw with Ok _ -> raw | Error _ -> replace true
+
+let parse_text ?getenv text =
+  match Json.parse (substitute_env ?getenv text) with
+  | Error error -> Error error
+  | Ok value -> (
+      match decode value with
+      | Ok (config, found) -> Ok (config, found)
+      | Error found ->
+          Error
+            {
+              Json.message =
+                (match found with
+                 | first :: _ -> first.message
+                 | [] -> "rejected configuration");
+              offset = 0;
+              line = 1;
+              column = 1;
+            })
+
+(* --- merging entries, lowest to highest priority --- *)
+
+let latest pick entries =
+  List.fold_left
+    (fun acc entry -> match pick entry with Some _ as value -> value | None -> acc)
+    None entries
+
+let concat pick entries =
+  let items = List.concat_map (fun entry -> Option.value (pick entry) ~default:[]) entries in
+  if items = [] && List.for_all (fun entry -> pick entry = None) entries then None
+  else Some items
+
+let overlay_map merge entries pick =
+  let merged =
+    List.fold_left
+      (fun acc entry ->
+        List.fold_left
+          (fun acc (name, value) ->
+            match List.assoc_opt name acc with
+            | Some existing ->
+                (name, merge existing value)
+                :: List.remove_assoc name acc
+            | None -> (name, value) :: acc)
+          acc
+          (Option.value (pick entry) ~default:[]))
+      [] entries
+  in
+  if merged = [] && List.for_all (fun entry -> pick entry = None) entries then None
+  else Some (List.rev merged)
+
+let prefer newer older = match newer with Some _ -> newer | None -> older
+
+let merge_agent (older : agent) (newer : agent) =
+  {
+    model = prefer newer.model older.model;
+    request = prefer newer.request older.request;
+    system = prefer newer.system older.system;
+    description = prefer newer.description older.description;
+    mode = prefer newer.mode older.mode;
+    hidden = prefer newer.hidden older.hidden;
+    color = prefer newer.color older.color;
+    steps = prefer newer.steps older.steps;
+    disabled = prefer newer.disabled older.disabled;
+    permissions = prefer newer.permissions older.permissions;
+  }
+
+let merge_provider (older : provider) (newer : provider) =
+  {
+    canonical = prefer newer.canonical older.canonical;
+    name = prefer newer.name older.name;
+    (* foldProvider joins env lists across documents. *)
+    env =
+      (match (older.env, newer.env) with
+       | None, value | value, None -> value
+       | Some a, Some b -> Some (a @ b));
+    package = prefer newer.package older.package;
+    settings = prefer newer.settings older.settings;
+    headers =
+      (match (older.headers, newer.headers) with
+       | None, value | value, None -> value
+       | Some a, Some b ->
+           Some
+             (List.fold_left
+                (fun acc (key, value) ->
+                  (key, value) :: List.remove_assoc key acc)
+                a b
+             |> List.rev));
+    body = prefer newer.body older.body;
+    identity = prefer newer.identity older.identity;
+    discovery = prefer newer.discovery older.discovery;
+    models =
+      (match (older.models, newer.models) with
+       | None, value | value, None -> value
+       | Some a, Some b ->
+           Some
+             (List.fold_left
+                (fun acc (key, value) ->
+                  (key, value) :: List.remove_assoc key acc)
+                a b
+             |> List.rev));
+    compatibility = prefer newer.compatibility older.compatibility;
+  }
+
+let merge entries =
+  let instructions =
+    match concat (fun c -> c.instructions) entries with
+    | None -> None
+    | Some items ->
+        (* instruction plugin deduplicates through a Set, keeping order. *)
+        Some
+          (List.fold_left
+             (fun acc item -> if List.mem item acc then acc else acc @ [ item ])
+             [] items)
+  in
+  {
+    schema = latest (fun c -> c.schema) entries;
+    shell = latest (fun c -> c.shell) entries;
+    model = latest (fun c -> c.model) entries;
+    default_agent = latest (fun c -> c.default_agent) entries;
+    update = latest (fun c -> c.update) entries;
+    share = latest (fun c -> c.share) entries;
+    enterprise_url = latest (fun c -> c.enterprise_url) entries;
+    username = latest (fun c -> c.username) entries;
+    timezone = latest (fun c -> c.timezone) entries;
+    automations = latest (fun c -> c.automations) entries;
+    permissions = concat (fun c -> c.permissions) entries;
+    policies = concat (fun c -> c.policies) entries;
+    agents = overlay_map merge_agent entries (fun c -> c.agents);
+    snapshots = latest (fun c -> c.snapshots) entries;
+    skills = concat (fun c -> c.skills) entries;
+    commands =
+      overlay_map (fun _ newer -> newer) entries (fun c -> c.commands);
+    instructions;
+    plugins = concat (fun c -> c.plugins) entries;
+    providers = overlay_map merge_provider entries (fun c -> c.providers);
+    extra =
+      List.fold_left
+        (fun acc entry ->
+          List.fold_left
+            (fun acc (name, value) ->
+              (name, value) :: List.remove_assoc name acc)
+            acc entry.extra)
+        [] entries
+      |> List.rev;
+  }
