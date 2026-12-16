@@ -219,10 +219,10 @@ let supports_strict_mode request =
   not
     (List.mem p
        [ "moonshotai"; "moonshotai-cn"; "togetherai"; "together";
-         "cloudflare-ai-gateway"; "nvidia" ]
+         "cloudflare-ai-gateway"; "nvidia"; "zai"; "zai-coding-plan" ]
     || List.exists (contains_sub url)
          [ "api.moonshot."; "api.together."; "gateway.ai.cloudflare.com";
-           "integrate.api.nvidia.com" ])
+           "integrate.api.nvidia.com"; "api.z.ai" ])
 
 let body request =
   let fields =
