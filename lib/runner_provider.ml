@@ -290,6 +290,43 @@ let json_bool_field name json =
 
 let first_some values = List.find_map Fun.id values
 
+(* SessionAffinity + promptCacheKey: ses_<64 hex> strips prefix, then
+   clamp to 64 chars (model-request.ts, shared.ts). *)
+let prompt_cache_key session_id =
+  let affinity =
+    if
+      String.length session_id = 68
+      && String.sub session_id 0 4 = "ses_"
+    then String.sub session_id 4 64
+    else session_id
+  in
+  if String.length affinity <= 64 then affinity
+  else String.sub affinity 0 64
+
+let metadata_pairs settings overlay =
+  let from json =
+    match json_field "metadata" json with
+    | Some (Json.Object fields) ->
+        let pairs =
+          List.filter_map
+            (fun (k, v) -> Option.map (fun v -> (k, v)) (Json.as_string v))
+            fields
+        in
+        if pairs = [] then None else Some pairs
+    | _ -> None
+  in
+  first_some [ from overlay; from settings ]
+
+let string_list_field name settings overlay =
+  let from json =
+    match json_field name json with
+    | Some (Json.Array values) ->
+        let strings = List.filter_map Json.as_string values in
+        if strings = [] then None else Some strings
+    | _ -> None
+  in
+  first_some [ from overlay; from settings ]
+
 let merge_json_options values =
   List.fold_left Models_catalog.merge_overlay None values
 
@@ -1153,7 +1190,8 @@ let prepare config (request : Session_runner.request) =
                    ~model:resolved.model.model_id
                    (openai_messages request))
                 with
-                Provider_openai.tools;
+                Provider_openai.base_url = resolved.base_url;
+                tools;
                 max_tokens;
                 temperature;
                 top_p = generation_float [ "topP"; "top_p" ] settings overlay;
@@ -1172,6 +1210,28 @@ let prepare config (request : Session_runner.request) =
                   Option.value
                     (json_bool_field "streamUsage" settings)
                     ~default:true;
+                store =
+                  first_some
+                    [ json_bool_field "store" overlay;
+                      json_bool_field "store" settings ];
+                prompt_cache_key =
+                  (if
+                     json_bool_field "supportsPromptCacheKey" settings
+                     = Some true
+                   then Some (prompt_cache_key request.session_id)
+                   else None);
+                service_tier =
+                  generation_string [ "serviceTier" ] settings overlay;
+                parallel_tool_calls =
+                  first_some
+                    [ json_bool_field "parallelToolCalls" overlay;
+                      json_bool_field "parallelToolCalls" settings ];
+                metadata = metadata_pairs settings overlay;
+                safety_identifier =
+                  generation_string [ "safetyIdentifier" ] settings overlay;
+                verbosity =
+                  generation_string [ "textVerbosity"; "verbosity" ] settings
+                    overlay;
               }
             in
             Provider_openai.body provider_request
@@ -1215,6 +1275,18 @@ let prepare config (request : Session_runner.request) =
                 top_k = generation_int [ "topK"; "top_k" ] settings overlay;
                 stop_sequences = generation_stop settings overlay;
                 thinking;
+                metadata =
+                  Option.map message_json_of_json
+                    (first_some
+                       [ json_field "metadata" overlay;
+                         json_field "metadata" settings ]);
+                service_tier =
+                  generation_string [ "serviceTier"; "service_tier" ]
+                    settings overlay;
+                output_effort =
+                  generation_string
+                    [ "reasoningEffort"; "reasoning_effort"; "effort" ]
+                    settings overlay;
               }
             in
             Provider_anthropic.body provider_request

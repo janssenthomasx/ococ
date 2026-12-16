@@ -47,6 +47,10 @@ type request = {
   top_k : int option;
   stop_sequences : string list option;
   thinking : thinking option;
+  metadata : Message.json option;
+  service_tier : string option;
+  output_effort : string option;
+  cache_auto : bool;
 }
 
 let default_request ~model messages =
@@ -62,6 +66,10 @@ let default_request ~model messages =
     top_k = None;
     stop_sequences = None;
     thinking = None;
+    metadata = None;
+    service_tier = None;
+    output_effort = None;
+    cache_auto = true;
   }
 
 let obj = Provider_openai.obj
@@ -134,6 +142,14 @@ let fit_thinking_budget budget max_tokens =
      Anthropic minimum. *)
   max min_thinking_budget (min budget (max min_thinking_budget (max_tokens - 1)))
 
+let cache_marker = ("cache_control", obj [ ("type", str "ephemeral") ])
+
+let with_cache_marker = function
+  | Message.Object fields -> Message.Object (fields @ [ cache_marker ])
+  | other -> other
+
+(* Cache policy "auto" (cache-policy.ts): breakpoints at last tool,
+   first and last distinct system parts, conversation tail; cap 4. *)
 let body request =
   let max_tokens = Option.value request.max_tokens ~default:default_max_tokens in
   let fields = [ ("model", str request.model) ] in
@@ -141,18 +157,50 @@ let body request =
   let fields =
     if system_parts = [] then fields
     else
+      let n = List.length system_parts in
       fields
       @ [
           ( "system",
-            Message.Array (List.map text_block system_parts) );
+            Message.Array
+              (List.mapi
+                 (fun i text ->
+                   let block = text_block text in
+                   if request.cache_auto && (i = 0 || i = n - 1) then
+                     with_cache_marker block
+                   else block)
+                 system_parts) );
         ]
   in
-  let fields =
-    fields
-    @ [
-        ("messages", Message.Array (List.map lower_message request.messages));
-      ]
+  let messages = List.map lower_message request.messages in
+  let messages =
+    if not request.cache_auto then messages
+    else
+      match List.rev messages with
+      | [] -> messages
+      | last :: rest ->
+          let last =
+            match last with
+            | Message.Object fields -> (
+                match List.assoc_opt "content" fields with
+                | Some (Message.Array blocks) ->
+                    let blocks =
+                      match List.rev blocks with
+                      | [] -> blocks
+                      | tail :: head ->
+                          List.rev (with_cache_marker tail :: head)
+                    in
+                    Message.Object
+                      (List.map
+                         (fun (k, v) ->
+                           if k = "content" then (k, Message.Array blocks)
+                           else (k, v))
+                         fields)
+                | _ -> last)
+            | other -> other
+          in
+          List.rev (last :: rest)
   in
+  let fields = fields @ [ ("messages", Message.Array messages) ] in
   let fields =
     if request.tools = [] then fields
     else
@@ -160,14 +208,20 @@ let body request =
       @ [
           ( "tools",
             Message.Array
-              (List.map
-                 (fun (tool : tool) ->
-                   obj
-                     [
-                       ("name", str tool.name);
-                       ("description", str tool.description);
-                       ("input_schema", tool.input_schema);
-                     ])
+              (let n = List.length request.tools in
+               List.mapi
+                 (fun i (tool : tool) ->
+                   let tool_obj =
+                     obj
+                       [
+                         ("name", str tool.name);
+                         ("description", str tool.description);
+                         ("input_schema", tool.input_schema);
+                       ]
+                   in
+                   if request.cache_auto && i = n - 1 then
+                     with_cache_marker tool_obj
+                   else tool_obj)
                  request.tools) );
         ]
   in
@@ -230,6 +284,17 @@ let body request =
                     Message.Int (fit_thinking_budget budget max_tokens) );
                 ] );
           ]
+  in
+  let fields =
+    opt "output_config"
+      (Option.map
+         (fun effort -> obj [ ("effort", str effort) ])
+         request.output_effort)
+      fields
+  in
+  let fields = opt "metadata" request.metadata fields in
+  let fields =
+    opt "service_tier" (Option.map str request.service_tier) fields
   in
   obj fields
 

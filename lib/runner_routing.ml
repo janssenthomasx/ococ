@@ -880,7 +880,34 @@ let body_of config (request : Session_runner.request) resolved =
         let options =
           {
             Provider_responses.default_options with
-            store = RP.json_bool_field "store" settings;
+            (* statelessResponses default: store false +
+               include reasoning.encrypted_content, unless settings
+               or overlay explicitly override. *)
+            store =
+              Some
+                (Option.value
+                   (RP.first_some
+                      [ RP.json_bool_field "store" overlay;
+                        RP.json_bool_field "store" settings ])
+                   ~default:false);
+            metadata = RP.metadata_pairs settings overlay;
+            safety_identifier =
+              RP.generation_string [ "safetyIdentifier" ] settings overlay;
+            include_obfuscation =
+              (match RP.json_field "streamOptions" overlay with
+               | Some json -> RP.json_bool_field "includeObfuscation" (Some json)
+               | None -> (
+                   match RP.json_field "streamOptions" settings with
+                   | Some json ->
+                       RP.json_bool_field "includeObfuscation" (Some json)
+                   | None -> None));
+            top_logprobs =
+              RP.generation_int [ "topLogprobs" ] settings overlay;
+            include_ =
+              Some
+                (Option.value
+                   (RP.string_list_field "include" settings overlay)
+                   ~default:[ "reasoning.encrypted_content" ]);
             reasoning_effort = effort_of resolved settings overlay;
             reasoning_summary =
               RP.generation_string [ "reasoningSummary" ] settings overlay;
@@ -891,8 +918,12 @@ let body_of config (request : Session_runner.request) resolved =
               RP.generation_string [ "serviceTier" ] settings overlay;
             truncation =
               RP.generation_string [ "truncation" ] settings overlay;
+            max_tool_calls =
+              RP.generation_int [ "maxToolCalls" ] settings overlay;
             parallel_tool_calls =
-              RP.json_bool_field "parallelToolCalls" settings;
+              RP.first_some
+                [ RP.json_bool_field "parallelToolCalls" overlay;
+                  RP.json_bool_field "parallelToolCalls" settings ];
           }
         in
         Provider_responses.body
@@ -914,7 +945,7 @@ let body_of config (request : Session_runner.request) resolved =
               RP.generation_float
                 [ "frequencyPenalty"; "frequency_penalty" ]
                 settings overlay;
-            prompt_cache_key = Some request.session_id;
+            prompt_cache_key = Some (RP.prompt_cache_key request.session_id);
             options;
           }
     | Gemini | Vertex_gemini ->

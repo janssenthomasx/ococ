@@ -30,6 +30,7 @@ type tool_choice = Auto | None_choice | Required | Function of string
 
 type request = {
   provider : string;
+  base_url : string;
   model : string;
   messages : message list;
   tools : tool list;
@@ -43,11 +44,19 @@ type request = {
   stop : string list option;
   reasoning_effort : string option;
   stream_usage : bool;
+  store : bool option;
+  prompt_cache_key : string option;
+  service_tier : string option;
+  parallel_tool_calls : bool option;
+  metadata : (string * string) list option;
+  safety_identifier : string option;
+  verbosity : string option;
 }
 
 let default_request ~provider ~model messages =
   {
     provider;
+    base_url = "";
     model;
     messages;
     tools = [];
@@ -61,6 +70,13 @@ let default_request ~provider ~model messages =
     stop = None;
     reasoning_effort = None;
     stream_usage = true;
+    store = None;
+    prompt_cache_key = None;
+    service_tier = None;
+    parallel_tool_calls = None;
+    metadata = None;
+    safety_identifier = None;
+    verbosity = None;
   }
 
 (* --- JSON helpers over Message.json --- *)
@@ -165,6 +181,49 @@ let has_tool_history messages =
       | _ -> false)
     messages
 
+let contains_sub haystack needle =
+  let lh = String.length haystack and ln = String.length needle in
+  let rec go i = i + ln <= lh && (String.sub haystack i ln = needle || go (i + 1)) in
+  ln = 0 || go 0
+
+(* detectMaxTokensField / detectSupportsStore / detectSupportsStrictMode
+   from openai-chat.ts: provider id or baseURL decides. *)
+let max_tokens_field request =
+  let p = String.lowercase_ascii request.provider in
+  let url = String.lowercase_ascii request.base_url in
+  let hit providers urls =
+    List.mem p providers || List.exists (contains_sub url) urls
+  in
+  if
+    hit
+      [ "deepseek"; "moonshotai"; "togetherai"; "zai"; "zai-coding-plan";
+        "zhipuai"; "zhipuai-coding-plan"; "nvidia"; "cerebras"; "chutes";
+        "cloudflare-ai-gateway"; "cloudflare-workers-ai" ]
+      [ "deepseek.com"; "api.moonshot.ai"; "api.together."; "api.z.ai";
+        "open.bigmodel.cn"; "integrate.api.nvidia.com"; "cerebras.ai";
+        "llm.chutes.ai"; "gateway.ai.cloudflare.com"; "api.cloudflare.com" ]
+  then "max_tokens"
+  else "max_completion_tokens"
+
+let supports_store request =
+  let p = String.lowercase_ascii request.provider in
+  let url = String.lowercase_ascii request.base_url in
+  p = "openai" || p = "azure"
+  || List.exists (contains_sub url)
+       [ "api.openai.com"; ".openai.azure.com"; ".cognitiveservices.azure.com";
+         ".services.ai.azure.com" ]
+
+let supports_strict_mode request =
+  let p = String.lowercase_ascii request.provider in
+  let url = String.lowercase_ascii request.base_url in
+  not
+    (List.mem p
+       [ "moonshotai"; "moonshotai-cn"; "togetherai"; "together";
+         "cloudflare-ai-gateway"; "nvidia" ]
+    || List.exists (contains_sub url)
+         [ "api.moonshot."; "api.together."; "gateway.ai.cloudflare.com";
+           "integrate.api.nvidia.com" ])
+
 let body request =
   let fields =
     [
@@ -189,11 +248,15 @@ let body request =
                        ("type", str "function");
                        ( "function",
                          obj
-                           [
-                             ("name", str tool.name);
-                             ("description", str tool.description);
-                             ("parameters", tool.input_schema);
-                           ] );
+                           ([
+                              ("name", str tool.name);
+                              ("description", str tool.description);
+                              ("parameters", tool.input_schema);
+                            ]
+                           @
+                           if supports_strict_mode request then
+                             [ ("strict", Message.Bool false) ]
+                           else []) );
                      ])
                  request.tools) );
         ]
@@ -224,7 +287,7 @@ let body request =
     else fields
   in
   let fields =
-    opt_field "max_completion_tokens"
+    opt_field (max_tokens_field request)
       (Option.map (fun i -> Message.Int i) request.max_tokens)
       fields
   in
@@ -248,12 +311,40 @@ let body request =
   let fields =
     opt_field "reasoning_effort" (Option.map str request.reasoning_effort) fields
   in
-  (* store defaults false on OpenAI/Azure; send explicit false there,
-     omit elsewhere (detectSupportsStore). *)
+  (* lowerOptions: store explicit false only where supported;
+     prompt_cache_key only when caller proved affinity support;
+     parallel_tool_calls only with active tools. *)
   let fields =
-    if request.provider = "openai" || request.provider = "azure" then
-      fields @ [ ("store", Message.Bool false) ]
+    if supports_store request then
+      fields @ [ ("store", Message.Bool (Option.value request.store ~default:false)) ]
     else fields
+  in
+  let fields =
+    opt_field "prompt_cache_key" (Option.map str request.prompt_cache_key) fields
+  in
+  let fields =
+    opt_field "verbosity" (Option.map str request.verbosity) fields
+  in
+  let fields =
+    opt_field "service_tier" (Option.map str request.service_tier) fields
+  in
+  let fields =
+    if request.tools = [] then fields
+    else
+      opt_field "parallel_tool_calls"
+        (Option.map (fun b -> Message.Bool b) request.parallel_tool_calls)
+        fields
+  in
+  let fields =
+    opt_field "metadata"
+      (Option.map
+         (fun pairs -> obj (List.map (fun (k, v) -> (k, str v)) pairs))
+         request.metadata)
+      fields
+  in
+  let fields =
+    opt_field "safety_identifier" (Option.map str request.safety_identifier)
+      fields
   in
   obj fields
 
