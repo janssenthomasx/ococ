@@ -2764,3 +2764,164 @@ module Request_encoding = struct
           ],
           compressed )
 end
+
+(* --- route adapter pipeline (route/client.ts compileRequest +
+   requireTerminalEvent, api.ts Api.http, route/protocol.ts
+   Protocol.make): a model carries its API value, so routes are
+   selected by that value, never by a global registry keyed on the
+   API name; a duplicate name compiles with its own protocol. --- *)
+
+module Route_adapter = struct
+  type error = {
+    tag : string;
+    message : string;
+    problem : string option;
+    route : string option;
+  }
+
+  let incomplete_stream_error =
+    {
+      tag = "Provider";
+      message = "The provider response ended unexpectedly.";
+      problem = Some "incomplete-stream";
+      route = None;
+    }
+
+  type tool = { name : string; description : string }
+
+  (* Request messages as content parts; only text parts are named
+     here, other parts pass through untouched for the protocol. *)
+  type part = Text of string | Other of Json.t
+  type message = { role : string; content : part list }
+
+  type ('body, 'frame, 'state) protocol = {
+    id : string;
+    body_from : message list -> tool list -> 'body;
+    body_json : 'body -> Json.t;
+    frame : string -> 'frame list;
+    initial : unit -> 'state;
+    step : 'state -> 'frame -> 'state * Turn.event list;
+  }
+
+  type ('body, 'frame, 'state) api = {
+    name : string;
+    kind : string;
+    protocol : ('body, 'frame, 'state) protocol;
+    path : string;
+    base_url : string option;
+  }
+
+  let http ~name ~kind ~protocol ~path =
+    { name; kind; protocol; path; base_url = None }
+
+  (* api.with: a copy naming its host; the original is unchanged. *)
+  let with_base_url api base_url = { api with base_url = Some base_url }
+
+  type ('body, 'frame, 'state) model = {
+    id : string;
+    provider : string;
+    api : ('body, 'frame, 'state) api;
+  }
+
+  type ('body, 'frame, 'state) request = {
+    model : ('body, 'frame, 'state) model;
+    messages : message list;
+    tools : tool list;
+  }
+
+  let request ~model ~prompt =
+    {
+      model;
+      messages = [ { role = "user"; content = [ Text prompt ] } ];
+      tools = [];
+    }
+
+  type 'body prepared = { api : string; body : 'body; url : string }
+
+  (* compileRequest: the model's own API builds the body; a model
+     with no base URL fails before any I/O. *)
+  let compile request =
+    match request.model.api.base_url with
+    | None ->
+        Error
+          {
+            tag = "InvalidRequest";
+            message =
+              Printf.sprintf "%s/%s needs a baseURL" request.model.provider
+                request.model.api.name;
+            problem = None;
+            route = None;
+          }
+    | Some base_url ->
+        Ok
+          {
+            api = request.model.api.name;
+            body =
+              request.model.api.protocol.body_from request.messages
+                request.tools;
+            url = base_url ^ request.model.api.path;
+          }
+
+  (* requireTerminalEvent: only a finish event is terminal; raw
+     events may trail it, any other event after it is an error, and
+     ending without one is the incomplete-stream error. *)
+  let require_terminal ~route events =
+    let rec go terminal = function
+      | [] -> if terminal then Ok events else Error incomplete_stream_error
+      | event :: rest ->
+          let type_ = Turn.event_type event in
+          if terminal && type_ <> "raw" then
+            Error
+              {
+                tag = "InvalidOutput";
+                message =
+                  Printf.sprintf
+                    "Provider emitted %s after the terminal event" type_;
+                problem = None;
+                route = Some route;
+              }
+          else go (terminal || type_ = "finish") rest
+    in
+    go false events
+
+  (* The route pipeline: compile, send the JSON body, frame the
+     response bytes, step the protocol state into normalized
+     events, require the terminal event. *)
+  let stream ~send request =
+    match compile request with
+    | Error error -> Error error
+    | Ok prepared ->
+        let response =
+          send ~url:prepared.url
+            ~body:
+              (Json.to_string
+                 (request.model.api.protocol.body_json prepared.body))
+        in
+        let _, events =
+          List.fold_left
+            (fun (state, events) frame ->
+              let state, raised =
+                request.model.api.protocol.step state frame
+              in
+              (state, events @ raised))
+            (request.model.api.protocol.initial (), [])
+            (request.model.api.protocol.frame response)
+        in
+        require_terminal ~route:prepared.api events
+
+  (* generate is the same pipeline folded into a response. *)
+  let generate ~send request =
+    match stream ~send request with
+    | Error error -> Error error
+    | Ok events -> (
+        match Turn.complete (Turn.fold events) with
+        | Ok response -> Ok response
+        | Error message ->
+            Error
+              {
+                tag = "Provider";
+                message;
+                problem = Some "incomplete-stream";
+                route = None;
+              })
+end
