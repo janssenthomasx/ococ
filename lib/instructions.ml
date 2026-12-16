@@ -472,33 +472,32 @@ let scan_skills root =
   done;
   List.sort String.compare !files
 
-(* --- SKILL.md frontmatter (gray-matter YAML subset) --- *)
+(* --- frontmatter (gray-matter YAML subset, config/markdown.ts) ---
+   Valid YAML flow collections parse as collections; a leading bracketed
+   or braced tag with trailing text, and unquoted-colon values, recover
+   as plain strings (the sanitize fallback); unclosed or mismatched
+   flow collections are unparseable. *)
 
 type yaml_value =
   | YString of string
   | YBool of bool
   | YNumber of float
   | YNull
+  | YList of yaml_value list
+  | YMap of (string * yaml_value) list
   | YOther
+  | YInvalid
 
 let trim = String.trim
 
-let yaml_scalar raw =
-  let value = trim raw in
-  if value = "" || value = "~" || value = "null" || value = "Null" || value = "NULL"
-  then YNull
-  else if
-    List.mem value [ "true"; "True"; "TRUE" ]
-  then YBool true
-  else if List.mem value [ "false"; "False"; "FALSE" ] then YBool false
-  else if
+let yaml_unquote value =
+  if
     String.length value >= 2
     && value.[0] = '"'
     && value.[String.length value - 1] = '"'
   then
-    YString
-      (try
-         Scanf.unescaped (String.sub value 1 (String.length value - 2))
+    Some
+      (try Scanf.unescaped (String.sub value 1 (String.length value - 2))
        with _ -> String.sub value 1 (String.length value - 2))
   else if
     String.length value >= 2
@@ -523,31 +522,349 @@ let yaml_scalar raw =
         end
     in
     go 0;
-    YString (Buffer.contents buffer)
-  else if value.[0] = '[' || value.[0] = '{' then YOther
+    Some (Buffer.contents buffer)
+  else None
+
+(* Flow collection parser over one (possibly multi-line joined) value.
+   Returns the value and the unconsumed rest, or [None] when the
+   collection is unclosed or mismatched. *)
+let parse_flow text =
+  let length = String.length text in
+  let pos = ref 0 in
+  let skip_space () =
+    let rec go () =
+      if !pos < length then
+        match text.[!pos] with
+        | ' ' | '\t' | '\n' | '\r' ->
+            incr pos;
+            go ()
+        | '#' ->
+            while !pos < length && text.[!pos] <> '\n' do
+              incr pos
+            done;
+            go ()
+        | _ -> ()
+    in
+    go ()
+  in
+  let quoted () =
+    let quote = text.[!pos] in
+    incr pos;
+    let buffer = Buffer.create 16 in
+    let rec go () =
+      if !pos >= length then None
+      else
+        let c = text.[!pos] in
+        if quote = '"' && c = '\\' && !pos + 1 < length then begin
+          Buffer.add_char buffer c;
+          Buffer.add_char buffer text.[!pos + 1];
+          pos := !pos + 2;
+          go ()
+        end
+        else if c = quote then
+          if quote = '\'' && !pos + 1 < length && text.[!pos + 1] = '\'' then begin
+            Buffer.add_string buffer "''";
+            pos := !pos + 2;
+            go ()
+          end
+          else begin
+            incr pos;
+            Some (Buffer.contents buffer)
+          end
+        else begin
+          Buffer.add_char buffer c;
+          incr pos;
+          go ()
+        end
+    in
+    match go () with
+    | None -> None
+    | Some raw -> (
+        match yaml_unquote (String.make 1 quote ^ raw ^ String.make 1 quote) with
+        | Some value -> Some value
+        | None -> Some raw)
+  in
+  let plain stop_chars =
+    let start = !pos in
+    while
+      !pos < length
+      && (not (String.contains stop_chars text.[!pos]))
+      && not
+           (text.[!pos] = '#'
+           && !pos > start
+           && (text.[!pos - 1] = ' ' || text.[!pos - 1] = '\t'))
+    do
+      incr pos
+    done;
+    trim (String.sub text start (!pos - start))
+  in
+  let rec value () =
+    skip_space ();
+    if !pos >= length then None
+    else
+      match text.[!pos] with
+      | '[' -> sequence ()
+      | '{' -> mapping ()
+      | ('"' | '\'') as _quote -> (
+          match quoted () with
+          | Some text_value -> Some (YString text_value)
+          | None -> None)
+      | _ -> Some (yaml_plain (plain ",]}:"))
+  and sequence () =
+    incr pos;
+    skip_space ();
+    if !pos < length && text.[!pos] = ']' then begin
+      incr pos;
+      Some (YList [])
+    end
+    else
+      let rec items acc =
+        match value () with
+        | None -> None
+        | Some item -> (
+            skip_space ();
+            if !pos >= length then None
+            else
+              match text.[!pos] with
+              | ',' ->
+                  incr pos;
+                  skip_space ();
+                  if !pos < length && text.[!pos] = ']' then begin
+                    incr pos;
+                    Some (YList (List.rev (item :: acc)))
+                  end
+                  else items (item :: acc)
+              | ']' ->
+                  incr pos;
+                  Some (YList (List.rev (item :: acc)))
+              | _ -> None)
+      in
+      items []
+  and mapping () =
+    incr pos;
+    skip_space ();
+    if !pos < length && text.[!pos] = '}' then begin
+      incr pos;
+      Some (YMap [])
+    end
+    else
+      let rec entries acc =
+        skip_space ();
+        let key =
+          if !pos < length && (text.[!pos] = '"' || text.[!pos] = '\'') then
+            quoted ()
+          else
+            let raw = plain ":,}" in
+            if raw = "" then None else Some raw
+        in
+        match key with
+        | None -> None
+        | Some key -> (
+            skip_space ();
+            if !pos >= length || text.[!pos] <> ':' then None
+            else begin
+              incr pos;
+              match value () with
+              | None -> None
+              | Some entry -> (
+                  skip_space ();
+                  if !pos >= length then None
+                  else
+                    match text.[!pos] with
+                    | ',' ->
+                        incr pos;
+                        skip_space ();
+                        if !pos < length && text.[!pos] = '}' then begin
+                          incr pos;
+                          Some (YMap (List.rev ((key, entry) :: acc)))
+                        end
+                        else entries ((key, entry) :: acc)
+                    | '}' ->
+                        incr pos;
+                        Some (YMap (List.rev ((key, entry) :: acc)))
+                    | _ -> None)
+            end)
+      in
+      entries []
+  and yaml_plain raw =
+    if raw = "" || raw = "~" || List.mem raw [ "null"; "Null"; "NULL" ] then
+      YNull
+    else if List.mem raw [ "true"; "True"; "TRUE" ] then YBool true
+    else if List.mem raw [ "false"; "False"; "FALSE" ] then YBool false
+    else
+      match float_of_string_opt raw with
+      | Some number
+        when String.exists (fun c -> (c >= '0' && c <= '9') || c = '.') raw
+             && not
+                  (String.exists
+                     (fun c ->
+                       not
+                         ((c >= '0' && c <= '9')
+                         || List.mem c [ '.'; '-'; '+'; 'e'; 'E' ]))
+                     raw) ->
+          YNumber number
+      | _ -> YString raw
+  in
+  match value () with
+  | None -> None
+  | Some parsed ->
+      skip_space ();
+      let rest =
+        if !pos >= length then ""
+        else trim (String.sub text !pos (length - !pos))
+      in
+      let rest =
+        if rest <> "" && rest.[0] = '#' then "" else rest
+      in
+      Some (parsed, rest)
+
+(* Bracket scan mirroring config/markdown.ts scanFlow: quotes only open
+   after a delimiter, a comment ends the scan. *)
+type flow_status = Flow_closed of int | Flow_open | Flow_invalid
+
+let scan_flow text =
+  let length = String.length text in
+  let stack = ref [] in
+  let quote = ref None in
+  let result = ref Flow_open in
+  let index = ref 0 in
+  while !result = Flow_open && !index < length do
+    let c = text.[!index] in
+    (match !quote with
+     | Some '"' ->
+         if c = '\\' then index := !index + 2
+         else begin
+           if c = '"' then quote := None;
+           incr index
+         end
+     | Some '\'' ->
+         if c = '\'' && !index + 1 < length && text.[!index + 1] = '\'' then
+           index := !index + 2
+         else begin
+           if c = '\'' then quote := None;
+           incr index
+         end
+     | _ ->
+         if
+           (c = '"' || c = '\'')
+           && (!index = 0
+              || String.contains " \t\n[{,:" text.[!index - 1])
+         then begin
+           quote := Some c;
+           incr index
+         end
+         else if
+           c = '#'
+           && (!index = 0 || String.contains " \t\n" text.[!index - 1])
+         then
+           while !index < length && text.[!index] <> '\n' do
+             incr index
+           done
+         else if c = '[' then begin
+           stack := ']' :: !stack;
+           incr index
+         end
+         else if c = '{' then begin
+           stack := '}' :: !stack;
+           incr index
+         end
+         else if c = ']' || c = '}' then
+           match !stack with
+           | top :: rest when top = c ->
+               stack := rest;
+               if rest = [] then result := Flow_closed !index
+               else incr index
+           | _ -> result := Flow_invalid
+         else incr index)
+  done;
+  !result
+
+(* Is this value an unclosed flow collection (more lines may close it)? *)
+let flow_open value =
+  let value = trim value in
+  value <> ""
+  && (value.[0] = '[' || value.[0] = '{')
+  && scan_flow value = Flow_open
+
+let yaml_scalar raw =
+  let value = trim raw in
+  if value = "" then YNull
+  else if value.[0] = '[' || value.[0] = '{' then
+    match scan_flow value with
+    | Flow_invalid | Flow_open -> YInvalid
+    | Flow_closed close ->
+        let rest =
+          trim
+            (String.sub value (close + 1)
+               (String.length value - close - 1))
+        in
+        if rest <> "" && rest.[0] <> '#' then
+          (* A leading tag with trailing text recovers as a string. *)
+          YString value
+        else
+          match parse_flow value with
+          | Some (parsed, "") -> parsed
+          | _ -> YInvalid
   else
-    match float_of_string_opt value with
-    | Some number
-      when String.exists
-             (fun c -> (c >= '0' && c <= '9') || c = '.')
-             value
-           && not
-                (String.exists
-                   (fun c ->
-                     not
-                       ((c >= '0' && c <= '9')
-                       || List.mem c [ '.'; '-'; '+'; 'e'; 'E' ]))
-                   value) ->
-        YNumber number
-    | _ -> YString value
+    match yaml_unquote value with
+    | Some text -> YString text
+    | None ->
+        let value =
+          (* A trailing comment ends a plain scalar. *)
+          let rec find index =
+            if index + 1 >= String.length value then None
+            else if value.[index] = ' ' && value.[index + 1] = '#' then
+              Some index
+            else find (index + 1)
+          in
+          match find 0 with
+          | Some index -> trim (String.sub value 0 index)
+          | None -> value
+        in
+        if value = "~" || List.mem value [ "null"; "Null"; "NULL" ] then YNull
+        else if List.mem value [ "true"; "True"; "TRUE" ] then YBool true
+        else if List.mem value [ "false"; "False"; "FALSE" ] then YBool false
+        else
+          match float_of_string_opt value with
+          | Some number
+            when String.exists
+                   (fun c -> (c >= '0' && c <= '9') || c = '.')
+                   value
+                 && not
+                      (String.exists
+                         (fun c ->
+                           not
+                             ((c >= '0' && c <= '9')
+                             || List.mem c [ '.'; '-'; '+'; 'e'; 'E' ]))
+                         value) ->
+              YNumber number
+          | _ -> YString value
+
+let rec yaml_to_json = function
+  | YString value -> Json.String value
+  | YBool value -> Json.Bool value
+  | YNumber value ->
+      Json.Number
+        (if Float.is_integer value && abs_float value < 1e15 then
+           string_of_int (int_of_float value)
+         else
+           let text = Printf.sprintf "%.15g" value in
+           text)
+  | YNull | YOther | YInvalid -> Json.Null
+  | YList items -> Json.Array (List.map yaml_to_json items)
+  | YMap entries ->
+      Json.Object (List.map (fun (key, value) -> (key, yaml_to_json value)) entries)
 
 type frontmatter = {
   fields : (string * yaml_value) list;
   metadata : (string * yaml_value) list;
 }
 
-(* Returns [None] for unparseable frontmatter; no frontmatter yields empty
-   fields and the whole content as body. *)
+(* Indentation-based YAML subset for frontmatter: block mappings and
+   sequences, flow collections (possibly multi-line), block scalars,
+   quoted and plain scalars. Returns [None] for unparseable
+   frontmatter; no frontmatter yields empty fields and the whole
+   content as body. *)
 let parse_markdown content =
   let lines = String.split_on_char '\n' content in
   let strip_cr line =
@@ -567,45 +884,245 @@ let parse_markdown content =
       match find_close [] rest with
       | None -> Some ({ fields = []; metadata = [] }, content)
       | Some (yaml_lines, body_lines) ->
-          let fields = ref [] in
-          let metadata = ref [] in
-          let in_metadata = ref false in
-          let valid = ref true in
-          let entry line =
-            match String.index_opt line ':' with
-            | None -> None
-            | Some colon ->
-                let key = trim (String.sub line 0 colon) in
-                let value =
-                  String.sub line (colon + 1) (String.length line - colon - 1)
-                in
-                if key = "" then None else Some (key, value)
+          let indent_of line =
+            let rec go index =
+              if index < String.length line && line.[index] = ' ' then
+                go (index + 1)
+              else index
+            in
+            go 0
           in
-          List.iter
-            (fun line ->
-              let trimmed = trim line in
-              if trimmed = "" || trimmed.[0] = '#' then ()
-              else if line.[0] = ' ' || line.[0] = '\t' then begin
-                if !in_metadata then
-                  match entry trimmed with
-                  | Some (key, value) ->
-                      metadata := (key, yaml_scalar value) :: !metadata
-                  | None -> valid := false
-              end
-              else
-                match entry line with
-                | Some ("metadata", value) when trim value = "" ->
-                    in_metadata := true
-                | Some (key, value) ->
-                    in_metadata := false;
-                    fields := (key, yaml_scalar value) :: !fields
-                | None -> valid := false)
-            yaml_lines;
-          if not !valid then None
-          else
-            Some
-              ( { fields = List.rev !fields; metadata = List.rev !metadata },
-                String.concat "\n" body_lines ))
+          let is_blank line =
+            let trimmed = trim line in
+            trimmed = "" || trimmed.[0] = '#'
+          in
+          let lines = ref yaml_lines in
+          let peek () =
+            let rec skip = function
+              | line :: tail when is_blank line -> skip tail
+              | remaining -> remaining
+            in
+            lines := skip !lines;
+            match !lines with line :: _ -> Some line | [] -> None
+          in
+          let advance () =
+            match !lines with _ :: tail -> lines := tail | [] -> ()
+          in
+          let entry_of text =
+            (* key: value, where the key is a plain or quoted token. *)
+            let length = String.length text in
+            if length > 0 && (text.[0] = '"' || text.[0] = '\'') then
+              let quote = text.[0] in
+              let rec close index =
+                if index >= length then None
+                else if text.[index] = quote then Some index
+                else close (index + 1)
+              in
+              match close 1 with
+              | Some index
+                when index + 1 < length && text.[index + 1] = ':' ->
+                  let key =
+                    Option.value
+                      (yaml_unquote (String.sub text 0 (index + 1)))
+                      ~default:""
+                  in
+                  Some
+                    ( key,
+                      String.sub text (index + 2) (length - index - 2) )
+              | _ -> None
+            else
+              match String.index_opt text ':' with
+              | None -> None
+              | Some colon ->
+                  let key = trim (String.sub text 0 colon) in
+                  if
+                    key = ""
+                    || String.exists
+                         (fun c -> c = ' ' || c = '\t' || c = '[' || c = '{')
+                         key
+                  then None
+                  else
+                    Some
+                      ( key,
+                        String.sub text (colon + 1) (length - colon - 1) )
+          in
+          let block_scalar header indent =
+            (* |- / | / >- / > with an optional comment; the body is the
+               following indented (or blank) lines, dedented. *)
+            let folded = String.length header > 0 && header.[0] = '>' in
+            let strip_final =
+              String.length header > 1 && header.[1] = '-'
+            in
+            let collected = ref [] in
+            let block_indent = ref None in
+            let rec collect () =
+              match !lines with
+              | [] -> ()
+              | line :: tail ->
+                  if trim line = "" then begin
+                    collected := "" :: !collected;
+                    lines := tail;
+                    collect ()
+                  end
+                  else if indent_of line > indent then begin
+                    (match !block_indent with
+                     | None -> block_indent := Some (indent_of line)
+                     | Some _ -> ());
+                    collected := line :: !collected;
+                    lines := tail;
+                    collect ()
+                  end
+            in
+            collect ();
+            let dedent =
+              match !block_indent with Some value -> value | None -> indent + 2
+            in
+            let body =
+              List.rev !collected
+              |> List.map (fun line ->
+                     if String.length line >= dedent then
+                       String.sub line dedent (String.length line - dedent)
+                     else trim line)
+            in
+            let rec drop_trailing_blank = function
+              | [] -> []
+              | [ "" ] -> []
+              | head :: tail -> head :: drop_trailing_blank tail
+            in
+            let body = drop_trailing_blank body in
+            let text =
+              if folded then String.concat " " (List.map trim body)
+              else String.concat "\n" body
+            in
+            if strip_final || text = "" then text else text ^ "\n"
+          in
+          let rec parse_node indent =
+            match peek () with
+            | None -> Some YNull
+            | Some line ->
+                let line_indent = indent_of line in
+                if line_indent < indent then Some YNull
+                else
+                  let text =
+                    String.sub line line_indent
+                      (String.length line - line_indent)
+                  in
+                  if text = "-" || String.length text >= 2 && String.sub text 0 2 = "- " then
+                    parse_sequence line_indent
+                  else if entry_of text <> None then parse_mapping line_indent
+                  else None
+          and parse_mapping indent =
+            let rec entries acc =
+              match peek () with
+              | None -> Some (YMap (List.rev acc))
+              | Some line ->
+                  let line_indent = indent_of line in
+                  if line_indent <> indent then Some (YMap (List.rev acc))
+                  else
+                    let text =
+                      String.sub line line_indent
+                        (String.length line - line_indent)
+                    in
+                    match entry_of text with
+                    | None -> None
+                    | Some (key, raw_value) -> (
+                        advance ();
+                        match parse_value indent (trim raw_value) with
+                        | None -> None
+                        | Some value -> entries ((key, value) :: acc))
+            in
+            entries []
+          and parse_sequence indent =
+            let rec items acc =
+              match peek () with
+              | None -> Some (YList (List.rev acc))
+              | Some line ->
+                  let line_indent = indent_of line in
+                  let text =
+                    if line_indent <= String.length line then
+                      String.sub line line_indent
+                        (String.length line - line_indent)
+                    else ""
+                  in
+                  if
+                    line_indent <> indent
+                    || not
+                         (text = "-"
+                         || String.length text >= 2
+                            && String.sub text 0 2 = "- ")
+                  then Some (YList (List.rev acc))
+                  else begin
+                    advance ();
+                    let item_text =
+                      if text = "-" then ""
+                      else trim (String.sub text 2 (String.length text - 2))
+                    in
+                    (* A mapping starting on the dash line continues at
+                       the item's content indent. *)
+                    let item_indent = indent + 2 in
+                    match
+                      if item_text = "" then parse_node (indent + 1)
+                      else if entry_of item_text <> None then begin
+                        lines :=
+                          (String.make item_indent ' ' ^ item_text) :: !lines;
+                        parse_mapping item_indent
+                      end
+                      else parse_value indent item_text
+                    with
+                    | None -> None
+                    | Some value -> items (value :: acc)
+                  end
+            in
+            items []
+          and parse_value indent raw =
+            if raw = "" then
+              match peek () with
+              | Some line when indent_of line > indent ->
+                  parse_node (indent_of line)
+              | _ -> Some YNull
+            else if
+              (raw.[0] = '|' || raw.[0] = '>')
+              && (String.length raw = 1
+                 || List.mem raw.[1] [ '-'; '+'; ' '; '#' ])
+            then Some (YString (block_scalar raw indent))
+            else if flow_open raw then begin
+              (* Join following lines until the collection closes. *)
+              let joined = ref raw in
+              let rec join () =
+                if not (flow_open !joined) then ()
+                else
+                  match !lines with
+                  | [] -> ()
+                  | line :: tail ->
+                      lines := tail;
+                      joined := !joined ^ "\n" ^ line;
+                      join ()
+              in
+              join ();
+              match yaml_scalar !joined with
+              | YInvalid -> None
+              | value -> Some value
+            end
+            else
+              match yaml_scalar raw with
+              | YInvalid -> None
+              | value -> Some value
+          in
+          (match parse_node 0 with
+           | Some (YMap fields) ->
+               let metadata =
+                 match List.assoc_opt "metadata" fields with
+                 | Some (YMap entries) -> entries
+                 | _ -> []
+               in
+               Some
+                 ( { fields; metadata },
+                   String.concat "\n" body_lines )
+           | Some YNull when List.for_all is_blank yaml_lines ->
+               Some
+                 ( { fields = []; metadata = [] },
+                   String.concat "\n" body_lines )
+           | _ -> None))
   | _ -> Some ({ fields = []; metadata = [] }, content)
 
 let boolean_value = function
@@ -617,7 +1134,7 @@ let boolean_value = function
       | "true" | "yes" | "on" | "1" -> Some true
       | "false" | "no" | "off" | "0" -> Some false
       | _ -> None)
-  | YNull | YOther -> None
+  | YNull | YOther | YInvalid | YList _ | YMap _ -> None
 
 type parse_result =
   | Parsed of skill
@@ -830,3 +1347,334 @@ let execute_tool ~skills ~authorize id =
               metadata_name = skill.name;
               metadata_directory = directory;
             })
+
+(* --- generic instruction sources (instructions/index.ts) ---
+   One composable source over canonical JSON: the same representation
+   that is hashed, stored, and replayed. Renderers returning [None]
+   skip (undecodable or unrenderable historical values); a renderer
+   returning empty text is an error, while a silent update is [None]. *)
+
+type observed = Observed_value of Json.t | Observed_unavailable | Observed_removed
+
+type 'a observed_input =
+  | Input_value of 'a
+  | Input_unavailable
+  | Input_removed
+
+type instruction_source = {
+  source_key : string;
+  read : unit -> observed;
+  initial : Json.t -> string option;
+  changed : Json.t -> Json.t -> string option;
+  removed : Json.t -> string option;
+}
+
+exception Duplicate_instruction_key of string
+exception Instruction_initialization_blocked of string list
+exception Empty_instruction_render of string * string
+
+let require_instruction_text key kind text =
+  if text = "" then raise (Empty_instruction_render (key, kind)) else text
+
+(* [make_source] closes a typed definition into one source: [encode]
+   turns the read value into canonical JSON, [decode] recovers it for
+   rendering ([None] skips). *)
+let make_source ~key ~encode ~decode ~read ~initial ~changed ?removed () =
+  let initial_text value =
+    require_instruction_text key "initial" (initial value)
+  in
+  {
+    source_key = key;
+    read =
+      (fun () ->
+        match read () with
+        | Input_value value -> Observed_value (encode value)
+        | Input_unavailable -> Observed_unavailable
+        | Input_removed -> Observed_removed);
+    initial =
+      (fun value ->
+        match decode value with
+        | None -> None
+        | Some decoded -> Some (initial_text decoded));
+    changed =
+      (fun previous current ->
+        match decode current with
+        | None -> None
+        | Some after -> (
+            match decode previous with
+            | None -> Some (initial_text after)
+            | Some before -> (
+                match changed before after with
+                | None -> None
+                | Some text ->
+                    Some (require_instruction_text key "changed" text))));
+    removed =
+      (fun previous ->
+        match (decode previous, removed) with
+        | Some decoded, Some render -> (
+            match render decoded with
+            | None -> None
+            | Some text -> Some (require_instruction_text key "removed" text))
+        | _ -> None);
+  }
+
+let combine_sources groups =
+  let sources = List.concat groups in
+  let seen = ref [] in
+  List.iter
+    (fun source ->
+      if List.mem source.source_key !seen then
+        raise (Duplicate_instruction_key source.source_key);
+      seen := source.source_key :: !seen)
+    sources;
+  sources
+
+let read_sources sources =
+  List.map (fun source -> (source.source_key, source.read ())) sources
+
+(* Canonical JSON: object keys sorted, no whitespace
+   (util/canonical-json.ts). *)
+let rec canonical_json = function
+  | Json.Array items ->
+      "[" ^ String.concat "," (List.map canonical_json items) ^ "]"
+  | Json.Object fields ->
+      let fields =
+        List.sort (fun (a, _) (b, _) -> String.compare a b) fields
+      in
+      "{"
+      ^ String.concat ","
+          (List.map
+             (fun (key, value) ->
+               Json.to_string (Json.String key) ^ ":" ^ canonical_json value)
+             fields)
+      ^ "}"
+  | value -> Json.to_string value
+
+let instruction_hash value =
+  Provider_bedrock.sha256_hex (canonical_json value)
+
+type admission = {
+  delta : (string * [ `Hash of string | `Removed ]) list;
+  blobs : (string * Json.t) list;
+}
+
+(* [previous] is the stored key -> hash map; [None] is initialization,
+   which any unavailable source blocks. A removed source only deltas
+   when it was previously stored; an absent source infers nothing. *)
+let diff_sources observed previous =
+  (match previous with
+   | Some _ -> ()
+   | None ->
+       let blocked =
+         List.filter_map
+           (fun (key, value) ->
+             match value with Observed_unavailable -> Some key | _ -> None)
+           observed
+       in
+       if blocked <> [] then
+         raise (Instruction_initialization_blocked blocked));
+  let delta = ref [] in
+  let blobs = ref [] in
+  List.iter
+    (fun (key, value) ->
+      match value with
+      | Observed_unavailable -> ()
+      | Observed_removed -> (
+          match previous with
+          | Some stored when List.mem_assoc key stored ->
+              delta := (key, `Removed) :: !delta
+          | _ -> ())
+      | Observed_value value ->
+          let hash = instruction_hash value in
+          let unchanged =
+            match previous with
+            | Some stored -> List.assoc_opt key stored = Some hash
+            | None -> false
+          in
+          if not unchanged then begin
+            delta := (key, `Hash hash) :: !delta;
+            blobs := (hash, value) :: !blobs
+          end)
+    observed;
+  { delta = List.rev !delta; blobs = List.rev !blobs }
+
+let apply_hash_delta values delta =
+  List.fold_left
+    (fun acc (key, value) ->
+      match value with
+      | `Removed -> List.remove_assoc key acc
+      | `Hash hash -> (key, hash) :: List.remove_assoc key acc)
+    values delta
+
+let render_initial_sources sources values =
+  List.filter_map
+    (fun source ->
+      match List.assoc_opt source.source_key values with
+      | None -> None
+      | Some value -> (
+          match source.initial value with
+          | None -> None
+          | Some text -> Some (source.source_key, text)))
+    sources
+
+let join_rendered rendered =
+  String.concat "\n\n" (List.map snd rendered)
+
+(* [delta] maps a key to its new value, or [None] for a removal. *)
+let render_update_sources sources previous delta =
+  List.filter_map
+    (fun source ->
+      match List.assoc_opt source.source_key delta with
+      | None -> None
+      | Some None -> (
+          match List.assoc_opt source.source_key previous with
+          | None -> None
+          | Some stored -> source.removed stored)
+      | Some (Some current) -> (
+          match List.assoc_opt source.source_key previous with
+          | Some stored -> source.changed stored current
+          | None -> source.initial current))
+    sources
+  |> String.concat "\n\n"
+
+type 'a keyed_diff = {
+  added : 'a list;
+  removed_entries : 'a list;
+  changed_entries : ('a * 'a) list;
+}
+
+let diff_by_key previous current key changed =
+  let current_keys = List.map key current in
+  {
+    added =
+      List.filter (fun item -> not (List.mem_assoc (key item)
+        (List.map (fun entry -> (key entry, entry)) previous))) current;
+    removed_entries =
+      List.filter (fun item -> not (List.mem (key item) current_keys)) previous;
+    changed_entries =
+      List.filter_map
+        (fun item ->
+          match
+            List.find_opt (fun entry -> key entry = key item) previous
+          with
+          | Some before when changed before item -> Some (before, item)
+          | _ -> None)
+        current;
+  }
+
+(* listUpdate: added/changed/removed deltas, or the full list restated
+   when no entry differs. *)
+let list_update ~key ~changed ~entries ~render ~replaced ~added_text
+    ~changed_text ~removed_text previous current =
+  let diff = diff_by_key previous current key changed in
+  if diff.added = [] && diff.changed_entries = [] && diff.removed_entries = []
+  then replaced ^ "\n" ^ render current
+  else
+    String.concat "\n"
+      ((if diff.added = [] then [] else added_text :: entries diff.added)
+      @ (if diff.changed_entries = [] then []
+         else changed_text :: entries (List.map snd diff.changed_entries))
+      @
+      if diff.removed_entries = [] then []
+      else
+        [
+          removed_text
+            (String.concat ", " (List.map key diff.removed_entries));
+        ])
+
+(* --- skill guidance source (skill/instructions.ts) --- *)
+
+type skill_summary = { summary_id : string; summary_name : string; summary_description : string }
+
+let guidance_summaries policy skills =
+  available policy skills
+  |> List.filter_map (fun skill ->
+         match skill.description with
+         | Some description when skill.autoinvoke <> Some false ->
+             Some
+               {
+                 summary_id = skill.id;
+                 summary_name = skill.name;
+                 summary_description = description;
+               }
+         | _ -> None)
+  |> List.sort (fun a b -> String.compare a.summary_id b.summary_id)
+
+let guidance_entries summaries =
+  List.concat_map
+    (fun summary ->
+      [
+        "  <skill>";
+        "    <id>" ^ summary.summary_id ^ "</id>";
+        "    <name>" ^ summary.summary_name ^ "</name>";
+        "    <description>" ^ summary.summary_description ^ "</description>";
+        "  </skill>";
+      ])
+    summaries
+
+let render_guidance_summaries summaries =
+  String.concat "\n"
+    ([
+       "Skills provide specialized instructions and workflows for specific tasks.";
+       "Use the skill tool to load a skill when a task matches its description.";
+       "The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.";
+     ]
+    @
+    if summaries = [] then [ "No skills are currently available." ]
+    else [ "<available_skills>" ] @ guidance_entries summaries @ [ "</available_skills>" ])
+
+let render_guidance_update previous current =
+  list_update
+    ~key:(fun summary -> summary.summary_id)
+    ~changed:(fun before after ->
+      before.summary_name <> after.summary_name
+      || before.summary_description <> after.summary_description)
+    ~entries:guidance_entries ~render:render_guidance_summaries
+    ~replaced:
+      "The available skills have changed. This list supersedes the previous available skills list."
+    ~added_text:"New skills are available in addition to those previously listed:"
+    ~changed_text:
+      "The following skills have changed. Each entry replaces the previously listed skill with the same ID:"
+    ~removed_text:(fun ids ->
+      "The following skill IDs are no longer available and must not be used: "
+      ^ ids ^ ".")
+    previous current
+
+let summary_to_json summary =
+  Json.Object
+    [
+      ("id", Json.String summary.summary_id);
+      ("name", Json.String summary.summary_name);
+      ("description", Json.String summary.summary_description);
+    ]
+
+let summary_of_json value =
+  match
+    ( Option.bind (Json.find "id" value) Json.as_string,
+      Option.bind (Json.find "name" value) Json.as_string,
+      Option.bind (Json.find "description" value) Json.as_string )
+  with
+  | Some summary_id, Some summary_name, Some summary_description ->
+      Some { summary_id; summary_name; summary_description }
+  | _ -> None
+
+(* An empty available list is an observed removal, so initial guidance
+   is omitted entirely rather than rendering the empty list. *)
+let guidance_source policy skills =
+  let summaries = guidance_summaries policy skills in
+  make_source ~key:"core/skill-guidance"
+    ~encode:(fun summaries -> Json.Array (List.map summary_to_json summaries))
+    ~decode:(function
+      | Json.Array items ->
+          let decoded = List.map summary_of_json items in
+          if List.for_all Option.is_some decoded then
+            Some (List.filter_map Fun.id decoded)
+          else None
+      | _ -> None)
+    ~read:(fun () ->
+      if summaries = [] then Input_removed else Input_value summaries)
+    ~initial:render_guidance_summaries
+    ~changed:(fun previous current ->
+      Some (render_guidance_update previous current))
+    ~removed:(fun _ -> Some guidance_removed_text)
+    ()

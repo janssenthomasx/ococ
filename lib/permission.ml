@@ -364,13 +364,21 @@ let normalize_action = function
 (* Config rules expand ~/ and $HOME/ only for path actions
    (config/plugin/agent.ts expandPermissions). *)
 let expand_home ~home resource =
+  (* path.posix.join for POSIX homes, path.win32.join otherwise. *)
+  let windows = String.contains home '\\' in
+  let join relative =
+    if windows then
+      home ^ "\\"
+      ^ String.map (fun c -> if c = '/' then '\\' else c) relative
+    else home ^ "/" ^ relative
+  in
   if resource = "~" || resource = "$HOME" then home
   else if String.length resource > 2 && String.sub resource 0 2 = "~/"
-  then home ^ String.sub resource 1 (String.length resource - 1)
+  then join (String.sub resource 2 (String.length resource - 2))
   else if
     String.length resource > 6
     && (String.sub resource 0 6 = "$HOME/" || String.sub resource 0 6 = "$HOME\\")
-  then home ^ String.sub resource 5 (String.length resource - 5)
+  then join (String.sub resource 6 (String.length resource - 6))
   else resource
 
 let expand_permissions ~home rules =

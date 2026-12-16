@@ -683,3 +683,37 @@ let is_git_directory directory =
     parent <> dir && up parent
   in
   up directory
+
+(* Built-in instruction sources (instructions/builtins.ts): date and
+   environment, each updating independently. *)
+let builtin_sources ~date ~directory ~project_directory ~git ~platform ~tmp =
+  Instructions.combine_sources
+    [
+      [
+        Instructions.make_source ~key:"core/date"
+        ~encode:(fun value -> Json.String value)
+        ~decode:(function Json.String value -> Some value | _ -> None)
+        ~read:(fun () -> Instructions.Input_value date)
+        ~initial:(fun date -> "Today's date: " ^ date)
+          ~changed:(fun _previous date ->
+            Some ("Today's date is now: " ^ date))
+          ();
+      ];
+      [
+        Instructions.make_source ~key:"core/environment"
+        ~encode:(fun value -> Json.String value)
+        ~decode:(function Json.String value -> Some value | _ -> None)
+        ~read:(fun () ->
+          Instructions.Input_value
+            (environment_block ~directory ~project_directory ~git ~platform
+               ~tmp))
+        ~initial:(fun environment ->
+          "Here is some useful information about the environment you are \
+           running in:\n"
+          ^ environment)
+          ~changed:(fun _previous environment ->
+            Some
+              ("The environment you are running in is now:\n" ^ environment))
+          ();
+      ];
+    ]

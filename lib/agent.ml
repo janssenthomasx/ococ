@@ -557,3 +557,134 @@ let render_instruction_change ~previous ~current =
 
 let render_instruction_removed ~selected_id previous =
   if previous.agent_id = selected_id then None else Some previous.inactive
+
+(* ---------- Markdown agent files (config/plugin/agent.ts) ----------
+   Files under {agent,agents}/**/*.md and {mode,modes}/*.md (primary).
+   A file using any native-only key (permissions/request/system/
+   disabled) reads as V2; a file with only legacy keys migrates.
+   Returns the agent name and its config entry, or [None] when the
+   frontmatter is unparseable. *)
+
+let agent_native_keys = [ "permissions"; "request"; "system"; "disabled" ]
+
+let agent_known_keys =
+  [
+    "name"; "variant"; "model"; "request"; "system"; "description";
+    "mode"; "hidden"; "color"; "steps"; "disabled"; "permissions";
+  ]
+
+let parse_agent_markdown ~directory ~filepath ~primary content =
+  match Instructions.parse_markdown content with
+  | None -> None
+  | Some (frontmatter, body) ->
+      let fields = frontmatter.Instructions.fields in
+      let name =
+        match List.assoc_opt "name" fields with
+        | Some (Instructions.YString name) -> name
+        | _ ->
+            let relative =
+              if
+                String.length filepath > String.length directory
+                && String.sub filepath 0 (String.length directory) = directory
+              then
+                let rest =
+                  String.sub filepath (String.length directory)
+                    (String.length filepath - String.length directory)
+                in
+                if rest <> "" && rest.[0] = '/' then
+                  String.sub rest 1 (String.length rest - 1)
+                else rest
+              else filepath
+            in
+            let relative =
+              List.fold_left
+                (fun acc prefix ->
+                  if
+                    String.length acc > String.length prefix
+                    && String.sub acc 0 (String.length prefix) = prefix
+                  then
+                    String.sub acc (String.length prefix)
+                      (String.length acc - String.length prefix)
+                  else acc)
+                relative
+                [ "agent/"; "agents/"; "mode/"; "modes/" ]
+            in
+            if Filename.check_suffix relative ".md" then
+              Filename.chop_suffix relative ".md"
+            else relative
+      in
+      let keys = List.map fst fields in
+      let unsupported =
+        List.filter (fun key -> not (List.mem key agent_known_keys)) keys
+      in
+      let legacy =
+        unsupported <> []
+        && not (List.exists (fun key -> List.mem key agent_native_keys) keys)
+      in
+      let document =
+        let entries =
+          List.map
+            (fun (key, value) -> (key, Instructions.yaml_to_json value))
+            fields
+        in
+        if legacy then
+          Json.Object
+            [
+              ( "agent",
+                Json.Object
+                  [
+                    ( name,
+                      Json.Object
+                        (("prompt", Json.String (String.trim body))
+                        :: List.remove_assoc "prompt" entries) );
+                  ] );
+            ]
+        else
+          Json.Object
+            [
+              ( "agents",
+                Json.Object
+                  [
+                    ( name,
+                      Json.Object
+                        (("system", Json.String (String.trim body))
+                        :: List.remove_assoc "system" entries) );
+                  ] );
+            ]
+      in
+      let normalized, _diagnostics = Config_load.normalize_legacy document in
+      (match Config.decode normalized with
+       | Ok (config, _) -> (
+           match
+             Option.bind config.Config.agents (List.assoc_opt name)
+           with
+           | Some agent ->
+               Some
+                 ( name,
+                   if primary then { agent with Config.mode = Some "primary" }
+                   else agent )
+           | None -> None)
+       | Error _ -> None)
+
+(* Legacy agent options: schema fields and name stay out; unknown keys
+   and explicit options merge into request body options
+   (v1/config/agent.ts normalize). *)
+let legacy_agent_options entries =
+  let known =
+    [
+      "name"; "model"; "variant"; "temperature"; "top_p"; "prompt";
+      "tools"; "disable"; "description"; "mode"; "hidden"; "options";
+      "color"; "steps"; "maxSteps"; "permission";
+    ]
+  in
+  let options =
+    match List.assoc_opt "options" entries with
+    | Some (Json.Object fields) -> fields
+    | _ -> []
+  in
+  List.fold_left
+    (fun acc (key, value) ->
+      if List.mem key known then acc
+      else (key, value) :: List.remove_assoc key acc)
+    options entries
+  |> List.rev

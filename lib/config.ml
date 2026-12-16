@@ -146,17 +146,14 @@ let decode_literals path allowed = function
 
 let decode_string_list path = function
   | Json.Array items ->
-      let kept =
-        List.filter_map
-          (fun item ->
-            match item with
-            | Json.String s -> Some s
-            | _ ->
-                diagnose Invalid path "dropped invalid configuration value";
-                None)
-          items
-      in
-      Some kept
+      if
+        List.for_all (function Json.String _ -> true | _ -> false) items
+      then
+        Some
+          (List.filter_map
+             (function Json.String s -> Some s | _ -> None)
+             items)
+      else invalid path
   | _ -> invalid path
 
 let decode_model path = function
@@ -170,13 +167,16 @@ let decode_model path = function
           Option.bind (Json.find "model" value) Json.as_string )
       with
       | Some provider_id, Some model_id
-        when provider_id <> ""
+        when provider_id <> "" && model_id <> ""
              && (not (String.contains provider_id '/'))
-             && not (String.contains provider_id '#') ->
-          let variant =
-            Option.bind (Json.find "variant" value) Json.as_string
-          in
-          Some (Model_ref.make ~provider_id ~model_id ?variant ())
+             && (not (String.contains provider_id '#'))
+             && not (String.contains model_id '#') -> (
+          match Json.find "variant" value with
+          | None -> Some (Model_ref.make ~provider_id ~model_id ())
+          | Some (Json.String variant)
+            when variant <> "" && not (String.contains variant '#') ->
+              Some (Model_ref.make ~provider_id ~model_id ~variant ())
+          | Some _ -> invalid path)
       | _ -> invalid path)
   | _ -> invalid path
 
@@ -216,13 +216,13 @@ let valid_color s =
 
 let decode_agent path = function
   | Json.Object _ as value ->
+      let before = List.length !diagnostics in
       let field name decode =
         match Json.find name value with
         | None -> None
         | Some raw -> decode (path @ [ name ]) raw
       in
-      Some
-        {
+      {
           model = field "model" decode_model;
           request = Json.find "request" value;
           system = field "system" decode_string;
@@ -246,17 +246,19 @@ let decode_agent path = function
           disabled = field "disabled" decode_bool;
           permissions = field "permissions" decode_permissions;
         }
+      |> fun agent ->
+      if List.length !diagnostics > before then None else Some agent
   | _ -> invalid path
 
 let decode_provider path = function
   | Json.Object _ as value ->
+      let before = List.length !diagnostics in
       let field name decode =
         match Json.find name value with
         | None -> None
         | Some raw -> decode (path @ [ name ]) raw
       in
-      Some
-        {
+      {
           canonical = field "canonical" decode_string;
           name = field "name" decode_string;
           env = field "env" decode_string_list;
@@ -284,6 +286,8 @@ let decode_provider path = function
              | None -> None);
           compatibility = Json.find "compatibility" value;
         }
+      |> fun provider ->
+      if List.length !diagnostics > before then None else Some provider
   | _ -> invalid path
 
 let decode_map path decode = function

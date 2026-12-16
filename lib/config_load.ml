@@ -176,8 +176,8 @@ let normalize_legacy value =
       let diagnose kind path message =
         diagnostics := { Config.kind; path; message } :: !diagnostics
       in
-      let get name = List.assoc_opt name fields in
       let fields = ref fields in
+      let get name = List.assoc_opt name !fields in
       let set name value =
         fields := (name, value) :: List.remove_assoc name !fields
       in
@@ -318,17 +318,65 @@ let normalize_legacy value =
       remove "agent";
       remove "mode";
       remove "small_model";
+      let legacy_agent_names = List.map fst legacy_agents in
+      let native_agent_names =
+        match get "agents" with
+        | Some (Json.Object entries) -> List.map fst entries
+        | _ -> []
+      in
       if legacy_agents <> [] then begin
         let native =
           match get "agents" with
           | Some (Json.Object entries) -> entries
           | _ -> []
         in
+        (* Canonical-equal legacy/native duplicates are not conflicts:
+           prompt migrates to system and a string model to a selection. *)
+        let canonical_agent value =
+          match value with
+          | Json.Object entries ->
+              let entries =
+                match
+                  (List.assoc_opt "prompt" entries, List.assoc_opt "system" entries)
+                with
+                | Some prompt, None ->
+                    ("system", prompt) :: List.remove_assoc "prompt" entries
+                | _ -> entries
+              in
+              let entries =
+                match List.assoc_opt "model" entries with
+                | Some (Json.String text) -> (
+                    match Model_ref.parse text with
+                    | Ok ref ->
+                        let selection =
+                          Json.Object
+                            ([
+                               ( "providerID",
+                                 Json.String (provider_id ref.Model_ref.provider_id) );
+                               ("model", Json.String ref.Model_ref.model_id);
+                             ]
+                            @
+                            match ref.Model_ref.variant with
+                            | Some variant ->
+                                [ ("variant", Json.String variant) ]
+                            | None -> [])
+                        in
+                        ("model", selection)
+                        :: List.remove_assoc "model" entries
+                    | Error _ -> entries)
+                | _ -> entries
+              in
+              Json.Object entries
+          | _ -> value
+        in
         let merged =
           List.fold_left
             (fun acc (name, value) ->
               (match List.assoc_opt name acc with
-               | Some existing when not (Json.equal existing value) ->
+               | Some existing
+                 when not
+                        (Json.equal (canonical_agent existing)
+                           (canonical_agent value)) ->
                    diagnose Conflict [ "agents"; name ]
                      "retained native value over legacy value"
                | _ -> ());
@@ -383,16 +431,19 @@ let normalize_legacy value =
                     [ rule (normalize_action action) "*" effect ]
                 | Json.Object resources ->
                     List.filter_map
-                      (fun (resource, effect) ->
+                      (fun (index, (resource, effect)) ->
                         match effect with
                         | Json.String effect when valid_effect effect ->
                             Some
                               (rule (normalize_action action) resource effect)
                         | _ ->
-                            diagnose Invalid [ "permission"; action ]
+                            (* Resource keys can carry secrets; the
+                               diagnostic names only the index. *)
+                            diagnose Invalid
+                              [ "permission"; action; string_of_int index ]
                               "skipped malformed recognized value";
                             None)
-                      resources
+                      (List.mapi (fun index item -> (index, item)) resources)
                 | _ ->
                     diagnose Invalid [ "permission"; action ]
                       "skipped malformed recognized value";
@@ -461,13 +512,823 @@ let normalize_legacy value =
            let list name =
              match List.assoc_opt name skill_fields with
              | Some (Json.Array items) ->
-                 List.filter
-                   (function Json.String _ -> true | _ -> false)
+                 List.filter_map
+                   (fun item ->
+                     match item with
+                     | Json.String _ -> Some item
+                     | _ ->
+                         diagnose Invalid [ "skills"; name ]
+                           "skipped malformed recognized value";
+                         None)
                    items
              | _ -> []
            in
            set "skills" (Json.Array (list "paths" @ list "urls"))
        | _ -> ());
+      (* --- model selections: provider renames, explicit form --- *)
+      let selection_json ?variant provider model_id =
+        Json.Object
+          ([
+             ("providerID", Json.String (provider_id provider));
+             ("model", Json.String model_id);
+           ]
+          @
+          match variant with
+          | Some variant when variant <> "" && not (String.contains variant '#') ->
+              [ ("variant", Json.String variant) ]
+          | _ -> [])
+      in
+      let normalize_selection ?separate_variant value =
+        match value with
+        | Json.String text -> (
+            match Model_ref.parse text with
+            | Ok ref ->
+                let variant =
+                  match ref.Model_ref.variant with
+                  | Some _ as embedded -> embedded
+                  | None -> separate_variant
+                in
+                Some
+                  (selection_json ?variant ref.Model_ref.provider_id
+                     ref.Model_ref.model_id)
+            | Error _ -> None)
+        | Json.Object _ -> (
+            match
+              ( Option.bind (Json.find "providerID" value) Json.as_string,
+                Option.bind (Json.find "model" value) Json.as_string )
+            with
+            | Some provider, Some model
+              when provider <> "" && model <> ""
+                   && (not (String.contains provider '/'))
+                   && (not (String.contains provider '#'))
+                   && not (String.contains model '#') ->
+                let variant =
+                  match Json.find "variant" value with
+                  | Some (Json.String variant) -> Some variant
+                  | _ -> separate_variant
+                in
+                Some (selection_json ?variant provider model)
+            | _ -> None)
+        | _ -> None
+      in
+      (match get "model" with
+       | Some value -> (
+           match normalize_selection value with
+           | Some selection -> set "model" selection
+           | None -> ())
+       | None -> ());
+      (* --- agent entries: legacy prompt/model/variant/temperature --- *)
+      let agent_rules entries =
+        (* tools first, permission overrides in place (Object.assign),
+           then actions rename to v2 names. *)
+        let order = ref [] in
+        let by_key = ref [] in
+        let put key value =
+          if not (List.mem key !order) then order := !order @ [ key ];
+          by_key := (key, value) :: List.remove_assoc key !by_key
+        in
+        (match List.assoc_opt "tools" entries with
+         | Some (Json.Object tools) ->
+             List.iter
+               (fun (tool, enabled) ->
+                 match enabled with
+                 | Json.Bool enabled ->
+                     let key =
+                       if tool = "write" || tool = "patch" then "edit"
+                       else tool
+                     in
+                     put key
+                       (Json.String (if enabled then "allow" else "deny"))
+                 | _ -> ())
+               tools
+         | _ -> ());
+        (match List.assoc_opt "permission" entries with
+         | Some (Json.Object permissions) ->
+             List.iter (fun (key, value) -> put key value) permissions
+         | Some (Json.String effect) -> put "*" (Json.String effect)
+         | _ -> ());
+        List.concat_map
+          (fun key ->
+            match List.assoc_opt key !by_key with
+            | Some (Json.String effect)
+              when List.mem effect [ "allow"; "deny"; "ask" ] ->
+                [ rule (normalize_action key) "*" effect ]
+            | Some (Json.Object resources) ->
+                List.filter_map
+                  (fun (resource, effect) ->
+                    match effect with
+                    | Json.String effect
+                      when List.mem effect [ "allow"; "deny"; "ask" ] ->
+                        Some (rule (normalize_action key) resource effect)
+                    | _ -> None)
+                  resources
+            | _ -> [])
+          !order
+      in
+      let normalize_agent_entry ~legacy value =
+        match value with
+        | Json.Object entries ->
+            let separate_variant =
+              Option.bind (List.assoc_opt "variant" entries) Json.as_string
+            in
+            let entries = List.remove_assoc "variant" entries in
+            let entries =
+              match List.assoc_opt "model" entries with
+              | Some model -> (
+                  match normalize_selection ?separate_variant model with
+                  | Some selection ->
+                      ("model", selection) :: List.remove_assoc "model" entries
+                  | None -> entries)
+              | None -> entries
+            in
+            let entries =
+              if not legacy then entries
+              else
+              match
+                (List.assoc_opt "prompt" entries, List.assoc_opt "system" entries)
+              with
+              | Some prompt, None ->
+                  ("system", prompt) :: List.remove_assoc "prompt" entries
+              | Some _, Some _ -> List.remove_assoc "prompt" entries
+              | _ -> entries
+            in
+            let body_fields =
+              if not legacy then []
+              else
+              let options =
+                match List.assoc_opt "options" entries with
+                | Some (Json.Object fields) -> fields
+                | _ -> []
+              in
+              let known =
+                [
+                  "name"; "model"; "variant"; "temperature"; "top_p";
+                  "prompt"; "system"; "tools"; "disable"; "disabled";
+                  "description"; "mode"; "hidden"; "options"; "color";
+                  "steps"; "maxSteps"; "permission"; "permissions";
+                  "request";
+                ]
+              in
+              let custom =
+                List.filter (fun (key, _) -> not (List.mem key known)) entries
+              in
+              let fields =
+                List.fold_left
+                  (fun acc (key, value) ->
+                    (key, value) :: List.remove_assoc key acc)
+                  options custom
+              in
+              let fields =
+                match List.assoc_opt "temperature" entries with
+                | Some (Json.Number _ as value) ->
+                    ("temperature", value)
+                    :: List.remove_assoc "temperature" fields
+                | _ -> fields
+              in
+              match List.assoc_opt "top_p" entries with
+              | Some (Json.Number _ as value) ->
+                  ("top_p", value) :: List.remove_assoc "top_p" fields
+              | _ -> fields
+            in
+            let entries =
+              List.fold_left
+                (fun acc key -> List.remove_assoc key acc)
+                entries
+                [ "temperature"; "top_p"; "options"; "name" ]
+            in
+            let entries =
+              if not legacy then entries
+              else
+              match List.assoc_opt "disable" entries with
+              | Some disabled when List.assoc_opt "disabled" entries = None ->
+                  ("disabled", disabled)
+                  :: List.remove_assoc "disable" entries
+              | Some _ -> List.remove_assoc "disable" entries
+              | None -> entries
+            in
+            let entries =
+              if not legacy then entries
+              else
+              match List.assoc_opt "maxSteps" entries with
+              | Some steps when List.assoc_opt "steps" entries = None ->
+                  ("steps", steps) :: List.remove_assoc "maxSteps" entries
+              | Some _ -> List.remove_assoc "maxSteps" entries
+              | None -> entries
+            in
+            let entries =
+              if not legacy then entries
+              else
+              match List.assoc_opt "color" entries with
+              | Some (Json.String color)
+                when not (Config.valid_color color) ->
+                  (* Legacy named colors migrate to the neutral hex. *)
+                  ("color", Json.String "#aaaaaa")
+                  :: List.remove_assoc "color" entries
+              | _ -> entries
+            in
+            let rules = if legacy then agent_rules entries else [] in
+            let entries =
+              List.remove_assoc "tools" (List.remove_assoc "permission" entries)
+            in
+            let entries =
+              let existing =
+                match List.assoc_opt "permissions" entries with
+                | Some (Json.Array items) ->
+                    List.map
+                      (fun item ->
+                        match item with
+                        | Json.Object rule_fields -> (
+                            match List.assoc_opt "action" rule_fields with
+                            | Some (Json.String action) ->
+                                Json.Object
+                                  (("action", Json.String (renamed_tool action))
+                                  :: List.remove_assoc "action" rule_fields)
+                            | _ -> item)
+                        | _ -> item)
+                      items
+                | _ -> []
+              in
+              if rules = [] && existing = [] then entries
+              else
+                ("permissions", Json.Array (rules @ existing))
+                :: List.remove_assoc "permissions" entries
+            in
+            let entries =
+              if body_fields = [] then entries
+              else
+                let request =
+                  match List.assoc_opt "request" entries with
+                  | Some (Json.Object fields) -> fields
+                  | _ -> []
+                in
+                let existing_body =
+                  match List.assoc_opt "body" request with
+                  | Some (Json.Object fields) -> fields
+                  | _ -> []
+                in
+                let body =
+                  List.fold_left
+                    (fun acc (key, value) ->
+                      (key, value) :: List.remove_assoc key acc)
+                    body_fields existing_body
+                in
+                ( "request",
+                  Json.Object
+                    (("body", Json.Object (List.rev body))
+                    :: List.remove_assoc "body" request) )
+                :: List.remove_assoc "request" entries
+            in
+            Json.Object entries
+        | _ -> value
+      in
+      (match get "agents" with
+       | Some (Json.Object entries) ->
+           set "agents"
+             (Json.Object
+                (List.map
+                   (fun (name, value) ->
+                     ( name,
+                       normalize_agent_entry
+                         ~legacy:
+                           (List.mem name legacy_agent_names
+                           && not (List.mem name native_agent_names))
+                         value ))
+                   entries))
+       | _ -> ());
+      (match get "commands" with
+       | Some (Json.Object entries) ->
+           set "commands"
+             (Json.Object
+                (List.map
+                   (fun (name, value) ->
+                     match value with
+                     | Json.Object command -> (
+                         let variant =
+                           Option.bind (List.assoc_opt "variant" command)
+                             Json.as_string
+                         in
+                         match List.assoc_opt "model" command with
+                         | Some model -> (
+                             match normalize_selection ?separate_variant:variant model with
+                             | Some selection ->
+                                 ( name,
+                                   Json.Object
+                                     (("model", selection)
+                                     :: List.remove_assoc "variant"
+                                          (List.remove_assoc "model" command)) )
+                             | None -> (name, value))
+                         | None -> (name, value))
+                     | _ -> (name, value))
+                   entries))
+       | _ -> ());
+      (* --- policies: provider lists + experimental + native --- *)
+      let policy_actions =
+        [
+          "provider.use"; "tool.use"; "experimental.tool.auto";
+          "experimental.permission.save"; "experimental.server.pair";
+          "integration.connect"; "integration.use"; "mcp.use"; "skill.use";
+          "plugin.use"; "websearch.use";
+        ]
+      in
+      let normalize_policy path index value =
+        match value with
+        | Json.Object _ -> (
+            match
+              ( Option.bind (Json.find "action" value) Json.as_string,
+                Option.bind (Json.find "resource" value) Json.as_string,
+                Option.bind (Json.find "effect" value) Json.as_string )
+            with
+            | Some action, Some resource, Some effect
+              when List.mem action policy_actions
+                   && List.mem effect [ "allow"; "deny" ] ->
+                let action, resource =
+                  if action = "integration.use" then
+                    match String.index_opt resource ':' with
+                    | Some colon -> (
+                        let prefix = String.sub resource 0 colon in
+                        let rest =
+                          String.sub resource (colon + 1)
+                            (String.length resource - colon - 1)
+                        in
+                        match prefix with
+                        | "mcp" -> ("mcp.use", rest)
+                        | "skill" -> ("skill.use", rest)
+                        | "plugin" -> ("plugin.use", rest)
+                        | _ -> (action, resource))
+                    | None -> (action, resource)
+                  else (action, resource)
+                in
+                Some
+                  (Json.Object
+                     [
+                       ("action", Json.String action);
+                       ("resource", Json.String resource);
+                       ("effect", Json.String effect);
+                     ])
+            | _ ->
+                diagnose Invalid (path @ [ string_of_int index ])
+                  "skipped malformed recognized value";
+                None)
+        | _ ->
+            diagnose Invalid (path @ [ string_of_int index ])
+              "skipped malformed recognized value";
+            None
+      in
+      let policy_list path = function
+        | Some (Json.Array items) ->
+            List.filter_map
+              (fun (index, item) -> normalize_policy path index item)
+              (List.mapi (fun index item -> (index, item)) items)
+        | _ -> []
+      in
+      let provider_list name =
+        match get name with
+        | Some (Json.Array items) ->
+            let values =
+              List.filter_map
+                (fun item ->
+                  match item with
+                  | Json.String value -> Some (provider_id value)
+                  | _ ->
+                      diagnose Invalid [ name ]
+                        "skipped malformed recognized value";
+                      None)
+                items
+            in
+            (true, items <> [], values)
+        | Some _ ->
+            diagnose Invalid [ name ] "skipped malformed recognized value";
+            (false, false, [])
+        | None -> (false, false, [])
+      in
+      let generated_policies =
+        let present, non_empty, enabled = provider_list "enabled_providers" in
+        let generated =
+          if present && ((not non_empty) || enabled <> []) then
+            Json.Object
+              [
+                ("action", Json.String "provider.use");
+                ("resource", Json.String "*");
+                ("effect", Json.String "deny");
+              ]
+            :: List.map
+                 (fun resource ->
+                   Json.Object
+                     [
+                       ("action", Json.String "provider.use");
+                       ("resource", Json.String resource);
+                       ("effect", Json.String "allow");
+                     ])
+                 enabled
+          else []
+        in
+        let _, _, disabled = provider_list "disabled_providers" in
+        generated
+        @ List.map
+            (fun resource ->
+              Json.Object
+                [
+                  ("action", Json.String "provider.use");
+                  ("resource", Json.String resource);
+                  ("effect", Json.String "deny");
+                ])
+            disabled
+      in
+      remove "enabled_providers";
+      remove "disabled_providers";
+      let experimental_policies =
+        match get "experimental" with
+        | Some (Json.Object experimental) ->
+            let policies =
+              policy_list [ "experimental"; "policies" ]
+                (List.assoc_opt "policies" experimental)
+            in
+            let remaining = List.remove_assoc "policies" experimental in
+            if remaining = [] then remove "experimental"
+            else set "experimental" (Json.Object remaining);
+            policies
+        | _ -> []
+      in
+      let native_policies = policy_list [ "policies" ] (get "policies") in
+      let all_policies =
+        generated_policies @ experimental_policies @ native_policies
+      in
+      if all_policies <> [] then set "policies" (Json.Array all_policies)
+      else remove "policies";
+      (* --- list recovery for instructions / native skills --- *)
+      let recover_string_list name =
+        match get name with
+        | Some (Json.Array items) ->
+            set name
+              (Json.Array
+                 (List.filter_map
+                    (fun item ->
+                      match item with
+                      | Json.String _ -> Some item
+                      | _ ->
+                          diagnose Invalid [ name ]
+                            "skipped malformed recognized value";
+                          None)
+                    items))
+        | Some _ ->
+            diagnose Invalid [ name ] "skipped malformed recognized value";
+            remove name
+        | None -> ()
+      in
+      recover_string_list "instructions";
+      (match get "skills" with
+       | Some (Json.Array _) -> recover_string_list "skills"
+       | _ -> ());
+      (* Native permission rules recover per item. *)
+      (match get "permissions" with
+       | Some (Json.Array rules) ->
+           let kept =
+             List.filter_map
+               (fun item ->
+                 match item with
+                 | Json.Object _ -> (
+                     match
+                       ( Option.bind (Json.find "action" item) Json.as_string,
+                         Option.bind (Json.find "resource" item) Json.as_string,
+                         Option.bind (Json.find "effect" item) Json.as_string )
+                     with
+                     | Some _, Some _, Some effect when valid_effect effect ->
+                         Some item
+                     | _ ->
+                         diagnose Invalid [ "permissions" ]
+                           "skipped malformed recognized value";
+                         None)
+                 | _ ->
+                     diagnose Invalid [ "permissions" ]
+                       "skipped malformed recognized value";
+                     None)
+               rules
+           in
+           if kept = [] then remove "permissions"
+           else set "permissions" (Json.Array kept)
+       | Some _ ->
+           diagnose Invalid [ "permissions" ]
+             "skipped malformed recognized value";
+           remove "permissions"
+       | None -> ());
+      (* Malformed collection roots are omitted, not synthesized. *)
+      List.iter
+        (fun (name, is_valid) ->
+          match get name with
+          | Some value when not (is_valid value) ->
+              diagnose Invalid [ name ] "skipped malformed recognized value";
+              remove name
+          | _ -> ())
+        [
+          ("references", (function Json.Object _ -> true | _ -> false));
+          ("commands", (function Json.Object _ -> true | _ -> false));
+          ("agents", (function Json.Object _ -> true | _ -> false));
+          ("providers", (function Json.Object _ -> true | _ -> false));
+        ];
+      (* --- compaction leaves --- *)
+      (match get "compaction" with
+       | Some (Json.Object compaction) ->
+           let compaction = ref compaction in
+           List.iter
+             (fun key ->
+               if List.mem_assoc key !compaction then
+                 diagnose Unsupported [ "compaction"; key ]
+                   "omitted unsupported legacy setting";
+               compaction := List.remove_assoc key !compaction)
+             [ "tail_turns"; "prune" ];
+           (match List.assoc_opt "preserve_recent_tokens" !compaction with
+            | Some legacy ->
+                let native =
+                  match List.assoc_opt "keep" !compaction with
+                  | Some (Json.Object keep) -> List.assoc_opt "tokens" keep
+                  | _ -> None
+                in
+                (match native with
+                 | Some native when not (Json.equal legacy native) ->
+                     diagnose Conflict [ "compaction"; "keep"; "tokens" ]
+                       "retained native value over legacy value"
+                 | Some _ -> ()
+                 | None ->
+                     let keep =
+                       match List.assoc_opt "keep" !compaction with
+                       | Some (Json.Object keep) -> keep
+                       | _ -> []
+                     in
+                     compaction :=
+                       ("keep", Json.Object (("tokens", legacy) :: keep))
+                       :: List.remove_assoc "keep" !compaction);
+                compaction :=
+                  List.remove_assoc "preserve_recent_tokens" !compaction
+            | None -> ());
+           (match List.assoc_opt "reserved" !compaction with
+            | Some legacy ->
+                (match List.assoc_opt "buffer" !compaction with
+                 | Some native ->
+                     if not (Json.equal legacy native) then
+                       diagnose Conflict [ "compaction"; "buffer" ]
+                         "retained native value over legacy value"
+                 | None ->
+                     compaction := ("buffer", legacy) :: !compaction);
+                compaction := List.remove_assoc "reserved" !compaction
+            | None -> ());
+           (match List.assoc_opt "buffer" !compaction with
+            | Some (Json.String text)
+              when String.length text > 1
+                   && text.[String.length text - 1] = '%' -> (
+                let number =
+                  float_of_string_opt
+                    (String.sub text 0 (String.length text - 1))
+                in
+                match number with
+                | Some value when value > 0. && value < 100. -> ()
+                | _ ->
+                    diagnose Invalid [ "compaction"; "buffer" ]
+                      "skipped malformed recognized value";
+                    compaction := List.remove_assoc "buffer" !compaction)
+            | _ -> ());
+           if !compaction = [] then remove "compaction"
+           else set "compaction" (Json.Object !compaction)
+       | _ -> ());
+      (* --- MCP servers and timeouts --- *)
+      let expand_timeout value =
+        Json.Object
+          [
+            ("startup", value); ("catalog", value); ("execution", value);
+          ]
+      in
+      let valid_timeout_number = function
+        | Json.Number text -> (
+            match float_of_string_opt text with
+            | Some value -> value >= 0.
+            | None -> false)
+        | _ -> false
+      in
+      let normalize_timeout ?(report = true) path value =
+        match value with
+        | Json.Number _ when valid_timeout_number value ->
+            Some (expand_timeout value)
+        | Json.Object leaves ->
+            let kept = ref [] in
+            let unknown = ref false in
+            List.iter
+              (fun (key, leaf) ->
+                if List.mem key [ "startup"; "catalog"; "execution" ] then
+                  if valid_timeout_number leaf then
+                    kept := (key, leaf) :: !kept
+                  else if report then
+                    diagnose Invalid (path @ [ key ])
+                      "skipped malformed recognized value"
+                else unknown := true)
+              leaves;
+            if !unknown then begin
+              if report then
+                diagnose Invalid path "skipped malformed recognized value";
+              None
+            end
+            else if !kept = [] then None
+            else
+              (* Schema order: startup, catalog, execution. *)
+              Some
+                (Json.Object
+                   (List.filter_map
+                      (fun key ->
+                        Option.map
+                          (fun leaf -> (key, leaf))
+                          (List.assoc_opt key !kept))
+                      [ "startup"; "catalog"; "execution" ]))
+        | _ ->
+            if report then
+              diagnose Invalid path "skipped malformed recognized value";
+            None
+      in
+      let normalize_oauth server =
+        match List.assoc_opt "oauth" server with
+        | Some (Json.Object oauth) ->
+            let pick snake camel =
+              match List.assoc_opt camel oauth with
+              | Some _ as value -> value
+              | None -> List.assoc_opt snake oauth
+            in
+            let fields =
+              List.filter_map
+                (fun (snake, camel) ->
+                  Option.map (fun value -> (snake, value)) (pick snake camel))
+                [
+                  ("client_id", "clientId");
+                  ("client_secret", "clientSecret");
+                  ("scope", "scope");
+                  ("callback_port", "callbackPort");
+                  ("redirect_uri", "redirectUri");
+                ]
+            in
+            ("oauth", Json.Object fields) :: List.remove_assoc "oauth" server
+        | _ -> server
+      in
+      let normalize_server name value =
+        match value with
+        | Json.Object server -> (
+            let server = normalize_oauth server in
+            match List.assoc_opt "timeout" server with
+            | Some timeout -> (
+                match
+                  normalize_timeout ~report:false
+                    [ "mcp"; "servers"; name; "timeout" ]
+                    timeout
+                with
+                | Some normalized ->
+                    Some
+                      (Json.Object
+                         (("timeout", normalized)
+                         :: List.remove_assoc "timeout" server))
+                | None ->
+                    diagnose Invalid [ "mcp"; "servers"; name ]
+                      "skipped malformed recognized value";
+                    None)
+            | None -> Some (Json.Object server))
+        | _ -> None
+      in
+      (match get "mcp" with
+       | Some (Json.Object mcp) ->
+           let is_server value =
+             match value with
+             | Json.Object fields -> (
+                 match List.assoc_opt "type" fields with
+                 | Some (Json.String ("local" | "remote")) -> true
+                 | _ -> false)
+             | _ -> false
+           in
+           let reserved =
+             is_server (Option.value (List.assoc_opt "servers" mcp) ~default:Json.Null)
+             || is_server
+                  (Option.value (List.assoc_opt "timeout" mcp) ~default:Json.Null)
+           in
+           let legacy_servers, native_servers, timeout_value =
+             if reserved then (mcp, [], None)
+             else
+               let native =
+                 match List.assoc_opt "servers" mcp with
+                 | Some (Json.Object entries) -> entries
+                 | _ -> []
+               in
+               let legacy =
+                 List.filter
+                   (fun (key, _) -> key <> "servers" && key <> "timeout")
+                   mcp
+               in
+               (legacy, native, List.assoc_opt "timeout" mcp)
+           in
+           let servers =
+             let merged =
+               List.fold_left
+                 (fun acc (name, value) ->
+                   (match List.assoc_opt name acc with
+                    | Some existing when not (Json.equal existing value) ->
+                        diagnose Conflict [ "mcp"; "servers"; name ]
+                          "retained native value over legacy value"
+                    | _ -> ());
+                   (name, value) :: List.remove_assoc name acc)
+                 legacy_servers native_servers
+               |> List.rev
+             in
+             List.filter_map
+               (fun (name, value) ->
+                 Option.map (fun server -> (name, server))
+                   (normalize_server name value))
+               merged
+           in
+           let timeout =
+             match timeout_value with
+             | Some value -> normalize_timeout [ "mcp"; "timeout" ] value
+             | None -> None
+           in
+           let timeout =
+             (* experimental.mcp_timeout bounds execution. *)
+             let legacy =
+               match get "experimental" with
+               | Some (Json.Object experimental) ->
+                   List.assoc_opt "mcp_timeout" experimental
+               | _ -> None
+             in
+             match legacy with
+             | Some (Json.Number _ as value) when valid_timeout_number value ->
+                 (match get "experimental" with
+                  | Some (Json.Object experimental) ->
+                      let remaining =
+                        List.remove_assoc "mcp_timeout" experimental
+                      in
+                      if remaining = [] then remove "experimental"
+                      else set "experimental" (Json.Object remaining)
+                  | _ -> ());
+                 let leaves =
+                   match timeout with
+                   | Some (Json.Object leaves) -> leaves
+                   | _ -> []
+                 in
+                 (match List.assoc_opt "execution" leaves with
+                  | Some _ -> ()
+                  | None -> ());
+                 (match List.assoc_opt "catalog" leaves with
+                  | Some catalog when not (Json.equal catalog value) ->
+                      diagnose Conflict [ "mcp"; "timeout"; "catalog" ]
+                        "retained native value over legacy value"
+                  | _ -> ());
+                 let leaves =
+                   if List.mem_assoc "execution" leaves then leaves
+                   else ("execution", value) :: leaves
+                 in
+                 Some
+                   (Json.Object
+                      (List.filter_map
+                         (fun key ->
+                           Option.map
+                             (fun leaf -> (key, leaf))
+                             (List.assoc_opt key leaves))
+                         [ "startup"; "catalog"; "execution" ]))
+             | _ -> timeout
+           in
+           let result =
+             (match timeout with
+              | Some timeout -> [ ("timeout", timeout) ]
+              | None -> [])
+             @
+             if servers = [] then []
+             else [ ("servers", Json.Object servers) ]
+           in
+           if result = [] then remove "mcp" else set "mcp" (Json.Object result)
+       | _ -> ());
+      (* --- formatter / lsp selection maps --- *)
+      List.iter
+        (fun name ->
+          match get name with
+          | Some (Json.Object entries) when entries <> [] ->
+              let valid_entry value =
+                match value with
+                | Json.Object fields -> (
+                    match List.assoc_opt "command" fields with
+                    | Some (Json.Array items) ->
+                        List.for_all
+                          (function Json.String _ -> true | _ -> false)
+                          items
+                    | Some _ -> false
+                    | None -> true)
+                | Json.Bool _ -> true
+                | _ -> false
+              in
+              let kept =
+                List.filter
+                  (fun (entry, value) ->
+                    if valid_entry value then true
+                    else begin
+                      diagnose Invalid [ name; entry ]
+                        "skipped malformed recognized value";
+                      false
+                    end)
+                  entries
+              in
+              if kept = [] then remove name
+              else set name (Json.Object kept)
+          | _ -> ())
+        [ "formatter"; "lsp" ];
       (Json.Object !fields, List.rev !diagnostics)
   | _ -> (value, [])
 
