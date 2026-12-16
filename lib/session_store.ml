@@ -1,0 +1,147 @@
+(* In-memory session store mirroring opencode core session semantics:
+   packages/core/src/session.ts (create/get/list/remove) and
+   packages/core/src/session/store.ts (list ordering and filters,
+   messages paging).
+
+   Semantics carried over:
+   - create with an existing id returns the recorded session;
+     create with a parentID requires the parent to exist
+     (NotFoundError otherwise); children keep parentID.
+   - list defaults to order desc by time.updated, tie-broken by id
+     in the same direction, with the Session.list default limit 50.
+   - parentID filter: absent means all, null means root sessions
+     only, an id means that parent's children.
+   - search matches the title case-insensitively, with % and _ as
+     wildcards (the original titlePattern GLOB translation).
+   - remove deletes the parent before its children, recursively,
+     and fails when the session does not exist.
+   - messages default to order desc (newest first) by sequence,
+     with optional limit and type filter.
+
+   Session.t is still the Info subset (no projectID/location), so
+   directory/project/archived filters and location inheritance join
+   with those segments. *)
+
+type error = Not_found of string
+
+type order = Asc | Desc
+
+type parent_filter = All | Root | Parent of string
+
+type t = { table : (string, Session.t) Hashtbl.t }
+
+let create_store () = { table = Hashtbl.create 16 }
+
+let get store session_id = Hashtbl.find_opt store.table session_id
+
+let put store session =
+  Hashtbl.replace store.table (Session.id session) session;
+  session
+
+let create store ?id ?parentID ?agent ?model ?title () =
+  let session_id =
+    match id with Some id -> id | None -> Message.create_session_id ()
+  in
+  match get store session_id with
+  | Some recorded -> Ok recorded
+  | None -> (
+      match parentID with
+      | Some parent_id when get store parent_id = None ->
+          Error (Not_found parent_id)
+      | _ ->
+          let session =
+            Session.create ?parentID ?agent ?model ?title session_id
+          in
+          Ok (put store session))
+
+let lowercase = String.lowercase_ascii
+
+(* % matches any run, _ matches one character, case-insensitive,
+   as in the original title search. *)
+let title_matches search title =
+  let pattern = lowercase search and text = lowercase title in
+  let plen = String.length pattern and tlen = String.length text in
+  let rec go pi ti =
+    if pi = plen then ti = tlen
+    else
+      match pattern.[pi] with
+      | '%' ->
+          let rec try_from k =
+            k <= tlen && (go (pi + 1) k || try_from (k + 1))
+          in
+          try_from ti
+      | '_' -> ti < tlen && go (pi + 1) (ti + 1)
+      | c -> ti < tlen && text.[ti] = c && go (pi + 1) (ti + 1)
+  in
+  go 0 0
+
+let take limit items =
+  let rec go n = function
+    | [] -> []
+    | _ when n <= 0 -> []
+    | item :: rest -> item :: go (n - 1) rest
+  in
+  go limit items
+
+let compare_sessions order a b =
+  let by_updated = Int64.compare a.Session.time_updated b.Session.time_updated in
+  let by =
+    if by_updated <> 0 then by_updated else String.compare a.Session.id b.Session.id
+  in
+  match order with Asc -> by | Desc -> -by
+
+let list store ?(order = Desc) ?(parent = All) ?search ?(limit = 50) () =
+  Hashtbl.fold (fun _ session acc -> session :: acc) store.table []
+  |> List.filter (fun session ->
+         (match parent with
+          | All -> true
+          | Root -> session.Session.parentID = None
+          | Parent parent_id -> session.Session.parentID = Some parent_id)
+         &&
+         match search with
+         | None -> true
+         | Some pattern ->
+             Option.fold ~none:false
+               ~some:(title_matches ("%" ^ pattern ^ "%"))
+               session.Session.title)
+  |> List.sort (compare_sessions order)
+  |> take limit
+
+let children store session_id = list store ~parent:(Parent session_id) ~limit:max_int ()
+
+let rec remove store session_id =
+  match get store session_id with
+  | None -> Error (Not_found session_id)
+  | Some _ ->
+      let child_sessions = children store session_id in
+      (* Parent before children, as in the original remove. *)
+      Hashtbl.remove store.table session_id;
+      List.iter
+        (fun child -> ignore (remove store (Session.id child)))
+        child_sessions;
+      Ok ()
+
+let delete = remove
+
+let append_message store session_id message =
+  match get store session_id with
+  | None -> Error (Not_found session_id)
+  | Some session -> Ok (Session.add_message session message)
+
+let messages store session_id ?(order = Desc) ?limit ?type_ () =
+  match get store session_id with
+  | None -> Error (Not_found session_id)
+  | Some session ->
+      let history = Session.history session in
+      let filtered =
+        match type_ with
+        | None -> history
+        | Some wanted ->
+            List.filter
+              (fun message -> Message.type_name message = wanted)
+              history
+      in
+      let ordered =
+        match order with Asc -> filtered | Desc -> List.rev filtered
+      in
+      Ok (match limit with None -> ordered | Some n -> take n ordered)
