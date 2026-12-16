@@ -107,10 +107,25 @@ else
         *) os=$(echo "$raw_os" | tr '[:upper:]' '[:lower:]') ;;
     esac
     arch=$(uname -m)
-    case "$arch" in
-        aarch64|arm64) arch="arm64" ;;
-        x86_64|amd64) arch="x64" ;;
-    esac
+    if [[ "$arch" == "aarch64" ]]; then
+        arch="arm64"
+    fi
+    if [[ "$arch" == "x86_64" ]]; then
+        arch="x64"
+    fi
+    if [ "$os" = "darwin" ] && [ "$arch" = "x64" ]; then
+        rosetta_flag=$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)
+        if [ "$rosetta_flag" = "1" ]; then
+            arch="arm64"
+        fi
+    fi
+    # Git Bash and MSYS2 run as emulated x64 on Windows ARM64, so uname -m reports x86_64.
+    # The host CPU still shows in the uname -s suffix and in PROCESSOR_IDENTIFIER.
+    if [ "$os" = "windows" ] && [ "$arch" = "x64" ]; then
+        if [[ "$raw_os" == *-ARM64 || "${PROCESSOR_IDENTIFIER:-}" == ARM* ]]; then
+            arch="arm64"
+        fi
+    fi
     case "$os-$arch" in
         linux-x64|linux-arm64|darwin-x64|darwin-arm64|windows-x64|windows-arm64) ;;
         *)
@@ -118,14 +133,50 @@ else
             exit 1
             ;;
     esac
+    is_musl=false
+    if [ "$os" = "linux" ]; then
+        if [ -f /etc/alpine-release ]; then
+            is_musl=true
+        fi
+        if command -v ldd >/dev/null 2>&1; then
+            if ldd --version 2>&1 | grep -qi musl; then
+                is_musl=true
+            fi
+        fi
+    fi
+    needs_baseline=false
+    if [ "$arch" = "x64" ]; then
+        if [ "$os" = "linux" ]; then
+            if ! grep -qwi avx2 /proc/cpuinfo 2>/dev/null; then
+                needs_baseline=true
+            fi
+        fi
+        if [ "$os" = "darwin" ]; then
+            avx2=$(sysctl -n hw.optional.avx2_0 2>/dev/null || echo 0)
+            if [ "$avx2" != "1" ]; then
+                needs_baseline=true
+            fi
+        fi
+        if [ "$os" = "windows" ]; then
+            ps="(Add-Type -MemberDefinition \"[DllImport(\"\"kernel32.dll\"\")] public static extern bool IsProcessorFeaturePresent(int ProcessorFeature);\" -Name Kernel32 -Namespace Win32 -PassThru)::IsProcessorFeaturePresent(40)"
+            out=""
+            if command -v powershell.exe >/dev/null 2>&1; then
+                out=$(powershell.exe -NoProfile -NonInteractive -Command "$ps" 2>/dev/null || true)
+            elif command -v pwsh >/dev/null 2>&1; then
+                out=$(pwsh -NoProfile -NonInteractive -Command "$ps" 2>/dev/null || true)
+            fi
+            out=$(echo "$out" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+            if [ "$out" != "true" ] && [ "$out" != "1" ]; then
+                needs_baseline=true
+            fi
+        fi
+    fi
     target="$os-$arch"
-    if [ "$arch" = "x64" ] && [ "$os" = "linux" ] && ! grep -qwi avx2 /proc/cpuinfo 2>/dev/null; then
+    if [ "$needs_baseline" = "true" ]; then
         target="$target-baseline"
     fi
-    if [ "$os" = "linux" ]; then
-        if [ -f /etc/alpine-release ] || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; }; then
-            target="$target-musl"
-        fi
+    if [ "$is_musl" = "true" ]; then
+        target="$target-musl"
     fi
     if ! command -v tar >/dev/null 2>&1; then
         echo -e "${RED}Error: 'tar' is required but not installed.${NC}"

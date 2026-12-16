@@ -100,13 +100,35 @@ EOF
 filename="cli-$target-$VERSION.tgz"
 tar -czf "$OUT_DIR/$filename" -C "$stage" package
 cp "$ROOT/release/install.sh" "$OUT_DIR/install.sh"
+# Version discovery for install.sh (stands in for the update API,
+# which the OCaml build is not published to).
+printf '%s\n' "$VERSION" > "$OUT_DIR/latest.txt"
+# Standalone archive shape (pack.ts archive()): linux tar.gz with
+# fixed timestamps, other targets zip; <binary>-<target>.<ext>.
+case "$target" in
+    linux-*)
+        archive="opencode-$target.tar.gz"
+        touch -d '1980-01-01T00:00:00Z' "$stage/package/bin/$installed_binary" 2>/dev/null || true
+        tar --mtime=@0 --owner=0 --group=0 --numeric-owner -czf "$OUT_DIR/$archive" -C "$stage/package/bin" "$installed_binary" 2>/dev/null \
+            || tar -czf "$OUT_DIR/$archive" -C "$stage/package/bin" "$installed_binary"
+        ;;
+    *)
+        archive="opencode-$target.zip"
+        if command -v zip >/dev/null 2>&1; then
+            (cd "$stage/package/bin" && zip -X -q "$OUT_DIR/$archive" "$installed_binary")
+        else
+            archive=""
+            echo "Warning: no zip found, skipping standalone archive" >&2
+        fi
+        ;;
+esac
 chmod 755 "$OUT_DIR/install.sh"
 
 # Checksums in sha256sum format so installers can verify downloads.
 if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && sha256sum "$filename" install.sh > checksums.txt)
+    (cd "$OUT_DIR" && sha256sum "$filename" install.sh latest.txt ${archive:+"$archive"} > checksums.txt)
 elif command -v shasum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && shasum -a 256 "$filename" install.sh > checksums.txt)
+    (cd "$OUT_DIR" && shasum -a 256 "$filename" install.sh latest.txt ${archive:+"$archive"} > checksums.txt)
 else
     echo "Warning: no sha256sum/shasum found, skipping checksums.txt" >&2
 fi

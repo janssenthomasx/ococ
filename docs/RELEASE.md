@@ -33,6 +33,23 @@
   `OPENCODE_RELEASE_BASE_URL` 取 `cli-<target>-<version>.tgz`，
   未指定版本时读同目录 `latest.txt`；若发布目录有
   `checksums.txt` 则校验 sha256 后再解包。
+- `lib/release.ml`：channel/version 语义（packages/script：env
+  channel、非 preview 版本推 latest、分支 sanitize/detached、
+  preview 版本 `0.0.0-<channel>-<build>`、release 输入
+  major/minor/patch/显式 semver）、升级通道 URL（updater：
+  channel sanitize、encodeURIComponent、brew homebrew 分布、
+  brew-core formulae API、install 的 latest metadata 端点）、
+  install target 探测（Rosetta、Windows ARM 模拟、baseline
+  linux/darwin/windows、musl、SSE4.2/POPCNT 与 AVX CPU 门）、
+  npm registry 解析与包名迁移（@opencode / @opencode-ai）、
+  pack 形状（wrapper/binary package.json、tarball 名、standalone
+  archive 名与选择、binary 版本一致性错误文案）、install 布局
+  （目录、opencode2 shim、shell config 候选、PATH 命令）。
+- `release/install.sh` 探测补齐 Rosetta / Windows ARM /
+  darwin+windows baseline（与原版一致）；`release/build.sh`
+  另产 `latest.txt` 与 standalone archive
+  （linux `opencode-<target>.tar.gz` 固定时间戳、其余 zip），
+  checksums 覆盖之。
 - `ocaml_opencode.opam`：补 `notty >= 0.2.3` 依赖（lib/dune 已用
   notty/notty.unix；notty 要求 OCaml < 5.4，与 4.14.1 目标一致），
   dune >= 3.0，补 install 段。
@@ -42,8 +59,9 @@
 - OCaml 版未发布到原版 npm 包（`@opencode/cli-<target>`）与
   opencode.ai 更新接口，install.sh 不发明默认下载源：下载需
   `OPENCODE_RELEASE_BASE_URL`，版本发现用 `latest.txt` 代替原版
-  update API；原版的下载进度条、CPU 能力拦截（SSE4.2/POPCNT）、
-  Rosetta/Windows ARM 探测、npm registry 解析未复刻。
+  update API；原版的下载进度条未复刻，CPU 能力拦截只在
+  `lib/release.ml` 纯层（OCaml 产物不依赖 SSE4.2，install.sh
+  不拦截）。
 - 只构建当前机器 target；交叉编译多平台、签名/公证、Homebrew/
   scoop 等渠道未做。
 - 产物是动态链接的 OCaml native binary（依赖系统 libc），
