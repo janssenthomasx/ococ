@@ -1,7 +1,11 @@
 # ocaml-opencode
 
-OCaml 4.14.1 reimplementation of the opencode core chain, built segment by
-segment with local commits.
+OCaml 4.14.1 reimplementation of opencode, built segment by segment with
+local commits. Everything user-visible mirrors opencode itself — commands,
+flags, defaults, config paths/format, provider/model naming, session model,
+streaming protocol, tool names/schemas, TUI/mini behavior. No invented
+interface. See `docs/ALIGNMENT.md` for the alignment target (opencode
+v2.5.1, source HEAD 8db90e87) and segment order.
 
 ## Scope
 

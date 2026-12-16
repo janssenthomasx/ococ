@@ -10,8 +10,17 @@ let contains haystack needle =
   n = 0 || go 0
 
 let () =
-  assert (contains Cli.help_text "ocaml-opencode");
-  assert (contains Cli.help_text "--help");
-  assert (Cli.run [| "ocaml-opencode"; "--version" |] = 0);
-  assert (Cli.run [| "ocaml-opencode"; "no-such-command" |] = 2);
+  (* Help/version mirror opencode v2.5.1 *)
+  assert (contains Cli.root_help "OpenCode command line interface");
+  assert (contains Cli.root_help "opencode <subcommand> [flags] [<directory>]");
+  assert (contains Cli.root_help "mini               Start the minimal interactive interface");
+  assert (contains Cli.root_help "run                Run OpenCode with a message");
+  assert (contains Cli.run_help "provider/model#variant");
+  assert (contains Cli.mini_help "Start the minimal interactive interface");
+  assert (Cli.run [| "opencode"; "--help" |] = 0);
+  assert (Cli.run [| "opencode"; "--version" |] = 0);
+  assert (Cli.run [| "opencode"; "run"; "--help" |] = 0);
+  assert (Cli.run [| "opencode"; "mini"; "--help" |] = 0);
+  assert (Cli.run [| "opencode"; "run"; "--badflag"; "xyz" |] = 1);
+  assert (Cli.run [| "opencode"; "no-such-dir-or-command-xyz" |] = 1);
   print_endline "test_cli ok"
