@@ -41,7 +41,8 @@ dune runtest
 - [x] Segment 1: project scaffold, CLI stub (`--help`/`--version`), test
 - [x] Segment 2: read original core chain, core-chain + TUI pricing
   (see `docs/PRICING.md`)
-- [ ] Segment 3: session loop skeleton
+- [x] Segment 3: session loop skeleton (`run` REPL, in-memory history,
+  `/help` `/history` `/clear` `/exit`)
 - [ ] Segment 4: one streaming turn
 - [ ] Segment 5: one read-only tool
 - [ ] Segment 6: Bun comparison measurements
