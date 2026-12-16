@@ -1231,6 +1231,15 @@ let entry_of_message = function
 
 let entries_of_history history = List.map entry_of_message history
 
+(* History loads from the latest completed compaction
+   (history.ts): entries before it are covered by the checkpoint
+   and no longer count toward the estimate or the split. *)
+let window_entries history =
+  let entries = entries_of_history history in
+  let latest = last_index_where is_completed_compaction entries in
+  if latest < 0 then entries
+  else List.filteri (fun index _ -> index >= latest) entries
+
 (* History loads from the latest completed compaction: earlier
    messages drop, the checkpoint opens the window as a synthetic
    user text, and the kept tail (metadata.keepID onward, or the

@@ -32,9 +32,9 @@ let () =
   let ops =
     {
       (Compaction_exec.default_ops
-         ~summarize:(fun ~session_id:_ ~transcript ~prompt ->
-           prompts := (transcript, prompt) :: !prompts;
-           Ok summary_text))
+         ~summarize:(fun ~session_id:_ ~messages ->
+           prompts := messages :: !prompts;
+           Ok { Compaction_exec.text = summary_text; usage = None }))
       with
       publish = (fun event -> events := event :: !events);
       clear_media = (fun id -> cleared := id :: !cleared);
@@ -60,12 +60,14 @@ let () =
        assert (summary = summary_text)
    | _ -> assert false);
   assert (!cleared = [ session_id ]);
-  (* summarize saw the transcript and the template prompt *)
+  (* summarize saw the unchanged window plus the template prompt last *)
   (match !prompts with
-   | [ (transcript, prompt) ] ->
+   | [ messages ] ->
        assert (Compaction.summary_filled summary_text);
-       assert (String.length transcript > 0);
-       assert (String.length prompt > 0)
+       assert (List.length messages >= 2);
+       (match List.rev messages with
+        | Message.User { text; _ } :: _ -> assert (String.length text > 0)
+        | _ -> assert false)
    | _ -> assert false);
   (* completed compaction message in history, keepID metadata *)
   let history = Session.history session in
@@ -100,9 +102,9 @@ let () =
   let ops2 =
     {
       (Compaction_exec.default_ops
-         ~summarize:(fun ~session_id:_ ~transcript:_ ~prompt:_ ->
+         ~summarize:(fun ~session_id:_ ~messages:_ ->
            incr calls;
-           Ok "no template here"))
+           Ok { Compaction_exec.text = "no template here"; usage = None }))
       with
       publish = (fun event -> events2 := event :: !events2);
     }
@@ -132,7 +134,8 @@ let () =
   let id3 = Session.id session3 in
   let ops3 =
     Compaction_exec.default_ops
-      ~summarize:(fun ~session_id:_ ~transcript:_ ~prompt:_ -> Ok summary_text)
+      ~summarize:(fun ~session_id:_ ~messages:_ ->
+        Ok { Compaction_exec.text = summary_text; usage = None })
   in
   let exec3 = Compaction_exec.create ~deep:deep3 ~store:store3 ~ops:ops3 in
   ignore
@@ -157,8 +160,8 @@ let () =
   let ops4 =
     {
       (Compaction_exec.default_ops
-         ~summarize:(fun ~session_id:_ ~transcript:_ ~prompt:_ ->
-           Ok summary_text))
+         ~summarize:(fun ~session_id:_ ~messages:_ ->
+           Ok { Compaction_exec.text = summary_text; usage = None }))
       with
       publish = (fun event -> events4 := event :: !events4);
     }
@@ -181,7 +184,7 @@ let () =
   let exec5_ref = ref None in
   let ops5 =
     Compaction_exec.default_ops
-      ~summarize:(fun ~session_id:_ ~transcript:_ ~prompt:_ ->
+      ~summarize:(fun ~session_id:_ ~messages:_ ->
         (match !exec5_ref with
          | Some exec ->
              ignore
@@ -189,7 +192,7 @@ let () =
                   ~id:"msg_second" ());
              Compaction_exec.wake exec ~session_id:id5 ()
          | None -> ());
-        Ok summary_text)
+        Ok { Compaction_exec.text = summary_text; usage = None })
   in
   let exec5 = Compaction_exec.create ~deep:deep5 ~store:store5 ~ops:ops5 in
   exec5_ref := Some exec5;

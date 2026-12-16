@@ -20,11 +20,15 @@
    id = inputID) with session.compaction.ended/failed.
 
    The summary model call is injected ([summarize] receives the
-   flattened transcript plus the summary prompt and returns the
-   reply text), mirroring the compaction agent call; the cli
-   feeds Runner_routing with the session history. A reply that
-   ignores the template gets one nudge reminder before it counts
-   as a failure (compaction.ts summarize send). *)
+   full request messages and returns reply text + recorded
+   usage), mirroring the compaction agent call; the cli feeds
+   Runner_routing with the session's system prefix. deliver()
+   sends the unchanged window when it fits (prompt-cache prefix
+   reuse), the window without the kept tail next, and the
+   flattened transcript as text otherwise, shrinking on
+   too-long rejections. A reply that ignores the template gets
+   one nudge reminder before it counts as a failure
+   (compaction.ts summarize send). *)
 
 type outcome =
   | Completed of { summary : string }
@@ -52,20 +56,28 @@ type event =
       error : Message.error;
     }
 
+(* One summary model call: the full request messages (unchanged
+   conversation prefix, or the flattened transcript as one user
+   message, with the summary prompt appended last) in, reply text
+   plus recorded usage out. A failed call still carries the usage
+   it was billed for (compaction.ts spend on finish). *)
+type summary_call = { text : string; usage : Session_usage.recorded option }
+
 type ops = {
-  (* Summary model call: transcript text + summary prompt in,
-     reply text or a session error out. *)
   summarize :
     session_id:string ->
-    transcript:string ->
-    prompt:string ->
-    (string, Message.error) result;
+    messages:Message.t list ->
+    (summary_call, Message.error * Session_usage.recorded option) result;
   publish : event -> unit;
   persist : Session.t -> unit;
   (* mediaLimits.clearSession on a completed compaction. *)
   clear_media : string -> unit;
   settings : Compaction.settings;
-  limit : Compaction.limit;
+  (* selectModel: the compaction agent's model when configured,
+     else the session model (None keeps the session model). *)
+  model_of : string -> Message.model_ref option;
+  (* context.model.limit for the selected model. *)
+  limit_of : Message.model_ref -> Compaction.limit;
   jobs : bool;
 }
 
@@ -76,14 +88,16 @@ let default_ops ~summarize =
     persist = (fun _ -> ());
     clear_media = (fun _ -> ());
     settings = Compaction.default_settings;
-    limit = { Compaction.context = 0; input = 0; output = 0 };
+    model_of = (fun _ -> None);
+    limit_of =
+      (fun _ -> { Compaction.context = 0; input = 0; output = 0 });
     jobs = false;
   }
 
 (* ---------- summary execution (compaction.ts summarize) ---------- *)
 
 let entries_of session =
-  Compaction.entries_of_history (Session.history session)
+  Compaction.window_entries (Session.history session)
 
 let replace_compaction session message =
   let id = Message.id message in
@@ -121,11 +135,16 @@ let execute ops store ~session_id ~reason ~input_id =
   | None -> Skipped
   | Some session ->
       let entries = entries_of session in
-      let model = session.Session.model in
+      let model =
+        match ops.model_of session_id with
+        | Some _ as selected -> selected
+        | None -> session.Session.model
+      in
       let model_ref =
         Option.value model
           ~default:{ Message.id = ""; providerID = ""; variant = None }
       in
+      let limit = ops.limit_of model_ref in
       let estimate = Compaction.estimate_prompt ~model:model_ref entries in
       let trigger =
         match reason with
@@ -134,15 +153,36 @@ let execute ops store ~session_id ~reason ~input_id =
         | _ -> Compaction.Auto_trigger
       in
       (match
-         Compaction.plan ~jobs:ops.jobs ~settings:ops.settings
-           ~limit:ops.limit ~model:model_ref ~reason:trigger ~estimate
-           entries
+         Compaction.plan ~jobs:ops.jobs ~settings:ops.settings ~limit
+           ~model:model_ref ~reason:trigger ~estimate entries
        with
        | Compaction.Skipped -> Skipped
        | Compaction.Proceed { split; prompt; budget; _ } -> (
            let reason = if reason = "manual" then "manual" else "auto" in
            let message_id =
              Option.value input_id ~default:(Message.create_id ())
+           in
+           (* spend(): every finished call is billed as it lands;
+              the compaction message shows the total across calls,
+              failed ones included. *)
+           let spent = ref None in
+           let spend usage =
+             Option.iter
+               (fun usage ->
+                 spent :=
+                   Some
+                     (match !spent with
+                      | None -> usage
+                      | Some total -> Session_usage.add total usage))
+               usage
+           in
+           let spent_cost () =
+             Option.map (fun (u : Session_usage.recorded) -> u.cost) !spent
+           in
+           let spent_tokens () =
+             Option.map
+               (fun (u : Session_usage.recorded) -> u.tokens)
+               !spent
            in
            let settle_failed error =
              (match
@@ -157,14 +197,22 @@ let execute ops store ~session_id ~reason ~input_id =
                          running with
                          status =
                            Message.Compaction_failed
-                             { error; cost = None; tokens = None };
+                             {
+                               error;
+                               cost = spent_cost ();
+                               tokens = spent_tokens ();
+                             };
                        })
               | _ ->
                   ignore
                     (append_compaction session ~id:message_id ~reason
                        ~metadata:None
                        (Message.Compaction_failed
-                          { error; cost = None; tokens = None })));
+                          {
+                            error;
+                            cost = spent_cost ();
+                            tokens = spent_tokens ();
+                          })));
              ops.publish
                (Compaction_failed
                   { session_id; reason; input_id; error });
@@ -174,8 +222,6 @@ let execute ops store ~session_id ~reason ~input_id =
            match split with
            | None -> settle_failed Compaction.nothing_to_compact
            | Some split ->
-               (* Manual Started was published at delivery; an
-                  automatic one opens here (compaction.ts compact). *)
                if reason <> "manual" then begin
                  ignore
                    (append_compaction session ~id:message_id ~reason
@@ -186,6 +232,39 @@ let execute ops store ~session_id ~reason ~input_id =
                       { session_id; reason; input_id = None });
                  ops.persist session
                end;
+               (* deliver() inputs (summarize): the unchanged
+                  conversation window, the same window without the
+                  kept tail, and the flattened transcript of the
+                  pre-tail history. Sending the prefix unchanged
+                  reuses the prompt cache; text is the fallback. *)
+               let window =
+                 Compaction.window_history (Session.history session)
+               in
+               let without_tail =
+                 match split.keep_id with
+                 | None -> window
+                 | Some keep_id -> (
+                     let rec take acc = function
+                       | [] -> None
+                       | message :: _ when Message.id message = keep_id ->
+                           Some (List.rev acc)
+                       | message :: rest -> take (message :: acc) rest
+                     in
+                     Option.value (take [] window) ~default:window)
+               in
+               let tail_entries =
+                 match split.keep_id with
+                 | None -> entries
+                 | Some keep_id -> (
+                     let rec take acc = function
+                       | [] -> None
+                       | entry :: _
+                         when Compaction.entry_id entry = keep_id ->
+                           Some (List.rev acc)
+                       | entry :: rest -> take (entry :: acc) rest
+                     in
+                     Option.value (take [] entries) ~default:entries)
+               in
                let previous = Compaction.previous_summary entries in
                let lead =
                  match previous with
@@ -201,86 +280,210 @@ let execute ops store ~session_id ~reason ~input_id =
                  Compaction.estimate_text prompt
                  + Compaction.estimate_text Compaction.nudge
                in
-               let transcript =
-                 Compaction.flatten_and_drop_oldest ~lead
-                   ~target:(max 0 (budget - overhead))
-                   entries
+               let estimate_messages messages =
+                 List.fold_left
+                   (fun sum message ->
+                     sum
+                     + Compaction.estimate_text
+                         (Compaction.message_to_text
+                            (Compaction.entry_of_message message)))
+                   0 messages
                in
-               (match transcript with
-                | None -> settle_failed Compaction.cannot_reduce
-                | Some (transcript, _omitted) ->
-                    let send prompt =
-                      ops.summarize ~session_id ~transcript ~prompt
-                    in
-                    let reply =
-                      match send prompt with
-                      | Ok text when Compaction.summary_filled text ->
-                          Ok text
-                      | Ok _ -> (
-                          match send (prompt ^ "\n\n" ^ Compaction.nudge) with
-                          | Ok text when Compaction.summary_filled text ->
-                              Ok text
-                          | Ok text ->
-                              Error (Compaction.summary_rejected text)
-                          | Error _ as error -> error)
-                      | Error _ as error -> error
-                    in
-                    (match reply with
-                     | Error error -> settle_failed error
-                     | Ok summary ->
-                         let metadata =
-                           match split.keep_id with
-                           | Some keep_id ->
-                               Some
-                                 [ ("keepID", Message.String keep_id) ]
-                           | None -> None
+               (* send(): prompt appended to the request; a reply
+                  that skips the template gets one nudge reminder
+                  appended after it, then counts as a failure. *)
+               let send messages =
+                 let call messages =
+                   match ops.summarize ~session_id ~messages with
+                   | Ok reply ->
+                       spend reply.usage;
+                       Ok reply.text
+                   | Error (error, usage) ->
+                       spend usage;
+                       Error error
+                 in
+                 match call (messages @ [ Message.user prompt ]) with
+                 | Ok text when Compaction.summary_filled text -> Ok text
+                 | Ok _ -> (
+                     match
+                       call
+                         (messages
+                         @ [ Message.user prompt; Message.user Compaction.nudge ])
+                     with
+                     | Ok text when Compaction.summary_filled text -> Ok text
+                     | Ok text -> Error (Compaction.summary_rejected text)
+                     | Error _ as error -> error)
+                 | Error _ as error -> error
+               in
+               (* deliver(): unchanged when it fits, withoutTail
+                  when that fits, else text aimed at target. A
+                  too-long rejection shrinks to 85/70/50/35% of the
+                  first rejected estimate, re-flattening each time;
+                  payload-too-large/media-limit on an unchanged
+                  request resends as text without counting. *)
+               let fit0 =
+                 (if trigger = Compaction.Overflow_trigger then budget
+                  else
+                    max budget
+                      (Compaction.summary_room
+                         ~output:
+                           (if limit.output > 0 then limit.output
+                            else Compaction.reserve_min)
+                         limit))
+                 - overhead
+               in
+               let rec deliver ~target ~fit ~rejections ~rejected ~as_text =
+                 let measured =
+                   if rejections = 0
+                      && trigger <> Compaction.Overflow_trigger
+                   then Some (Compaction.total estimate)
+                   else None
+                 in
+                 let unchanged =
+                   if as_text then None
+                   else if
+                     Option.value measured
+                       ~default:(estimate_messages window)
+                     <= fit
+                   then Some window
+                   else if estimate_messages without_tail <= target then
+                     Some without_tail
+                   else None
+                 in
+                 let request =
+                   match unchanged with
+                   | Some _ as request -> request
+                   | None -> (
+                       match
+                         Compaction.flatten_and_drop_oldest ~lead ~target
+                           tail_entries
+                       with
+                       | Some (transcript, _) ->
+                           Some
+                             ((if lead = "" then []
+                               else [ Message.user lead ])
+                             @ [ Message.user transcript ])
+                       | None ->
+                           if rejections > 0 then None
+                           else if as_text then
+                             match
+                               Compaction.flatten_and_drop_oldest ~lead
+                                 ~target:max_int tail_entries
+                             with
+                             | Some (transcript, _) ->
+                                 Some
+                                   ((if lead = "" then []
+                                     else [ Message.user lead ])
+                                   @ [ Message.user transcript ])
+                             | None -> None
+                           else Some without_tail)
+                 in
+                 match request with
+                 | None -> Error Compaction.cannot_reduce
+                 | Some messages -> (
+                     match send messages with
+                     | Ok summary -> Ok summary
+                     | Error error ->
+                         let too_large =
+                           error.Message.type_ = "payload-too-large"
                          in
-                         let completed =
-                           Message.Compaction_completed
-                             {
-                               model;
-                               credentialID = None;
-                               native_messages = None;
-                               summary;
-                               cost = None;
-                               tokens = None;
-                             }
+                         let media_limit =
+                           error.Message.type_ = "media-limit"
                          in
-                         (match
-                            List.find_opt
-                              (fun message ->
-                                Message.id message = message_id)
-                              (Session.history session)
-                          with
-                          | Some (Message.Compaction running) ->
-                              replace_compaction session
-                                (Message.Compaction
-                                   {
-                                     running with
-                                     base =
-                                       {
-                                         running.base with
-                                         metadata =
-                                           (match
-                                              (running.base.metadata, metadata)
-                                            with
-                                            | Some old, Some added ->
-                                                Some (old @ added)
-                                            | None, added -> added
-                                            | old, None -> old);
-                                       };
-                                     status = completed;
-                                   })
-                          | _ ->
-                              ignore
-                                (append_compaction session ~id:message_id
-                                   ~reason ~metadata completed));
-                         ops.publish
-                           (Compaction_ended
-                              { session_id; reason; summary; model });
-                         ops.clear_media session_id;
-                         ops.persist session;
-                         Completed { summary }))))
+                         let overflow =
+                           error.Message.type_ = "context-overflow"
+                         in
+                         let is_unchanged =
+                           messages == window || messages == without_tail
+                         in
+                         if (too_large || media_limit) && is_unchanged then
+                           deliver ~target ~fit ~rejections ~rejected
+                             ~as_text:true
+                         else if too_large || overflow then
+                           match
+                             Compaction.next_shrink_target ~rejections
+                               ~rejected:
+                                 (Option.value rejected
+                                    ~default:
+                                      (Option.value measured
+                                         ~default:
+                                           (estimate_messages messages)))
+                           with
+                           | None -> Error error
+                           | Some next ->
+                               let rejected =
+                                 Option.value rejected
+                                   ~default:
+                                     (Option.value measured
+                                        ~default:
+                                          (estimate_messages messages))
+                               in
+                               deliver ~target:next ~fit:next
+                                 ~rejections:(rejections + 1)
+                                 ~rejected:(Some rejected)
+                                 ~as_text:
+                                   (as_text || measured <> None
+                                   || messages == without_tail)
+                         else Error error)
+               in
+               (match
+                  deliver ~target:(budget - overhead) ~fit:fit0
+                    ~rejections:0 ~rejected:None
+                    ~as_text:(trigger = Compaction.Overflow_trigger)
+                with
+                | Error error -> settle_failed error
+                | Ok summary ->
+                    let metadata =
+                      match split.keep_id with
+                      | Some keep_id ->
+                          Some [ ("keepID", Message.String keep_id) ]
+                      | None -> None
+                    in
+                    let completed =
+                      Message.Compaction_completed
+                        {
+                          model;
+                          credentialID = None;
+                          native_messages = None;
+                          summary;
+                          cost = spent_cost ();
+                          tokens = spent_tokens ();
+                        }
+                    in
+                    (match
+                       List.find_opt
+                         (fun message -> Message.id message = message_id)
+                         (Session.history session)
+                     with
+                     | Some (Message.Compaction running) ->
+                         replace_compaction session
+                           (Message.Compaction
+                              {
+                                running with
+                                base =
+                                  {
+                                    running.base with
+                                    metadata =
+                                      (match
+                                         (running.base.metadata, metadata)
+                                       with
+                                       | Some old, Some added ->
+                                           Some (old @ added)
+                                       | None, added -> added
+                                       | old, None -> old);
+                                  };
+                                status = completed;
+                              })
+                     | _ ->
+                         ignore
+                           (append_compaction session ~id:message_id ~reason
+                              ~metadata completed));
+                    ops.publish
+                      (Compaction_ended
+                         { session_id; reason; summary; model });
+                    ops.clear_media session_id;
+                    ops.persist session;
+                    Completed { summary })))
 
 (* ---------- wake + drain (execution.ts + run-coordinator.ts) ---------- *)
 
@@ -427,3 +630,31 @@ let compact t ~session_id ?id ?delivery () =
       wake t ~session_id ();
       admitted
   | other -> other
+
+(* runner/llm.ts runStep: the auto check runs before every step
+   (plan skips when not due / automatic off); a completed auto
+   compaction makes the runner rebuild the request, a failed one
+   fails the step. Overflow recovery compacts once after a
+   context-overflow rejection and retries the step. Both register
+   as active so a wake during the summary coalesces. *)
+let run_trigger t ~session_id ~reason =
+  if is_active t session_id then Skipped
+  else begin
+    let pending = ref None in
+    Hashtbl.replace t.active session_id pending;
+    let outcome =
+      try execute t.ops t.store ~session_id ~reason ~input_id:None
+      with exn ->
+        Hashtbl.remove t.active session_id;
+        raise exn
+    in
+    Hashtbl.remove t.active session_id;
+    (match !pending with
+     | Some promotable -> wake t ~session_id ~promotable ()
+     | None -> ());
+    outcome
+  end
+
+let auto t ~session_id = run_trigger t ~session_id ~reason:"auto"
+
+let overflow t ~session_id = run_trigger t ~session_id ~reason:"overflow"

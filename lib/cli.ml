@@ -2005,8 +2005,24 @@ let empty_model_ref : Message.model_ref =
 let codemode_hosts : (string, Codemode_exec.host) Hashtbl.t =
   Hashtbl.create 8
 
+(* Compaction wiring hooks (runner/llm.ts advanceToStep boundary +
+   runStep auto/overflow), filled where compaction_executor is
+   defined below. Boundary consumes a manual compaction control;
+   auto returns Error when the step must fail; overflow reports
+   whether recovery compacted and the step should retry. *)
+let compaction_boundary_hook : (context -> string -> unit) option ref =
+  ref None
+
+let compaction_auto_hook :
+    (context -> string -> (unit, string) result) option ref =
+  ref None
+
+let compaction_overflow_hook : (context -> string -> bool) option ref =
+  ref None
+
 let rec stream_turn ctx ~session ~agent_id ~model ~emit =
-  stream_turn_depth ctx ~depth:0 ~session ~agent_id ~model ~emit
+  stream_turn_depth ctx ~depth:0 ~overflow_recovered:false ~session
+    ~agent_id ~model ~emit
 
 (* Code Mode execute host for this session: real agent()/llm() over
    child sessions (Codemode_agents_wire) and background-job notice
@@ -2175,7 +2191,22 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
     Codemode_exec.register ~session_id:session.id ~mode host);
   (mode, wait)
 
-and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
+and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
+    ~model ~emit =
+  (* advanceToStep boundary: a compaction control admitted since
+     the last step owns this boundary before the model runs. *)
+  Option.iter
+    (fun boundary -> boundary ctx session.Session.id)
+    !compaction_boundary_hook;
+  (* runStep auto check: compact when due before the step; a
+     failed auto compaction fails the step, a completed one is
+     picked up by the history load below. *)
+  match
+    Option.fold !compaction_auto_hook ~none:(Ok ())
+      ~some:(fun auto -> auto ctx session.Session.id)
+  with
+  | Error message -> Error message
+  | Ok () ->
   let mode, wait = ensure_codemode ctx session ~agent_id ~model ~emit in
   let agent = agent_info ctx agent_id in
   (* Tool.snapshot definitions for this session: execute appended
@@ -2238,8 +2269,21 @@ and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
   match
     Runner_routing.stream ~on_event:emit (runner_config ~session ~tools ctx) request
   with
+  | Error error
+    when error.Session_runner.error.type_ = "context-overflow"
+         && not overflow_recovered
+         && Option.fold !compaction_overflow_hook ~none:false
+              ~some:(fun recover -> recover ctx session.Session.id) ->
+      (* recoverOverflow: compacted, retry the step once. *)
+      stream_turn_depth ctx ~depth ~overflow_recovered:true ~session
+        ~agent_id ~model ~emit
   | Error error -> Error error.Session_runner.error.message
   | Ok _ ->
+      (* Step boundary: consume a compaction control admitted
+         during the step before going idle. *)
+      Option.iter
+        (fun boundary -> boundary ctx session.Session.id)
+        !compaction_boundary_hook;
       (* Goal idle hook: judge the round; a synthetic continuation
          wakes the session for another turn, bounded by the goal
          round cap the judge loop itself enforces. *)
@@ -2249,8 +2293,8 @@ and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
            Goal_wire.idle goal ~session_id:session.Session.id
              ~background:[];
            if Session.count session > before then
-             stream_turn_depth ctx ~depth:(depth + 1) ~session ~agent_id
-               ~model ~emit
+             stream_turn_depth ctx ~depth:(depth + 1)
+              ~overflow_recovered:false ~session ~agent_id ~model ~emit
            else Ok ()
        | _ -> Ok ())
 
@@ -2262,11 +2306,76 @@ and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
 let goal_event_producer : Server_events.t option ref = ref None
 
 (* Compaction execution (session/compaction.ts): the summary call
-   runs through the same runner routing as a turn, with the
-   flattened transcript and summary prompt as the request; events
-   publish on the server bus when serving. *)
-let compaction_executor ctx =
-  let summarize ~session_id ~transcript ~prompt =
+   runs through the same runner routing as a turn. The request is
+   the unchanged conversation window (same system prefix as a
+   normal turn, so the prompt cache is reused) with the summary
+   prompt appended, or the flattened transcript when deliver()
+   shrinks; usage is recorded with SessionUsage.record against
+   the selected model's catalog cost. Events publish on the
+   server bus when serving. One executor per context so wake
+   coalescing sees the active drain. *)
+let compaction_executor_cache :
+    (context * Compaction_exec.t) option ref =
+  ref None
+
+let rec compaction_executor ctx =
+  match !compaction_executor_cache with
+  | Some (cached, executor) when cached == ctx -> executor
+  | _ ->
+      let executor = build_compaction_executor ctx in
+      compaction_executor_cache := Some (ctx, executor);
+      executor
+
+and build_compaction_executor ctx =
+  (* selectModel: compaction agent's model when configured, else
+     the session model, else the default model. *)
+  let compaction_agent_model =
+    match Agent.resolve ctx.agents (Some "compaction") with
+    | Some agent ->
+        Option.map
+          (fun (model : Model_ref.t) ->
+            {
+              Message.id = model.model_id;
+              providerID = model.provider_id;
+              variant = model.variant;
+            })
+          agent.Agent.model
+    | None -> None
+  in
+  let model_of session_id =
+    match compaction_agent_model with
+    | Some _ as model -> model
+    | None -> (
+        match Session_store.get ctx.store session_id with
+        | Some session -> session.Session.model
+        | None -> None)
+  in
+  let limit_of (model : Message.model_ref) =
+    let lookup provider_id model_id =
+      Models_catalog.find_model ctx.catalog provider_id model_id
+    in
+    let info =
+      if model.providerID <> "" && model.id <> "" then
+        lookup model.providerID model.id
+      else None
+    in
+    let info =
+      match info with
+      | Some _ as info -> info
+      | None ->
+          Option.bind (default_model_ref ctx) (fun default ->
+              lookup default.providerID default.id)
+    in
+    match info with
+    | Some info ->
+        {
+          Compaction.context = info.limit_context;
+          input = Option.value info.limit_input ~default:0;
+          output = info.limit_output;
+        }
+    | None -> { Compaction.context = 0; input = 0; output = 0 }
+  in
+  let summarize ~session_id ~messages =
     let session = Session_store.get ctx.store session_id in
     let agent_id =
       Option.value
@@ -2274,7 +2383,7 @@ let compaction_executor ctx =
         ~default:Session.default_agent
     in
     let model =
-      match Option.bind session (fun session -> session.Session.model) with
+      match model_of session_id with
       | Some model -> model
       | None -> (
           match default_model_ref ctx with
@@ -2282,6 +2391,7 @@ let compaction_executor ctx =
           | None -> { Message.id = ""; providerID = ""; variant = None })
     in
     let text = Buffer.create 256 in
+    let usage = ref None in
     let request : Session_runner.request =
       {
         session_id;
@@ -2290,37 +2400,68 @@ let compaction_executor ctx =
         step = 1;
         attempt = 1;
         last_step = false;
-        system = [];
-        history =
-          [
-            Message.user transcript;
-            Message.user prompt;
-          ];
+        (* Same system prefix as the session's normal turn:
+           the unchanged window then reuses the prompt cache. *)
+        system = system_parts_for ctx (agent_info ctx agent_id);
+        history = messages;
       }
+    in
+    let recorded () =
+      Option.map
+        (fun (usage : Turn.usage) ->
+          let costs =
+            match
+              Models_catalog.find_model ctx.catalog model.providerID
+                model.id
+            with
+            | Some info ->
+                List.map
+                  (fun (cost : Models_catalog.cost) ->
+                    {
+                      Session_usage.tier_context_size =
+                        Option.map float_of_int cost.tier_size;
+                      input = cost.input;
+                      output = cost.output;
+                      cache_read = cost.cache_read;
+                      cache_write = cost.cache_write;
+                    })
+                  info.cost
+            | None -> []
+          in
+          Session_usage.record
+            {
+              Session_usage.non_cached_input_tokens =
+                usage.nonCachedInputTokens;
+              cache_read_input_tokens = usage.cacheReadInputTokens;
+              cache_write_input_tokens = usage.cacheWriteInputTokens;
+              output_tokens = usage.outputTokens;
+              reasoning_tokens = usage.reasoningTokens;
+              context_tokens = usage.contextTokens;
+              cost_usd = usage.cost_usd;
+              cost_source = usage.cost_source;
+              native = [];
+            }
+            costs)
+        !usage
     in
     match
       Runner_routing.stream
         ~on_event:(function
           | Turn.Text_delta { text = delta; _ } ->
               Buffer.add_string text delta
+          | Turn.Step_finish { usage = reported; _ }
+          | Turn.Finish { usage = reported; _ } ->
+              Option.iter (fun reported -> usage := Some reported) reported
           | _ -> ())
         (runner_config ?session ctx) request
     with
-    | Ok _ -> Ok (Buffer.contents text)
-    | Error error -> Error error.Session_runner.error
-  in
-  let limit =
-    match default_model_ref ctx with
-    | Some model -> (
-        match Models_catalog.find_model ctx.catalog model.providerID model.id with
-        | Some info ->
-            {
-              Compaction.context = info.limit_context;
-              input = Option.value info.limit_input ~default:0;
-              output = info.limit_output;
-            }
-        | None -> { Compaction.context = 0; input = 0; output = 0 })
-    | None -> { Compaction.context = 0; input = 0; output = 0 }
+    | Ok _ ->
+        Ok
+          {
+            Compaction_exec.text = Buffer.contents text;
+            usage = recorded ();
+          }
+    | Error error -> Error (error.Session_runner.error, recorded ())
   in
   Compaction_exec.create ~deep:ctx.deep ~store:ctx.store
     ~ops:
@@ -2335,8 +2476,29 @@ let compaction_executor ctx =
         persist = persist_session ctx;
         clear_media = Media_limit_wire.clear_session;
         settings = Compaction.settings_of_config ctx.config;
-        limit;
+        model_of;
+        limit_of;
       }
+
+let () =
+  compaction_boundary_hook :=
+    Some
+      (fun ctx session_id ->
+        Compaction_exec.wake (compaction_executor ctx) ~session_id ());
+  compaction_auto_hook :=
+    Some
+      (fun ctx session_id ->
+        match Compaction_exec.auto (compaction_executor ctx) ~session_id with
+        | Compaction_exec.Failed error -> Error error.message
+        | _ -> Ok ());
+  compaction_overflow_hook :=
+    Some
+      (fun ctx session_id ->
+        match
+          Compaction_exec.overflow (compaction_executor ctx) ~session_id
+        with
+        | Compaction_exec.Completed _ -> true
+        | _ -> false)
 
 let build_goal ctx =
   let generate ~session_id ~prompt =
