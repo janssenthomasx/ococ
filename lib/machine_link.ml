@@ -2783,7 +2783,7 @@ let make_registry identity =
     drivers = Hashtbl.create 4;
   }
 
-let registry_identity registry = registry.identity
+let _registry_identity registry = registry.identity
 
 let now_ms () = int_of_float (Unix.gettimeofday () *. 1000.)
 
