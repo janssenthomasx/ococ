@@ -4248,6 +4248,35 @@ let push_handler state request operation params =
           | Some callback_url, Some phone_key, Some platform, Some name ->
               if platform <> "android" && platform <> "ios" then
                 Some (invalid "platform must be android or ios")
+              else if
+                not
+                  (let prefix = "https://" in
+                   String.length callback_url > String.length prefix
+                   && String.sub callback_url 0 (String.length prefix)
+                      = prefix
+                   &&
+                   let rest =
+                     String.sub callback_url (String.length prefix)
+                       (String.length callback_url - String.length prefix)
+                   in
+                   let authority =
+                     match String.index_opt rest '/' with
+                     | Some index -> String.sub rest 0 index
+                     | None -> rest
+                   in
+                   authority <> "" && not (String.contains authority '@'))
+              then
+                Some
+                  (invalid
+                     "callbackURL must be an https URL with no username or \
+                      password")
+              else if
+                (match
+                   Option.bind (Json.find "expiresAt" payload) Json.as_int
+                 with
+                | Some expires_at -> expires_at <= now_ms ()
+                | None -> true)
+              then Some (invalid "expiresAt must be in the future")
               else
                 let now = now_ms () in
                 let existing : push_device option =
@@ -4264,14 +4293,25 @@ let push_handler state request operation params =
                       Option.fold existing ~none:"all"
                         ~some:(fun d -> d.default_level)
                 in
-                let server_key, secret =
+                let agreement =
                   match existing with
                   | Some device when device.phone_key = phone_key ->
-                      (device.server_key, device.secret)
-                  | _ ->
-                      ( push_base64_encode (random_bytes 65),
-                        push_base64_encode (random_bytes 32) )
+                      Some (device.server_key, device.secret)
+                  | _ -> (
+                      match
+                        Push_crypto.agree ~phone_key ~id:device_id
+                      with
+                      | Some agreement ->
+                          Some (agreement.server_key, agreement.secret)
+                      | None -> None)
                 in
+                (match agreement with
+                | None ->
+                    Some
+                      (invalid
+                         "publicKey must be a base64 uncompressed P-256 \
+                          public key")
+                | Some (server_key, secret) ->
                 let device : push_device =
                   {
                     id = device_id;
@@ -4302,7 +4342,7 @@ let push_handler state request operation params =
                 Some
                   (data
                      (Json.Object
-                        [ ("publicKey", Json.String device.server_key) ]))
+                        [ ("publicKey", Json.String device.server_key) ])))
           | _ ->
               Some
                 (invalid

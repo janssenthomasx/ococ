@@ -1300,13 +1300,6 @@ let machine_transfer env ~move input =
                      ])
                 (Tool_namespace.transfer_content ~move ~from ~to_)))
 
-(* Forwards live in this process until unforward/disconnect; the
-   peer-link grant itself needs the worker peer protocol, which
-   the replica's machine link does not carry yet, so a forward
-   between online machines records the mapping and reports the
-   peer failure instead of inventing a listener. *)
-let forwards : (string, string * string) Hashtbl.t = Hashtbl.create 8
-
 let machine env path input =
   match path with
   | "machine.list" ->
@@ -1318,33 +1311,34 @@ let machine env path input =
   | "machine.forward" -> (
       let port side =
         match List.assoc_opt side (fields input) with
-        | Some value ->
-            ( string_field value "machine",
-              int_field value "port" )
+        | Some value -> (string_field value "machine", int_field value "port")
         | None -> (None, None)
       in
       match (port "from", port "to") with
       | (Some from_machine, Some from_port), (Some to_machine, Some to_port) ->
           let registry = machine_registry env in
-          let online name = Machine_link.is_online registry name in
           if not (Machine_link.known registry from_machine) then
             fail (Printf.sprintf "No machine named \"%s\"." from_machine)
           else if not (Machine_link.known registry to_machine) then
             fail (Printf.sprintf "No machine named \"%s\"." to_machine)
-          else if not (online from_machine && online to_machine) then
-            fail "Unable to forward the port: a machine is not connected."
           else
-            fail
-              "Unable to forward the port: peer links are not available in \
-               this build."
-          |> fun result ->
-          ignore (from_port, to_port);
-          result
+            (match
+               Machine_link.forward registry
+                 ~from:(from_machine, from_port) ~to_:(to_machine, to_port)
+             with
+             | Ok id ->
+                 ok
+                   ~output:(Message.Object [ ("id", Message.String id) ])
+                   (Tool_namespace.forward_content ~from_machine ~from_port
+                      ~to_machine ~to_port ~id)
+             | Error error ->
+                 fail
+                   ("Unable to forward the port: "
+                   ^ Machine_link.peer_error_message error))
       | _ -> fail "Unable to forward the port")
   | "machine.unforward" ->
       let id = Option.value (string_field input "id") ~default:"" in
-      let removed = Hashtbl.mem forwards id in
-      Hashtbl.remove forwards id;
+      let removed = Machine_link.unforward (machine_registry env) id in
       ok
         ~output:(Message.Object [ ("removed", Message.Bool removed) ])
         (Json.to_string (Json.Object [ ("removed", Json.Bool removed) ]))

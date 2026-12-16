@@ -1798,6 +1798,25 @@ module Mux = struct
 
   type role = Home | Worker
 
+  (* mux.ts ChannelClass: the local scheduling/budget class of a
+     dynamic channel. Only bulk opens exist on the wire; pty, mcp and
+     forward channels are opened locally with their class. *)
+  type channel_class = Pty | Mcp | Forward | Bulk
+
+  let channel_class_name = function
+    | Pty -> "pty"
+    | Mcp -> "mcp"
+    | Forward -> "forward"
+    | Bulk -> "bulk"
+
+  let class_of_open _open = Bulk
+
+  let quantum_of_class channel_class relayed =
+    match channel_class with
+    | Mcp -> 32 * 1024
+    | Bulk -> if relayed then relayed_bulk_payload else max_payload
+    | Pty | Forward -> 16 * 1024
+
   type channel = {
     channel_id : int;
     ack : open_ack;
@@ -1807,6 +1826,7 @@ module Mux = struct
 
   and channel_state = {
     cs_id : int;
+    cs_class : channel_class;
     recv_window : int;
     mutable reserved : int;
     mutable send_credit : int;
@@ -1853,6 +1873,8 @@ module Mux = struct
     mutable last_remote_channel_id : int;
     mutable peer_go_away : int option;
     mutable local_go_away : bool;
+    mutable pty_available : int;
+    mutable mcp_available : int;
     mutable bulk_available : int;
     mutable control_send_credit : int;
     mutable control_recv_credit : int;
@@ -1864,7 +1886,8 @@ module Mux = struct
     tier0 : frame Queue.t;
     channels : (int, channel_state) Hashtbl.t;
     pending_incoming : (int, unit) Hashtbl.t;
-    mutable order : int list;
+    mutable tier2_order : int list;
+    mutable tier3_order : int list;
     tombstones : (int, unit) Hashtbl.t;
     mutable tombstone_order : int list;
     mutable listeners : (int -> unit) list;
@@ -1901,9 +1924,22 @@ module Mux = struct
       notify session
     end
 
+  (* mux.ts budgetKey: forward channels draw on the bulk budget. *)
+  let budget_available session = function
+    | Pty -> session.pty_available
+    | Mcp -> session.mcp_available
+    | Forward | Bulk -> session.bulk_available
+
+  let budget_add session channel_class delta =
+    match channel_class with
+    | Pty -> session.pty_available <- session.pty_available + delta
+    | Mcp -> session.mcp_available <- session.mcp_available + delta
+    | Forward | Bulk ->
+        session.bulk_available <- session.bulk_available + delta
+
   let return_budget session ch =
     if ch.reserved <> 0 then begin
-      session.bulk_available <- session.bulk_available + ch.reserved;
+      budget_add session ch.cs_class ch.reserved;
       ch.reserved <- 0;
       notify session
     end
@@ -1913,7 +1949,10 @@ module Mux = struct
       ch.cs_closed <- true;
       record_tombstone session ch.cs_id;
       Hashtbl.remove session.channels ch.cs_id;
-      session.order <- List.filter (fun id -> id <> ch.cs_id) session.order;
+      session.tier2_order <-
+        List.filter (fun id -> id <> ch.cs_id) session.tier2_order;
+      session.tier3_order <-
+        List.filter (fun id -> id <> ch.cs_id) session.tier3_order;
       return_budget session ch;
       Queue.clear ch.outbound;
       ch.outbound_bytes <- 0;
@@ -1967,16 +2006,19 @@ module Mux = struct
       end
     end
 
-  let per_channel_cap session requested =
-    min requested
-      (if session.relayed then relayed_per_channel_bulk_credit
-       else
-         min per_channel_bulk_credit
-           (max min_channel_window (session.budgets.bulk / 2)))
+  let per_channel_cap session channel_class requested =
+    match channel_class with
+    | Bulk | Forward ->
+        min requested
+          (if session.relayed then relayed_per_channel_bulk_credit
+           else
+             min per_channel_bulk_credit
+               (max min_channel_window (session.budgets.bulk / 2)))
+    | Pty | Mcp -> requested
 
   (* Caller holds session.mutex; waits release it via Condition. *)
-  let reserve_budget session requested =
-    let requested = per_channel_cap session requested in
+  let reserve_budget session channel_class requested =
+    let requested = per_channel_cap session channel_class requested in
     let min_required =
       if requested > 0 then min requested min_channel_window else 0
     in
@@ -1986,9 +2028,9 @@ module Mux = struct
       else if session.peer_go_away <> None || session.local_go_away then
         raise (channel_error Reset_code.superseded "Link superseded")
       else if requested = 0 then 0
-      else if session.bulk_available >= min_required then begin
-        let take = min requested session.bulk_available in
-        session.bulk_available <- session.bulk_available - take;
+      else if budget_available session channel_class >= min_required then begin
+        let take = min requested (budget_available session channel_class) in
+        budget_add session channel_class (-take);
         take
       end
       else begin
@@ -2117,15 +2159,18 @@ module Mux = struct
            })
     end
     else begin
-      (* Tier 3 DRR over dynamic channels. *)
-      let count = List.length session.order in
-      let rec visit visited =
-        if visited >= count then None
-        else
-          match session.order with
-          | [] -> None
-          | id :: rest ->
-              session.order <- rest @ [ id ];
+      (* Tier 2: interactive pty channels (round-robin); tier 3:
+         weighted DRR across mcp, forward and bulk (mux.ts
+         pickNextFrame/takeDynamicFrame). *)
+      let take_dynamic get_order set_order max_chunk_cap =
+        let count = List.length (get_order ()) in
+        let rec visit visited =
+          if visited >= count then None
+          else
+            match get_order () with
+            | [] -> None
+            | id :: rest ->
+                set_order (rest @ [ id ]);
               (match Hashtbl.find_opt session.channels id with
                | None -> visit (visited + 1)
                | Some ch ->
@@ -2145,14 +2190,14 @@ module Mux = struct
                    else if ch.send_credit = 0 then visit (visited + 1)
                    else begin
                      let quantum =
-                       if session.relayed then relayed_bulk_payload else max_payload
+                       quantum_of_class ch.cs_class session.relayed
                      in
                      if ch.deficit <= 0 then ch.deficit <- ch.deficit + quantum;
                      let bytes, offset, msg_end = Queue.peek ch.outbound in
                      let remaining = String.length bytes - !offset in
                      let cap =
                        min remaining
-                         (min session.peer_max_bulk_payload
+                         (min (min max_payload max_chunk_cap)
                             (min ch.send_credit (max ch.deficit 1)))
                      in
                      let slice = String.sub bytes !offset cap in
@@ -2178,8 +2223,21 @@ module Mux = struct
                             payload = slice;
                           })
                    end)
+        in
+        visit 0
       in
-      visit 0
+      match
+        take_dynamic
+          (fun () -> session.tier2_order)
+          (fun order -> session.tier2_order <- order)
+          max_payload
+      with
+      | Some frame -> Some frame
+      | None ->
+          take_dynamic
+            (fun () -> session.tier3_order)
+            (fun order -> session.tier3_order <- order)
+            session.peer_max_bulk_payload
     end
 
   let writer_loop session =
@@ -2330,14 +2388,17 @@ module Mux = struct
                            then None
                            else begin
                              settled := true;
-                             let reserved = reserve_budget session initial_credit in
+                             let reserved =
+                               reserve_budget session (class_of_open open_)
+                                 initial_credit
+                             in
                              Hashtbl.remove session.pending_incoming channel;
                              if
                                session.closed || session.local_go_away
                                || Hashtbl.mem session.tombstones channel
                              then begin
-                               session.bulk_available <-
-                                 session.bulk_available + reserved;
+                               budget_add session (class_of_open open_)
+                                 reserved;
                                notify session;
                                None
                              end
@@ -2345,6 +2406,7 @@ module Mux = struct
                                let ch =
                                  {
                                    cs_id = channel;
+                                   cs_class = class_of_open open_;
                                    recv_window = reserved;
                                    reserved;
                                    send_credit = open_initial_credit open_;
@@ -2368,7 +2430,12 @@ module Mux = struct
                                  }
                                in
                                Hashtbl.replace session.channels channel ch;
-                               session.order <- session.order @ [ channel ];
+                               (if class_of_open open_ = Pty then
+                                  session.tier2_order <-
+                                    session.tier2_order @ [ channel ]
+                                else
+                                  session.tier3_order <-
+                                    session.tier3_order @ [ channel ]);
                                notify_busy session;
                                let ack =
                                  Ack_ok { initial_credit = reserved; info }
@@ -2570,6 +2637,8 @@ module Mux = struct
           (match initial_state with Some state -> state.lr | None -> 0);
         peer_go_away = None;
         local_go_away = false;
+        pty_available = budgets.pty;
+        mcp_available = budgets.mcp;
         bulk_available = budgets.bulk;
         control_send_credit =
           (match initial_state with
@@ -2587,7 +2656,8 @@ module Mux = struct
         tier0 = Queue.create ();
         channels = Hashtbl.create 16;
         pending_incoming = Hashtbl.create 16;
-        order = [];
+        tier2_order = [];
+        tier3_order = [];
         tombstones = Hashtbl.create 16;
         tombstone_order = [];
         listeners = [];
@@ -2615,7 +2685,10 @@ module Mux = struct
     end;
     Mutex.unlock session.mutex
 
-  let open_channel session open_ =
+  let open_channel session ?channel_class open_ =
+    let channel_class =
+      match channel_class with Some c -> c | None -> class_of_open open_
+    in
     Mutex.lock session.mutex;
     let result =
       try
@@ -2629,7 +2702,9 @@ module Mux = struct
         if session.next_channel_id > max_window - 2 then
           raise
             (channel_error Reset_code.flow_control "Channel ID space exhausted");
-        let reserved = reserve_budget session (open_initial_credit open_) in
+        let reserved =
+          reserve_budget session channel_class (open_initial_credit open_)
+        in
         let open_with_budget =
           match open_ with
           | Bulk_read ({ path; range; _ }) ->
@@ -2640,7 +2715,7 @@ module Mux = struct
         let id = session.next_channel_id in
         (match encode_frame (Open (id, open_with_budget)) with
          | Error error ->
-             session.bulk_available <- session.bulk_available + reserved;
+             budget_add session channel_class reserved;
              notify session;
              raise
                (channel_error Reset_code.protocol_error
@@ -2655,6 +2730,7 @@ module Mux = struct
         let ch =
           {
             cs_id = id;
+            cs_class = channel_class;
             recv_window = reserved;
             reserved;
             send_credit = 0;
@@ -2675,7 +2751,9 @@ module Mux = struct
           }
         in
         Hashtbl.replace session.channels id ch;
-        session.order <- session.order @ [ id ];
+        (if channel_class = Pty then
+           session.tier2_order <- session.tier2_order @ [ id ]
+         else session.tier3_order <- session.tier3_order @ [ id ]);
         notify_busy session;
         enqueue_tier0 session (Open (id, open_with_budget));
         while ch.ack_result = None && not ch.cs_closed do
@@ -2731,6 +2809,13 @@ module Mux = struct
 
   let open_channels session = Hashtbl.length session.channels
   let bulk_budget session = session.budgets.bulk
+  let channel_class channel = channel.state.cs_class
+
+  let available_budget session channel_class =
+    Mutex.lock session.mutex;
+    let value = budget_available session channel_class in
+    Mutex.unlock session.mutex;
+    value
   let is_closed session = session.closed
 
   let on_channels_change session listener =
@@ -2759,6 +2844,8 @@ type connection = {
   inbox : Json.t Queue.t;
   mutable mux : Mux.session option;
   mutable handler : (Json.t -> unit) option;
+  (* Peer links up on this connection (driver.ts links). *)
+  links : (string, unit) Hashtbl.t;
 }
 
 type machine_entry = {
@@ -2781,6 +2868,12 @@ type registry = {
   db : Sqlite_store.t option ref;
   drivers : (string, driver) Hashtbl.t;
   mutable relay_mode : relay_mode;
+  (* machines.ts links/forwards: the peer link between a pair, and
+     the forwards this home granted. *)
+  peer_links : (string, string) Hashtbl.t;
+  forwards : (string, string * string * string) Hashtbl.t;
+  peer_mutex : Mutex.t;
+  linking_mutex : Mutex.t;
 }
 
 and driver = {
@@ -2811,6 +2904,10 @@ let make_registry identity =
     db = ref None;
     drivers = Hashtbl.create 4;
     relay_mode = Public_relays;
+    peer_links = Hashtbl.create 8;
+    forwards = Hashtbl.create 8;
+    peer_mutex = Mutex.create ();
+    linking_mutex = Mutex.create ();
   }
 
 let configure_relays registry mode = registry.relay_mode <- mode
@@ -3122,6 +3219,23 @@ let remove registry name =
        | None -> ())
    | None -> ());
   Hashtbl.remove registry.machines name;
+  Mutex.lock registry.peer_mutex;
+  let dead_forwards =
+    Hashtbl.fold
+      (fun id (from, to_, _) acc ->
+        if from = name || to_ = name then id :: acc else acc)
+      registry.forwards []
+  in
+  List.iter (Hashtbl.remove registry.forwards) dead_forwards;
+  let dead_links =
+    Hashtbl.fold
+      (fun pair _ acc ->
+        if List.mem name (String.split_on_char ' ' pair) then pair :: acc
+        else acc)
+      registry.peer_links []
+  in
+  List.iter (Hashtbl.remove registry.peer_links) dead_links;
+  Mutex.unlock registry.peer_mutex;
   if existed then begin
     persist registry
       ("DELETE FROM machine WHERE id = " ^ Sqlite_store.sql_text name ^ ";");
@@ -3202,6 +3316,9 @@ let send_message connection json =
   | None -> write_frames connection.carrier connection.ciphers (Json.to_string json)
 
 let dispatch_message connection json =
+  (match (string_field json "type", string_field json "link") with
+   | Some "peer-closed", Some link -> Hashtbl.remove connection.links link
+   | _ -> ());
   let req =
     match Json.find "req" json with
     | Some value -> Json.as_int value
@@ -4010,6 +4127,17 @@ let open_connection registry carrier ~machine ~key ~hello ~ciphers
       inbox = Queue.create ();
       mux = None;
       handler = None;
+      links =
+        (let links = Hashtbl.create 4 in
+         (match Json.find "links" hello.raw with
+          | Some (Json.Array items) ->
+              List.iter
+                (function
+                  | Json.String link -> Hashtbl.replace links link ()
+                  | _ -> ())
+                items
+          | _ -> ());
+         links);
     }
   in
   let clear () =
@@ -4186,6 +4314,228 @@ let connection_of registry name =
   | Some { connection = Some connection; _ } when connection.alive ->
       Some connection
   | _ -> None
+
+(* --- peer links and forwards (machines.ts link/forward/unforward,
+   driver.ts peer, wire.ts PeerCall) --- *)
+
+type peer_error =
+  | Peer_failed of string (* machine, reason in message *)
+  | Peer_not_sent of string
+  | Peer_unknown of string
+
+let peer_error_message = function
+  | Peer_failed message | Peer_not_sent message | Peer_unknown message ->
+      message
+
+(* One peer request on the machine's current connection, waiting for
+   its peer reply (driver.ts peer). A lost connection mid-request is
+   Unknown: the worker may still be doing what it was asked. *)
+let peer_call registry name fields =
+  match connection_of registry name with
+  | None -> Error (Peer_not_sent (name ^ " is not connected"))
+  | Some connection -> (
+      match
+        rpc connection (fun req ->
+            Json.Object
+              (fields @ [ ("req", Json.Number (string_of_int req)) ]))
+      with
+      | None -> Error (Peer_unknown (name ^ " connection lost"))
+      | Some reply -> (
+          match Json.find "ok" reply with
+          | Some (Json.Bool true) ->
+              (match
+                 ( string_field (Json.Object fields) "type",
+                   string_field (Json.Object fields) "link" )
+               with
+               | (Some ("peer-accept" | "peer-connect"), Some link) ->
+                   Hashtbl.replace connection.links link ()
+               | Some "peer-close", Some link ->
+                   Hashtbl.remove connection.links link
+               | _ -> ());
+              Ok ()
+          | Some (Json.Bool false) ->
+              Error
+                (Peer_failed
+                   (Option.value (string_field reply "message")
+                      ~default:"peer request failed"))
+          | _ -> Error (Peer_unknown (name ^ " answered unexpectedly"))))
+
+let peer_revoke registry name token =
+  (* Best effort and bounded (machines.ts revoke): never block the
+     caller on a worker that does not answer. *)
+  ignore
+    (Thread.create
+       (fun () ->
+         ignore
+           (peer_call registry name
+              [
+                ("type", Json.String "peer-revoke");
+                ("token", Json.String token);
+              ]))
+       ())
+
+let paired_key registry name =
+  match entry_of registry name with
+  | None -> Error (Peer_failed ("No machine named \"" ^ name ^ "\"."))
+  | Some { key = None; _ } -> Error (Peer_failed "not paired")
+  | Some { key = Some key; _ } -> Ok key
+
+(* The peer link between two machines, opened when there is none
+   (machines.ts link): the to worker accepts, the from worker dials,
+   both naming the link and the other worker's key. *)
+let peer_link registry from_name to_name =
+  if from_name = to_name then
+    Error (Peer_failed "both ends are on the same machine")
+  else
+    match (paired_key registry from_name, paired_key registry to_name) with
+    | Error error, _ | _, Error error -> Error error
+    | Ok from_key, Ok to_key ->
+        Mutex.lock registry.linking_mutex;
+        let pair =
+          String.concat " " (List.sort String.compare [ from_name; to_name ])
+        in
+        let current =
+          Mutex.lock registry.peer_mutex;
+          let current = Hashtbl.find_opt registry.peer_links pair in
+          Mutex.unlock registry.peer_mutex;
+          current
+        in
+        let up name link =
+          match connection_of registry name with
+          | Some connection -> Hashtbl.mem connection.links link
+          | None -> false
+        in
+        let result =
+          match current with
+          | Some link when up from_name link && up to_name link -> Ok link
+          | _ ->
+              (match current with
+               | Some link ->
+                   Mutex.lock registry.peer_mutex;
+                   Hashtbl.remove registry.peer_links pair;
+                   Mutex.unlock registry.peer_mutex;
+                   List.iter
+                     (fun name ->
+                       ignore
+                         (peer_call registry name
+                            [
+                              ("type", Json.String "peer-close");
+                              ("link", Json.String link);
+                            ]))
+                     [ from_name; to_name ]
+               | None -> ());
+              let link = uuid () in
+              let accept_result = ref (Error (Peer_unknown "pending")) in
+              let accept_thread =
+                Thread.create
+                  (fun () ->
+                    accept_result :=
+                      peer_call registry to_name
+                        [
+                          ("type", Json.String "peer-accept");
+                          ("link", Json.String link);
+                          ("key", Json.String from_key);
+                        ])
+                  ()
+              in
+              let connect_result =
+                peer_call registry from_name
+                  [
+                    ("type", Json.String "peer-connect");
+                    ("link", Json.String link);
+                    ("key", Json.String to_key);
+                  ]
+              in
+              Thread.join accept_thread;
+              (match (!accept_result, connect_result) with
+               | Ok (), Ok () ->
+                   Mutex.lock registry.peer_mutex;
+                   Hashtbl.replace registry.peer_links pair link;
+                   Mutex.unlock registry.peer_mutex;
+                   Ok link
+               | Error error, _ | _, Error error ->
+                   List.iter
+                     (fun name ->
+                       ignore
+                         (peer_call registry name
+                            [
+                              ("type", Json.String "peer-close");
+                              ("link", Json.String link);
+                            ]))
+                     [ from_name; to_name ];
+                   Error error)
+        in
+        Mutex.unlock registry.linking_mutex;
+        result
+
+(* Maps from's loopback port to to's over their peer link, returning
+   the forward's id (machines.ts forward): peer-allow on the far
+   side first, then peer-forward listening on the near side, both
+   presenting the home's grant token. *)
+let forward registry ~from:(from_name, from_port) ~to_:(to_name, to_port) =
+  match peer_link registry from_name to_name with
+  | Error error -> Error error
+  | Ok link ->
+      let grant = base64url_encode (random_bytes 32) in
+      let allow =
+        peer_call registry to_name
+          [
+            ("type", Json.String "peer-allow");
+            ("link", Json.String link);
+            ("token", Json.String grant);
+            ("port", Json.Number (string_of_int to_port));
+          ]
+      in
+      (match allow with
+       | Error error ->
+           peer_revoke registry to_name grant;
+           Error error
+       | Ok () -> (
+           match
+             peer_call registry from_name
+               [
+                 ("type", Json.String "peer-forward");
+                 ("link", Json.String link);
+                 ("token", Json.String grant);
+                 ("port", Json.Number (string_of_int from_port));
+               ]
+           with
+           | Error error ->
+               (* A listener may already be up when the answer was
+                  lost, so both ends are revoked then. *)
+               peer_revoke registry to_name grant;
+               (match error with
+                | Peer_unknown _ -> peer_revoke registry from_name grant
+                | _ -> ());
+               Error error
+           | Ok () ->
+               let id = uuid () in
+               Mutex.lock registry.peer_mutex;
+               Hashtbl.replace registry.forwards id
+                 (from_name, to_name, grant);
+               Mutex.unlock registry.peer_mutex;
+               Ok id))
+
+(* Ends a forward. False when there was no such forward. *)
+let unforward registry id =
+  Mutex.lock registry.peer_mutex;
+  let forward = Hashtbl.find_opt registry.forwards id in
+  (match forward with
+   | Some _ -> Hashtbl.remove registry.forwards id
+   | None -> ());
+  Mutex.unlock registry.peer_mutex;
+  match forward with
+  | None -> false
+  | Some (from_name, to_name, grant) ->
+      peer_revoke registry from_name grant;
+      peer_revoke registry to_name grant;
+      true
+
+let active_forwards registry =
+  Mutex.lock registry.peer_mutex;
+  let count = Hashtbl.length registry.forwards in
+  Mutex.unlock registry.peer_mutex;
+  count
 
 type fs_error = { kind : string; message : string; actual : string option }
 
@@ -5162,6 +5512,11 @@ let worker_handle_process worker json =
 
 (* Serves fs calls from the home against the local filesystem until
    the link ends; other messages go to [on_message]. *)
+(* A worker with a peer transport (Iroh) answers PeerCalls itself;
+   without one the replies below stand. The hook receives the call
+   and may return its peer reply. *)
+let worker_peer_hook : (Json.t -> Json.t option) ref = ref (fun _ -> None)
+
 let worker_serve_fs worker ~on_message =
   let file_info path =
     let stat = Unix.stat path in
@@ -5297,6 +5652,48 @@ let worker_serve_fs worker ~on_message =
       if worker_handle_process worker json then ()
       else if string_field json "type" = Some "fs" then
         worker_send worker (handle_fs json)
+      else if
+        match string_field json "type" with
+        | Some
+            ("peer-accept" | "peer-connect" | "peer-receive" | "peer-send"
+            | "peer-allow" | "peer-forward" | "peer-revoke" | "peer-close") ->
+            true
+        | _ -> false
+      then begin
+        (* This worker has no Iroh binding, so peer links cannot come
+           up (iroh.ts); revoking a grant and closing a link still
+           answer, and a close is reported back (wire.ts). *)
+        let req = Json.find "req" json in
+        let reply ok message =
+          Json.Object
+            (( "type", Json.String "peer")
+             :: (match req with Some req -> [ ("req", req) ] | None -> [])
+             @ [ ("ok", Json.Bool ok) ]
+             @
+             match message with
+             | Some message -> [ ("message", Json.String message) ]
+             | None -> [])
+        in
+        match !worker_peer_hook json with
+        | Some peer_reply -> worker_send worker peer_reply
+        | None -> (
+            match string_field json "type" with
+            | Some "peer-revoke" -> worker_send worker (reply true None)
+        | Some "peer-close" ->
+            worker_send worker (reply true None);
+            (match string_field json "link" with
+             | Some link ->
+                 worker_send worker
+                   (Json.Object
+                      [
+                        ("type", Json.String "peer-closed");
+                        ("link", Json.String link);
+                      ])
+             | None -> ())
+            | _ ->
+                worker_send worker
+                  (reply false (Some "no Iroh build for this platform")))
+      end
       else on_message json
     done
   with Closed | Refused -> ()

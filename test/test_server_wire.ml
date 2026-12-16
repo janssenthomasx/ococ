@@ -135,7 +135,7 @@ let () =
   let response =
     call state "PUT" ("/api/experimental/push/device/" ^ device)
       ~body:
-        "{\"callbackURL\":\"https://example.com/cb\",\"expiresAt\":9999999999999,\"publicKey\":\"pk\",\"platform\":\"ios\",\"name\":\"phone\"}"
+        "{\"callbackURL\":\"https://example.com/cb\",\"expiresAt\":9999999999999,\"publicKey\":\"BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=\",\"platform\":\"ios\",\"name\":\"phone\"}"
       ()
   in
   assert_eq "push register" "200" (string_of_int response.status);
@@ -227,7 +227,7 @@ let () =
   let response =
     call state "PUT" ("/api/experimental/push/device/" ^ device)
       ~body:
-        "{\"callbackURL\":\"https://example.com/cb2\",\"expiresAt\":9999999999999,\"publicKey\":\"pk\",\"platform\":\"ios\",\"name\":\"phone\"}"
+        "{\"callbackURL\":\"https://example.com/cb2\",\"expiresAt\":9999999999999,\"publicKey\":\"BGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU=\",\"platform\":\"ios\",\"name\":\"phone\"}"
       ()
   in
   assert_eq "push re-register keeps key" server_key
