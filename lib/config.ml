@@ -73,10 +73,11 @@ type t = {
   instructions : string list option;
   plugins : Json.t list option;
   providers : (string * provider) list option;
+  identities : (string * Json.t) list option;
   (* Known top-level fields whose nested schema is owned by later
      sections (watcher, formatter, lsp, media, tool_output, mcp,
      compaction, references, websearch, worktree, warming,
-     identities, experimental) are preserved verbatim. *)
+     experimental) are preserved verbatim. *)
   extra : (string * Json.t) list;
 }
 
@@ -101,6 +102,7 @@ let empty =
     instructions = None;
     plugins = None;
     providers = None;
+    identities = None;
     extra = [];
   }
 
@@ -117,7 +119,6 @@ let extra_fields =
     "websearch";
     "worktree";
     "warming";
-    "identities";
     "experimental";
   ]
 
@@ -354,6 +355,12 @@ let decode value =
              | None -> None);
           providers =
             field "providers" (fun _ raw -> decode_map [ "providers" ] decode_provider raw);
+          identities =
+            (match get "identities" with
+             | Some (Json.Object entries) ->
+                 Some entries
+             | Some _ -> invalid [ "identities" ]
+             | None -> None);
           extra =
             List.filter (fun (name, _) -> List.mem name extra_fields) fields;
         }
@@ -541,6 +548,9 @@ let merge entries =
     instructions;
     plugins = concat (fun c -> c.plugins) entries;
     providers = overlay_map merge_provider entries (fun c -> c.providers);
+    (* Identity.configured: later document replaces same ID. *)
+    identities =
+      overlay_map (fun _ newer -> newer) entries (fun c -> c.identities);
     extra =
       List.fold_left
         (fun acc entry ->
