@@ -1,6 +1,6 @@
 open Ocaml_opencode_lib
 
-let assert_eq name expected actual =
+let _assert_eq name expected actual =
   if expected <> actual then
     failwith (Printf.sprintf "%s: expected %s, got %s" name expected actual)
 
