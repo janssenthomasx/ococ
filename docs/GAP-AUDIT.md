@@ -1,71 +1,97 @@
-# Gap audit (2026-12-17, audit2-stub)
+# Gap audit (2026-12-17, updated through gap batch 4)
 
-Full-surface sweep of `lib/*.ml` (117 modules) for
+Full-surface sweep of `lib/*.ml` (135 modules, 140 tests) for
 `stub|TODO|FIXME|not implemented|not wired|later section|approximat|subset`
 (excluding the bundled catalog snapshot and generated completions),
-checked against the original source read as plain text.
+checked against the original source read as plain text. Conformance
+vs the original v2.5.1 binary: 73/73; all 46 help entries identical.
 
-## Cleared in this section
+## Cleared
 
-- `lib/cli.ml` `stub_command`: dead code, no callers — deleted.
-  No command prints "is not available in this build" any more.
-- `opencode acp --login`: was a stub error; now runs the auth login
-  flow with no target/method/answers, exactly like
-  `packages/cli/src/commands/handlers/acp.ts`.
-- `opencode session import <url>`: was a stub error; now fetches
-  http(s) URLs (`Failed to fetch session data: <status>` /
-  `Failed to read session data: <cause>`, handlers/session/import.ts).
-- `opencode debug heap-dump`: client now discovers the running
-  background server (or `--server`), POSTs `/api/debug/heap-dump`,
-  prints the returned path, warns when `--directory` was ignored,
-  and maps 404 to the original "does not support heap dumps"
-  wording. Server handler (`debug.heapDump`, handlers/debug.ts)
-  validates an absolute `directory`, writes
-  `heap-<pid>-<timestamp>.heapsnapshot` owner-only (0600) into the
-  directory or the log directory, and returns path/pid/memory.
-  Remaining difference: the file carries OCaml Gc statistics, not a
-  V8 heap snapshot (no V8 in this runtime).
-- Runner credential chain (`lib/runner_routing.ml`): Bedrock
-  `Default_chain` and Vertex `Application_default_credentials` no
-  longer fail at prepare. `lib/credential_chain.ml` implements:
-  - AWS `fromNodeProviderChain`: env, SSO (cached token +
-    federation/credentials), web identity (STS
-    AssumeRoleWithWebIdentity), shared credentials/config INI
-    (static keys, `credential_process`, assume-role via
-    `source_profile` with SigV4-signed STS AssumeRole), ECS
-    container metadata, EC2 IMDSv2.
-  - Google ADC: `GOOGLE_APPLICATION_CREDENTIALS`, gcloud well-known
-    file honoring `CLOUDSDK_CONFIG`, GCE metadata server;
-    credential types authorized_user, service_account (RS256 JWT
-    bearer), impersonated_service_account, external_account (STS
-    token exchange, file/url subject token).
+- Audit batch 2 (`audit2-stub`): `lib/cli.ml` `stub_command` dead
+  code deleted — no command prints "is not available in this build".
+  `acp --login` runs the auth login flow; `session import <url>`
+  fetches http(s); `debug heap-dump` client + server handler
+  (remaining difference: OCaml Gc statistics, not a V8 heap
+  snapshot). Runner credential chain: AWS `fromNodeProviderChain`
+  (env, SSO cache, web identity, shared INI incl. credential_process
+  and assume-role, ECS, IMDSv2) and Google ADC (authorized_user,
+  service_account RS256 JWT, impersonated, external_account STS).
+- Audit batch 2 lines: TUI per-screen dialogs (open/workspaces/
+  highlights/pair/update/experiments/stash/image-preview/
+  shell-output/error-details) + toast queue; formatter subsystem
+  (26 builtins, edit/write/patch formatting); MCP prompts/
+  resources/elicitation + prompt/markdown commands; PowerShell
+  scanner/parse/permissions; session deep handlers (fork/move/
+  compact/revert/form/inbox); v1 migration projection + catalog
+  dateCosts/CompiledSnapshot.
+- Gap batch 3: cli wiring summary (formatter/identity/goal/seed/
+  plugin/worktree/v1 fed from cli); TUI data feeding (open/pair/
+  update/experiments/stash/shell/usage + hooks); plugin exports-map
+  resolution, transform registry, State group/batch/notify; cohere
+  native embed + generate/voice/space routes; fuzzysort scoring,
+  grapheme/terminal width, localeCompare; full Session.Info model,
+  33-table schema bootstrap, session-deep persistence; machine link
+  WebSocket + Noise XX handshake + join + remote file RPC; pty/
+  persistent-pty/shell registries with websocket connect.
+- Gap batch 4: ai unit-test ports (cache-policy, media-input,
+  image-sizing, auth, error-partial) and core ports (mime,
+  oauth-page, flag, model, media-limit); codemode BM25
+  field-weighted search, tool-schema JSON→TS signatures, agents
+  handler, async jobs; Effect Layer/Context/Schedule/Stream/
+  interrupt + RPC schema validation; generate/voice real ops
+  (runner/catalog/credentials, Realtime negotiation); space rows
+  and machine registry/invitations persisted in SQLite; machine
+  protocol-4 mux-v1 channels/credits/bulk + driver processes;
+  cleanup — invented `lib/repl.ml` deleted, stale comments fixed,
+  YAML anchors/tags/scalars, WHATWG URL, legacy config diagnostics.
 
-## Remaining known gaps (by area, other lines own most)
+## Remaining known gaps
 
-- Cleared in gap4-cleanup: stale "later segment" comments
-  (acp/mcp/mcp_wiring/tool_edit/run_cmd/config), and `lib/repl.ml`
-  (early invented session REPL) deleted; test_session now asserts
-  the Session model directly.
-- `lib/provider_cohere.ml`: native `/v2/embed` API not wired
-  (chat compatibility base is).
-- `lib/plugin.ml`: package exports-map resolution.
-- Approximations: fuzzysort subsequence scoring (tui_dialog,
-  tui_input), grapheme/terminal width (tui_util, tui_input),
-  localeCompare bytewise (stats_debug), JS string semantics
-  (stats_debug), repo.discover via rev-parse (worktree), UTF-8
-  boundary (tool_grep). YAML frontmatter (anchors/aliases/merge
-  keys, tags, js-yaml scalars, multiline plain/quoted, explicit
-  keys), legacy config normalization diagnostics, and WHATWG URL
-  redirect resolution were completed in gap4-cleanup; remaining
-  YAML edges: complex mapping keys, sets/omap tags, and full
-  timestamp timezone normalization.
-- Session model subset: Session.t lacks projectID/location
-  (session.ml, session_cmd.ml, session_store.ml); subset sqlite
-  schema bootstrapped under the full migration journal
-  (sqlite_store.ml, store_wiring.ml).
-- Deep semantics tracked by parallel lines: formatter subsystem,
-  MCP prompts/resources/elicitation, PowerShell shell analysis,
-  session deep handlers (fork/move/compact/revert/form/inbox),
-  v1 migration projection, TUI per-screen rendering, codemode
-  sandbox confinement, machine link WebSocket/Noise, generate/
-  voice/space/pty sockets.
+- Official free models: wiring, companion requests and system
+  prompts audited aligned; real inference is the success criterion
+  and is tested only after completion (designated free model first,
+  never big-pickle for testing, compared against the original
+  binary under identical conditions).
+- Codemode: vm subprocess host is weaker than the original
+  psychoscript sandbox; snapshot stores JSON bindings only, no
+  suspend/resume or durable idempotent tools; agents turn ops are
+  injected (cli has not fed real subagent/llm execution); job
+  notices are not delivered to the session.
+- Cache-policy / media-limit: pure layers ported but not wired into
+  anthropic/bedrock/chat body lowering or the runner request path
+  (granular/ttl/manual cache, bound_media/record not fed).
+- Goal/identity/worktree/plugin approximations: goal compact is a
+  synthetic approximation and `/goal` has no server handler;
+  identity discovery and token-endpoint auth negotiation are
+  approximations; plugins load on every load_context (no generation
+  reuse), transform merge is snapshot-level, installed-package
+  exports resolution (node_modules lookup, main, `#` imports) not
+  done; AISDKNative.rewrite not done.
+- Effect shim subset: Schema codecs partial, interrupt is a Promise
+  race (synchronous blocking code cannot be interrupted), Stream
+  has no backpressure/concurrent merge, Schedule has no cron.
+- TUI: dialogs render as line models (pair split layout, update
+  buttons, real image pixels, hover/mouse unfinished); open data
+  comes from the local store, not server sync; usage Console limits
+  not fetched live; connect sub-views not rendered per screen.
+- Server/machine/pty: mux pty/mcp/forward channel classes, iroh
+  carrier, persist/hibernate/resume not done; persistent pty has
+  no external daemon (restart loses terminals, handoff null, VT
+  model is physical lines); space/machine `attach_db` still needs
+  the cli serve call; generate speech is non-streaming, video
+  provider-specific fields/blob storage unfinished; single-threaded
+  server/runner.
+- MCP: elicitation form ask not wired to the real Form service/TUI;
+  list_changed relists synchronously on next read; markdown/config
+  command execution not wired into sessions.
+- Protocol details: Responses hosted tools, Gemini continuation,
+  Bedrock Mantle, media lowering unfinished; proxy CONNECT handling
+  in mcp_remote/catalog_fetch/web paths not fully fixed; HTML entity
+  table subset; image resize bytes not Photon-identical; YAML edges
+  (complex mapping keys, set/omap tags, full timestamp timezone
+  normalization); WHATWG URL IDNA/IPv4 host normalization.
+- Original unit tests: 624 ai+core test files, only a subset ported
+  (Effect/HTTP harness and cassette-style tests remain).
+- Release: current-machine target only, no cross-compile/signing;
+  not published to the original npm/opencode.ai update channels.

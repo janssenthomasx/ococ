@@ -67,9 +67,9 @@
   自创的 REPL 斜杠命令界面不作为产品界面，后续由原版
   `mini`/TUI 行为替代，`run` 按原版非交互语义实现。
 
-## 当前状态（2026-12-17，批次 1–10 + 审计/差距/接线批已集成）
+## 当前状态（2026-12-17，批次 1–10 + 审计/差距 1–4/接线批已集成）
 
-116 个 lib 模块、117 个测试全部通过。工作方式：8 线并发小节、
+135 个 lib 模块、140 个测试全部通过。工作方式：8 线并发小节、
 串行集成/测试/提交/推送/汇报，自动开下一批。禁止原创、禁止
 误删原版功能（grep 不到不等于原版没有，先核对再动）。
 
@@ -128,6 +128,22 @@
   agents，execute 工具注册）、goal/identity/refresh/worktree
   wiring、TUI 对话框副作用、server list 真实数据、plugin
   transform 编辑器
+- [x] 审计批 2：全表面差距普查 + stub 清零（AWS/Google 凭据链、
+  heap-dump、acp login、session import URL）、TUI 逐屏对话框 +
+  toast、formatter 子系统、MCP prompts/resources/elicitation、
+  PowerShell 分析、session 深层 handler、v1 迁移投影 +
+  dateCosts/CompiledSnapshot、文档刷新 + bench 第四轮
+- [x] 差距批 3：cli 接线汇总（formatter/identity/goal/seed/
+  plugin/worktree/v1）、TUI 数据喂入、plugin exports-map +
+  registry、cohere embed + generate/voice/space 路由、
+  fuzzysort/grapheme/localeCompare、session 全模型 + 深层持久化、
+  machine link Noise 握手、pty socket
+- [x] 差距批 4：ai/core 单元测试移植（cache-policy/media-input/
+  mime/oauth-page/flag/media-limit 等）、codemode BM25 搜索 +
+  schema 签名 + 异步 job、Effect Layer/Context/Schedule/Stream/
+  interrupt + RPC schema 校验、generate/voice 真实 ops、
+  space/machine SQLite 持久化、machine mux-v1 + driver、
+  清理（删发明 REPL、YAML/WHATWG URL/legacy config 补齐）
 
 一致性对照（`conformance/run.sh`，与原版 v2.5.1 二进制逐字
 比较 stdout+stderr+退出码）：73/73 PASS；46 个 help 条目
@@ -135,46 +151,51 @@ stdout/stderr/退出码全部一致。
 
 对照测量见 `docs/BENCH.md`（`bench/compare.sh` 可复现）。
 
-## 已知差距（摘要，细节见各小节 docs）
+## 已知差距（摘要，细节见 docs/GAP-AUDIT.md 与各小节 docs）
 
 - 官方 free 模型：接线、配套请求、系统提示词已审计对齐；
   真实推理是成功标准，按用户指令待全部完成后再以指定 free
   模型实测（不用 big-pickle 测试，不行换下一个，并与原版
   二进制同条件对照）。
 - codemode：vm 子进程宿主弱于原版 psychoscript 沙箱；
-  snapshot 只存 JSON bindings，无 suspend 中途保存；job 同步
-  执行；search ranking 简化；agents handler 注入式，未接真实
-  subagent/llm 执行。
-- goal/identity/worktree/plugin transform：决策与 wiring 层
-  已备，真实 storage/session/plugin 注册表喂入未全接；
-  identity discovery 与 token 端点 auth 协商为近似。
-- TUI：剩余对话框（open/workspaces/highlights/pair/update/
-  experiments/stash/image-preview/shell-output/error-details）
-  未做；toast 未渲染；usage 下钻、鼠标、图片预览、grapheme
-  精确光标、fuzzy 评分未完；connect 子视图未逐屏渲染。
-- server：machine link WebSocket/Noise、pty socket、session
-  深层 handler（fork/move/compact/revert/form/inbox）未完；
-  form/shell/pty 注册表为空注入；单线程 server/runner。
-- plugin：Effect shim 为子集（无 Layer/Context、Schedule/
-  Stream 全语义、interrupt 真取消、RPC schema 校验）；
-  transform 状态未合并回主注册表；watcher/update 检查未接。
-- MCP：prompts/resources/elicitation 未做；serve 启动未连接
-  MCP；command.list 未含 MCP prompt 与 markdown 命令。
+  snapshot 只存 JSON bindings，无 suspend 中途保存/durable
+  idempotent；agents turn ops 注入式，cli 未喂真实 subagent/llm
+  执行；job notice 未投递 session。
+- cache-policy/media-limit：纯层已移植，未接 anthropic/bedrock/
+  chat body lowering 与 runner 请求路径（granular/ttl/manual
+  cache、bound_media/record 未喂入）。
+- goal/identity/worktree/plugin：cli 接线已汇总，仍有近似——
+  goal compact 为 synthetic 近似、/goal 无服务端 handler；
+  identity discovery/token 端点 auth 协商近似；plugin 每次
+  load_context 加载（无 generation 复用）、transform 快照级合并、
+  已安装包 exports 解析未做。
+- TUI：对话框与数据喂入已齐，渲染为行模型（pair 分栏、update
+  按钮、image 真实像素、hover/鼠标未完）；open 数据来自本地
+  store 而非 server 同步；usage Console limits 真实拉取未接；
+  connect 子视图未逐屏渲染。
+- server：machine mux pty/mcp/forward 通道类、iroh 载体、
+  persist/hibernate/resume 未做；pty 无外部 daemon（重启丢失、
+  handoff null、VT 模拟为物理行模型）；space/machine 持久化
+  attach_db 需 cli serve 调用；generate speech 非流式、video
+  专有字段/blob 未完；单线程 server/runner。
+- plugin Effect：Schema 子集、interrupt 为 Promise race 近似、
+  Stream 无背压/并发 merge、Schedule 无 cron；transform
+  AISDKNative.rewrite 未做。
+- MCP：elicitation form ask 未接真实 Form 服务/TUI；list_changed
+  同步 relist；markdown/config 命令执行未接 session。
 - 协议细节：Responses hosted tools、Gemini continuation、
-  Bedrock Mantle、Vertex chat/mistral、媒体 lowering 未完；
-  Vertex ADC/AWS 凭据链、proxy CONNECT 在 mcp_remote/
-  catalog_fetch/web 路径未全修。
-- 其他：PowerShell shell 分析、v1 迁移投影、catalog
-  dateCosts/CompiledSnapshot、formatter 子系统、HTML 实体表
-  子集、图片 resize 字节非 Photon 一致；原版 624 个 ai+core
-  单元测试只移植了子集。
+  Bedrock Mantle、媒体 lowering 未完；proxy CONNECT 在
+  mcp_remote/catalog_fetch/web 路径未全修；HTML 实体表子集、
+  图片 resize 字节非 Photon 一致、heap 快照为 Gc 统计非 V8 格式。
+- 原版 624 个 ai+core 单元测试仍只移植子集（Effect/HTTP
+  harness 与 cassette 类未移植）。
 - 发布：只构建当前机器 target，无交叉编译/签名；未发布到
   原版 npm/opencode.ai 更新接口。
 
 ## 后续顺序
 
-1. 全表面差距普查更新，剩余 stub 清零，TUI 逐屏对版。
-2. 上述差距逐段补齐，每段以原版源码/二进制核对为准，
-   禁止原创、禁止误删。
-3. 全部完成后 free 模型真实推理验证（指定模型优先，
+1. 上述剩余差距逐段补齐（cache-policy/media-limit 接线、
+   attach_db/agents cli 喂入、单元测试继续移植、conformance
+   扩面），每段以原版源码/二进制核对为准，禁止原创、禁止误删。
+2. 全部完成后 free 模型真实推理验证（指定模型优先，
    不行换下一个，与原版二进制对照）。

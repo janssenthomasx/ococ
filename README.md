@@ -13,9 +13,9 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-17, batches 1–10 + audit/gap/wiring batches integrated)
+## Status (2026-12-17, batches 1–10 + audit/gap 1–4/wiring batches integrated)
 
-- 116 library modules, 117 tests, all passing (`dune runtest --force`);
+- 135 library modules, 140 tests, all passing (`dune runtest --force`);
   conformance vs the original binary 73/73 byte-identical
   (stdout+stderr+exit code), and all 46 help entries diffed identical.
 - CLI: every command executes for real (no stubs) — root TUI, `run`,
@@ -25,12 +25,16 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   add/list/remove/update, `pair` (QR), `reload`, `service`, `serve`,
   `upgrade`/`uninstall`, shell completions (bash/zsh/fish/powershell,
   byte-identical scripts).
-- Core: paths/config discovery, JSONC load/merge, session/message
-  model, SQLite persistence with all 78 migrations ported (old DBs
-  upgrade in place, legacy auth.json imported), permission engine,
-  shell-command analysis, agents, instructions/skills, compaction,
+- Core: paths/config discovery, JSONC load/merge, full
+  Session.Info model (projectID/location/subpath/fork/cost/tokens),
+  SQLite persistence with all 78 migrations ported and the full
+  33-table schema bootstrap (old DBs upgrade in place, legacy
+  auth.json imported), permission engine, shell-command analysis
+  (bash + PowerShell), agents, instructions/skills, compaction,
+  formatter subsystem (26 builtins, edit/write/patch formatting),
   goal state machine, worktree/workspace subsystem, identity
-  (OIDC + command) sign-in.
+  (OIDC + command) sign-in, v1 session migration projection,
+  catalog dateCosts/CompiledSnapshot.
 - Providers: OpenAI Chat/Responses, Anthropic Messages, Gemini,
   Bedrock Converse + Vertex, plus 22 core provider plugins and
   Meta/Cohere/Mistral/ZAI/Venice/Alibaba/Google Interactions/xAI
@@ -47,22 +51,37 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
 - Tools: read/glob/grep/edit/write/patch/shell, webfetch (full
   html-markdown port)/websearch, subagent/question/todowrite,
   skill, image resize normalization, codemode `execute` (JS host,
-  search, repl persistence, jobs, agents) registered in the tool
+  BM25 field-weighted search, tool-schema JSON→TS signatures, repl
+  persistence, async jobs, agents handler) registered in the tool
   loop; multi-step runner shared by run/TUI/ACP.
 - Server: 217 protocol routes with handlers (incl. pair/connect,
-  machine, location-scoped lists seeded with real data), SSE event
-  stream, service lifecycle. MCP stdio + remote HTTP/OAuth. Plugin
-  hooks, JS plugin host (promise + Effect forms, reverse RPC,
-  generation activation/restart, transform editors). ACP stdio
-  JSON-RPC.
+  machine link WebSocket + Noise XX handshake + protocol-4 mux-v1
+  channels/credits/bulk + driver processes, session deep handlers
+  fork/move/compact/revert/form/inbox with SQLite persistence,
+  pty/persistent-pty/shell registries with websocket connect,
+  generate/voice/space routes with real ops, location-scoped lists
+  seeded with real data), SSE event stream, service lifecycle.
+  Space rows and machine registry/invitations persist in SQLite.
+  MCP stdio + remote HTTP/OAuth incl. prompts/resources/
+  elicitation and prompt/markdown commands. Plugin hooks, JS
+  plugin host (promise + Effect forms with Layer/Context/Schedule/
+  Stream/interrupt, reverse RPC with schema validation, generation
+  activation/restart, transform editors + State group/batch/notify,
+  exports-map resolution). ACP stdio JSON-RPC.
 - TUI: notty backend, shell layout, message/markdown/diff, 39 slash
   commands incl. singular aliases (`/model` `/agent` `/session`
-  `/theme` `/q` `/quit` `/connect`), dialogs (help/settings/status/
-  debug/usage/mcp/variant/skill/rename) with side effects wired,
-  sidebar/tabs/composer, input editing, 35 builtin themes, live
-  turn. Mini: live turn, streaming scrollback, queue, blockers.
+  `/theme` `/q` `/quit` `/connect`), all dialogs (help/settings/
+  status/debug/usage/mcp/variant/skill/rename plus open/workspaces/
+  highlights/pair/update/experiments/stash/image-preview/
+  shell-output/error-details) with side effects and data feeding
+  wired, toast queue, fuzzysort scoring, grapheme/terminal width,
+  localeCompare, sidebar/tabs/composer, input editing, 35 builtin
+  themes, live turn. Mini: live turn, streaming scrollback, queue,
+  blockers.
 - Original unit tests ported in part (session/permission/ai-core/
-  tool/tui/provider/server/config groups).
+  tool/tui/provider/server/config groups, plus ai cache-policy/
+  media-input/image-sizing/auth/error-partial and core mime/
+  oauth-page/flag/model/media-limit).
 - Release packaging aligned with the original installer shape
   (see `docs/RELEASE.md`). Bench vs original: `docs/BENCH.md`.
 
@@ -134,3 +153,18 @@ reported; then the next batch opens automatically.
 - [x] Wiring batch: codemode executor, goal/identity/refresh/
   worktree wiring, TUI dialog side effects, server list real data,
   plugin transform editors
+- [x] Audit batch 2: full-surface gap audit + stub zero (credential
+  chains AWS/Google ADC, heap-dump, acp login, session import URL),
+  TUI per-screen dialogs + toast, formatter, MCP prompts/resources/
+  elicitation, PowerShell analysis, session deep handlers, v1
+  migration + dateCosts, docs refresh + bench round 4
+- [x] Gap batch 3: cli wiring summary (formatter/identity/goal/seed/
+  plugin/worktree/v1), TUI data feeding, plugin exports-map +
+  registry, cohere embed + generate/voice/space routes,
+  fuzzysort/grapheme/localeCompare, session full model + deep
+  persistence, machine link Noise, pty socket
+- [x] Gap batch 4: ai/core unit-test ports, codemode BM25 +
+  signatures + async jobs, Effect Layer/Context/Schedule/Stream/
+  interrupt + RPC schema validation, generate/voice real ops,
+  space/machine SQLite persistence, machine mux-v1 + driver,
+  cleanup (invented REPL deleted, YAML/WHATWG URL/legacy config)
