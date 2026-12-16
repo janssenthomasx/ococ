@@ -866,6 +866,9 @@ let execute_shell context call input =
                       output = Some structured;
                     })))
 
+(* codemode execute dispatch hook, registered by Codemode_exec *)
+let execute_hook : (context -> call -> settled) option ref = ref None
+
 (* ---------- one call ---------- *)
 
 let execute_call context call =
@@ -885,6 +888,12 @@ let execute_call context call =
       | "write" -> execute_write context call call.input
       | "patch" -> execute_patch context call call.input
       | "shell" -> execute_shell context call call.input
+      | "execute" -> (
+          match !execute_hook with
+          | Some hook -> hook context call
+          | None ->
+              failed call "tool.execution"
+                "No tool named \"execute\" is currently available. Please use a tool from the available tool list.")
       | name ->
           failed call "tool.execution"
             (Printf.sprintf
