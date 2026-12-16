@@ -1051,6 +1051,221 @@ let run_command args =
 
 (* --- mini / root TUI --- *)
 
+(* Mini terminal loop over Mini_live: split-footer repaint exactly
+   as Mini.run (append-only settled scrollback, live entries +
+   blocker/prompt footer repainted in place, no alternate screen),
+   but submits run a real turn through Mini_live.run with
+   transport_of_runner (Runner_routing: catalog/auth resolution,
+   companion headers, package protocol routing, streaming).
+   Enter is intercepted before Mini_live.step_key because step_key
+   already begins the prompt; Mini_live.run owns submit -> queue ->
+   stream -> settle -> promote, repainting via on_frame. *)
+let mini_live_terminal ctx ~options session =
+  match Mini.validate_options options with
+  | Error message -> Mini.fail message
+  | Ok () ->
+      if not (Unix.isatty Unix.stdout) then
+        Mini.fail "opencode mini requires a TTY stdout"
+      else
+        let piped =
+          if Unix.isatty Unix.stdin then None
+          else Some (Mini.read_all_stdin ())
+        in
+        let initial = Mini.merge_input piped options.Mini.prompt in
+        let input_fd, close_input =
+          if Unix.isatty Unix.stdin then (Unix.stdin, fun () -> ())
+          else
+            try
+              let fd = Unix.openfile "/dev/tty" [ Unix.O_RDONLY ] 0 in
+              (fd, fun () -> Unix.close fd)
+            with Unix.Unix_error _ -> (Unix.stdin, fun () -> ())
+        in
+        if (not (Unix.isatty Unix.stdin)) && input_fd = Unix.stdin then
+          Mini.fail "opencode mini requires a controlling terminal for input"
+        else begin
+          let options =
+            if options.Mini.directory = "" then
+              { options with Mini.directory = Sys.getcwd () }
+            else options
+          in
+          (* No --model: footer/request model is the resolved
+             default (configured -> recent -> free), as root TUI. *)
+          let options =
+            match options.Mini.model with
+            | Some _ -> options
+            | None -> (
+                match default_model_ref ctx with
+                | Some ref ->
+                    {
+                      options with
+                      Mini.model =
+                        Some
+                          (ref.Message.providerID ^ "/" ^ ref.Message.id
+                          ^
+                          match ref.Message.variant with
+                          | Some variant -> "#" ^ variant
+                          | None -> "");
+                    }
+                | None -> options)
+          in
+          let config = runner_config ctx in
+          let transport (request : Mini_live.request) emit ask =
+            let agent = agent_info ctx request.agent in
+            Mini_live.transport_of_runner ~config ~agent
+              ~system:
+                (Agent.system_parts ~default_prompt:"" agent
+                   ~initial_instructions:[])
+              session request emit ask
+          in
+          let state = ref (Mini_live.create ~options session) in
+          let printed = ref 0 in
+          let frame_height = ref 0 in
+          let drop n list =
+            List.filteri (fun i _ -> i >= n) list
+          in
+          let paint () =
+            let width, height = Mini.terminal_size () in
+            let settled =
+              Mini.scrollback_lines ~width (!state).Mini_live.mini
+            in
+            if List.length settled < !printed then
+              printed := List.length settled;
+            let fresh = drop !printed settled in
+            let live =
+              List.concat_map
+                (Mini.entry_lines ~width ~mono:options.Mini.mono)
+                (Mini_live.live_entries !state)
+            in
+            let frame =
+              live @ Mini_live.footer_lines ~width ~height !state
+            in
+            if !frame_height > 0 then
+              Printf.printf "\027[%dA" !frame_height;
+            List.iter
+              (fun line -> print_string ("\r\027[2K" ^ line ^ "\r\n"))
+              (fresh @ frame);
+            let extra =
+              !frame_height - (List.length fresh + List.length frame)
+            in
+            if extra > 0 then begin
+              for _ = 1 to extra do
+                print_string "\r\027[2K\r\n"
+              done;
+              Printf.printf "\027[%dA" extra
+            end;
+            printed := List.length settled;
+            frame_height := List.length frame;
+            flush stdout
+          in
+          let run_text text =
+            let next, action =
+              Mini_live.run ~on_frame:(fun s ->
+                  state := s;
+                  paint ())
+                !state transport text
+            in
+            state := next;
+            paint ();
+            action
+          in
+          let cycle_agent () =
+            let ids =
+              Agent.list ctx.agents
+              |> List.filter (fun (agent : Agent.info) -> not agent.hidden)
+              |> List.map (fun (agent : Agent.info) -> agent.id)
+            in
+            match ids with
+            | [] -> ()
+            | _ ->
+                let current = (!state).Mini_live.mini.Mini.agent in
+                let rec next = function
+                  | a :: b :: _ when a = current -> b
+                  | _ :: rest -> next rest
+                  | [] -> List.hd ids
+                in
+                state :=
+                  {
+                    !state with
+                    Mini_live.mini =
+                      { (!state).Mini_live.mini with Mini.agent = next ids };
+                  }
+          in
+          let original = Unix.tcgetattr input_fd in
+          let raw =
+            {
+              original with
+              Unix.c_icanon = false;
+              c_echo = false;
+              c_isig = false;
+              c_ixon = false;
+              c_icrnl = false;
+              c_vmin = 1;
+              c_vtime = 0;
+            }
+          in
+          Unix.tcsetattr input_fd Unix.TCSANOW raw;
+          let restore () =
+            Unix.tcsetattr input_fd Unix.TCSANOW original;
+            close_input ()
+          in
+          let exit_now = ref false in
+          (try
+             paint ();
+             (match initial with
+              | Some text when String.trim text <> "" ->
+                  if run_text text = Mini_live.Exit then exit_now := true
+              | _ -> ());
+             while not !exit_now do
+               let key = Mini.read_key input_fd in
+               let mini = (!state).Mini_live.mini in
+               if
+                 key = Mini.Enter
+                 && (not (Mini_live.awaiting_blocker !state))
+                 && mini.Mini.mode = Mini.Normal
+                 && String.trim mini.Mini.input <> ""
+               then begin
+                 let text = mini.Mini.input in
+                 state :=
+                   {
+                     !state with
+                     Mini_live.mini =
+                       { mini with Mini.input = ""; cursor = 0 };
+                   };
+                 if run_text text = Mini_live.Exit then exit_now := true
+               end
+               else begin
+                 let next, action = Mini_live.step_key !state key in
+                 state := next;
+                 (match action with
+                  | Mini_live.Exit -> exit_now := true
+                  | Mini_live.Clear_screen ->
+                      print_string "\027[H\027[2J";
+                      printed := 0;
+                      frame_height := 0
+                  | Mini_live.Agent_cycle -> cycle_agent ()
+                  | Mini_live.New_session ->
+                      printed := 0;
+                      frame_height := 0;
+                      print_string "\027[H\027[2J"
+                  | _ -> ());
+                 if not !exit_now then paint ()
+               end
+             done
+           with e ->
+             restore ();
+             raise e);
+          restore ();
+          if
+            (not (!state).Mini_live.mini.Mini.first)
+            && options.Mini.splash_show
+          then begin
+            let width, _ = Mini.terminal_size () in
+            List.iter print_endline
+              (Mini.exit_splash_lines ~width (!state).Mini_live.mini)
+          end;
+          0
+        end
+
 let mini_command args =
   if has_help args then begin
     print_string mini_help;
@@ -1128,7 +1343,7 @@ let mini_command args =
                    version;
                  }
                in
-               let code = Mini.run ~options session in
+               let code = mini_live_terminal ctx ~options session in
                persist_session ctx session;
                close_context ctx;
                code)

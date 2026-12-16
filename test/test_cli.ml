@@ -45,6 +45,14 @@ let () =
   assert (Cli.run [| "opencode"; "--version"; "extra" |] = 0);
   assert (Cli.run [| "opencode"; "run"; "--help" |] = 0);
   assert (Cli.run [| "opencode"; "mini"; "--help" |] = 0);
+  (* mini is wired to Mini_live + transport_of_runner; without a
+     TTY stdout it refuses before any turn, and option validation
+     keeps the original messages/exit code. *)
+  assert (Cli.run [| "opencode"; "mini" |] = 1);
+  assert (Cli.run [| "opencode"; "mini"; "--fork" |] = 1);
+  assert (Cli.run [| "opencode"; "mini"; "--model"; "badformat" |] = 1);
+  assert (Cli.run [| "opencode"; "mini"; "--replay-limit"; "0" |] = 1);
+  assert (Cli.run [| "opencode"; "mini"; "--badflag" |] = 1);
   assert (Cli.run [| "opencode"; "auth"; "--help" |] = 0);
   assert (Cli.run [| "opencode"; "auth"; "list"; "--help" |] = 0);
   assert (Cli.run [| "opencode"; "models"; "--help" |] = 0);
