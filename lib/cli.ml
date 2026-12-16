@@ -5832,6 +5832,182 @@ let uninstall_command args =
                  0
              | errors -> clack_fail (String.concat "\n" errors))
 
+(* Streaming variant of http_request for `api`: writes each chunk to
+   stdout as it arrives (handlers/api.ts writeBody), so streaming
+   responses such as /api/event show up before they end; stops when
+   stdout closes. Returns (status, status_text) or None when the
+   server cannot be reached. No overall timeout, like fetch. *)
+let http_stream ~method_ ~url ~headers ~body =
+  let header_args =
+    List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
+  in
+  let header_args =
+    match body with
+    | Some body ->
+        header_args
+        @ [ "-H"; "content-length: " ^ string_of_int (String.length body);
+            "-H"; "expect:" ]
+    | None -> header_args
+  in
+  let argv =
+    [ "curl"; "-sS"; "-i"; "-N"; "-X"; method_ ] @ header_args
+    @ (match body with Some _ -> [ "--data-binary"; "@-" ] | None -> [])
+    @ [ url ]
+  in
+  try
+    let stdin_r, stdin_w = Unix.pipe () in
+    let stdout_r, stdout_w = Unix.pipe () in
+    let stderr_r, stderr_w = Unix.pipe () in
+    List.iter Unix.set_close_on_exec [ stdin_w; stdout_r; stderr_r ];
+    let pid =
+      Unix.create_process "curl" (Array.of_list argv) stdin_r stdout_w stderr_w
+    in
+    Unix.close stdin_r;
+    Unix.close stdout_w;
+    Unix.close stderr_w;
+    (match body with
+     | Some body ->
+         let oc = Unix.out_channel_of_descr stdin_w in
+         output_string oc body;
+         close_out oc
+     | None -> Unix.close stdin_w);
+    let chunk = Bytes.create 16384 in
+    let pending = Buffer.create 4096 in
+    let status = ref None in
+    let last = ref None in
+    let output_closed = ref false in
+    let write_out text =
+      if text <> "" && not !output_closed then
+        try
+          let rec write_all offset =
+            if offset < String.length text then
+              let written =
+                Unix.write_substring Unix.stdout text offset
+                  (String.length text - offset)
+              in
+              write_all (offset + written)
+          in
+          write_all 0;
+          last := Some text.[String.length text - 1]
+        with Unix.Unix_error (Unix.EPIPE, _, _) ->
+          output_closed := true;
+          (try Unix.kill pid Sys.sigterm with _ -> ())
+    in
+    (* Consume header blocks (skipping proxy CONNECT and 1xx) from
+       [pending]; once the final block is consumed, flush the rest. *)
+    let rec consume_headers () =
+      let raw = Buffer.contents pending in
+      let header_end =
+        let rec find i =
+          if i + 4 <= String.length raw && String.sub raw i 4 = "\r\n\r\n"
+          then Some (i + 4)
+          else if i + 2 <= String.length raw && String.sub raw i 2 = "\n\n"
+          then Some (i + 2)
+          else if i < String.length raw then find (i + 1)
+          else None
+        in
+        find 0
+      in
+      match header_end with
+      | None -> ()
+      | Some start -> (
+          let line =
+            match String.index_opt raw '\n' with
+            | Some line_end -> String.trim (String.sub raw 0 line_end)
+            | None -> String.trim raw
+          in
+          match String.split_on_char ' ' line with
+          | _version :: code :: rest -> (
+              match int_of_string_opt code with
+              | Some code ->
+                  Buffer.clear pending;
+                  Buffer.add_string pending
+                    (String.sub raw start (String.length raw - start));
+                  if
+                    (code >= 100 && code < 200)
+                    || contains_sub line "Connection established"
+                  then consume_headers ()
+                  else begin
+                    status := Some (code, String.concat " " rest);
+                    write_out (Buffer.contents pending);
+                    Buffer.clear pending
+                  end
+              | None -> ())
+          | _ -> ())
+    in
+    let rec loop () =
+      match Unix.read stdout_r chunk 0 (Bytes.length chunk) with
+      | 0 -> ()
+      | n ->
+          if !status = None then begin
+            Buffer.add_subbytes pending chunk 0 n;
+            consume_headers ()
+          end
+          else write_out (Bytes.sub_string chunk 0 n);
+          if not !output_closed then loop ()
+      | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop ()
+    in
+    Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+    loop ();
+    Unix.close stdout_r;
+    Unix.close stderr_r;
+    let _, process_status = Unix.waitpid [] pid in
+    match (!status, process_status) with
+    | Some (code, text), _ ->
+        (match !last with
+         | Some last when last <> '\n' && not !output_closed ->
+             write_out "\n"
+         | _ -> ());
+        Some (code, text)
+    | None, _ -> None
+  with Unix.Unix_error _ -> None
+
+let url_hostname url =
+  match Service.parse_http_url url with
+  | Some (host, _, _) -> Some host
+  | None -> None
+
+(* services/service-urls.ts isLoopback *)
+let is_loopback hostname =
+  let normalized =
+    if String.length hostname > 0
+       && hostname.[String.length hostname - 1] = '.'
+    then String.sub hostname 0 (String.length hostname - 1)
+    else hostname
+  in
+  normalized = "localhost"
+  || (String.length normalized > 10
+      && String.sub normalized (String.length normalized - 10) 10
+         = ".localhost")
+  || normalized = "::1" || normalized = "[::1]"
+  || (String.length normalized > 4
+      && String.sub normalized 0 4 = "127."
+      && String.for_all
+           (fun c -> (c >= '0' && c <= '9') || c = '.')
+           normalized)
+
+(* services/remote-tunnel.ts hostname: the OpenTunnel identity is
+   persisted under the XDG data directory once the certificate is
+   ready, so this is None until then. *)
+let tunnel_hostname paths route =
+  let file =
+    Filename.concat
+      (Filename.concat
+         (Filename.concat (Filename.dirname paths.Global_paths.data)
+            "opentunnel")
+         "default")
+      "tunnel.json"
+  in
+  match read_file_opt file with
+  | None -> None
+  | Some contents -> (
+      match Json.parse contents with
+      | Ok json -> (
+          match Json.find "hostname" json with
+          | Some (Json.String hostname) -> Some (route ^ "." ^ hostname)
+          | _ -> None)
+      | Error _ -> None)
+
 let api_methods =
   [ "delete"; "get"; "head"; "options"; "patch"; "post"; "put" ]
 
@@ -6026,20 +6202,14 @@ let api_command args =
                           else !headers
                         in
                         (match
-                           http_request ~method_
+                           http_stream ~method_
                              ~url:(endpoint.Service.url ^ path) ~headers ~body
                          with
                          | None ->
                              Printf.eprintf "Error: Could not reach server at %s\n%!"
                                endpoint.Service.url;
                              1
-                         | Some (status, status_text, body) ->
-                             print_string body;
-                             if
-                               body <> ""
-                               && body.[String.length body - 1] <> '\n'
-                             then print_newline ();
-                             flush stdout;
+                         | Some (status, status_text) ->
                              if status < 200 || status >= 300 then begin
                                Printf.eprintf "HTTP %d %s\n%!" status
                                  status_text;
@@ -6150,45 +6320,78 @@ let pair_command args =
                   Printf.eprintf "Error: %s\n%!" message;
                   1
               | Ok endpoint -> (
+                  (* pairingURLs / remoteURL (handlers/pair.ts): remote
+                     waits up to 3 minutes, retrying every second, for
+                     the tunnel URL whose hostname matches the route. *)
+                  let server_info_urls () =
+                    match
+                      http_request ~method_:"GET"
+                        ~url:(endpoint.Service.url ^ "/api/info")
+                        ~headers:(endpoint_headers endpoint) ~body:None
+                    with
+                    | Some (status, _, body)
+                      when status >= 200 && status < 300 -> (
+                        match Json.parse body with
+                        | Ok json -> (
+                            match Json.find "urls" json with
+                            | Some (Json.Array items) ->
+                                List.filter_map
+                                  (function
+                                    | Json.String url -> Some url | _ -> None)
+                                  items
+                            | _ -> [])
+                        | Error _ -> [])
+                    | _ -> []
+                  in
                   let urls =
-                    match url with
-                    | Some url -> Ok [ url ]
-                    | None -> (
-                        match
-                          http_request ~method_:"GET"
-                            ~url:(endpoint.Service.url ^ "/api/info")
-                            ~headers:(endpoint_headers endpoint) ~body:None
-                        with
-                        | Some (status, _, body)
-                          when status >= 200 && status < 300 -> (
-                            match Json.parse body with
-                            | Ok json -> (
-                                match Json.find "urls" json with
-                                | Some (Json.Array items) ->
-                                    Ok
-                                      (List.filter_map
-                                         (function
-                                           | Json.String url -> Some url
-                                           | _ -> None)
-                                         items)
-                                | _ -> Ok [ endpoint.Service.url ])
-                            | Error _ -> Ok [ endpoint.Service.url ])
-                        | _ -> Ok [ endpoint.Service.url ])
+                    if remote then
+                      let deadline = Unix.gettimeofday () +. 180.0 in
+                      let rec wait () =
+                        let route =
+                          match Service.read_config paths () with
+                          | Ok config -> config.Service.remote_route
+                          | Error _ -> None
+                        in
+                        let hostname =
+                          match route with
+                          | Some route -> tunnel_hostname paths route
+                          | None -> None
+                        in
+                        let found =
+                          List.find_opt
+                            (fun candidate ->
+                              hostname <> None
+                              && url_hostname candidate = hostname)
+                            (server_info_urls ())
+                        in
+                        match found with
+                        | Some url -> Ok [ url ]
+                        | None ->
+                            if Unix.gettimeofday () >= deadline then
+                              Error
+                                "Timed out waiting for the remote tunnel; \
+                                 run `opencode pair --remote` again to \
+                                 retry.\nBehind an HTTP proxy, give the \
+                                 background service its address with \
+                                 `opencode service set env HTTPS_PROXY \
+                                 <url>` (and `NO_PROXY` for hosts to reach \
+                                 directly)."
+                            else begin
+                              Unix.sleepf 1.0;
+                              wait ()
+                            end
+                      in
+                      wait ()
+                    else
+                      match url with
+                      | Some url -> Ok [ url ]
+                      | None -> Ok (server_info_urls ())
                   in
                   match urls with
                   | Error message ->
                       Printf.eprintf "Error: %s\n%!" message;
                       1
                   | Ok urls -> (
-                      let urls =
-                        if remote then
-                          List.filter
-                            (fun candidate ->
-                              not (contains_sub candidate "127.0.0.1")
-                              && not (contains_sub candidate "localhost"))
-                            urls
-                        else urls
-                      in
                       match
                         http_request ~method_:"POST"
                           ~url:(endpoint.Service.url ^ "/api/pair")
@@ -6237,6 +6440,40 @@ let pair_command args =
                                          (fun link ->
                                            print_endline ("  " ^ link))
                                          links);
+                                  (* Loopback URLs are useless to the
+                                     scanning device, so the QR code only
+                                     carries reachable addresses. *)
+                                  let remote_urls =
+                                    List.filter
+                                      (fun candidate ->
+                                        match url_hostname candidate with
+                                        | Some hostname ->
+                                            not (is_loopback hostname)
+                                        | None -> false)
+                                      urls
+                                  in
+                                  (match remote_urls with
+                                   | [] -> ()
+                                   | _ ->
+                                       let payload =
+                                         Json.to_string
+                                           (Json.Object
+                                              [
+                                                ("code", Json.String code);
+                                                ( "urls",
+                                                  Json.Array
+                                                    (List.map
+                                                       (fun url ->
+                                                         Json.String url)
+                                                       remote_urls) );
+                                              ])
+                                       in
+                                       print_newline ();
+                                       String.split_on_char '\n'
+                                         (Qr.render_unicode_compact ~border:2
+                                            payload)
+                                       |> List.iter (fun line ->
+                                              print_endline ("  " ^ line)));
                                   print_newline ();
                                   flush stdout;
                                   if remote || url <> None then 0
