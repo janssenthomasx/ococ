@@ -528,6 +528,144 @@ let ops env : CE.agents_ops =
     start_worker = start_worker env;
   }
 
+(* agent() as a durable call (agents.ts Host.durableFn): start
+   creates the child session and returns its AgentData
+   ({childSessionID}); wait reconnects to that child for the result
+   (again after a resume, without re-adding the framed prompt);
+   cancel only runs when the run is aborted for real. *)
+let agent_durable env : CE.agent_durable =
+  let diagnostic_of (error : CE.call_error) =
+    CE.diagnostic "ToolFailure" error.message
+  in
+  let parse args =
+    match CE.agent_input_of_args args with
+    | Ok input -> Ok input
+    | Error message -> Error (CE.diagnostic "ToolFailure" message)
+  in
+  let result_of child (input : CE.agent_input) =
+    match assistant_error child with
+    | Some error -> Some (Error error)
+    | None -> (
+        match input.output with
+        | None ->
+            let text =
+              match last_assistant child with
+              | Some message -> Message.text_of message
+              | None -> ""
+            in
+            if text = "" then None else Some (Ok (Message.String text))
+        | Some output -> (
+            match recorded_output child output with
+            | Some value -> Some (Ok value)
+            | None -> None))
+  in
+  {
+    agent_start =
+      (fun args ->
+        match parse args with
+        | Error _ as error -> error
+        | Ok input -> (
+            match prepare env ~agent:input.agent ~model:input.model with
+            | Error error -> Error (diagnostic_of error)
+            | Ok (parent, info, model) -> (
+                match
+                  create_child env parent info model
+                    ~title:
+                      (Option.value input.label
+                         ~default:(title_of input.prompt))
+                    ~kind:"agent" ?output:input.output ()
+                with
+                | Error error -> Error (diagnostic_of error)
+                | Ok child ->
+                    Ok
+                      (Message.Object
+                         [ ("childSessionID", Message.String child.id) ]))));
+    agent_wait =
+      (fun data args ->
+        match parse args with
+        | Error _ as error -> error
+        | Ok input -> (
+            let child_id =
+              match data with
+              | Message.Object fields -> (
+                  match List.assoc_opt "childSessionID" fields with
+                  | Some (Message.String id) -> Some id
+                  | _ -> None)
+              | _ -> None
+            in
+            match
+              Option.bind child_id (Session_store.get env.store)
+            with
+            | None ->
+                Error
+                  (CE.diagnostic "ToolFailure"
+                     ("Session not found: "
+                     ^ Option.value child_id ~default:""))
+            | Some child ->
+                let framed = frame input.prompt (input.output <> None) in
+                let already_prompted =
+                  Session.history child
+                  |> List.exists (fun message ->
+                         Message.text_of message = framed)
+                in
+                let rec attempt remaining =
+                  let result =
+                    if already_prompted then
+                      match result_of child input with
+                      | Some result -> result
+                      | None ->
+                          (* Resume the child's turn without re-adding
+                             the framed prompt. *)
+                          (match env.run_turn child with
+                          | Error error -> Error error
+                          | Ok () -> (
+                              env.persist child;
+                              match result_of child input with
+                              | Some result -> result
+                              | None -> (
+                                  match input.output with
+                                  | Some _output ->
+                                      ignore
+                                        (Session.add_message child
+                                           (Message.user reminder_prompt));
+                                      (match env.run_turn child with
+                                      | Error error -> Error error
+                                      | Ok () -> (
+                                          env.persist child;
+                                          match result_of child input with
+                                          | Some result -> result
+                                          | None ->
+                                              Error (schema_miss child)))
+                                  | None -> Ok (Message.String ""))))
+                    else
+                      drain env child ~text:framed ~output:input.output
+                  in
+                  match result with
+                  | Ok _ ->
+                      close_child env child ~kind:"agent";
+                      result
+                  | Error error when error.limit ->
+                      close_child env child ~kind:"agent";
+                      result
+                  | Error _ when remaining > 0 -> attempt (remaining - 1)
+                  | Error _ -> result
+                in
+                (match attempt input.retries with
+                | Ok value -> Ok value
+                | Error error -> Error (diagnostic_of error))));
+    agent_cancel =
+      (fun data ->
+        match data with
+        | Message.Object fields -> (
+            match List.assoc_opt "childSessionID" fields with
+            | Some (Message.String id) -> (
+                match Session_store.get env.store id with
+                | Some child -> close_child env child ~kind:"agent"
+                | None -> env.stop id)
+            | _ -> ())
+        | _ -> ());
+  }
+
 let handler env = CE.agents_handler_of_ops (ops env)
 
 (* ---------- job notice delivery (codemode/job.ts deliver) ---------- *)

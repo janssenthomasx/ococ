@@ -21,10 +21,12 @@
    through wait(data); limits and active time carry across resumes.
    Remaining confinement gaps: replay re-executes the program (a
    non-deterministic program can diverge; Math.random is seeded per
-   run), host functions inside results are lost (LostNative has no
-   equivalent), session unload/trim blob store and snapshot hooks
-   are not implemented, and cli has not wired program suspend or
-   durable shell phases into the execute tool yet. *)
+   run), so a host function inside a journaled result is recreated
+   by replay instead of becoming LostNative (functions saved in
+   repl bindings do become LostNative placeholders, and per-function
+   snapshot hooks encode/decode journaled extension results), and
+   cli has not wired program suspend, durable shell/agent phases or
+   hooks into the execute tool yet. *)
 
 (* ---------- diagnostics / result (codemode.ts Result) ---------- *)
 
@@ -138,6 +140,74 @@ type handler = {
      the handler sets another kind *)
   call_tool : string -> Message.json -> (Message.json, diagnostic) result;
   agents : agents_handler option;
+}
+
+(* ---------- call hooks (tool-runtime.ts Hooks) ----------
+
+   Hooks surround every call the program makes into the host.
+   [before] fires once per logical call: its key is recorded in the
+   saved state only once [before] succeeds, so an idempotent call
+   rerun on resume does not fire it twice, and a failing [before]
+   denies the call (the host function is never called, [after] does
+   not fire). [after] fires once with how the call ended, including
+   interrupted; a suspend detaching an idempotent or durable call
+   does not fire it, the resumed call settles it instead. *)
+type call_result =
+  | Success_result of Message.json
+  | Failure_result of diagnostic
+  | Interrupted_result
+
+type tool_invocation = { name : string; input : Message.json; key : string }
+
+type extension_invocation = {
+  extension : string;
+  name : string;
+  args : Message.json list;
+  key : string;
+}
+
+type hooks = {
+  tool_before : (tool_invocation -> (unit, string) result) option;
+  tool_after : (tool_invocation -> call_result -> unit) option;
+  extension_before : (extension_invocation -> (unit, string) result) option;
+  extension_after : (extension_invocation -> call_result -> unit) option;
+}
+
+let no_hooks =
+  {
+    tool_before = None;
+    tool_after = None;
+    extension_before = None;
+    extension_after = None;
+  }
+
+(* Per-function snapshot hooks (Host.fn snapshot): [encode] receives
+   a value the extension global returned and gives plain data saved
+   with the suspended state; on resume [decode] receives that data
+   once per value and returns the restored value. A suspend fails
+   (and the run continues) when encode throws or gives non-plain
+   data; a state holding a hooked value resumes only in a runtime
+   whose globals of the same names also have snapshot hooks. *)
+type snapshot_encode_error =
+  | Encode_threw of string
+  | Encode_non_plain of string (* "undefined" / "a Date" / "a function" *)
+
+type snapshot_hook = {
+  encode : Message.json -> (Message.json, snapshot_encode_error) result;
+  decode : Message.json -> (Message.json, string) result;
+}
+
+(* agent() as a durable call (agents.ts Host.durableFn): [start]
+   creates the child session and returns its AgentData JSON
+   ({childSessionID}), [wait] reconnects to it for the result
+   (again after a resume), [cancel] only runs when the run is
+   aborted for real, never when it is suspended. *)
+type agent_durable = {
+  agent_start :
+    Message.json list -> (Message.json, diagnostic) result;
+  agent_wait :
+    Message.json -> Message.json list -> (Message.json, diagnostic) result;
+  agent_cancel : Message.json -> unit;
 }
 (* ---------- suspend / resume (codemode.ts Program) ----------
 
@@ -987,6 +1057,27 @@ let parse_prompt name args valid =
         (Printf.sprintf "%s(prompt, options?) needs a non-empty prompt string."
            name)
 
+(* agent() argument parsing, shared by the plain handler and the
+   durable phases (agents.ts parseAgent runs in start and wait). *)
+let agent_input_of_args args =
+  match
+    parse_prompt "agent" args [ "agent"; "model"; "label"; "schema"; "retries" ]
+  with
+  | Error message -> Error message
+  | Ok (prompt, fields) -> (
+      match option_output "agent" fields with
+      | Error message -> Error message
+      | Ok output ->
+          Ok
+            {
+              prompt;
+              agent = option_string fields "agent";
+              model = option_string fields "model";
+              label = option_string fields "label";
+              output;
+              retries = option_retries fields;
+            })
+
 let agents_handler_of_ops ops =
   let stopped = ref None in
   let workers = Hashtbl.create 8 in
@@ -1177,6 +1268,11 @@ let rec message_of_json = function
 let host_script =
   {host|const vm = require("node:vm");
 const fs = require("node:fs");
+const crypto = require("node:crypto");
+/* REPL blob store (repl.ts makeStore): cold bindings unload to
+   SHA-256-addressed blobs and fault back in on first read. */
+const blobStore = new Map();
+const sha256 = (text) => crypto.createHash("sha256").update(text, "utf8").digest("hex");
 const pathMod = require("node:path");
 let nextReverse = 1;
 const pending = new Map();
@@ -1553,25 +1649,163 @@ const bootstrapSource = `(function (bridge, optsJson) {
     if (!(name in globalThis) || name !== "Buffer") globalThis[name] = undefined;
   }
   if (!opts.full) globalThis.Bun = undefined;
+  const skipBindings = new Set(["console", "tools", "search", "sessionID", "inputs", "fetch", "agent", "llm", "path", "Bun", "globalThis", "require", "__importModule", "__importNamed", "URL", "URLSearchParams", "Headers", "Response", "TextEncoder", "TextDecoder", "structuredClone", "crypto", "atob", "btoa", "process", "module", "exports", "Buffer", "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "Deno", "global", "__dirname", "__filename", "WebSocket", "XMLHttpRequest", "Worker", "navigator", "location", "document", "window", "alert", "prompt", "confirm"]);
+  /* LostNative: a host function has no data form, so a saved binding
+     holding one restores as a placeholder whose call fails clearly. */
+  const lostNative = (name) => {
+    const fn = function () { throw new TypeError("The function " + name + " came from the host and was lost when the run was suspended; get it again after resuming."); };
+    Object.defineProperty(fn, "name", { value: name });
+    fn.__lostNative = name;
+    return fn;
+  };
+  const syncBridge = (method, params) => {
+    let result, failure;
+    bridge(method, JSON.stringify(params), (errJson, resJson) => {
+      if (errJson) failure = JSON.parse(errJson); else result = JSON.parse(resJson);
+    });
+    if (failure) { const e = new Error(failure.message); e.__kind = failure.kind; throw e; }
+    return result;
+  };
+  const encodeValue = (value, name, seen) => {
+    if (typeof value === "function") return { $lostNative: value.__lostNative || value.name || name };
+    if (value === undefined) return { $undefined: true };
+    if (value === null || typeof value !== "object") return value;
+    if (seen.has(value)) return { $circular: true };
+    seen.add(value);
+    let out;
+    if (value instanceof Date) out = { $date: value.toISOString() };
+    else if (value instanceof Map) out = { $map: [...value.entries()].map((pair) => [encodeValue(pair[0], name, seen), encodeValue(pair[1], name, seen)]) };
+    else if (value instanceof Set) out = { $set: [...value.values()].map((item) => encodeValue(item, name, seen)) };
+    else if (value instanceof Uint8Array) out = { $bytes: b64encode(value) };
+    else if (Array.isArray(value)) out = value.map((item) => encodeValue(item, name, seen));
+    else {
+      out = {};
+      for (const key of Object.keys(value)) {
+        try { out[key] = encodeValue(value[key], key, seen); } catch (e) {}
+      }
+    }
+    seen.delete(value);
+    return out;
+  };
+  const decodeValue = (value) => {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(decodeValue);
+    const keys = Object.keys(value);
+    if (keys.length === 1 && keys[0] === "$lostNative") return lostNative(String(value.$lostNative));
+    if (keys.length === 1 && keys[0] === "$undefined") return undefined;
+    if (keys.length === 1 && keys[0] === "$date") return new Date(value.$date);
+    if (keys.length === 1 && keys[0] === "$map") return new Map(value.$map.map((pair) => [decodeValue(pair[0]), decodeValue(pair[1])]));
+    if (keys.length === 1 && keys[0] === "$set") return new Set(value.$set.map(decodeValue));
+    if (keys.length === 1 && keys[0] === "$bytes") return b64decode(value.$bytes);
+    if (keys.length === 1 && keys[0] === "$circular") return {};
+    if (keys.length === 1 && keys[0] === "$blob") return decodeValue(JSON.parse(syncBridge("blob_get", { hash: value.$blob }).text));
+    const out = {};
+    for (const key of keys) out[key] = decodeValue(value[key]);
+    return out;
+  };
+  let cellIndex = 0;
+  let reloadCount = 0;
+  const bindingMeta = new Map();
+  const unloadedBindings = new Set();
+  const bindingKeys = () => Object.keys(globalThis).filter((key) => !skipBindings.has(key));
+  const installBlobBinding = (key, hash) => {
+    unloadedBindings.add(key);
+    Object.defineProperty(globalThis, key, {
+      configurable: true, enumerable: true,
+      get() {
+        const text = syncBridge("blob_get", { hash }).text;
+        const value = decodeValue(JSON.parse(text));
+        unloadedBindings.delete(key);
+        reloadCount++;
+        bindingMeta.set(key, { cell: cellIndex, text });
+        Object.defineProperty(globalThis, key, { configurable: true, enumerable: true, writable: true, value });
+        return value;
+      },
+      set(value) {
+        unloadedBindings.delete(key);
+        Object.defineProperty(globalThis, key, { configurable: true, enumerable: true, writable: true, value });
+      },
+    });
+  };
   return {
     resetLogs: () => { logs.length = 0; },
     logsJson: () => JSON.stringify(logs),
     setInputs: (json) => { globalThis.inputs = JSON.parse(json); },
+    noteCell: () => {
+      cellIndex++;
+      for (const key of bindingKeys()) {
+        if (unloadedBindings.has(key)) continue;
+        let text;
+        try { text = JSON.stringify(encodeValue(globalThis[key], key, new Set())); } catch (e) { continue; }
+        const meta = bindingMeta.get(key);
+        if (!meta || meta.text !== text) bindingMeta.set(key, { cell: cellIndex, text });
+      }
+    },
     snapshotJson: () => {
-      const skip = new Set(["console", "tools", "search", "sessionID", "inputs", "fetch", "agent", "llm", "path", "Bun", "globalThis", "require", "__importModule", "__importNamed", "URL", "URLSearchParams", "Headers", "Response", "TextEncoder", "TextDecoder", "structuredClone", "crypto", "atob", "btoa", "process", "module", "exports", "Buffer", "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "Deno", "global", "__dirname", "__filename", "WebSocket", "XMLHttpRequest", "Worker", "navigator", "location", "document", "window", "alert", "prompt", "confirm"]);
       const bindings = {};
       const info = [];
-      for (const key of Object.keys(globalThis)) {
-        if (skip.has(key)) continue;
+      for (const key of bindingKeys()) {
+        if (unloadedBindings.has(key)) {
+          const meta = bindingMeta.get(key);
+          const hash = meta && meta.hash;
+          bindings[key] = { $blob: hash };
+          info.push({ name: key, kind: "blob", bytes: meta ? meta.bytes : 0 });
+          continue;
+        }
         const value = globalThis[key];
         const kind = typeof value === "function" ? "function" : Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
         let size = 0;
-        try { const text = JSON.stringify(value); size = text === undefined ? 0 : text.length; if (typeof value !== "function" && text !== undefined) bindings[key] = value; } catch (e) {}
+        try {
+          const encoded = encodeValue(value, key, new Set());
+          const text = JSON.stringify(encoded);
+          size = text === undefined ? 0 : text.length;
+          if (text !== undefined) bindings[key] = encoded;
+        } catch (e) {}
         info.push({ name: key, kind, bytes: size });
       }
       return JSON.stringify({ bindings, info });
     },
-    restoreJson: (json) => { const bindings = JSON.parse(json); for (const key of Object.keys(bindings)) globalThis[key] = bindings[key]; },
+    restoreJson: (json, blobsJson) => {
+      if (blobsJson) syncBridge("blob_load_all", { blobs: JSON.parse(blobsJson) });
+      const bindings = JSON.parse(json);
+      for (const key of Object.keys(bindings)) {
+        const value = bindings[key];
+        if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 1 && typeof value.$blob === "string") {
+          bindingMeta.set(key, { cell: cellIndex, hash: value.$blob, bytes: 0 });
+          installBlobBinding(key, value.$blob);
+        } else {
+          globalThis[key] = decodeValue(value);
+        }
+      }
+    },
+    /* session.trim: unload cold bindings (none changed since the
+       previous cell) big enough to be worth a blob; all unloads
+       every unloadable binding. Reloads fault back in on read. */
+    trimJson: (all) => {
+      const unloaded = [];
+      const skipped = [];
+      for (const key of bindingKeys()) {
+        if (unloadedBindings.has(key)) continue;
+        const value = globalThis[key];
+        let text;
+        try { text = JSON.stringify(encodeValue(value, key, new Set())); } catch (e) { text = undefined; }
+        const bytes = text === undefined ? 0 : text.length;
+        const meta = bindingMeta.get(key);
+        const cold = !meta || meta.cell < cellIndex;
+        if (typeof value === "function" || text === undefined) {
+          if (all) skipped.push({ name: key, bytes });
+          continue;
+        }
+        if (!all && (!cold || bytes < 8192)) continue;
+        const hash = syncBridge("blob_put", { text }).hash;
+        bindingMeta.set(key, { cell: meta ? meta.cell : 0, hash, bytes, text });
+        installBlobBinding(key, hash);
+        unloaded.push({ name: key, bytes });
+      }
+      const result = { unloaded, skipped, reloads: reloadCount };
+      reloadCount = 0;
+      return JSON.stringify(result);
+    },
   };
 })`;
 
@@ -1580,6 +1814,24 @@ function bridgeFor() {
     const params = JSON.parse(paramsJson);
     const done = (result) => cb(null, JSON.stringify(result === undefined ? null : result));
     const fail = (e) => cb(JSON.stringify({ kind: e && e.__kind ? e.__kind : "ExecutionFailure", message: e && e.message ? String(e.message) : String(e), suggestions: e && e.__suggestions ? e.__suggestions : [] }), null);
+    if (method === "blob_put") {
+      const hash = sha256(params.text);
+      if (!blobStore.has(hash)) blobStore.set(hash, params.text);
+      done({ hash });
+      return;
+    }
+    if (method === "blob_get") {
+      const text = blobStore.get(params.hash);
+      if (text === undefined) { fail(Object.assign(new Error("Missing REPL blob " + params.hash + ": a saved variable can't be loaded anymore. Store what you need under a new name instead of reading or redeclaring it."), { __kind: "SnapshotError" })); return; }
+      if (sha256(text) !== params.hash) { fail(Object.assign(new Error("Unreadable REPL blob " + params.hash + ": a saved variable can't be loaded anymore. Store what you need under a new name instead of reading or redeclaring it."), { __kind: "SnapshotError" })); return; }
+      done({ text });
+      return;
+    }
+    if (method === "blob_load_all") {
+      for (const hash of Object.keys(params.blobs || {})) blobStore.set(hash, Buffer.from(params.blobs[hash], "base64").toString("utf8"));
+      done({ ok: true });
+      return;
+    }
     if (method === "path_sync") {
       try {
         const mod = params.flavor === "posix" ? pathMod.posix : params.flavor === "win32" ? pathMod.win32 : pathMod;
@@ -1665,16 +1917,18 @@ async function runEval(params) {
   else { session = makeContext({ sessionID: params.sessionID, inputs: params.inputs, agents: params.agents, full: params.full, seed: params.seed }); if (params.repl) sessions.set(params.sessionID, session); }
   session.api.resetLogs();
   session.api.setInputs(JSON.stringify(params.inputs || {}));
-  if (params.bindings) session.api.restoreJson(JSON.stringify(params.bindings));
+  if (params.bindings) session.api.restoreJson(JSON.stringify(params.bindings), params.blobs ? JSON.stringify(params.blobs) : undefined);
   const wrapped = wrap(params.code);
   if (wrapped.error) return { ok: false, error: diagOf(wrapped.error), logs: JSON.parse(session.api.logsJson()) };
   try {
     const script = new vm.Script("(async () => {\n" + wrapped.src + "\n})()", { filename: "<program>" });
     let value = await script.runInContext(session.ctx);
+    session.api.noteCell();
     if (value === undefined) value = null;
     JSON.stringify(value);
     return { ok: true, value, logs: JSON.parse(session.api.logsJson()) };
   } catch (e) {
+    session.api.noteCell();
     if (e instanceof TypeError && /circular|BigInt/.test(e.message)) return { ok: false, error: { kind: "InvalidDataValue", message: e.message, suggestions: [] }, logs: JSON.parse(session.api.logsJson()) };
     return { ok: false, error: diagOf(e), logs: JSON.parse(session.api.logsJson()) };
   }
@@ -1694,11 +1948,19 @@ async function handle(msg) {
     } else if (msg.method === "snapshot") result = snapshotOf(msg.params.sessionID);
     else if (msg.method === "restore") {
       const session = makeContext({ sessionID: msg.params.sessionID, inputs: {}, agents: msg.params.agents, full: msg.params.full, seed: msg.params.seed });
-      session.api.restoreJson(JSON.stringify(msg.params.bindings || {}));
+      session.api.restoreJson(JSON.stringify(msg.params.bindings || {}), msg.params.blobs ? JSON.stringify(msg.params.blobs) : undefined);
       sessions.set(msg.params.sessionID, session);
       result = { ok: true };
     } else if (msg.method === "bindings") result = { names: Object.keys(snapshotOf(msg.params.sessionID).bindings), info: snapshotOf(msg.params.sessionID).info };
     else if (msg.method === "drop") { sessions.delete(msg.params.sessionID); result = { ok: true }; }
+    else if (msg.method === "trim") {
+      const session = sessions.get(msg.params.sessionID);
+      result = session ? JSON.parse(session.api.trimJson(!!msg.params.all)) : { unloaded: [], skipped: [], reloads: 0 };
+    } else if (msg.method === "blobs") {
+      const blobs = {};
+      for (const [hash, text] of blobStore) blobs[hash] = Buffer.from(text, "utf8").toString("base64");
+      result = { blobs };
+    }
     else result = { ok: false, error: { kind: "ExecutionFailure", message: "unknown method " + msg.method, suggestions: [] } };
     send({ id: msg.id, result });
   } catch (e) { send({ id: msg.id, result: { ok: false, error: diagOf(e), logs: [] } }); }
@@ -1746,6 +2008,9 @@ type journal_entry = {
   durable : bool;
   mutable phase : call_phase;
   mutable cancel_done : bool;
+  (* Hooks fire once per logical call across suspend/resume. *)
+  mutable before_done : bool;
+  mutable after_done : bool;
 }
 
 type run_state = {
@@ -1798,6 +2063,9 @@ type host = {
   kinds : (string, call_kind) Hashtbl.t;
   mutable current_run : run_state option;
   mutable seed : int;
+  mutable hooks : hooks;
+  snapshot_hooks : (string, snapshot_hook) Hashtbl.t;
+  mutable agent_durable : agent_durable option;
 }
 
 (* Tool kinds by path: read and websearch are idempotent in the
@@ -1811,6 +2079,13 @@ let tool_kind host path =
   | None -> default_tool_kind path
 
 let set_tool_kind host path kind = Hashtbl.replace host.kinds path kind
+
+let set_hooks host hooks = host.hooks <- hooks
+
+let set_snapshot_hook host name hook =
+  Hashtbl.replace host.snapshot_hooks name hook
+
+let set_agent_durable host durable = host.agent_durable <- Some durable
 
 let find_in_path name =
   match Sys.getenv_opt "PATH" with
@@ -1898,6 +2173,9 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
       kinds = Hashtbl.create 8;
       current_run = None;
       seed = 1;
+      hooks = no_hooks;
+      snapshot_hooks = Hashtbl.create 4;
+      agent_durable = None;
     }
   in
   (* ready frame *)
@@ -2042,6 +2320,97 @@ let calls_of_run run =
               })
         run.journal)
 
+(* The hook invocation for a journaled call, reconstructed from the
+   entry so a resumed call arrives with the same key. Worker handle
+   methods are functions inside a result and fire no hooks. *)
+let invocation_of entry =
+  let args_of () =
+    match field_of entry.input "args" with
+    | Some (Message.Array items) -> items
+    | _ -> []
+  in
+  match entry.method_name with
+  | "tool" | "search" ->
+      `Tool { name = entry.name; input = entry.input; key = entry.key }
+  | "fetch_begin" ->
+      let init =
+        Message.Object
+          (List.filter_map
+             (fun name ->
+               match field_of entry.input name with
+               | Some Message.Null | None -> None
+               | Some value -> Some (name, value))
+             [ "method"; "headers"; "redirect"; "body" ])
+      in
+      `Extension
+        {
+          extension = "fetch";
+          name = "fetch";
+          args = [ Message.String (string_field entry.input "url"); init ];
+          key = entry.key;
+        }
+  | "agent" ->
+      `Extension
+        { extension = "agents"; name = "agent"; args = args_of (); key = entry.key }
+  | "llm" ->
+      `Extension
+        { extension = "agents"; name = "llm"; args = args_of (); key = entry.key }
+  | "agent_start" ->
+      `Extension
+        {
+          extension = "agents";
+          name = "agent.start";
+          args = args_of ();
+          key = entry.key;
+        }
+  | _ -> `None
+
+(* Fire [before] once per logical call. The key is recorded only
+   once [before] succeeds; a failing [before] denies the call and
+   [after] does not fire for it. *)
+let fire_before host entry =
+  if entry.before_done then Ok ()
+  else
+    let result =
+      match invocation_of entry with
+      | `Tool call -> (
+          match host.hooks.tool_before with
+          | None -> Ok ()
+          | Some before -> (
+              match before call with
+              | Ok () -> Ok ()
+              | Error message -> Error (diagnostic "ToolFailure" message)))
+      | `Extension call -> (
+          match host.hooks.extension_before with
+          | None -> Ok ()
+          | Some before -> (
+              match before call with
+              | Ok () -> Ok ()
+              | Error message ->
+                  Error (diagnostic "ExecutionFailure" message)))
+      | `None -> Ok ()
+    in
+    (match result with
+    | Ok () -> entry.before_done <- true
+    | Error _ -> entry.after_done <- true);
+    result
+
+let fire_after host entry result =
+  if not entry.after_done then (
+    entry.after_done <- true;
+    try
+      match invocation_of entry with
+      | `Tool call -> (
+          match host.hooks.tool_after with
+          | Some after -> after call result
+          | None -> ())
+      | `Extension call -> (
+          match host.hooks.extension_after with
+          | Some after -> after call result
+          | None -> ())
+      | `None -> ()
+    with _ -> ())
+
 (* Settle an entry with its outcome unless the run detached
    (suspended/interrupted) while it ran: a detached idempotent or
    durable call fires no completion and its outcome is discarded. *)
@@ -2056,9 +2425,22 @@ let settle host run entry outcome =
               entry.phase <- Settled outcome;
               false))
   in
-  if not detached then
+  if not detached then (
     record_call host entry
-      (match outcome with Ok _ -> "completed" | Error _ -> "error")
+      (match outcome with Ok _ -> "completed" | Error _ -> "error");
+    (* fetch settles at fetch_end, so its after fires there, not at
+       fetch_begin's pending marker. *)
+    let pending_fetch =
+      entry.method_name = "fetch_begin"
+      && (match outcome with
+         | Ok (Message.Object fields) -> List.mem_assoc "seq" fields
+         | _ -> false)
+    in
+    if not pending_fetch then
+      fire_after host entry
+        (match outcome with
+        | Ok value -> Success_result value
+        | Error d -> Failure_result d))
 
 let execute_call host run entry method_name params =
   let outcome =
@@ -2146,6 +2528,32 @@ let execute_call host run entry method_name params =
           (* The guest performs the HTTP request and settles the
              entry through fetch_end. *)
           Ok (Message.Object [ ("seq", Message.Int entry.seq) ]))
+    | "agent" when host.agent_durable <> None -> (
+        let durable = Option.get host.agent_durable in
+        let args =
+          match field_of params "args" with
+          | Some (Message.Array items) -> items
+          | _ -> []
+        in
+        match durable.agent_start args with
+        | Error d -> Error d
+        | Ok data ->
+            let detached =
+              with_run_lock run (fun () ->
+                  entry.phase <- Durable_started data;
+                  run.detached)
+            in
+            if detached then (
+              let cancel =
+                with_run_lock run (fun () ->
+                    if entry.cancel_done then false
+                    else (
+                      entry.cancel_done <- true;
+                      true))
+              in
+              if cancel then (try durable.agent_cancel data with _ -> ());
+              Error (diagnostic "ExecutionFailure" "interrupted"))
+            else durable.agent_wait data args)
     | ("agent" | "llm" | "agent_start" | "worker") as kind -> (
         match host.handler.agents with
         | None ->
@@ -2208,6 +2616,23 @@ let handle_reverse host run entry method_name params reverse_id =
           with_run_lock run (fun () -> entry.phase)
         in
         match (method_name, saved_phase) with
+        | "agent", Durable_started data -> (
+            (* Resume reconnects through wait(data); start never reruns. *)
+            match host.agent_durable with
+            | Some durable ->
+                let args =
+                  match field_of entry.input "args" with
+                  | Some (Message.Array items) -> items
+                  | _ -> []
+                in
+                let outcome = durable.agent_wait data args in
+                settle host run entry outcome;
+                outcome
+            | None ->
+                Error
+                  (diagnostic "ExecutionFailure"
+                     "cannot resume because that function is no longer a \
+                      durable function"))
         | "tool", Durable_started data -> (
             (* Resume reconnects through wait(data); start never reruns. *)
             match tool_kind host entry.name with
@@ -2226,7 +2651,10 @@ let handle_reverse host run entry method_name params reverse_id =
             let outcome =
               if detached then
                 Error (diagnostic "ExecutionFailure" "interrupted")
-              else execute_call host run entry method_name params
+              else
+                match fire_before host entry with
+                | Error d -> Error d
+                | Ok () -> execute_call host run entry method_name params
             in
             (* fetch_begin for a real HTTP request settles at fetch_end. *)
             let pending_fetch =
@@ -2291,12 +2719,16 @@ let admit host run method_name params =
               method_name;
               input = journal_input method_name params;
               counted;
-              durable = (match kind with Durable _ -> true | Plain | Idempotent -> false);
+              durable =
+                (match kind with Durable _ -> true | Plain | Idempotent -> false)
+                || (method_name = "agent" && host.agent_durable <> None);
               phase =
                 (match kind with
                 | Idempotent -> Running_idempotent
                 | Plain | Durable _ -> Running_blocking);
               cancel_done = false;
+              before_done = false;
+              after_done = false;
             }
           in
           run.journal <- run.journal @ [ entry ];
@@ -2437,10 +2869,28 @@ let cancel_started host run =
   in
   List.iter
     (fun (entry, data) ->
-      match tool_kind host entry.name with
-      | Durable phases -> (try phases.cancel data with _ -> ())
-      | Plain | Idempotent -> ())
-    started
+      if entry.method_name = "agent" then
+        match host.agent_durable with
+        | Some durable -> (try durable.agent_cancel data with _ -> ())
+        | None -> ()
+      else
+        match tool_kind host entry.name with
+        | Durable phases -> (try phases.cancel data with _ -> ())
+        | Plain | Idempotent -> ())
+    started;
+  (* Calls still in flight when the run ends or is interrupted for
+     real settle their after hook as interrupted, once. *)
+  let in_flight =
+    with_run_lock run (fun () ->
+        List.filter
+          (fun entry ->
+            match entry.phase with
+            | Settled _ -> false
+            | Running_blocking | Running_idempotent | Durable_started _ ->
+                true)
+          run.journal)
+  in
+  List.iter (fun entry -> fire_after host entry Interrupted_result) in_flight
 
 let blocking_calls run =
   with_run_lock run (fun () ->
@@ -2660,6 +3110,9 @@ type suspended_state = {
   admitted : int;
   seed : int;
   journal : journal_entry list;
+  (* Snapshot-hook encodings of extension results, by journal seq. *)
+  host_values : (string * int * Message.json) list;
+  hooked_names : string list;
 }
 
 type program_outcome =
@@ -2684,6 +3137,9 @@ type program = {
   limits : limits;
   seed : int;
   kinds : (string, call_kind) Hashtbl.t;
+  hooks : hooks;
+  snapshot_hooks : (string, snapshot_hook) Hashtbl.t;
+  agent_durable : agent_durable option;
   resume_state : suspended_state option;
   mutex : Mutex.t;
   cond : Condition.t;
@@ -2692,7 +3148,8 @@ type program = {
 }
 
 let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
-    ?(session_id = "") ?run_id ?(limits = no_limits) ?bindings code =
+    ?(session_id = "") ?run_id ?(limits = no_limits) ?bindings
+    ?(hooks = no_hooks) ?(snapshot_hooks = []) ?agent_durable code =
   validate_limits limits;
   let run_id = Option.value run_id ~default:(new_run_id ()) in
   {
@@ -2707,6 +3164,13 @@ let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
     limits;
     seed = seed_of_run_id run_id;
     kinds = Hashtbl.create 8;
+    hooks;
+    snapshot_hooks =
+      (let table = Hashtbl.create 4 in
+       List.iter (fun (name, hook) -> Hashtbl.replace table name hook)
+         snapshot_hooks;
+       table);
+    agent_durable;
     resume_state = None;
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -2722,7 +3186,8 @@ let program_tool_kind program path =
   | Some kind -> kind
   | None -> default_tool_kind path
 
-let resume_program ~entries ~handler ?api ?mode (state : suspended_state) =
+let resume_program ~entries ~handler ?api ?mode ?(hooks = no_hooks)
+    ?(snapshot_hooks = []) ?agent_durable (state : suspended_state) =
   {
     entries;
     handler;
@@ -2735,6 +3200,13 @@ let resume_program ~entries ~handler ?api ?mode (state : suspended_state) =
     limits = state.limits;
     seed = state.seed;
     kinds = Hashtbl.create 8;
+    hooks;
+    snapshot_hooks =
+      (let table = Hashtbl.create 4 in
+       List.iter (fun (name, hook) -> Hashtbl.replace table name hook)
+         snapshot_hooks;
+       table);
+    agent_durable;
     resume_state = Some state;
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -2766,14 +3238,17 @@ let validate_resume program (state : suspended_state) =
       List.exists
         (fun entry ->
           match entry.phase with
-          | Durable_started _ -> (
-              match program_tool_kind program entry.name with
-              | Durable _ ->
-                  not
-                    (List.exists
-                       (fun e -> e.path = entry.name)
-                       program.entries)
-              | Plain | Idempotent -> true)
+          | Durable_started _ ->
+              if entry.method_name = "agent" then
+                program.agent_durable = None
+              else (
+                match program_tool_kind program entry.name with
+                | Durable _ ->
+                    not
+                      (List.exists
+                         (fun e -> e.path = entry.name)
+                         program.entries)
+                | Plain | Idempotent -> true)
           | Running_blocking | Running_idempotent | Settled _ -> false)
         state.journal
     in
@@ -2783,6 +3258,17 @@ let validate_resume program (state : suspended_state) =
           message =
             "The state cannot resume because that function is no longer a \
              durable function.";
+        }
+    else if
+      List.exists
+        (fun name -> not (Hashtbl.mem program.snapshot_hooks name))
+        state.hooked_names
+    then
+      Error
+        {
+          message =
+            "This state was saved by a runtime with other host globals; \
+             resume it with the same ones.";
         }
     else Ok ()
 
@@ -2839,6 +3325,31 @@ and run_program_started program state =
           ?api:program.api ()
       in
       Hashtbl.iter (set_tool_kind host) program.kinds;
+      host.hooks <- program.hooks;
+      Hashtbl.iter (set_snapshot_hook host) program.snapshot_hooks;
+      host.agent_durable <- program.agent_durable;
+      (* Snapshot hooks decode each saved host value once, restoring
+         the journaled result the resumed program replays. *)
+      (match state with
+      | Some state ->
+          List.iter
+            (fun (name, seq, data) ->
+              match Hashtbl.find_opt program.snapshot_hooks name with
+              | Some hook -> (
+                  match hook.decode data with
+                  | Ok value ->
+                      List.iter
+                        (fun entry ->
+                          if entry.seq = seq then
+                            match entry.phase with
+                            | Settled (Ok _) ->
+                                entry.phase <- Settled (Ok value)
+                            | _ -> ())
+                        state.journal
+                  | Error _ -> ())
+              | None -> ())
+            state.host_values
+      | None -> ());
       let journal, admitted, active_ms =
         match state with
         | Some state -> (state.journal, state.admitted, state.active_ms)
@@ -2893,7 +3404,48 @@ and run_program_started program state =
                       (outcome_of_response host run parsed response
                          ~timeout_ms:limits.timeout_ms)))))
 
-let state_of_run (program : program) (host : host) (run : run_state) started =
+let extension_global_of entry =
+  match entry.method_name with
+  | "fetch_begin" -> Some "fetch"
+  | "agent" -> Some "agent"
+  | "llm" -> Some "llm"
+  | "agent_start" -> Some "agent.start"
+  | _ -> None
+
+(* Encode every settled extension result whose global has snapshot
+   hooks, once per value. Encode failure fails the suspend and the
+   run continues, with the original wording. *)
+let encode_host_values (host : host) (run : run_state) =
+  let rec go acc = function
+    | [] -> Ok (List.rev acc)
+    | entry :: rest -> (
+        match (extension_global_of entry, entry.phase) with
+        | Some name, Settled (Ok value) -> (
+            match Hashtbl.find_opt host.snapshot_hooks name with
+            | None -> go acc rest
+            | Some hook -> (
+                match hook.encode value with
+                | Ok data -> go ((name, entry.seq, data) :: acc) rest
+                | Error (Encode_threw message) ->
+                    Error
+                      (Printf.sprintf
+                         "The run's state couldn't be saved: The host \
+                          function %s couldn't save a value it returned: %s"
+                         name message)
+                | Error (Encode_non_plain kind) ->
+                    Error
+                      (Printf.sprintf
+                         "The run's state couldn't be saved: The host \
+                          function %s saved a value it returned as data \
+                          holding %s; snapshot.encode must give plain data \
+                          (JSON values and Uint8Arrays)."
+                         name kind)))
+        | _ -> go acc rest)
+  in
+  go [] run.journal
+
+let state_of_run (program : program) (host : host) (run : run_state) started
+    host_values =
   let active_ms =
     (match program.resume_state with
     | Some state -> state.active_ms
@@ -2914,6 +3466,9 @@ let state_of_run (program : program) (host : host) (run : run_state) started =
     admitted = run.admitted;
     seed = program.seed;
     journal = run.journal;
+    host_values;
+    hooked_names =
+      List.sort_uniq compare (List.map (fun (name, _, _) -> name) host_values);
   }
 
 let rec suspend_program ?max_bytes program =
@@ -2946,11 +3501,15 @@ let rec suspend_program ?max_bytes program =
                 run.journal
             in
             if blockers <> [] then Error blockers
-            else (
-              run.detached <- true;
-              Ok (state_of_run program host run started)))
+            else
+              match encode_host_values host run with
+              | Error message -> Error [ ("", message) ]
+              | Ok host_values ->
+                  run.detached <- true;
+                  Ok (state_of_run program host run started host_values))
       in
       (match blocked_or_state with
+      | Error [ ("", message) ] -> Error { message; running = [] }
       | Error running ->
           Error
             {
@@ -3017,6 +3576,7 @@ and state_to_json state =
          ("input", entry.input);
          ("counted", Message.Bool entry.counted);
          ("status", Message.String status);
+         ("after", Message.Bool entry.after_done);
        ]
       @ extra)
   in
@@ -3050,6 +3610,14 @@ and state_to_json state =
                                   [ ("name", Message.String entry.name) ])
                            else None)
                          state.journal) );
+                  ( "before",
+                    Message.Array
+                      (List.filter_map
+                         (fun entry ->
+                           if entry.before_done then
+                             Some (Message.String entry.key)
+                           else None)
+                         state.journal) );
                 ] );
             ( "budget",
               Message.Object [ ("activeMs", Message.Int state.active_ms) ] );
@@ -3066,7 +3634,22 @@ and state_to_json state =
             ( "extensions",
               Message.Array
                 (List.map (fun name -> Message.String name) state.extensions) );
+            ( "snapshotHooks",
+              Message.Array
+                (List.map (fun name -> Message.String name) state.hooked_names)
+            );
           ] );
+      ( "hostValues",
+        Message.Array
+          (List.map
+             (fun (name, seq, data) ->
+               Message.Object
+                 [
+                   ("name", Message.String name);
+                   ("seq", Message.Int seq);
+                   ("data", data);
+                 ])
+             state.host_values) );
       ("bindings", Option.value state.bindings ~default:Message.Null);
       ( "mode",
         Message.Object
@@ -3097,6 +3680,12 @@ let state_of_json json =
   let mode_json = Option.value (field "mode") ~default:Message.Null in
   let bool_field json name =
     match field_of json name with Some (Message.Bool b) -> b | _ -> false
+  in
+  let before_keys =
+    match field_of metadata "before" with
+    | Some (Message.Array items) ->
+        List.filter_map (function Message.String k -> Some k | _ -> None) items
+    | _ -> []
   in
   let journal =
     match field "journal" with
@@ -3150,6 +3739,8 @@ let state_of_json json =
               durable = string_field item "status" = "started";
               phase;
               cancel_done = false;
+              before_done = List.mem (string_field item "key") before_keys;
+              after_done = bool_field item "after";
             })
           items
     | _ -> []
@@ -3193,6 +3784,25 @@ let state_of_json json =
     seed =
       (match field "seed" with Some (Message.Int n) -> n | _ -> 1);
     journal;
+    host_values =
+      (match field "hostValues" with
+      | Some (Message.Array items) ->
+          List.map
+            (fun item ->
+              ( string_field item "name",
+                (match field_of item "seq" with
+                | Some (Message.Int n) -> n
+                | _ -> 0),
+                Option.value (field_of item "data") ~default:Message.Null ))
+            items
+      | _ -> []);
+    hooked_names =
+      (match hfield "snapshotHooks" with
+      | Some (Message.Array items) ->
+          List.filter_map
+            (function Message.String name -> Some name | _ -> None)
+            items
+      | _ -> []);
   }
 
 let state_of_bytes bytes =
@@ -3255,27 +3865,46 @@ let outcome_of_program = function
 
 (* ---------- repl snapshot / restore ---------- *)
 
-type snapshot = { session_id : string; bindings : Message.json }
+type snapshot = {
+  session_id : string;
+  bindings : Message.json;
+  (* Unloaded cold bindings by SHA-256 hash (base64 of the encoded
+     binding JSON); bindings reference them as {$blob: hash}. *)
+  blobs : Message.json;
+}
 
 type binding_info = { binding_name : string; binding_kind : string; binding_bytes : int }
 
 let snapshot host ~session_id =
-  match
-    request host ~timeout_ms:30_000 "snapshot"
-      (Message.Object [ ("sessionID", Message.String session_id) ])
-  with
-  | Some (Message.Object fields) ->
-      {
-        session_id;
-        bindings =
-          Option.value (List.assoc_opt "bindings" fields)
-            ~default:(Message.Object []);
-      }
-  | _ -> { session_id; bindings = Message.Object [] }
+  let bindings =
+    match
+      request host ~timeout_ms:30_000 "snapshot"
+        (Message.Object [ ("sessionID", Message.String session_id) ])
+    with
+    | Some (Message.Object fields) ->
+        Option.value (List.assoc_opt "bindings" fields)
+          ~default:(Message.Object [])
+    | _ -> Message.Object []
+  in
+  let blobs =
+    match request host ~timeout_ms:30_000 "blobs" (Message.Object []) with
+    | Some (Message.Object fields) ->
+        Option.value (List.assoc_opt "blobs" fields)
+          ~default:(Message.Object [])
+    | _ -> Message.Object []
+  in
+  { session_id; bindings; blobs }
 
 let snapshot_to_json snap =
   Message.Object
-    [ ("sessionID", Message.String snap.session_id); ("bindings", snap.bindings) ]
+    ([
+       ("sessionID", Message.String snap.session_id);
+       ("bindings", snap.bindings);
+     ]
+    @
+    match snap.blobs with
+    | Message.Object (_ :: _) -> [ ("blobs", snap.blobs) ]
+    | _ -> [])
 
 let snapshot_of_json = function
   | Message.Object fields ->
@@ -3287,8 +3916,12 @@ let snapshot_of_json = function
         bindings =
           Option.value (List.assoc_opt "bindings" fields)
             ~default:(Message.Object []);
+        blobs =
+          Option.value (List.assoc_opt "blobs" fields)
+            ~default:(Message.Object []);
       }
-  | _ -> { session_id = ""; bindings = Message.Object [] }
+  | _ ->
+      { session_id = ""; bindings = Message.Object []; blobs = Message.Object [] }
 
 (* session.save: the snapshot, or a SuspendError when over maxBytes. *)
 let session_save host ~session_id ?max_bytes () =
@@ -3313,6 +3946,7 @@ let restore host ?(mode = Codemode.plain_mode) snap =
           [
             ("sessionID", Message.String snap.session_id);
             ("bindings", snap.bindings);
+            ("blobs", snap.blobs);
             ("agents", Message.Bool mode.agents);
             ("full", Message.Bool mode.full);
             ("seed", Message.Int host.seed);
@@ -3351,6 +3985,50 @@ let session_bindings_info host ~session_id =
             items
       | _ -> [])
   | _ -> []
+
+type trim_group = { trim_name : string; trim_bytes : int }
+
+type trim_result = {
+  unloaded : trim_group list;
+  skipped : trim_group list;
+  reloads : int;
+}
+
+(* session.trim (repl.ts unloadCold): unload cold bindings big
+   enough to be worth a blob, or every unloadable binding with
+   [all]. Unloaded bindings fault back in on first read; a missing
+   or corrupt blob fails that read with the lost-blob wording. *)
+let session_trim host ~session_id ?(all = false) () =
+  match
+    request host ~timeout_ms:30_000 "trim"
+      (Message.Object
+         [ ("sessionID", Message.String session_id); ("all", Message.Bool all) ])
+  with
+  | Some (Message.Object fields) ->
+      let groups name =
+        match List.assoc_opt name fields with
+        | Some (Message.Array items) ->
+            List.map
+              (fun item ->
+                {
+                  trim_name = string_field item "name";
+                  trim_bytes =
+                    (match field_of item "bytes" with
+                    | Some (Message.Int n) -> n
+                    | _ -> 0);
+                })
+              items
+        | _ -> []
+      in
+      {
+        unloaded = groups "unloaded";
+        skipped = groups "skipped";
+        reloads =
+          (match List.assoc_opt "reloads" fields with
+          | Some (Message.Int n) -> n
+          | _ -> 0);
+      }
+  | _ -> { unloaded = []; skipped = []; reloads = 0 }
 
 let drop_session host ~session_id =
   ignore
@@ -3669,8 +4347,14 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) code =
               let program =
                 make_program ~entries:host.entries ~handler:host.handler
                   ?api:host.api ~mode ~session_id ~run_id:id
-                  ~limits:host.limits code
+                  ~limits:host.limits ~hooks:host.hooks
+                  ~snapshot_hooks:
+                    (Hashtbl.fold
+                       (fun name hook acc -> (name, hook) :: acc)
+                       host.snapshot_hooks [])
+                  ?agent_durable:host.agent_durable code
               in
+              Hashtbl.iter (set_program_tool_kind program) host.kinds;
               if mode.full then register_running_program id program;
               let result = run_program program in
               unregister_running_program id;
@@ -4013,6 +4697,262 @@ let entries_of_schemas tools =
       entry ~path ~description ~freeform ~input_schema ?output_schema ())
     tools
 
+(* ---------- durable shell phases (tool/plugin/shell.ts) ----------
+
+   The shell tool as a durable call: [start] spawns the command in
+   the shell registry and returns the JSON data a suspended run
+   saves ({shellID, command, timeout, background, automation,
+   timeoutBackgrounds}); [wait] settles it in this process or, after
+   a resume in another process, reconnects to the command by its
+   shell ID, still running or already exited; [cancel] stops it on
+   a real interrupt, never on suspend. *)
+let codemode_shell_timeout_ms = 10 * 60 * 1000
+let codemode_shell_max_timeout_ms = 2 * 60 * 60 * 1000
+
+let shell_durable_phases ~registry ~authorize ~cwd ?session_id
+    ?(codemode_timeout = false) () : durable_phases =
+  let output_json (info : Shell_registry.info) ~running =
+    let raw =
+      match
+        Shell_registry.output registry info.id ~cursor:(Some 0)
+          ~limit:(Some (16 * 1024 * 1024))
+      with
+      | Some json -> (
+          match Json.find "output" json with
+          | Some (Json.String text) -> text
+          | _ -> "")
+      | None -> ""
+    in
+    let text, truncated =
+      if running then (raw, false)
+      else Tool_bash.truncate_output ~full_output_path:info.file raw
+    in
+    ( Message.Object
+        ([
+           ("shellID", Message.String info.id);
+           ( "exitCode",
+             match info.exit with
+             | Some code -> Message.Int code
+             | None -> Message.Null );
+         ]
+        @ (match info.signal with
+           | Some signal -> [ ("signal", Message.String signal) ]
+           | None -> [])
+        @ [ ("truncated", Message.Bool truncated) ]
+        @ (if truncated then
+             [ ("fullOutputPath", Message.String info.file) ]
+           else [])
+        @ (match info.pid with
+           | Some pid -> [ ("pid", Message.Int pid) ]
+           | None -> [])
+        @ [
+            ( "wallTimeSeconds",
+              Message.Float
+                (float_of_int
+                   (Option.value info.completed
+                      ~default:(Pty.now_ms ())
+                   - info.started)
+                /. 1000.) );
+            ("output", Message.String text);
+          ]),
+      text,
+      truncated )
+  in
+  let timed_out_message ~command ~timeout ~output ~full_output_path =
+    let line =
+      match String.split_on_char '\n' (Codemode.trim command) with
+      | first :: _ -> first
+      | [] -> ""
+    in
+    let shown =
+      if String.length line > 80 then String.sub line 0 80 ^ "\xe2\x80\xa6"
+      else line
+    in
+    String.concat "\n\n"
+      ([
+         (if not codemode_timeout then
+            Printf.sprintf
+              "`%s` was stopped at its %d-second timeout. If it needs \
+               longer, pass a larger timeout."
+              shown (timeout / 1000)
+          else if timeout >= codemode_shell_max_timeout_ms then
+            Printf.sprintf
+              "`%s` was stopped at its %d-second timeout, the maximum."
+              shown (timeout / 1000)
+          else
+            Printf.sprintf
+              "`%s` was stopped at its %d-second timeout. If it needs \
+               longer, pass a larger timeout (max %d)."
+              shown (timeout / 1000) codemode_shell_max_timeout_ms);
+         (if output <> "" then
+            "Output so far:\n"
+            ^ (if output.[String.length output - 1] = '\n' then
+                 String.sub output 0 (String.length output - 1)
+               else output)
+          else "It printed nothing.");
+       ]
+      @
+      match full_output_path with
+      | Some path -> [ "Full output: " ^ path ]
+      | None -> [])
+  in
+  {
+    start =
+      (fun ~key input ->
+        let command = string_field input "command" in
+        let workdir =
+          match field_of input "workdir" with
+          | Some (Message.String dir) -> Some dir
+          | _ -> None
+        in
+        let requested =
+          match field_of input "timeout" with
+          | Some (Message.Int n) -> Some n
+          | Some (Message.Float f) -> Some (int_of_float f)
+          | _ -> None
+        in
+        let background =
+          match field_of input "background" with
+          | Some (Message.Bool b) -> b
+          | _ -> false
+        in
+        let tool_input : Tool_bash.input =
+          { command; workdir; timeout = requested; background = Some background }
+        in
+        let rec authorize_all = function
+          | [] -> Ok ()
+          | request :: rest -> (
+              match authorize request with
+              | Ok () -> authorize_all rest
+              | Error _ as error -> error)
+        in
+        match authorize_all (Tool_bash.permission_requests ~cwd tool_input) with
+        | Error message -> Error (diagnostic "ToolFailure" message)
+        | Ok () ->
+            (* A Code Mode command's timeout stops it; only the
+               script's own timeout moves it to the background. *)
+            let timeout =
+              if codemode_timeout then
+                min
+                  (match requested with
+                  | Some t when t > 0 -> t
+                  | _ -> codemode_shell_timeout_ms)
+                  codemode_shell_max_timeout_ms
+              else Option.value requested ~default:0
+            in
+            let resolved_workdir =
+              Tool_bash.resolve ~cwd (Option.value workdir ~default:cwd)
+            in
+            (match
+               Shell_registry.create registry
+                 {
+                   command;
+                   cwd = Some resolved_workdir;
+                   timeout_ms = Some timeout;
+                   metadata =
+                     Json.Object
+                       ([
+                          ("callID", Json.String key);
+                        ]
+                       @ (match session_id with
+                          | Some id -> [ ("sessionID", Json.String id) ]
+                          | None -> [])
+                       @ if background then
+                           [ ("background", Json.Bool true) ]
+                         else []);
+                 }
+             with
+            | Error message ->
+                Error
+                  (diagnostic "ToolFailure"
+                     ("Unable to execute command: " ^ command ^ ": " ^ message))
+            | Ok info ->
+                Ok
+                  (Message.Object
+                     [
+                       ("shellID", Message.String info.id);
+                       ("command", Message.String command);
+                       ("timeout", Message.Int timeout);
+                       ("background", Message.Bool background);
+                       ("automation", Message.Bool false);
+                       ("timeoutBackgrounds", Message.Bool false);
+                     ])));
+    wait =
+      (fun ~key:_ data ->
+        match field_of data "shellID" with
+        | None | Some Message.Null ->
+            Error
+              (diagnostic "ToolFailure"
+                 "The durable shell call has no shell ID.")
+        | Some (Message.String id) ->
+            if
+              String.length id <= 3
+              || String.sub id 0 3 <> "sh_"
+            then
+              Error
+                (diagnostic "ToolFailure"
+                   (Printf.sprintf
+                      "The durable shell call has an invalid shell ID: %s"
+                      id))
+            else
+              let background =
+                match field_of data "background" with
+                | Some (Message.Bool b) -> b
+                | _ -> false
+              in
+              let rec settle () =
+                match Shell_registry.get registry id with
+                | None ->
+                    Error
+                      (diagnostic "ToolFailure"
+                         (Printf.sprintf
+                            "Shell command %s is no longer available. It \
+                             may have been lost with the process daemon \
+                             that ran it."
+                            id))
+                | Some info ->
+                    if background || info.status <> "running" then
+                      let json, text, truncated =
+                        output_json info ~running:(info.status = "running")
+                      in
+                      if info.status = "timeout" then
+                        Error
+                          (diagnostic "ToolFailure"
+                             (timed_out_message
+                                ~command:(string_field data "command")
+                                ~timeout:
+                                  (match field_of data "timeout" with
+                                  | Some (Message.Int n) -> n
+                                  | _ -> 0)
+                                ~output:text
+                                ~full_output_path:
+                                  (if truncated then Some info.file
+                                   else None)))
+                      else Ok json
+                    else (
+                      Thread.delay 0.01;
+                      settle ())
+              in
+              settle ()
+        | Some _ ->
+            Error
+              (diagnostic "ToolFailure"
+                 "The durable shell call has no shell ID."));
+    cancel =
+      (fun data ->
+        match field_of data "shellID" with
+        | Some (Message.String id) ->
+            ignore (Shell_registry.stop registry id "killed");
+            ignore (Shell_registry.release registry id)
+        | _ -> ());
+  }
+
+(* Register the shell tool's durable phases on a host/program so a
+   suspend is allowed once the command has started and resume
+   reconnects by shell ID. *)
+let register_shell_durable host phases =
+  set_tool_kind host "shell" (Durable phases)
+
 let registry_handler ?agents (context : Tool_loop.context) =
   let context = { context with Tool_loop.codemode = true } in
   {
@@ -4091,7 +5031,13 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
       else if not mode.full then
         let program =
           make_program ~entries:host.entries ~handler:host.handler
-            ?api:host.api ~mode ~session_id ~limits:host.limits code
+            ?api:host.api ~mode ~session_id ~limits:host.limits
+            ~hooks:host.hooks
+            ~snapshot_hooks:
+              (Hashtbl.fold
+                 (fun name hook acc -> (name, hook) :: acc)
+                 host.snapshot_hooks [])
+            ?agent_durable:host.agent_durable code
         in
         (match run_program program with
         | Ok (Completed outcome) -> Ok (format_outcome outcome, None)
@@ -4181,8 +5127,14 @@ let resume_job (host : host) ~session_id ~job_id =
           (fun () ->
             let program =
               resume_program ~entries:host.entries ~handler:host.handler
-                ?api:host.api state
+                ?api:host.api ~hooks:host.hooks
+                ~snapshot_hooks:
+                  (Hashtbl.fold
+                     (fun name hook acc -> (name, hook) :: acc)
+                     host.snapshot_hooks [])
+                ?agent_durable:host.agent_durable state
             in
+            Hashtbl.iter (set_program_tool_kind program) host.kinds;
             if state.mode.full then register_running_program job_id program;
             let result = run_program program in
             unregister_running_program job_id;
