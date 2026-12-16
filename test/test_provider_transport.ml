@@ -114,6 +114,39 @@ let start_server capture_path =
                    ^ "content-type: application/json\r\n"
                    ^ "retry-after-ms: 1234\r\n\r\n"
                    ^ "{\"error\":{\"message\":\"slow down\",\"code\":\"rate_limit_exceeded\"}}")
+              else if Provider_openai.contains_ci request "POST /proxy-free"
+              then
+                (* curl -i through a CONNECT proxy prints the proxy
+                   answer first, then the origin response. *)
+                respond fd
+                  ("HTTP/1.1 200 Connection established\r\n\r\n"
+                   ^ "HTTP/1.1 429 Too Many Requests\r\n"
+                   ^ "content-type: application/json\r\n\r\n"
+                   ^ "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached.\"}}")
+              else if Provider_openai.contains_ci request "POST /proxy-sse"
+              then
+                respond fd
+                  ("HTTP/1.1 200 Connection established\r\n\r\n"
+                   ^ "HTTP/1.1 200 OK\r\n"
+                   ^ "content-type: text/event-stream\r\n\r\n"
+                   ^ "data: {\"n\":7}\n\n")
+              else if Provider_openai.contains_ci request "POST /json-error"
+              then
+                respond fd
+                  ("HTTP/1.1 200 OK\r\n"
+                   ^ "content-type: application/json\r\n\r\n"
+                   ^ "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached.\"}}")
+              else if Provider_openai.contains_ci request "POST /redir-target"
+              then
+                respond fd
+                  ("HTTP/1.1 200 OK\r\n"
+                   ^ "content-type: text/event-stream\r\n\r\n"
+                   ^ "data: {\"n\":9}\n\n")
+              else if Provider_openai.contains_ci request "POST /redir" then
+                respond fd
+                  ("HTTP/1.1 307 Temporary Redirect\r\n"
+                   ^ "location: /redir-target\r\n"
+                   ^ "content-length: 0\r\n\r\n")
               else if Provider_openai.contains_ci request "POST /slow-headers"
               then begin
                 Unix.sleepf 0.6;
@@ -269,6 +302,46 @@ let () =
            check "429 retry-after" (e.retry_after_ms = Some 1234);
            check "429 retryable" e.retryable
        | Ok _ -> failwith "429 accepted");
+      (* proxy CONNECT block before a 429 error body: the real
+         status and FreeUsageLimitError code must survive *)
+      (match
+         T.collect_sse
+           (T.make_request ~url:(url "/proxy-free") ~body:"{}"
+              ~auth:(T.openai_auth "k") ())
+       with
+       | Error e ->
+           check "proxy 429 status" (e.status = Some 429);
+           check "proxy 429 code" (e.code = Some "FreeUsageLimitError");
+           check "proxy 429 message"
+             (e.message = "Free usage limit reached.")
+       | Ok _ -> failwith "proxy 429 accepted");
+      (* proxy CONNECT block before a 200 SSE stream *)
+      (match
+         T.collect_sse
+           (T.make_request ~url:(url "/proxy-sse") ~body:"{}" ())
+       with
+       | Ok (info, payloads) ->
+           check "proxy sse status" (info.status = 200);
+           check "proxy sse payload" (payloads = [ "{\"n\":7}" ])
+       | Error e -> failwith ("proxy sse: " ^ e.message));
+      (* JSON error envelope on 2xx classifies, not dropped *)
+      (match
+         T.collect_sse
+           (T.make_request ~url:(url "/json-error") ~body:"{}" ())
+       with
+       | Error e ->
+           check "json error code" (e.code = Some "FreeUsageLimitError");
+           check "json error message"
+             (e.message = "Free usage limit reached.")
+       | Ok _ -> failwith "json error accepted");
+      (* redirect followed, interim block skipped *)
+      (match
+         T.collect_sse (T.make_request ~url:(url "/redir") ~body:"{}" ())
+       with
+       | Ok (info, payloads) ->
+           check "redirect status" (info.status = 200);
+           check "redirect payload" (payloads = [ "{\"n\":9}" ])
+       | Error e -> failwith ("redirect: " ^ e.message));
       (* headers timeout *)
       (match
          T.collect_sse

@@ -112,7 +112,21 @@ let start_server capture_path =
               output_string oc request;
               output_string oc "\n---request---\n";
               close_out oc;
-              if contains request "POST /err/v1/responses" then
+              if contains request "POST /free/v1/responses" then
+                (* Gateway free-usage refusal behind a proxy CONNECT
+                   block, exactly as curl -i prints it. *)
+                respond fd
+                  ("HTTP/1.1 200 Connection established\r\n\r\n"
+                   ^ "HTTP/1.1 429 Too Many Requests\r\n"
+                   ^ "content-type: application/json\r\n\r\n"
+                   ^ "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go\"}}")
+              else if contains request "POST /freegem/" then
+                respond fd
+                  ("HTTP/1.1 200 Connection established\r\n\r\n"
+                   ^ "HTTP/1.1 429 Too Many Requests\r\n"
+                   ^ "content-type: application/json\r\n\r\n"
+                   ^ "{\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached.\"}}")
+              else if contains request "POST /err/v1/responses" then
                 respond fd
                   ("HTTP/1.1 429 Too Many Requests\r\n"
                    ^ "content-type: application/json\r\n"
@@ -296,6 +310,24 @@ let () =
                    ("apiKey", json_string "err-key");
                  ])
             [ make_model ~provider_id:"limited" ~id:"gpt-x" () ];
+          make_snapshot ~id:"opencode"
+            ~package:"aisdk:@ai-sdk/openai"
+            ~settings:
+              (settings
+                 [
+                   ("baseURL", json_string (base ^ "/free/v1"));
+                   ("apiKey", json_string "public");
+                 ])
+            [ make_model ~provider_id:"opencode" ~id:"muse-ember-1.1-free" () ];
+          make_snapshot ~id:"google-free"
+            ~package:"@opencode/ai/providers/google"
+            ~settings:
+              (settings
+                 [
+                   ("baseURL", json_string (base ^ "/freegem/v1beta"));
+                   ("apiKey", json_string "public");
+                 ])
+            [ make_model ~provider_id:"google-free" ~id:"gemini-free" () ];
           make_snapshot ~id:"google" ~package:"@opencode/ai/providers/google"
             ~settings:
               (settings
@@ -441,6 +473,23 @@ let () =
            check "rate limit retryable" error.retryable;
            check "rate limit retry-after"
              (error.error.retryAfterMs = Some 1234));
+      (* free-usage refusal on Responses and Gemini routes maps to
+         the original wording, not incomplete-stream *)
+      let free_limit name provider_id id =
+        match RR.stream config (request provider_id id) with
+        | Ok _ -> failwith (name ^ ": streamed")
+        | Error error ->
+            check (name ^ " type") (error.error.type_ = "provider.free-limit");
+            check (name ^ " message")
+              (error.error.message
+               = "Free usage limit reached. Connect a provider or \
+                  subscribe to OpenCode Go to keep going, or switch \
+                  models.");
+            check (name ^ " status") (error.error.status = Some 429);
+            check (name ^ " not retryable") (not error.retryable)
+      in
+      free_limit "responses free limit" "opencode" "muse-ember-1.1-free";
+      free_limit "gemini free limit" "google-free" "gemini-free";
       (match RR.stream config (request "google-inc" "gemini-x") with
        | Ok _ -> failwith "incomplete: streamed"
        | Error error ->

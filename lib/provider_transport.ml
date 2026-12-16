@@ -394,7 +394,11 @@ let network_code_of_curl_exit = function
   | 47 -> Some "EAI_AGAIN"
   | _ -> None
 
-type phase = Awaiting_headers | Streaming | Collecting_error
+type phase =
+  | Awaiting_headers
+  | Streaming
+  | Collecting_error
+  | Collecting_json
 
 (* POST [request.body] as JSON; on a <400 status, stream body
    chunks to [on_chunk] as they arrive. A >=400 body is collected
@@ -430,6 +434,14 @@ let send_stream (request : request) ~on_chunk =
               "--no-buffer";
               "-i";
               "--http1.1";
+              (* fetch follows redirects; keep the POST body across
+                 301/302/303 like the original runtime does. *)
+              "--location";
+              "--max-redirs";
+              "20";
+              "--post301";
+              "--post302";
+              "--post303";
               "-K";
               Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
               "-X";
@@ -490,10 +502,16 @@ let send_stream (request : request) ~on_chunk =
             match String.split_on_char '\n' block with
             | status_line :: lines ->
                 let status_line = String.trim status_line in
-                (match String.split_on_char ' ' status_line with
-                 | _proto :: code :: _ ->
-                     status := Option.value (int_of_string_opt code) ~default:0
-                 | _ -> status := 0);
+                let reason =
+                  match String.split_on_char ' ' status_line with
+                  | _proto :: code :: rest ->
+                      status :=
+                        Option.value (int_of_string_opt code) ~default:0;
+                      String.concat " " rest
+                  | _ ->
+                      status := 0;
+                      ""
+                in
                 resp_headers :=
                   List.filter_map
                     (fun line ->
@@ -507,18 +525,21 @@ let send_stream (request : request) ~on_chunk =
                                 (String.sub line (i + 1)
                                    (String.length line - i - 1)) )
                       | _ -> None)
-                    lines
-            | [] -> ()
+                    lines;
+                reason
+            | [] -> ""
           in
           let feed_body chunk =
             match !phase with
             | Streaming -> on_chunk chunk
-            | Collecting_error -> Buffer.add_string error_body chunk
+            | Collecting_error | Collecting_json ->
+                Buffer.add_string error_body chunk
             | Awaiting_headers -> ()
           in
           let feed chunk =
             match !phase with
-            | Streaming | Collecting_error -> feed_body chunk
+            | Streaming | Collecting_error | Collecting_json ->
+                feed_body chunk
             | Awaiting_headers ->
                 Buffer.add_string header_buf chunk;
                 let rec drain () =
@@ -546,16 +567,50 @@ let send_stream (request : request) ~on_chunk =
                           (String.length text - i - len)
                       in
                       Buffer.clear header_buf;
-                      parse_header_block block;
-                      if !status >= 100 && !status < 200 && !status <> 101
-                      then begin
-                        (* 1xx block: real headers follow. *)
+                      let reason = parse_header_block block in
+                      (* Interim header blocks curl -i prints before the
+                         real response: 1xx, a proxy CONNECT answer
+                         (200 Connection established, after which the
+                         origin response follows on the tunnel), and
+                         redirect responses curl is following. Taking
+                         the CONNECT 200 as final would stream the real
+                         status line and error body into the protocol
+                         parser, losing e.g. a 429 FreeUsageLimitError
+                         as "stream ended without a finish event". *)
+                      let interim =
+                        (!status >= 100 && !status < 200 && !status <> 101)
+                        || (!status = 200
+                            && Provider_openai.contains_ci reason
+                                 "connection established")
+                        || (List.mem !status [ 301; 302; 303; 307; 308 ]
+                            && header_value "location" !resp_headers <> None)
+                      in
+                      if interim then begin
+                        status := 0;
+                        resp_headers := [];
                         Buffer.add_string header_buf rest;
                         drain ()
                       end
                       else begin
+                        let content_type =
+                          Option.value
+                            (header_value "content-type" !resp_headers)
+                            ~default:""
+                        in
                         phase :=
                           if !status >= 400 then Collecting_error
+                          else if
+                            Provider_openai.contains_ci content_type
+                              "application/json"
+                            || Provider_openai.contains_ci content_type
+                                 "+json"
+                          then
+                            (* A JSON body where a stream was asked for
+                               is a gateway error envelope even on 2xx;
+                               collect it so it classifies instead of
+                               being dropped by the SSE framing. A JSON
+                               body without an error is replayed below. *)
+                            Collecting_json
                           else Streaming;
                         last_chunk_at := Unix.gettimeofday ();
                         if rest <> "" then feed_body rest
@@ -677,6 +732,22 @@ let send_stream (request : request) ~on_chunk =
                       (error_of_response ~url:request.url ~status:!status
                          ~headers:!resp_headers
                          (Buffer.contents error_body))
+                  else if !phase = Collecting_json then
+                    let body = Buffer.contents error_body in
+                    let has_error =
+                      match Stream.Json.parse_opt (String.trim body) with
+                      | Some json ->
+                          Provider_openai.field "error" json <> None
+                      | None -> false
+                    in
+                    if has_error then
+                      Error
+                        (error_of_response ~url:request.url
+                           ~status:!status ~headers:!resp_headers body)
+                    else begin
+                      if body <> "" then on_chunk body;
+                      Ok { status = !status; headers = !resp_headers }
+                    end
                   else if !status = 0 then
                     Error
                       (make_error
