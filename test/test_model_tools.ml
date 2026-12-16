@@ -19,6 +19,7 @@ let () =
     = [
         "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
         "question"; "subagent"; "todowrite"; "webfetch"; "websearch";
+        "skill"; "wait"; "cancel"; "request_secret";
       ]
       @ List.map Tool_namespace.effective_name Tool_namespace.definitions);
   let codemode_of name =
@@ -27,7 +28,10 @@ let () =
   check "direct set"
     (List.for_all
        (fun name -> codemode_of name = Tool_loop.Direct)
-       [ "glob"; "grep"; "question"; "subagent"; "todowrite"; "webfetch" ]);
+       [
+         "glob"; "grep"; "question"; "subagent"; "todowrite"; "webfetch";
+         "skill"; "wait"; "cancel"; "request_secret";
+       ]);
   check "full set"
     (List.for_all
        (fun name -> codemode_of name = Tool_loop.Full_codemode)
@@ -43,22 +47,22 @@ let () =
     (names Runner_provider.default_tools
     = [
         "edit"; "glob"; "grep"; "patch"; "question"; "read"; "shell";
-        "subagent"; "webfetch"; "write"; "execute";
+        "skill"; "subagent"; "webfetch"; "write"; "execute";
       ]);
   check "todo+websearch on"
     (names
        (Runner_provider.model_tools ~todo_enabled:true ~websearch:true ())
     = [
         "edit"; "glob"; "grep"; "patch"; "question"; "read"; "shell";
-        "subagent"; "todowrite"; "webfetch"; "websearch"; "write";
+        "skill"; "subagent"; "todowrite"; "webfetch"; "websearch"; "write";
         "execute";
       ]);
   check "gpt hides edit/write"
     (names
        (Runner_provider.model_tools ~model:("gpt-5", "gpt-5") ())
     = [
-        "glob"; "grep"; "patch"; "question"; "read"; "shell"; "subagent";
-        "webfetch"; "execute";
+        "glob"; "grep"; "patch"; "question"; "read"; "shell"; "skill";
+        "subagent"; "webfetch"; "execute";
       ]);
   check "non-gpt hides patch"
     (not
@@ -74,7 +78,7 @@ let () =
     (names
        (Runner_provider.model_tools ~denied_actions:[ "edit" ] ())
     = [
-        "glob"; "grep"; "question"; "read"; "shell"; "subagent";
+        "glob"; "grep"; "question"; "read"; "shell"; "skill"; "subagent";
         "webfetch"; "execute";
       ]);
   check "hidden param"
@@ -88,7 +92,7 @@ let () =
     (names
        (Runner_provider.model_tools ~mode:full_mode ~todo_enabled:true
           ~websearch:true ())
-    = [ "question"; "subagent"; "todowrite"; "execute" ]);
+    = [ "cancel"; "question"; "skill"; "subagent"; "todowrite"; "execute" ]);
   (* Execute denied: everything direct again, no execute. *)
   check "denied names"
     (names
@@ -96,8 +100,8 @@ let () =
           ~todo_enabled:true ~websearch:true ())
     = List.sort String.compare
         ([
-           "edit"; "patch"; "question"; "read"; "shell"; "subagent";
-           "todowrite"; "websearch"; "write";
+           "cancel"; "edit"; "patch"; "question"; "read"; "shell"; "skill";
+           "subagent"; "todowrite"; "websearch"; "write";
          ]
         @ List.map Tool_namespace.effective_name
             Tool_namespace.definitions));

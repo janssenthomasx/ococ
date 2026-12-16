@@ -644,12 +644,50 @@ let tool_schemas =
     ( "automation_delete",
       schema [ ("id", string_schema "Automation id from automation.list.") ]
         [ "id" ] );
+    ( "skill",
+      schema
+        [ ("id", string_schema Tool_hooks.Skill.input_description) ]
+        [ "id" ] );
+    ("wait", schema [] []);
+    ( "cancel",
+      schema
+        [
+          ( "ids",
+            Message.Object
+              [
+                ("type", Message.String "array");
+                ( "description",
+                  Message.String Tool_hooks.Cancel.input_description );
+                ("minItems", Message.Int 1);
+                ( "items",
+                  Message.Object [ ("type", Message.String "string") ] );
+              ] );
+        ]
+        [ "ids" ] );
+    ( "request_secret",
+      schema
+        [
+          ("name", string_schema Tool_hooks.Env_secret.name_description);
+          ("reason", string_schema Tool_hooks.Env_secret.reason_description);
+          ( "scope",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "description",
+                  Message.String Tool_hooks.Env_secret.scope_description );
+                ( "enum",
+                  Message.Array
+                    [ Message.String "project"; Message.String "global" ] );
+              ] );
+        ]
+        [ "name" ] );
   ]
 
-let direct_tool (definition : Tool_loop.definition) : Provider_openai.tool =
+let direct_tool ?description (definition : Tool_loop.definition) :
+    Provider_openai.tool =
   {
     Provider_openai.name = definition.name;
-    description = definition.description;
+    description = Option.value description ~default:definition.description;
     input_schema =
       Option.value
         (List.assoc_opt definition.name tool_schemas)
@@ -693,15 +731,22 @@ let structured_output_tool schema : Provider_openai.tool =
    the direct tools only when [structured_schema] is present. *)
 let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?structured_schema ?(execute_denied = false) ?(todo_enabled = false)
-    ?(websearch = false) ?model ?(delegate = true) ?(hidden = [])
+    ?(websearch = false) ?(env_secrets = false) ?(subagent_join = false)
+    ?subagent_description ?model ?(delegate = true) ?(hidden = [])
     ?(denied_actions = []) ?(gates = Tool_namespace.all_gates) () =
   let policy_hidden =
     Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
   in
+  (* wait registers only when waitOffered ([wait] here), cancel
+     only under full_codemode, request_secret only under the
+     env_secrets flag (tool/plugin/{wait,cancel,env-secret}.ts). *)
   let hidden =
     hidden @ policy_hidden
     @ (if delegate then [] else [ "subagent" ])
     @ (if todo_enabled then [] else [ "todowrite" ])
+    @ (if wait then [] else [ "wait" ])
+    @ (if mode.full then [] else [ "cancel" ])
+    @ (if env_secrets then [] else [ "request_secret" ])
   in
   let direct =
     Tool_loop.registry
@@ -718,7 +763,19 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
            | Tool_loop.Direct -> true
            | Tool_loop.Codemode -> execute_denied
            | Tool_loop.Full_codemode -> execute_denied || not mode.full)
-    |> List.map direct_tool
+    |> List.map (fun (definition : Tool_loop.definition) ->
+           (* subagent description is wait/join-shaped and the
+              session context hook appends available subagents. *)
+           let description =
+             if definition.name = "subagent" then
+               Some
+                 (Option.value subagent_description
+                    ~default:
+                      (Tool_task.Subagent.description ~wait
+                         ~join:subagent_join ()))
+             else None
+           in
+           direct_tool ?description definition)
   in
   let direct =
     match structured_schema with

@@ -362,7 +362,7 @@ let read_file path =
 let shell_id_of_pid pid =
   Printf.sprintf "sh_%012x" (pid land 0xffffffffffff)
 
-let execute ~authorize ~cwd ?session_id (input : input) =
+let execute ~authorize ~cwd ?session_id ?(extra_env = []) (input : input) =
   let workdir = resolve ~cwd (Option.value input.workdir ~default:cwd) in
   let rec authorize_all = function
     | [] -> Ok ()
@@ -413,6 +413,10 @@ let execute ~authorize ~cwd ?session_id (input : input) =
                match session_id with
                | Some id -> set "OPENCODE_SESSION_ID" id env
                | None -> env)
+          |> (fun env ->
+               (* env-secret shell create.before injection. *)
+               List.fold_left (fun env (key, value) -> set key value env) env
+                 extra_env)
           |> Array.of_list
         in
         let fd =

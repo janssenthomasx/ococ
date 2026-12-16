@@ -86,6 +86,51 @@ let outcome_to_string = function
   | Busy -> "busy"
   | No_work -> "no-work"
 
+(* Host services for the direct built-ins (question form,
+   subagent child sessions, websearch provider, skill resolution,
+   wait/cancel background work, request_secret store), built per
+   session+agent by the CLI wiring. *)
+type tool_hooks = {
+  question_ask :
+    (Tool_task.Question.form_request -> Tool_task.Question.form_state)
+    option;
+  subagent_handler :
+    (Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
+  websearch_handler :
+    (Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
+  skill_resolve :
+    (string -> (Instructions.skill option, string) result) option;
+  wait_handler : (unit -> (string, string) result) option;
+  cancel_handler : (string list -> (string, string) result) option;
+  env_secret_handler :
+    (Tool_hooks.Env_secret.input ->
+    (Tool_hooks.Env_secret.result, string) result)
+    option;
+  shell_env : (unit -> (string * string) list) option;
+  redactor : (unit -> Tool_hooks.Env_secret.redactor) option;
+}
+
+let no_tool_hooks =
+  {
+    question_ask = None;
+    subagent_handler = None;
+    websearch_handler = None;
+    skill_resolve = None;
+    wait_handler = None;
+    cancel_handler = None;
+    env_secret_handler = None;
+    shell_env = None;
+    redactor = None;
+  }
+
 type t = {
   store : Session_store.t;
   agents : Agent.registry;
@@ -96,6 +141,7 @@ type t = {
   on_event : event -> unit;
   ask : Permission.request -> Permission.reply * string option;
   formatter : Formatter.t option;
+  tool_hooks : (session_id:string -> agent:Agent.info -> tool_hooks) option;
   inbox : inbox_item list ref;
   active : (string, bool ref) Hashtbl.t;
   mutable next_seq : int;
@@ -106,7 +152,7 @@ let create ~store ~agents ~cwd ~provider ?title_provider
     ?(on_event = fun _ -> ())
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
-    ?formatter () =
+    ?formatter ?tool_hooks () =
   {
     store;
     agents;
@@ -117,6 +163,7 @@ let create ~store ~agents ~cwd ~provider ?title_provider
     on_event;
     ask;
     formatter;
+    tool_hooks;
     inbox = ref [];
     active = Hashtbl.create 8;
     next_seq = 1;
@@ -592,6 +639,11 @@ let drain runner ~session_id ?(reach_queue = true) () =
                         let structured =
                           Codemode_agents_wire.expected_output session
                         in
+                        let hooks =
+                          match runner.tool_hooks with
+                          | Some build -> build ~session_id ~agent
+                          | None -> no_tool_hooks
+                        in
                         let context =
                           Tool_loop.make_context ~cwd:runner.cwd
                             ~session_id
@@ -599,6 +651,15 @@ let drain runner ~session_id ?(reach_queue = true) () =
                               (Permission.from_rules [ agent.permissions ])
                             ~saved ~ask:runner.ask ~last_step
                             ?formatter:runner.formatter
+                            ?question_ask:hooks.question_ask
+                            ?subagent_handler:hooks.subagent_handler
+                            ?websearch_handler:hooks.websearch_handler
+                            ?skill_resolve:hooks.skill_resolve
+                            ?wait_handler:hooks.wait_handler
+                            ?cancel_handler:hooks.cancel_handler
+                            ?env_secret_handler:hooks.env_secret_handler
+                            ?shell_env:hooks.shell_env
+                            ?redactor:hooks.redactor
                             ?ends_turn_tool:
                               (Option.map
                                  (fun _ -> "structured_output")

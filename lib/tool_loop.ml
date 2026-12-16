@@ -103,6 +103,23 @@ let registry =
     definition ~name:Tool_web.Websearch.name ~id:Tool_web.Websearch.id
       ~description:(Tool_web.Websearch.description ())
       ~permission_action:"websearch" ~codemode:Full_codemode;
+    (* codemode:false host-hook built-ins (tool/plugin/{skill,wait,
+       cancel,env-secret}.ts); wait/cancel/request_secret register
+       only under their flags, filtered in
+       Runner_provider.model_tools. *)
+    definition ~name:Tool_hooks.Skill.name ~id:Tool_hooks.Skill.id
+      ~description:Tool_hooks.Skill.description ~permission_action:"skill"
+      ~codemode:Direct;
+    definition ~name:Tool_hooks.Wait.name ~id:Tool_hooks.Wait.id
+      ~description:Tool_hooks.Wait.description ~permission_action:"wait"
+      ~codemode:Direct;
+    definition ~name:Tool_hooks.Cancel.name ~id:Tool_hooks.Cancel.id
+      ~description:Tool_hooks.Cancel.description
+      ~permission_action:"cancel" ~codemode:Direct;
+    definition ~name:Tool_hooks.Env_secret.name
+      ~id:Tool_hooks.Env_secret.id
+      ~description:Tool_hooks.Env_secret.description
+      ~permission_action:"request_secret" ~codemode:Direct;
   ]
   @ List.map
       (fun (d : Tool_namespace.definition) ->
@@ -210,6 +227,21 @@ type context = {
      string)
     result)
     option;
+  (* skill resolution (Skill.resolve + instructions), wait/cancel
+     background-work host, request_secret store+form. [None]
+     settles with the leaf's unavailable wording. *)
+  skill_resolve :
+    (string -> (Instructions.skill option, string) result) option;
+  wait_handler : (unit -> (string, string) result) option;
+  cancel_handler : (string list -> (string, string) result) option;
+  env_secret_handler :
+    (Tool_hooks.Env_secret.input ->
+    (Tool_hooks.Env_secret.result, string) result)
+    option;
+  (* env-secret plugin hooks: shell create.before injection and
+     tool execute.after scrubbing. [None] when the flag is off. *)
+  shell_env : (unit -> (string * string) list) option;
+  redactor : (unit -> Tool_hooks.Env_secret.redactor) option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
@@ -218,7 +250,9 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
     ?(last_step = false) ?ends_turn_tool ?formatter ?(codemode = false)
     ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
-    ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler () =
+    ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
+    ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
+    ?shell_env ?redactor () =
   {
     cwd;
     session_id;
@@ -237,6 +271,12 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     subagent_handler;
     websearch_handler;
     namespace_handler;
+    skill_resolve;
+    wait_handler;
+    cancel_handler;
+    env_secret_handler;
+    shell_env;
+    redactor;
   }
 
 let format_file context path =
@@ -915,7 +955,12 @@ let execute_shell context call input =
            in
            match
              Tool_bash.execute ~authorize ~cwd:context.cwd
-               ~session_id:context.session_id tool_input
+               ~session_id:context.session_id
+               ~extra_env:
+                 (match context.shell_env with
+                 | Some resolve -> resolve ()
+                 | None -> [])
+               tool_input
            with
            | Error message -> failed call "tool.execution" message
            | Ok output ->
@@ -1151,6 +1196,151 @@ let execute_webfetch context call input =
                            ("output", Message.String result.output.output);
                          ]))))
 
+let execute_skill context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let id = req_string decoder "id" in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_hooks.Skill.id })
+       with
+      | Error message -> failed call "tool.execution" message
+      | Ok tool_input -> (
+          match context.skill_resolve with
+          | None ->
+              failed call "tool.execution"
+                (Tool_hooks.Skill.unable_to_load tool_input.id)
+          | Some resolve -> (
+              let authorize (request : Tool_hooks.permission_request) =
+                authorize context call ~action:request.action
+                  ~resources:request.resources ~save:request.save
+              in
+              match Tool_hooks.Skill.execute ~authorize ~resolve tool_input with
+              | Error message -> failed call "tool.execution" message
+              | Ok result ->
+                  completed_text call ~content:result.content
+                    ~metadata:(metadata_of_json result.metadata)
+                    ~output:
+                      (Some
+                         (Message.Object
+                            [
+                              ( "directory",
+                                Message.String result.output.directory );
+                              ("content", Message.String result.output.content);
+                            ])))))
+
+let execute_wait context call =
+  match context.wait_handler with
+  | None -> failed call "tool.execution" "No background jobs are currently running."
+  | Some handler -> (
+      match handler () with
+      | Error message -> failed call "tool.execution" message
+      | Ok content ->
+          completed_text call ~content ~metadata:None
+            ~output:(Some (Message.String content)))
+
+let execute_cancel context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let ids =
+        match List.assoc_opt "ids" decoder.fields with
+        | Some (Message.Array values) ->
+            List.filter_map
+              (function
+                | Message.String value -> Some value
+                | _ ->
+                    issue decoder "ids" "Expected a string";
+                    None)
+              values
+        | Some _ ->
+            issue decoder "ids" "Expected an array";
+            []
+        | None ->
+            issue decoder "ids" "Missing key";
+            []
+      in
+      if ids = [] && decoder.issues = [] then
+        issue decoder "ids" "Expected a length of at least 1";
+      (match finish_decode call.name input decoder (fun () -> ids) with
+      | Error message -> failed call "tool.execution" message
+      | Ok ids -> (
+          match context.cancel_handler with
+          | None ->
+              let content =
+                Tool_hooks.Cancel.execute
+                  ~outcome:(fun _ -> Tool_hooks.Cancel.Missing)
+                  ids
+              in
+              completed_text call ~content ~metadata:None
+                ~output:(Some (Message.String content))
+          | Some handler -> (
+              match handler ids with
+              | Error message -> failed call "tool.execution" message
+              | Ok content ->
+                  completed_text call ~content ~metadata:None
+                    ~output:(Some (Message.String content)))))
+
+let execute_env_secret context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let name = req_string decoder "name" in
+      let reason = opt_string decoder "reason" in
+      let scope =
+        match opt_string decoder "scope" with
+        | None -> None
+        | Some text -> (
+            match Tool_hooks.Env_secret.scope_of_string text with
+            | Some scope -> Some scope
+            | None ->
+                issue decoder "scope"
+                  "Expected \"project\" or \"global\"";
+                None)
+      in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_hooks.Env_secret.name; reason; scope })
+       with
+      | Error message -> failed call "tool.execution" message
+      | Ok tool_input -> (
+          (* Permission is asserted here, as the leaf does, before
+             the host store/form handler runs. *)
+          let request = Tool_hooks.Env_secret.permission_request tool_input in
+          if
+            not
+              (authorize context call ~action:request.action
+                 ~resources:request.resources ~save:request.save)
+          then
+            failed call "tool.execution"
+              ("Permission denied: " ^ Tool_hooks.Env_secret.name)
+          else
+            match context.env_secret_handler with
+            | None ->
+                failed call "tool.execution"
+                  (Printf.sprintf
+                     "%s is still not set. The user has to add it in                       OpenCode Secrets (the desktop app's Settings                       \xe2\x80\xba Secrets, or /secret %s in its composer)                       before shell commands can use it."
+                     tool_input.name tool_input.name)
+            | Some handler -> (
+                match handler tool_input with
+                | Error message -> failed call "tool.execution" message
+                | Ok result ->
+                    completed_text call ~content:result.content
+                      ~metadata:(metadata_of_json result.metadata)
+                      ~output:
+                        (Some
+                           (Message.Object
+                              [
+                                ("name", Message.String result.output.name);
+                                ( "status",
+                                  Message.String result.output.status );
+                                ( "scope",
+                                  Message.String
+                                    (Tool_hooks.Env_secret.scope_to_string
+                                       result.output.scope) );
+                              ])))))
+
 let execute_hosted context call handler unavailable =
   match handler with
   | None -> failed call "tool.execution" unavailable
@@ -1168,7 +1358,7 @@ let execute_hook : (context -> call -> settled) option ref = ref None
 
 (* ---------- one call ---------- *)
 
-let execute_call context call =
+let execute_call_inner context call =
   try
     if call.provider_executed then
       (* Hosted calls settle from the provider stream, never here;
@@ -1200,6 +1390,10 @@ let execute_call context call =
                      "Unable to search the web for " ^ query
                  | _ -> "Unable to search the web")
              | _ -> "Unable to search the web")
+      | "skill" -> execute_skill context call call.input
+      | "wait" -> execute_wait context call
+      | "cancel" -> execute_cancel context call call.input
+      | "request_secret" -> execute_env_secret context call call.input
       | "structured_output" ->
           if context.codemode then
             failed call "tool.execution"
@@ -1260,6 +1454,46 @@ let execute_call context call =
   | Corrected_call feedback -> failed call "permission.rejected" feedback
   | Declined_call -> settle call Declined
   | exn -> failed call "tool.execution" (Printexc.to_string exn)
+
+(* env-secret tool execute.after: scrub settled content/output/
+   metadata and error messages through the redactor. *)
+let scrub_settled context settled =
+  match context.redactor with
+  | None -> settled
+  | Some resolve -> (
+      let redactor = resolve () in
+      if not redactor.active then settled
+      else
+        let scrub_json json =
+          message_of_json (redactor.value (json_of_message json))
+        in
+        let outcome =
+          match settled.outcome with
+          | Completed { content; metadata; output } ->
+              Completed
+                {
+                  content =
+                    List.map
+                      (function
+                        | Message.ToolText { text } ->
+                            Message.ToolText { text = redactor.text text }
+                        | file -> file)
+                      content;
+                  metadata =
+                    Option.map
+                      (List.map (fun (key, value) ->
+                           (redactor.text key, scrub_json value)))
+                      metadata;
+                  output = Option.map scrub_json output;
+                }
+          | Failed error ->
+              Failed { error with message = redactor.text error.message }
+          | Declined -> Declined
+        in
+        settle settled.call outcome)
+
+let execute_call context call =
+  scrub_settled context (execute_call_inner context call)
 
 (* A step's calls in order. After a decline the remaining calls do
    not run and settle interrupted, as failUnsettledTools does when

@@ -69,7 +69,7 @@ let () =
   check "plain names"
     (names plain
     = [ "edit"; "glob"; "grep"; "patch"; "question"; "read"; "shell";
-        "subagent"; "webfetch"; "write"; "execute" ]);
+        "skill"; "subagent"; "webfetch"; "write"; "execute" ]);
   let execute = List.nth plain (List.length plain - 1) in
   check "execute description"
     (String.length execute.description > 0
@@ -92,7 +92,8 @@ let () =
      gains timeout/background inputs. *)
   let full_mode = { Codemode.plain_mode with full = true } in
   let full = Runner_provider.model_tools ~mode:full_mode () in
-  check "full names" (names full = [ "question"; "subagent"; "execute" ]);
+  check "full names"
+    (names full = [ "cancel"; "question"; "skill"; "subagent"; "execute" ]);
   let full_execute = List.nth full (List.length full - 1) in
   (match full_execute.input_schema with
    | Message.Object fields -> (
@@ -111,7 +112,8 @@ let () =
   check "denied names"
     (names denied
     = List.sort String.compare
-        ([ "edit"; "patch"; "question"; "read"; "shell"; "subagent"; "write" ]
+        ([ "cancel"; "edit"; "patch"; "question"; "read"; "shell"; "skill";
+           "subagent"; "write" ]
         @ List.map Tool_namespace.effective_name
             Tool_namespace.definitions));
 
@@ -122,7 +124,8 @@ let () =
   check "structured names"
     (names with_structured
     = [ "edit"; "glob"; "grep"; "patch"; "question"; "read"; "shell";
-        "structured_output"; "subagent"; "webfetch"; "write"; "execute" ]);
+        "skill"; "structured_output"; "subagent"; "webfetch"; "write";
+        "execute" ]);
   let structured =
     List.find
       (fun (tool : Provider_openai.tool) -> tool.name = "structured_output")

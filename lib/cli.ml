@@ -2025,6 +2025,1205 @@ let compaction_auto_hook :
 let compaction_overflow_hook : (context -> string -> bool) option ref =
   ref None
 
+(* ---------- host-hook tools wiring (question/subagent/websearch/
+   skill/wait/cancel/request_secret) ----------
+
+   The leaves live in Tool_task/Tool_web/Tool_hooks; this is the
+   location composition: form ask over the session deep form state
+   (terminal prompt on a tty, external client reply while serving,
+   non-interactive cancellation otherwise), subagent child sessions
+   run on a thread with background-result notice delivery, the
+   websearch service over the five provider plugins, skill
+   resolution from the configured sources, wait/cancel over the
+   codemode job registry + child sessions + inbox, and the
+   env-secret store (sqlite env_secret table when wired) with
+   shell injection and output scrubbing. *)
+
+let flag_of ctx key =
+  Server_seed.resolve_flags ~channel:app_channel ctx.config_entries
+  |> List.assoc_opt key
+  |> Option.map (fun (state : Server_seed.flag_state) -> state.enabled)
+  |> Option.value ~default:false
+
+(* True while serving: form asks wait for an external client reply
+   instead of prompting/cancelling locally. *)
+let form_client_attached = ref false
+
+let question_cancelled_feedback =
+  "This non-interactive run cannot ask the user questions, so the question \
+   was cancelled. Continue without an answer; make reasonable assumptions \
+   and state them."
+
+type form_field = {
+  key : string;
+  title : string option;
+  description : string option;
+  type_ : string;
+  required : bool;
+  custom : bool;
+  default : string option;
+  options : (string * string * string option) list;
+}
+
+let form_field_json field =
+  Json.Object
+    ([
+       ("key", Json.String field.key);
+       ("type", Json.String field.type_);
+       ("required", Json.Bool field.required);
+       ("custom", Json.Bool field.custom);
+     ]
+    @ (match field.title with
+      | Some title -> [ ("title", Json.String title) ]
+      | None -> [])
+    @ (match field.description with
+      | Some description -> [ ("description", Json.String description) ]
+      | None -> [])
+    @ (match field.default with
+      | Some default -> [ ("default", Json.String default) ]
+      | None -> [])
+    @
+    if field.options = [] then []
+    else
+      [
+        ( "options",
+          Json.Array
+            (List.map
+               (fun (value, label, description) ->
+                 Json.Object
+                   ([
+                      ("value", Json.String value);
+                      ("label", Json.String label);
+                    ]
+                   @
+                   match description with
+                   | Some description ->
+                       [ ("description", Json.String description) ]
+                   | None -> []))
+               field.options) );
+      ])
+
+type form_outcome =
+  | Form_answered of (string * Json.t) list
+  | Form_cancelled of string option
+
+let read_terminal_line () =
+  try
+    match input_line stdin with
+    | line -> Some line
+    | exception End_of_file -> None
+  with _ -> None
+
+(* Terminal form UI: numbered options, free text when custom,
+   comma-separated numbers for multiselect, EOF cancels. *)
+let terminal_form ~title fields =
+  Printf.printf "%s\n%!" title;
+  let rec go acc = function
+    | [] -> Form_answered (List.rev acc)
+    | field :: rest ->
+        (match field.title with
+        | Some title -> Printf.printf "%s\n%!" title
+        | None -> ());
+        (match field.description with
+        | Some description -> Printf.printf "%s\n%!" description
+        | None -> ());
+        List.iteri
+          (fun index (_, label, description) ->
+            Printf.printf "  %d. %s%s\n%!" (index + 1) label
+              (match description with
+              | Some description -> " - " ^ description
+              | None -> ""))
+          field.options;
+        if field.custom && field.options <> [] then
+          Printf.printf "  Type your own answer\n%!";
+        Printf.printf "> %!";
+        (match read_terminal_line () with
+        | None -> Form_cancelled None
+        | Some line ->
+            let line = String.trim line in
+            let pick text =
+              match int_of_string_opt text with
+              | Some number
+                when number >= 1 && number <= List.length field.options ->
+                  let value, _, _ = List.nth field.options (number - 1) in
+                  Some value
+              | _ -> None
+            in
+            let answer =
+              if field.type_ = "multiselect" then
+                let values =
+                  String.split_on_char ',' line
+                  |> List.filter_map (fun part ->
+                         let part = String.trim part in
+                         match pick part with
+                         | Some value -> Some value
+                         | None -> if part = "" then None else Some part)
+                in
+                Json.Array (List.map (fun value -> Json.String value) values)
+              else
+                match pick line with
+                | Some value -> Json.String value
+                | None ->
+                    if line = "" then
+                      Json.String (Option.value field.default ~default:"")
+                    else Json.String line
+            in
+            go ((field.key, answer) :: acc) rest)
+  in
+  go [] fields
+
+(* Form.ask: register the form in the deep state (clients list /
+   reply / cancel it through the server routes), then settle by
+   surface. [timeout_ms] bounds the external wait (websearch
+   provider selection: 1 minute). *)
+let form_ask ctx ~session_id ~title ~metadata ~fields ?timeout_ms
+    ?cancel_message () =
+  let entry =
+    Session_deep.form_create ctx.deep ~id:None ~session_id ~title
+      ~metadata:(Some metadata)
+      ~fields:(List.map form_field_json fields)
+  in
+  match entry with
+  | Error _ -> Form_cancelled cancel_message
+  | Ok entry ->
+      let settle outcome =
+        (match outcome with
+        | Form_answered answer ->
+            ignore
+              (Session_deep.form_reply ctx.deep ~id:entry.form_id ~answer)
+        | Form_cancelled message ->
+            ignore
+              (Session_deep.form_cancel ctx.deep ~id:entry.form_id ~message));
+        outcome
+      in
+      if !form_client_attached then
+        let deadline =
+          Option.map
+            (fun ms -> Unix.gettimeofday () +. (float_of_int ms /. 1000.))
+            timeout_ms
+        in
+        let rec poll () =
+          match Session_deep.form_get ctx.deep entry.form_id with
+          | Some current -> (
+              match Json.find "status" current.state with
+              | Some (Json.String "answered") -> (
+                  match Json.find "answer" current.state with
+                  | Some (Json.Object answer) -> Form_answered answer
+                  | _ -> Form_answered [])
+              | Some (Json.String "cancelled") ->
+                  Form_cancelled
+                    (match Json.find "message" current.state with
+                    | Some (Json.String message) -> Some message
+                    | _ -> cancel_message)
+              | _ ->
+                  if
+                    match deadline with
+                    | Some deadline -> Unix.gettimeofday () >= deadline
+                    | None -> false
+                  then settle (Form_cancelled cancel_message)
+                  else (
+                    Thread.delay 0.05;
+                    poll ()))
+          | None -> Form_cancelled cancel_message
+        in
+        poll ()
+      else if Unix.isatty Unix.stdin && Unix.isatty Unix.stdout then
+        settle (terminal_form ~title fields)
+      else settle (Form_cancelled cancel_message)
+
+let question_ask_of ctx =
+  fun (request : Tool_task.Question.form_request) ->
+    let fields =
+      List.map
+        (fun (field : Tool_task.Question.field) ->
+          {
+            key = field.key;
+            title = Some field.title;
+            description = Some field.description;
+            type_ = field.type_;
+            required = true;
+            custom = field.custom;
+            default = None;
+            options =
+              List.map
+                (fun (value, label, description) ->
+                  (value, label, Some description))
+                field.options;
+          })
+        request.fields
+    in
+    match
+      form_ask ctx ~session_id:request.session_id ~title:request.title
+        ~metadata:request.metadata ~fields
+        ~cancel_message:question_cancelled_feedback ()
+    with
+    | Form_cancelled message -> Tool_task.Question.Cancelled message
+    | Form_answered answer ->
+        Tool_task.Question.Answered
+          (List.map
+             (fun (key, value) ->
+               ( key,
+                 match value with
+                 | Json.Array values ->
+                     Tool_task.Question.Multiple
+                       (List.filter_map Json.as_string values)
+                 | Json.String value -> Tool_task.Question.Single value
+                 | other ->
+                     Tool_task.Question.Single (Json.to_string other) ))
+             answer)
+
+(* ---------- subagent child sessions ---------- *)
+
+(* Running/finished subagent children started by the subagent tool
+   in this process: child id -> (parent id, agent, description,
+   started ms, state). State: running | completed | error |
+   cancelled, with the report body once settled. *)
+type subagent_job = {
+  parent_id : string;
+  agent : string;
+  description : string;
+  started_ms : int;
+  mutable status : string;
+  mutable completed_ms : int option;
+  mutable body : string option;
+  mutable claimed : bool;
+}
+
+let subagent_jobs : (string, subagent_job) Hashtbl.t = Hashtbl.create 16
+let subagent_jobs_mutex = Mutex.create ()
+
+let with_subagent_jobs f =
+  Mutex.lock subagent_jobs_mutex;
+  let result = try f () with exn -> Mutex.unlock subagent_jobs_mutex; raise exn in
+  Mutex.unlock subagent_jobs_mutex;
+  result
+
+let last_assistant_text (session : Session.t) =
+  Session.history session
+  |> List.rev
+  |> List.find_map (function
+       | Message.Assistant message ->
+           let texts =
+             List.filter_map
+               (function
+                 | Message.Text { text; _ } -> Some text | _ -> None)
+               message.content
+           in
+           if texts = [] then None else Some (String.concat "\n" texts)
+       | _ -> None)
+
+(* background-result notice for a settled subagent, admitted into
+   the parent inbox (synthetic, steer) unless claimed/cancelled. *)
+let deliver_subagent_notice ctx job child_id =
+  let state = if job.status = "error" then "error" else "completed" in
+  let body = Option.value job.body ~default:state in
+  let text =
+    Printf.sprintf
+      "<background-result kind=\"subagent\" id=\"%s\" state=\"%s\">\n%s\n</background-result>"
+      child_id state body
+  in
+  ignore
+    (Session_deep.admit ctx.deep ~session_id:job.parent_id
+       ~id:("msg_" ^ Message.Identifier.ascending ())
+       ~kind:"synthetic"
+       ~payload:
+         (Json.Object
+            [
+              ("text", Json.String text);
+              ( "metadata",
+                Json.Object
+                  [
+                    ("source", Json.String "subagent");
+                    ("childID", Json.String child_id);
+                    ("state", Json.String state);
+                  ] );
+            ])
+       ~delivery:"steer" ~admitted_after:0)
+
+let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
+  fun input ->
+    let json =
+      match input with
+      | Message.Object fields ->
+          Json.Object
+            (List.map
+               (fun (key, value) ->
+                 ( key,
+                   match value with
+                   | Message.String text -> Json.String text
+                   | Message.Int number -> Json.Number (string_of_int number)
+                   | Message.Float number ->
+                       Json.Number (Printf.sprintf "%g" number)
+                   | Message.Bool value -> Json.Bool value
+                   | Message.Null -> Json.Null
+                   | _ -> Json.String (Tool_loop.json_to_string value) ))
+               fields)
+      | _ -> Json.Object []
+    in
+    match Tool_task.Subagent.input_of_json json with
+    | Error message -> Error message
+    | Ok tool_input ->
+        let policy = Permission.from_rules [ agent.Agent.permissions ] in
+        let authorize (request : Tool_task.permission_request) =
+          (Permission.evaluate policy request.action
+             (List.hd request.resources))
+            .effect
+          <> Permission.Deny
+        in
+        let wait =
+          flag_of ctx "full_codemode" && flag_of ctx "codemode_wait"
+          && not (flag_of ctx "subagent_join")
+        in
+        let join = flag_of ctx "subagent_join" in
+        let is_running child_id =
+          with_subagent_jobs (fun () ->
+              match Hashtbl.find_opt subagent_jobs child_id with
+              | Some job -> job.status = "running"
+              | None -> false)
+        in
+        let start_job (recovery : Tool_task.Subagent.recovery) =
+          let job =
+            {
+              parent_id = recovery.parent_session_id;
+              agent = recovery.agent;
+              description = recovery.description;
+              started_ms = int_of_float (Unix.gettimeofday () *. 1000.);
+              status = "running";
+              completed_ms = None;
+              body = None;
+              claimed = false;
+            }
+          in
+          with_subagent_jobs (fun () ->
+              Hashtbl.replace subagent_jobs recovery.child_session_id job);
+          let _thread =
+            Thread.create
+              (fun () ->
+                let outcome =
+                  match
+                    Session_store.get ctx.store recovery.child_session_id
+                  with
+                  | None -> Error "Subagent session not found"
+                  | Some child -> run_child child
+                in
+                let deliver =
+                  with_subagent_jobs (fun () ->
+                      if job.status = "cancelled" then false
+                      else (
+                        job.status <-
+                          (match outcome with
+                          | Ok () -> "completed"
+                          | Error _ -> "error");
+                        job.completed_ms <-
+                          Some (int_of_float (Unix.gettimeofday () *. 1000.));
+                        job.body <-
+                          (match
+                             Session_store.get ctx.store
+                               recovery.child_session_id
+                           with
+                          | Some child -> (
+                              match last_assistant_text child with
+                              | Some text -> Some text
+                              | None -> (
+                                  match outcome with
+                                  | Error message -> Some message
+                                  | Ok () -> None))
+                          | None -> (
+                              match outcome with
+                              | Error message -> Some message
+                              | Ok () -> None));
+                        not job.claimed))
+                in
+                (match
+                   Session_store.get ctx.store recovery.child_session_id
+                 with
+                | Some child -> persist_session ctx child
+                | None -> ());
+                if deliver then
+                  deliver_subagent_notice ctx job recovery.child_session_id)
+              ()
+          in
+          ()
+        in
+        (match
+           Tool_task.Subagent.execute ~store:ctx.store ~agents:ctx.agents
+             ~authorize ~parent_session_id:session.Session.id ~wait ~join
+             ~is_running ~start_job tool_input
+         with
+        | Error message -> Error message
+        | Ok result ->
+            ignore emit;
+            (match
+               Session_store.get ctx.store result.output.session_id
+             with
+            | Some child -> persist_session ctx child
+            | None -> ());
+            Ok
+              ( result.content,
+                Some
+                  (Message.Object
+                     [
+                       ("sessionID", Message.String result.output.session_id);
+                       ("status", Message.String result.output.status);
+                       ("output", Message.String result.output.output);
+                     ]),
+                Some
+                  [
+                    ("sessionID", Message.String result.output.session_id);
+                    ("status", Message.String result.output.status);
+                  ] ))
+
+(* ---------- websearch ---------- *)
+
+let websearch_transport ~url ~accept ~headers ~body =
+  let config_path, config_channel =
+    Filename.open_temp_file ~mode:[ Open_wronly ] "opencode-websearch-"
+      ".curl"
+  in
+  Unix.chmod config_path 0o600;
+  let escape value =
+    let buffer = Buffer.create (String.length value) in
+    String.iter
+      (fun c ->
+        match c with
+        | '"' -> Buffer.add_string buffer "\\\""
+        | '\\' -> Buffer.add_string buffer "\\\\"
+        | '\n' | '\r' -> ()
+        | c -> Buffer.add_char buffer c)
+      value;
+    Buffer.contents buffer
+  in
+  List.iter
+    (fun (name, value) ->
+      Printf.fprintf config_channel "header = \"%s: %s\"\n" name
+        (escape value))
+    (("Accept", accept) :: ("Content-Type", "application/json") :: headers);
+  close_out config_channel;
+  let body_text = Json.to_string body in
+  let body_r, body_w = Unix.pipe () in
+  let out_r, out_w = Unix.pipe () in
+  let err_r, err_w = Unix.pipe () in
+  let pid =
+    try
+      Unix.create_process "curl"
+        [|
+          "curl";
+          "-sS";
+          "-i";
+          "--max-time";
+          "25";
+          "-K";
+          config_path;
+          "-X";
+          "POST";
+          "--data-binary";
+          "@-";
+          url;
+        |]
+        body_r out_w err_w
+    with Unix.Unix_error (error, _, _) ->
+      List.iter Unix.close [ body_r; body_w; out_r; out_w; err_r; err_w ];
+      (try Unix.unlink config_path with _ -> ());
+      raise (Unix.Unix_error (error, "create_process", "curl"))
+  in
+  Unix.close body_r;
+  Unix.close out_w;
+  Unix.close err_w;
+  (try
+     let rec write_all pos =
+       if pos < String.length body_text then
+         let written =
+           Unix.write_substring body_w body_text pos
+             (String.length body_text - pos)
+         in
+         write_all (pos + written)
+     in
+     write_all 0
+   with Unix.Unix_error _ -> ());
+  Unix.close body_w;
+  let read_all fd =
+    let buffer = Buffer.create 4096 in
+    let chunk = Bytes.create 4096 in
+    let rec go () =
+      match Unix.read fd chunk 0 (Bytes.length chunk) with
+      | 0 -> ()
+      | count ->
+          Buffer.add_subbytes buffer chunk 0 count;
+          go ()
+    in
+    (try go () with Unix.Unix_error _ -> ());
+    Unix.close fd;
+    Buffer.contents buffer
+  in
+  let output = read_all out_r in
+  let errors = read_all err_r in
+  let _, status = Unix.waitpid [] pid in
+  (try Unix.unlink config_path with _ -> ());
+  match status with
+  | Unix.WEXITED 0 ->
+      (* Skip intermediate header blocks (proxy CONNECT). *)
+      let rec split_headers text =
+        match String.index_opt text '\n' with
+        | None -> (0, [], text)
+        | Some _ -> (
+            let separator =
+              let rec find i =
+                if i + 3 >= String.length text then None
+                else if String.sub text i 4 = "\r\n\r\n" then Some (i, 4)
+                else if String.sub text i 2 = "\n\n" then Some (i, 2)
+                else find (i + 1)
+              in
+              find 0
+            in
+            match separator with
+            | None -> (0, [], text)
+            | Some (index, width) ->
+                let block = String.sub text 0 index in
+                let rest =
+                  String.sub text (index + width)
+                    (String.length text - index - width)
+                in
+                let lines =
+                  String.split_on_char '\n' block
+                  |> List.map String.trim
+                  |> List.filter (fun line -> line <> "")
+                in
+                (match lines with
+                | status_line :: header_lines ->
+                    let code =
+                      match String.split_on_char ' ' status_line with
+                      | _ :: code :: _ ->
+                          Option.value (int_of_string_opt code) ~default:0
+                      | _ -> 0
+                    in
+                    if code >= 100 && code < 200 then split_headers rest
+                    else
+                      let headers =
+                        List.filter_map
+                          (fun line ->
+                            match String.index_opt line ':' with
+                            | Some colon ->
+                                Some
+                                  ( String.trim
+                                      (String.sub line 0 colon),
+                                    String.trim
+                                      (String.sub line (colon + 1)
+                                         (String.length line - colon - 1)) )
+                            | None -> None)
+                          header_lines
+                      in
+                      (code, headers, rest)
+                | [] -> (0, [], rest)))
+      in
+      Ok (split_headers output)
+  | Unix.WEXITED code ->
+      Error
+        (Printf.sprintf "Web search request failed (curl exit %d)%s" code
+           (if String.trim errors = "" then ""
+            else ": " ^ String.trim errors))
+  | _ -> Error "Web search request failed"
+
+let websearch_service ctx =
+  let configured =
+    match List.assoc_opt "websearch" ctx.config.Config.extra with
+    | Some value -> Tool_hooks.Websearch.selection_of_config value
+    | None -> None
+  in
+  let db = Option.map Store_wiring.db ctx.wired in
+  let kv_get () =
+    match db with
+    | Some db -> Kv.get db Tool_hooks.Websearch.provider_key
+    | None -> None
+  in
+  let kv_set value =
+    match db with
+    | Some db -> Kv.set db Tool_hooks.Websearch.provider_key value
+    | None -> ()
+  in
+  let kv_remove () =
+    match db with
+    | Some db -> Kv.remove db Tool_hooks.Websearch.provider_key
+    | None -> ()
+  in
+  let credential (provider : Tool_hooks.Websearch.provider) =
+    match Credential.active_entry ctx.credentials provider.id with
+    | Some entry -> (
+        match entry.Credential.value with
+        | Credential.Key { key; _ } -> Some key
+        | _ -> Sys.getenv_opt provider.env)
+    | None -> Sys.getenv_opt provider.env
+  in
+  Tool_hooks.Websearch.make_service ~configured ~kv_get ~kv_set ~kv_remove
+    ~execute:(fun provider ~query ->
+      Tool_hooks.Websearch.execute_provider websearch_transport
+        ~user_agent:
+          (Printf.sprintf "opencode/%s/%s/cli" app_channel version)
+        ~credential:(credential provider) provider ~query)
+    ()
+
+let websearch_services : (context * Tool_hooks.Websearch.service) list ref =
+  ref []
+
+let websearch_service_of ctx =
+  match
+    List.find_map
+      (fun (cached, service) -> if cached == ctx then Some service else None)
+      !websearch_services
+  with
+  | Some service -> service
+  | None ->
+      let service = websearch_service ctx in
+      websearch_services := (ctx, service) :: !websearch_services;
+      service
+
+let websearch_available ctx =
+  Tool_hooks.Websearch.available (websearch_service_of ctx)
+
+(* Provider selection consent form (websearch.ts plugin): allow via
+   the listed providers / choose another / disable, 1 minute cap. *)
+let websearch_select_provider ctx ~session_id =
+  let service = websearch_service_of ctx in
+  match Tool_hooks.Websearch.default_provider service with
+  | Ok (Some _) -> Ok Tool_web.Websearch.Random
+  | _ -> (
+      let providers = Tool_hooks.Websearch.providers_sorted in
+      match providers with
+      | [] -> Error "Unable to search the web"
+      | first :: _ -> (
+          ignore first;
+          let fields =
+            [
+              {
+                key = "choice";
+                title = None;
+                description =
+                  Some
+                    "Allow OpenCode to search the web for up-to-date \
+                     information?";
+                type_ = "string";
+                required = true;
+                custom = false;
+                default = None;
+                options =
+                  [
+                    ( "allow",
+                      "Allow search via "
+                      ^ String.concat ", "
+                          (List.map
+                             (fun (p : Tool_hooks.Websearch.provider) ->
+                               p.name)
+                             providers),
+                      None );
+                    ("choose", "Choose another provider", None);
+                    ("disable", "Disable web search", None);
+                  ];
+              };
+            ]
+          in
+          match
+            form_ask ctx ~session_id ~title:"Web Search"
+              ~metadata:
+                (Json.Object [ ("kind", Json.String "websearch.provider") ])
+              ~fields ~timeout_ms:60_000 ()
+          with
+          | Form_cancelled _ -> Ok Tool_web.Websearch.Cancelled
+          | Form_answered answer -> (
+              match List.assoc_opt "choice" answer with
+              | Some (Json.String "disable") ->
+                  Ok Tool_web.Websearch.Disable
+              | Some (Json.String "choose") -> (
+                  let fields =
+                    [
+                      {
+                        key = "provider";
+                        title = None;
+                        description = Some "Choose a provider for web search.";
+                        type_ = "string";
+                        required = true;
+                        custom = false;
+                        default = None;
+                        options =
+                          List.map
+                            (fun (p : Tool_hooks.Websearch.provider) ->
+                              (p.id, p.name, None))
+                            providers;
+                      };
+                    ]
+                  in
+                  match
+                    form_ask ctx ~session_id
+                      ~title:"Choose a web search provider"
+                      ~metadata:
+                        (Json.Object
+                           [ ("kind", Json.String "websearch.provider") ])
+                      ~fields ~timeout_ms:60_000 ()
+                  with
+                  | Form_cancelled _ -> Ok Tool_web.Websearch.Cancelled
+                  | Form_answered answer -> (
+                      match List.assoc_opt "provider" answer with
+                      | Some (Json.String id)
+                        when List.exists
+                               (fun (p : Tool_hooks.Websearch.provider) ->
+                                 p.id = id)
+                               providers ->
+                          Ok (Tool_web.Websearch.Provider id)
+                      | _ -> Error "Unable to search the web"))
+              | _ -> Ok Tool_web.Websearch.Random)))
+
+let websearch_handler_of ctx ~session ~agent =
+  fun input ->
+    let query =
+      match input with
+      | Message.Object fields -> (
+          match List.assoc_opt "query" fields with
+          | Some (Message.String query) -> query
+          | _ -> "")
+      | _ -> ""
+    in
+    let policy = Permission.from_rules [ agent.Agent.permissions ] in
+    let authorize (request : Tool_web.permission_request) =
+      if
+        (Permission.evaluate policy request.action (List.hd request.resources))
+          .effect
+        = Permission.Deny
+      then Error ("Permission denied: " ^ request.action)
+      else Ok ()
+    in
+    let service = websearch_service_of ctx in
+    let search ?provider_id ~query () =
+      Tool_hooks.Websearch.query service ?provider_id
+        ~session_id:session.Session.id ~query ()
+    in
+    let select_provider () =
+      websearch_select_provider ctx ~session_id:session.Session.id
+    in
+    let persist_selection selection =
+      Tool_hooks.Websearch.select service
+        (match selection with
+        | Tool_web.Websearch.Random -> Tool_hooks.Websearch.Random
+        | Tool_web.Websearch.Provider id ->
+            Tool_hooks.Websearch.Provider id
+        | Tool_web.Websearch.Disable -> Tool_hooks.Websearch.Disabled
+        | Tool_web.Websearch.Cancelled -> Tool_hooks.Websearch.Random)
+    in
+    match
+      Tool_web.Websearch.execute ~authorize ~search ~select_provider
+        ~persist_selection { Tool_web.Websearch.query }
+    with
+    | Error message -> Error message
+    | Ok result ->
+        Ok
+          ( result.content,
+            Some
+              (Message.Array
+                 (List.map
+                    (fun (hit : Tool_web.Websearch.search_result) ->
+                      Message.Object
+                        ([ ("url", Message.String hit.url) ]
+                        @ (match hit.title with
+                          | Some title -> [ ("title", Message.String title) ]
+                          | None -> [])
+                        @ (match hit.content with
+                          | Some content ->
+                              [ ("content", Message.String content) ]
+                          | None -> [])
+                        @
+                        match hit.published with
+                        | Some published ->
+                            [ ("published", Message.Float published) ]
+                        | None -> []))
+                    result.output)),
+            Some
+              [ ("provider", Message.String result.metadata_provider) ] )
+
+(* ---------- skill resolution ---------- *)
+
+let skills_of ctx =
+  let paths = Global_paths.current () in
+  let directory = Sys.getcwd () in
+  let sources =
+    Instructions.resolve_sources
+      ~config_directories:
+        [ paths.config; Filename.concat directory ".opencode" ]
+      ~configured:(Option.value ctx.config.Config.skills ~default:[])
+      ~home:paths.home ~location:directory
+  in
+  Instructions.load_skills sources
+
+let skill_resolve_of ctx =
+  fun id ->
+    Ok
+      (List.find_opt
+         (fun (skill : Instructions.skill) -> skill.id = id)
+         (skills_of ctx))
+
+(* ---------- wait / cancel ---------- *)
+
+let wait_jobs_of _ctx ~session =
+  let codemode =
+    Codemode_exec.job_snapshots session.Session.id
+    |> List.map (fun (job : Codemode_exec.job_snapshot) ->
+           Tool_hooks.Wait.job ~id:job.id ~session_id:session.Session.id
+             ~kind:"codemode" ~status:job.status
+             ~started_ms:(int_of_float (job.started_at *. 1000.))
+             ?completed_ms:
+               (Option.map
+                  (fun at -> int_of_float (at *. 1000.))
+                  job.completed_at)
+             ())
+  in
+  let subagents =
+    with_subagent_jobs (fun () ->
+        Hashtbl.fold
+          (fun child_id job acc ->
+            if job.parent_id = session.Session.id then
+              Tool_hooks.Wait.job ~id:child_id
+                ~session_id:session.Session.id ~kind:"subagent"
+                ~status:job.status ~agent:job.agent
+                ~description:job.description ~started_ms:job.started_ms
+                ?completed_ms:job.completed_ms ()
+              :: acc
+            else acc)
+          subagent_jobs [])
+  in
+  codemode @ subagents
+
+let wait_inbox_of ctx ~session =
+  Session_deep.inbox_list ctx.deep session.Session.id
+  |> List.map (fun (item : Session_deep.inbox_item) ->
+         let text =
+           match Json.find "text" item.payload with
+           | Some (Json.String text) -> text
+           | _ -> ""
+         in
+         let metadata =
+           match Json.find "metadata" item.payload with
+           | Some (Json.Object fields) -> fields
+           | _ -> []
+         in
+         {
+           Tool_hooks.Wait.id = item.id;
+           kind = item.kind;
+           delivery = item.delivery;
+           text;
+           metadata;
+         })
+
+let wait_handler_of ctx ~session =
+  fun () ->
+    let jobs () = wait_jobs_of ctx ~session in
+    let inbox () = wait_inbox_of ctx ~session in
+    let cancel_inbox inbox_id =
+      match Session_deep.find_inbox ctx.deep inbox_id with
+      | Some item when item.session_id = session.Session.id ->
+          Session_deep.remove_inbox ctx.deep inbox_id;
+          true
+      | _ -> false
+    in
+    let collect claimable running_ids cap_ms steer_check =
+      List.iter (fun id -> ignore (Codemode_exec.claim_job id)) claimable;
+      let deadline =
+        Unix.gettimeofday () +. (float_of_int cap_ms /. 1000.)
+      in
+      let rec poll () =
+        match steer_check () with
+        | Tool_hooks.Wait.Steer _ as reason -> reason
+        | _ ->
+            let settled =
+              List.exists
+                (fun id ->
+                  match Codemode_exec.job_status id with
+                  | Some status -> status <> "running"
+                  | None ->
+                      with_subagent_jobs (fun () ->
+                          match Hashtbl.find_opt subagent_jobs id with
+                          | Some job -> job.status <> "running"
+                          | None -> false))
+                running_ids
+            in
+            if settled then Tool_hooks.Wait.Job_wake
+            else if cap_ms <= 0 || Unix.gettimeofday () >= deadline then
+              Tool_hooks.Wait.Timeout
+            else (
+              Thread.delay 0.05;
+              poll ())
+      in
+      let woke_by = if cap_ms <= 0 then Tool_hooks.Wait.Timeout else poll () in
+      let finished =
+        claimable
+        |> List.filter_map (fun id ->
+               Codemode_exec.job_snapshots session.Session.id
+               |> List.find_opt (fun (job : Codemode_exec.job_snapshot) ->
+                      job.id = id && job.status <> "running")
+               |> Option.map (fun (job : Codemode_exec.job_snapshot) ->
+                      {
+                        Tool_hooks.Wait.id = job.id;
+                        status = job.status;
+                        duration_ms =
+                          Option.map
+                            (fun completed ->
+                              max 0
+                                (int_of_float
+                                   ((completed -. job.started_at) *. 1000.)))
+                            job.completed_at;
+                        body = job.body;
+                        output_length = None;
+                      }))
+      in
+      (woke_by, finished)
+    in
+    let get id =
+      List.find_opt
+        (fun (job : Tool_hooks.Wait.job) -> job.id = id)
+        (jobs ())
+    in
+    let save text =
+      let paths = Global_paths.current () in
+      let directory =
+        Filename.concat (Filename.concat paths.data "tool-output") ""
+      in
+      (try Unix.mkdir (Filename.concat paths.data "tool-output") 0o700
+       with _ -> ());
+      let path =
+        Filename.concat directory
+          ("tool_" ^ Message.Identifier.ascending () ^ ".txt")
+      in
+      try
+        let channel = open_out_bin path in
+        output_string channel text;
+        close_out channel;
+        Some path
+      with _ -> None
+    in
+    Ok
+      (Tool_hooks.Wait.execute ~session_id:session.Session.id
+         ~cap_ms:Tool_hooks.Wait.max_wait_ms
+         ~now_ms:(fun () -> int_of_float (Unix.gettimeofday () *. 1000.))
+         ~jobs ~inbox ~cancel_inbox ~collect ~get ~save)
+
+let cancel_handler_of ctx ~session =
+  fun ids ->
+    let outcome id =
+      let codemode =
+        Codemode_exec.job_snapshots session.Session.id
+        |> List.find_opt (fun (job : Codemode_exec.job_snapshot) ->
+               job.id = id && job.status = "running")
+      in
+      match codemode with
+      | Some _ ->
+          if Codemode_exec.cancel_job id then Tool_hooks.Cancel.Cancelled
+          else Tool_hooks.Cancel.Finished
+      | None -> (
+          (* Subagent child session of the caller. *)
+          match Session_store.get ctx.store id with
+          | Some child when child.Session.parentID = Some session.Session.id ->
+              let reported =
+                wait_inbox_of ctx ~session
+                |> List.exists (fun (item : Tool_hooks.Wait.inbox_item) ->
+                       item.kind = "synthetic"
+                       && List.assoc_opt "childID" item.metadata
+                          = Some (Json.String id))
+              in
+              let busy =
+                with_subagent_jobs (fun () ->
+                    match Hashtbl.find_opt subagent_jobs id with
+                    | Some job -> job.status = "running"
+                    | None -> false)
+                || Session_deep.is_active ctx.deep id
+              in
+              if not busy then
+                if reported then Tool_hooks.Cancel.Finished
+                else Tool_hooks.Cancel.Missing
+              else (
+                with_subagent_jobs (fun () ->
+                    match Hashtbl.find_opt subagent_jobs id with
+                    | Some job ->
+                        job.status <- "cancelled";
+                        job.completed_ms <-
+                          Some (int_of_float (Unix.gettimeofday () *. 1000.))
+                    | None -> ());
+                if reported then Tool_hooks.Cancel.Finished
+                else Tool_hooks.Cancel.Cancelled)
+          | _ -> Tool_hooks.Cancel.Missing)
+    in
+    Ok (Tool_hooks.Cancel.execute ~outcome ids)
+
+(* ---------- env-secret store ---------- *)
+
+type env_secret_row = {
+  name : string;
+  scope : Tool_hooks.Env_secret.scope;
+  value : string;
+}
+
+let env_secret_memory : env_secret_row list ref = ref []
+let env_secret_retired : (string * string) list ref = ref []
+
+let env_secret_project_id _ctx = project_id_of (Sys.getcwd ())
+
+let env_secret_rows ctx =
+  match ctx.wired with
+  | None -> !env_secret_memory
+  | Some wired -> (
+      let db = Store_wiring.db wired in
+      let project_id = env_secret_project_id ctx in
+      match
+        Sqlite_store.query db [ "name"; "scope"; "value" ]
+          (Printf.sprintf
+             "FROM env_secret WHERE scope = 'global' OR project_id = %s \
+              ORDER BY name ASC, scope ASC"
+             (Sqlite_store.sql_text project_id))
+      with
+      | Ok rows ->
+          List.filter_map
+            (function
+              | [ Some name; Some scope; Some value ] ->
+                  Option.map
+                    (fun scope ->
+                      { name; scope; value })
+                    (Tool_hooks.Env_secret.scope_of_string scope)
+              | _ -> None)
+            rows
+      | Error _ -> [])
+
+let env_secret_summaries ctx =
+  List.map
+    (fun row ->
+      { Tool_hooks.Env_secret.name = row.name; scope = row.scope })
+    (env_secret_rows ctx)
+
+(* resolve: project overrides global, reserved names excluded. *)
+let env_secret_resolved ctx =
+  if not (flag_of ctx "env_secrets") then []
+  else
+    let rows = env_secret_rows ctx in
+    let names =
+      List.sort_uniq String.compare (List.map (fun row -> row.name) rows)
+    in
+    List.filter_map
+      (fun name ->
+        if List.mem name Tool_hooks.Env_secret.reserved_names then None
+        else
+          let effective =
+            match
+              List.find_opt
+                (fun row ->
+                  row.name = name
+                  && row.scope = Tool_hooks.Env_secret.Project)
+                rows
+            with
+            | Some _ as row -> row
+            | None -> List.find_opt (fun row -> row.name = name) rows
+          in
+          Option.map (fun row -> (row.name, row.value)) effective)
+      names
+
+let env_secret_handler_of ctx ~session =
+  fun (input : Tool_hooks.Env_secret.input) ->
+    let ask (request : Tool_hooks.Env_secret.form_request) =
+      let fields =
+        [
+          {
+            key = "status";
+            title = Some "Status";
+            description =
+              Some
+                (Printf.sprintf
+                   "Choose Done once %s is added in OpenCode Secrets."
+                   request.name);
+            type_ = "string";
+            required = true;
+            custom = false;
+            default = None;
+            options =
+              [
+                ("saved", "Done, it is added", None);
+                ("skipped", "Not now", None);
+              ];
+          };
+          {
+            key = "scope";
+            title = Some "Scope";
+            description = None;
+            type_ = "string";
+            required = false;
+            custom = false;
+            default =
+              Some
+                (Tool_hooks.Env_secret.scope_to_string request.default_scope);
+            options =
+              [ ("project", "Project", None); ("global", "Global", None) ];
+          };
+        ]
+      in
+      let metadata =
+        Json.Object
+          ([
+             ("kind", Json.String "env-secret");
+             ("message", Json.String request.message);
+             ("name", Json.String request.name);
+             ( "defaultScope",
+               Json.String
+                 (Tool_hooks.Env_secret.scope_to_string
+                    request.default_scope) );
+             ("projectID", Json.String (env_secret_project_id ctx));
+           ]
+          @
+          match request.reason with
+          | Some reason -> [ ("reason", Json.String reason) ]
+          | None -> [])
+      in
+      match
+        form_ask ctx ~session_id:session.Session.id ~title:request.title
+          ~metadata ~fields ()
+      with
+      | Form_cancelled message -> Tool_hooks.Env_secret.Cancelled message
+      | Form_answered answer ->
+          let status =
+            match List.assoc_opt "status" answer with
+            | Some (Json.String status) -> status
+            | _ -> "skipped"
+          in
+          let scope =
+            match List.assoc_opt "scope" answer with
+            | Some (Json.String scope) ->
+                Tool_hooks.Env_secret.scope_of_string scope
+            | _ -> None
+          in
+          Tool_hooks.Env_secret.Answered { status; scope }
+    in
+    Tool_hooks.Env_secret.execute
+      ~authorize:(fun _ -> true)
+      ~list:(fun () -> env_secret_summaries ctx)
+      ~ask input
+
+(* ---------- assembled hooks ---------- *)
+
+let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
+    Session_runner.tool_hooks =
+  {
+    Session_runner.question_ask = Some (question_ask_of ctx);
+    subagent_handler =
+      Some (subagent_handler_of ctx ~session ~agent ~emit ~run_child);
+    websearch_handler = Some (websearch_handler_of ctx ~session ~agent);
+    skill_resolve = Some (skill_resolve_of ctx);
+    wait_handler = Some (wait_handler_of ctx ~session);
+    cancel_handler = Some (cancel_handler_of ctx ~session);
+    env_secret_handler = Some (env_secret_handler_of ctx ~session);
+    shell_env =
+      (if flag_of ctx "env_secrets" then
+         Some (fun () -> env_secret_resolved ctx)
+       else None);
+    redactor =
+      (if flag_of ctx "env_secrets" then
+         Some
+           (fun () ->
+             Tool_hooks.Env_secret.create_redactor
+               (env_secret_resolved ctx) !env_secret_retired)
+       else None);
+  }
+
+
 let rec stream_turn ctx ~session ~agent_id ~model ~emit =
   stream_turn_depth ctx ~depth:0 ~overflow_recovered:false ~session
     ~agent_id ~model ~emit
@@ -2177,9 +3376,25 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         stop = (fun _ -> ());
       }
     in
+    let hooks =
+      tool_hooks_of ctx ~session ~agent:(agent_info ctx agent_id) ~emit
+        ~run_child:(fun child ->
+          stream_turn ctx ~session:child
+            ~agent_id:
+              (Option.value child.Session.agent ~default:"general")
+            ~model:
+              (Option.value child.Session.model ~default:empty_model_ref)
+            ~emit)
+    in
     let context =
       Tool_loop.make_context ~cwd:(Sys.getcwd ()) ~session_id:session.id
-        ~formatter:ctx.formatter ()
+        ~formatter:ctx.formatter ?question_ask:hooks.question_ask
+        ?subagent_handler:hooks.subagent_handler
+        ?websearch_handler:hooks.websearch_handler
+        ?skill_resolve:hooks.skill_resolve ?wait_handler:hooks.wait_handler
+        ?cancel_handler:hooks.cancel_handler
+        ?env_secret_handler:hooks.env_secret_handler
+        ?shell_env:hooks.shell_env ?redactor:hooks.redactor ()
     in
     let handler =
       Codemode_exec.registry_handler
@@ -2240,6 +3455,14 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
            | Some info -> Some (info.id, info.model_id)
            | None -> Some (model.id, model.id))
       ~todo_enabled:(flag "todo")
+      ~websearch:(websearch_available ctx)
+      ~env_secrets:(flag "env_secrets")
+      ~subagent_join:(flag "subagent_join")
+      ~subagent_description:
+        (Tool_task.Subagent.available_description ~registry:ctx.agents
+           ~selected:agent
+           (Tool_task.Subagent.description ~wait
+              ~join:(flag "subagent_join") ()))
       ~delegate:
         (not (Permission.is_action_denied policy "subagent")
         && Tool_task.Subagent.depth_reached ~store:ctx.store
@@ -5297,6 +6520,7 @@ let seed_server_lists ctx paths directory =
       Cli_wire.v1_status_json ~db_path:paths.db)
 
 let serve_command args =
+  form_client_attached := true;
   if has_help args then begin
     print_string serve_help;
     0

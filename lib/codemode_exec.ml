@@ -3539,6 +3539,9 @@ type job = {
   (* Set when the result was already returned inline (the blocked
      call collected it), so no notice is delivered for it. *)
   mutable claimed : bool;
+  mutable completed_at : float option;
+  (* cancel tool: quiet cancellation, no notice is delivered. *)
+  mutable cancelled : bool;
 }
 
 type job_info = { id : string; session_id : string; started_at : float }
@@ -3632,6 +3635,8 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) code =
       status = "running";
       outcome = None;
       claimed = false;
+      completed_at = None;
+      cancelled = false;
     }
   in
   Mutex.lock jobs_mutex;
@@ -3702,12 +3707,14 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) code =
         (match outcome with
         | Some outcome ->
             job.outcome <- Some outcome;
-            job.status <-
-              (match outcome with
-              | Success _ -> "completed"
-              | Failure _ -> "error")
+            job.completed_at <- Some (Unix.gettimeofday ());
+            if not job.cancelled then
+              job.status <-
+                (match outcome with
+                | Success _ -> "completed"
+                | Failure _ -> "error")
         | None -> ());
-        let claimed = job.claimed in
+        let claimed = job.claimed || job.cancelled in
         Mutex.unlock jobs_mutex;
         match outcome with
         | None -> ()
@@ -3790,6 +3797,80 @@ let job_status id =
   in
   Mutex.unlock jobs_mutex;
   status
+
+type job_snapshot = {
+  id : string;
+  session_id : string;
+  status : string;
+  started_at : float;
+  completed_at : float option;
+  claimed : bool;
+  body : string option;
+}
+
+let job_body (job : job) =
+  match job.outcome with
+  | None -> None
+  | Some outcome ->
+      let calls tool_calls =
+        List.map
+          (fun (c : tool_call_record) ->
+            { Codemode.tool = c.name; status = c.status; input = c.input })
+          tool_calls
+      in
+      Some
+        (match outcome with
+        | Success { value; warnings; logs; tool_calls; _ } ->
+            Codemode.format_result ~ok:true ~value:(Some value)
+              ~error_message:"" ~error_kind:"" ~suggestions:[]
+              ~warnings:
+                (List.map (fun w -> (w.kind, w.message)) warnings)
+              ~logs (calls tool_calls)
+        | Failure { error; logs; tool_calls; _ } ->
+            Codemode.format_result ~ok:false ~value:None
+              ~error_message:error.message ~error_kind:error.kind
+              ~suggestions:error.suggestions ~warnings:[] ~logs
+              (calls tool_calls))
+
+(* All jobs for a session (wait/cancel background list). *)
+let job_snapshots session_id =
+  Mutex.lock jobs_mutex;
+  let snapshots =
+    Hashtbl.fold
+      (fun _ (job : job) acc ->
+        if job.session_id = session_id then
+          {
+            id = job.id;
+            session_id;
+            status = job.status;
+            started_at = job.started_at;
+            completed_at = job.completed_at;
+            claimed = job.claimed;
+            body = job_body job;
+          }
+          :: acc
+        else acc)
+      jobs []
+  in
+  Mutex.unlock jobs_mutex;
+  List.sort (fun a b -> compare a.started_at b.started_at) snapshots
+
+(* Quiet cancel (Job.cancel quiet): a running job settles as
+   cancelled and sends no notice; false when already settled or
+   claimed (its result still follows). *)
+let cancel_job id =
+  Mutex.lock jobs_mutex;
+  let cancelled =
+    match Hashtbl.find_opt jobs id with
+    | Some job when job.status = "running" && not job.claimed ->
+        job.cancelled <- true;
+        job.status <- "cancelled";
+        job.completed_at <- Some (Unix.gettimeofday ());
+        true
+    | _ -> false
+  in
+  Mutex.unlock jobs_mutex;
+  cancelled
 
 (* Blocks until the job settles (or timeout_ms passes) *)
 let wait_job ?timeout_ms id =
@@ -4079,6 +4160,8 @@ let resume_job (host : host) ~session_id ~job_id =
           status = "running";
           outcome = None;
           claimed = false;
+          completed_at = None;
+          cancelled = false;
         }
       in
       Mutex.lock jobs_mutex;

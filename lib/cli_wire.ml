@@ -93,14 +93,15 @@ let formatter_of_config ~directory config =
 (* Session runner with the location formatter fed in, so
    edit/write/patch format after writing (FileWrite.commit). *)
 let session_runner ~store ~agents ~cwd ~provider ?title_provider ?sleep_ms
-    ?on_event ?ask ?formatter () =
+    ?on_event ?ask ?formatter ?tool_hooks () =
   Session_runner.create ~store ~agents ~cwd ~provider ?title_provider
-    ?sleep_ms ?on_event ?ask ?formatter ()
+    ?sleep_ms ?on_event ?ask ?formatter ?tool_hooks ()
 
 let multistep_runner ~surface ~store ~agents ~cwd ~provider ?title_provider
-    ?sleep_ms ?on_event ?compaction ?formatter ~permission_mode () =
+    ?sleep_ms ?on_event ?compaction ?formatter ?tool_hooks ~permission_mode
+    () =
   Runner_multistep.create ~surface ~store ~agents ~cwd ~provider
-    ?title_provider ?sleep_ms ?on_event ?compaction ?formatter
+    ?title_provider ?sleep_ms ?on_event ?compaction ?formatter ?tool_hooks
     ~permission_mode ()
 
 (* ---------- goal plugin real ops (plugin/goal.ts ctx) ---------- *)
