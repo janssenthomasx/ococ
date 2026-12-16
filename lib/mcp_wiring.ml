@@ -603,6 +603,7 @@ let definitions registry : Tool_loop.definition list =
         id = "mcp." ^ tool.server ^ "." ^ tool.name;
         description = Option.value ~default:"" tool.description;
         permission_action = effective_name tool;
+        codemode = Tool_loop.Codemode;
       })
     (all_tools registry)
 

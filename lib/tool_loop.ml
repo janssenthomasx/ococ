@@ -18,57 +18,68 @@
 
 (* ---------- registry ---------- *)
 
+(* options.codemode in the original: [Direct] is codemode:false,
+   [Codemode] is codemode true/object (the default for plugin/MCP
+   tools), [Full_codemode] is the pinned set whose codemode option
+   only applies under the full_codemode flag (read/edit/write/
+   patch/shell/websearch), direct otherwise. *)
+type codemode_option = Direct | Codemode | Full_codemode
+
 type definition = {
   name : string;
   id : string;
   description : string;
   permission_action : string;
+  codemode : codemode_option;
 }
+
+let definition ~name ~id ~description ~permission_action ~codemode =
+  { name; id; description; permission_action; codemode }
 
 let registry =
   [
-    {
-      name = Tool_read.name;
-      id = Tool_read.id;
-      description = Tool_read.description;
-      permission_action = "read";
-    };
-    {
-      name = Tool_glob.name;
-      id = Tool_glob.id;
-      description = Tool_glob.description;
-      permission_action = "glob";
-    };
-    {
-      name = Tool_grep.name;
-      id = Tool_grep.id;
-      description = Tool_grep.description;
-      permission_action = "grep";
-    };
-    {
-      name = Tool_edit.Edit.name;
-      id = Tool_edit.Edit.id;
-      description = Tool_edit.Edit.description;
-      permission_action = Tool_edit.Edit.permission_action;
-    };
-    {
-      name = Tool_edit.Write.name;
-      id = Tool_edit.Write.id;
-      description = Tool_edit.Write.description;
-      permission_action = Tool_edit.Write.permission_action;
-    };
-    {
-      name = Tool_patch.name;
-      id = Tool_patch.id;
-      description = Tool_patch.description;
-      permission_action = Tool_patch.permission_action;
-    };
-    {
-      name = Tool_bash.name;
-      id = Tool_bash.id;
-      description = Tool_bash.description ();
-      permission_action = "shell";
-    };
+    definition ~name:Tool_read.name ~id:Tool_read.id
+      ~description:Tool_read.description ~permission_action:"read"
+      ~codemode:Full_codemode;
+    definition ~name:Tool_glob.name ~id:Tool_glob.id
+      ~description:Tool_glob.description ~permission_action:"glob"
+      ~codemode:Direct;
+    definition ~name:Tool_grep.name ~id:Tool_grep.id
+      ~description:Tool_grep.description ~permission_action:"grep"
+      ~codemode:Direct;
+    definition ~name:Tool_edit.Edit.name ~id:Tool_edit.Edit.id
+      ~description:Tool_edit.Edit.description
+      ~permission_action:Tool_edit.Edit.permission_action
+      ~codemode:Full_codemode;
+    definition ~name:Tool_edit.Write.name ~id:Tool_edit.Write.id
+      ~description:Tool_edit.Write.description
+      ~permission_action:Tool_edit.Write.permission_action
+      ~codemode:Full_codemode;
+    definition ~name:Tool_patch.name ~id:Tool_patch.id
+      ~description:Tool_patch.description
+      ~permission_action:Tool_patch.permission_action
+      ~codemode:Full_codemode;
+    definition ~name:Tool_bash.name ~id:Tool_bash.id
+      ~description:(Tool_bash.description ()) ~permission_action:"shell"
+      ~codemode:Full_codemode;
+    (* codemode:false built-ins (tool/plugin/{question,subagent,
+       todo,webfetch}.ts); todowrite only registers under the
+       opt-in todo flag, filtered in Runner_provider.model_tools. *)
+    definition ~name:Tool_task.Question.name ~id:Tool_task.Question.id
+      ~description:Tool_task.Question.description
+      ~permission_action:"question" ~codemode:Direct;
+    definition ~name:Tool_task.Subagent.name ~id:Tool_task.Subagent.id
+      ~description:(Tool_task.Subagent.description ())
+      ~permission_action:"subagent" ~codemode:Direct;
+    definition ~name:Tool_task.Todo.name ~id:Tool_task.Todo.id
+      ~description:Tool_task.Todo.description
+      ~permission_action:"todowrite" ~codemode:Direct;
+    definition ~name:Tool_web.Webfetch.name ~id:Tool_web.Webfetch.id
+      ~description:Tool_web.Webfetch.description
+      ~permission_action:"webfetch" ~codemode:Direct;
+    definition ~name:Tool_web.Websearch.name ~id:Tool_web.Websearch.id
+      ~description:(Tool_web.Websearch.description ())
+      ~permission_action:"websearch" ~codemode:Full_codemode;
   ]
 
 let names = List.map (fun definition -> definition.name) registry
@@ -128,6 +139,28 @@ type context = {
   (* structured_output settlement for a Code Mode agent child with a
      schema; [None] is the original's no-expected-output failure. *)
   structured_output : (Message.json -> (string, string) result) option;
+  (* Session todo state (todowrite replaces the full list). *)
+  todo_state : Tool_task.Todo.state;
+  (* Host services for the direct built-ins whose leaf needs one:
+     question form, subagent child sessions, websearch provider.
+     A handler returns model content, structured output and
+     metadata, or the model-facing failure message. [None] settles
+     with the leaf's unavailable wording instead of unknown-tool. *)
+  question_ask :
+    (Tool_task.Question.form_request -> Tool_task.Question.form_state)
+    option;
+  subagent_handler :
+    (Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
+  websearch_handler :
+    (Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
@@ -135,7 +168,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
     ?(last_step = false) ?ends_turn_tool ?formatter ?(codemode = false)
-    ?structured_output () =
+    ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
+    ?question_ask ?subagent_handler ?websearch_handler () =
   {
     cwd;
     session_id;
@@ -149,6 +183,10 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     formatter;
     codemode;
     structured_output;
+    todo_state;
+    question_ask;
+    subagent_handler;
+    websearch_handler;
   }
 
 let format_file context path =
@@ -890,6 +928,191 @@ let execute_shell context call input =
                       output = Some structured;
                     })))
 
+
+(* ---------- direct built-ins: question/subagent/todo/web ---------- *)
+
+let rec json_of_message = function
+  | Message.Null -> Json.Null
+  | Message.Bool value -> Json.Bool value
+  | Message.Int value -> Json.Number (string_of_int value)
+  | Message.Float value -> Json.Number (Printf.sprintf "%g" value)
+  | Message.String value -> Json.String value
+  | Message.Array values -> Json.Array (List.map json_of_message values)
+  | Message.Object fields ->
+      Json.Object (List.map (fun (k, v) -> (k, json_of_message v)) fields)
+
+let rec message_of_json = function
+  | Json.Null -> Message.Null
+  | Json.Bool value -> Message.Bool value
+  | Json.Number text -> (
+      match int_of_string_opt text with
+      | Some value -> Message.Int value
+      | None -> (
+          match float_of_string_opt text with
+          | Some value -> Message.Float value
+          | None -> Message.String text))
+  | Json.String value -> Message.String value
+  | Json.Array values -> Message.Array (List.map message_of_json values)
+  | Json.Object fields ->
+      Message.Object (List.map (fun (k, v) -> (k, message_of_json v)) fields)
+
+let metadata_of_json = function
+  | Json.Object fields ->
+      Some (List.map (fun (k, v) -> (k, message_of_json v)) fields)
+  | _ -> None
+
+let completed_text call ~content ~metadata ~output =
+  settle call
+    (Completed
+       { content = text_content content; metadata; output })
+
+let execute_todowrite context call input =
+  match Tool_task.Todo.input_of_json (json_of_message input) with
+  | Error message -> failed call "tool.execution" message
+  | Ok tool_input -> (
+      let authorize (request : Tool_task.permission_request) =
+        authorize context call ~action:request.action
+          ~resources:request.resources ~save:request.save
+      in
+      match
+        Tool_task.Todo.execute ~authorize ~state:context.todo_state tool_input
+      with
+      | Error message -> failed call "tool.execution" message
+      | Ok result ->
+          completed_text call ~content:result.content
+            ~metadata:(metadata_of_json result.metadata)
+            ~output:
+              (Some
+                 (Message.Object
+                    [
+                      ( "todos",
+                        message_of_json
+                          (Tool_task.Todo.todos_to_json result.output.todos) );
+                    ])))
+
+let execute_question context call input =
+  match Tool_task.Question.input_of_json (json_of_message input) with
+  | Error message -> failed call "tool.execution" message
+  | Ok tool_input -> (
+      match context.question_ask with
+      | None ->
+          failed call "tool.execution" Tool_task.Question.cancelled_message
+      | Some ask -> (
+          let authorize (request : Tool_task.permission_request) =
+            authorize context call ~action:request.action
+              ~resources:request.resources ~save:request.save
+          in
+          match
+            Tool_task.Question.execute ~authorize ~ask
+              ~session_id:context.session_id ?message_id:context.message_id
+              ~call_id:call.id tool_input
+          with
+          | Error message -> failed call "tool.execution" message
+          | Ok result ->
+              completed_text call ~content:result.content
+                ~metadata:(metadata_of_json result.metadata)
+                ~output:
+                  (Some
+                     (Message.Object
+                        [
+                          ( "answers",
+                            Message.Array
+                              (List.map
+                                 (fun values ->
+                                   Message.Array
+                                     (List.map
+                                        (fun v -> Message.String v)
+                                        values))
+                                 result.output.answers) );
+                        ]))
+          | exception Tool_task.Question.Cancelled ->
+              failed call "tool.execution"
+                Tool_task.Question.cancelled_message))
+
+let execute_webfetch context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let url = req_string decoder "url" in
+      let format =
+        match opt_string decoder "format" with
+        | None -> Tool_web.Webfetch.Markdown
+        | Some text -> (
+            match Tool_web.Webfetch.format_of_string text with
+            | Some format -> format
+            | None ->
+                issue decoder "format" "Expected \"text\", \"markdown\" or \"html\"";
+                Tool_web.Webfetch.Markdown)
+      in
+      let timeout =
+        match List.assoc_opt "timeout" decoder.fields with
+        | None | Some Message.Null -> None
+        | Some (Message.Int value) -> Some (float_of_int value)
+        | Some (Message.Float value) -> Some value
+        | Some _ ->
+            issue decoder "timeout" "Expected a number";
+            None
+      in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_web.Webfetch.url; format; timeout })
+       with
+       | Error message -> failed call "tool.execution" message
+       | Ok tool_input -> (
+           let authorize (request : Tool_web.permission_request) =
+             if
+               authorize context call ~action:request.action
+                 ~resources:request.resources ~save:(Some request.save)
+             then Ok ()
+             else Error ("Permission denied: " ^ request.action)
+           in
+           let assert_not_denied (request : Tool_web.permission_request) =
+             let permission_request =
+               Permission.make_request ~session_id:context.session_id
+                 ~action:request.action ~resources:request.resources ()
+             in
+             match
+               Permission.decide ?unattended:context.unattended
+                 ~policy:context.policy ~saved:!(context.saved)
+                 permission_request
+             with
+             | Permission.Denied blocked ->
+                 Error (Permission.blocked_message blocked)
+             | Permission.Allowed | Permission.Asking _ -> Ok ()
+           in
+           match
+             Tool_web.Webfetch.execute ~authorize ~assert_not_denied tool_input
+           with
+           | Error message -> failed call "tool.execution" message
+           | Ok result ->
+               completed_text call ~content:result.content
+                 ~metadata:
+                   (Some
+                      [
+                        ( "contentType",
+                          Message.String result.metadata_content_type );
+                      ])
+                 ~output:
+                   (Some
+                      (Message.Object
+                         [
+                           ( "contentType",
+                             Message.String result.output.content_type );
+                           ("output", Message.String result.output.output);
+                         ]))))
+
+let execute_hosted context call handler unavailable =
+  match handler with
+  | None -> failed call "tool.execution" unavailable
+  | Some handler -> (
+      (* Permission is asserted by the host handler's leaf, as in
+         the original plugins; the handler receives raw input. *)
+      ignore context;
+      match handler call.input with
+      | Error message -> failed call "tool.execution" message
+      | Ok (content, output, metadata) ->
+          completed_text call ~content ~metadata ~output)
+
 (* codemode execute dispatch hook, registered by Codemode_exec *)
 let execute_hook : (context -> call -> settled) option ref = ref None
 
@@ -912,6 +1135,21 @@ let execute_call context call =
       | "write" -> execute_write context call call.input
       | "patch" -> execute_patch context call call.input
       | "shell" -> execute_shell context call call.input
+      | "question" -> execute_question context call call.input
+      | "subagent" ->
+          execute_hosted context call context.subagent_handler
+            "Subagent is not available in this session."
+      | "todowrite" -> execute_todowrite context call call.input
+      | "webfetch" -> execute_webfetch context call call.input
+      | "websearch" ->
+          execute_hosted context call context.websearch_handler
+            (match call.input with
+             | Message.Object fields -> (
+                 match List.assoc_opt "query" fields with
+                 | Some (Message.String query) ->
+                     "Unable to search the web for " ^ query
+                 | _ -> "Unable to search the web")
+             | _ -> "Unable to search the web")
       | "structured_output" ->
           if context.codemode then
             failed call "tool.execution"

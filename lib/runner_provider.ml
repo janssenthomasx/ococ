@@ -179,6 +179,117 @@ let tool_schemas =
           ("background", boolean_schema "Run in the background");
         ]
         [ "command" ] );
+    ( "question",
+      schema
+        [
+          ( "questions",
+            Message.Object
+              [
+                ("type", Message.String "array");
+                ("description", Message.String "Questions to ask");
+                ("minItems", Message.Int 1);
+                ( "items",
+                  schema
+                    [
+                      ("question", string_schema "Complete question");
+                      ( "header",
+                        string_schema "Very short label (max 30 chars)" );
+                      ( "options",
+                        Message.Object
+                          [
+                            ("type", Message.String "array");
+                            ( "description",
+                              Message.String "Available choices" );
+                            ( "items",
+                              schema
+                                [
+                                  ( "label",
+                                    string_schema
+                                      "Display text (1-5 words, concise)" );
+                                  ( "description",
+                                    string_schema "Explanation of choice" );
+                                ]
+                                [ "label"; "description" ] );
+                          ] );
+                      ( "multiple",
+                        boolean_schema "Allow selecting multiple choices" );
+                    ]
+                    [ "question"; "header"; "options" ] );
+              ] );
+        ]
+        [ "questions" ] );
+    ( "subagent",
+      schema
+        (List.map
+           (fun (name, description) -> (name, string_schema description))
+           Tool_task.Subagent.field_descriptions)
+        [ "agent"; "description"; "prompt" ] );
+    ( "todowrite",
+      schema
+        [
+          ( "todos",
+            Message.Object
+              [
+                ("type", Message.String "array");
+                ("description", Message.String "The updated todo list");
+                ( "items",
+                  schema
+                    [
+                      ( "content",
+                        string_schema "Brief description of the task" );
+                      ( "status",
+                        Message.Object
+                          [
+                            ("type", Message.String "string");
+                            ( "description",
+                              Message.String
+                                "Current status of the task: pending, \
+                                 in_progress, completed, cancelled" );
+                            ( "enum",
+                              Message.Array
+                                (List.map
+                                   (fun v -> Message.String v)
+                                   [
+                                     "pending";
+                                     "in_progress";
+                                     "completed";
+                                     "cancelled";
+                                   ]) );
+                          ] );
+                    ]
+                    [ "content"; "status" ] );
+              ] );
+        ]
+        [ "todos" ] );
+    ( "webfetch",
+      schema
+        [
+          ("url", string_schema Tool_web.Webfetch.url_parameter);
+          ( "format",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "description",
+                  Message.String Tool_web.Webfetch.format_parameter );
+                ( "enum",
+                  Message.Array
+                    (List.map
+                       (fun v -> Message.String v)
+                       [ "text"; "markdown"; "html" ]) );
+              ] );
+          ( "timeout",
+            Message.Object
+              [
+                ("type", Message.String "number");
+                ( "description",
+                  Message.String Tool_web.Webfetch.timeout_parameter );
+              ] );
+        ]
+        [ "url" ] );
+    ( "websearch",
+      schema
+        [ ("query", string_schema Tool_web.Websearch.query_parameter) ]
+        [ "query" ] );
   ]
 
 let direct_tool (definition : Tool_loop.definition) : Provider_openai.tool =
@@ -216,21 +327,38 @@ let structured_output_tool schema : Provider_openai.tool =
     input_schema = schema;
   }
 
-(* Tool.snapshot definitions for this replica's registry: direct
-   tools sorted by name, then execute. With full_codemode the
-   pinned tools (read/edit/write/patch/shell) are Code Mode only;
-   glob/grep stay direct (codemode:false). When policy denies
-   execute, Code Mode tools are exposed direct instead and execute
-   is absent. structured_output joins the direct tools only when
-   [structured_schema] is present. *)
+(* Tool.snapshot definitions (tool.ts snapshot + tool/model-policy.ts
+   + session/context.ts): hidden tools and policy-denied actions are
+   dropped; codemode tools go to the execute catalog when execute is
+   reachable, direct otherwise; direct tools sorted by name, then
+   execute. todowrite registers only under the todo flag; websearch
+   is hidden without a search integration and full codemode hides
+   glob/grep/webfetch; the model policy hides patch or edit/write.
+   subagent is hidden when delegation is unavailable ([delegate]
+   false: policy-denied or depth reached). structured_output joins
+   the direct tools only when [structured_schema] is present. *)
 let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
-    ?structured_schema ?(execute_denied = false) () =
-  let pinned = [ "read"; "edit"; "write"; "patch"; "shell" ] in
+    ?structured_schema ?(execute_denied = false) ?(todo_enabled = false)
+    ?(websearch = false) ?model ?(delegate = true) ?(hidden = [])
+    ?(denied_actions = []) () =
+  let policy_hidden =
+    Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
+  in
+  let hidden =
+    hidden @ policy_hidden
+    @ (if delegate then [] else [ "subagent" ])
+    @ (if todo_enabled then [] else [ "todowrite" ])
+  in
   let direct =
     Tool_loop.registry
     |> List.filter (fun (definition : Tool_loop.definition) ->
-           execute_denied || not mode.full
-           || not (List.mem definition.name pinned))
+           (not (List.mem definition.name hidden))
+           && (not (List.mem definition.permission_action denied_actions))
+           &&
+           match definition.codemode with
+           | Tool_loop.Direct -> true
+           | Tool_loop.Codemode -> execute_denied
+           | Tool_loop.Full_codemode -> execute_denied || not mode.full)
     |> List.map direct_tool
   in
   let direct =

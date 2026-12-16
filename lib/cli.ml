@@ -2168,7 +2168,7 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         context
     in
     let host =
-      Codemode_exec.spawn ~entries:(Codemode_exec.registry_entries ())
+      Codemode_exec.spawn ~entries:(Codemode_exec.registry_entries ~mode ())
         ~handler ()
     in
     Hashtbl.replace codemode_hosts session.id host;
@@ -2181,8 +2181,29 @@ and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
   (* Tool.snapshot definitions for this session: execute appended
      unless policy denies it; structured_output only for a schema
      agent() child (codemode_agents plugin context hook). *)
+  let flags =
+    Server_seed.resolve_flags ~channel:app_channel ctx.config_entries
+  in
+  let flag key =
+    match List.assoc_opt key flags with
+    | Some state -> state.Server_seed.enabled
+    | None -> false
+  in
+  let policy = Permission.from_rules [ agent.Agent.permissions ] in
   let tools =
     Runner_provider.model_tools ~mode ~wait
+      ~todo_enabled:(flag "todo")
+      ~delegate:
+        (not (Permission.is_action_denied policy "subagent")
+        && Tool_task.Subagent.depth_reached ~store:ctx.store
+             ~limit:Tool_task.Subagent.default_depth_limit session
+           = None)
+      ~denied_actions:
+        (List.filter
+           (Permission.is_action_denied policy)
+           (List.map
+              (fun (d : Tool_loop.definition) -> d.permission_action)
+              Tool_loop.registry))
       ?structured_schema:
         (if mode.agents then
            Option.map

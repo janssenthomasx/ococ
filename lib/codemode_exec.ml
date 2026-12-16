@@ -2073,6 +2073,7 @@ let definition ?(mode = Codemode.plain_mode) ?(wait = false) () : Tool_loop.defi
     description =
       Codemode.execute_description ~full:mode.full ~repl:mode.repl ~wait;
     permission_action = "execute";
+    codemode = Tool_loop.Direct;
   }
 
 let input_schema ?(mode = Codemode.plain_mode) () =
@@ -2120,15 +2121,22 @@ let input_schema ?(mode = Codemode.plain_mode) () =
 (* Entries for the built-in registry; input/output JSON Schemas
    (name -> schema) generate the exact signatures and searchable
    parameter names. Patch is freeform, as in the original. *)
-let registry_entries ?(input_schemas = []) ?(output_schemas = []) () =
-  List.map
+let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
+    ?(output_schemas = []) () =
+  List.filter
+    (fun (d : Tool_loop.definition) ->
+      match d.codemode with
+      | Tool_loop.Direct -> false
+      | Tool_loop.Codemode -> true
+      | Tool_loop.Full_codemode -> mode.full)
+    Tool_loop.registry
+  |> List.map
     (fun (d : Tool_loop.definition) ->
       entry ~path:d.name ~description:d.description
         ~freeform:(d.name = "patch")
         ?input_schema:(List.assoc_opt d.name input_schemas)
         ?output_schema:(List.assoc_opt d.name output_schemas)
         ())
-    Tool_loop.registry
 
 (* Entries from arbitrary tool schemas (MCP/plugin tools):
    (path, description, input schema, output schema, freeform) *)

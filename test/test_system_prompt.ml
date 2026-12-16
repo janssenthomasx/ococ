@@ -8,7 +8,10 @@ let contains haystack needle = System_prompt.contains haystack needle
 
 let () =
   let tools = Tool_loop.names in
-  assert (tools = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell" ]);
+  assert
+    (tools
+    = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
+        "question"; "subagent"; "todowrite"; "webfetch"; "websearch" ]);
   let baseline = System_prompt.make tools in
   (* Baseline prompt verbatim head/tail, placeholder substituted. *)
   assert (
@@ -20,9 +23,9 @@ let () =
   assert (contains baseline "Prefer dedicated tools over shell commands");
   assert (contains baseline "Use the write tool to create files");
   assert (contains baseline "Use the edit tool for targeted changes");
-  (* question is not advertised by the current registry, so its
-     guidance line must not appear. *)
-  assert (not (contains baseline "use the `question` tool"));
+  (* question is advertised by the registry, so its guidance line
+     appears. *)
+  assert (contains baseline "use the `question` tool");
   (* Guidance follows the advertised tool set. *)
   let bare = System_prompt.make [] in
   assert (not (contains bare "Prefer dedicated tools"));

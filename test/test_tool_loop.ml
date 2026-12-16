@@ -75,7 +75,8 @@ let () =
   (* Registry: the built-ins in order, permission actions. *)
   assert (
     Tool_loop.names
-    = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell" ]);
+    = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
+        "question"; "subagent"; "todowrite"; "webfetch"; "websearch" ]);
   assert (
     List.map (fun (d : Tool_loop.definition) -> d.id) Tool_loop.registry
     = [
@@ -86,6 +87,11 @@ let () =
         "opencode.tool.write";
         "opencode.tool.patch";
         "opencode.tool.shell";
+        "opencode.tool.question";
+        "opencode.tool.subagent";
+        "opencode.tool.todo";
+        "opencode.tool.webfetch";
+        "opencode.tool.websearch";
       ]);
   assert (
     (Option.get (Tool_loop.find "write")).permission_action = "edit");

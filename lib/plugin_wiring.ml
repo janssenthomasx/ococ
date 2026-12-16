@@ -377,6 +377,7 @@ let definitions wiring : Tool_loop.definition list =
              id = tool.plugin_id ^ "." ^ tool.info.name;
              description = tool.info.description;
              permission_action = tool.info.name;
+             codemode = Tool_loop.Codemode;
            })
   in
   Tool_loop.registry @ extra
