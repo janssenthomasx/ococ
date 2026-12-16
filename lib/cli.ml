@@ -1845,6 +1845,738 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
 
 (* --- auth / models --- *)
 
+(* --- auth login/logout/export/import/switch execution ---
+   Handlers mirror packages/cli/src/commands/handlers/auth/*.ts:
+   login/logout/switch run the Auth_login flow with clack-shaped
+   output (intro/log/spinner/outro, log.error + outro "Failed" and
+   exit 1 on error, handlePromptErrors); export/import print plain
+   JSON / summary with the error message on stderr and exit 1.
+   Credentials persist through Store_wiring (SQLite) when wired. *)
+
+let auth_interactive () = Unix.isatty Unix.stdin && Unix.isatty Unix.stdout
+
+let clack_lines prefix message =
+  String.split_on_char '\n' message
+  |> List.iteri (fun index line ->
+         if index = 0 then Printf.printf "%s  %s\n" prefix line
+         else Printf.printf "\xe2\x94\x82  %s\n" line);
+  flush stdout
+
+let auth_emit = function
+  | Auth_login.Intro message ->
+      Printf.printf "\xe2\x94\x8c  %s\n" message;
+      flush stdout
+  | Auth_login.Outro message ->
+      Printf.printf "\xe2\x94\x82\n\xe2\x94\x94  %s\n\n" message;
+      flush stdout
+  | Auth_login.Spinner_start message ->
+      Printf.printf "\xe2\x97\x87  %s\n" message;
+      flush stdout
+  | Auth_login.Spinner_stop (message, code) ->
+      clack_lines (if code = 0 then "\xe2\x97\x86" else "\xe2\x96\xa0")
+        message
+  | Auth_login.Log_info message -> clack_lines "\xe2\x97\x8f" message
+  | Auth_login.Log_step message -> clack_lines "\xe2\x97\x86" message
+  | Auth_login.Log_success message -> clack_lines "\xe2\x97\x86" message
+  | Auth_login.Log_error message -> clack_lines "\xe2\x96\xa0" message
+  | Auth_login.Log_message message -> clack_lines "\xe2\x94\x82" message
+  | Auth_login.Open_url url ->
+      (* ui/prompt.ts openUrl: best effort, URL already printed. *)
+      let opener =
+        if Sys.file_exists "/usr/bin/xdg-open" then Some "xdg-open"
+        else if Sys.file_exists "/usr/bin/open" then Some "open"
+        else None
+      in
+      (match opener with
+       | Some program -> (
+           match Unix.fork () with
+           | 0 ->
+               let devnull =
+                 Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0o600
+               in
+               Unix.dup2 devnull Unix.stdout;
+               Unix.dup2 devnull Unix.stderr;
+               (try Unix.execvp program [| program; url |] with _ -> ());
+               exit 127
+           | _ -> ()
+           | exception _ -> ())
+       | None -> ())
+
+let auth_fail message =
+  (* handlePromptErrors: log.error + outro "Failed", exit 1. The
+     intro line is absent when the failure precedes intro (the
+     requireInteractive checks), matching the original. *)
+  Printf.printf "\xe2\x94\x82\n";
+  clack_lines "\xe2\x96\xa0" message;
+  Printf.printf "\xe2\x94\x82\n\xe2\x94\x94  Failed\n\n";
+  flush stdout;
+  1
+
+let auth_connections ctx id =
+  Auth_models.connections ~store:ctx.credentials ~integration_id:id
+    ~env_names:(provider_env_names ctx id) ~getenv:Sys.getenv_opt
+
+(* integration.list equivalent: built-in console/plan/plugin
+   integrations, then catalog/configured/credential-only providers
+   with key+env methods. Names prefer config, then catalog. *)
+let auth_integrations ctx : Auth_login.integration list =
+  let catalog_name id =
+    List.find_map
+      (fun (snapshot : Models_catalog.snapshot) ->
+        if snapshot.provider.id = id then Some snapshot.provider.name
+        else None)
+      ctx.catalog
+  in
+  let name_of id =
+    match List.assoc_opt id (configured_providers ctx) with
+    | Some { Config.name = Some name; _ } -> name
+    | _ -> Option.value (catalog_name id) ~default:id
+  in
+  let builtin =
+    Connect.builtin_integrations ~connections_of:(auth_connections ctx)
+    |> List.map (fun item ->
+           let item = Connect.to_auth_login item in
+           if item.Auth_login.name = item.id then
+             { item with Auth_login.name = name_of item.id }
+           else item)
+  in
+  let known = List.map (fun item -> item.Auth_login.id) builtin in
+  let extra_ids =
+    List.sort_uniq String.compare
+      (known_provider_ids
+      @ List.map
+         (fun (snapshot : Models_catalog.snapshot) -> snapshot.provider.id)
+         ctx.catalog
+      @ List.map fst (configured_providers ctx)
+      @ List.map
+          (fun (entry : Credential.entry) -> entry.integration_id)
+          (Credential.all ctx.credentials))
+    |> List.filter (fun id -> not (List.mem id known))
+  in
+  builtin
+  @ List.map
+      (fun id ->
+        {
+          Auth_login.id;
+          name = name_of id;
+          metadata_source = None;
+          methods =
+            [
+              Auth_login.Key_method { label = None; form = None };
+              Auth_login.Env_method
+                { names = provider_env_names ctx id };
+            ];
+          connections = auth_connections ctx id;
+        })
+      extra_ids
+
+let auth_credential_create ctx ?label ?activate ~integration_id value =
+  match ctx.wired with
+  | Some wired ->
+      Store_wiring.credential_create wired ?label ?activate ~integration_id
+        value
+      |> Result.map_error Store_wiring.error_to_string
+      |> Result.map ignore
+  | None ->
+      ignore
+        (Credential.create ctx.credentials ?label ?activate ~integration_id
+           value);
+      Ok ()
+
+let auth_credential_remove ctx id =
+  match ctx.wired with
+  | Some wired ->
+      Store_wiring.credential_remove wired id
+      |> Result.map_error Store_wiring.error_to_string
+      |> Result.map ignore
+  | None ->
+      ignore (Credential.remove ctx.credentials id);
+      Ok ()
+
+let auth_credential_activate ctx id =
+  match ctx.wired with
+  | Some wired ->
+      Store_wiring.credential_activate wired id
+      |> Result.map_error Store_wiring.error_to_string
+      |> Result.map ignore
+  | None ->
+      ignore (Credential.activate ctx.credentials id);
+      Ok ()
+
+(* Interactive prompts (clack select/autocomplete/password/text
+   shapes reduced to line input on the TTY; cancel = EOF). *)
+let auth_read_line () =
+  match input_line stdin with
+  | line -> Ok (String.trim line)
+  | exception End_of_file -> Error "Cancelled"
+
+let auth_prompt_select message options =
+  Printf.printf "\xe2\x94\x82\n\xe2\x97\x86  %s\n" message;
+  List.iteri
+    (fun index (_, label) ->
+      Printf.printf "\xe2\x94\x82    %d. %s\n" (index + 1) label)
+    options;
+  Printf.printf "\xe2\x94\x82  > ";
+  flush stdout;
+  match auth_read_line () with
+  | Error _ as error -> error
+  | Ok answer -> (
+      match int_of_string_opt answer with
+      | Some number when number >= 1 && number <= List.length options ->
+          Ok (fst (List.nth options (number - 1)))
+      | _ -> (
+          match
+            List.find_opt
+              (fun (value, label) ->
+                String.lowercase_ascii value = String.lowercase_ascii answer
+                || String.lowercase_ascii label
+                   = String.lowercase_ascii answer)
+              options
+          with
+          | Some (value, _) -> Ok value
+          | None -> Error "Cancelled"))
+
+let auth_prompt_secret message =
+  Printf.printf "\xe2\x94\x82\n\xe2\x97\x86  %s\n\xe2\x94\x82  > " message;
+  flush stdout;
+  let original = Unix.tcgetattr Unix.stdin in
+  let quiet = { original with Unix.c_echo = false } in
+  Unix.tcsetattr Unix.stdin Unix.TCSANOW quiet;
+  let result =
+    match input_line stdin with
+    | line -> Ok line
+    | exception End_of_file -> Error "Cancelled"
+  in
+  Unix.tcsetattr Unix.stdin Unix.TCSANOW original;
+  print_newline ();
+  result
+
+let auth_prompt_text message =
+  Printf.printf "\xe2\x94\x82\n\xe2\x97\x86  %s\n\xe2\x94\x82  > " message;
+  flush stdout;
+  auth_read_line ()
+
+(* Console device flow over curl (connect.ml request shapes); the
+   attempt state lives in this closure. Other OAuth methods have no
+   local executor yet and report the gap instead of faking success. *)
+let auth_http_json ~url ~body ~headers =
+  let args =
+    [ "curl"; "-sS"; "--max-time"; "30"; "-X"; "POST"; url;
+      "-H"; "content-type: application/json" ]
+    @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers
+    @ [ "--data-binary"; "@-" ]
+  in
+  let stdin_read, stdin_write = Unix.pipe () in
+  let stdout_read, stdout_write = Unix.pipe () in
+  match Unix.fork () with
+  | 0 ->
+      Unix.dup2 stdin_read Unix.stdin;
+      Unix.dup2 stdout_write Unix.stdout;
+      List.iter Unix.close
+        [ stdin_read; stdin_write; stdout_read; stdout_write ];
+      (try Unix.execvp "curl" (Array.of_list args) with _ -> ());
+      exit 127
+  | pid ->
+      Unix.close stdin_read;
+      Unix.close stdout_write;
+      (try
+         let payload = Json.to_string body in
+         ignore
+           (Unix.write stdin_write (Bytes.of_string payload) 0
+              (String.length payload))
+       with _ -> ());
+      Unix.close stdin_write;
+      let text = read_fd_all stdout_read in
+      Unix.close stdout_read;
+      let _, status = Unix.waitpid [] pid in
+      (match status with
+       | Unix.WEXITED 0 -> (
+           match Json.parse text with
+           | Ok json -> Ok json
+           | Error _ -> Error text)
+       | _ -> Error (if text = "" then "request failed" else text))
+
+let auth_client ctx : Auth_login.client =
+  let device = ref None in
+  let json_string json key =
+    Option.bind (Json.find key json) Json.as_string
+  in
+  {
+    Auth_login.load_integrations = (fun () -> Ok (auth_integrations ctx));
+    wellknown_add =
+      (fun url ->
+        (* Discovery registers the provider server-side in the
+           original; locally we only verify reachability, then
+           resolution proceeds against known integrations. *)
+        match
+          auth_http_json ~url ~body:(Json.Object []) ~headers:[]
+        with
+        | Ok _ -> Ok ()
+        | Error message -> Error message);
+    connect_key =
+      (fun ~integration_id ~key ~answer ->
+        let metadata =
+          match answer with
+          | Some fields when fields <> [] -> Some fields
+          | _ -> None
+        in
+        auth_credential_create ctx ~integration_id
+          (Credential.Key { key; metadata }));
+    connect_external =
+      (fun ~integration_id ~method_id ~answer ->
+        let metadata =
+          match answer with
+          | Some fields when fields <> [] -> Some fields
+          | _ -> None
+        in
+        auth_credential_create ctx ~integration_id
+          (Credential.External { method_id; metadata }));
+    oauth_connect =
+      (fun ~integration_id ~method_id ~answer ~label:_ ->
+        if
+          integration_id = Connect.console_integration_id
+          && method_id = Connect.console_method_id
+        then
+          let server =
+            match answer with
+            | Some fields -> (
+                match List.assoc_opt "server" fields with
+                | Some (Json.String value) -> value
+                | _ -> Connect.console_default_server)
+            | None -> Connect.console_default_server
+          in
+          match Connect.normalize_server server with
+          | Error _ as error -> error
+          | Ok server -> (
+              let url, body = Connect.console_device_code_request ~server in
+              match auth_http_json ~url ~body ~headers:[] with
+              | Error _ as error -> error
+              | Ok json -> (
+                  match
+                    ( json_string json "device_code",
+                      json_string json "user_code",
+                      json_string json "verification_uri_complete" )
+                  with
+                  | Some device_code, Some user_code, Some verification ->
+                      let interval_ms =
+                        Option.value
+                          (Option.bind (Json.find "interval" json)
+                             Json.as_int)
+                          ~default:5
+                        * 1000
+                      in
+                      let expires_ms =
+                        int_of_float (Unix.gettimeofday () *. 1000.)
+                        + (Option.value
+                             (Option.bind (Json.find "expires_in" json)
+                                Json.as_int)
+                             ~default:900
+                          * 1000)
+                      in
+                      device :=
+                        Some (server, device_code, ref interval_ms);
+                      (match
+                         Connect.console_verification_url ~server
+                           verification
+                       with
+                       | Error _ as error -> error
+                       | Ok url ->
+                           Ok
+                             {
+                               Auth_login.attempt_id =
+                                 "con_" ^ Message.Identifier.ascending ();
+                               url;
+                               instructions =
+                                 Connect.console_instructions user_code;
+                               mode = "auto";
+                               paste = false;
+                               notice = None;
+                               created_ms =
+                                 int_of_float (Unix.gettimeofday () *. 1000.);
+                               expires_ms;
+                             })
+                  | _ -> Error "Device authorization failed"))
+        else
+          Error
+            (Printf.sprintf
+               "OAuth login for %s (%s) is not available in this build"
+               integration_id method_id));
+    oauth_status =
+      (fun ~integration_id:_ ~attempt_id:_ ->
+        match !device with
+        | None -> Ok Auth_login.Expired
+        | Some (server, device_code, interval) -> (
+            Unix.sleepf (float_of_int !interval /. 1000.);
+            let url, body =
+              Connect.console_device_token_request ~server ~device_code
+            in
+            match auth_http_json ~url ~body ~headers:[] with
+            | Error message -> Ok (Auth_login.Failed message)
+            | Ok json -> (
+                match json_string json "error" with
+                | Some error -> (
+                    match Connect.device_poll_step (`Error error) with
+                    | Connect.Device_pending -> Ok Auth_login.Pending
+                    | Connect.Device_slow_down ->
+                        interval :=
+                          Connect.device_next_interval_ms
+                            ~interval_ms:!interval Connect.Device_slow_down;
+                        Ok Auth_login.Pending
+                    | Connect.Device_failed message ->
+                        Ok (Auth_login.Failed message)
+                    | Connect.Device_token -> Ok Auth_login.Pending)
+                | None -> (
+                    match
+                      ( json_string json "access_token",
+                        json_string json "refresh_token" )
+                    with
+                    | Some access, Some refresh ->
+                        let expires =
+                          int_of_float (Unix.gettimeofday () *. 1000.)
+                          + (Option.value
+                               (Option.bind (Json.find "expires_in" json)
+                                  Json.as_int)
+                               ~default:0
+                            * 1000)
+                        in
+                        let metadata =
+                          [
+                            ("server", Json.String server);
+                          ]
+                          @
+                          match json_string json "org_id" with
+                          | Some org_id ->
+                              [ ("orgID", Json.String org_id) ]
+                          | None -> []
+                        in
+                        (match
+                           auth_credential_create ctx
+                             ~integration_id:Connect.console_integration_id
+                             (Credential.OAuth
+                                {
+                                  method_id = Connect.console_method_id;
+                                  refresh;
+                                  access;
+                                  expires;
+                                  metadata = Some metadata;
+                                })
+                         with
+                         | Ok () -> Ok Auth_login.Complete
+                         | Error message -> Ok (Auth_login.Failed message))
+                    | _ -> Ok Auth_login.Pending))));
+    oauth_complete =
+      (fun ~integration_id:_ ~attempt_id:_ ~code:_ ->
+        Error "Authorization code completion is not available in this build");
+    oauth_cancel = (fun ~integration_id:_ ~attempt_id:_ -> device := None);
+    command_connect =
+      (fun ~integration_id ~method_id ->
+        Error
+          (Printf.sprintf
+             "Command login for %s (%s) is not available in this build"
+             integration_id method_id));
+    command_status =
+      (fun ~integration_id:_ ~attempt_id:_ -> Ok Auth_login.Command_expired);
+    command_cancel = (fun ~integration_id:_ ~attempt_id:_ -> ());
+    select_integration =
+      (fun choices ->
+        auth_prompt_select "Select integration"
+          (List.map
+             (fun (choice : Auth_login.choice) ->
+               (choice.value, choice.label))
+             choices));
+    select_method =
+      (fun options -> auth_prompt_select "Select login method" options);
+    prompt_secret = auth_prompt_secret;
+    prompt_code = auth_prompt_text;
+    prompt_field =
+      (fun field ->
+        let title = Option.value field.Auth_login.title ~default:field.key in
+        match auth_prompt_text title with
+        | Error _ as error -> error
+        | Ok "" -> Ok None
+        | Ok value -> Ok (Some (Json.String value)));
+    sleep_ms = (fun ms -> Unix.sleepf (float_of_int ms /. 1000.));
+    emit = auth_emit;
+  }
+
+let auth_parse_positionals ~help ~command ~value_flags args =
+  if has_help args then begin
+    print_string help;
+    Error 0
+  end
+  else if has_version args then Error (print_version ())
+  else
+    match parse_spec ~command ~value_flags ~bool_flags:[] args with
+    | Error message -> Error (error_exit help message)
+    | Ok parsed -> Ok parsed
+
+let auth_login_command args =
+  match
+    auth_parse_positionals ~help:auth_login_help
+      ~command:"opencode auth login"
+      ~value_flags:[ ("--method", "--method"); ("--answer", "--answer") ]
+      args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      match parsed.positionals with
+      | [] | [ _ ] ->
+          let ctx = load_context () in
+          let answers =
+            List.filter_map
+              (fun (name, value) ->
+                if name = "--answer" then Some value else None)
+              parsed.values
+          in
+          let result =
+            Auth_login.login (auth_client ctx)
+              {
+                Auth_login.target =
+                  (match parsed.positionals with
+                   | [ target ] -> Some target
+                   | _ -> None);
+                method_target = value_of parsed "--method";
+                answers;
+                interactive = auth_interactive ();
+              }
+          in
+          close_context ctx;
+          (match result with Ok () -> 0 | Error message -> auth_fail message)
+      | _ :: extra :: _ ->
+          error_exit auth_login_help
+            (Printf.sprintf "Unexpected argument: %s" extra))
+
+(* Interactive account picker (account.ts chooseIntegration /
+   chooseCredential) runs before the flow when arguments are
+   omitted on a TTY; non-interactive omission errors inside the
+   flow with the original wording. *)
+let auth_account_command ~kind args =
+  let help, command =
+    match kind with
+    | `Logout -> (auth_logout_help, "opencode auth logout")
+    | `Switch -> (auth_switch_help, "opencode auth switch")
+  in
+  match
+    auth_parse_positionals ~help ~command ~value_flags:[] args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      match parsed.positionals with
+      | [] | [ _ ] | [ _; _ ] ->
+          let ctx = load_context () in
+          let interactive = auth_interactive () in
+          let integrations =
+            Auth_login.sort_integrations (auth_integrations ctx)
+          in
+          let target, credential =
+            match parsed.positionals with
+            | [ target; credential ] -> (Some target, Some credential)
+            | [ target ] -> (Some target, None)
+            | _ -> (None, None)
+          in
+          let pick () =
+            if not interactive then Ok (target, credential)
+            else
+              let target_result =
+                match target with
+                | Some _ -> Ok target
+                | None ->
+                    let configured =
+                      List.filter
+                        (fun item ->
+                          Auth_login.credential_connections item <> [])
+                        integrations
+                    in
+                    if configured = [] then
+                      Error "No stored credentials found"
+                    else
+                      Result.map Option.some
+                        (auth_prompt_select "Select integration"
+                           (List.map
+                              (fun item ->
+                                (item.Auth_login.id, item.Auth_login.name))
+                              configured))
+              in
+              match target_result with
+              | Error _ as error -> error
+              | Ok None -> Ok (None, credential)
+              | Ok (Some target_id) -> (
+                  match credential with
+                  | Some _ -> Ok (Some target_id, credential)
+                  | None -> (
+                      match
+                        Auth_login.resolve_integration integrations target_id
+                      with
+                      | Error _ as error -> error
+                      | Ok integration -> (
+                          let credentials =
+                            Auth_login.credential_connections integration
+                          in
+                          match credentials with
+                          | [] -> Ok (Some target_id, None)
+                          | _ ->
+                              let action =
+                                match kind with
+                                | `Logout -> "log out"
+                                | `Switch -> "switch to"
+                              in
+                              Result.map
+                                (fun id -> (Some target_id, Some id))
+                                (auth_prompt_select
+                                   (Printf.sprintf
+                                      "Select %s account to %s"
+                                      integration.name action)
+                                   (List.mapi
+                                      (fun index (id, label) ->
+                                        ( id,
+                                          if index = 0 then
+                                            label ^ " (active)"
+                                          else label ))
+                                      credentials)))))
+          in
+          let result =
+            match pick () with
+            | Error message -> Error message
+            | Ok (target, credential) ->
+                let input =
+                  {
+                    Auth_login.account_target = target;
+                    credential_target = credential;
+                    account_interactive = interactive;
+                  }
+                in
+                (match kind with
+                 | `Logout ->
+                     Auth_login.logout
+                       ~remove:(auth_credential_remove ctx)
+                       (auth_client ctx) input
+                 | `Switch ->
+                     Auth_login.switch
+                       ~activate:(auth_credential_activate ctx)
+                       (auth_client ctx) input)
+          in
+          close_context ctx;
+          (match result with Ok () -> 0 | Error message -> auth_fail message)
+      | _ :: _ :: extra :: _ ->
+          error_exit help (Printf.sprintf "Unexpected argument: %s" extra))
+
+let auth_export_command args =
+  match
+    auth_parse_positionals ~help:auth_export_help
+      ~command:"opencode auth export" ~value_flags:[] args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      match parsed.positionals with
+      | [] | [ _ ] ->
+          let ctx = load_context () in
+          let result =
+            Auth_login.export_output ~tty:(Unix.isatty Unix.stdout)
+              ~integrations:(auth_integrations ctx)
+              ~target:
+                (match parsed.positionals with
+                 | [ target ] -> Some target
+                 | _ -> None)
+              (Credential.all ctx.credentials)
+          in
+          close_context ctx;
+          (match result with
+           | Ok (warning, text) ->
+               (match warning with
+                | Some warning -> prerr_endline warning
+                | None -> ());
+               print_string text;
+               flush stdout;
+               0
+           | Error message ->
+               prerr_endline message;
+               1)
+      | _ :: extra :: _ ->
+          error_exit auth_export_help
+            (Printf.sprintf "Unexpected argument: %s" extra))
+
+let auth_import_command args =
+  match
+    auth_parse_positionals ~help:auth_import_help
+      ~command:"opencode auth import" ~value_flags:[] args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      match parsed.positionals with
+      | [] | [ _ ] ->
+          let file =
+            match parsed.positionals with [ file ] -> Some file | _ -> None
+          in
+          if file = None && Unix.isatty Unix.stdin then begin
+            prerr_endline Auth_login.import_no_input_error;
+            1
+          end
+          else
+            let text_result =
+              match file with
+              | Some path -> (
+                  match open_in_bin path with
+                  | channel ->
+                      let text = really_input_string channel
+                          (in_channel_length channel) in
+                      close_in channel;
+                      Ok text
+                  | exception Sys_error message -> Error message)
+              | None -> Ok (read_fd_all Unix.stdin)
+            in
+            (match text_result with
+             | Error message ->
+                 prerr_endline message;
+                 1
+             | Ok text ->
+                 let ctx = load_context () in
+                 (* Import through the wired store when present so
+                    rows persist; Auth_login.import_text drives the
+                    in-memory store, then new rows write through. *)
+                 let before =
+                   List.map
+                     (fun (entry : Credential.entry) -> entry.id)
+                     (Credential.all ctx.credentials)
+                 in
+                 let result = Auth_login.import_text ctx.credentials text in
+                 let result =
+                   match (result, ctx.wired) with
+                   | Ok summary, Some wired ->
+                       let fresh =
+                         List.filter
+                           (fun (entry : Credential.entry) ->
+                             not (List.mem entry.id before))
+                           (Credential.all ctx.credentials)
+                       in
+                       let rec write = function
+                         | [] -> Ok summary
+                         | (entry : Credential.entry) :: rest -> (
+                             match
+                               Store_wiring.credential_create wired
+                                 ~id:entry.id ~label:entry.label
+                                 ~activate:entry.active
+                                 ~integration_id:entry.integration_id
+                                 entry.value
+                             with
+                             | Ok _ -> write rest
+                             | Error error ->
+                                 Error (Store_wiring.error_to_string error))
+                       in
+                       write fresh
+                   | result, _ -> result
+                 in
+                 close_context ctx;
+                 (match result with
+                  | Ok summary ->
+                      prerr_endline summary;
+                      0
+                  | Error message ->
+                      prerr_endline message;
+                      1))
+      | _ :: extra :: _ ->
+          error_exit auth_import_help
+            (Printf.sprintf "Unexpected argument: %s" extra))
+
 let auth_list_command args =
   if has_help args then begin
     print_string auth_list_help;
@@ -1901,23 +2633,11 @@ let auth_command args =
       0
   | ("--version" | "-v") :: _ -> print_version ()
   | "list" :: rest -> auth_list_command rest
-  | "login" :: rest ->
-      stub_command ~help:auth_login_help ~command:"opencode auth login"
-        ~value_flags:
-          [ ("--method", "--method"); ("--answer", "--answer") ]
-        ~bool_flags:[] rest
-  | "logout" :: rest ->
-      stub_command ~help:auth_logout_help ~command:"opencode auth logout"
-        ~value_flags:[] ~bool_flags:[] rest
-  | "export" :: rest ->
-      stub_command ~help:auth_export_help ~command:"opencode auth export"
-        ~value_flags:[] ~bool_flags:[] rest
-  | "import" :: rest ->
-      stub_command ~help:auth_import_help ~command:"opencode auth import"
-        ~value_flags:[] ~bool_flags:[] rest
-  | "switch" :: rest ->
-      stub_command ~help:auth_switch_help ~command:"opencode auth switch"
-        ~value_flags:[] ~bool_flags:[] rest
+  | "login" :: rest -> auth_login_command rest
+  | "logout" :: rest -> auth_account_command ~kind:`Logout rest
+  | "export" :: rest -> auth_export_command rest
+  | "import" :: rest -> auth_import_command rest
+  | "switch" :: rest -> auth_account_command ~kind:`Switch rest
   | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
       error_exit auth_help
         (Printf.sprintf "Unrecognized flag: %s in command opencode auth" arg)

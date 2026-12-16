@@ -74,6 +74,30 @@ let () =
   (* Wired commands on empty state. *)
   assert (Cli.run [| "opencode"; "auth"; "list" |] = 0);
   assert (Cli.run [| "opencode"; "auth"; "list"; "--format"; "json" |] = 0);
+  (* auth export/import/switch/logout/login real execution on the
+     isolated store (non-interactive paths; no real login). *)
+  assert (Cli.run [| "opencode"; "auth"; "export" |] = 0);
+  assert (Cli.run [| "opencode"; "auth"; "export"; "nosuch" |] = 1);
+  assert (Cli.run [| "opencode"; "auth"; "logout" |] = 1);
+  assert (Cli.run [| "opencode"; "auth"; "logout"; "anthropic" |] = 1);
+  assert (Cli.run [| "opencode"; "auth"; "login" |] = 1);
+  assert (Cli.run [| "opencode"; "auth"; "login"; "nosuch" |] = 1);
+  assert (
+    Cli.run
+      [| "opencode"; "auth"; "login"; "anthropic"; "--method"; "key" |]
+    = 1);
+  let creds_file = Filename.concat dir "creds.json" in
+  let channel = open_out creds_file in
+  output_string channel
+    "[{\"id\":\"cred_cli1\",\"integrationID\":\"anthropic\",\"label\":\"work\",\"active\":true,\"value\":{\"type\":\"key\",\"key\":\"sk-cli-1\"}},     {\"id\":\"cred_cli2\",\"integrationID\":\"anthropic\",\"label\":\"home\",\"active\":false,\"value\":{\"type\":\"key\",\"key\":\"sk-cli-2\"}}]";
+  close_out channel;
+  assert (Cli.run [| "opencode"; "auth"; "import"; creds_file |] = 0);
+  assert (Cli.run [| "opencode"; "auth"; "import"; creds_file |] = 0);
+  assert (Cli.run [| "opencode"; "auth"; "export"; "anthropic" |] = 0);
+  assert (Cli.run [| "opencode"; "auth"; "switch"; "anthropic"; "home" |] = 0);
+  assert (Cli.run [| "opencode"; "auth"; "logout"; "anthropic"; "work" |] = 0);
+  assert (
+    Cli.run [| "opencode"; "auth"; "logout"; "anthropic"; "work" |] = 1);
   assert (Cli.run [| "opencode"; "models" |] = 0);
   assert (Cli.run [| "opencode"; "session"; "list" |] = 0);
   assert (Cli.run [| "opencode"; "session"; "list"; "--format"; "json" |] = 0);
