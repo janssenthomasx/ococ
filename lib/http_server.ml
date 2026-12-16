@@ -396,19 +396,28 @@ let port_of_socket fd =
   | Unix.ADDR_INET (_, port) -> port
   | _ -> 0
 
+(* WebSocket upgrade hook (machine link): returns true when it took
+   over the connection; the hook owns closing the fd then. Set by
+   Server_gap, which owns the machine registry. *)
+let upgrade_hook : (request -> Unix.file_descr -> bool) ref =
+  ref (fun _ _ -> false)
+
 let serve_n ?password ~(handler : handler) fd count =
   for _ = 1 to count do
     let client, _ = Unix.accept fd in
+    let upgraded = ref false in
     (try
        let raw = read_request client in
-       let response =
-         match parse_request raw with
-         | Ok request -> handle ?password ~handler request
-         | Error message -> error_response "InvalidRequestError" message
-       in
-       write_all client (render_response response)
+       match parse_request raw with
+       | Ok request when !upgrade_hook request client -> upgraded := true
+       | Ok request ->
+           write_all client
+             (render_response (handle ?password ~handler request))
+       | Error message ->
+           write_all client
+             (render_response (error_response "InvalidRequestError" message))
      with _ -> ());
-    Unix.close client
+    if not !upgraded then Unix.close client
   done
 
 let serve ?password ~(handler : handler) ?host ~port () =

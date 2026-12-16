@@ -26,6 +26,8 @@ type state = {
   mutable counter : int;
   mutable policies : Json.t list;
   mutable flags : Json.t;
+  mutable registry : Machine_link.registry option;
+  mutable handshakes : int;
 }
 
 let make_state ?(password = None) ?(machines_enabled = false)
@@ -41,6 +43,8 @@ let make_state ?(password = None) ?(machines_enabled = false)
     counter = 0;
     policies = [];
     flags = Json.Object [];
+    registry = None;
+    handshakes = 0;
   }
 
 let default_state = make_state ()
@@ -127,6 +131,56 @@ let random_bytes count =
   really_input ic bytes 0 count;
   close_in ic;
   Bytes.to_string bytes
+
+(* Home identity (machine/identity.ts): raw 32-byte seed at
+   <data>/machine/home-key, created owner-only, never replaced. *)
+let load_home_identity () =
+  let paths = Global_paths.current () in
+  let dir = Filename.concat paths.data "machine" in
+  let file = Filename.concat dir "home-key" in
+  let invalid reason =
+    failwith
+      (Printf.sprintf
+         "Cannot use the home key at %s: %s. Every paired machine trusts \
+          this key, so it is never replaced."
+         file reason)
+  in
+  let seed =
+    if Sys.file_exists file then begin
+      let ic = open_in_bin file in
+      let contents = really_input_string ic (in_channel_length ic) in
+      close_in ic;
+      if String.length contents <> 32 then
+        invalid
+          (Printf.sprintf "expected 32 bytes, found %d"
+             (String.length contents));
+      contents
+    end
+    else begin
+      (try Unix.mkdir paths.data 0o755 with Unix.Unix_error _ -> ());
+      (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
+      let seed = random_bytes 32 in
+      let fd =
+        Unix.openfile file [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o600
+      in
+      Http_server.write_all fd seed;
+      Unix.close fd;
+      seed
+    end
+  in
+  match Machine_link.identity_of_seed seed with
+  | Some identity -> identity
+  | None -> invalid "openssl could not derive the Ed25519 public key"
+
+let registry_of state =
+  match state.registry with
+  | Some registry -> registry
+  | None ->
+      let registry = Machine_link.make_registry (load_home_identity ()) in
+      state.registry <- Some registry;
+      registry
+
+let set_registry state registry = state.registry <- Some registry
 
 (* --- server.pair / server.connect (pairing.ts: 16 random bytes
    base64url, 5 minute TTL, single use, capacity 1000) --- *)
@@ -234,12 +288,7 @@ let machine_info machine =
 
 let machine_list state =
   if not state.machines_enabled then machine_disabled ()
-  else
-    let machines =
-      Hashtbl.fold (fun _ machine acc -> machine :: acc) state.machines []
-      |> List.sort (fun a b -> String.compare a.name b.name)
-    in
-    data (Json.Array (List.map machine_info machines))
+  else data (Machine_link.list_json (registry_of state))
 
 let invite_ttl_ms = 5 * 60 * 1000
 
@@ -268,40 +317,30 @@ let machine_add state request =
             | Some (Json.Bool value) -> value
             | _ -> false
           in
-          let existing = Hashtbl.find_opt state.machines name in
-          match existing with
-          | Some machine when machine.paired && not replace ->
+          let registry = registry_of state in
+          match
+            Machine_link.invite registry ~name ~reach ~replace
+          with
+          | Error (Machine_link.Already_paired machine) ->
               error "ConflictError"
-                [ ("resource", Json.String name) ]
-                (Printf.sprintf "Machine %s is already paired." name)
-          | _ ->
-              let machine =
-                match existing with
-                | Some machine -> machine
-                | None ->
-                    let machine = { name; paired = false; online = false } in
-                    Hashtbl.replace state.machines name machine;
-                    machine
-              in
-              ignore machine;
-              let expires = now_ms () + invite_ttl_ms in
-              (* Join string: opaque single-use invite carrying reach
-                 and expiry (core/machine/join.ts shape is worker
-                 facing; the HTTP surface returns it verbatim). *)
-              let join =
-                Server_auth.base64url_encode
-                  (Json.to_string
-                     (Json.Object
-                        [
-                          ("name", Json.String name);
-                          ("expires", Json.Number (string_of_int expires));
-                          ("reach", Json.Array reach);
-                          ( "secret",
-                            Json.String
-                              (Server_auth.base64url_encode
-                                 (random_bytes 32)) );
-                        ]))
-              in
+                [ ("resource", Json.String machine) ]
+                (Printf.sprintf
+                   "%s is already paired. Use replace to pair it again."
+                   (Json.to_string (Json.String machine)))
+          | Error (Machine_link.Join_too_long length) ->
+              invalid ~kind:"join_too_long" ~field:"reach"
+                (Printf.sprintf
+                   "Join string is %d characters, exceeding the %d-character \
+                    limit."
+                   length Machine_link.Join.max_length)
+          | Error (Machine_link.Invalid_name _) ->
+              invalid ~kind:"invalid_name" ~field:"name"
+                (Printf.sprintf
+                   "%s is not a machine name. Use lowercase letters, digits \
+                    and hyphens, starting with a letter, 2 to 63 characters, \
+                    and not \"local\"."
+                   (Json.to_string (Json.String name)))
+          | Ok (join, expires) ->
               data
                 (Json.Object
                    [
@@ -315,10 +354,7 @@ let machine_remove state params =
   if not state.machines_enabled then machine_disabled ()
   else
     let name = Option.value (List.assoc_opt "name" params) ~default:"" in
-    if Hashtbl.mem state.machines name then begin
-      Hashtbl.remove state.machines name;
-      no_content
-    end
+    if Machine_link.remove (registry_of state) name then no_content
     else machine_not_found name
 
 let valid_version version =
@@ -343,21 +379,61 @@ let machine_update state request params =
         | Some version when not (valid_version version) ->
             invalid ~kind:"invalid_version" ~field:"version"
               (Printf.sprintf "Invalid version: %s" version)
-        | _ -> (
-            match Hashtbl.find_opt state.machines name with
-            | None -> machine_not_found name
-            | Some machine when not machine.online ->
-                unavailable name
-                  (Printf.sprintf
-                     "%s is offline; its worker updates once it \
-                      reconnects and is asked again."
-                     name)
-            | Some _ ->
-                unavailable name
-                  (Printf.sprintf
-                     "Lost connection to %s; the update may or may not \
-                      have started."
-                     name)))
+        | version -> (
+            let registry = registry_of state in
+            if not (Machine_link.known registry name) then
+              machine_not_found name
+            else
+              match Machine_link.connection_of registry name with
+              | None ->
+                  unavailable name
+                    (Printf.sprintf
+                       "%s is offline; its worker updates once it \
+                        reconnects and is asked again."
+                       name)
+              | Some connection -> (
+                  let version =
+                    Option.value version ~default:Machine_link.worker_version
+                  in
+                  let mode = string_field payload "mode" in
+                  match
+                    Machine_link.remote_update connection ~version ~mode
+                  with
+                  | None ->
+                      unavailable name
+                        (Printf.sprintf
+                           "Lost connection to %s; the update may or may \
+                            not have started."
+                           name)
+                  | Some reply -> (
+                      match Json.find "ok" reply with
+                      | Some (Json.Bool true) ->
+                          data
+                            (Json.Object
+                               ([
+                                  ("machine", Json.String name);
+                                  ("version", Json.String version);
+                                  ( "state",
+                                    Json.String
+                                      (Option.value
+                                         (string_field reply "state")
+                                         ~default:"downloading") );
+                                ]
+                               @ (match Json.find "runningProcesses" reply with
+                                  | Some value -> [ ("runningProcesses", value) ]
+                                  | None -> [])
+                               @
+                               match Json.find "activeForwards" reply with
+                               | Some value -> [ ("activeForwards", value) ]
+                               | None -> []))
+                      | _ ->
+                          unavailable name
+                            (Option.value (string_field reply "message")
+                               ~default:
+                                 (Printf.sprintf
+                                    "Lost connection to %s; the update may \
+                                     or may not have started."
+                                    name))))))
 
 (* Machine file paths: <machine>:/… or <machine>:~/… *)
 let parse_machine_path text =
@@ -428,6 +504,39 @@ let machine_file_ticket state request =
                    ("expires", Json.Number (string_of_int expires));
                  ]))
 
+let resolve_machine_path connection rest =
+  if rest = "~" then connection.Machine_link.hello.home
+  else if String.length rest >= 2 && String.sub rest 0 2 = "~/" then
+    connection.Machine_link.hello.home
+    ^ String.sub rest 1 (String.length rest - 1)
+  else rest
+
+let machine_file_error machine text kind (fs_error : Machine_link.fs_error) =
+  match fs_error.kind with
+  | "not_found" | "wrong_kind" ->
+      error "FileNotFoundError"
+        [ ("path", Json.String text) ]
+        (Printf.sprintf "%s not found: %s" kind text)
+  | _ ->
+      let message =
+        Printf.sprintf "%s could not serve %s: %s" machine text fs_error.message
+      in
+      let lowered = String.lowercase_ascii fs_error.message in
+      let contains needle =
+        let rec go i =
+          i + String.length needle <= String.length lowered
+          && (String.sub lowered i (String.length needle) = needle
+              || go (i + 1))
+        in
+        go 0
+      in
+      if
+        contains "eacces" || contains "eperm"
+        || contains "permission denied" || contains "access is denied"
+      then forbidden message
+      else
+        error "ConflictError" [ ("resource", Json.String text) ] message
+
 let machine_file state request ~list =
   if not state.machines_enabled then machine_disabled ()
   else
@@ -451,15 +560,62 @@ let machine_file state request ~list =
                "Not a machine path: %s. Write <machine>:/… or \
                 <machine>:~/…"
                (Json.to_string (Json.String text)))
-      | Some (machine, _) -> (
-          match Hashtbl.find_opt state.machines machine with
-          | None -> machine_not_found machine
-          | Some m when not m.online ->
-              unavailable machine
-                (Printf.sprintf "machine %s is offline" machine)
-          | Some _ ->
-              unavailable machine
-                (Printf.sprintf "machine %s is offline" machine))
+      | Some (machine, rest) -> (
+          let registry = registry_of state in
+          if not (Machine_link.known registry machine) then
+            machine_not_found machine
+          else
+            match Machine_link.connection_of registry machine with
+            | None ->
+                unavailable machine
+                  (Printf.sprintf "machine %s is offline" machine)
+            | Some connection ->
+                let absolute = resolve_machine_path connection rest in
+                if list then
+                  match Machine_link.remote_list connection absolute with
+                  | Error fs_error ->
+                      machine_file_error machine text "Directory" fs_error
+                  | Ok items ->
+                      let entries =
+                        items
+                        |> List.filter_map (fun (name, kind) ->
+                               if kind = "file" || kind = "directory" then
+                                 Some
+                                   ( kind,
+                                     machine ^ ":"
+                                     ^ (if absolute = "/" then "/" ^ name
+                                        else absolute ^ "/" ^ name) )
+                               else None)
+                        |> List.sort (fun (kind_a, path_a) (kind_b, path_b) ->
+                               if kind_a = kind_b then
+                                 String.compare path_a path_b
+                               else if kind_a = "directory" then -1
+                               else 1)
+                        |> List.map (fun (kind, path) ->
+                               Json.Object
+                                 [
+                                   ("path", Json.String path);
+                                   ("type", Json.String kind);
+                                 ])
+                      in
+                      data (Json.Array entries)
+                else
+                  match Machine_link.remote_read connection absolute with
+                  | Error fs_error ->
+                      machine_file_error machine text "File" fs_error
+                  | Ok (_info, bytes) ->
+                      let name = Filename.basename absolute in
+                      {
+                        Http_server.status = 200;
+                        headers =
+                          [
+                            ("content-type", "application/octet-stream");
+                            ( "content-disposition",
+                              Printf.sprintf "attachment; filename=%s"
+                                (Json.to_string (Json.String name)) );
+                          ];
+                        body = bytes;
+                      })
 
 (* --- generic collections (artifact/automation/blob/secret/push/
    credential/project/worktree/shell/pty/form/permission saved) --- *)
@@ -780,10 +936,10 @@ let handler state (request : Http_server.request)
   | "experimental.machine.file.list" ->
       Some (machine_file state request ~list:true)
   | "experimental.machine.link" ->
-      Some
-        (if state.machines_enabled then
-           unavailable "machine" "machine link requires a WebSocket upgrade"
-         else machine_disabled ())
+      (* Without the flag, or for anything but the upgrade, this is
+         the answer an unknown route gets (handlers/machine.ts). The
+         upgrade itself is taken over by the hook below. *)
+      Some { Http_server.status = 404; headers = []; body = "" }
   (* location-scoped list endpoints *)
   | "command.list" | "reference.list" | "skill.list" | "form.list"
   | "websearch.providers" | "mcp.list" | "plugin.list" | "shell.list"
@@ -825,3 +981,45 @@ let handler state (request : Http_server.request)
 
 let default_handler request route params =
   handler default_state request route params
+
+(* Machine link WebSocket endpoint: anyone who can reach the server
+   can open it; only the Noise handshake gets past it. At most
+   MAX_HANDSHAKES handshakes at once, each bounded by the 10 second
+   deadline; refused handshakes close with 1008 and no reason. *)
+let machine_link_upgrade state (request : Http_server.request) fd =
+  if
+    request.path <> Machine_link.link_path
+    || not (Machine_link.is_websocket_upgrade request)
+    || not state.machines_enabled
+  then false
+  else if state.handshakes >= Machine_link.max_handshakes then begin
+    Http_server.write_all fd
+      (Http_server.render_response
+         { Http_server.status = 503; headers = []; body = "" });
+    true
+  end
+  else begin
+    state.handshakes <- state.handshakes + 1;
+    ignore
+      (Thread.create
+         (fun () ->
+           (try
+              Unix.setsockopt_float fd Unix.SO_RCVTIMEO
+                Machine_link.handshake_deadline_s;
+              (match Machine_link.ws_server_carrier fd request with
+               | None -> ()
+               | Some carrier ->
+                   ignore (Machine_link.serve (registry_of state) carrier));
+              (* Handshake done: the link lives on its reader thread;
+                 clear the deadline for the served connection. *)
+              Unix.setsockopt_float fd Unix.SO_RCVTIMEO 0.0
+            with _ ->
+              (try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ());
+              try Unix.close fd with _ -> ());
+           state.handshakes <- state.handshakes - 1)
+         ());
+    true
+  end
+
+let () =
+  Http_server.upgrade_hook := machine_link_upgrade default_state
