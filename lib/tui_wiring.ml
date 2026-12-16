@@ -357,6 +357,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              hooks.on_connect_selected value;
              loop ()
          | Composer_select _ | Composer_interrupt _ -> loop ()
+         | Variant_selected _ | Mcp_selected _ | Skill_selected _
+         | Setting_changed _ | Setting_open_picker _ -> loop ()
          | Open_editor text ->
              let result =
                Tui_input.open_editor ~cwd:directory

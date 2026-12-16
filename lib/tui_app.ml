@@ -22,7 +22,11 @@
    the caller owns transport, session switching effects and the
    terminal loop. *)
 
-type dialog_kind = Palette | Models | Agents | Sessions | Themes | Connect
+type dialog_kind =
+  | Palette | Models | Agents | Sessions | Themes | Connect
+  | Variants | Mcps | Skills | Settings
+
+type panel_kind = Help | Status | Debug | Usage
 
 type state = {
   live : Tui_live.state;
@@ -31,6 +35,14 @@ type state = {
   tabs : Tui_sidebar.tabs_state;
   composer : Tui_sidebar.composer;
   dialog : (dialog_kind * Tui_dialog.state) option;
+  panel : (panel_kind * Tui_dialogs.panel) option;
+  variants : string list;
+  variant_current : string option;
+  mcp_servers : Tui_dialogs.mcp_server list;
+  skills : Tui_dialogs.skill_load;
+  settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
+  usage_lines : string list;
+  debug_entries : Tui_dialogs.debug_entry list;
   candidates : Tui_input.candidates;
   commands : Tui_dialog.command list;
   models : Tui_dialog.model_entry list;
@@ -61,12 +73,17 @@ type action =
   | Composer_interrupt of Tui_sidebar.composer_tab_id * int
   | Open_editor of string
   | Connect_selected of string
+  | Variant_selected of string option
+  | Mcp_selected of string
+  | Skill_selected of string
+  | Setting_changed of string * Tui_dialogs.setting_value
+  | Setting_open_picker of string
 
 let tui state = state.live.app.tui
 let width state = state.live.app.width
 let height state = state.live.app.height
 let is_running state = Tui_live.is_running state.live
-let dialog_open state = state.dialog <> None
+let dialog_open state = state.dialog <> None || state.panel <> None
 
 (* --- layout (ui/layout.ts via Tui_sidebar constants) --- *)
 
@@ -123,6 +140,11 @@ let apply_theme_to_state state theme =
         (fun (kind, dialog) ->
           (kind, { dialog with Tui_dialog.theme; color_enabled }))
         state.dialog;
+    panel =
+      Option.map
+        (fun (kind, panel) ->
+          (kind, { panel with Tui_dialogs.theme; color_enabled }))
+        state.panel;
   }
 
 let set_theme state name =
@@ -163,7 +185,10 @@ let sync_input state =
 let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(candidates = Tui_input.no_candidates)
     ?(commands = Tui_dialog.default_commands) ?(models = []) ?(agents = [])
-    ?(sessions = []) ?(integrations = [])
+    ?(sessions = []) ?(integrations = []) ?(variants = []) ?variant_current
+    ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
+    ?(settings_stored = fun _ -> None) ?(usage_lines = [])
+    ?(debug_entries = [])
     ?(themes = Tui_themes.empty_registry)
     ?(theme_name = "opencode") ?(theme_mode = Tui_theme.Dark) tui =
   let session_id = Session.id tui.Tui.session in
@@ -205,6 +230,14 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       tabs;
       composer;
       dialog = None;
+      panel = None;
+      variants;
+      variant_current;
+      mcp_servers;
+      skills;
+      settings_stored;
+      usage_lines;
+      debug_entries;
       candidates;
       commands;
       models;
@@ -234,6 +267,13 @@ let set_models state models = { state with models }
 let set_agents state agents = { state with agents }
 let set_sessions state sessions = { state with sessions }
 let set_integrations state integrations = { state with integrations }
+let set_variants state variants variant_current =
+  { state with variants; variant_current }
+let set_mcp_servers state mcp_servers = { state with mcp_servers }
+let set_skills state skills = { state with skills }
+let set_settings_stored state settings_stored = { state with settings_stored }
+let set_usage_lines state usage_lines = { state with usage_lines }
+let set_debug_entries state debug_entries = { state with debug_entries }
 let set_themes state themes = { state with themes }
 let update_sidebar state update = { state with sidebar = update state.sidebar }
 let set_composer state composer = { state with composer }
@@ -263,6 +303,7 @@ let switch_session state session =
         };
       input = Tui_input.create ~width:state.input.width ();
       dialog = None;
+      panel = None;
       queued = [];
     }
   in
@@ -301,6 +342,15 @@ let open_dialog state kind =
           ~current:(Session.id tui.Tui.session) state.sessions
     | Connect ->
         Connect.dialog ~theme ~color_enabled state.integrations
+    | Variants ->
+        Tui_dialogs.variant_dialog ~theme ~color_enabled
+          ?current:state.variant_current state.variants
+    | Mcps ->
+        Tui_dialogs.mcp_dialog ~theme ~color_enabled state.mcp_servers
+    | Skills -> Tui_dialogs.skill_dialog ~theme ~color_enabled state.skills
+    | Settings ->
+        Tui_dialogs.config_dialog ~theme ~color_enabled
+          ~stored:state.settings_stored ()
     | Themes ->
         let options =
           Tui_themes.theme_list state.themes
@@ -314,7 +364,21 @@ let open_dialog state kind =
   in
   { state with dialog = Some (kind, dialog) }
 
-let close_dialog state = { state with dialog = None }
+let close_dialog state = { state with dialog = None; panel = None }
+
+let open_panel state kind =
+  let tui = tui state in
+  let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
+  let panel =
+    match kind with
+    | Help -> Tui_dialogs.help_panel ~theme ~color_enabled "ctrl+p"
+    | Status -> Tui_dialogs.status_panel ~theme ~color_enabled state.mcp_servers
+    | Debug ->
+        Tui_dialogs.debug_panel ~theme ~color_enabled ~new_designs:true
+          ~copied:false state.debug_entries
+    | Usage -> Tui_dialogs.usage_panel ~theme ~color_enabled state.usage_lines
+  in
+  { state with panel = Some (kind, panel); dialog = None }
 
 (* agent.cycle (shift+tab): next selectable agent in list order. *)
 let cycle_agent state =
@@ -349,6 +413,14 @@ let rec dispatch_command state command =
   | "session.list" -> (open_dialog state Sessions, Continue)
   | "theme.switch" -> (open_dialog state Themes, Continue)
   | "provider.connect" -> (open_dialog state Connect, Continue)
+  | "variant.list" -> (open_dialog state Variants, Continue)
+  | "mcp.list" -> (open_dialog state Mcps, Continue)
+  | "prompt.skills" -> (open_dialog state Skills, Continue)
+  | "opencode.settings" -> (open_dialog state Settings, Continue)
+  | "help.show" -> (open_panel state Help, Continue)
+  | "opencode.status" -> (open_panel state Status, Continue)
+  | "opencode.debug" -> (open_panel state Debug, Continue)
+  | "usage.show" -> (open_panel state Usage, Continue)
   | "theme.mode" -> toggle_theme_mode state
   | "session.sidebar.toggle" ->
       ( update_sidebar state (fun sidebar ->
@@ -399,6 +471,27 @@ let select_dialog state kind value =
       ({ state with tabs }, Activate_session value)
   | Themes -> set_theme state value
   | Connect -> (state, Connect_selected value)
+  | Variants ->
+      ( { state with variant_current = Tui_dialogs.variant_value value },
+        Variant_selected (Tui_dialogs.variant_value value) )
+  | Mcps -> (state, Mcp_selected value)
+  | Skills -> (state, Skill_selected value)
+  | Settings -> (
+      match int_of_string_opt value with
+      | Some index when index < List.length Tui_dialogs.settings ->
+          let setting = List.nth Tui_dialogs.settings index in
+          if setting.Tui_dialogs.opens_picker then
+            (open_dialog state Themes, Setting_open_picker (Tui_dialogs.setting_id setting))
+          else (
+            match
+              Tui_dialogs.setting_change (state.settings_stored setting)
+                setting 1
+            with
+            | Some next ->
+                ( open_dialog state Settings,
+                  Setting_changed (Tui_dialogs.setting_id setting, next) )
+            | None -> (open_dialog state Settings, Continue))
+      | _ -> (state, Continue))
 
 (* --- submit / turn passthrough --- *)
 
@@ -657,6 +750,25 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
          | Tui_live.Exit -> (state, Exit)
          | _ -> (state, Continue))
       else
+        match state.panel with
+        | Some (kind, _) -> (
+            let key = Tui_notty.dialog_key_of_event event in
+            match kind with
+            | Help -> (
+                match Tui_dialogs.help_step key with
+                | `Close -> (close_dialog state, Continue)
+                | `Continue -> (state, Continue))
+            | Debug -> (
+                match Tui_dialogs.debug_step ~new_designs:true false key with
+                | `Close -> (close_dialog state, Continue)
+                | `Copy _ -> (state, Command "opencode.debug.copy")
+                | `Continue -> (state, Continue))
+            | Status | Usage -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
+                    (close_dialog state, Continue)
+                | _ -> (state, Continue)))
+        | None -> (
         match state.dialog with
         | Some (kind, dialog) -> (
             let dialog, action =
@@ -764,7 +876,7 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
                   else if
                     Tui_notty.is_ctrl 'd' event && state.input.text = ""
                   then (state, Exit)
-                  else step_input state (input_key_of_event event)
+                  else step_input state (input_key_of_event event))
 
 (* --- rendering --- *)
 
@@ -890,6 +1002,9 @@ let content_lines ?color ~width ~height state =
 
 let render_lines ?color ~width ~height state =
   let width = max 1 width and height = max 1 height in
+  match state.panel with
+  | Some (_, panel) -> Tui_dialogs.render_panel_lines ~width ~height panel
+  | None -> (
   match state.dialog with
   | Some (_, dialog) -> Tui_dialog.render_lines ?color ~width ~height dialog
   | None ->
@@ -911,7 +1026,7 @@ let render_lines ?color ~width ~height state =
       in
       List.init height (fun i ->
           List.nth tabs_lines i ^ List.nth content i
-          ^ List.nth sidebar_lines i)
+          ^ List.nth sidebar_lines i))
 
 let image_of_state state =
   Tui_notty.image_of_lines
@@ -920,7 +1035,7 @@ let image_of_state state =
 (* Cursor cell (0-based): prompt textarea position inside the
    content column. Hidden under a dialog or permission footer. *)
 let cursor_of_state state =
-  if state.dialog <> None || Tui_live.awaiting_permission state.live then
+  if dialog_open state || Tui_live.awaiting_permission state.live then
     None
   else
     let layout = layout state in
