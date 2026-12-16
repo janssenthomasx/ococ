@@ -87,6 +87,18 @@ let session_not_found session_id =
     [ ("sessionID", Json.String session_id) ]
     ("Session not found: " ^ session_id)
 
+(* handlers/session-error.ts failedMessageDecode policy: UnknownError
+   with a log ref err_<8 hex>. *)
+let unknown_error_ref () =
+  let hex = "0123456789abcdef" in
+  "err_"
+  ^ String.init 8 (fun _ -> hex.[Random.int 16])
+
+let unknown_error () =
+  error "UnknownError"
+    [ ("ref", Json.String (unknown_error_ref ())) ]
+    "Unexpected server error. Check server logs for details."
+
 let invalid_request ?field message =
   error "InvalidRequestError"
     (match field with
@@ -202,6 +214,124 @@ let query_int (request : Http_server.request) name =
       | None ->
           Error (invalid_request ~field:name (name ^ " must be an integer")))
 
+(* Session.ListCursor (schema/session.ts): base64url of the JSON
+   list filter plus anchor; the canonical session list cursor. *)
+type list_cursor = {
+  search : string option;
+  order : string option;
+  parent_id : string option option; (* None absent, Some None = null *)
+  archived : bool option;
+  directory : string option;
+  project : string option;
+  subpath : string option;
+  anchor_id : string;
+  anchor_time : float;
+  anchor_direction : string;
+}
+
+let list_cursor_make cursor =
+  let fields =
+    (match cursor.order with
+     | Some order -> [ ("order", Json.String order) ]
+     | None -> [])
+    @ (match cursor.search with
+       | Some search -> [ ("search", Json.String search) ]
+       | None -> [])
+    @ (match cursor.parent_id with
+       | Some (Some parent) -> [ ("parentID", Json.String parent) ]
+       | Some None -> [ ("parentID", Json.String "null") ]
+       | None -> [])
+    @ (match cursor.archived with
+       | Some archived ->
+           [ ("archived", Json.String (if archived then "true" else "false")) ]
+       | None -> [])
+    @ (match cursor.directory with
+       | Some directory -> [ ("directory", Json.String directory) ]
+       | None -> [])
+    @ (match cursor.project with
+       | Some project -> [ ("project", Json.String project) ]
+       | None -> [])
+    @ (match cursor.subpath with
+       | Some subpath -> [ ("subpath", Json.String subpath) ]
+       | None -> [])
+    @ [
+        ( "anchor",
+          Json.Object
+            [
+              ("id", Json.String cursor.anchor_id);
+              ( "time",
+                Json.Number
+                  (if Float.is_integer cursor.anchor_time then
+                     string_of_int (int_of_float cursor.anchor_time)
+                   else string_of_float cursor.anchor_time) );
+              ("direction", Json.String cursor.anchor_direction);
+            ] );
+      ]
+  in
+  base64url_encode (Json.to_string (Json.Object fields))
+
+let list_cursor_parse raw =
+  match base64url_decode raw with
+  | None -> Error "Invalid cursor"
+  | Some text -> (
+      match Json.parse text with
+      | Error _ -> Error "Invalid cursor"
+      | Ok json -> (
+          let anchor = Json.find "anchor" json in
+          match anchor with
+          | Some anchor -> (
+              match
+                ( Json.find "id" anchor,
+                  Json.find "time" anchor,
+                  Json.find "direction" anchor )
+              with
+              | Some (Json.String id), Some time, Some (Json.String direction)
+                when direction = "previous" || direction = "next" -> (
+                  match Json.as_float time with
+                  | Some anchor_time ->
+                      let order =
+                        match Json.find "order" json with
+                        | Some (Json.String ("asc" | "desc" as order)) ->
+                            Some order
+                        | _ -> None
+                      in
+                      Ok
+                        {
+                          search =
+                            (match Json.find "search" json with
+                             | Some (Json.String s) -> Some s
+                             | _ -> None);
+                          order;
+                          parent_id =
+                            (match Json.find "parentID" json with
+                             | Some (Json.String "null") -> Some None
+                             | Some (Json.String parent) -> Some (Some parent)
+                             | _ -> None);
+                          archived =
+                            (match Json.find "archived" json with
+                             | Some (Json.String "true") -> Some true
+                             | Some (Json.String "false") -> Some false
+                             | _ -> None);
+                          directory =
+                            (match Json.find "directory" json with
+                             | Some (Json.String s) -> Some s
+                             | _ -> None);
+                          project =
+                            (match Json.find "project" json with
+                             | Some (Json.String s) -> Some s
+                             | _ -> None);
+                          subpath =
+                            (match Json.find "subpath" json with
+                             | Some (Json.String s) -> Some s
+                             | _ -> None);
+                          anchor_id = id;
+                          anchor_time;
+                          anchor_direction = direction;
+                        }
+                  | None -> Error "Invalid cursor")
+              | _ -> Error "Invalid cursor")
+          | None -> Error "Invalid cursor"))
+
 (* --- session list --- *)
 
 let session_list ctx request =
@@ -267,20 +397,20 @@ let session_list ctx request =
     in
     let page = Session_store.take limit window in
     let cursor direction session =
-      base64url_encode
-        (Json.to_string
-           (Json.Object
-              [
-                ( "anchor",
-                  Json.Object
-                    [
-                      ("id", Json.String (Session.id session));
-                      ( "time",
-                        Json.Number
-                          (Int64.to_string session.Session.time_updated) );
-                      ("direction", Json.String direction);
-                    ] );
-              ]))
+      list_cursor_make
+        {
+          search;
+          order =
+            Some (match order with Session_store.Asc -> "asc" | Desc -> "desc");
+          parent_id = None;
+          archived = None;
+          directory = None;
+          project = None;
+          subpath = None;
+          anchor_id = Session.id session;
+          anchor_time = Int64.to_float session.Session.time_updated;
+          anchor_direction = direction;
+        }
     in
     let cursor_fields =
       (match page with

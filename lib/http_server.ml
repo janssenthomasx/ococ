@@ -232,7 +232,8 @@ let authorized ?password request =
   | None | Some "" -> true
   | Some expected ->
       let username, password = credential_of_request request in
-      username = "opencode" && password = expected
+      Server_auth.authorized ~username ~password
+        { Server_auth.password = Some expected; username = "opencode" }
 
 let event_frame event = "data: " ^ Json.to_string event ^ "\n\n"
 

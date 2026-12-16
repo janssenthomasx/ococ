@@ -15,16 +15,38 @@ type route = {
 }
 
 let route group method_ operation path =
-  {
-    group;
-    method_;
-    operation;
-    path;
-    experimental =
-      let prefix = "/api/experimental/" in
-      String.length path >= String.length prefix
-      && String.sub path 0 (String.length prefix) = prefix;
-  }
+  let experimental =
+    let prefix = "/api/experimental/" in
+    path = "/api/experimental"
+    || (String.length path >= String.length prefix
+        && String.sub path 0 (String.length prefix) = prefix)
+  in
+  (* OpenAPI identifiers of experimental routes carry the
+     "experimental." prefix (groups/*.ts annotate identifier);
+     stable routes never do. *)
+  let operation =
+    if
+      experimental
+      && not
+           (String.length operation >= 13
+            && String.sub operation 0 13 = "experimental.")
+    then "experimental." ^ operation
+    else operation
+  in
+  { group; method_; operation; path; experimental }
+
+(* String pattern constraints carried by protocol schemas into the
+   OpenAPI document (schema model/config/agent/instruction/prompt). *)
+let string_patterns =
+  [
+    "^[^/#]+\\/[^#]+(?:#[^#]+)?$";
+    "^[^/#]+$";
+    "^[^#]+$";
+    "^#[0-9a-fA-F]{6}$";
+    "^[a-z0-9][a-z0-9._-]*$";
+    "^[a-z][a-z0-9._-]*$";
+    "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$";
+  ]
 
 let routes =
   [

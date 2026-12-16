@@ -1347,7 +1347,7 @@ let is_allowed_request_origin ?cors origin host =
         match host with
         | Some host ->
             let authority =
-              match String.index_opt origin '/' with
+              match String.index_opt origin ':' with
               | Some i when starts_with "://" (String.sub origin i (min 3 (String.length origin - i))) ->
                   let rest =
                     String.sub origin (i + 3) (String.length origin - i - 3)
@@ -1361,6 +1361,175 @@ let is_allowed_request_origin ?cors origin host =
         | None -> false
       in
       same_host || is_allowed_cors_origin ?cors (Some origin)
+
+(* --- server-info.ts connectionURLs --- *)
+
+type interface_entry = { address : string; family : string; internal : bool }
+
+let connection_urls value ?requested_hostname ~interfaces () =
+  (* split scheme://authority/rest *)
+  let scheme_end =
+    match String.index_opt value ':' with
+    | Some i when starts_with "://" (String.sub value i (min 3 (String.length value - i))) -> i + 3
+    | _ -> 0
+  in
+  let rest = String.sub value scheme_end (String.length value - scheme_end) in
+  let authority, suffix =
+    match String.index_opt rest '/' with
+    | Some i -> (String.sub rest 0 i, String.sub rest i (String.length rest - i))
+    | None -> (rest, "")
+  in
+  let hostname, port =
+    if starts_with "[" authority then
+      match String.index_opt authority ']' with
+      | Some i ->
+          ( String.sub authority 0 (i + 1),
+            String.sub authority (i + 1) (String.length authority - i - 1) )
+      | None -> (authority, "")
+    else
+      match String.index_opt authority ':' with
+      | Some i ->
+          ( String.sub authority 0 i,
+            String.sub authority i (String.length authority - i) )
+      | None -> (authority, "")
+  in
+  let requested = Option.value requested_hostname ~default:hostname in
+  let family =
+    if requested = "0.0.0.0" then Some "IPv4"
+    else if requested = "::" || requested = "[::]" then Some "IPv6"
+    else None
+  in
+  match family with
+  | None -> [ value ]
+  | Some family ->
+      let entries =
+        try List.concat_map snd (interfaces ()) with _ -> []
+      in
+      let build host =
+        let url =
+          String.sub value 0 scheme_end ^ host ^ port ^ suffix
+        in
+        if ends_with "/" url then String.sub url 0 (String.length url - 1)
+        else url
+      in
+      let loopback = build (if family = "IPv6" then "[::1]" else "127.0.0.1") in
+      let extras =
+        entries
+        |> List.filter (fun e -> (not e.internal) && e.family = family)
+        |> List.map (fun e ->
+               build (if family = "IPv6" then "[" ^ e.address ^ "]" else e.address))
+      in
+      loopback
+      :: (extras
+         |> List.filter (fun u -> u <> loopback)
+         |> List.fold_left
+              (fun acc u -> if List.mem u acc then acc else acc @ [ u ])
+              [])
+
+(* --- request-site.ts --- *)
+
+let request_pathname url =
+  let without_origin =
+    if starts_with "/" url then url
+    else
+      (* strip scheme://authority *)
+      let rec find i =
+        if i + 1 < String.length url && url.[i] = '/' && url.[i + 1] = '/' then
+          match String.index_from_opt url (i + 2) '/' with
+          | Some j -> String.sub url j (String.length url - j)
+          | None -> ""
+        else if i < String.length url then find (i + 1)
+        else url
+      in
+      find 0
+  in
+  let raw =
+    let cut =
+      List.fold_left
+        (fun acc c ->
+          match String.index_opt without_origin c with
+          | Some i -> min acc i
+          | None -> acc)
+        (String.length without_origin) [ '?'; ';'; '#' ]
+    in
+    String.sub without_origin 0 cut
+  in
+  let decoded =
+    (* decodeURI: percent-decode, leaving malformed sequences raw *)
+    let buf = Buffer.create (String.length raw) in
+    let hex c =
+      match c with
+      | '0' .. '9' -> Char.code c - Char.code '0'
+      | 'a' .. 'f' -> Char.code c - Char.code 'a' + 10
+      | 'A' .. 'F' -> Char.code c - Char.code 'A' + 10
+      | _ -> -1
+    in
+    let rec go i =
+      if i < String.length raw then
+        if
+          raw.[i] = '%' && i + 2 < String.length raw
+          && hex raw.[i + 1] >= 0 && hex raw.[i + 2] >= 0
+        then begin
+          Buffer.add_char buf
+            (Char.chr ((hex raw.[i + 1] * 16) + hex raw.[i + 2]));
+          go (i + 3)
+        end
+        else begin
+          Buffer.add_char buf raw.[i];
+          go (i + 1)
+        end
+    in
+    go 0;
+    Buffer.contents buf
+  in
+  (* collapse duplicate slashes *)
+  let buf = Buffer.create (String.length decoded) in
+  let prev_slash = ref false in
+  String.iter
+    (fun c ->
+      if c = '/' then begin
+        if not !prev_slash then Buffer.add_char buf c;
+        prev_slash := true
+      end
+      else begin
+        Buffer.add_char buf c;
+        prev_slash := false
+      end)
+    decoded;
+  Buffer.contents buf
+
+let request_site_rejected ?cors ~url ~headers () =
+  let header name = List.assoc_opt name headers in
+  match header "sec-fetch-site" with
+  | Some ("cross-site" | "same-site") ->
+      let pathname = String.lowercase_ascii (request_pathname url) in
+      if pathname <> "/api" && not (starts_with "/api/" pathname) then false
+      else if
+        (* ARTIFACT_VIEW ^/api/experimental/artifacts/[^/]+/view(/|$) *)
+        let prefix = "/api/experimental/artifacts/" in
+        starts_with prefix pathname
+        &&
+        let rest =
+          String.sub pathname (String.length prefix)
+            (String.length pathname - String.length prefix)
+        in
+        match String.index_opt rest '/' with
+        | Some i when i > 0 ->
+            let tail =
+              String.sub rest i (String.length rest - i)
+            in
+            tail = "/view" || starts_with "/view/" tail
+        | _ -> false
+      then false
+      else if header "sec-fetch-mode" = Some "navigate" then true
+      else
+        (match header "origin" with
+         | None -> false
+         | Some origin ->
+             not
+               (is_allowed_request_origin ?cors (Some origin)
+                  (header "host")))
+  | _ -> false
 
 (* HttpMiddleware.cors with maxAge 86400 around the app. *)
 let cors_handler ?(cors = []) (handler : Http_server.handler) request route
@@ -1424,6 +1593,70 @@ let validate_serve_options options =
         if List.exists (fun origin -> origin = "") options.cors then
           Error "cors origin must not be empty"
         else Ok ()
+
+(* options.ts ServerOptions decode (pure fields; fetch is a host
+   function and cannot arrive as JSON). *)
+type server_options = {
+  port : int option;
+  cors : string list option;
+  app_name : string option;
+  app_version : string option;
+  app_channel : string option;
+  events_persist : bool option;
+}
+
+let decode_server_options json =
+  let port =
+    match Json.find "port" json with
+    | None -> Ok None
+    | Some value -> (
+        match Json.as_int value with
+        | Some port when port >= 0 && port <= 65_535 -> Ok (Some port)
+        | _ -> Error "port must be between 0 and 65535")
+  in
+  let cors =
+    match Json.find "cors" json with
+    | None -> Ok None
+    | Some (Json.Array items) ->
+        if
+          List.for_all
+            (function Json.String _ -> true | _ -> false)
+            items
+        then
+          Ok
+            (Some
+               (List.filter_map
+                  (function Json.String s -> Some s | _ -> None)
+                  items))
+        else Error "cors must be an array of strings"
+    | Some _ -> Error "cors must be an array of strings"
+  in
+  let app_field name =
+    match Json.find "app" json with
+    | Some app -> (
+        match Json.find name app with
+        | Some (Json.String value) -> Some value
+        | _ -> None)
+    | None -> None
+  in
+  match (port, cors) with
+  | Ok port, Ok cors ->
+      Ok
+        {
+          port;
+          cors;
+          app_name = app_field "name";
+          app_version = app_field "version";
+          app_channel = app_field "channel";
+          events_persist =
+            (match Json.find "events" json with
+             | Some events -> (
+                 match Json.find "persist" events with
+                 | Some (Json.Bool value) -> Some value
+                 | _ -> None)
+             | None -> None);
+        }
+  | Error e, _ | _, Error e -> Error e
 
 let serve_mode options =
   if options.service then Service_mode

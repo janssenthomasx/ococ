@@ -121,16 +121,19 @@ let value_of_json = function
       match type_name with
       | "key" ->
           let* key = required_string fields "key" in
-          let metadata =
+          let* metadata =
             match Json.find "configuration" (Json.Object fields) with
+            | None -> Ok metadata
             | Some (Json.Object configuration) ->
                 let base = Option.value metadata ~default:[] in
-                Some
-                  (List.filter
-                     (fun (name, _) -> not (List.mem_assoc name configuration))
-                     base
-                  @ configuration)
-            | _ -> metadata
+                Ok
+                  (Some
+                     (List.filter
+                        (fun (name, _) ->
+                          not (List.mem_assoc name configuration))
+                        base
+                     @ configuration))
+            | Some _ -> Error "configuration must be an object"
           in
           Ok (Key { key; metadata })
       | "oauth" ->
@@ -151,6 +154,15 @@ let value_of_json = function
           Ok (External { method_id; metadata })
       | other -> Error ("unknown credential type: " ^ other))
   | _ -> Error "credential value must be an object"
+
+(* The public Credential.Value schema does not know [configuration]:
+   it is dropped, metadata stays as written. *)
+let value_of_json_public = function
+  | Json.Object fields ->
+      value_of_json
+        (Json.Object
+           (List.filter (fun (name, _) -> name <> "configuration") fields))
+  | other -> value_of_json other
 
 let entry_of_json = function
   | Json.Object fields ->

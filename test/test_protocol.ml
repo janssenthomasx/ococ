@@ -22,7 +22,7 @@ let () =
   check "project.list" "GET" "/api/project";
   check "worktree.create" "POST" "/api/worktree";
   (* Experimental prefix *)
-  (match Protocol.find_operation "session.stats" with
+  (match Protocol.find_operation "experimental.session.stats" with
    | Some r -> assert r.experimental
    | None -> assert false);
   (match Protocol.find_operation "session.list" with
