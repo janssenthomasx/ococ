@@ -1,0 +1,3 @@
+(executable
+ (name notty_spike)
+ (libraries ocaml_opencode_lib notty notty.unix))
