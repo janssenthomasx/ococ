@@ -257,7 +257,7 @@ let debug_command = function
 let run argv =
   match Array.to_list argv with
   | [] -> 1
-  | [ _ ] -> Repl.run ()
+  | [ _ ] -> Tui.run (Session.create_new ())
   | _ :: ("--help" | "-h") :: _ ->
       print_string root_help;
       0
@@ -267,7 +267,9 @@ let run argv =
   | _ :: "run" :: rest -> run_command rest
   | _ :: "mini" :: rest -> mini_command rest
   | _ :: "debug" :: rest -> debug_command rest
-  | _ :: arg :: _ when is_directory arg -> Repl.run ()
+  | _ :: arg :: _ when is_directory arg ->
+      Sys.chdir arg;
+      Tui.run (Session.create_new ())
   | _ :: _ ->
       print_string root_help;
       1
