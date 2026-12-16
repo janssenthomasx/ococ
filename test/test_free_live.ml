@@ -5,7 +5,9 @@ open Ocaml_opencode_lib
    with no config, [models] lists the free models from the fetched
    catalog, [run] defaults to the preferred free model with the
    public placeholder key and the full companion headers, the
-   anthropic-package free model routes to Messages, a
+   anthropic-package free model routes to Messages, the
+   @ai-sdk/openai free model (muse-ember-1.1-free) routes to
+   Responses with the same public key and companion headers, a
    FreeUsageLimitError refusal maps to the original wording, and
    the KV cache serves the catalog offline afterwards. *)
 
@@ -23,10 +25,29 @@ let count_occurrences haystack needle =
   in
   go 0 0
 
+(* The captured request whose head contains [needle], so header
+   assertions bind to that request and not an earlier one. *)
+let request_segment log needle =
+  let marker = "\n---request---\n" in
+  let rec split start acc =
+    let rec find i =
+      if i + String.length marker > String.length log then None
+      else if String.sub log i (String.length marker) = marker then Some i
+      else find (i + 1)
+    in
+    match find start with
+    | None -> List.rev (String.sub log start (String.length log - start) :: acc)
+    | Some i ->
+        split (i + String.length marker)
+          (String.sub log start (i - start) :: acc)
+  in
+  split 0 [] |> List.find_opt (fun segment -> contains segment needle)
+  |> Option.value ~default:""
+
 let catalog_json port =
   Printf.sprintf
-    {|{"opencode":{"id":"opencode","env":["OPENCODE_API_KEY"],"npm":"@ai-sdk/openai-compatible","api":"http://127.0.0.1:%d/inference/openai/v1","name":"OpenCode","models":{"big-pickle":{"id":"big-pickle","name":"Big Pickle","release_date":"2026-01-02","modalities":{"input":["text"],"output":["text"]},"cost":{"input":0,"output":0},"limit":{"context":200000,"output":32000}},"paid-1":{"id":"paid-1","name":"Paid One","release_date":"2026-02-01","modalities":{"input":["text"],"output":["text"]},"cost":{"input":1,"output":2},"limit":{"context":200000,"output":32000}},"claude-free":{"id":"claude-free","name":"Claude Free","release_date":"2026-01-03","modalities":{"input":["text"],"output":["text"]},"cost":{"input":0,"output":0},"limit":{"context":200000,"output":32000},"provider":{"npm":"@ai-sdk/anthropic","api":"http://127.0.0.1:%d/inference/anthropic/v1"}}}}}|}
-    port port
+    {|{"opencode":{"id":"opencode","env":["OPENCODE_API_KEY"],"npm":"@ai-sdk/openai-compatible","api":"http://127.0.0.1:%d/inference/openai/v1","name":"OpenCode","models":{"big-pickle":{"id":"big-pickle","name":"Big Pickle","release_date":"2026-01-02","modalities":{"input":["text"],"output":["text"]},"cost":{"input":0,"output":0},"limit":{"context":200000,"output":32000}},"paid-1":{"id":"paid-1","name":"Paid One","release_date":"2026-02-01","modalities":{"input":["text"],"output":["text"]},"cost":{"input":1,"output":2},"limit":{"context":200000,"output":32000}},"claude-free":{"id":"claude-free","name":"Claude Free","release_date":"2026-01-03","modalities":{"input":["text"],"output":["text"]},"cost":{"input":0,"output":0},"limit":{"context":200000,"output":32000},"provider":{"npm":"@ai-sdk/anthropic","api":"http://127.0.0.1:%d/inference/anthropic/v1"}},"muse-ember-1.1-free":{"id":"muse-ember-1.1-free","name":"Muse Ember 1.1 Free","release_date":"2026-01-04","modalities":{"input":["text"],"output":["text"]},"cost":{"input":0,"output":0},"limit":{"context":1048576,"output":270000},"provider":{"npm":"@ai-sdk/openai","api":"http://127.0.0.1:%d/inference/openai/v1"}}}}}|}
+    port port port
 
 let start_server capture_path =
   let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
@@ -121,6 +142,15 @@ let start_server capture_path =
                      "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
                       etag: \"free-v1\"\r\ncontent-length: %d\r\n\r\n%s"
                      (String.length body) body)
+              else if
+                contains request "POST /inference/openai/v1/responses"
+              then
+                respond fd
+                  ("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n"
+                  ^ "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n"
+                  ^ "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"ember 42\"}\n\n"
+                  ^ "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ember 42\"}]}}\n\n"
+                  ^ "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n")
               else if
                 contains request "POST /inference/openai/v1/chat/completions"
               then
@@ -254,6 +284,8 @@ let () =
       check "models lists big-pickle" (contains out "opencode/big-pickle");
       check "models lists anthropic free"
         (contains out "opencode/claude-free");
+      check "models lists responses free"
+        (contains out "opencode/muse-ember-1.1-free");
       check "models hides paid" (not (contains out "opencode/paid-1"));
       (* Default run picks the preferred free model and sends the
          public key plus every companion header. *)
@@ -299,6 +331,46 @@ let () =
       check "anthropic version header"
         (contains log "anthropic-version:");
       check "catalog still fetched once"
+        (count_occurrences log "GET /experimental/v2.0/api.json" = 1);
+      (* @ai-sdk/openai free model routes to Responses through
+         Runner_routing, still signed out: Bearer public plus the
+         full companion headers on that very request. *)
+      let code, out, err =
+        capture
+          [|
+            "opencode";
+            "run";
+            "-m";
+            "opencode/muse-ember-1.1-free";
+            "17+25";
+          |]
+      in
+      check ("responses run exit 0: " ^ err) (code = 0);
+      check "responses output" (contains out "ember 42");
+      let log = read_file capture_path in
+      let segment =
+        request_segment log "POST /inference/openai/v1/responses"
+      in
+      check "responses path captured" (segment <> "");
+      check "responses bearer public"
+        (contains segment "authorization: bearer public");
+      check "responses user agent"
+        (contains segment "user-agent: opencode/stable/2.5.1/opencode");
+      List.iter
+        (fun header ->
+          check ("responses header " ^ header) (contains segment header))
+        [
+          "x-opencode-session-id: ses_";
+          "x-session-affinity: ses_";
+          "x-session-id: ses_";
+          "x-opencode-project:";
+          "x-opencode-session: ses_";
+          "x-opencode-client: opencode";
+        ];
+      check "responses wire model"
+        (contains segment "\"model\":\"muse-ember-1.1-free\"");
+      check "responses input shape" (contains segment "\"input\":");
+      check "catalog still fetched once after responses"
         (count_occurrences log "GET /experimental/v2.0/api.json" = 1);
       (* Free-usage refusal maps to the original wording. *)
       let code, out, err =

@@ -854,10 +854,13 @@ let agent_info ctx agent_id =
       | Some agent -> agent
       | None -> Agent.default_info agent_id)
 
-(* One provider turn through Runner_provider: model selection
+(* One provider turn through Runner_routing: model selection
    (explicit, agent, history, configured, free default), credential
-   resolution and the wire transport all live there; callers keep
-   their own event rendering/settlement. *)
+   resolution, companion headers and the wire transport all live
+   there, with Chat/Messages delegating to Runner_provider and
+   Responses/Gemini/Bedrock/Vertex packages routed to their own
+   adapters; callers keep their own event rendering/settlement.
+   Run, root TUI and ACP all share this turn. *)
 let stream_turn ctx ~session ~agent_id ~model ~emit =
   let agent = agent_info ctx agent_id in
   let request : Session_runner.request =
@@ -873,7 +876,7 @@ let stream_turn ctx ~session ~agent_id ~model ~emit =
       history = Session.history session;
     }
   in
-  match Runner_provider.stream ~on_event:emit (runner_config ctx) request with
+  match Runner_routing.stream ~on_event:emit (runner_config ctx) request with
   | Ok _ -> Ok ()
   | Error error -> Error error.Session_runner.error.message
 
@@ -972,7 +975,7 @@ let read_piped_input ?(grace = piped_input_grace_seconds) ~has_message fd =
     | _ -> some_of (read_fd_all fd)
     | exception Unix.Unix_error (Unix.EINTR, _, _) -> None
 
-(* Run turn: Runner_provider over the session history run_cmd just
+(* Run turn: Runner_routing over the session history run_cmd just
    admitted; explicit -m wins, otherwise selection falls through
    agent/history/configured to the free default. *)
 let run_transport ctx (request : Run_cmd.request) emit =

@@ -8,9 +8,9 @@
    pickBlockerView). This module is the transport-independent core:
    the caller injects a [transport] emitting provider-neutral
    [Turn.event]s (mock in tests; [transport_of_runner] adapts
-   Runner_provider.stream, which resolves catalog/auth and streams
-   through Provider_transport) and an [ask] for permission requests
-   raised while a turn runs. The footer is put up before [ask] is
+   Runner_routing.stream, which resolves catalog/auth, routes the
+   package protocol and streams through Provider_transport) and an
+   [ask] for permission requests raised while a turn runs. The footer is put up before [ask] is
    consulted, exactly as the original replaces the prompt footer
    with the blocker view. *)
 
@@ -749,9 +749,10 @@ let run ?(ask = default_ask) ?(on_frame = fun _ -> ()) state transport text =
    | _ -> ());
   (!state, action)
 
-(* Adapt Runner_provider (catalog/auth resolution + real streaming
-   transport) to the mini transport shape. History is read from the
-   session at call time, so the just-submitted user message and all
+(* Adapt Runner_routing (catalog/auth resolution, package protocol
+   routing + real streaming transport) to the mini transport shape.
+   History is read from the session at call time, so the
+   just-submitted user message and all
    settled turns are included, as the runner expects. *)
 let transport_of_runner ~config ~agent ?(system = []) session :
     transport =
@@ -768,6 +769,6 @@ let transport_of_runner ~config ~agent ?(system = []) session :
       history = Session.history session;
     }
   in
-  match Runner_provider.stream ~on_event:emit config runner_request with
+  match Runner_routing.stream ~on_event:emit config runner_request with
   | Ok _events -> Ok ()
   | Error error -> Error error.Session_runner.error.Message.message
