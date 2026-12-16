@@ -59,11 +59,28 @@
 - OCaml 版未发布到原版 npm 包（`@opencode/cli-<target>`）与
   opencode.ai 更新接口，install.sh 不发明默认下载源：下载需
   `OPENCODE_RELEASE_BASE_URL`，版本发现用 `latest.txt` 代替原版
-  update API；原版的下载进度条未复刻，CPU 能力拦截只在
+  update API；下载进度条已按原版复刻（width 50 ■/･、content-length
+  轮询、隐藏光标、windows/非 TTY 回退 curl -#），CPU 能力拦截只在
   `lib/release.ml` 纯层（OCaml 产物不依赖 SSE4.2，install.sh
   不拦截）。
-- 只构建当前机器 target；交叉编译多平台、签名/公证、Homebrew/
-  scoop 等渠道未做。
+- 只构建当前机器 target：原版 Bun 单机交叉编译 12 target
+  （linux/darwin/windows × arm64/x64 + baseline/musl），OCaml 需
+  每 triple 一套交叉工具链，未验证；`release/build.sh
+  --list-targets/--target` 已按原版矩阵校验命名，跨 target 明确
+  报错不假装产物。签名/公证只做形状（codesign argv、entitlements、
+  notarytool/stapler、Authenticode 校验判据），真签名需 Developer ID
+  / Windows 证书，未执行。渠道渲染形状已备（Homebrew formula、
+  AUR PKGBUILD/.SRCINFO、WinGet manifests、Docker skopeo argv、
+  publish_update body），未真发布；原版无 scoop 渠道（Windows 为
+  winget，提交在原版亦暂停），不发明。
 - 产物是动态链接的 OCaml native binary（依赖系统 libc），
   与原版 Bun 单文件自包含产物不同；musl/baseline 命名已对齐，
   但对应构建环境未验证。
+
+- 批11 补齐（lib/release.ml 纯层 + test_release3）：12 target 矩阵/
+  选择/triple/native 包名、进度条渲染与门控、macOS 签名三 target/
+  entitlements/identity 解析/codesign+verify argv（dry ad-hoc）、
+  notarize/staple argv、Windows Authenticode 判据、渠道清单
+  （npm/opencode/homebrew/aur）、Homebrew/AUR/WinGet/Docker 渲染与
+  publish_update body；install.sh 进度条与原版同形；build.sh
+  target 矩阵校验（版本解析随 cli_wire 修正）。

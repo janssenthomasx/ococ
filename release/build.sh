@@ -7,6 +7,7 @@ APP=opencode
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT/dist"
 VERSION="${VERSION:-}"
+REQUESTED_TARGET=""
 
 usage() {
     cat <<EOF
@@ -14,8 +15,10 @@ Usage: release/build.sh [options]
 
 Options:
     -h, --help              Display this help message
-    -v, --version <version> Release version (default: version in lib/cli.ml)
+    -v, --version <version> Release version (default: aligned version in lib/cli_wire.ml)
         --out <dir>         Output directory (default: dist/)
+        --target <target>   Build target suffix (default: host; see --list-targets)
+        --list-targets      List the 12 release targets and exit
 EOF
 }
 
@@ -24,12 +27,30 @@ while [[ $# -gt 0 ]]; do
         -h|--help) usage; exit 0 ;;
         -v|--version) VERSION="${2:?--version requires a version argument}"; shift 2 ;;
         --out) OUT_DIR="${2:?--out requires a directory argument}"; shift 2 ;;
+        --target) REQUESTED_TARGET="${2:?--target requires a target argument}"; shift 2 ;;
+        --list-targets)
+            # build.ts allTargets order; triple is the OCaml cross plan.
+            cat <<'TARGETS'
+linux-arm64 aarch64-linux-gnu
+linux-x64 x86_64-linux-gnu
+linux-x64-baseline x86_64-linux-gnu
+linux-arm64-musl aarch64-linux-musl
+linux-x64-musl x86_64-linux-musl
+linux-x64-baseline-musl x86_64-linux-musl
+darwin-arm64 aarch64-apple-darwin
+darwin-x64 x86_64-apple-darwin
+darwin-x64-baseline x86_64-apple-darwin
+windows-arm64 aarch64-w64-mingw32
+windows-x64 x86_64-w64-mingw32
+windows-x64-baseline x86_64-w64-mingw32
+TARGETS
+            exit 0 ;;
         *) echo "Unknown option '$1'" >&2; usage >&2; exit 1 ;;
     esac
 done
 
 if [ -z "$VERSION" ]; then
-    VERSION=$(sed -n 's/^let version = "\([^"]*\)".*/\1/p' "$ROOT/lib/cli.ml" | head -n 1)
+    VERSION=$(sed -n 's/.*| Error _ -> "\([0-9][^"]*\)".*/\1/p' "$ROOT/lib/cli_wire.ml" | head -n 1)
 fi
 VERSION="${VERSION#v}"
 if [ -z "$VERSION" ]; then
@@ -56,10 +77,23 @@ case "$os-$arch" in
     *) echo "Unsupported OS/Arch: $os/$arch" >&2; exit 1 ;;
 esac
 target="$os-$arch"
-if [ "$arch" = "x64" ] && [ "$os" = "linux" ] && ! grep -qwi avx2 /proc/cpuinfo 2>/dev/null; then
+if [ -n "$REQUESTED_TARGET" ]; then
+    case "$REQUESTED_TARGET" in
+        linux-arm64|linux-x64|linux-x64-baseline|linux-arm64-musl|linux-x64-musl|linux-x64-baseline-musl|darwin-arm64|darwin-x64|darwin-x64-baseline|windows-arm64|windows-x64|windows-x64-baseline) ;;
+        *) echo "Unknown build target: $REQUESTED_TARGET" >&2; exit 1 ;;
+    esac
+    # The original cross-compiles every target with Bun from one host.
+    # An OCaml build needs a cross toolchain per triple; only the host
+    # target (and its baseline/musl naming) builds here.
+    case "$REQUESTED_TARGET" in
+        "$target"|"$target-baseline"|"$target-musl"|"$target-baseline-musl") target="$REQUESTED_TARGET" ;;
+        *) echo "Error: cross target $REQUESTED_TARGET needs an OCaml cross toolchain for its triple (see --list-targets); this host builds $target" >&2; exit 1 ;;
+    esac
+fi
+if [ -z "$REQUESTED_TARGET" ] && [ "$arch" = "x64" ] && [ "$os" = "linux" ] && ! grep -qwi avx2 /proc/cpuinfo 2>/dev/null; then
     target="$target-baseline"
 fi
-if [ "$os" = "linux" ]; then
+if [ -z "$REQUESTED_TARGET" ] && [ "$os" = "linux" ]; then
     if [ -f /etc/alpine-release ] || { command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; }; then
         target="$target-musl"
     fi

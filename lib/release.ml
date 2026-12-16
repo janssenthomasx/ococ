@@ -479,3 +479,409 @@ let path_command ~shell ~install_dir =
   | "zsh" | "bash" | "ash" | "sh" ->
       Some ("export PATH=" ^ install_dir ^ ":$PATH")
   | _ -> None
+
+(* ---------- cross-compile target matrix (cli script/build.ts) ---------- *)
+
+(* allTargets, in original order. [os] keeps the original spelling
+   ("win32"); target names map it to "windows". *)
+type build_target = {
+  os : string;
+  arch : string; (* "arm64" | "x64" *)
+  musl : bool;
+  baseline : bool; (* avx2 = false *)
+}
+
+let all_build_targets =
+  [
+    { os = "linux"; arch = "arm64"; musl = false; baseline = false };
+    { os = "linux"; arch = "x64"; musl = false; baseline = false };
+    { os = "linux"; arch = "x64"; musl = false; baseline = true };
+    { os = "linux"; arch = "arm64"; musl = true; baseline = false };
+    { os = "linux"; arch = "x64"; musl = true; baseline = false };
+    { os = "linux"; arch = "x64"; musl = true; baseline = true };
+    { os = "darwin"; arch = "arm64"; musl = false; baseline = false };
+    { os = "darwin"; arch = "x64"; musl = false; baseline = false };
+    { os = "darwin"; arch = "x64"; musl = false; baseline = true };
+    { os = "win32"; arch = "arm64"; musl = false; baseline = false };
+    { os = "win32"; arch = "x64"; musl = false; baseline = false };
+    { os = "win32"; arch = "x64"; musl = false; baseline = true };
+  ]
+
+(* targetName: <binary>-<os>-<arch>[-baseline][-musl] *)
+let build_target_name ~binary target =
+  String.concat "-"
+    ([ binary; (if target.os = "win32" then "windows" else target.os);
+       target.arch ]
+    @ (if target.baseline then [ "baseline" ] else [])
+    @ if target.musl then [ "musl" ] else [])
+
+(* The bare <target> used in package/archive names (cli-<target>). *)
+let build_target_suffix target =
+  let name = build_target_name ~binary:"opencode" target in
+  String.sub name 9 (String.length name - 9)
+
+(* Bun compile target: targetName with the binary replaced by "bun". *)
+let bun_compile_target target = build_target_name ~binary:"bun" target
+
+(* Selection: an explicit --target filters by name (unknown is the
+   verbatim error); --single keeps the host os/arch, never musl, and
+   baseline only with --baseline; otherwise every target. *)
+let select_build_targets ~requested ~single ~baseline_flag ~host_os ~host_arch =
+  match requested with
+  | Some requested ->
+      let matches =
+        List.filter
+          (fun target ->
+            build_target_name ~binary:"opencode" target
+            = "opencode-" ^ requested)
+          all_build_targets
+      in
+      if matches = [] then
+        Error (Printf.sprintf "Unknown build target: %s" requested)
+      else Ok matches
+  | None ->
+      if not single then Ok all_build_targets
+      else
+        Ok
+          (List.filter
+             (fun target ->
+               target.os = host_os && target.arch = host_arch
+               && not target.musl
+               && (target.arch = "arm64"
+                  || target.baseline = baseline_flag))
+             all_build_targets)
+
+(* GNU-style triple an OCaml cross toolchain would target. The
+   original cross-compiles with Bun from one host; an OCaml build
+   needs a cross compiler per triple, so this is the plan shape,
+   not a claim that every triple builds on this host. *)
+let cross_triple target =
+  let cpu = if target.arch = "arm64" then "aarch64" else "x86_64" in
+  match target.os with
+  | "linux" -> cpu ^ "-linux-" ^ if target.musl then "musl" else "gnu"
+  | "darwin" -> cpu ^ "-apple-darwin"
+  | "win32" -> cpu ^ "-w64-mingw32"
+  | os -> cpu ^ "-" ^ os
+
+(* Native packages the original embeds per target (parcel watcher /
+   iroh binding naming); Intel Macs have no iroh binding. *)
+let parcel_watcher_package target =
+  Printf.sprintf "@parcel/watcher-%s-%s%s" target.os target.arch
+    (if target.os = "linux" then
+       "-" ^ if target.musl then "musl" else "glibc"
+     else "")
+
+let iroh_binding_package target =
+  if target.os = "darwin" && target.arch = "x64" then None
+  else
+    Some
+      (Printf.sprintf "@number0/iroh-%s-%s%s" target.os target.arch
+         (if target.os = "linux" then
+            "-" ^ if target.musl then "musl" else "gnu"
+          else if target.os = "win32" then "-msvc"
+          else ""))
+
+(* ---------- install download progress (root install script) ---------- *)
+
+(* print_progress: width 50, filled ■ / empty ･, percent clamped to
+   100, nothing when the length is unknown. The shell wraps it in
+   \r + ORANGE ... NC on fd 4 (stderr). *)
+let progress_percent ~bytes ~length =
+  if length <= 0 then None
+  else Some (min 100 (bytes * 100 / length))
+
+let progress_bar ~bytes ~length =
+  match progress_percent ~bytes ~length with
+  | None -> None
+  | Some percent ->
+      let width = 50 in
+      let on = percent * width / 100 in
+      let repeat s n = String.concat "" (List.init n (fun _ -> s)) in
+      Some
+        (Printf.sprintf "%s%s %3d%%" (repeat "■" on)
+           (repeat "･" (width - on))
+           percent)
+
+(* Custom progress only on non-Windows with a TTY stderr; otherwise
+   the fallback is curl -f -# -L. *)
+let use_custom_progress ~os ~stderr_tty = os <> "windows" && stderr_tty
+
+let download_fallback_argv url =
+  [ "curl"; "-f"; "-#"; "-L"; "--connect-timeout"; "10"; url ]
+
+(* ---------- code signing shapes (.github/release) ---------- *)
+
+(* sign-cli-macos.sh signs these three inside their npm tarballs;
+   dry runs sign ad-hoc (identity "-", --timestamp=none). *)
+let macos_sign_targets = [ "darwin-arm64"; "darwin-x64"; "darwin-x64-baseline" ]
+
+let cli_entitlements_plist =
+  {|<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-executable-page-protection</key>
+    <true/>
+    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>
+|}
+
+(* identity: first "Developer ID Application: ..." from
+   security find-identity -v -p codesigning build.keychain *)
+let developer_id_identity find_identity_output =
+  let prefix = "\"Developer ID Application:" in
+  let rec lines = function
+    | [] -> None
+    | line :: rest -> (
+        let rec find i =
+          if i + String.length prefix > String.length line then None
+          else if String.sub line i (String.length prefix) = prefix then
+            Some (i + 1)
+          else find (i + 1)
+        in
+        match find 0 with
+        | None -> lines rest
+        | Some start -> (
+            match String.index_from_opt line start '"' with
+            | Some stop -> Some (String.sub line start (stop - start))
+            | None -> lines rest))
+  in
+  lines (String.split_on_char '\n' find_identity_output)
+
+let codesign_argv ~dry_run ~identity ~entitlements_path ~binary =
+  let identity, timestamp =
+    if dry_run then ("-", "--timestamp=none")
+    else (identity, "--timestamp")
+  in
+  [ "codesign"; "--force"; timestamp; "--options"; "runtime";
+    "--entitlements"; entitlements_path; "--sign"; identity; binary ]
+
+let codesign_verify_argv ~binary =
+  [ "codesign"; "--verify"; "--strict"; "--verbose=2"; binary ]
+
+(* Bundle notarization (sign-macos-bundle.sh): notarytool submit
+   --wait, then stapler staple/validate. The CLI tarballs are only
+   codesigned, not notarized. *)
+let notary_submit_argv ~archive ~key_path ~key_id ~issuer_id =
+  [ "xcrun"; "notarytool"; "submit"; archive; "--key"; key_path; "--key-id";
+    key_id; "--issuer"; issuer_id; "--wait" ]
+
+let stapler_argv ~action ~target = [ "xcrun"; "stapler"; action; target ]
+
+(* Windows: Authenticode verification requires a Valid signature and
+   an RFC 3161 timestamp (sign-windows-archive.ps1 -Mode Pack). *)
+let windows_publisher = "Anomaly Innovations, Inc https://anoma.ly/"
+
+let authenticode_error ~path ~status ~has_timestamp =
+  if status <> "Valid" then
+    Some (Printf.sprintf "Invalid Authenticode signature on %s: %s" path status)
+  else if not has_timestamp then
+    Some (Printf.sprintf "Missing RFC 3161 timestamp on %s" path)
+  else None
+
+(* ---------- distribution channels (publish-*.sh) ---------- *)
+
+(* Update-server distributions registered for the cli artifact.
+   There is no scoop channel in the original; Windows is winget
+   (manifests only, submission paused) plus the npm/install paths. *)
+let cli_distributions = [ "npm"; "opencode"; "homebrew"; "aur" ]
+
+let files_base_url ~version =
+  Printf.sprintf "https://opencode.ai/files/bin/%s" version
+
+(* publish_update body: {channel, name, distribution, version,
+   metadata} POSTed to https://opencode.ai/update/api/publish. *)
+let publish_update_body ~channel ~name ~distribution ~version ~metadata =
+  Json.Object
+    [ ("channel", Json.String channel); ("name", Json.String name);
+      ("distribution", Json.String distribution);
+      ("version", Json.String version); ("metadata", metadata) ]
+
+let publish_update_url = "https://opencode.ai/update/api/publish"
+
+(* Homebrew (render-homebrew.sh): Formula opencode-v2 in
+   anomalyco/homebrew-tap; macOS archives are the signed zips, Linux
+   the build archives; x64 uses the baseline builds. *)
+let homebrew_formula ~version ~sha256_darwin_arm64 ~sha256_darwin_x64_baseline
+    ~sha256_linux_arm64 ~sha256_linux_x64_baseline =
+  let base = files_base_url ~version in
+  Printf.sprintf
+    {|# typed: false
+# frozen_string_literal: true
+
+class OpencodeV2 < Formula
+  desc "OpenCode V2 - the AI coding agent for the terminal"
+  homepage "https://github.com/anomalyco/opencode"
+  version "%s"
+  license "MIT"
+
+  depends_on "ripgrep"
+  conflicts_with "opencode", because: "both install an opencode binary"
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "%s/opencode-darwin-arm64.zip"
+      sha256 "%s"
+    else
+      url "%s/opencode-darwin-x64-baseline.zip"
+      sha256 "%s"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "%s/opencode-linux-arm64.tar.gz"
+      sha256 "%s"
+    else
+      url "%s/opencode-linux-x64-baseline.tar.gz"
+      sha256 "%s"
+    end
+  end
+
+  def install
+    bin.install "opencode"
+  end
+end
+|}
+    version base sha256_darwin_arm64 base sha256_darwin_x64_baseline base
+    sha256_linux_arm64 base sha256_linux_x64_baseline
+
+let homebrew_tap_repo = "git@github.com:anomalyco/homebrew-tap.git"
+let homebrew_formula_path = "opencode-v2.rb"
+
+let homebrew_commit_message ~version =
+  Printf.sprintf "chore: update opencode-v2 to %s" version
+
+let homebrew_metadata =
+  Json.Object [ ("package", Json.String "anomalyco/tap/opencode-v2") ]
+
+(* AUR (render-aur.sh): opencode-beta installs the published npm
+   tarballs; pkgver replaces - with . *)
+let aur_pkgver ~version = String.map (fun c -> if c = '-' then '.' else c) version
+
+let aur_pkgbuild ~version ~sha256_license ~sha256_shim ~sha256_x64
+    ~sha256_arm64 =
+  let pkgver = aur_pkgver ~version in
+  Printf.sprintf
+    {|# Maintainer: Dax <mail@thdxr.com>
+pkgname=opencode-beta
+pkgver=%s
+pkgrel=1
+pkgdesc='OpenCode beta - the AI coding agent for the terminal'
+url='https://github.com/anomalyco/opencode'
+arch=('x86_64' 'aarch64')
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'ripgrep')
+provides=('opencode' 'opencode2')
+conflicts=('opencode' 'opencode2')
+options=('!strip' '!debug')
+source=('LICENSE' 'opencode2')
+sha256sums=('%s' '%s')
+source_x86_64=('opencode-beta-%s-x86_64.tgz::https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-%s.tgz')
+sha256sums_x86_64=('%s')
+source_aarch64=('opencode-beta-%s-aarch64.tgz::https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-%s.tgz')
+sha256sums_aarch64=('%s')
+
+package() {
+  install -Dm755 "$srcdir/package/bin/opencode" "$pkgdir/usr/bin/opencode"
+  install -Dm755 "$srcdir/opencode2" "$pkgdir/usr/bin/opencode2"
+  install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+|}
+    pkgver sha256_license sha256_shim pkgver version sha256_x64 pkgver version
+    sha256_arm64
+
+let aur_srcinfo ~version ~sha256_license ~sha256_shim ~sha256_x64 ~sha256_arm64
+    =
+  let pkgver = aur_pkgver ~version in
+  let t = "\t" in
+  String.concat ""
+    [
+      "pkgbase = opencode-beta\n";
+      t ^ "pkgdesc = OpenCode beta - the AI coding agent for the terminal\n";
+      t ^ "pkgver = " ^ pkgver ^ "\n";
+      t ^ "pkgrel = 1\n";
+      t ^ "url = https://github.com/anomalyco/opencode\n";
+      t ^ "arch = x86_64\n";
+      t ^ "arch = aarch64\n";
+      t ^ "license = MIT\n";
+      t ^ "depends = glibc\n";
+      t ^ "depends = gcc-libs\n";
+      t ^ "depends = ripgrep\n";
+      t ^ "provides = opencode\n";
+      t ^ "provides = opencode2\n";
+      t ^ "conflicts = opencode\n";
+      t ^ "conflicts = opencode2\n";
+      t ^ "options = !strip\n";
+      t ^ "options = !debug\n";
+      t ^ "source = LICENSE\n";
+      t ^ "source = opencode2\n";
+      t ^ "sha256sums = " ^ sha256_license ^ "\n";
+      t ^ "sha256sums = " ^ sha256_shim ^ "\n";
+      t
+      ^ Printf.sprintf
+          "source_x86_64 = opencode-beta-%s-x86_64.tgz::https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-%s.tgz\n"
+          pkgver version;
+      t ^ "sha256sums_x86_64 = " ^ sha256_x64 ^ "\n";
+      t
+      ^ Printf.sprintf
+          "source_aarch64 = opencode-beta-%s-aarch64.tgz::https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-%s.tgz\n"
+          pkgver version;
+      t ^ "sha256sums_aarch64 = " ^ sha256_arm64 ^ "\n";
+      "\npkgname = opencode-beta\n";
+    ]
+
+let aur_repo = "ssh://aur@aur.archlinux.org/opencode-beta.git"
+
+let aur_metadata =
+  Json.Object [ ("package", Json.String "opencode-beta") ]
+
+(* WinGet (render-winget.sh): Anomaly.OpenCode manifests, schema
+   1.12.0, uppercase sha256; submission paused in the original. *)
+let winget_manifests ~version ~release_date ~sha256_x64_baseline ~sha256_arm64
+    =
+  let base = files_base_url ~version in
+  let header kind =
+    Printf.sprintf
+      "# yaml-language-server: $schema=https://aka.ms/winget-manifest.%s.1.12.0.schema.json\n\nPackageIdentifier: Anomaly.OpenCode\nPackageVersion: %s\n"
+      kind version
+  in
+  let footer kind =
+    Printf.sprintf "ManifestType: %s\nManifestVersion: 1.12.0\n" kind
+  in
+  let upper = String.uppercase_ascii in
+  [
+    ( "Anomaly.OpenCode/Anomaly.OpenCode.yaml",
+      header "version" ^ "DefaultLocale: en-US\n" ^ footer "version" );
+    ( "Anomaly.OpenCode/Anomaly.OpenCode.installer.yaml",
+      header "installer"
+      ^ Printf.sprintf
+          "InstallerType: zip\nNestedInstallerType: portable\nNestedInstallerFiles:\n- RelativeFilePath: opencode.exe\n  PortableCommandAlias: opencode\nCommands:\n- opencode\nInstallers:\n- Architecture: x64\n  InstallerUrl: %s/opencode-windows-x64-baseline.zip\n  InstallerSha256: %s\n- Architecture: arm64\n  InstallerUrl: %s/opencode-windows-arm64.zip\n  InstallerSha256: %s\nReleaseDate: %s\n"
+          base (upper sha256_x64_baseline) base (upper sha256_arm64)
+          release_date
+      ^ footer "installer" );
+    ( "Anomaly.OpenCode/Anomaly.OpenCode.locale.en-US.yaml",
+      header "defaultLocale"
+      ^ "PackageLocale: en-US\nPublisher: OpenCode\nPublisherUrl: https://anoma.ly/\nPublisherSupportUrl: https://github.com/anomalyco/opencode/issues\nPrivacyUrl: https://opencode.ai/legal/privacy-policy\nPackageName: OpenCode CLI\nPackageUrl: https://opencode.ai/\nLicense: MIT\nLicenseUrl: https://github.com/anomalyco/opencode/blob/HEAD/LICENSE\nShortDescription: The open source AI coding agent for the terminal.\nMoniker: opencode\nTags:\n- ai\n- coding-agent\n- developer-tools\nDocumentations:\n- DocumentLabel: Docs\n  DocumentUrl: https://opencode.ai/docs\n"
+      ^ footer "defaultLocale" );
+  ]
+
+(* Docker (publish-docker.sh): multi-arch OCI archive copied to
+   ghcr.io/anomalyco/opencode:<version> with skopeo, no build. *)
+let docker_image_ref ~version =
+  Printf.sprintf "ghcr.io/anomalyco/opencode:%s" version
+
+let docker_copy_argv ~version ~image_tar =
+  [ "skopeo"; "copy"; "--all"; "oci-archive:" ^ image_tar;
+    "docker://" ^ docker_image_ref ~version ]
+
+(* Dry run gate shared by the publish scripts. *)
+let dry_run_of_env value = value = Some "true"
