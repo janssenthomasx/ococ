@@ -493,7 +493,18 @@ let image_body route (request : PM.image_request) =
   | "cloudflare-workers-ai-images" -> PM.cloudflare_images_body request
   | _ -> Ok (PM.openai_images_body request)
 
-let generate_image env payload =
+(* wait/cancel coverage: image/video generation registers a
+   session background job when the payload names a session. *)
+let register_media_job payload kind id =
+  match string_field payload "sessionID" with
+  | Some session_id ->
+      ignore
+        (Background_jobs.register ~session_id ~kind ~id
+           ?path:(string_field payload "path")
+           ?model:(string_field payload "model") ())
+  | None -> ()
+
+let generate_image_inner env payload =
   let ref = Option.get (SM.model_ref payload) in
   let* resolved = resolve env ref "image" in
   let* secret = require_secret resolved in
@@ -599,6 +610,19 @@ let generate_image env payload =
                                      (fun w -> Json.String w)
                                      result.warnings) );
                             ])))))
+
+let generate_image env payload =
+  let id = "img_" ^ Message.Identifier.ascending () in
+  register_media_job payload Background_jobs.Image id;
+  match generate_image_inner env payload with
+  | Ok _ as result ->
+      Background_jobs.settle_by_id id Background_jobs.Completed
+        (Option.value (string_field payload "path") ~default:"");
+      result
+  | Error _ as result ->
+      Background_jobs.settle_by_id id Background_jobs.Error_status
+        "Image generation failed";
+      result
 
 (* ---------- generate.decisions ---------- *)
 
@@ -1113,6 +1137,7 @@ let video_create env payload =
             | Some provider_id ->
                 let id = "vid_" ^ Message.Identifier.ascending () in
                 Hashtbl.replace env.video_jobs id (ref, provider_id);
+                register_media_job payload Background_jobs.Video id;
                 Ok
                   (Json.Object
                      [
@@ -1183,6 +1208,8 @@ let video_get env id =
                then
                  match url with
                  | Some url ->
+                     Background_jobs.settle_by_id id
+                       Background_jobs.Completed url;
                      Ok
                        (Json.Object
                           [

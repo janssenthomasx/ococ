@@ -437,6 +437,36 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) (input : input) =
         Unix.close devnull;
         let shell_id = shell_id_of_pid pid in
         let background_result timed_out =
+          (* wait/cancel coverage: register the background shell job
+             under its shell ID for this session. *)
+          (match session_id with
+           | Some session_id ->
+               ignore
+                 (Background_jobs.register ~session_id
+                    ~kind:Background_jobs.Shell ~id:shell_id
+                    ~command:input.command ~path:output_path
+                    ~cancel:(fun () ->
+                      (try Unix.kill pid Sys.sigterm with _ -> ());
+                      Unix.sleepf 0.05;
+                      try Unix.kill pid Sys.sigkill with _ -> ())
+                    ~poll:(fun () ->
+                      match Unix.waitpid [ Unix.WNOHANG ] pid with
+                      | 0, _ -> None
+                      | _, Unix.WEXITED 0 ->
+                          Some (Background_jobs.Completed, read_file output_path)
+                      | _, Unix.WEXITED code ->
+                          Some
+                            ( Background_jobs.Error_status,
+                              read_file output_path
+                              ^ Printf.sprintf "\n(exit code %d)" code )
+                      | _, Unix.WSIGNALED _ ->
+                          Some
+                            (Background_jobs.Error_status, read_file output_path)
+                      | _, Unix.WSTOPPED _ -> None
+                      | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
+                          Some (Background_jobs.Completed, read_file output_path))
+                    ())
+           | None -> ());
           let wall = Unix.gettimeofday () -. started in
           let text =
             String.concat "\n"

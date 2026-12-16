@@ -1751,6 +1751,19 @@ let load_context () =
     | Some wired -> (Store_wiring.sessions wired, Store_wiring.credentials wired)
     | None -> (Session_store.create_store (), Credential.create_store ())
   in
+  (* experimental.media_blob: session writes externalize inline
+     media to <data>/blobs (session/blob.ts). *)
+  (match wired with
+   | Some wired ->
+       let enabled =
+         Server_seed.resolve_flags ~channel:app_channel config_entries
+         |> List.assoc_opt "media_blob"
+         |> Option.map (fun (state : Server_seed.flag_state) -> state.enabled)
+         |> Option.value ~default:false
+       in
+       Store_wiring.set_media_blob wired ~enabled
+         ~blob_dir:(Some (Filename.concat paths.data "blobs"))
+   | None -> ());
   let deep = Session_deep.make_state () in
   (match wired with
    | Some wired -> Session_deep.attach_db deep (Store_wiring.db wired)
@@ -2913,7 +2926,16 @@ let wait_jobs_of _ctx ~session =
             else acc)
           subagent_jobs [])
   in
-  codemode @ subagents
+  let background =
+    Background_jobs.list session.Session.id
+    |> List.map (fun (job : Background_jobs.job) ->
+           Tool_hooks.Wait.job ~id:job.id ~session_id:session.Session.id
+             ~kind:(Background_jobs.kind_to_string job.kind)
+             ~status:(Background_jobs.status_to_string job.status)
+             ~command:(Option.value job.command ~default:"")
+             ~path:(Option.value job.path ~default:"") ~started_ms:0 ())
+  in
+  codemode @ subagents @ background
 
 let wait_inbox_of ctx ~session =
   Session_deep.inbox_list ctx.deep session.Session.id
@@ -2949,6 +2971,12 @@ let wait_handler_of ctx ~session =
     in
     let collect claimable running_ids cap_ms steer_check =
       List.iter (fun id -> ignore (Codemode_exec.claim_job id)) claimable;
+      List.iter
+        (fun id ->
+          match Background_jobs.find session.Session.id id with
+          | Some job -> Background_jobs.claim job
+          | None -> ())
+        claimable;
       let deadline =
         Unix.gettimeofday () +. (float_of_int cap_ms /. 1000.)
       in
@@ -2961,11 +2989,14 @@ let wait_handler_of ctx ~session =
                 (fun id ->
                   match Codemode_exec.job_status id with
                   | Some status -> status <> "running"
-                  | None ->
+                  | None -> (
+                      match Background_jobs.find session.Session.id id with
+                      | Some job -> job.Background_jobs.status <> Running
+                      | None ->
                       with_subagent_jobs (fun () ->
                           match Hashtbl.find_opt subagent_jobs id with
                           | Some job -> job.status <> "running"
-                          | None -> false))
+                          | None -> false)))
                 running_ids
             in
             if settled then Tool_hooks.Wait.Job_wake
@@ -2977,7 +3008,20 @@ let wait_handler_of ctx ~session =
       in
       let woke_by = if cap_ms <= 0 then Tool_hooks.Wait.Timeout else poll () in
       let finished =
-        claimable
+        (claimable
+        |> List.filter_map (fun id ->
+               match Background_jobs.find session.Session.id id with
+               | Some job when job.Background_jobs.status <> Running ->
+                   Some
+                     {
+                       Tool_hooks.Wait.id = job.id;
+                       status = Background_jobs.status_to_string job.status;
+                       duration_ms = None;
+                       body = Some job.body;
+                       output_length = Some (String.length job.body);
+                     }
+               | _ -> None))
+        @ (claimable
         |> List.filter_map (fun id ->
                Codemode_exec.job_snapshots session.Session.id
                |> List.find_opt (fun (job : Codemode_exec.job_snapshot) ->
@@ -2995,7 +3039,7 @@ let wait_handler_of ctx ~session =
                             job.completed_at;
                         body = job.body;
                         output_length = None;
-                      }))
+                      })))
       in
       (woke_by, finished)
     in
@@ -3041,6 +3085,10 @@ let cancel_handler_of ctx ~session =
           if Codemode_exec.cancel_job id then Tool_hooks.Cancel.Cancelled
           else Tool_hooks.Cancel.Finished
       | None -> (
+          match Background_jobs.cancel session.Session.id id with
+          | Background_jobs.Cancelled_now -> Tool_hooks.Cancel.Cancelled
+          | Background_jobs.Already_finished -> Tool_hooks.Cancel.Finished
+          | Background_jobs.Missing -> (
           (* Subagent child session of the caller. *)
           match Session_store.get ctx.store id with
           | Some child when child.Session.parentID = Some session.Session.id ->
@@ -3071,7 +3119,7 @@ let cancel_handler_of ctx ~session =
                     | None -> ());
                 if reported then Tool_hooks.Cancel.Finished
                 else Tool_hooks.Cancel.Cancelled)
-          | _ -> Tool_hooks.Cancel.Missing)
+          | _ -> Tool_hooks.Cancel.Missing))
     in
     Ok (Tool_hooks.Cancel.execute ~outcome ids)
 
@@ -3144,6 +3192,124 @@ let env_secret_resolved ctx =
           in
           Option.map (fun row -> (row.name, row.value)) effective)
       names
+
+(* env-secret.ts set/remove: validation, upsert preserving
+   id/time_created, retired values kept for redaction, summaries
+   only out. Entry points: TUI /secret masked prompt, server
+   PUT/DELETE /api/experimental/secret (server_gap). *)
+let env_secret_validate name value =
+  if not (Tool_hooks.Env_secret.valid_name name) then
+    Error ("Invalid secret name: " ^ name)
+  else if List.mem name Tool_hooks.Env_secret.reserved_names then
+    Error ("Environment variable name is reserved: " ^ name)
+  else if value = "" || String.contains value '\x00' then
+    Error "Secret value is invalid"
+  else Ok ()
+
+let env_secret_retire name value =
+  if value <> "" then
+    env_secret_retired := (name, value) :: !env_secret_retired
+
+let env_secret_set ctx ~name ~scope ~value =
+  match env_secret_validate name value with
+  | Error _ as e -> e
+  | Ok () ->
+      let previous =
+        List.find_opt
+          (fun row -> row.name = name && row.scope = scope)
+          (env_secret_rows ctx)
+      in
+      (match previous with
+       | Some row when row.value <> value -> env_secret_retire name row.value
+       | _ -> ());
+      (match ctx.wired with
+       | None ->
+           env_secret_memory :=
+             { name; scope; value }
+             :: List.filter
+                  (fun row -> not (row.name = name && row.scope = scope))
+                  !env_secret_memory;
+           Ok { Tool_hooks.Env_secret.name; scope }
+       | Some wired ->
+           let db = Store_wiring.db wired in
+           let project_id =
+             match scope with
+             | Tool_hooks.Env_secret.Project ->
+                 Some (env_secret_project_id ctx)
+             | Global -> None
+           in
+           let scope_key =
+             match project_id with
+             | Some id -> "project:" ^ id
+             | None -> "global"
+           in
+           (match project_id with
+            | Some id ->
+                ignore
+                  (Sqlite_store.exec db
+                     ("INSERT OR IGNORE INTO project (id, worktree, sandboxes, \
+                       time_created, time_updated) VALUES ("
+                     ^ Sqlite_store.sql_text id ^ ", "
+                     ^ Sqlite_store.sql_text (Sys.getcwd ()) ^ ", '[]', "
+                     ^ Int64.to_string (Message.now_ms ()) ^ ", "
+                     ^ Int64.to_string (Message.now_ms ()) ^ ");"))
+            | None -> ());
+           let now = Int64.to_string (Message.now_ms ()) in
+           let sql =
+             "INSERT INTO env_secret (id, name, scope, scope_key, \
+              project_id, value, time_created, time_updated) VALUES ("
+             ^ String.concat ", "
+                 [
+                   Sqlite_store.sql_text ("sec_" ^ Message.Identifier.ascending ());
+                   Sqlite_store.sql_text name;
+                   Sqlite_store.sql_text
+                     (Tool_hooks.Env_secret.scope_to_string scope);
+                   Sqlite_store.sql_text scope_key;
+                   (match project_id with
+                    | Some id -> Sqlite_store.sql_text id
+                    | None -> "NULL");
+                   Sqlite_store.sql_text value;
+                   now;
+                   now;
+                 ]
+             ^ ") ON CONFLICT(scope_key, name) DO UPDATE SET \
+                value = excluded.value, time_updated = excluded.time_updated;"
+           in
+           (match Sqlite_store.exec db sql with
+            | Ok _ -> Ok { Tool_hooks.Env_secret.name; scope }
+            | Error error -> Error (Sqlite_store.error_to_string error)))
+
+let env_secret_remove ctx ~name ~scope =
+  let previous =
+    List.find_opt
+      (fun row -> row.name = name && row.scope = scope)
+      (env_secret_rows ctx)
+  in
+  (match previous with
+   | Some row -> env_secret_retire name row.value
+   | None -> ());
+  match ctx.wired with
+  | None ->
+      env_secret_memory :=
+        List.filter
+          (fun row -> not (row.name = name && row.scope = scope))
+          !env_secret_memory;
+      Ok ()
+  | Some wired ->
+      let scope_key =
+        match scope with
+        | Tool_hooks.Env_secret.Project ->
+            "project:" ^ env_secret_project_id ctx
+        | Global -> "global"
+      in
+      (match
+         Sqlite_store.exec (Store_wiring.db wired)
+           ("DELETE FROM env_secret WHERE scope_key = "
+           ^ Sqlite_store.sql_text scope_key ^ " AND name = "
+           ^ Sqlite_store.sql_text name ^ ";")
+       with
+       | Ok _ -> Ok ()
+       | Error error -> Error (Sqlite_store.error_to_string error))
 
 let env_secret_handler_of ctx ~session =
   fun (input : Tool_hooks.Env_secret.input) ->
@@ -4780,6 +4946,18 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
               match connect_executor with
               | Some executor -> Connect_exec.poll executor state
               | None -> (state, false));
+          on_secret_submit =
+            (fun name value ->
+              match
+                env_secret_set ctx ~name
+                  ~scope:Tool_hooks.Env_secret.Project ~value
+              with
+              | Ok _ -> Ok ()
+              | Error message -> Error message);
+          on_secret_remove =
+            (fun name ->
+              env_secret_remove ctx ~name
+                ~scope:Tool_hooks.Env_secret.Project);
           on_command =
             (fun name ->
               if name = "goal" then

@@ -108,6 +108,8 @@ type t = {
   mutable stdin_fd : Unix.file_descr option;
   mutable stdout_fd : Unix.file_descr option;
   mutable counter : int;
+  mutable media_blob : bool;
+  mutable blob_dir : string option;
 }
 
 let close_fds store =
@@ -738,6 +740,8 @@ let open_store ?(sqlite3 = "sqlite3") ?(schema = true) path =
       stdin_fd = None;
       stdout_fd = None;
       counter = 0;
+      media_blob = false;
+      blob_dir = None;
     }
   in
   match connect store with Ok () -> Ok store | Error e -> Error e
@@ -791,6 +795,114 @@ let exists store table id =
   Ok (Option.is_some row)
 
 let now_ms () = Message.now_ms ()
+
+(* experimental.media_blob write side (session/blob.ts): when on,
+   message writes externalize inline media into <blob_dir>/<hash>
+   and link blob_ref_v2 rows; off keeps media inline. *)
+let set_media_blob store ~enabled ~blob_dir =
+  store.media_blob <- enabled;
+  store.blob_dir <- blob_dir
+
+let blob_dir_of store =
+  match store.blob_dir with
+  | Some dir -> dir
+  | None ->
+      if store.path = ":memory:" then Filename.concat (Filename.get_temp_dir_name ()) "opencode-blobs"
+      else Filename.concat (Filename.dirname store.path) "blobs"
+
+let externalize_for_store store message =
+  match
+    Session_blob.externalize ~enabled:store.media_blob
+      ~blob_dir:(blob_dir_of store) message
+  with
+  | Ok (stored, blobs) -> Ok (stored, blobs)
+  | Error message -> Error (Sqlite_error message)
+
+(* SQL linking [stored] message's refs: own blob_v2 row per hash
+   (reused when already referenced by this session), blob_ref_v2
+   upsert with seq. Bytes were staged before the transaction. *)
+let blob_refs_sql store session_id seq stored blobs =
+  let now = now_ms () in
+  Session_blob.refs_of stored
+  |> List.concat_map (fun (hash, mime, name) ->
+         let size =
+           match List.find_opt (fun (b : Session_blob.blob) -> b.hash = hash) blobs with
+           | Some blob -> String.length blob.bytes
+           | None ->
+               let path = Filename.concat (blob_dir_of store) hash in
+               (try (Unix.stat path).Unix.st_size with _ -> 0)
+         in
+         let id = "blob_" ^ Message.Identifier.descending () in
+         [
+           "INSERT INTO blob_v2 (id, session_id, hash, mime, bytes, name, \
+            width, height, duration_ms, metadata, time_created, \
+            time_updated) SELECT "
+           ^ String.concat ", "
+               [ sql_text id; sql_text session_id; sql_text hash;
+                 sql_text mime; sql_int size; sql_text_opt name;
+                 "NULL"; "NULL"; "NULL"; "NULL"; sql_int64 now;
+                 sql_int64 now ]
+           ^ " WHERE NOT EXISTS (SELECT 1 FROM blob_v2 b JOIN \
+              blob_ref_v2 r ON r.blob_id = b.id WHERE b.session_id = "
+           ^ sql_text session_id ^ " AND b.hash = " ^ sql_text hash ^ ");";
+           "INSERT INTO blob_ref_v2 (session_id, message_id, blob_id, seq) \
+            SELECT " ^ sql_text session_id ^ ", "
+           ^ sql_text (Message.id stored) ^ ", b.id, " ^ sql_int seq
+           ^ " FROM blob_v2 b WHERE b.session_id = " ^ sql_text session_id
+           ^ " AND b.hash = " ^ sql_text hash
+           ^ " AND EXISTS (SELECT 1 FROM blob_ref_v2 r WHERE r.blob_id = b.id) \
+              ORDER BY b.time_created ASC LIMIT 1 \
+              ON CONFLICT(session_id, message_id, blob_id) DO UPDATE SET \
+              seq = excluded.seq;";
+           (* first link for a just-inserted row *)
+           "INSERT INTO blob_ref_v2 (session_id, message_id, blob_id, seq) \
+            SELECT " ^ sql_text session_id ^ ", "
+           ^ sql_text (Message.id stored) ^ ", b.id, " ^ sql_int seq
+           ^ " FROM blob_v2 b WHERE b.session_id = " ^ sql_text session_id
+           ^ " AND b.hash = " ^ sql_text hash
+           ^ " AND NOT EXISTS (SELECT 1 FROM blob_ref_v2 r WHERE \
+              r.session_id = " ^ sql_text session_id
+           ^ " AND r.message_id = " ^ sql_text (Message.id stored)
+           ^ " AND r.blob_id = b.id) ORDER BY b.time_created DESC LIMIT 1 \
+              ON CONFLICT(session_id, message_id, blob_id) DO UPDATE SET \
+              seq = excluded.seq;";
+         ])
+  |> String.concat "\n"
+
+(* Release refs matching [where] (session/message scope), then blob
+   rows no ref names; files go after commit via release_blob_files. *)
+let release_refs_sql where =
+  "CREATE TEMP TABLE IF NOT EXISTS _lion_rel (blob_id TEXT);\n\
+   DELETE FROM _lion_rel;\n\
+   INSERT INTO _lion_rel SELECT blob_id FROM blob_ref_v2 WHERE " ^ where
+  ^ ";\nDELETE FROM blob_ref_v2 WHERE " ^ where
+  ^ ";\nDELETE FROM blob_v2 WHERE id IN (SELECT blob_id FROM _lion_rel) \
+     AND NOT EXISTS (SELECT 1 FROM blob_ref_v2 r WHERE r.blob_id = blob_v2.id) \
+     AND NOT EXISTS (SELECT 1 FROM session_asset a WHERE a.blob_id = blob_v2.id);\n\
+   DELETE FROM _lion_rel;"
+
+let release_blob_files store hashes =
+  List.iter
+    (fun hash ->
+      match
+        query store [ "1" ]
+          ("FROM blob_v2 WHERE hash = " ^ sql_text hash ^ " LIMIT 1")
+      with
+      | Ok [] ->
+          let path = Filename.concat (blob_dir_of store) hash in
+          (try Unix.chmod path 0o600 with _ -> ());
+          (try Sys.remove path with _ -> ())
+      | _ -> ())
+    hashes
+
+let referenced_hashes store where =
+  match
+    query store [ "b.hash" ]
+      ("FROM blob_ref_v2 r JOIN blob_v2 b ON b.id = r.blob_id WHERE " ^ where)
+  with
+  | Ok rows -> List.filter_map (function [ Some h ] -> Some h | _ -> None) rows
+  | Error _ -> []
+
 
 let int64_of_text = function
   | Some text -> (
@@ -1262,9 +1374,11 @@ let append_message store session_id message =
       | Some [ value ] -> int_of_text value
       | _ -> Error (Decode_error "bad seq row")
     in
+    let* stored, blobs = externalize_for_store store message in
     let script =
       "BEGIN IMMEDIATE;\n"
-      ^ message_insert_sql session_id seq message
+      ^ message_insert_sql session_id seq stored
+      ^ "\n" ^ blob_refs_sql store session_id seq stored blobs
       ^ "\nUPDATE session_v2 SET time_updated = "
       ^ sql_int64 (now_ms ())
       ^ " WHERE id = " ^ sql_text session_id ^ ";\nCOMMIT;"
@@ -1367,11 +1481,26 @@ let update_message store session_id message =
   let* present = exists store "session_message" (Message.id message) in
   if not present then Ok false
   else
-    let data, parts = message_data_sql message in
+    let* stored, blobs = externalize_for_store store message in
+    let seq =
+      match
+        query_one store [ "seq" ]
+          ("FROM session_message WHERE id = "
+          ^ sql_text (Message.id message))
+      with
+      | Ok (Some [ value ]) -> (
+          match int_of_text value with Ok n -> n | Error _ -> 0)
+      | _ -> 0
+    in
+    let old_hashes =
+      referenced_hashes store
+        ("r.message_id = " ^ sql_text (Message.id message))
+    in
+    let data, parts = message_data_sql stored in
     let now = now_ms () in
     let script =
       "BEGIN IMMEDIATE;\nUPDATE session_message SET type = "
-      ^ sql_text (Message.type_name message)
+      ^ sql_text (Message.type_name stored)
       ^ ", time_updated = " ^ sql_int64 now ^ ", data = " ^ sql_text data
       ^ " WHERE id = " ^ sql_text (Message.id message)
       ^ " AND session_id = " ^ sql_text session_id
@@ -1383,36 +1512,69 @@ let update_message store session_id message =
                part_insert_sql session_id (Message.id message) ordinal part
                  (Message.time_created message) now)
              parts)
+      ^ "\n"
+      ^ release_refs_sql
+          ("message_id = " ^ sql_text (Message.id message))
+      ^ "\n"
+      ^ blob_refs_sql store session_id seq stored blobs
       ^ "\nCOMMIT;"
     in
     let* _ = exec store script in
+    release_blob_files store old_hashes;
     Ok true
 
 let delete_message store message_id =
   let* present = exists store "session_message" message_id in
   if not present then Ok false
   else
-    (* session_part rows cascade via foreign key. *)
+    (* session_part rows cascade via foreign key; blob refs release. *)
+    let hashes =
+      referenced_hashes store ("r.message_id = " ^ sql_text message_id)
+    in
     let* _ =
       exec store
-        ("DELETE FROM session_message WHERE id = " ^ sql_text message_id ^ ";")
+        ("BEGIN IMMEDIATE;\n"
+        ^ release_refs_sql ("message_id = " ^ sql_text message_id)
+        ^ "\nDELETE FROM session_message WHERE id = " ^ sql_text message_id
+        ^ ";\nCOMMIT;")
     in
+    release_blob_files store hashes;
     Ok true
 
 (* Row plus full history replacement, in one transaction. *)
 let save_session store ?location (session : Session.t) =
   let* _ = put_session store ?location session in
   let history = Session.history session in
+  let* stored_history =
+    List.fold_left
+      (fun acc message ->
+        match acc with
+        | Error _ as e -> e
+        | Ok items -> (
+            match externalize_for_store store message with
+            | Ok item -> Ok (item :: items)
+            | Error _ as e -> e))
+      (Ok []) history
+    |> Result.map List.rev
+  in
+  let old_hashes =
+    referenced_hashes store ("r.session_id = " ^ sql_text session.Session.id)
+  in
   let script =
-    "BEGIN IMMEDIATE;\nDELETE FROM session_message WHERE session_id = "
+    "BEGIN IMMEDIATE;\n"
+    ^ release_refs_sql ("session_id = " ^ sql_text session.Session.id)
+    ^ "\nDELETE FROM session_message WHERE session_id = "
     ^ sql_text session.Session.id ^ ";\n"
     ^ String.concat "\n"
         (List.mapi
-           (fun seq message -> message_insert_sql session.Session.id seq message)
-           history)
+           (fun seq (stored, blobs) ->
+             message_insert_sql session.Session.id seq stored ^ "\n"
+             ^ blob_refs_sql store session.Session.id seq stored blobs)
+           stored_history)
     ^ "\nCOMMIT;"
   in
   let* _ = exec store script in
+  release_blob_files store old_hashes;
   Ok session
 
 let get_session store session_id =
@@ -1541,16 +1703,25 @@ let remove_session store session_id =
     let descendant_ids =
       List.filter_map (function [ Some id ] -> Some id | _ -> None) rows
     in
+    let hashes =
+      List.concat_map
+        (fun id -> referenced_hashes store ("r.session_id = " ^ sql_text id))
+        (session_id :: descendant_ids)
+    in
     let script =
       "BEGIN IMMEDIATE;\n"
       ^ String.concat "\n"
-          (List.map
+          (List.concat_map
              (fun id ->
-               "DELETE FROM session_v2 WHERE id = " ^ sql_text id ^ ";")
+               [
+                 release_refs_sql ("session_id = " ^ sql_text id);
+                 "DELETE FROM session_v2 WHERE id = " ^ sql_text id ^ ";";
+               ])
              (session_id :: descendant_ids))
       ^ "\nCOMMIT;"
     in
     let* _ = exec store script in
+    release_blob_files store hashes;
     Ok ()
 
 let delete_session = remove_session

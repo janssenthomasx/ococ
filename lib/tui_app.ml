@@ -30,7 +30,7 @@ type dialog_kind =
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
   | Highlights | Pair | Update | Image_preview | Shell_output
-  | Error_details | Usage_model
+  | Error_details | Usage_model | Secret
 
 (* dialog-integration.tsx subviews: account management, method
    selection, key/OAuth/command/external flows and form fields.
@@ -127,6 +127,7 @@ type state = {
   mcp_loading : string list;
   rename_text : string;
   rename_cursor : int; (* byte offset in rename_text *)
+  secret_name : string;
   footer_hover : int option;
   toast_hovered : bool;
   toast : string option;
@@ -180,6 +181,8 @@ type action =
   | Mcp_sign_in of string
   | Debug_copy of string
   | Rename_submit of string * string (* session id, title *)
+  | Secret_submit of string * string (* name, value (masked entry) *)
+  | Secret_remove of string (* name *)
   | Open_selected of Tui_screens.open_target
   | Workspace_selected of Worktree.selection
   | Workspace_new
@@ -382,6 +385,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       mcp_loading = [];
       rename_text = "";
       rename_cursor = 0;
+      secret_name = "";
       footer_hover = None;
       toast_hovered = false;
       toast = None;
@@ -484,6 +488,7 @@ let switch_session state session =
       debug_copied = false;
       rename_text = "";
       rename_cursor = 0;
+      secret_name = "";
     }
   in
   let state =
@@ -604,6 +609,11 @@ let open_panel state kind =
           ~title:Tui_dialogs.rename_title
           ~footer_actions:[ ("rename", "enter") ]
           [ state.rename_text ]
+    | Secret ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:("Provide " ^ state.secret_name)
+          ~footer_actions:[ ("save", "enter") ]
+          [ String.make (String.length state.rename_text) '*' ]
     | Mcp_detail ->
         Tui_dialogs.make_panel ~theme ~color_enabled ~title:"MCP server" []
     | Highlights ->
@@ -1191,6 +1201,33 @@ let select_dialog state kind value =
 (* --- submit / turn passthrough --- *)
 
 let submit_prompt state text =
+  (* /secret <NAME> [discarded...]: masked write-only entry; only
+     the name token is read so a typed value is never echoed or
+     stored. /secret remove <NAME> removes. *)
+  let trimmed = String.trim text in
+  let secret_tokens =
+    if trimmed = "/secret" then Some []
+    else if String.length trimmed > 8 && String.sub trimmed 0 8 = "/secret " then
+      Some
+        (String.sub trimmed 8 (String.length trimmed - 8)
+        |> String.split_on_char ' '
+        |> List.filter (fun t -> t <> ""))
+    else None
+  in
+  match secret_tokens with
+  | Some ("remove" :: name :: _) ->
+      (state, Secret_remove name)
+  | Some (name :: _) ->
+      if Tool_hooks.Env_secret.valid_name name then
+        ( open_panel
+            { state with secret_name = name; rename_text = ""; rename_cursor = 0 }
+            Secret,
+          Continue )
+      else
+        ( set_toast state (Some ("Invalid secret name: " ^ name)), Continue )
+  | Some [] ->
+      ( set_toast state (Some "Usage: /secret <NAME>"), Continue )
+  | None ->
   if is_running state then
     (* runtime.queue: a prompt submitted mid-turn queues, it does
        not start a parallel turn *)
@@ -2660,11 +2697,17 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                       Debug_copy
                         (Tui_dialogs.debug_copy_text state.debug_entries) )
                 | `Continue -> (state, Continue))
-            | Rename -> (
+            | (Rename | Secret) as panel_kind -> (
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
-                    (close_dialog state, Continue)
+                    (close_dialog { state with rename_text = "" }, Continue)
                 | Tui_dialog.Enter -> (
+                    if panel_kind = Secret then
+                      if state.rename_text = "" then (state, Continue)
+                      else
+                        ( close_dialog { state with rename_text = "" },
+                          Secret_submit (state.secret_name, state.rename_text) )
+                    else
                     match Tui_effects.rename_submit state.rename_text with
                     | Tui_effects.Rename_noop -> (state, Continue)
                     | Rename_submit title ->
@@ -2693,7 +2736,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           rename_text = text;
                           rename_cursor = String.length before;
                         }
-                        Rename,
+                        panel_kind,
                       Continue )
                 | Tui_dialog.Left ->
                     let before =
@@ -2746,7 +2789,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           rename_text = text';
                           rename_cursor = cursor + String.length text;
                         }
-                        Rename,
+                        panel_kind,
                       Continue )
                 | _ -> (state, Continue))
             | Status | Usage | Usage_model | Mcp_detail | Pair -> (
@@ -3470,6 +3513,13 @@ let image_of_state state =
         ~title:Tui_dialogs.rename_title
         ~placeholder:Tui_dialogs.rename_placeholder
         ~value:state.rename_text ~cursor:state.rename_cursor ()
+  | Some (Secret, _) ->
+      Tui_pixel.prompt_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ~title:("Provide " ^ state.secret_name)
+        ~placeholder:"Secret value"
+        ~value:(String.make (String.length state.rename_text) '*')
+        ~cursor:state.rename_cursor ()
   | Some (Mcp_detail, panel) ->
       Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height panel
   | None -> (
@@ -3496,7 +3546,7 @@ let image_of_state state =
    content column. Hidden under a dialog or permission footer. *)
 let cursor_of_state state =
   if Tui_live.awaiting_permission state.live then None
-  else if match state.panel with Some (Rename, _) -> true | _ -> false then
+  else if match state.panel with Some ((Rename | Secret), _) -> true | _ -> false then
     Some
       (Tui_pixel.prompt_cursor ~width:(width state)
          ~height:(height state) ~value:state.rename_text

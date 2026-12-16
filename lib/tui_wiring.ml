@@ -299,6 +299,8 @@ type hooks = {
   on_mcp_sign_in : string -> unit;
   on_debug_copy : string -> bool;
   on_rename_submit : string -> string -> (unit, string) result;
+  on_secret_submit : string -> string -> (unit, string) result;
+  on_secret_remove : string -> (unit, string) result;
   on_open_selected : Tui_screens.open_target -> Session.t option;
   on_experiment_changed : string -> bool -> unit;
   on_stash_selected : string -> string option;
@@ -324,6 +326,8 @@ let default_hooks =
     on_mcp_sign_in = (fun _ -> ());
     on_debug_copy = (fun text -> Tui_effects.copy_to_clipboard text);
     on_rename_submit = (fun _ _ -> Ok ());
+    on_secret_submit = (fun _ _ -> Ok ());
+    on_secret_remove = (fun _ -> Ok ());
     on_open_selected = (fun _ -> None);
     on_experiment_changed = (fun _ _ -> ());
     on_stash_selected = (fun _ -> None);
@@ -530,6 +534,23 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                   state :=
                     Tui_app.set_toast !state
                       (Some (Tui_dialogs.rename_error message)));
+             loop ()
+         | Secret_submit (name, value) ->
+             (match hooks.on_secret_submit name value with
+              | Ok () ->
+                  state :=
+                    Tui_app.set_toast !state
+                      (Some (name ^ " is now set"))
+              | Error message ->
+                  state := Tui_app.set_toast !state (Some message));
+             loop ()
+         | Secret_remove name ->
+             (match hooks.on_secret_remove name with
+              | Ok () ->
+                  state :=
+                    Tui_app.set_toast !state (Some (name ^ " removed"))
+              | Error message ->
+                  state := Tui_app.set_toast !state (Some message));
              loop ()
          | Open_selected target ->
              (match hooks.on_open_selected target with

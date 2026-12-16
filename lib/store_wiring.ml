@@ -79,6 +79,9 @@ type t = {
 
 let path store = store.path
 let db store = store.db
+
+let set_media_blob store ~enabled ~blob_dir =
+  Sqlite_store.set_media_blob store.db ~enabled ~blob_dir
 let is_memory store = store.path = ":memory:"
 let migration_status store = store.status
 let sessions store = store.sessions
