@@ -1,0 +1,1087 @@
+(* Tool execution loop, mirroring opencode's core session runner:
+   packages/core/src/session/runner/step.ts (local tool calls start
+   after their Tool.Called publication, provider-executed calls are
+   not run locally, Tool.Error settles model-visible, a permission
+   decline stops the turn, last-step refusal, needsContinuation),
+   runner/llm.ts (multi-step loop, agent step allowance,
+   MAX_STEPS_PROMPT), runner/publish-stream-event.ts (malformed
+   tool input, needsContinuation), runner/to-llm-message.ts
+   (tool result backfill), tool.ts (registry dispatch, unknown
+   tool), tool/runtime.ts (input decode failure wording, content
+   normalization) and permission.ts (Blocked / Corrected /
+   Declined settlement) in the original tree.
+
+   Calls in one step run sequentially in call order here; the
+   original runs them as concurrent fibers. Settlement order and
+   outcomes are the same for independent calls; see the section
+   report for the remaining gaps. *)
+
+(* ---------- registry ---------- *)
+
+type definition = {
+  name : string;
+  id : string;
+  description : string;
+  permission_action : string;
+}
+
+let registry =
+  [
+    {
+      name = Tool_read.name;
+      id = Tool_read.id;
+      description = Tool_read.description;
+      permission_action = "read";
+    };
+    {
+      name = Tool_glob.name;
+      id = Tool_glob.id;
+      description = Tool_glob.description;
+      permission_action = "glob";
+    };
+    {
+      name = Tool_grep.name;
+      id = Tool_grep.id;
+      description = Tool_grep.description;
+      permission_action = "grep";
+    };
+    {
+      name = Tool_edit.Edit.name;
+      id = Tool_edit.Edit.id;
+      description = Tool_edit.Edit.description;
+      permission_action = Tool_edit.Edit.permission_action;
+    };
+    {
+      name = Tool_edit.Write.name;
+      id = Tool_edit.Write.id;
+      description = Tool_edit.Write.description;
+      permission_action = Tool_edit.Write.permission_action;
+    };
+    {
+      name = Tool_bash.name;
+      id = Tool_bash.id;
+      description = Tool_bash.description ();
+      permission_action = "shell";
+    };
+  ]
+
+let names = List.map (fun definition -> definition.name) registry
+
+let find name = List.find_opt (fun definition -> definition.name = name) registry
+
+(* runner/llm.ts: appended as an assistant message on the final
+   step of the agent's step allowance. *)
+let max_steps_prompt =
+  "This is your last step: tools won't run. Reply with what you did, \
+   what's left, and what to do next."
+
+(* step.ts constants *)
+let tools_interrupted : Message.error =
+  { type_ = "aborted"; message = "Tool execution interrupted"; status = None; retryAfterMs = None }
+
+let result_missing : Message.error =
+  {
+    type_ = "tool.result-missing";
+    message = "Provider did not return a tool result";
+    status = None;
+    retryAfterMs = None;
+  }
+
+let declined_error : Message.error =
+  {
+    type_ = "aborted";
+    message = "The user declined this tool call";
+    status = None;
+    retryAfterMs = None;
+  }
+
+(* ---------- context ---------- *)
+
+type context = {
+  cwd : string;
+  session_id : string;
+  message_id : string option;
+  policy : Permission.policy;
+  (* Saved "always" approvals, shared across steps of one run. *)
+  saved : (string * string) list ref;
+  unattended : Permission.ruleset option;
+  (* Asked only when policy evaluation says ask. The reply carries
+     optional feedback: reject with feedback is Corrected (the
+     model continues), reject without is Declined (the turn
+     stops). Callers wire prompt / --auto / noninteractive here,
+     e.g. with Permission.auto_reply / noninteractive_reply. *)
+  ask : Permission.request -> Permission.reply * string option;
+  last_step : bool;
+  ends_turn_tool : string option;
+}
+
+let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
+    ?(saved = ref []) ?unattended
+    ?(ask =
+      fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
+    ?(last_step = false) ?ends_turn_tool () =
+  {
+    cwd;
+    session_id;
+    message_id;
+    policy;
+    saved;
+    unattended;
+    ask;
+    last_step;
+    ends_turn_tool;
+  }
+
+(* ---------- calls and settlement ---------- *)
+
+type call = {
+  id : string;
+  name : string;
+  input : Message.json;
+  provider_executed : bool;
+}
+
+let call ?(provider_executed = false) ~id ~name input =
+  { id; name; input; provider_executed }
+
+type outcome =
+  | Completed of {
+      content : Message.tool_content list;
+      metadata : (string * Message.json) list option;
+      output : Message.json option;
+    }
+  | Failed of Message.error
+  | Declined
+
+type settled = {
+  call : call;
+  outcome : outcome;
+  (* Assistant content with the tool state settled, ready to
+     persist / replay. *)
+  content : Message.assistant_content;
+}
+
+let input_record = function Message.Object fields -> fields | _ -> []
+
+let settled_content call outcome =
+  let state =
+    match outcome with
+    | Completed { content; metadata; _ } ->
+        Message.Completed { input = input_record call.input; content; metadata }
+    | Failed error ->
+        Message.Error
+          { input = input_record call.input; error; content = None; metadata = None }
+    | Declined ->
+        Message.Error
+          {
+            input = input_record call.input;
+            error = declined_error;
+            content = None;
+            metadata = None;
+          }
+  in
+  let now = Message.now_ms () in
+  Message.Tool
+    {
+      id = call.id;
+      name = call.name;
+      executed = (if call.provider_executed then Some true else None);
+      native = None;
+      state;
+      time_created = now;
+      time_ran = Some now;
+      time_completed = Some now;
+    }
+
+let settle call outcome = { call; outcome; content = settled_content call outcome }
+
+let failed call type_ message =
+  settle call
+    (Failed { Message.type_; message; status = None; retryAfterMs = None })
+
+(* ---------- permission authorize wiring ---------- *)
+
+exception Blocked_call of Permission.blocked
+exception Corrected_call of string
+exception Declined_call
+
+(* Permission.assert: deny is Blocked (model-visible), ask goes to
+   the caller, reject without feedback is the Declined defect
+   tunnel, reject with feedback is Corrected (model-visible).
+   Raising here keeps the leaf tools' own "Permission denied"
+   strings from replacing the policy settlement, matching
+   tool/runtime.ts settleError unwrapping. *)
+let authorize context call ~action ~resources ~save =
+  let source =
+    Option.map
+      (fun message_id -> { Permission.message_id; id = call.id })
+      context.message_id
+  in
+  let request =
+    Permission.make_request ~session_id:context.session_id ~action ~resources
+      ?save ?source ()
+  in
+  match
+    Permission.decide ?unattended:context.unattended ~policy:context.policy
+      ~saved:!(context.saved) request
+  with
+  | Permission.Allowed -> true
+  | Permission.Denied blocked -> raise (Blocked_call blocked)
+  | Permission.Asking request -> (
+      match context.ask request with
+      | Permission.Once, _ -> true
+      | Permission.Always, _ ->
+          (match request.save with
+           | Some resources ->
+               List.iter
+                 (fun resource ->
+                   context.saved := !(context.saved) @ [ (action, resource) ])
+                 resources
+           | None -> ());
+          true
+      | Permission.Reject, Some feedback -> raise (Corrected_call feedback)
+      | Permission.Reject, None -> raise Declined_call)
+
+(* Permission.allows, for the edit miss hint disclosure gate. *)
+let allows context ~action ~resources =
+  let request =
+    Permission.make_request ~session_id:context.session_id ~action ~resources
+      ~save:[ "*" ] ()
+  in
+  match
+    Permission.decide ?unattended:context.unattended ~policy:context.policy
+      ~saved:!(context.saved) request
+  with
+  | Permission.Allowed -> true
+  | Permission.Denied _ | Permission.Asking _ -> false
+
+(* ---------- input decode (tool/runtime.ts formatInputIssues) ---------- *)
+
+let json_to_string ?(indent = None) json =
+  let pad level = String.make (level * 2) ' ' in
+  let rec go level = function
+    | Message.Null -> "null"
+    | Message.Bool b -> if b then "true" else "false"
+    | Message.Int i -> string_of_int i
+    | Message.Float f ->
+        if Float.is_integer f && Float.abs f < 1e15 then
+          Printf.sprintf "%.0f" f
+        else Printf.sprintf "%g" f
+    | Message.String s -> quote s
+    | Message.Array [] -> "[]"
+    | Message.Array items -> (
+        match indent with
+        | None ->
+            "[" ^ String.concat "," (List.map (go level) items) ^ "]"
+        | Some _ ->
+            "[\n"
+            ^ String.concat ",\n"
+                (List.map (fun item -> pad (level + 1) ^ go (level + 1) item) items)
+            ^ "\n" ^ pad level ^ "]")
+    | Message.Object [] -> "{}"
+    | Message.Object fields -> (
+        match indent with
+        | None ->
+            "{"
+            ^ String.concat ","
+                (List.map (fun (k, v) -> quote k ^ ":" ^ go level v) fields)
+            ^ "}"
+        | Some _ ->
+            "{\n"
+            ^ String.concat ",\n"
+                (List.map
+                   (fun (k, v) ->
+                     pad (level + 1) ^ quote k ^ ": " ^ go (level + 1) v)
+                   fields)
+            ^ "\n" ^ pad level ^ "}")
+  and quote s =
+    let buf = Buffer.create (String.length s + 2) in
+    Buffer.add_char buf '"';
+    String.iter
+      (fun c ->
+        match c with
+        | '"' -> Buffer.add_string buf "\\\""
+        | '\\' -> Buffer.add_string buf "\\\\"
+        | '\n' -> Buffer.add_string buf "\\n"
+        | '\r' -> Buffer.add_string buf "\\r"
+        | '\t' -> Buffer.add_string buf "\\t"
+        | c when Char.code c < 0x20 ->
+            Buffer.add_string buf (Printf.sprintf "\\u%04x" (Char.code c))
+        | c -> Buffer.add_char buf c)
+      s;
+    Buffer.add_char buf '"';
+    Buffer.contents buf
+  in
+  go 0 json
+
+let invalid_arguments name issues input =
+  let shown = List.filteri (fun i _ -> i < 5) issues in
+  let details =
+    List.map (fun (path, message) -> "- " ^ path ^ ": " ^ message) shown
+  in
+  let details =
+    if List.length issues > 5 then
+      details
+      @ [
+          Printf.sprintf "- ...and %d more %s"
+            (List.length issues - 5)
+            (if List.length issues = 6 then "issue" else "issues");
+        ]
+    else details
+  in
+  Printf.sprintf
+    "Invalid arguments for tool \"%s\":\n%s\n\nArguments provided:\n%s\n\n\
+     Update the arguments and call the tool again."
+    name (String.concat "\n" details)
+    (json_to_string ~indent:(Some 2) input)
+
+type decoder = {
+  fields : (string * Message.json) list;
+  mutable issues : (string * string) list;
+}
+
+let decoder_of name input =
+  match input with
+  | Message.Object fields -> Ok { fields; issues = [] }
+  | _ ->
+      Error
+        (invalid_arguments name [ ("root", "Expected an object") ] input)
+
+let issue decoder path message =
+  decoder.issues <- decoder.issues @ [ (path, message) ]
+
+let req_string decoder field =
+  match List.assoc_opt field decoder.fields with
+  | Some (Message.String value) -> value
+  | Some _ ->
+      issue decoder field "Expected a string";
+      ""
+  | None ->
+      issue decoder field "is missing";
+      ""
+
+let opt_string decoder field =
+  match List.assoc_opt field decoder.fields with
+  | None | Some Message.Null -> None
+  | Some (Message.String value) -> Some value
+  | Some _ ->
+      issue decoder field "Expected a string";
+      None
+
+let opt_bool decoder field =
+  match List.assoc_opt field decoder.fields with
+  | None | Some Message.Null -> None
+  | Some (Message.Bool value) -> Some value
+  | Some _ ->
+      issue decoder field "Expected a boolean";
+      None
+
+let opt_int ?min ?(min_message = "Expected a non-negative integer") decoder field =
+  let check value =
+    match min with
+    | Some min when value < min ->
+        issue decoder field min_message;
+        None
+    | _ -> Some value
+  in
+  match List.assoc_opt field decoder.fields with
+  | None | Some Message.Null -> None
+  | Some (Message.Int value) -> check value
+  | Some (Message.Float value) when Float.is_integer value ->
+      check (int_of_float value)
+  | Some _ ->
+      issue decoder field "Expected an integer";
+      None
+
+let finish_decode name input decoder build =
+  if decoder.issues = [] then Ok (build ())
+  else Error (invalid_arguments name decoder.issues input)
+
+(* ---------- per-tool dispatch ---------- *)
+
+let text_content text = [ Message.ToolText { text } ]
+
+let base64_encode text =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let length = String.length text in
+  let buf = Buffer.create ((length + 2) / 3 * 4) in
+  let rec go i =
+    if i < length then begin
+      let a = Char.code text.[i] in
+      let b = if i + 1 < length then Char.code text.[i + 1] else 0 in
+      let c = if i + 2 < length then Char.code text.[i + 2] else 0 in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      Buffer.add_char buf
+        (if i + 1 < length then alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+         else '=');
+      Buffer.add_char buf
+        (if i + 2 < length then alphabet.[c land 63] else '=');
+      go (i + 3)
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+let diff_json (diff : Tool_edit.file_diff) =
+  Message.Object
+    [
+      ("file", Message.String diff.file);
+      ("patch", Message.String diff.patch);
+      ("additions", Message.Int diff.additions);
+      ("deletions", Message.Int diff.deletions);
+      ("status", Message.String (Tool_edit.status_to_string diff.status));
+    ]
+
+let opt_field name value =
+  match value with None -> [] | Some value -> [ (name, value) ]
+
+let execute_read context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let path = req_string decoder "path" in
+      let offset = opt_int decoder "offset" in
+      let limit = opt_int ~min:0 decoder "limit" in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_read.path; offset; limit })
+       with
+       | Error message -> failed call "tool.execution" message
+       | Ok tool_input -> (
+           let authorize (request : Tool_read.permission_request) =
+             authorize context call ~action:request.action
+               ~resources:request.resources ~save:(Some request.save)
+           in
+           match Tool_read.execute ~cwd:context.cwd ~authorize tool_input with
+           | Error message -> failed call "tool.execution" message
+           | Ok result ->
+               let content =
+                 match result.output with
+                 | Tool_read.Media { mime; bytes; _ } ->
+                     [
+                       Message.ToolText
+                         {
+                           text =
+                             Tool_read.to_model_content ~path ~offset
+                               result.output;
+                         };
+                       Message.ToolFile
+                         {
+                           uri =
+                             "data:" ^ mime ^ ";base64," ^ base64_encode bytes;
+                           mime;
+                           name = Some path;
+                         };
+                     ]
+                 | _ ->
+                     text_content
+                       (Tool_read.to_model_content ~path ~offset result.output)
+               in
+               let output =
+                 match result.output with
+                 | Tool_read.Text { offset; next; content; _ } ->
+                     Message.Object
+                       ([ ("type", Message.String "text");
+                          ("offset", Message.Int offset);
+                          ("content", Message.String content) ]
+                        @ opt_field "next" (Option.map (fun n -> Message.Int n) next))
+                 | Tool_read.Directory { next; entries } ->
+                     Message.Object
+                       ([ ("type", Message.String "directory");
+                          ( "entries",
+                            Message.Array
+                              (List.map (fun e -> Message.String e) entries) ) ]
+                        @ opt_field "next" (Option.map (fun n -> Message.Int n) next))
+                 | Tool_read.Media { mime; name; uri; _ } ->
+                     Message.Object
+                       [
+                         ("type", Message.String "media");
+                         ("uri", Message.String uri);
+                         ("mime", Message.String mime);
+                         ("name", Message.String name);
+                       ]
+               in
+               settle call
+                 (Completed
+                    {
+                      content;
+                      metadata =
+                        Some [ ("truncated", Message.Bool result.truncated) ];
+                      output = Some output;
+                    })))
+
+let execute_glob context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let pattern = req_string decoder "pattern" in
+      let path = opt_string decoder "path" in
+      let hidden = opt_bool decoder "hidden" in
+      let limit =
+        opt_int ~min:1 ~min_message:"Expected a positive integer" decoder
+          "limit"
+      in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_glob.pattern; path; hidden; limit })
+       with
+       | Error message -> failed call "tool.execution" message
+       | Ok tool_input -> (
+           let authorize (request : Tool_glob.permission_request) =
+             authorize context call ~action:request.action
+               ~resources:request.resources ~save:(Some request.save)
+           in
+           match Tool_glob.execute ~cwd:context.cwd ~authorize tool_input with
+           | Error message -> failed call "tool.execution" message
+           | Ok result ->
+               settle call
+                 (Completed
+                    {
+                      content =
+                        text_content
+                          (Tool_glob.to_model_content ~cwd:context.cwd
+                             result.entries result.truncated);
+                      metadata =
+                        Some
+                          [
+                            ("count", Message.Int result.count);
+                            ("truncated", Message.Bool result.truncated);
+                          ];
+                      output =
+                        Some
+                          (Message.Array
+                             (List.map
+                                (fun (entry : Tool_glob.entry) ->
+                                  Message.Object
+                                    [
+                                      ("path", Message.String entry.path);
+                                      ("type", Message.String entry.entry_type);
+                                    ])
+                                result.entries));
+                    })))
+
+let execute_grep context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let pattern = req_string decoder "pattern" in
+      let path = opt_string decoder "path" in
+      let include_ = opt_string decoder "include" in
+      let literal = opt_bool decoder "literal" in
+      let case_sensitive = opt_bool decoder "caseSensitive" in
+      let limit =
+        opt_int ~min:1 ~min_message:"Expected a positive integer" decoder
+          "limit"
+      in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             {
+               Tool_grep.pattern;
+               path;
+               include_;
+               literal;
+               case_sensitive;
+               limit;
+             })
+       with
+       | Error message -> failed call "tool.execution" message
+       | Ok tool_input -> (
+           let authorize (request : Tool_grep.permission_request) =
+             authorize context call ~action:request.action
+               ~resources:request.resources ~save:(Some request.save)
+           in
+           match Tool_grep.execute ~cwd:context.cwd ~authorize tool_input with
+           | Error message -> failed call "tool.execution" message
+           | Ok result ->
+               settle call
+                 (Completed
+                    {
+                      content = text_content result.content;
+                      metadata =
+                        Some
+                          [
+                            ("matches", Message.Int result.count);
+                            ("truncated", Message.Bool result.truncated);
+                          ];
+                      output =
+                        Some
+                          (Message.Array
+                             (List.map
+                                (fun (match_ : Tool_grep.match_) ->
+                                  Message.Object
+                                    [
+                                      ( "entry",
+                                        Message.Object
+                                          [
+                                            ( "path",
+                                              Message.String match_.entry_path );
+                                            ( "type",
+                                              Message.String match_.entry_type );
+                                          ] );
+                                      ("line", Message.Int match_.line);
+                                      ("offset", Message.Int match_.offset);
+                                      ("text", Message.String match_.text);
+                                      ( "submatches",
+                                        Message.Array
+                                          (List.map
+                                             (fun (sub : Tool_grep.submatch) ->
+                                               Message.Object
+                                                 [
+                                                   ("text", Message.String sub.text);
+                                                   ("start", Message.Int sub.start);
+                                                   ("end", Message.Int sub.end_);
+                                                 ])
+                                             match_.submatches) );
+                                    ])
+                                result.matches));
+                    })))
+
+let execute_edit context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let path = req_string decoder "path" in
+      let old_string = req_string decoder "oldString" in
+      let new_string = req_string decoder "newString" in
+      let replace_all =
+        Option.value (opt_bool decoder "replaceAll") ~default:false
+      in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_edit.Edit.path; old_string; new_string; replace_all })
+       with
+       | Error message -> failed call "tool.execution" message
+       | Ok tool_input -> (
+           let authorize (request : Tool_edit.permission_request) =
+             authorize context call ~action:request.action
+               ~resources:request.resources ~save:(Some request.save)
+           in
+           let target = Tool_edit.resolve_target ~cwd:context.cwd path in
+           let allows_read =
+             allows context ~action:"read" ~resources:[ target.resource ]
+           in
+           match
+             Tool_edit.Edit.execute ~cwd:context.cwd ~authorize ~allows_read
+               tool_input
+           with
+           | Error message -> failed call "tool.execution" message
+           | Ok result ->
+               settle call
+                 (Completed
+                    {
+                      content = text_content result.output;
+                      metadata =
+                        Some
+                          [
+                            ( "files",
+                              Message.Array [ diff_json result.diff ] );
+                          ];
+                      output = Some (Message.String result.output);
+                    })))
+
+let execute_write context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let path = req_string decoder "path" in
+      let content = req_string decoder "content" in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_edit.Write.path; content })
+       with
+       | Error message -> failed call "tool.execution" message
+       | Ok tool_input -> (
+           let authorize (request : Tool_edit.permission_request) =
+             authorize context call ~action:request.action
+               ~resources:request.resources ~save:(Some request.save)
+           in
+           match Tool_edit.Write.execute ~cwd:context.cwd ~authorize tool_input with
+           | Error message -> failed call "tool.execution" message
+           | Ok result ->
+               settle call
+                 (Completed
+                    {
+                      content = text_content result.output;
+                      metadata =
+                        Some
+                          [
+                            ( "files",
+                              Message.Array [ diff_json result.diff ] );
+                          ];
+                      output = Some (Message.String result.output);
+                    })))
+
+let execute_shell context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let command = req_string decoder "command" in
+      let workdir = opt_string decoder "workdir" in
+      let timeout = opt_int ~min:0 decoder "timeout" in
+      let background = opt_bool decoder "background" in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_bash.command; workdir; timeout; background })
+       with
+       | Error message -> failed call "tool.execution" message
+       | Ok tool_input -> (
+           let authorize (request : Tool_bash.permission_request) =
+             if
+               authorize context call ~action:request.action
+                 ~resources:request.resources ~save:request.save
+             then Ok ()
+             else Error ("Permission denied: " ^ request.action)
+           in
+           match
+             Tool_bash.execute ~authorize ~cwd:context.cwd
+               ~session_id:context.session_id tool_input
+           with
+           | Error message -> failed call "tool.execution" message
+           | Ok output ->
+               let timeout_ms =
+                 match timeout with
+                 | Some value when value > 0 ->
+                     min value Tool_bash.max_timeout_ms
+                 | _ -> Tool_bash.default_timeout_ms
+               in
+               let content =
+                 List.map
+                   (fun text -> Message.ToolText { text })
+                   (Tool_bash.to_model_content output timeout_ms)
+               in
+               let structured =
+                 Message.Object
+                   (opt_field "shellID"
+                      (Option.map (fun id -> Message.String id) output.shell_id)
+                    @ [
+                        ( "exitCode",
+                          match output.exit_code with
+                          | Some code -> Message.Int code
+                          | None -> Message.Null );
+                      ]
+                    @ opt_field "signal"
+                        (Option.map (fun s -> Message.String s) output.signal)
+                    @ [ ("truncated", Message.Bool output.truncated) ]
+                    @ opt_field "fullOutputPath"
+                        (Option.map
+                           (fun p -> Message.String p)
+                           output.full_output_path)
+                    @ opt_field "pid"
+                        (Option.map (fun pid -> Message.Int pid) output.pid)
+                    @ [
+                        ("wallTimeSeconds", Message.Float output.wall_time_seconds);
+                        ("output", Message.String output.output);
+                      ])
+               in
+               settle call
+                 (Completed
+                    {
+                      content;
+                      metadata =
+                        Some
+                          ([
+                             ( "status",
+                               Message.String
+                                 (match output.status with
+                                  | Tool_bash.Completed -> "completed"
+                                  | Tool_bash.Running -> "running") );
+                           ]
+                           @ opt_field "shellID"
+                               (Option.map
+                                  (fun id -> Message.String id)
+                                  output.shell_id)
+                           @ opt_field "pid"
+                               (Option.map
+                                  (fun pid -> Message.Int pid)
+                                  output.pid));
+                      output = Some structured;
+                    })))
+
+(* ---------- one call ---------- *)
+
+let execute_call context call =
+  try
+    if call.provider_executed then
+      (* Hosted calls settle from the provider stream, never here;
+         unsettled at step end they fail result-missing. *)
+      settle call (Failed result_missing)
+    else if context.last_step && Some call.name <> context.ends_turn_tool then
+      failed call "tool.execution" "Tools are disabled on the last step."
+    else
+      match call.name with
+      | "read" -> execute_read context call call.input
+      | "glob" -> execute_glob context call call.input
+      | "grep" -> execute_grep context call call.input
+      | "edit" -> execute_edit context call call.input
+      | "write" -> execute_write context call call.input
+      | "shell" -> execute_shell context call call.input
+      | name ->
+          failed call "tool.execution"
+            (Printf.sprintf
+               "No tool named \"%s\" is currently available. Please use a \
+                tool from the available tool list."
+               name)
+  with
+  | Blocked_call blocked ->
+      failed call "permission.rejected" (Permission.blocked_message blocked)
+  | Corrected_call feedback -> failed call "permission.rejected" feedback
+  | Declined_call -> settle call Declined
+  | exn -> failed call "tool.execution" (Printexc.to_string exn)
+
+(* A step's calls in order. After a decline the remaining calls do
+   not run and settle interrupted, as failUnsettledTools does when
+   the step is interrupted by a decline. *)
+let execute_calls context calls =
+  let rec go declined acc = function
+    | [] -> List.rev acc
+    | call :: rest ->
+        if declined then
+          go true (settle call (Failed tools_interrupted) :: acc) rest
+        else
+          let settled = execute_call context call in
+          go (settled.outcome = Declined) (settled :: acc) rest
+  in
+  go false [] calls
+
+(* ---------- result backfill (to-llm-message.ts) ---------- *)
+
+let tool_content_json = function
+  | Message.ToolText { text } ->
+      Message.Object
+        [ ("type", Message.String "text"); ("text", Message.String text) ]
+  | Message.ToolFile { uri; mime; name } ->
+      Message.Object
+        ([ ("type", Message.String "file");
+           ("uri", Message.String uri);
+           ("mime", Message.String mime) ]
+         @ opt_field "name" (Option.map (fun n -> Message.String n) name))
+
+(* ToolResultPart: completed single text becomes a text result,
+   other content a content result; errors carry the session error
+   plus any content. *)
+let tool_result_json settled =
+  let result =
+    match settled.outcome with
+    | Completed { content = [ Message.ToolText { text } ]; _ } ->
+        Message.Object
+          [ ("type", Message.String "text"); ("value", Message.String text) ]
+    | Completed { content; _ } ->
+        Message.Object
+          [
+            ("type", Message.String "content");
+            ("value", Message.Array (List.map tool_content_json content));
+          ]
+    | Failed _ | Declined ->
+        let error =
+          match settled.outcome with
+          | Declined -> declined_error
+          | Failed error -> error
+          | Completed _ -> declined_error
+        in
+        Message.Object
+          [
+            ("type", Message.String "error");
+            ( "value",
+              Message.Object
+                [
+                  ( "error",
+                    Message.Object
+                      [
+                        ("type", Message.String error.type_);
+                        ("message", Message.String error.message);
+                      ] );
+                  ("content", Message.Array []);
+                ] );
+          ]
+  in
+  Message.Object
+    ([
+       ("type", Message.String "tool-result");
+       ("id", Message.String settled.call.id);
+       ("name", Message.String settled.call.name);
+       ("result", result);
+     ]
+     @
+     if settled.call.provider_executed then
+       [ ("providerExecuted", Message.Bool true) ]
+     else [])
+
+(* ---------- one step over a folded turn ---------- *)
+
+type step_result = {
+  turn : Turn.result;
+  settled : settled list;
+  needs_continuation : bool;
+  declined : bool;
+  ends_turn : bool;
+}
+
+(* Malformed tool input settles as tool.input-json with the raw
+   excerpt, publish-stream-event.ts INPUT_FAILURES. *)
+let malformed_settled (id, name, raw) =
+  let excerpt =
+    if String.length raw > 2048 then String.sub raw 0 2048 else raw
+  in
+  let message =
+    "The tool input could not be parsed as JSON, so the call was not \
+     executed. Reissue the call with valid JSON arguments."
+    ^ if raw = "" then ""
+      else
+        Printf.sprintf
+          "\n\nInput excerpt (first %d of %d characters):\n%s%s"
+          (String.length excerpt) (String.length raw) excerpt
+          (if String.length raw > String.length excerpt then "\n[truncated]"
+           else "")
+  in
+  failed
+    { id; name; input = Message.Object []; provider_executed = false }
+    "tool.input-json" message
+
+let calls_of_turn (turn : Turn.result) =
+  List.filter_map
+    (function
+      | Message.Tool tool -> (
+          match tool.state with
+          | Message.Running { input; _ } ->
+              Some
+                {
+                  id = tool.id;
+                  name = tool.name;
+                  input = Message.Object input;
+                  provider_executed = tool.executed = Some true;
+                }
+          | Message.Streaming _ | Message.Completed _ | Message.Error _ ->
+              None)
+      | Message.Text _ | Message.Reasoning _ -> None)
+    turn.content
+
+(* Streaming tool input that never became a call settles
+   tool.input-incomplete (length variant when the output limit
+   cut the arguments off). *)
+let incomplete_settled turn =
+  List.filter_map
+    (function
+      | Message.Tool tool -> (
+          match tool.state with
+          | Message.Streaming { input } ->
+              let message =
+                if turn.Turn.finish.reason = Turn.Length then
+                  "The tool call was not executed because the output \
+                   token limit (stop reason: length) was reached before \
+                   you could complete the arguments. Break large \
+                   payloads into smaller tool calls and reissue the \
+                   call with complete arguments."
+                else
+                  "Tool call arguments were not completed and were not \
+                   executed. Reissue the call with complete arguments."
+              in
+              let excerpt =
+                if String.length input > 2048 then String.sub input 0 2048
+                else input
+              in
+              let message =
+                message
+                ^ if input = "" then ""
+                  else
+                    Printf.sprintf
+                      "\n\nInput excerpt (first %d of %d characters):\n%s%s"
+                      (String.length excerpt) (String.length input) excerpt
+                      (if String.length input > String.length excerpt then
+                         "\n[truncated]"
+                       else "")
+              in
+              Some
+                (failed
+                   {
+                     id = tool.id;
+                     name = tool.name;
+                     input = Message.Object [];
+                     provider_executed = tool.executed = Some true;
+                   }
+                   "tool.input-incomplete" message)
+          | _ -> None)
+      | Message.Text _ | Message.Reasoning _ -> None)
+    turn.content
+
+let settle_turn context turn =
+  let local_calls, hosted_calls =
+    List.partition
+      (fun call -> not call.provider_executed)
+      (calls_of_turn turn)
+  in
+  let settled_local = execute_calls context local_calls in
+  let settled_hosted =
+    List.map (fun call -> settle call (Failed result_missing)) hosted_calls
+  in
+  let settled_invalid =
+    List.map malformed_settled turn.invalid @ incomplete_settled turn
+  in
+  let settled = settled_local @ settled_hosted @ settled_invalid in
+  let declined =
+    List.exists (fun settled -> settled.outcome = Declined) settled
+  in
+  let ends_turn =
+    match context.ends_turn_tool with
+    | None -> false
+    | Some name ->
+        List.exists
+          (fun settled ->
+            settled.call.name = name
+            &&
+            match settled.outcome with Completed _ -> true | _ -> false)
+          settled
+  in
+  (* needsContinuation: a local tool was called or settled, unless
+     the step ends the turn, is the last step, or was declined. *)
+  let needs_continuation =
+    (not declined) && (not ends_turn) && (not context.last_step)
+    && (local_calls <> [] || settled_invalid <> [])
+  in
+  { turn; settled; needs_continuation; declined; ends_turn }
+
+(* ---------- multi-step loop (runner/llm.ts) ---------- *)
+
+type history_entry = { step : int; result : step_result }
+
+type loop_outcome = Done | Declined_stop | Errored of string
+
+type loop_result = { steps : step_result list; loop_outcome : loop_outcome }
+
+(* [next] produces the next assistant turn given the history so
+   far (settled tool results are backfilled through
+   [tool_result_json] by the caller's request builder). On the
+   final step of [max_steps] the caller appends
+   [max_steps_prompt] and tools are refused. *)
+let run_loop context ?max_steps ~next () =
+  let rec go step history =
+    let last_step =
+      context.last_step
+      ||
+      match max_steps with Some max -> step >= max | None -> false
+    in
+    match next ~step ~last_step (List.rev history) with
+    | Error message ->
+        {
+          steps = List.rev (List.map (fun entry -> entry.result) history);
+          loop_outcome = Errored message;
+        }
+    | Ok turn ->
+        let context = { context with last_step } in
+        let result = settle_turn context turn in
+        let history = { step; result } :: history in
+        if result.declined then
+          {
+            steps = List.rev (List.map (fun entry -> entry.result) history);
+            loop_outcome = Declined_stop;
+          }
+        else if result.needs_continuation then go (step + 1) history
+        else
+          {
+            steps = List.rev (List.map (fun entry -> entry.result) history);
+            loop_outcome = Done;
+          }
+  in
+  go 1 []
