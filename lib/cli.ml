@@ -945,20 +945,172 @@ let help_text = root_help
 let is_directory path =
   try Sys.is_directory path with Sys_error _ -> false
 
-let has_help args = List.mem "--help" args || List.mem "-h" args
+let bool_expected =
+  "\"true\" | \"yes\" | \"on\" | \"1\" | \"y\" | \"false\" | \"no\" | \"off\" | \
+   \"0\" | \"n\""
 
-let has_version args = List.mem "--version" args || List.mem "-v" args
+let bool_of_string_opt = function
+  | "true" | "yes" | "on" | "1" | "y" -> Some true
+  | "false" | "no" | "off" | "0" | "n" -> Some false
+  | _ -> None
+
+let split_eq arg =
+  match String.index_opt arg '=' with
+  | Some i when i > 0 ->
+      (String.sub arg 0 i, Some (String.sub arg (i + 1) (String.length arg - i - 1)))
+  | _ -> (arg, None)
+
+(* A help/version token: long, --h/--v, short, =bool forms, and
+   short clusters containing h/v (Effect CLI cluster parsing;
+   verified: -hv, -vh, -ch, -xh all show help). Tokens after [--]
+   are positionals, never help/version. *)
+let cluster_chars arg =
+  let name, _ = split_eq arg in
+  if
+    String.length name > 1 && name.[0] = '-' && name.[1] <> '-'
+  then
+    Some
+      (List.init (String.length name - 1) (fun i -> name.[i + 1]))
+  else None
+
+let help_version_token kind arg =
+  let long, short = if kind = `Help then ("--help", 'h') else ("--version", 'v') in
+  let name, inline = split_eq arg in
+  if name = long || name = "--" ^ String.make 1 short
+     || name = "-" ^ String.make 1 short
+  then
+    match inline with
+    | None -> `Valid
+    | Some "" -> `Missing
+    | Some value -> (
+        match bool_of_string_opt value with
+        | Some _ -> `Valid
+        | None -> `Invalid value)
+  else
+    match cluster_chars arg with
+    | Some chars when List.mem short chars && inline = None -> `Valid
+    | _ -> `No
+
+let scan_help_version kind args =
+  let rec go valid invalid = function
+    | [] | "--" :: _ -> (valid, invalid)
+    | arg :: rest -> (
+        match help_version_token kind arg with
+        | `Valid -> go (valid + 1) invalid rest
+        | `Missing ->
+            go valid
+              (invalid
+              @ [
+                  Printf.sprintf "Missing value for flag %s. Expected %s"
+                    (if kind = `Help then "--help" else "--version")
+                    bool_expected;
+                ])
+              rest
+        | `Invalid value ->
+            go valid
+              (invalid
+              @ [
+                  Printf.sprintf
+                    "Invalid value for flag %s: %S. Expected %s"
+                    (if kind = `Help then "--help" else "--version")
+                    value bool_expected;
+                ])
+              rest
+        | `No -> go valid invalid rest)
+  in
+  go 0 [] args
+
+let has_help args = fst (scan_help_version `Help args) > 0
+
+let has_version args = fst (scan_help_version `Version args) > 0
 
 (* Effect CLI error shape: help on stdout, blank line + ERROR block
-   on stderr, exit 1 (verified against the original binary). *)
+   on stderr, exit 1 (verified against the original binary).
+   Multiple parse errors print ERRORS with one error per line; the
+   message carries the leading S. *)
 let error_exit help message =
   print_string help;
-  Printf.eprintf "\nERROR\n  %s\n" message;
+  if
+    String.length message > 0
+    && (message.[0] = '\n'
+       || (String.length message > 1 && message.[0] = 'S'
+          && message.[1] = '\n'))
+  then Printf.eprintf "\nERROR%s\n" message
+  else Printf.eprintf "\nERROR\n  %s\n" message;
   1
+
+let format_errors = function
+  | [ error ] -> "  " ^ error |> fun s -> "\n" ^ s
+  | errors -> "S\n  " ^ String.concat "\n  " errors
 
 let print_version () =
   print_endline ("opencode v" ^ version);
   0
+
+(* Did-you-mean: Levenshtein distance <= 2 on dash-stripped names,
+   candidates are the command's own flags (global flags and
+   help/version excluded; verified against the original binary). *)
+let levenshtein a b =
+  let la = String.length a and lb = String.length b in
+  let prev = Array.init (lb + 1) (fun j -> j) in
+  for i = 1 to la do
+    let cur = Array.make (lb + 1) i in
+    for j = 1 to lb do
+      let cost = if a.[i - 1] = b.[j - 1] then 0 else 1 in
+      cur.(j) <-
+        min (min (prev.(j) + 1) (cur.(j - 1) + 1)) (prev.(j - 1) + cost)
+    done;
+    Array.blit cur 0 prev 0 (lb + 1)
+  done;
+  prev.(lb)
+
+let strip_dashes name =
+  let rec go i =
+    if i < String.length name && name.[i] = '-' then go (i + 1) else i
+  in
+  let i = go 0 in
+  String.sub name i (String.length name - i)
+
+let suggestions candidates name =
+  let target = strip_dashes name in
+  let scored =
+    List.map
+      (fun candidate -> (candidate, levenshtein target (strip_dashes candidate)))
+      candidates
+  in
+  match scored with
+  | [] -> []
+  | _ ->
+      let best =
+        List.fold_left (fun acc (_, d) -> min acc d) max_int scored
+      in
+      if best > 2 then []
+      else
+        List.filter_map
+          (fun (candidate, d) -> if d = best then Some candidate else None)
+          scored
+
+let did_you_mean candidates name =
+  match suggestions candidates name with
+  | [] -> ""
+  | found ->
+      "\n\n  Did you mean this?\n"
+      ^ String.concat "\n" (List.map (fun c -> "    " ^ c) found)
+
+let unrecognized_flag ~command ~candidates name =
+  Printf.sprintf "Unrecognized flag: %s in command %s%s" name command
+    (did_you_mean candidates name)
+
+let unknown_subcommand ~command ~candidates name =
+  Printf.sprintf "Unknown subcommand %S for %S%s" name command
+    (did_you_mean candidates name)
+
+let unexpected_positionals extras =
+  match extras with
+  | [ extra ] -> Printf.sprintf "Unexpected positional argument: %S" extra
+  | _ ->
+      "Unexpected positional arguments: "
+      ^ String.concat ", " (List.map (Printf.sprintf "%S") extras)
 
 (* --- generic flag parsing for the wired subcommands --- *)
 
@@ -974,13 +1126,61 @@ let global_value_flags =
 
 let global_bool_flags = [ "--standalone"; "--print-logs"; "--wizard" ]
 
-let split_eq arg =
-  match String.index_opt arg '=' with
-  | Some i when i > 0 ->
-      (String.sub arg 0 i, Some (String.sub arg (i + 1) (String.length arg - i - 1)))
-  | _ -> (arg, None)
+let expected_of_flag ~command canonical =
+  match (command, canonical) with
+  | _, "--log-level" ->
+      "all | trace | debug | info | warn | warning | error | fatal | none"
+  | _, "--completions" -> "bash | zsh | fish | powershell | sh | pwsh"
+  | "opencode auth list", "--format" -> "default | json"
+  | "opencode session list", "--format" -> "table | json"
+  | "opencode upgrade", "--method" ->
+      "curl | npm | pnpm | bun | yarn | vp | brew | winget"
+  | "opencode mcp add", ("--header" | "--env") -> "key=value"
+  | "opencode api", "--param" -> "key=value"
+  | _, ("--port" | "--days" | "--year" | "--limit" | "--max-count"
+       | "--replay-limit") ->
+      "integer"
+  | _ -> "string"
+
+let missing_value_message ~command canonical =
+  Printf.sprintf "Missing value for flag %s. Expected: %s" canonical
+    (expected_of_flag ~command canonical)
+
+(* Empty inline value (--format=): choice/integer flags report a
+   missing value with the validation phrasing; string flags accept
+   the empty string (verified against the original binary). *)
+let empty_value_message ~command canonical =
+  let expected = expected_of_flag ~command canonical in
+  if expected = "integer" then
+    Some
+      (Printf.sprintf
+         "Missing value for flag %s. Expected a string representing a \
+          finite number"
+         canonical)
+  else if String.contains expected '|' then
+    Some
+      (Printf.sprintf "Missing value for flag %s. Expected: %s" canonical
+         (String.concat " | "
+            (List.map
+               (fun choice -> Printf.sprintf "%S" (String.trim choice))
+               (String.split_on_char '|' expected))))
+  else None
+
+let repeatable_flags =
+  [ "--answer"; "--header"; "--env"; "--cors"; "--file"; "--param" ]
+
+let flag_like token =
+  String.length token > 1 && token.[0] = '-'
+  && (token.[1] = '-' || (token.[1] >= 'a' && token.[1] <= 'z')
+     || (token.[1] >= 'A' && token.[1] <= 'Z'))
 
 let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
+  let local_candidates =
+    List.filter
+      (fun name ->
+        not (List.mem name [ "--help"; "-h"; "--version"; "-v" ]))
+      (bool_flags @ List.map fst value_flags)
+  in
   let value_flags =
     value_flags
     @ (if server_flags then global_value_flags
@@ -994,41 +1194,439 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
     @ (if server_flags then global_bool_flags
        else List.filter (fun name -> name <> "--standalone") global_bool_flags)
   in
-  let rec loop values bools pos = function
-    | [] -> Ok { values = List.rev values; bools = List.rev bools; positionals = List.rev pos }
-    | "--" :: rest ->
-        Ok { values = List.rev values; bools = List.rev bools;
-             positionals = List.rev pos @ rest }
-    | arg :: rest ->
-        let name, inline = split_eq arg in
-        (match List.assoc_opt name value_flags with
-         | Some canonical -> (
-             match inline with
-             | Some value -> loop ((canonical, value) :: values) bools pos rest
-             | None -> (
-                 match rest with
-                 | value :: rest' ->
-                     loop ((canonical, value) :: values) bools pos rest'
-                 | [] -> Error ("Missing value for flag " ^ canonical)))
-         | None ->
-             if List.mem name bool_flags then
-               loop values (name :: bools) pos rest
-             else if String.length arg > 1 && arg.[0] = '-' && arg <> "-" then
-               Error
-                 (Printf.sprintf "Unrecognized flag: %s in command %s" name
-                    command)
-             else loop values bools (arg :: pos) rest)
+  let errors = ref [] in
+  let validation = ref [] in
+  let counts = ref [] in
+  let count canonical =
+    let n =
+      match List.assoc_opt canonical !counts with
+      | Some n -> n + 1
+      | None -> 1
+    in
+    counts := (canonical, n) :: List.remove_assoc canonical !counts;
+    if n = 2 && not (List.mem canonical repeatable_flags) then
+      validation :=
+        !validation
+        @ [
+            Printf.sprintf
+              "Invalid value for flag %s: \"2 occurrences\". Expected: at \
+               most 1 value"
+              canonical;
+          ]
   in
-  loop [] [] [] args
+  (* Short bool aliases share the long flag's canonical name so
+     duplicates across spellings count together (-c/--continue). *)
+  let bool_canonical name =
+    match
+      List.assoc_opt name
+        [ ("-c", "--continue"); ("-f", "--force"); ("-y", "--yes") ]
+    with
+    | Some long when List.mem long bool_flags -> long
+    | _ -> name
+  in
+  let add_bool bools canonical value =
+    let canonical = bool_canonical canonical in
+    count canonical;
+    if value then
+      if List.mem canonical bools then bools
+      else
+        canonical
+        :: List.filter
+             (fun name -> name <> "--no" ^ String.sub canonical 1 (String.length canonical - 1))
+             bools
+    else
+      (* Record the negation so default-true bools (--replay) can
+         tell --no-replay from absence. *)
+      let marker =
+        if String.length canonical > 2 && canonical.[1] = '-' then
+          "--no-" ^ String.sub canonical 2 (String.length canonical - 2)
+        else canonical
+      in
+      marker :: List.filter (fun name -> name <> canonical) bools
+  in
+  let record_value canonical value values =
+    (match (canonical, value) with
+     | "--log-level", value
+       when not
+              (List.mem value
+                 [ "all"; "trace"; "debug"; "info"; "warn"; "warning";
+                   "error"; "fatal"; "none" ]) ->
+         validation :=
+           !validation
+           @ [
+               Printf.sprintf
+                 "Invalid value for flag --log-level: %S. Expected: \
+                  \"all\" | \"trace\" | \"debug\" | \"info\" | \"warn\" | \
+                  \"warning\" | \"error\" | \"fatal\" | \"none\""
+                 value;
+             ]
+     | "--completions", value
+       when not
+              (List.mem value
+                 [ "bash"; "zsh"; "fish"; "powershell"; "sh"; "pwsh" ]) ->
+         validation :=
+           !validation
+           @ [
+               Printf.sprintf
+                 "Invalid value for flag --completions: %S. Expected: \
+                  \"bash\" | \"zsh\" | \"fish\" | \"powershell\" | \"sh\" | \
+                  \"pwsh\""
+                 value;
+             ]
+     | "--server", "" ->
+         errors :=
+           !errors
+           @ [
+               "Missing value for flag --server. Expected an http(s) \
+                server URL or a host such as example.com";
+             ]
+     | _ -> ());
+    (canonical, value) :: values
+  in
+  let bool_inline ?(negated = false) canonical inline =
+    match inline with
+    | None -> Some true
+    | Some value when negated ->
+        (* --no-thinking=false is itself invalid (verified). *)
+        errors :=
+          !errors
+          @ [
+              Printf.sprintf
+                "Invalid value for flag %s: %S. Expected: omit the value \
+                 and use --no-%s=%s by itself to set %s to false"
+                canonical value
+                (String.sub canonical 2 (String.length canonical - 2))
+                value canonical;
+            ];
+        None
+    | Some "" ->
+        errors :=
+          !errors
+          @ [
+              Printf.sprintf "Missing value for flag %s. Expected %s"
+                canonical bool_expected;
+            ];
+        None
+    | Some value -> (
+        match bool_of_string_opt value with
+        | Some parsed -> Some parsed
+        | None ->
+            validation :=
+              !validation
+              @ [
+                  Printf.sprintf
+                    "Invalid value for flag %s: %S. Expected %s" canonical
+                    value bool_expected;
+                ];
+            None)
+  in
+  (* Resolve a long name: exact, --<short> alias, --no-<bool>. *)
+  let resolve_long name =
+    match List.assoc_opt name value_flags with
+    | Some canonical -> `Value canonical
+    | None ->
+        if List.mem name bool_flags then
+          if
+            String.length name > 5
+            && String.sub name 0 5 = "--no-"
+            && List.mem ("--" ^ String.sub name 5 (String.length name - 5))
+                 bool_flags
+          then
+            `Bool
+              ("--" ^ String.sub name 5 (String.length name - 5), true)
+          else `Bool (name, false)
+        else if
+          String.length name > 5
+          && String.sub name 0 5 = "--no-"
+          && List.mem ("--" ^ String.sub name 5 (String.length name - 5))
+               bool_flags
+        then
+          `Bool ("--" ^ String.sub name 5 (String.length name - 5), true)
+        else if String.length name = 3 && name.[0] = '-' && name.[1] = '-'
+        then
+          let short = "-" ^ String.make 1 name.[2] in
+          match List.assoc_opt short value_flags with
+          | Some canonical -> `Value canonical
+          | None ->
+              if List.mem short bool_flags then `Bool (short, false)
+              else `Unknown
+        else `Unknown
+  in
+  let rec loop values bools pos = function
+    | [] -> (values, bools, pos)
+    | "--" :: rest -> (values, bools, List.rev pos @ rest |> List.rev)
+    | arg :: rest -> (
+        let name, inline = split_eq arg in
+        if String.length name >= 2 && name.[0] = '-' && name.[1] = '-' then
+          match resolve_long name with
+          | `Value canonical -> (
+              count canonical;
+              match inline with
+              | Some "" -> (
+                  match empty_value_message ~command canonical with
+                  | Some message ->
+                      errors := !errors @ [ message ];
+                      loop values bools pos rest
+                  | None -> loop (record_value canonical "" values) bools pos rest)
+              | Some value -> loop (record_value canonical value values) bools pos rest
+              | None -> (
+                  match rest with
+                  | value :: rest' when not (flag_like value) ->
+                      loop (record_value canonical value values) bools pos rest'
+                  | _ ->
+                      errors :=
+                        !errors @ [ missing_value_message ~command canonical ];
+                      loop values bools pos rest))
+          | `Bool (canonical, negated) -> (
+              match bool_inline ~negated canonical inline with
+              | Some value ->
+                  loop values
+                    (add_bool bools canonical (value <> negated))
+                    pos rest
+              | None ->
+                  count (bool_canonical canonical);
+                  loop values bools pos rest)
+          | `Unknown ->
+              errors :=
+                !errors
+                @ [
+                    unrecognized_flag ~command ~candidates:local_candidates
+                      name;
+                  ];
+              loop values bools pos rest
+        else if String.length name > 1 && name.[0] = '-' then
+          (* Short cluster: each character is a flag; a value flag
+             takes =value or the next argument only when last. *)
+          let chars =
+            List.init (String.length name - 1) (fun i -> name.[i + 1])
+          in
+          let rec cluster values bools = function
+            | [] -> loop values bools pos rest
+            | [ last ] -> (
+                let short = "-" ^ String.make 1 last in
+                match List.assoc_opt short value_flags with
+                | Some canonical -> (
+                    count canonical;
+                    match inline with
+                    | Some "" -> (
+                        match empty_value_message ~command canonical with
+                        | Some message ->
+                            errors := !errors @ [ message ];
+                            loop values bools pos rest
+                        | None ->
+                            loop (record_value canonical "" values) bools pos rest)
+                    | Some value ->
+                        loop (record_value canonical value values) bools pos rest
+                    | None -> (
+                        match rest with
+                        | value :: rest' when not (flag_like value) ->
+                            loop (record_value canonical value values) bools pos
+                              rest'
+                        | _ ->
+                            errors :=
+                              !errors
+                              @ [ missing_value_message ~command canonical ];
+                            loop values bools pos rest))
+                | None ->
+                    if List.mem short bool_flags then
+                      match bool_inline short inline with
+                      | Some value ->
+                          loop values (add_bool bools short value) pos rest
+                      | None ->
+                          count (bool_canonical short);
+                          loop values bools pos rest
+                    else if last = 'h' || last = 'v' then
+                      loop values bools pos rest
+                    else begin
+                      errors :=
+                        !errors
+                        @ [
+                            unrecognized_flag ~command
+                              ~candidates:local_candidates short;
+                          ];
+                      loop values bools pos rest
+                    end)
+            | char :: more -> (
+                let short = "-" ^ String.make 1 char in
+                match List.assoc_opt short value_flags with
+                | Some canonical ->
+                    count canonical;
+                    errors :=
+                      !errors @ [ missing_value_message ~command canonical ];
+                    cluster values bools more
+                | None ->
+                    if List.mem short bool_flags then
+                      cluster values (add_bool bools short true) more
+                    else if char = 'h' || char = 'v' then
+                      cluster values bools more
+                    else begin
+                      errors :=
+                        !errors
+                        @ [
+                            unrecognized_flag ~command
+                              ~candidates:local_candidates short;
+                          ];
+                      cluster values bools more
+                    end)
+          in
+          cluster values bools chars
+        else loop values bools (arg :: pos) rest)
+  in
+  let values, bools, pos = loop [] [] [] args in
+  match (!errors, !validation) with
+  | [], [] ->
+      Ok
+        {
+          values = List.rev values;
+          bools = List.rev bools;
+          positionals = List.rev pos;
+        }
+  | [], validation :: _ -> Error (format_errors [ validation ])
+  | errors, _ -> Error (format_errors errors)
 
 let value_of parsed name = List.assoc_opt name parsed.values
 let has_bool parsed name = List.mem name parsed.bools
+
+(* Extra positionals beyond [max]: original wording, checked
+   before any context load so the error is immediate. *)
+exception Cli_exit of int
+
+let require_positionals ~help ~max parsed =
+  match
+    let count = List.length parsed.positionals in
+    if count <= max then None
+    else
+      Some
+        (unexpected_positionals
+           (List.filteri (fun i _ -> i >= max) parsed.positionals))
+  with
+  | Some message -> raise (Cli_exit (error_exit help message))
+  | None -> ()
+
+let positional_error ~max parsed =
+  let count = List.length parsed.positionals in
+  if count <= max then None
+  else
+    Some
+      (unexpected_positionals
+         (List.filteri (fun i _ -> i >= max) parsed.positionals))
 
 (* Unknown subcommand: --help wins over the error and prints the
    parent help (verified against the original binary). *)
 let parent_help_wins known = function
   | arg :: _ when List.mem arg known -> false
   | args -> has_help args
+
+(* Parent command dispatch: global flags may precede the
+   subcommand (auth --log-level info list), unknown flags before
+   a known subcommand report the subcommand help with the parent
+   command name, unknown subcommands get Did-you-mean
+   suggestions (all verified against the original binary). *)
+let is_global_flag_token arg =
+  let name, _ = split_eq arg in
+  List.mem name
+    [ "--server"; "--log-level"; "--completions"; "--standalone";
+      "--print-logs"; "--wizard"; "--no-standalone"; "--no-print-logs";
+      "--no-wizard"; "--help"; "--h"; "-h"; "--version"; "--v"; "-v" ]
+
+let scan_leading_flags ~value_flags ~bool_flags args =
+  let rec scan leading unknowns = function
+    | [] -> (List.rev leading, List.rev unknowns, [])
+    | "--" :: rest -> (List.rev leading, List.rev unknowns, "--" :: rest)
+    | arg :: rest
+      when String.length arg > 1 && arg.[0] = '-' && arg <> "-" -> (
+        let name, inline = split_eq arg in
+        if List.mem name value_flags then
+          match (inline, rest) with
+          | None, value :: rest' when not (flag_like value) ->
+              scan (value :: arg :: leading) unknowns rest'
+          | _ -> scan (arg :: leading) unknowns rest
+        else if
+          List.mem name bool_flags || is_global_flag_token arg
+          || (String.length name > 5
+             && String.sub name 0 5 = "--no-"
+             && List.mem
+                  ("--" ^ String.sub name 5 (String.length name - 5))
+                  bool_flags)
+        then scan (arg :: leading) unknowns rest
+        else if String.length name >= 2 && name.[1] = '-' then
+          scan leading (name :: unknowns) rest
+        else
+          (* Short cluster: known bool chars stay, unknown chars
+             each report; h/v are help/version. *)
+          let chars =
+            List.init (String.length name - 1) (fun i -> name.[i + 1])
+          in
+          let unknown_chars =
+            List.filter
+              (fun c ->
+                c <> 'h' && c <> 'v'
+                && not (List.mem ("-" ^ String.make 1 c) bool_flags)
+                && not (List.mem ("-" ^ String.make 1 c) value_flags))
+              chars
+          in
+          if unknown_chars = [] then scan (arg :: leading) unknowns rest
+          else
+            scan leading
+              (List.rev_map (fun c -> "-" ^ String.make 1 c) unknown_chars
+              @ unknowns)
+              rest)
+    | rest -> (List.rev leading, List.rev unknowns, rest)
+  in
+  scan [] [] args
+
+let parent_dispatch ~help ~command ~subs args =
+  let known = List.map (fun (name, _, _) -> name) subs in
+  let leading, unknowns, rest =
+    scan_leading_flags
+      ~value_flags:[ "--server"; "--log-level"; "--completions" ]
+      ~bool_flags:[] args
+  in
+  let unknown_errors () =
+    format_errors
+      (List.map (unrecognized_flag ~command ~candidates:[]) unknowns)
+  in
+  match rest with
+  | sub :: sub_rest when List.mem sub known ->
+      let _, sub_help, handler =
+        List.find (fun (name, _, _) -> name = sub) subs
+      in
+      if unknowns <> [] && not (has_help args) then
+        error_exit sub_help (unknown_errors ())
+      else handler (leading @ sub_rest)
+  | [] ->
+      if has_help args then begin
+        print_string help;
+        0
+      end
+      else if has_version args then print_version ()
+      else if unknowns <> [] then error_exit help (unknown_errors ())
+      else
+        (* Validate bare global flags (missing/duplicate/invalid)
+           through the generic parser. *)
+        let check =
+          List.filter
+            (fun arg ->
+              help_version_token `Help arg = `No
+              && help_version_token `Version arg = `No)
+            leading
+        in
+        (match
+           parse_spec ~command ~value_flags:[] ~bool_flags:[] check
+         with
+        | Error message -> error_exit help message
+        | Ok _ ->
+            print_string help;
+            0)
+  | arg :: _ ->
+      if has_help args then begin
+        print_string help;
+        0
+      end
+      else if unknowns <> [] then error_exit help (unknown_errors ())
+      else
+        let arg = if arg = "--" then match rest with _ :: a :: _ -> a | _ -> arg else arg in
+        error_exit help (unknown_subcommand ~command ~candidates:known arg)
 
 (* --- runtime context: config + sqlite-backed stores --- *)
 
@@ -1932,31 +2530,7 @@ let run_command args =
   else if has_version args then print_version ()
   else
     match Run_cmd.parse args with
-    | Error message ->
-        let message =
-          if String.length message > 14 && String.sub message 0 14 = "Unknown flag: "
-          then
-            "Unrecognized flag: "
-            ^ String.sub message 14 (String.length message - 14)
-            ^ " in command opencode run"
-          else if
-            String.length message > 16
-            && String.sub message 0 16 = "Invalid format: "
-          then
-            let rest =
-              String.sub message 16 (String.length message - 16)
-            in
-            let value =
-              match String.index_opt rest ' ' with
-              | Some i -> String.sub rest 0 i
-              | None -> rest
-            in
-            Printf.sprintf
-              "Invalid value for flag --format: \"%s\". Expected: \"default\" | \"json\""
-              value
-          else message
-        in
-        error_exit run_help message
+    | Error message -> error_exit run_help message
     | Ok options ->
         let ctx = load_context () in
         let piped =
@@ -2261,8 +2835,7 @@ let mini_command args =
     | Ok parsed ->
         if parsed.positionals <> [] then
           error_exit mini_help
-            (Printf.sprintf "Unexpected argument: %s"
-               (List.hd parsed.positionals))
+            (unexpected_positionals parsed.positionals)
         else
           let replay_limit =
             match value_of parsed "--replay-limit" with
@@ -3191,9 +3764,9 @@ let auth_login_command args =
           in
           close_context ctx;
           (match result with Ok () -> 0 | Error message -> auth_fail message)
-      | _ :: extra :: _ ->
+      | _ :: _extra :: _ ->
           error_exit auth_login_help
-            (Printf.sprintf "Unexpected argument: %s" extra))
+            (unexpected_positionals (List.tl parsed.positionals)))
 
 (* Interactive account picker (account.ts chooseIntegration /
    chooseCredential) runs before the flow when arguments are
@@ -3306,8 +3879,10 @@ let auth_account_command ~kind args =
           in
           close_context ctx;
           (match result with Ok () -> 0 | Error message -> auth_fail message)
-      | _ :: _ :: extra :: _ ->
-          error_exit help (Printf.sprintf "Unexpected argument: %s" extra))
+      | _ :: _ :: _extra :: _ ->
+          error_exit help
+            (unexpected_positionals
+               (List.filteri (fun i _ -> i >= 2) parsed.positionals)))
 
 let auth_export_command args =
   match
@@ -3340,9 +3915,9 @@ let auth_export_command args =
            | Error message ->
                prerr_endline message;
                1)
-      | _ :: extra :: _ ->
+      | _ :: _extra :: _ ->
           error_exit auth_export_help
-            (Printf.sprintf "Unexpected argument: %s" extra))
+            (unexpected_positionals (List.tl parsed.positionals)))
 
 let auth_import_command args =
   match
@@ -3422,9 +3997,9 @@ let auth_import_command args =
                   | Error message ->
                       prerr_endline message;
                       1))
-      | _ :: extra :: _ ->
+      | _ :: _extra :: _ ->
           error_exit auth_import_help
-            (Printf.sprintf "Unexpected argument: %s" extra))
+            (unexpected_positionals (List.tl parsed.positionals)))
 
 let auth_list_command args =
   if has_help args then begin
@@ -3447,6 +4022,7 @@ let auth_list_command args =
     | Ok parsed -> (
         match value_of parsed "--format" with
         | None | Some "default" | Some "json" ->
+            require_positionals ~help:auth_list_help ~max:0 parsed;
             let format =
               match value_of parsed "--format" with
               | Some "json" -> Auth_models.Json
@@ -3464,35 +4040,17 @@ let auth_list_command args =
                  other))
 
 let auth_command args =
-  if
-    parent_help_wins
-      [ "list"; "login"; "logout"; "export"; "import"; "switch" ]
-      args
-  then begin
-    print_string auth_help;
-    0
-  end
-  else
-    match args with
-  | [] ->
-      print_string auth_help;
-      0
-  | ("--help" | "-h") :: _ ->
-      print_string auth_help;
-      0
-  | ("--version" | "-v") :: _ -> print_version ()
-  | "list" :: rest -> auth_list_command rest
-  | "login" :: rest -> auth_login_command rest
-  | "logout" :: rest -> auth_account_command ~kind:`Logout rest
-  | "export" :: rest -> auth_export_command rest
-  | "import" :: rest -> auth_import_command rest
-  | "switch" :: rest -> auth_account_command ~kind:`Switch rest
-  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
-      error_exit auth_help
-        (Printf.sprintf "Unrecognized flag: %s in command opencode auth" arg)
-  | arg :: _ ->
-      error_exit auth_help
-        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode auth\"" arg)
+  parent_dispatch ~help:auth_help ~command:"opencode auth"
+    ~subs:
+      [
+        ("list", auth_list_help, auth_list_command);
+        ("login", auth_login_help, auth_login_command);
+        ("logout", auth_logout_help, auth_account_command ~kind:`Logout);
+        ("export", auth_export_help, auth_export_command);
+        ("import", auth_import_help, auth_import_command);
+        ("switch", auth_switch_help, auth_account_command ~kind:`Switch);
+      ]
+    args
 
 let models_command args =
   if has_help args then begin
@@ -3509,8 +4067,7 @@ let models_command args =
     | Ok parsed ->
         if parsed.positionals <> [] then
           error_exit models_help
-            (Printf.sprintf "Unexpected argument: %s"
-               (List.hd parsed.positionals))
+            (unexpected_positionals parsed.positionals)
         else begin
           let ctx = load_context () in
           let available =
@@ -3581,6 +4138,7 @@ let session_list_command args =
         | Error message, _ | _, Error message ->
             error_exit session_list_help message
         | Ok format, Ok max_count ->
+            require_positionals ~help:session_list_help ~max:0 parsed;
             let ctx = load_context () in
             let directory = Sys.getcwd () in
             print_string
@@ -3603,6 +4161,7 @@ let session_delete_command args =
     with
     | Error message -> error_exit session_delete_help message
     | Ok parsed -> (
+        require_positionals ~help:session_delete_help ~max:1 parsed;
         match parsed.positionals with
         | [] ->
             error_exit session_delete_help
@@ -3634,6 +4193,7 @@ let session_export_command args =
     with
     | Error message -> error_exit session_export_help message
     | Ok parsed -> (
+        require_positionals ~help:session_export_help ~max:1 parsed;
         match parsed.positionals with
         | [] ->
             if Unix.isatty Unix.stdin && Unix.isatty Unix.stdout then
@@ -3686,6 +4246,7 @@ let session_import_command args =
     with
     | Error message -> error_exit session_import_help message
     | Ok parsed -> (
+        require_positionals ~help:session_import_help ~max:1 parsed;
         match parsed.positionals with
         | [] ->
             error_exit session_import_help "Missing required argument: file"
@@ -3733,30 +4294,15 @@ let session_import_command args =
                 (match result with Ok _ -> 0 | Error _ -> 1)))
 
 let session_command args =
-  if parent_help_wins [ "list"; "delete"; "export"; "import" ] args then begin
-    print_string session_help;
-    0
-  end
-  else
-    match args with
-  | [] ->
-      print_string session_help;
-      0
-  | ("--help" | "-h") :: _ ->
-      print_string session_help;
-      0
-  | ("--version" | "-v") :: _ -> print_version ()
-  | "list" :: rest -> session_list_command rest
-  | "delete" :: rest -> session_delete_command rest
-  | "export" :: rest -> session_export_command rest
-  | "import" :: rest -> session_import_command rest
-  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
-      error_exit session_help
-        (Printf.sprintf "Unrecognized flag: %s in command opencode session"
-           arg)
-  | arg :: _ ->
-      error_exit session_help
-        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode session\"" arg)
+  parent_dispatch ~help:session_help ~command:"opencode session"
+    ~subs:
+      [
+        ("list", session_list_help, session_list_command);
+        ("delete", session_delete_help, session_delete_command);
+        ("export", session_export_help, session_export_command);
+        ("import", session_import_help, session_import_command);
+      ]
+    args
 
 (* --- acp --- *)
 
@@ -3775,8 +4321,7 @@ let acp_command args =
     | Ok parsed ->
         if parsed.positionals <> [] then
           error_exit acp_help
-            (Printf.sprintf "Unexpected argument: %s"
-               (List.hd parsed.positionals))
+            (unexpected_positionals parsed.positionals)
         else if has_bool parsed "--login" then auth_login_command []
         else begin
           let ctx = load_context () in
@@ -4113,6 +4658,7 @@ let stats_command args =
             match Stats_debug.validate_stats_options options with
             | Error message -> error_exit stats_help message
             | Ok options ->
+                require_positionals ~help:stats_help ~max:0 parsed;
                 let ctx = load_context () in
                 let now_ms = Unix.gettimeofday () *. 1000. in
                 let range = Stats_debug.stats_range ~now_ms options in
@@ -4154,8 +4700,7 @@ let service_simple_command name description action args =
     | Ok parsed ->
         if parsed.positionals <> [] then
           error_exit (service_simple_help description name)
-            (Printf.sprintf "Unexpected argument: %s"
-               (List.hd parsed.positionals))
+            (unexpected_positionals parsed.positionals)
         else action ()
 
 let service_result = function
@@ -4179,6 +4724,7 @@ let service_get_command args =
     with
     | Error message -> error_exit service_get_help message
     | Ok parsed -> (
+        require_positionals ~help:service_get_help ~max:2 parsed;
         let key, name =
           match parsed.positionals with
           | [] -> (None, None)
@@ -4208,6 +4754,7 @@ let service_set_command args =
     with
     | Error message -> error_exit service_set_help message
     | Ok parsed -> (
+        require_positionals ~help:service_set_help ~max:3 parsed;
         match parsed.positionals with
         | [] -> error_exit service_set_help "Missing required argument: key"
         | [ _ ] ->
@@ -4239,6 +4786,7 @@ let service_unset_command args =
     with
     | Error message -> error_exit service_unset_help message
     | Ok parsed -> (
+        require_positionals ~help:service_unset_help ~max:2 parsed;
         match parsed.positionals with
         | [] -> error_exit service_unset_help "Missing required argument: key"
         | key :: rest -> (
@@ -4253,58 +4801,40 @@ let service_unset_command args =
                 1))
 
 let service_command args =
-  if
-    parent_help_wins
-      [ "start"; "restart"; "status"; "stop"; "get"; "set"; "unset" ]
-      args
-  then begin
-    print_string service_help;
-    0
-  end
-  else
-    match args with
-  | [] ->
-      print_string service_help;
-      0
-  | ("--help" | "-h") :: _ ->
-      print_string service_help;
-      0
-  | ("--version" | "-v") :: _ -> print_version ()
-  | "start" :: rest ->
-      service_simple_command "start" "Start the background server"
-        (fun () ->
-          service_result
-            (Service.start ~version ~command:(service_command_line ()) ()))
-        rest
-  | "restart" :: rest ->
-      service_simple_command "restart" "Restart the background server"
-        (fun () ->
-          service_result
-            (Service.restart ~version ~command:(service_command_line ()) ()))
-        rest
-  | "status" :: rest ->
-      service_simple_command "status" "Show background server status"
-        (fun () ->
-          print_endline (Service.status ());
-          0)
-        rest
-  | "stop" :: rest ->
-      service_simple_command "stop" "Stop the background server"
-        (fun () ->
-          Service.stop ();
-          0)
-        rest
-  | "get" :: rest -> service_get_command rest
-  | "set" :: rest -> service_set_command rest
-  | "unset" :: rest -> service_unset_command rest
-  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
-      error_exit service_help
-        (Printf.sprintf "Unrecognized flag: %s in command opencode service"
-           arg)
-  | arg :: _ ->
-      error_exit service_help
-        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode service\""
-           arg)
+  parent_dispatch ~help:service_help ~command:"opencode service"
+    ~subs:
+      [
+        ( "start",
+          service_simple_help "Start the background server" "start",
+          service_simple_command "start" "Start the background server"
+            (fun () ->
+              service_result
+                (Service.start ~version
+                   ~command:(service_command_line ()) ())) );
+        ( "restart",
+          service_simple_help "Restart the background server" "restart",
+          service_simple_command "restart" "Restart the background server"
+            (fun () ->
+              service_result
+                (Service.restart ~version
+                   ~command:(service_command_line ()) ())) );
+        ( "status",
+          service_simple_help "Show background server status" "status",
+          service_simple_command "status" "Show background server status"
+            (fun () ->
+              print_endline (Service.status ());
+              0) );
+        ( "stop",
+          service_simple_help "Stop the background server" "stop",
+          service_simple_command "stop" "Stop the background server"
+            (fun () ->
+              Service.stop ();
+              0) );
+        ("get", service_get_help, service_get_command);
+        ("set", service_set_help, service_set_command);
+        ("unset", service_unset_help, service_unset_command);
+      ]
+    args
 
 (* Serve lifecycle identical to Service.run_serve (registration,
    password, listening line), but the accept loop is
@@ -4616,6 +5146,7 @@ let serve_command args =
             (match Service.validate_serve_options options with
              | Error message -> error_exit serve_help message
              | Ok () ->
+                 require_positionals ~help:serve_help ~max:0 parsed;
                  let ctx = load_context () in
                  let paths = Global_paths.current () in
                  let directory = Sys.getcwd () in
@@ -4670,7 +5201,8 @@ let mcp_list_command args =
         args
     with
     | Error message -> error_exit mcp_list_help message
-    | Ok _ ->
+    | Ok parsed ->
+        require_positionals ~help:mcp_list_help ~max:0 parsed;
         let ctx = load_context () in
         let config = Mcp.of_config ctx.config in
         let servers =
@@ -5139,6 +5671,7 @@ let mcp_auth_command args =
     with
     | Error message -> error_exit mcp_auth_help message
     | Ok parsed -> (
+        require_positionals ~help:mcp_auth_help ~max:1 parsed;
         let name =
           match parsed.positionals with [] -> None | name :: _ -> Some name
         in
@@ -5231,6 +5764,7 @@ let mcp_logout_command args =
     with
     | Error message -> error_exit mcp_logout_help message
     | Ok parsed -> (
+        require_positionals ~help:mcp_logout_help ~max:1 parsed;
         match parsed.positionals with
         | [] -> error_exit mcp_logout_help "Missing required argument: name"
         | name :: _ ->
@@ -5249,29 +5783,15 @@ let mcp_logout_command args =
                 1))
 
 let mcp_command args =
-  if parent_help_wins [ "list"; "add"; "auth"; "logout" ] args then begin
-    print_string mcp_help;
-    0
-  end
-  else
-    match args with
-  | [] ->
-      print_string mcp_help;
-      0
-  | ("--help" | "-h") :: _ ->
-      print_string mcp_help;
-      0
-  | ("--version" | "-v") :: _ -> print_version ()
-  | "list" :: rest -> mcp_list_command rest
-  | "add" :: rest -> mcp_add_command rest
-  | "auth" :: rest -> mcp_auth_command rest
-  | "logout" :: rest -> mcp_logout_command rest
-  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
-      error_exit mcp_help
-        (Printf.sprintf "Unrecognized flag: %s in command opencode mcp" arg)
-  | arg :: _ ->
-      error_exit mcp_help
-        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode mcp\"" arg)
+  parent_dispatch ~help:mcp_help ~command:"opencode mcp"
+    ~subs:
+      [
+        ("list", mcp_list_help, mcp_list_command);
+        ("add", mcp_add_help, mcp_add_command);
+        ("auth", mcp_auth_help, mcp_auth_command);
+        ("logout", mcp_logout_help, mcp_logout_command);
+      ]
+    args
 
 (* --- plugin --- *)
 
@@ -5288,6 +5808,7 @@ let plugin_list_command args =
     with
     | Error message -> error_exit plugin_list_help message
     | Ok parsed ->
+        require_positionals ~help:plugin_list_help ~max:0 parsed;
         let ctx = load_context () in
         let paths = Global_paths.current () in
         let entries, _diagnostics = Plugin.entries_of_config ctx.config in
@@ -5575,6 +6096,7 @@ let plugin_add_command args =
     with
     | Error message -> error_exit plugin_add_help message
     | Ok parsed -> (
+        require_positionals ~help:plugin_add_help ~max:1 parsed;
         match parsed.positionals with
         | [] -> error_exit plugin_add_help "Missing required argument: package"
         | package :: _ -> (
@@ -5634,6 +6156,7 @@ let plugin_remove_command args =
     with
     | Error message -> error_exit plugin_remove_help message
     | Ok parsed -> (
+        require_positionals ~help:plugin_remove_help ~max:1 parsed;
         match parsed.positionals with
         | [] ->
             error_exit plugin_remove_help "Missing required argument: package"
@@ -5756,6 +6279,7 @@ let plugin_check_command args =
     with
     | Error message -> error_exit plugin_check_help message
     | Ok parsed ->
+        require_positionals ~help:plugin_check_help ~max:1 parsed;
         let ctx = load_context () in
         let paths = Global_paths.current () in
         let selected =
@@ -5786,6 +6310,7 @@ let plugin_update_command args =
     with
     | Error message -> error_exit plugin_update_help message
     | Ok parsed ->
+        require_positionals ~help:plugin_update_help ~max:1 parsed;
         let ctx = load_context () in
         let paths = Global_paths.current () in
         let selected =
@@ -5858,34 +6383,16 @@ let plugin_update_command args =
                 0 outdated)
 
 let plugin_command args =
-  if
-    parent_help_wins [ "list"; "add"; "check"; "update"; "remove" ] args
-  then begin
-    print_string plugin_help;
-    0
-  end
-  else
-    match args with
-  | [] ->
-      print_string plugin_help;
-      0
-  | ("--help" | "-h") :: _ ->
-      print_string plugin_help;
-      0
-  | ("--version" | "-v") :: _ -> print_version ()
-  | "list" :: rest -> plugin_list_command rest
-  | "add" :: rest -> plugin_add_command rest
-  | "check" :: rest -> plugin_check_command rest
-  | "update" :: rest -> plugin_update_command rest
-  | "remove" :: rest -> plugin_remove_command rest
-  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
-      error_exit plugin_help
-        (Printf.sprintf "Unrecognized flag: %s in command opencode plugin"
-           arg)
-  | arg :: _ ->
-      error_exit plugin_help
-        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode plugin\""
-           arg)
+  parent_dispatch ~help:plugin_help ~command:"opencode plugin"
+    ~subs:
+      [
+        ("list", plugin_list_help, plugin_list_command);
+        ("add", plugin_add_help, plugin_add_command);
+        ("check", plugin_check_help, plugin_check_command);
+        ("update", plugin_update_help, plugin_update_command);
+        ("remove", plugin_remove_help, plugin_remove_command);
+      ]
+    args
 
 (* --- debug --- *)
 
@@ -5909,19 +6416,21 @@ let debug_paths_command args =
                (fun (key, value) -> Printf.printf "%-10s %s\n" key value)
                (Global_paths.entries paths);
              0
-         | [ name ] -> (
+         | name :: extras -> (
              match Global_paths.get paths name with
              | Some value ->
-                 print_endline value;
-                 0
+                 if extras <> [] then
+                   error_exit debug_paths_help
+                     (unexpected_positionals extras)
+                 else begin
+                   print_endline value;
+                   0
+                 end
              | None ->
                  error_exit debug_paths_help
                    (Printf.sprintf
                       "Invalid value for argument <name>: \"%s\". Expected: \"db\" | \"home\" | \"data\" | \"config\" | \"cache\" | \"state\" | \"tmp\" | \"bin\" | \"log\" | \"repos\""
-                      name))
-         | name :: _ ->
-             error_exit debug_paths_help
-               (Printf.sprintf "Unexpected argument: %s" name))
+                      name)))
 
 let agent_json (agent : Agent.info) =
   Json.Object
@@ -5963,7 +6472,8 @@ let debug_agents_command args =
         ~bool_flags:[] args
     with
     | Error message -> error_exit debug_agents_help message
-    | Ok _ ->
+    | Ok parsed ->
+        require_positionals ~help:debug_agents_help ~max:0 parsed;
         let ctx = load_context () in
         let registry = ctx.agents in
         print_endline
@@ -6021,7 +6531,8 @@ let debug_config_command args =
         ~bool_flags:[] args
     with
     | Error message -> error_exit debug_config_help message
-    | Ok _ ->
+    | Ok parsed ->
+        require_positionals ~help:debug_config_help ~max:0 parsed;
         let ctx = load_context () in
         print_endline
           (Stats_debug.debug_config_output
@@ -6044,6 +6555,7 @@ let debug_heap_dump_command args =
     with
     | Error message -> error_exit debug_heap_dump_help message
     | Ok parsed -> (
+        require_positionals ~help:debug_heap_dump_help ~max:0 parsed;
         match
           (match value_of parsed "--server" with
            | Some url -> Some { Service.url; password = None }
@@ -6113,30 +6625,15 @@ let debug_heap_dump_command args =
                  1))
 
 let debug_command args =
-  if parent_help_wins [ "paths"; "agents"; "config"; "heap-dump" ] args
-  then begin
-    print_string debug_help;
-    0
-  end
-  else
-    match args with
-  | [] ->
-      print_string debug_help;
-      0
-  | ("--help" | "-h") :: _ ->
-      print_string debug_help;
-      0
-  | ("--version" | "-v") :: _ -> print_version ()
-  | "paths" :: rest -> debug_paths_command rest
-  | "agents" :: rest -> debug_agents_command rest
-  | "config" :: rest -> debug_config_command rest
-  | "heap-dump" :: rest -> debug_heap_dump_command rest
-  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
-      error_exit debug_help
-        (Printf.sprintf "Unrecognized flag: %s in command opencode debug" arg)
-  | arg :: _ ->
-      error_exit debug_help
-        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode debug\"" arg)
+  parent_dispatch ~help:debug_help ~command:"opencode debug"
+    ~subs:
+      [
+        ("paths", debug_paths_help, debug_paths_command);
+        ("agents", debug_agents_help, debug_agents_command);
+        ("config", debug_config_help, debug_config_command);
+        ("heap-dump", debug_heap_dump_help, debug_heap_dump_command);
+      ]
+    args
 
 (* --- upgrade / uninstall / api / reload / pair ---
    Real execution aligned with packages/cli/src/commands/handlers/
@@ -6616,6 +7113,7 @@ let upgrade_command args =
                "Invalid value for flag --method: %S. Expected: \"curl\" | \"npm\" | \"pnpm\" | \"bun\" | \"yarn\" | \"vp\" | \"brew\" | \"winget\""
                value)
       | _ ->
+          require_positionals ~help:upgrade_help ~max:1 parsed;
           clack_intro "Upgrade";
           let paths = Global_paths.current () in
           let info = install_info paths in
@@ -6807,6 +7305,7 @@ let uninstall_command args =
   with
   | Error code -> code
   | Ok parsed ->
+      require_positionals ~help:uninstall_help ~max:0 parsed;
       clack_intro "Uninstall OpenCode";
       let paths = Global_paths.current () in
       let info = install_info paths in
@@ -7179,6 +7678,7 @@ let api_command args =
       match parsed.positionals with
       | [] -> error_exit api_help "Missing required argument: operation | method path"
       | _ -> (
+          require_positionals ~help:api_help ~max:2 parsed;
           match resolve_endpoint parsed with
           | Error message ->
               Printf.eprintf "Error: %s\n%!" message;
@@ -7366,6 +7866,7 @@ let reload_command args =
   with
   | Error code -> code
   | Ok parsed -> (
+      require_positionals ~help:reload_help ~max:0 parsed;
       match resolve_endpoint parsed with
       | Error message ->
           Printf.eprintf "Error: %s\n%!" message;
@@ -7396,6 +7897,28 @@ let pair_command args =
   with
   | Error code -> code
   | Ok parsed ->
+      (match value_of parsed "--url" with
+       | Some "" ->
+           raise
+             (Cli_exit
+                (error_exit pair_help
+                   "Missing value for flag --url. Expected an HTTP(S) \
+                    server URL without credentials, query parameters, or \
+                    a fragment"))
+       | Some url -> (
+           match Service.parse_server_url url with
+           | Ok _ -> ()
+           | Error _ ->
+               raise
+                 (Cli_exit
+                    (error_exit pair_help
+                       (Printf.sprintf
+                          "Invalid value for flag --url: %S. Expected an \
+                           HTTP(S) server URL without credentials, query \
+                           parameters, or a fragment"
+                          url))))
+       | None -> ());
+      require_positionals ~help:pair_help ~max:0 parsed;
       let paths = Global_paths.current () in
       let config =
         match Service.read_config paths () with
@@ -7728,6 +8251,12 @@ let machine_parse ~help ~command ~value_flags ~bool_flags ~max_positionals
              | Error _ as error -> error
              | Ok parsed -> (
                  match value_of parsed "--url" with
+                 | Some "" ->
+                     Error
+                       (error_exit help
+                          "Missing value for flag --url. Expected an \
+                           HTTP(S) server URL without credentials, query \
+                           parameters, or a fragment")
                  | Some value -> (
                      match Service.parse_server_url value with
                      | Error _ ->
@@ -7751,13 +8280,12 @@ let machine_parse ~help ~command ~value_flags ~bool_flags ~max_positionals
             | Some name, [] ->
                 Error (error_exit help ("Missing required argument: " ^ name))
             | _ when List.length parsed.positionals > max_positionals ->
-                let extra =
-                  List.nth parsed.positionals max_positionals
-                in
                 Error
                   (error_exit help
-                     (Printf.sprintf "Unexpected positional argument: %s"
-                        (Json.to_string (Json.String extra))))
+                     (unexpected_positionals
+                        (List.filteri
+                           (fun i _ -> i >= max_positionals)
+                           parsed.positionals)))
             | _ -> Ok parsed)
 
 let machine_add_command args =
@@ -7862,31 +8390,15 @@ let machine_update_command args =
           | Ok failed -> if failed then 1 else 0))
 
 let machine_command args =
-  if parent_help_wins [ "add"; "list"; "remove"; "update" ] args then begin
-    print_string machine_help;
-    0
-  end
-  else
-    match args with
-    | [] ->
-        print_string machine_help;
-        0
-    | ("--help" | "-h") :: _ ->
-        print_string machine_help;
-        0
-    | ("--version" | "-v") :: _ -> print_version ()
-    | "add" :: rest -> machine_add_command rest
-    | "list" :: rest -> machine_list_command rest
-    | "remove" :: rest -> machine_remove_command rest
-    | "update" :: rest -> machine_update_command rest
-    | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
-        error_exit machine_help
-          (Printf.sprintf
-             "Unrecognized flag: %s in command opencode machine" arg)
-    | arg :: _ ->
-        error_exit machine_help
-          (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode machine\""
-             arg)
+  parent_dispatch ~help:machine_help ~command:"opencode machine"
+    ~subs:
+      [
+        ("add", machine_add_help, machine_add_command);
+        ("list", machine_list_help, machine_list_command);
+        ("remove", machine_remove_help, machine_remove_command);
+        ("update", machine_update_help, machine_update_command);
+      ]
+    args
 
 (* --- root --- *)
 
@@ -7895,7 +8407,22 @@ let machine_command args =
    valid value. A missing/invalid value reports the invoked
    command's help + ERROR block, exit 1 (verified against the
    original binary). *)
-let completions_help_for = function
+let completions_help_for args =
+  let args =
+    match args with
+    | parent :: rest
+      when List.mem parent
+             [ "auth"; "session"; "service"; "mcp"; "plugin"; "debug";
+               "machine" ] ->
+        let _, _, rest =
+          scan_leading_flags
+            ~value_flags:[ "--server"; "--log-level"; "--completions" ]
+            ~bool_flags:[] rest
+        in
+        parent :: rest
+    | _ -> args
+  in
+  match args with
   | "run" :: _ -> run_help
   | "mini" :: _ -> mini_help
   | "auth" :: "list" :: _ -> auth_list_help
@@ -8051,18 +8578,111 @@ let root_command args =
               ~session_id:(value_of parsed "--session")
               ~continue_:
                 (has_bool parsed "--continue" || has_bool parsed "-c")
-        | arg :: _ ->
+        | [ arg ] ->
             error_exit root_help
-              (Printf.sprintf "No directory or command named \"%s\"" arg))
+              (Printf.sprintf "No directory or command named \"%s\"" arg)
+        | _ :: extras ->
+            error_exit root_help (unexpected_positionals extras))
+
+let known_commands =
+  [ "run"; "mini"; "auth"; "models"; "session"; "debug"; "acp"; "stats";
+    "service"; "serve"; "mcp"; "plugin"; "upgrade"; "update"; "uninstall";
+    "api"; "reload"; "machine"; "pair" ]
+
+(* Help/version precedence and global missing-value slots,
+   verified against the original binary: invalid/duplicate help
+   beats version, valid help beats invalid version and unknown
+   flags, valid version beats unknown flags/extra positionals,
+   but a bare --log-level/--completions (and --server inside a
+   subcommand) followed by a help/version token reports the
+   missing value instead. Flags before a known command are
+   hoisted into it (--log-level info run, --prompt x run). *)
+let dispatch_with_precheck dispatch args =
+  let leading, unknowns, rest =
+    scan_leading_flags
+      ~value_flags:
+        [ "--server"; "--log-level"; "--completions"; "--session"; "-s";
+          "--prompt"; "-p" ]
+      ~bool_flags:[ "--auto"; "--continue"; "-c" ] args
+  in
+  let hoisted, effective =
+    match rest with
+    | command :: command_rest when List.mem command known_commands ->
+        (true, command :: (leading @ command_rest))
+    | _ -> (false, args)
+  in
+  let help = completions_help_for effective in
+  let in_subcommand =
+    hoisted
+    || (match args with
+       | command :: _ -> List.mem command known_commands
+       | [] -> false)
+  in
+  let is_help_version_token arg =
+    help_version_token `Help arg <> `No
+    || help_version_token `Version arg <> `No
+  in
+  let rec missing_slot = function
+    | [] | "--" :: _ -> None
+    | flag :: next :: _
+      when List.mem flag [ "--log-level"; "--completions" ]
+           && is_help_version_token next ->
+        Some flag
+    | "--server" :: next :: _
+      when in_subcommand && is_help_version_token next ->
+        Some "--server"
+    | _ :: rest -> missing_slot rest
+  in
+  let help_valid, help_invalid = scan_help_version `Help args in
+  let version_valid, version_invalid = scan_help_version `Version args in
+  let duplicate flag count =
+    Printf.sprintf
+      "Invalid value for flag %s: \"%d occurrences\". Expected: at most 1 \
+       value"
+      flag count
+  in
+  match missing_slot args with
+  | Some flag ->
+      error_exit help
+        (if flag = "--completions" then Completions.missing_message
+         else missing_value_message ~command:"opencode" flag)
+  | None ->
+      if help_valid + List.length help_invalid > 1 then
+        error_exit help
+          (duplicate "--help" (help_valid + List.length help_invalid))
+      else if help_invalid <> [] then
+        error_exit help (format_errors help_invalid)
+      else if
+        help_valid = 0
+        && version_valid + List.length version_invalid > 1
+      then
+        error_exit help
+          (duplicate "--version"
+             (version_valid + List.length version_invalid))
+      else if help_valid = 0 && version_invalid <> [] then
+        error_exit help (format_errors version_invalid)
+      else
+        match completions_command effective with
+        | Some code -> code
+        | None ->
+            if help_valid = 0 && version_valid = 1 then print_version ()
+            else if hoisted && unknowns <> [] && help_valid = 0 then
+              error_exit help
+                (format_errors
+                   (List.map
+                      (unrecognized_flag ~command:"opencode"
+                         ~candidates:
+                           [ "--auto"; "--continue"; "-c"; "--session";
+                             "-s"; "--prompt"; "-p" ])
+                      unknowns))
+            else dispatch effective
 
 let rec run argv =
   match Array.to_list argv with
   | [] -> 1
-  | [ _ ] -> root_command []
+  | [ _ ] -> (try root_command [] with Cli_exit code -> code)
   | _ :: args -> (
-      match completions_command args with
-      | Some code -> code
-      | None -> dispatch args)
+      try dispatch_with_precheck dispatch args with Cli_exit code -> code)
 
 and dispatch = function
   | "run" :: rest -> run_command rest

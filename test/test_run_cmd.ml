@@ -119,14 +119,14 @@ let () =
   assert (parse_ok [ "--yolo"; "hi" ]).auto;
   assert (parse_ok [ "--dangerously-skip-permissions"; "hi" ]).auto;
   (* short inline values and -- terminator *)
-  let options = parse_ok [ "-sses_2"; "-mopenai/gpt-5"; "--"; "-not-a-flag" ] in
+  let options = parse_ok [ "-s=ses_2"; "-m=openai/gpt-5"; "--"; "-not-a-flag" ] in
   assert (options.session = Some "ses_2");
   assert (options.message = [ "-not-a-flag" ]);
   (match Run_cmd.parse [ "--format"; "yaml"; "hi" ] with
-   | Error message -> assert (contains "default, json" message)
+   | Error message -> assert (contains "\"default\" | \"json\"" message)
    | Ok _ -> failwith "invalid format accepted");
   (match Run_cmd.parse [ "--nope"; "hi" ] with
-   | Error message -> assert (message = "Unknown flag: --nope")
+   | Error message -> assert (message = "\n  Unrecognized flag: --nope in command opencode run")
    | Ok _ -> failwith "unknown flag accepted");
   (* --- validation wording and order (run.ts) --- *)
   (match Run_cmd.validate (parse_ok [ "--fork"; "hi" ]) with

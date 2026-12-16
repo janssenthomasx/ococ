@@ -4,14 +4,8 @@
 # unknown flags/commands, --completions, and argument-validation
 # errors that exit before any action. Never starts TUI or logs in.
 #
-# Known diffs found by probing (2026-12-17, not yet cases; most live
-# in lib/cli.ml argument parsing): missing-value errors lack the
-# ". Expected: <type>" suffix; unknown-flag errors lack "Did you
-# mean" suggestions; unexpected-positional errors differ in wording
-# and several commands accept (or hang on) extra positionals the
-# original rejects; "help <cmd>" and combined short flags (-hv) and
-# --help=true/--version=true are rejected; handler errors lack the
-# original's stack traces.
+# Known remaining diff: handler errors lack the original's stack
+# traces (not covered by cases here).
 #
 # Usage: sh conformance/run.sh [ours-binary] [original-binary]
 # Defaults: ./_build/default/bin/main.exe and ~/.opencode/bin/opencode
@@ -231,6 +225,236 @@ run_case_env debug-paths-config-dir-relative \
   "OPENCODE_CONFIG_DIR=relative/cfg" debug paths config
 run_case_env root-help-no-color "OPENCODE_DISABLE_COLOR=1" --help
 run_case_env root-unknown-flag-no-color "NO_COLOR=1" --badflag
+
+# Missing values: canonical name + ". Expected: <type>" suffix
+run_case run-model-missing run --model
+run_case run-model-missing-short run -m
+run_case run-session-missing-short run -s
+run_case run-format-missing run --format
+run_case serve-port-missing serve --port
+run_case pair-url-missing pair --url
+run_case auth-login-method-missing auth login --method
+run_case root-log-level-missing --log-level
+run_case root-server-missing --server
+run_case auth-list-format-missing auth list --format
+run_case session-list-format-missing session list --format
+run_case session-list-max-count-missing session list --max-count
+run_case session-list-max-count-missing-short session list -n
+run_case stats-days-missing stats --days
+run_case machine-add-url-missing machine add --url
+run_case upgrade-method-missing upgrade --method
+run_case mcp-add-header-missing mcp add --header
+run_case mcp-add-env-missing mcp add --env
+run_case api-param-missing api --param
+run_case api-data-missing api --data
+run_case api-header-missing-short api -H
+run_case mini-replay-limit-missing mini --replay-limit
+run_case debug-heap-dump-directory-missing debug heap-dump --directory
+run_case machine-update-to-missing machine update --to
+run_case root-session-missing-short -s
+run_case root-prompt-missing-short -p
+
+# Empty inline values
+run_case auth-list-format-empty auth list --format=
+run_case stats-days-empty stats --days=
+run_case serve-port-empty serve --port=
+run_case upgrade-method-empty upgrade --method=
+run_case run-thinking-empty run --thinking= hi
+run_case root-help-empty --help=
+run_case pair-url-empty pair --url=
+run_case machine-add-url-empty machine add --url= name
+run_case run-server-empty run --server= hi
+
+# Bool values
+run_case run-thinking-bogus run --thinking=bogus hi
+run_case root-auto-bogus --auto=bogus
+run_case root-help-bogus --help=bogus
+run_case root-version-bogus --version=bogus
+run_case root-version-short-bogus -v=bogus
+run_case stats-no-all-value stats --no-all=false
+run_case run-no-thinking-value run --no-thinking=false hi
+
+# Help/version forms and precedence
+run_case root-hv -hv
+run_case root-vh -vh
+run_case root-help-true --help=true
+run_case root-version-true --version=true
+run_case root-help-false --help=false
+run_case root-version-false --version=false
+run_case root-help-short-true -h=true
+run_case run-hv run -hv
+run_case run-help-true run --help=true
+run_case auth-help-true auth --help=true
+run_case auth-hv auth -hv
+run_case root-h-alias --h
+run_case root-v-alias --v
+run_case run-h-alias run --h
+run_case run-v-alias run --v
+run_case root-dashdash-help -- --help
+run_case root-help-duplicate --help --help
+run_case root-help-duplicate-bogus --help --help=bogus
+run_case root-version-duplicate --version --version=bogus
+run_case root-help-bogus-version --help=bogus --version
+run_case root-version-bogus-help --version=bogus --help
+run_case root-badflag-help --badflag --help
+run_case run-badflag-help run --badflag --help
+run_case run-model-help run --model --help
+run_case root-version-badflag --version --badflag
+
+# Global missing-value slots beat help/version
+run_case root-log-level-help-slot --log-level --help
+run_case root-log-level-version-slot --log-level --version
+run_case root-completions-help-slot --completions --help
+run_case run-server-help-slot run --server --help
+run_case run-log-level-help-slot run --log-level --help
+run_case auth-list-server-help-slot auth list --server --help
+run_case auth-list-log-level-version-slot auth list --log-level --version
+
+# Did you mean suggestions
+run_case run-modl run --modl x
+run_case run-sessio run --sessio x
+run_case run-continu run --continu
+run_case run-mod run --mod
+run_case run-mo run --mo
+run_case run-ses run --ses
+run_case run-sess run --sess
+run_case auth-list-formt auth list --formt json
+run_case auth-list-form auth list --form json
+run_case auth-list-for auth list --for json
+run_case auth-login-answers auth login --answers
+run_case root-continu --continu
+run_case root-autoo --autoo
+run_case root-short-unknown -V
+run_case run-short-unknown-p run -p
+run_case run-short-unknown-x run -x
+run_case mini-short-unknown mini -x
+run_case session-list-short-unknown session list -x
+run_case uninstall-short-unknown uninstall -x
+run_case api-short-unknown api -x
+run_case upgrade-short-unknown upgrade -x
+run_case pair-short-unknown pair -x
+run_case auth-short-unknown auth -x
+
+# Unknown subcommand suggestions
+run_case auth-lst auth lst
+run_case auth-logn auth logn
+run_case session-lst session lst
+run_case mcp-lst mcp lst
+run_case plugin-lst plugin lst
+run_case service-stats service stats
+run_case machine-lst machine lst
+run_case debug-path debug path
+
+# Unexpected positionals
+run_case root-help-run help run
+run_case root-help-auth-login help auth login
+run_case root-extra-extra extra1 extra2
+run_case root-extra-extra-extra extra1 extra2 extra3
+run_case root-dashdash-extra-extra -- extra1 extra2
+run_case pair-extra pair extra
+run_case pair-extra-extra pair extra1 extra2
+run_case auth-list-extra auth list extra
+run_case auth-list-extra-extra auth list a b
+run_case reload-extra reload extra
+run_case stats-extra stats extra
+run_case mcp-list-extra mcp list extra
+run_case plugin-list-extra plugin list extra
+run_case session-list-extra session list extra
+run_case debug-agents-extra debug agents extra
+run_case debug-config-extra debug config extra
+run_case uninstall-extra uninstall extra
+run_case models-extra models extra
+run_case mini-extra mini extra
+run_case acp-extra acp extra
+run_case serve-extra serve extra
+run_case machine-add-extra machine add name extra
+run_case machine-list-extra machine list a b
+run_case service-get-extra service get a b c
+run_case service-set-extra service set a b c d
+run_case service-unset-extra service unset a b c
+run_case upgrade-extra upgrade a b
+run_case api-extra api GET /x extra
+run_case debug-paths-home-extra debug paths home extra1 extra2
+run_case debug-paths-bogus-extra debug paths bogus extra
+run_case session-delete-extra session delete a b
+run_case session-export-extra session export a b
+run_case session-import-extra session import a b
+run_case mcp-auth-extra mcp auth a b
+run_case mcp-logout-extra mcp logout a b
+run_case plugin-add-extra plugin add a b
+run_case plugin-remove-extra plugin remove a b
+run_case plugin-check-extra plugin check a b
+run_case plugin-update-extra plugin update a b
+run_case auth-login-extra auth login a b
+run_case auth-logout-extra auth logout a b c
+
+# Short clusters and --<short> aliases
+run_case run-cluster-cx run -cx hi
+run_case run-cluster-xc run -xc
+run_case session-list-n5 session list -n5
+run_case mini-cluster-cfoo mini -cfoo
+run_case root-cluster-cfoo -cfoo
+run_case run-m-alias run --m
+run_case run-s-alias run --s
+run_case run-f-alias run --f
+run_case root-s-alias --s
+run_case root-p-alias --p
+run_case session-list-n-alias session list --n
+run_case upgrade-m-alias upgrade --m
+run_case api-d-alias api --d
+run_case api-H-alias api --H
+run_case pair-y-alias-extra pair --y extra
+run_case uninstall-f-alias-extra uninstall --f extra
+run_case mini-p-alias mini --p
+run_case auth-cluster-xy auth -xy
+run_case auth-badflags auth --badflag --alsobad
+run_case auth-badflag-list auth --badflag list
+
+# Duplicate flags
+run_case stats-days-duplicate stats --days 1 --days 2
+run_case auth-list-format-duplicate auth list --format json --format default
+run_case session-list-max-count-duplicate session list --max-count 1 --max-count 2
+run_case serve-port-duplicate serve --port 1 --port 2
+run_case root-log-level-duplicate --log-level info --log-level debug
+run_case run-model-duplicate run --model a --model b hi
+run_case api-data-duplicate api --data a --data b GET /x
+run_case machine-update-to-duplicate machine update --to a --to b
+run_case pair-url-duplicate pair --url a --url b
+run_case auth-login-method-duplicate auth login --method a --method b
+run_case stats-all-duplicate stats --all --all
+run_case stats-all-no-all stats --all --no-all
+run_case run-continue-duplicate-alias run -c --continue --format bogus hi
+run_case mini-replay-duplicate mini --replay --no-replay extra
+
+# Value flags do not consume flag-like tokens; multiple errors
+run_case auth-list-format-badflag auth list --format --badflag
+run_case serve-port-badflag serve --port --badflag
+run_case root-log-level-badflag --log-level --badflag
+run_case pair-url-remote pair --url --remote
+run_case auth-login-method-answer auth login --method --answer x
+run_case session-list-max-count-format session list --max-count --format json
+run_case stats-days-all stats --days --all
+run_case root-badflags --badflag --alsobad
+run_case run-badflags run --badflag --alsobad
+
+# Validation beats extra positional
+run_case stats-year-extra stats --year 1000 extra
+run_case serve-port-big-extra serve --port 99999 extra
+run_case auth-list-format-bogus-extra auth list --format bogus extra
+run_case upgrade-method-bogus-extra upgrade --method bogus extra
+run_case pair-url-bad-extra pair --url notaurl extra
+run_case run-log-level-bogus run --log-level bogus hi
+
+# Global/root flags before command or subcommand
+run_case root-log-level-run-help --log-level info run --help
+run_case root-standalone-run-help --standalone run --help
+run_case root-server-auth-lst --server x auth lst
+run_case root-prompt-run-badflag --prompt x run --badflag
+run_case root-badflag-run --badflag run
+run_case auth-log-level-list-extra auth --log-level info list extra
+run_case auth-server-list-extra auth --server list extra
+run_case auth-help-list auth --help list
+
 
 echo "----"
 echo "pass=$pass fail=$fail"

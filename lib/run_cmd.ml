@@ -69,142 +69,379 @@ let split_eq arg =
         Some (String.sub arg (i + 1) (String.length arg - i - 1)) )
   | _ -> (arg, None)
 
+let bool_expected =
+  "\"true\" | \"yes\" | \"on\" | \"1\" | \"y\" | \"false\" | \"no\" | \"off\" | \
+   \"0\" | \"n\""
+
+let bool_of_string_opt = function
+  | "true" | "yes" | "on" | "1" | "y" -> Some true
+  | "false" | "no" | "off" | "0" | "n" -> Some false
+  | _ -> None
+
+let flag_like token =
+  String.length token > 1 && token.[0] = '-'
+  && (token.[1] = '-' || (token.[1] >= 'a' && token.[1] <= 'z')
+     || (token.[1] >= 'A' && token.[1] <= 'Z'))
+
+(* Did-you-mean candidates in run spec order; global flags and
+   help/version excluded (verified against the original binary). *)
+let run_candidates =
+  [ "--continue"; "-c"; "--session"; "-s"; "--fork"; "--worktree"; "-w";
+    "--model"; "-m"; "--agent"; "--format"; "--file"; "-f"; "--title";
+    "--archived"; "--thinking"; "--auto" ]
+
+let levenshtein a b =
+  let la = String.length a and lb = String.length b in
+  let prev = Array.init (lb + 1) (fun j -> j) in
+  for i = 1 to la do
+    let cur = Array.make (lb + 1) i in
+    for j = 1 to lb do
+      let cost = if a.[i - 1] = b.[j - 1] then 0 else 1 in
+      cur.(j) <-
+        min (min (prev.(j) + 1) (cur.(j - 1) + 1)) (prev.(j - 1) + cost)
+    done;
+    Array.blit cur 0 prev 0 (lb + 1)
+  done;
+  prev.(lb)
+
+let strip_dashes name =
+  let rec go i =
+    if i < String.length name && name.[i] = '-' then go (i + 1) else i
+  in
+  let i = go 0 in
+  String.sub name i (String.length name - i)
+
+let unrecognized name =
+  let target = strip_dashes name in
+  let scored =
+    List.map
+      (fun candidate -> (candidate, levenshtein target (strip_dashes candidate)))
+      run_candidates
+  in
+  let best = List.fold_left (fun acc (_, d) -> min acc d) max_int scored in
+  let found =
+    if best > 2 then []
+    else
+      List.filter_map
+        (fun (candidate, d) -> if d = best then Some candidate else None)
+        scored
+  in
+  Printf.sprintf "Unrecognized flag: %s in command opencode run%s" name
+    (match found with
+     | [] -> ""
+     | _ ->
+         "
+
+  Did you mean this?
+"
+         ^ String.concat "
+" (List.map (fun c -> "    " ^ c) found))
+
+let format_errors = function
+  | [ error ] -> "
+  " ^ error
+  | errors -> "S
+  " ^ String.concat "
+  " errors
+
 let parse args =
   let opts = ref default_options in
   let message = ref [] in
-  let error = ref None in
+  let errors = ref [] in
+  let validation = ref [] in
+  let counts = ref [] in
   let set f = opts := f !opts in
-  let bool_value name = function
-    | None -> Ok true
-    | Some "true" -> Ok true
-    | Some "false" -> Ok false
-    | Some _ -> Error ("Invalid boolean value for " ^ name)
+  let count canonical =
+    let n =
+      match List.assoc_opt canonical !counts with
+      | Some n -> n + 1
+      | None -> 1
+    in
+    counts := (canonical, n) :: List.remove_assoc canonical !counts;
+    if n = 2 && canonical <> "--file" then
+      validation :=
+        !validation
+        @ [
+            Printf.sprintf
+              "Invalid value for flag %s: \"2 occurrences\". Expected: at \
+               most 1 value"
+              canonical;
+          ]
+  in
+  let expected_of = function
+    | "--format" -> "default | json"
+    | "--log-level" ->
+        "all | trace | debug | info | warn | warning | error | fatal | none"
+    | "--completions" -> "bash | zsh | fish | powershell | sh | pwsh"
+    | _ -> "string"
+  in
+  let missing canonical =
+    errors :=
+      !errors
+      @ [
+          Printf.sprintf "Missing value for flag %s. Expected: %s" canonical
+            (expected_of canonical);
+        ]
+  in
+  let apply_bool canonical value =
+    match canonical with
+    | "--continue" -> set (fun o -> { o with continue_ = value })
+    | "--fork" -> set (fun o -> { o with fork = value })
+    | "--archived" -> set (fun o -> { o with archived = value })
+    | "--thinking" -> set (fun o -> { o with thinking = value })
+    | "--auto" -> set (fun o -> { o with auto = value })
+    | "--standalone" -> set (fun o -> { o with standalone = value })
+    | _ -> ()
+  in
+  let bool_flag canonical negated inline rest loop =
+    count canonical;
+    (match inline with
+     | None -> apply_bool canonical (not negated)
+     | Some value when negated ->
+         errors :=
+           !errors
+           @ [
+               Printf.sprintf
+                 "Invalid value for flag %s: %S. Expected: omit the value \
+                  and use --no-%s=%s by itself to set %s to false"
+                 canonical value
+                 (String.sub canonical 2 (String.length canonical - 2))
+                 value canonical;
+             ]
+     | Some "" ->
+         errors :=
+           !errors
+           @ [
+               Printf.sprintf "Missing value for flag %s. Expected %s"
+                 canonical bool_expected;
+             ]
+     | Some value -> (
+         match bool_of_string_opt value with
+         | Some parsed -> apply_bool canonical parsed
+         | None ->
+             validation :=
+               !validation
+               @ [
+                   Printf.sprintf
+                     "Invalid value for flag %s: %S. Expected %s" canonical
+                     value bool_expected;
+                 ]));
+    loop rest
+  in
+  let apply_value canonical value =
+    match canonical with
+    | "--session" -> set (fun o -> { o with session = Some value })
+    | "--model" -> set (fun o -> { o with model = Some value })
+    | "--agent" -> set (fun o -> { o with agent = Some value })
+    | "--title" -> set (fun o -> { o with title = Some value })
+    | "--server" -> set (fun o -> { o with server = Some value })
+    | "--format" -> (
+        match value with
+        | "default" -> set (fun o -> { o with format = Default })
+        | "json" -> set (fun o -> { o with format = Json })
+        | _ ->
+            validation :=
+              !validation
+              @ [
+                  Printf.sprintf
+                    "Invalid value for flag --format: %S. Expected: \
+                     \"default\" | \"json\""
+                    value;
+                ])
+    | "--log-level" ->
+        if
+          not
+            (List.mem value
+               [ "all"; "trace"; "debug"; "info"; "warn"; "warning";
+                 "error"; "fatal"; "none" ])
+        then
+          validation :=
+            !validation
+            @ [
+                Printf.sprintf
+                  "Invalid value for flag --log-level: %S. Expected: \
+                   \"all\" | \"trace\" | \"debug\" | \"info\" | \"warn\" | \
+                   \"warning\" | \"error\" | \"fatal\" | \"none\""
+                  value;
+              ]
+    | "--completions" ->
+        if
+          not
+            (List.mem value
+               [ "bash"; "zsh"; "fish"; "powershell"; "sh"; "pwsh" ])
+        then
+          validation :=
+            !validation
+            @ [
+                Printf.sprintf
+                  "Invalid value for flag --completions: %S. Expected: \
+                   \"bash\" | \"zsh\" | \"fish\" | \"powershell\" | \"sh\" | \
+                   \"pwsh\""
+                  value;
+              ]
+    | "--file" ->
+        if List.length !opts.files >= 100 then
+          validation :=
+            !validation @ [ "--file can be specified at most 100 times" ]
+        else set (fun o -> { o with files = o.files @ [ value ] })
+    | _ -> ()
+  in
+  let value_flag canonical inline rest loop =
+    count canonical;
+    match inline with
+    | Some "" when canonical = "--format" || canonical = "--log-level"
+                   || canonical = "--completions" ->
+        errors :=
+          !errors
+          @ [
+              Printf.sprintf "Missing value for flag %s. Expected: %s"
+                canonical
+                (String.concat " | "
+                   (List.map
+                      (fun choice ->
+                        Printf.sprintf "%S" (String.trim choice))
+                      (String.split_on_char '|' (expected_of canonical))));
+            ];
+        loop rest
+    | Some "" when canonical = "--server" ->
+        errors :=
+          !errors
+          @ [
+              "Missing value for flag --server. Expected an http(s) server \
+               URL or a host such as example.com";
+            ];
+        loop rest
+    | Some value ->
+        apply_value canonical value;
+        loop rest
+    | None -> (
+        match rest with
+        | value :: rest' when not (flag_like value) ->
+            apply_value canonical value;
+            loop rest'
+        | _ ->
+            missing canonical;
+            loop rest)
+  in
+  let worktree_flag inline rest loop =
+    count "--worktree";
+    set (fun o ->
+        {
+          o with
+          worktree =
+            Some
+              (match inline with
+               | Some name when name <> "" -> Named name
+               | _ -> Unnamed);
+        });
+    loop rest
+  in
+  let bool_canonical = function
+    | "--continue" | "-c" | "--c" -> Some "--continue"
+    | "--fork" -> Some "--fork"
+    | "--archived" -> Some "--archived"
+    | "--thinking" -> Some "--thinking"
+    | "--auto" | "--yolo" | "--dangerously-skip-permissions" ->
+        Some "--auto"
+    | "--standalone" -> Some "--standalone"
+    | "--print-logs" -> Some "--print-logs"
+    | "--wizard" -> Some "--wizard"
+    | _ -> None
+  in
+  let value_canonical = function
+    | "--session" | "-s" | "--s" -> Some "--session"
+    | "--model" | "-m" | "--m" -> Some "--model"
+    | "--agent" -> Some "--agent"
+    | "--title" -> Some "--title"
+    | "--server" -> Some "--server"
+    | "--log-level" -> Some "--log-level"
+    | "--completions" -> Some "--completions"
+    | "--format" -> Some "--format"
+    | "--file" | "-f" | "--f" -> Some "--file"
+    | _ -> None
   in
   let rec loop = function
     | [] -> ()
     | "--" :: rest -> message := !message @ rest
     | arg :: rest -> (
         let name, inline = split_eq arg in
-        let value_flag apply rest =
-          match inline with
-          | Some value ->
-              apply value;
-              loop rest
-          | None -> (
-              match rest with
-              | value :: rest' ->
-                  apply value;
-                  loop rest'
-              | [] -> error := Some ("Missing value for " ^ name))
-        in
-        let bool_flag apply rest =
-          match bool_value name inline with
-          | Ok value ->
-              apply value;
-              loop rest
-          | Error message -> error := Some message
-        in
-        match name with
-        | "--continue" | "-c" ->
-            bool_flag (fun v -> set (fun o -> { o with continue_ = v })) rest
-        | "--fork" -> bool_flag (fun v -> set (fun o -> { o with fork = v })) rest
-        | "--archived" ->
-            bool_flag (fun v -> set (fun o -> { o with archived = v })) rest
-        | "--thinking" ->
-            bool_flag (fun v -> set (fun o -> { o with thinking = v })) rest
-        | "--auto" | "--yolo" | "--dangerously-skip-permissions" ->
-            (* PermissionParams: hidden aliases feed the same auto
-               approval as --auto. *)
-            bool_flag (fun v -> set (fun o -> { o with auto = o.auto || v })) rest
-        | "--standalone" ->
-            bool_flag (fun v -> set (fun o -> { o with standalone = v })) rest
-        | "--print-logs" | "--wizard" ->
-            bool_flag (fun _ -> ()) rest
-        | "--session" | "-s" ->
-            value_flag (fun v -> set (fun o -> { o with session = Some v })) rest
-        | "--model" | "-m" ->
-            value_flag (fun v -> set (fun o -> { o with model = Some v })) rest
-        | "--agent" ->
-            value_flag (fun v -> set (fun o -> { o with agent = Some v })) rest
-        | "--title" ->
-            value_flag (fun v -> set (fun o -> { o with title = Some v })) rest
-        | "--server" ->
-            value_flag (fun v -> set (fun o -> { o with server = Some v })) rest
-        | "--log-level" | "--completions" -> value_flag (fun _ -> ()) rest
-        | "--format" ->
-            value_flag
-              (fun v ->
-                match v with
-                | "default" -> set (fun o -> { o with format = Default })
-                | "json" -> set (fun o -> { o with format = Json })
-                | _ ->
-                    error :=
-                      Some
-                        (Printf.sprintf
-                           "Invalid format: %s (choices: default, json)" v))
-              rest
-        | "--file" | "-f" ->
-            value_flag
-              (fun v ->
-                if List.length !opts.files >= 100 then
-                  error := Some "--file can be specified at most 100 times"
-                else set (fun o -> { o with files = o.files @ [ v ] }))
-              rest
-        | "--worktree" | "-w" ->
-            (* CliFlag.optionalValue: bare flag is [true] (unnamed),
-               [=name] names it; an empty value is also unnamed
-               (value || true). The next argument is never consumed. *)
-            set (fun o ->
-                {
-                  o with
-                  worktree =
-                    Some
-                      (match inline with
-                       | Some name when name <> "" -> Named name
-                       | _ -> Unnamed);
-                });
-            loop rest
-        | _ when String.length arg > 1 && arg.[0] = '-' && arg <> "-" ->
-            (* Short value flags may carry the value inline: -s<id>. *)
-            if
-              String.length arg > 2 && arg.[1] <> '-'
-              && List.mem arg.[1] [ 's'; 'm'; 'f' ]
-            then begin
-              let value = String.sub arg 2 (String.length arg - 2) in
-              let value =
-                if starts_with "=" value then
-                  String.sub value 1 (String.length value - 1)
-                else value
-              in
-              (match arg.[1] with
-               | 's' -> set (fun o -> { o with session = Some value })
-               | 'm' -> set (fun o -> { o with model = Some value })
-               | _ ->
-                   if List.length !opts.files >= 100 then
-                     error := Some "--file can be specified at most 100 times"
-                   else set (fun o -> { o with files = o.files @ [ value ] }));
-              loop rest
-            end
-            else if
-              String.length arg > 2 && arg.[1] = 'w' && arg.[2] = '='
-            then begin
-              let name = String.sub arg 3 (String.length arg - 3) in
-              set (fun o ->
-                  {
-                    o with
-                    worktree = Some (if name = "" then Unnamed else Named name);
-                  });
-              loop rest
-            end
-            else error := Some ("Unknown flag: " ^ name)
-        | _ ->
-            message := !message @ [ arg ];
-            loop rest)
+        if String.length name >= 2 && name.[0] = '-' && name.[1] = '-' then
+          match (bool_canonical name, value_canonical name) with
+          | Some canonical, _ -> bool_flag canonical false inline rest loop
+          | _, Some canonical -> value_flag canonical inline rest loop
+          | None, None ->
+              if name = "--worktree" || name = "--w" then
+                worktree_flag inline rest loop
+              else if
+                String.length name > 5
+                && String.sub name 0 5 = "--no-"
+                && bool_canonical
+                     ("--" ^ String.sub name 5 (String.length name - 5))
+                   <> None
+              then
+                let canonical =
+                  Option.get
+                    (bool_canonical
+                       ("--" ^ String.sub name 5 (String.length name - 5)))
+                in
+                bool_flag canonical true inline rest loop
+              else begin
+                errors := !errors @ [ unrecognized name ];
+                loop rest
+              end
+        else if String.length name > 1 && name.[0] = '-' then
+          let chars =
+            List.init (String.length name - 1) (fun i -> name.[i + 1])
+          in
+          let rec cluster = function
+            | [] -> loop rest
+            | [ last ] -> (
+                let short = "-" ^ String.make 1 last in
+                match (bool_canonical short, value_canonical short) with
+                | Some canonical, _ ->
+                    bool_flag canonical false inline rest loop
+                | _, Some canonical -> value_flag canonical inline rest loop
+                | None, None ->
+                    if last = 'w' then worktree_flag inline rest loop
+                    else if last = 'h' || last = 'v' then loop rest
+                    else begin
+                      errors := !errors @ [ unrecognized short ];
+                      loop rest
+                    end)
+            | char :: more -> (
+                let short = "-" ^ String.make 1 char in
+                match (bool_canonical short, value_canonical short) with
+                | Some canonical, _ ->
+                    count canonical;
+                    apply_bool canonical true;
+                    cluster more
+                | _, Some canonical ->
+                    count canonical;
+                    missing canonical;
+                    cluster more
+                | None, None ->
+                    if char = 'w' then begin
+                      count "--worktree";
+                      set (fun o -> { o with worktree = Some Unnamed });
+                      cluster more
+                    end
+                    else if char = 'h' || char = 'v' then cluster more
+                    else begin
+                      errors := !errors @ [ unrecognized short ];
+                      cluster more
+                    end)
+          in
+          cluster chars
+        else begin
+          message := !message @ [ arg ];
+          loop rest
+        end)
   in
   loop args;
-  match !error with
-  | Some message -> Error message
-  | None -> Ok { !opts with message = !message }
+  match (!errors, !validation) with
+  | [], [] -> Ok { !opts with message = !message }
+  | [], validation :: _ -> Error (format_errors [ validation ])
+  | errors, _ -> Error (format_errors errors)
 
 (* run.ts validation order: fork, then worktree combination, then
    the merged message must be non-blank. *)
