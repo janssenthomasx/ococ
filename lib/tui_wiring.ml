@@ -1,0 +1,387 @@
+(* Root TUI wiring: the terminal loop and real-data feeding that
+   switch the root command from the Tui_live shell to the Tui_app
+   integrated state machine (sidebar/input/dialog/themes/live),
+   interface 1:1 opencode. Tui_app stays pure; this module owns
+   the notty terminal, snapshot builders from the real catalog /
+   agent registry / session store / filesystem, and the effects
+   Tui_app returns as actions (submit drive, shell command,
+   session activation, model/agent/theme selection, editor).
+
+   The cli root command keeps its context loading (config, store,
+   catalog, credentials, runner transport) and hands the pieces
+   here: [data_of] builds the snapshots, [run] is a drop-in for
+   Tui_live.run with the same transport shape. *)
+
+(* --- snapshot data fed to Tui_app --- *)
+
+type data = {
+  models : Tui_dialog.model_entry list;
+  agents : (string * string option) list;
+  sessions : Tui_dialog.session_entry list;
+  candidates : Tui_input.candidates;
+  commands : Tui_dialog.command list;
+  themes : Tui_themes.registry;
+  theme_name : string;
+  theme_mode : Tui_theme.mode;
+}
+
+let empty_data =
+  {
+    models = [];
+    agents = [];
+    sessions = [];
+    candidates = Tui_input.no_candidates;
+    commands = Tui_dialog.default_commands;
+    themes = Tui_themes.empty_registry;
+    theme_name = "opencode";
+    theme_mode = Tui_theme.Dark;
+  }
+
+(* dialog-model.tsx entries from the usable catalog: enabled chat
+   models, free = every cost tier input 0 (the opencode free
+   models when signed out). Provider name is the category. *)
+let models_of_catalog (catalog : Models_catalog.catalog) =
+  List.concat_map
+    (fun (snapshot : Models_catalog.snapshot) ->
+      snapshot.models
+      |> List.filter (fun (model : Models_catalog.model_info) ->
+             model.enabled && model.type_ = "chat")
+      |> List.map (fun (model : Models_catalog.model_info) ->
+             {
+               Tui_dialog.provider_id = model.provider_id;
+               provider_name = snapshot.provider.name;
+               model_id = model.model_id;
+               name = model.name;
+               favorite = false;
+               free =
+                 model.cost <> []
+                 && List.for_all
+                      (fun (cost : Models_catalog.cost) -> cost.input = 0.)
+                      model.cost;
+             }))
+    catalog
+
+(* Agent dialog / cycle list: selectable agents only (primary,
+   not hidden), selected default first (Agent.list order). *)
+let agents_of_registry registry =
+  Agent.list registry
+  |> List.filter_map (fun (agent : Agent.info) ->
+         match Agent.selectable (Some agent) with
+         | None -> None
+         | Some agent -> Some (agent.id, agent.description))
+
+(* dialog-session-list.tsx categories: Today, else the date. *)
+let session_category ~now_ms (session : Session.t) =
+  let day ms =
+    let tm = Unix.localtime (Int64.to_float ms /. 1000.) in
+    (tm.Unix.tm_year, tm.tm_yday)
+  in
+  if day session.time_updated = day now_ms then "Today"
+  else
+    let tm =
+      Unix.localtime (Int64.to_float session.time_updated /. 1000.)
+    in
+    Printf.sprintf "%04d-%02d-%02d" (tm.tm_year + 1900) (tm.tm_mon + 1)
+      tm.tm_mday
+
+let sessions_of_store ?(now_ms = Message.now_ms ()) ?(limit = 50) store =
+  Session_store.list store ~parent:Session_store.Root ~limit ()
+  |> List.map (fun (session : Session.t) ->
+         {
+           Tui_dialog.id = session.id;
+           title = Option.value session.title ~default:"Untitled session";
+           category = session_category ~now_ms session;
+           footer = None;
+         })
+
+(* @file candidates: walk the project directory, skipping VCS and
+   dependency trees, capped so a huge tree cannot stall startup.
+   Ranking stays with Tui_input's fuzzy filter over these. *)
+let file_candidates ?(cap = 2000) directory =
+  let skip = [ ".git"; "node_modules"; "_build"; ".opencode" ] in
+  let found = ref [] in
+  let rec walk depth relative =
+    if List.length !found < cap && depth <= 8 then begin
+      let absolute =
+        if relative = "" then directory
+        else Filename.concat directory relative
+      in
+      match Sys.readdir absolute with
+      | exception Sys_error _ -> ()
+      | entries ->
+          Array.sort String.compare entries;
+          Array.iter
+            (fun entry ->
+              if List.length !found < cap && not (List.mem entry skip)
+              then begin
+                let rel =
+                  if relative = "" then entry else relative ^ "/" ^ entry
+                in
+                let path = Filename.concat directory rel in
+                if try Sys.is_directory path with Sys_error _ -> false
+                then walk (depth + 1) rel
+                else
+                  found :=
+                    {
+                      Tui_input.display = rel;
+                      value = rel;
+                      description = None;
+                      kind = Tui_input.OFile;
+                      is_directory = false;
+                      aliases = [];
+                      queueable = false;
+                      takes_arguments = false;
+                    }
+                    :: !found
+              end)
+            entries
+    end
+  in
+  walk 0 "";
+  List.rev !found
+
+let candidates_of ~directory ~agents ~commands =
+  {
+    Tui_input.files = file_candidates directory;
+    agents =
+      List.map
+        (fun (id, description) ->
+          {
+            Tui_input.display = id;
+            value = id;
+            description;
+            kind = Tui_input.OAgent;
+            is_directory = false;
+            aliases = [];
+            queueable = false;
+            takes_arguments = false;
+          })
+        agents;
+    skills = [];
+    references = [];
+    commands =
+      List.map
+        (fun (command : Tui_dialog.command) ->
+          {
+            Tui_input.display = command.id;
+            value = command.id;
+            description = command.description;
+            kind = Tui_input.OCommand;
+            is_directory = false;
+            aliases = [];
+            queueable = false;
+            takes_arguments = false;
+          })
+        commands;
+  }
+
+(* Sidebar usage from the session history: last assistant tokens
+   and summed cost (routes/session/sidebar context section). *)
+let usage_of_session session =
+  let tokens = ref None and cost = ref 0. in
+  List.iter
+    (function
+      | Message.Assistant { tokens = Some t; cost = c; _ } ->
+          tokens := Some (int_of_float (t.Message.input +. t.output));
+          cost := !cost +. Option.value c ~default:0.
+      | Message.Assistant { cost = c; _ } ->
+          cost := !cost +. Option.value c ~default:0.
+      | _ -> ())
+    (Session.history session);
+  (!tokens, !cost)
+
+let sidebar_of ~directory ~theme ~color_enabled session =
+  let tokens, cost = usage_of_session session in
+  Tui_sidebar.create_sidebar
+    ~title:(Option.value session.Session.title ~default:"Untitled session")
+    ~title_pending:(session.title = None) ?tokens ~cost
+    ~directory ~theme ~color_enabled ()
+
+let data_of ?(commands = Tui_dialog.default_commands)
+    ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
+    ?(theme_mode = Tui_theme.Dark) ~directory ~catalog ~agents ~store () =
+  let agent_list = agents_of_registry agents in
+  {
+    models = models_of_catalog catalog;
+    agents = agent_list;
+    sessions = sessions_of_store store;
+    candidates = candidates_of ~directory ~agents:agent_list ~commands;
+    commands;
+    themes;
+    theme_name;
+    theme_mode;
+  }
+
+(* --- state construction --- *)
+
+let create_state ?width ?height ?agent ?model ?provider ?variant
+    ?color_enabled ~directory ~data session =
+  let theme =
+    match Tui_themes.resolve data.themes data.theme_name data.theme_mode with
+    | Ok theme -> theme
+    | Error _ -> Tui_theme.default
+  in
+  let tui =
+    Tui.create ?agent ?model ?provider ?variant ~directory ~theme
+      ?color_enabled session
+  in
+  let sidebar =
+    sidebar_of ~directory ~theme ~color_enabled:tui.color_enabled session
+  in
+  Tui_app.create ?width ?height ~sidebar ~candidates:data.candidates
+    ~commands:data.commands ~models:data.models ~agents:data.agents
+    ~sessions:data.sessions ~themes:data.themes
+    ~theme_name:data.theme_name ~theme_mode:data.theme_mode tui
+
+(* Refresh the caller-fed snapshots in place (catalog/store may
+   have changed under a running turn); dialog and input survive. *)
+let refresh_data state data =
+  state
+  |> fun s -> Tui_app.set_models s data.models
+  |> fun s -> Tui_app.set_agents s data.agents
+  |> fun s -> Tui_app.set_sessions s data.sessions
+  |> fun s -> Tui_app.set_candidates s data.candidates
+  |> fun s -> Tui_app.set_commands s data.commands
+  |> fun s -> Tui_app.set_themes s data.themes
+
+(* --- terminal run loop --- *)
+
+type hooks = {
+  on_command : string -> bool;
+  on_activate_session : string -> Session.t option;
+  on_model_selected : string -> unit;
+  on_agent_selected : string -> unit;
+  on_theme_selected : string -> unit;
+  on_shell : string -> (unit, string) result;
+}
+
+let default_hooks =
+  {
+    on_command = (fun _ -> true);
+    on_activate_session = (fun _ -> None);
+    on_model_selected = (fun _ -> ());
+    on_agent_selected = (fun _ -> ());
+    on_theme_selected = (fun _ -> ());
+    on_shell = (fun _ -> Ok ());
+  }
+
+(* Drop-in for Tui_live.run: same transport, same non-tty line
+   mode, but the tty loop drives Tui_app (dialogs, sidebar, tabs,
+   composer, input editing, themes) instead of the bare shell. *)
+let run ?agent ?model ?provider ?variant ?directory ?color_enabled
+    ?(data = empty_data) ?(hooks = default_hooks) ~transport session =
+  let directory =
+    match directory with Some d -> d | None -> Sys.getcwd ()
+  in
+  if not (Unix.isatty Unix.stdin) then begin
+    let state =
+      ref
+        (create_state ?agent ?model ?provider ?variant ?color_enabled
+           ~directory ~data session)
+    in
+    let rec lines () =
+      match input_line stdin with
+      | exception End_of_file -> 0
+      | line ->
+          let text = String.trim line in
+          if text <> "" then begin
+            Session.add_user session text;
+            let live, _ =
+              Tui_live.drive ~transport !state.live text
+            in
+            state := { !state with live }
+          end;
+          lines ()
+    in
+    lines ()
+  end
+  else begin
+    let term = Notty_unix.Term.create ~mouse:true ~bpaste:true () in
+    let width, height = Notty_unix.Term.size term in
+    let state =
+      ref
+        (create_state ~width ~height ?agent ?model ?provider ?variant
+           ?color_enabled ~directory ~data session)
+    in
+    let draw () =
+      Notty_unix.Term.image term (Tui_app.image_of_state !state);
+      Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state)
+    in
+    let cleanup () = Notty_unix.Term.release term in
+    let drive prompt =
+      let poll_interrupt _ =
+        if Notty_unix.Term.pending term then begin
+          let event = Notty_unix.Term.event term in
+          let next, action = Tui_app.step_term_event !state event in
+          state := next;
+          action = Tui_app.Interrupt
+        end
+        else false
+      in
+      let next, _ =
+        Tui_app.drive
+          ~on_render:(fun s ->
+            state := s;
+            draw ())
+          ~poll_interrupt ~transport !state prompt
+      in
+      state := next
+    in
+    (try
+       let rec loop () =
+         draw ();
+         let event = Notty_unix.Term.event term in
+         let next, action = Tui_app.step_term_event !state event in
+         state := next;
+         match action with
+         | Tui_app.Exit -> ()
+         | Continue | Interrupt | Permission_reply _ -> loop ()
+         | Submit prompt ->
+             drive prompt;
+             loop ()
+         | Shell_command command ->
+             ignore (hooks.on_shell command);
+             loop ()
+         | Command command -> if hooks.on_command command then loop ()
+         | Activate_session session_id ->
+             (match hooks.on_activate_session session_id with
+              | Some session ->
+                  state := Tui_app.switch_session !state session
+              | None -> ());
+             loop ()
+         | Model_selected value ->
+             hooks.on_model_selected value;
+             loop ()
+         | Agent_selected value ->
+             hooks.on_agent_selected value;
+             loop ()
+         | Theme_selected value ->
+             hooks.on_theme_selected value;
+             loop ()
+         | Composer_select _ | Composer_interrupt _ -> loop ()
+         | Open_editor text ->
+             let result =
+               Tui_input.open_editor ~cwd:directory
+                 ~suspend:cleanup
+                 ~resume:(fun () ->
+                   Notty_unix.Term.refresh term)
+                 text
+             in
+             (match result with
+              | Ok content ->
+                  state :=
+                    {
+                      !state with
+                      input =
+                        Tui_input.apply_editor_result !state.input content;
+                    }
+              | Error _ -> ());
+             loop ()
+       in
+       loop ()
+     with e ->
+       cleanup ();
+       raise e);
+    cleanup ();
+    0
+  end
