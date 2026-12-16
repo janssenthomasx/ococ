@@ -15,7 +15,7 @@ let temp_dir label =
   Unix.mkdir dir 0o755;
   dir
 
-let write path content =
+let _write path content =
   let channel = open_out_bin path in
   output_string channel content;
   close_out channel
