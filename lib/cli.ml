@@ -669,9 +669,13 @@ let has_bool parsed name = List.mem name parsed.bools
 type context = {
   config : Config.t;
   config_entries : Config_load.entry list;
-  db : Sqlite_store.t option;
+  wired : Store_wiring.t option;
   store : Session_store.t;
   credentials : Credential.store;
+  catalog : Models_catalog.catalog;
+  connected : bool;
+  connected_ids : string list;
+  agents : Agent.registry;
 }
 
 let load_context () =
@@ -684,64 +688,136 @@ let load_context () =
       (loaded.Config_load.config, loaded.Config_load.entries)
     with _ -> (Config.empty, [])
   in
-  let store = Session_store.create_store () in
-  let credentials = Credential.create_store () in
-  let db =
-    match Sqlite_store.open_default () with
+  (* Store_wiring owns the sqlite load/persist path (migration
+     checks, session/credential caches); fall back to empty
+     in-memory stores only when the database cannot be opened. *)
+  let wired =
+    match
+      Store_wiring.open_default
+        ~location:(Store_wiring.default_location ~version start)
+        ()
+    with
+    | Ok wired -> Some wired
     | Error _ -> None
-    | Ok db ->
-        (match Sqlite_store.list_sessions db ~limit:10000 () with
-         | Ok sessions ->
-             List.iter
-               (fun (session : Session.t) ->
-                 let full =
-                   match Sqlite_store.get_session db session.id with
-                   | Ok (Some full) -> full
-                   | _ -> session
-                 in
-                 ignore (Session_store.put store full))
-               sessions
-         | Error _ -> ());
-        (match Sqlite_store.credential_all db with
-         | Ok entries ->
-             List.iter
-               (fun (entry : Credential.entry) ->
-                 ignore
-                   (Credential.create credentials ~id:entry.id
-                      ~label:entry.label ~activate:entry.active
-                      ~integration_id:entry.integration_id entry.value))
-               entries
-         | Error _ -> ());
-        Some db
   in
-  { config; config_entries; db; store; credentials }
+  let store, credentials =
+    match wired with
+    | Some wired -> (Store_wiring.sessions wired, Store_wiring.credentials wired)
+    | None -> (Session_store.create_store (), Credential.create_store ())
+  in
+  let connected_ids =
+    List.sort_uniq String.compare
+      (List.map
+         (fun (entry : Credential.entry) -> entry.integration_id)
+         (Credential.all credentials))
+  in
+  let connected = List.mem Free_models.provider_id connected_ids in
+  (* Catalog: configured providers/models over the (not yet bundled)
+     models.dev base, then the free-model transforms so signed-out
+     opencode free models are enabled with the public key. *)
+  let catalog =
+    let base, _configured = Models_catalog.apply_config [] config in
+    Free_models.prepare ~getenv:Sys.getenv_opt ~connected base
+  in
+  let agents =
+    Agent.apply_config ~home:paths.home
+      (Agent.registry_of (Agent.builtins ~home:paths.home ()))
+      config
+  in
+  {
+    config;
+    config_entries;
+    wired;
+    store;
+    credentials;
+    catalog;
+    connected;
+    connected_ids;
+    agents;
+  }
 
 let close_context ctx =
-  match ctx.db with Some db -> Sqlite_store.close db | None -> ()
+  match ctx.wired with Some wired -> Store_wiring.close wired | None -> ()
 
 let project_id_of directory = "global:" ^ directory
 
-let location_of directory : Sqlite_store.session_location =
-  {
-    project_id = project_id_of directory;
-    directory;
-    slug = Filename.basename directory;
-    version;
-    workspace_id = None;
-    path = None;
-  }
-
 let persist_session ctx session =
-  match ctx.db with
+  match ctx.wired with
   | None -> ()
-  | Some db ->
-      let directory = Sys.getcwd () in
-      ignore
-        (Sqlite_store.upsert_project db ~id:(project_id_of directory)
-           ~worktree:directory ());
-      ignore
-        (Sqlite_store.save_session db ~location:(location_of directory)
-           session)
+  | Some wired -> ignore (Store_wiring.put_session wired session)
+
+let recent_model ctx =
+  Session_store.list ctx.store ~parent:Session_store.Root ~limit:50 ()
+  |> List.find_map (fun (session : Session.t) -> session.model)
+
+(* Free_models.default over the usable catalog: configured, then
+   recent session model, then first available (preferred free when
+   signed out). *)
+let default_model_ref ctx : Message.model_ref option =
+  let recent =
+    Option.map
+      (fun (ref : Message.model_ref) -> (ref.providerID, ref.id))
+      (recent_model ctx)
+  in
+  Free_models.default_model ~getenv:Sys.getenv_opt ~connected:ctx.connected
+    ~connected_ids:ctx.connected_ids ~configured:ctx.config.Config.model
+    ~recent ctx.catalog
+  |> Option.map (fun (model : Models_catalog.model_info) ->
+         {
+           Message.id = model.model_id;
+           providerID = model.provider_id;
+           variant = None;
+         })
+
+let runner_config ctx =
+  let recent =
+    Option.map
+      (fun (ref : Message.model_ref) ->
+        {
+          Model_ref.provider_id = ref.providerID;
+          model_id = ref.id;
+          variant = ref.variant;
+        })
+      (recent_model ctx)
+  in
+  Runner_provider.create ~catalog:ctx.catalog ~credentials:ctx.credentials
+    ~getenv:Sys.getenv_opt ?configured_model:ctx.config.Config.model
+    ?recent_model:recent ~app_version:version
+    ~project_id:(project_id_of (Sys.getcwd ())) ()
+
+let agent_info ctx agent_id =
+  match Agent.resolve ctx.agents (Some agent_id) with
+  | Some agent -> agent
+  | None -> (
+      match Agent.selected_default ctx.agents with
+      | Some agent -> agent
+      | None -> Agent.default_info agent_id)
+
+(* One provider turn through Runner_provider: model selection
+   (explicit, agent, history, configured, free default), credential
+   resolution and the wire transport all live there; callers keep
+   their own event rendering/settlement. *)
+let stream_turn ctx ~session ~agent_id ~model ~emit =
+  let agent = agent_info ctx agent_id in
+  let request : Session_runner.request =
+    {
+      session_id = session.Session.id;
+      agent;
+      model;
+      step = 1;
+      attempt = 1;
+      last_step = false;
+      system =
+        Agent.system_parts ~default_prompt:"" agent ~initial_instructions:[];
+      history = Session.history session;
+    }
+  in
+  match Runner_provider.stream ~on_event:emit (runner_config ctx) request with
+  | Ok _ -> Ok ()
+  | Error error -> Error error.Session_runner.error.message
+
+let empty_model_ref : Message.model_ref =
+  { id = ""; providerID = ""; variant = None }
 
 (* Configured providers from config, plus every provider with a
    stored credential or a present known env var. No default
@@ -811,33 +887,16 @@ let read_stdin_all () =
    with End_of_file -> ());
   Buffer.contents buf
 
-(* Transport seam: no provider catalog/credential resolution is wired
-   yet, so an unconfigured run fails with the original runner wording
-   instead of inventing a default provider. A configured model with
-   no available catalog entry is "Model unavailable", matching
-   SessionRunnerModel.ModelUnavailableError. *)
-let unconfigured_transport ctx (request : Run_cmd.request) _emit =
-  let model =
-    match request.model with
-    | Some _ -> request.model
-    | None ->
-        Option.map
-          (fun (ref : Model_ref.t) ->
-            {
-              Message.id = ref.model_id;
-              providerID = ref.provider_id;
-              variant = ref.variant;
-            })
-          ctx.config.Config.model
-  in
-  match model with
-  | None ->
-      Error
-        (Printf.sprintf "No model is available for session %s"
-           request.session_id)
-  | Some model ->
-      Error
-        (Printf.sprintf "Model unavailable: %s/%s" model.providerID model.id)
+(* Run turn: Runner_provider over the session history run_cmd just
+   admitted; explicit -m wins, otherwise selection falls through
+   agent/history/configured to the free default. *)
+let run_transport ctx (request : Run_cmd.request) emit =
+  match Session_store.get ctx.store request.session_id with
+  | None -> Error ("Session not found: " ^ request.session_id)
+  | Some session ->
+      stream_turn ctx ~session ~agent_id:request.agent
+        ~model:(Option.value request.model ~default:empty_model_ref)
+        ~emit
 
 let run_command args =
   if has_help args then begin
@@ -888,7 +947,7 @@ let run_command args =
         in
         let outcome =
           Run_cmd.execute ~store:ctx.store
-            ~transport:(unconfigured_transport ctx) ~sink ?piped options
+            ~transport:(run_transport ctx) ~sink ?piped options
         in
         (match outcome.Run_cmd.session_id with
          | Some session_id -> (
@@ -1004,19 +1063,13 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
    | Some text when String.trim text <> "" -> Session.add_user session text
    | _ -> ());
   let model, provider, variant =
-    match ctx.config.Config.model with
-    | Some ref -> (Some ref.Model_ref.model_id, Some ref.provider_id, ref.variant)
+    match default_model_ref ctx with
+    | Some ref -> (Some ref.Message.id, Some ref.providerID, ref.variant)
     | None -> (None, None, None)
   in
-  let transport (request : Tui_live.request) _emit _ask =
-    if request.model.providerID = "" || request.model.id = "" then
-      Error
-        (Printf.sprintf "No model is available for session %s"
-           request.session_id)
-    else
-      Error
-        (Printf.sprintf "Model unavailable: %s/%s" request.model.providerID
-           request.model.id)
+  let transport (request : Tui_live.request) emit _ask =
+    stream_turn ctx ~session ~agent_id:request.agent ~model:request.model
+      ~emit
   in
   let code =
     Tui_live.run ?model ?provider ?variant ~directory ~transport session
@@ -1099,7 +1152,26 @@ let models_command args =
                (List.hd parsed.positionals))
         else begin
           let ctx = load_context () in
-          print_string (Auth_models.models_output (configured_models ctx));
+          let available =
+            Free_models.available_catalog ~getenv:Sys.getenv_opt
+              ~connected:ctx.connected ~connected_ids:ctx.connected_ids
+              ctx.catalog
+            |> Models_catalog.available_models
+            |> List.map (fun (model : Models_catalog.model_info) ->
+                   {
+                     Auth_models.provider_id = model.provider_id;
+                     id = model.model_id;
+                   })
+          in
+          let models =
+            List.sort_uniq
+              (fun a b ->
+                compare
+                  (a.Auth_models.provider_id, a.id)
+                  (b.Auth_models.provider_id, b.id))
+              (available @ configured_models ctx)
+          in
+          print_string (Auth_models.models_output models);
           close_context ctx;
           0
         end
@@ -1179,8 +1251,9 @@ let session_delete_command args =
             let result = Session_cmd.delete ctx.store session_id in
             (match result with
              | Ok output ->
-                 (match ctx.db with
-                  | Some db -> ignore (Sqlite_store.remove_session db session_id)
+                 (match ctx.wired with
+                  | Some wired ->
+                      ignore (Store_wiring.remove_session wired session_id)
                   | None -> ());
                  print_string output
              | Error message -> prerr_endline message);
@@ -1336,18 +1409,70 @@ let acp_command args =
         end
         else begin
           let ctx = load_context () in
-          let turn ~session_id ~prompt:_ ~emit:_ =
-            Error
-              (Acp.service_failure
-                 (match ctx.config.Config.model with
-                  | None ->
-                      Printf.sprintf "No model is available for session %s"
-                        session_id
-                  | Some ref ->
-                      Printf.sprintf "Model unavailable: %s/%s"
-                        ref.Model_ref.provider_id ref.model_id))
+          (* The ACP server owns its session store; the turn closure
+             reads history from it once create_server returns. *)
+          let acp_store = ref None in
+          let turn ~session_id ~prompt:_ ~emit =
+            let session =
+              Option.bind !acp_store (fun store ->
+                  Session_store.get store session_id)
+            in
+            match session with
+            | None ->
+                Error
+                  (Acp.service_failure ("Session not found: " ^ session_id))
+            | Some session ->
+                let assistant_id = Message.create_id () in
+                let events = ref [] in
+                let emit_event event =
+                  events := event :: !events;
+                  match event with
+                  | Turn.Text_delta { text; _ } ->
+                      emit
+                        (Acp.agent_message_chunk ~message_id:assistant_id
+                           text)
+                  | Turn.Reasoning_delta { text; _ } ->
+                      emit
+                        (Acp.agent_thought_chunk ~message_id:assistant_id
+                           ~ordinal:0 text)
+                  | _ -> ()
+                in
+                let model =
+                  Option.value session.Session.model
+                    ~default:empty_model_ref
+                in
+                let agent_id =
+                  Option.value session.Session.agent
+                    ~default:Session.default_agent
+                in
+                (match
+                   stream_turn ctx ~session ~agent_id ~model
+                     ~emit:emit_event
+                 with
+                 | Error message -> Error (Acp.service_failure message)
+                 | Ok () ->
+                     let finish, text =
+                       match Turn.complete (Turn.fold (List.rev !events)) with
+                       | Ok turn ->
+                           ( Some
+                               (Turn.finish_reason_to_string
+                                  turn.Turn.finish.reason),
+                             turn.Turn.content
+                             |> List.filter_map (function
+                                  | Message.Text { text; _ } -> Some text
+                                  | _ -> None)
+                             |> String.concat "" )
+                       | Error _ -> (None, "")
+                     in
+                     if text <> "" then
+                       Session.add_assistant ~agent:agent_id ~model session
+                         text;
+                     Ok
+                       (Acp.prompt_response ~terminal:Acp.Succeeded ?finish
+                          ()))
           in
           let server = Acp.create_server ~version ~turn () in
+          acp_store := Some server.Acp.store;
           Acp.serve_stdio server ();
           List.iter (persist_session ctx)
             (Session_store.list server.Acp.store ~limit:10000 ());
@@ -2161,12 +2286,7 @@ let debug_agents_command args =
     | Error message -> error_exit debug_agents_help message
     | Ok _ ->
         let ctx = load_context () in
-        let paths = Global_paths.current () in
-        let registry =
-          Agent.apply_config ~home:paths.home
-            (Agent.registry_of (Agent.builtins ~home:paths.home ()))
-            ctx.config
-        in
+        let registry = ctx.agents in
         print_endline
           (Stats_debug.debug_agents_output
              (List.map agent_json (Agent.list registry)));

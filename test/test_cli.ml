@@ -129,4 +129,21 @@ let () =
   assert (Cli.run [| "opencode"; "mcp"; "list" |] = 0);
   assert (Cli.run [| "opencode"; "plugin"; "list" |] = 0);
   assert (Cli.run [| "opencode"; "plugin"; "list"; "--builtin" |] = 0);
+  (* CLI wiring 3: configured provider/model flows through
+     Free_models.prepare + Runner_provider selection; no endpoint
+     or key is configured, so the turn fails cleanly (exit 1)
+     instead of inventing a default, and the session persists via
+     Store_wiring. *)
+  let config_dir = Filename.concat dir "config" in
+  (try Unix.mkdir config_dir 0o700 with Unix.Unix_error _ -> ());
+  let oc = open_out (Filename.concat config_dir "opencode.json") in
+  output_string oc
+    "{\"model\":\"testprov/m1\",\"providers\":{\"testprov\":{\"name\":\"Test\",\"models\":{\"m1\":{\"name\":\"M1\"}}}},\"opencode\":{\"name\":\"OpenCode\",\"models\":{\"free1\":{\"name\":\"Free\",\"cost\":{\"input\":0,\"output\":0}}}}}}";
+  close_out oc;
+  assert (Cli.run [| "opencode"; "models" |] = 0);
+  assert (Cli.run [| "opencode"; "run"; "-m"; "testprov/m1"; "hello" |] = 1);
+  assert (Cli.run [| "opencode"; "run"; "-m"; "nope/nada"; "hello" |] = 1);
+  assert (Cli.run [| "opencode"; "run"; "hello" |] = 1);
+  assert (Cli.run [| "opencode"; "session"; "list"; "--format"; "json" |] = 0);
+  assert (Cli.run [| "opencode"; "auth"; "list" |] = 0);
   print_endline "test_cli ok"
