@@ -246,6 +246,7 @@ type hooks = {
   on_agent_selected : string -> unit;
   on_theme_selected : string -> unit;
   on_shell : string -> (unit, string) result;
+  on_connect_selected : string -> unit;
 }
 
 let default_hooks =
@@ -256,6 +257,7 @@ let default_hooks =
     on_agent_selected = (fun _ -> ());
     on_theme_selected = (fun _ -> ());
     on_shell = (fun _ -> Ok ());
+    on_connect_selected = (fun _ -> ());
   }
 
 (* Drop-in for Tui_live.run: same transport, same non-tty line
@@ -350,6 +352,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              loop ()
          | Theme_selected value ->
              hooks.on_theme_selected value;
+             loop ()
+         | Connect_selected value ->
+             hooks.on_connect_selected value;
              loop ()
          | Composer_select _ | Composer_interrupt _ -> loop ()
          | Open_editor text ->

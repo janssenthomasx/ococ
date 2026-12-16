@@ -22,7 +22,7 @@
    the caller owns transport, session switching effects and the
    terminal loop. *)
 
-type dialog_kind = Palette | Models | Agents | Sessions | Themes
+type dialog_kind = Palette | Models | Agents | Sessions | Themes | Connect
 
 type state = {
   live : Tui_live.state;
@@ -36,6 +36,7 @@ type state = {
   models : Tui_dialog.model_entry list;
   agents : (string * string option) list;
   sessions : Tui_dialog.session_entry list;
+  integrations : Connect.integration list;
   themes : Tui_themes.registry;
   theme_name : string;
   theme_mode : Tui_theme.mode;
@@ -59,6 +60,7 @@ type action =
   | Composer_select of Tui_sidebar.composer_tab_id * int
   | Composer_interrupt of Tui_sidebar.composer_tab_id * int
   | Open_editor of string
+  | Connect_selected of string
 
 let tui state = state.live.app.tui
 let width state = state.live.app.width
@@ -161,7 +163,8 @@ let sync_input state =
 let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(candidates = Tui_input.no_candidates)
     ?(commands = Tui_dialog.default_commands) ?(models = []) ?(agents = [])
-    ?(sessions = []) ?(themes = Tui_themes.empty_registry)
+    ?(sessions = []) ?(integrations = [])
+    ?(themes = Tui_themes.empty_registry)
     ?(theme_name = "opencode") ?(theme_mode = Tui_theme.Dark) tui =
   let session_id = Session.id tui.Tui.session in
   let sidebar =
@@ -207,6 +210,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       models;
       agents;
       sessions;
+      integrations;
       themes;
       theme_name;
       theme_mode;
@@ -229,6 +233,7 @@ let set_commands state commands = { state with commands }
 let set_models state models = { state with models }
 let set_agents state agents = { state with agents }
 let set_sessions state sessions = { state with sessions }
+let set_integrations state integrations = { state with integrations }
 let set_themes state themes = { state with themes }
 let update_sidebar state update = { state with sidebar = update state.sidebar }
 let set_composer state composer = { state with composer }
@@ -294,6 +299,8 @@ let open_dialog state kind =
     | Sessions ->
         Tui_dialog.session_dialog ~theme ~color_enabled
           ~current:(Session.id tui.Tui.session) state.sessions
+    | Connect ->
+        Connect.dialog ~theme ~color_enabled state.integrations
     | Themes ->
         let options =
           Tui_themes.theme_list state.themes
@@ -341,6 +348,7 @@ let rec dispatch_command state command =
   | "agent.list" -> (open_dialog state Agents, Continue)
   | "session.list" -> (open_dialog state Sessions, Continue)
   | "theme.switch" -> (open_dialog state Themes, Continue)
+  | "provider.connect" -> (open_dialog state Connect, Continue)
   | "theme.mode" -> toggle_theme_mode state
   | "session.sidebar.toggle" ->
       ( update_sidebar state (fun sidebar ->
@@ -390,6 +398,7 @@ let select_dialog state kind value =
       let tabs, _ = Tui_sidebar.activate state.tabs value in
       ({ state with tabs }, Activate_session value)
   | Themes -> set_theme state value
+  | Connect -> (state, Connect_selected value)
 
 (* --- submit / turn passthrough --- *)
 
