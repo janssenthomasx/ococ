@@ -1068,6 +1068,7 @@ let datetime_now () =
     (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min tm.tm_sec
 
 let prepare_extended config (request : Session_runner.request) resolved =
+  let request = RP.optimize_system config request resolved.model in
   let body = Provider_openai.json_to_string (body_of config request resolved) in
   let headers =
     RP.merge_header_options

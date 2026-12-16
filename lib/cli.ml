@@ -1249,6 +1249,63 @@ let agent_info ctx agent_id =
       | Some agent -> agent
       | None -> Agent.default_info agent_id)
 
+
+(* System prompt assembly (session/model-request.ts baseTranscript +
+   session/context.ts instruction order): baseline prompt with tool
+   guidance (or agent.system), then initial instructions in source
+   order -- skills, discovery (AGENTS.md), builtins (date +
+   environment), agent instructions last. Provider prompt
+   optimization is applied by the runner once the model resolves. *)
+let system_parts_for ctx agent =
+  let paths = Global_paths.current () in
+  let directory = Sys.getcwd () in
+  let skills =
+    let sources =
+      Instructions.resolve_sources
+        ~config_directories:
+          [ paths.config; Filename.concat directory ".opencode" ]
+        ~configured:(Option.value ctx.config.Config.skills ~default:[])
+        ~home:paths.home ~location:directory
+    in
+    Instructions.load_skills sources
+    |> Instructions.available
+         (Permission.from_rules [ agent.Agent.permissions ])
+  in
+  let skill_instructions =
+    if
+      List.exists
+        (fun (skill : Instructions.skill) ->
+          skill.description <> None && skill.autoinvoke <> Some false)
+        skills
+    then [ Instructions.render_guidance skills ]
+    else []
+  in
+  let discovery =
+    match
+      Instructions.load ~paths ~start:directory ~root:directory
+        ~configured:
+          (Option.value ctx.config.Config.instructions ~default:[])
+        ()
+    with
+    | Ok files when files <> [] -> [ Instructions.render files ]
+    | _ -> []
+  in
+  let builtins =
+    System_prompt.builtin_instructions ~directory
+      ~project_directory:directory
+      ~git:(System_prompt.is_git_directory directory) ~tmp:paths.tmp
+  in
+  let agent_instructions =
+    match Agent.instruction_texts agent with
+    | Some texts -> [ texts.Agent.active ]
+    | None -> []
+  in
+  Agent.system_parts
+    ~default_prompt:(System_prompt.make Tool_loop.names)
+    agent
+    ~initial_instructions:
+      (skill_instructions @ discovery @ builtins @ agent_instructions)
+
 (* One provider turn through Runner_routing: model selection
    (explicit, agent, history, configured, free default), credential
    resolution, companion headers and the wire transport all live
@@ -1266,8 +1323,7 @@ let stream_turn ctx ~session ~agent_id ~model ~emit =
       step = 1;
       attempt = 1;
       last_step = false;
-      system =
-        Agent.system_parts ~default_prompt:"" agent ~initial_instructions:[];
+      system = system_parts_for ctx agent;
       history = Session.history session;
     }
   in
@@ -1507,9 +1563,7 @@ let mini_live_terminal ctx ~options session =
           let transport (request : Mini_live.request) emit ask =
             let agent = agent_info ctx request.agent in
             Mini_live.transport_of_runner ~config ~agent
-              ~system:
-                (Agent.system_parts ~default_prompt:"" agent
-                   ~initial_instructions:[])
+              ~system:(system_parts_for ctx agent)
               session request emit ask
           in
           let state = ref (Mini_live.create ~options session) in

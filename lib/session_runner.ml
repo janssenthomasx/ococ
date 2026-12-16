@@ -474,9 +474,17 @@ let drain runner ~session_id ?(reach_queue = true) () =
               finish (Failed error)
           | Ok agent ->
               let model = model_of session in
+              let paths = Global_paths.current () in
               let system =
-                Agent.system_parts ~default_prompt:"" agent
-                  ~initial_instructions:[]
+                Agent.system_parts
+                  ~default_prompt:(System_prompt.make Tool_loop.names)
+                  agent
+                  ~initial_instructions:
+                    (System_prompt.builtin_instructions
+                       ~directory:runner.cwd
+                       ~project_directory:runner.cwd
+                       ~git:(System_prompt.is_git_directory runner.cwd)
+                       ~tmp:paths.tmp)
               in
               let saved = ref [] in
               let rec step_loop step =

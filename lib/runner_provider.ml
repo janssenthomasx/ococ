@@ -1168,10 +1168,37 @@ let session_headers config (request : Session_runner.request) =
       ("x-opencode-client", config.app_name);
     ]
 
+
+(* plugin/optimize.ts: provider prompt rules transform the first
+   system part once the model is known, unless the agent sets its
+   own system prompt. Tool names are the advertised definitions. *)
+let optimize_system config (request : Session_runner.request)
+    (model : Models_catalog.model_info) =
+  if request.agent.Agent.system <> None then request
+  else
+    match request.system with
+    | [] -> request
+    | first :: rest ->
+        let tools =
+          if model.capabilities.tools then
+            List.map
+              (fun (tool : Provider_openai.tool) -> tool.name)
+              config.tools
+          else []
+        in
+        {
+          request with
+          system =
+            System_prompt.apply_optimize first ~model_id:model.model_id
+              ~name:model.name ?family:model.family tools
+            :: rest;
+        }
+
 let prepare config (request : Session_runner.request) =
   match resolve config request with
   | Error _ as error -> error
   | Ok resolved ->
+      let request = optimize_system config request resolved.model in
       let settings = resolved.settings in
       let overlay = resolved.body_overlay in
       let max_tokens =
