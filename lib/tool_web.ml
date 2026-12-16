@@ -108,6 +108,228 @@ let named_entity = function
   | "ouml" -> Some "\xc3\xb6"
   | "auml" -> Some "\xc3\xa4"
   | "szlig" -> Some "\xc3\x9f"
+  | "iexcl" -> Some (utf8_of_codepoint 161)
+  | "cent" -> Some (utf8_of_codepoint 162)
+  | "pound" -> Some (utf8_of_codepoint 163)
+  | "curren" -> Some (utf8_of_codepoint 164)
+  | "yen" -> Some (utf8_of_codepoint 165)
+  | "brvbar" -> Some (utf8_of_codepoint 166)
+  | "sect" -> Some (utf8_of_codepoint 167)
+  | "uml" -> Some (utf8_of_codepoint 168)
+  | "ordf" -> Some (utf8_of_codepoint 170)
+  | "not" -> Some (utf8_of_codepoint 172)
+  | "shy" -> Some (utf8_of_codepoint 173)
+  | "macr" -> Some (utf8_of_codepoint 175)
+  | "deg" -> Some (utf8_of_codepoint 177)
+  | "plusmn" -> Some (utf8_of_codepoint 178)
+  | "sup2" -> Some (utf8_of_codepoint 179)
+  | "sup3" -> Some (utf8_of_codepoint 180)
+  | "acute" -> Some (utf8_of_codepoint 181)
+  | "micro" -> Some (utf8_of_codepoint 182)
+  | "para" -> Some (utf8_of_codepoint 183)
+  | "middot" -> Some (utf8_of_codepoint 184)
+  | "cedil" -> Some (utf8_of_codepoint 185)
+  | "sup1" -> Some (utf8_of_codepoint 186)
+  | "ordm" -> Some (utf8_of_codepoint 187)
+  | "frac14" -> Some (utf8_of_codepoint 188)
+  | "frac12" -> Some (utf8_of_codepoint 189)
+  | "frac34" -> Some (utf8_of_codepoint 190)
+  | "iquest" -> Some (utf8_of_codepoint 191)
+  | "Agrave" -> Some (utf8_of_codepoint 192)
+  | "Aacute" -> Some (utf8_of_codepoint 193)
+  | "Acirc" -> Some (utf8_of_codepoint 194)
+  | "Atilde" -> Some (utf8_of_codepoint 195)
+  | "Auml" -> Some (utf8_of_codepoint 196)
+  | "Aring" -> Some (utf8_of_codepoint 197)
+  | "AElig" -> Some (utf8_of_codepoint 198)
+  | "Ccedil" -> Some (utf8_of_codepoint 199)
+  | "Egrave" -> Some (utf8_of_codepoint 200)
+  | "Eacute" -> Some (utf8_of_codepoint 201)
+  | "Ecirc" -> Some (utf8_of_codepoint 202)
+  | "Euml" -> Some (utf8_of_codepoint 203)
+  | "Igrave" -> Some (utf8_of_codepoint 204)
+  | "Iacute" -> Some (utf8_of_codepoint 205)
+  | "Icirc" -> Some (utf8_of_codepoint 206)
+  | "Iuml" -> Some (utf8_of_codepoint 207)
+  | "ETH" -> Some (utf8_of_codepoint 208)
+  | "Ntilde" -> Some (utf8_of_codepoint 209)
+  | "Ograve" -> Some (utf8_of_codepoint 210)
+  | "Oacute" -> Some (utf8_of_codepoint 211)
+  | "Ocirc" -> Some (utf8_of_codepoint 212)
+  | "Otilde" -> Some (utf8_of_codepoint 213)
+  | "Ouml" -> Some (utf8_of_codepoint 214)
+  | "Oslash" -> Some (utf8_of_codepoint 216)
+  | "Ugrave" -> Some (utf8_of_codepoint 217)
+  | "Uacute" -> Some (utf8_of_codepoint 218)
+  | "Ucirc" -> Some (utf8_of_codepoint 219)
+  | "Uuml" -> Some (utf8_of_codepoint 220)
+  | "Yacute" -> Some (utf8_of_codepoint 221)
+  | "THORN" -> Some (utf8_of_codepoint 222)
+  | "aacute" -> Some (utf8_of_codepoint 225)
+  | "acirc" -> Some (utf8_of_codepoint 226)
+  | "atilde" -> Some (utf8_of_codepoint 227)
+  | "aring" -> Some (utf8_of_codepoint 229)
+  | "aelig" -> Some (utf8_of_codepoint 230)
+  | "ecirc" -> Some (utf8_of_codepoint 234)
+  | "euml" -> Some (utf8_of_codepoint 235)
+  | "igrave" -> Some (utf8_of_codepoint 236)
+  | "iacute" -> Some (utf8_of_codepoint 237)
+  | "icirc" -> Some (utf8_of_codepoint 238)
+  | "iuml" -> Some (utf8_of_codepoint 239)
+  | "eth" -> Some (utf8_of_codepoint 240)
+  | "ntilde" -> Some (utf8_of_codepoint 241)
+  | "ograve" -> Some (utf8_of_codepoint 242)
+  | "oacute" -> Some (utf8_of_codepoint 243)
+  | "ocirc" -> Some (utf8_of_codepoint 244)
+  | "otilde" -> Some (utf8_of_codepoint 245)
+  | "oslash" -> Some (utf8_of_codepoint 248)
+  | "ugrave" -> Some (utf8_of_codepoint 249)
+  | "uacute" -> Some (utf8_of_codepoint 250)
+  | "ucirc" -> Some (utf8_of_codepoint 251)
+  | "yacute" -> Some (utf8_of_codepoint 253)
+  | "thorn" -> Some (utf8_of_codepoint 254)
+  | "yuml" -> Some (utf8_of_codepoint 255)
+  | "OElig" -> Some (utf8_of_codepoint 338)
+  | "oelig" -> Some (utf8_of_codepoint 339)
+  | "Scaron" -> Some (utf8_of_codepoint 352)
+  | "scaron" -> Some (utf8_of_codepoint 353)
+  | "Yuml" -> Some (utf8_of_codepoint 376)
+  | "fnof" -> Some (utf8_of_codepoint 402)
+  | "circ" -> Some (utf8_of_codepoint 710)
+  | "tilde" -> Some (utf8_of_codepoint 732)
+  | "Alpha" -> Some (utf8_of_codepoint 913)
+  | "Beta" -> Some (utf8_of_codepoint 914)
+  | "Gamma" -> Some (utf8_of_codepoint 915)
+  | "Delta" -> Some (utf8_of_codepoint 916)
+  | "Epsilon" -> Some (utf8_of_codepoint 917)
+  | "Zeta" -> Some (utf8_of_codepoint 918)
+  | "Eta" -> Some (utf8_of_codepoint 919)
+  | "Theta" -> Some (utf8_of_codepoint 920)
+  | "Iota" -> Some (utf8_of_codepoint 921)
+  | "Kappa" -> Some (utf8_of_codepoint 922)
+  | "Lambda" -> Some (utf8_of_codepoint 923)
+  | "Mu" -> Some (utf8_of_codepoint 924)
+  | "Nu" -> Some (utf8_of_codepoint 925)
+  | "Xi" -> Some (utf8_of_codepoint 926)
+  | "Omicron" -> Some (utf8_of_codepoint 927)
+  | "Pi" -> Some (utf8_of_codepoint 928)
+  | "Rho" -> Some (utf8_of_codepoint 929)
+  | "Sigma" -> Some (utf8_of_codepoint 931)
+  | "Tau" -> Some (utf8_of_codepoint 932)
+  | "Upsilon" -> Some (utf8_of_codepoint 933)
+  | "Phi" -> Some (utf8_of_codepoint 934)
+  | "Chi" -> Some (utf8_of_codepoint 935)
+  | "Psi" -> Some (utf8_of_codepoint 936)
+  | "Omega" -> Some (utf8_of_codepoint 937)
+  | "alpha" -> Some (utf8_of_codepoint 945)
+  | "beta" -> Some (utf8_of_codepoint 946)
+  | "gamma" -> Some (utf8_of_codepoint 947)
+  | "delta" -> Some (utf8_of_codepoint 948)
+  | "epsilon" -> Some (utf8_of_codepoint 949)
+  | "zeta" -> Some (utf8_of_codepoint 950)
+  | "eta" -> Some (utf8_of_codepoint 951)
+  | "theta" -> Some (utf8_of_codepoint 952)
+  | "iota" -> Some (utf8_of_codepoint 953)
+  | "kappa" -> Some (utf8_of_codepoint 954)
+  | "lambda" -> Some (utf8_of_codepoint 955)
+  | "mu" -> Some (utf8_of_codepoint 956)
+  | "nu" -> Some (utf8_of_codepoint 957)
+  | "xi" -> Some (utf8_of_codepoint 958)
+  | "omicron" -> Some (utf8_of_codepoint 959)
+  | "pi" -> Some (utf8_of_codepoint 960)
+  | "rho" -> Some (utf8_of_codepoint 961)
+  | "sigmaf" -> Some (utf8_of_codepoint 962)
+  | "sigma" -> Some (utf8_of_codepoint 963)
+  | "tau" -> Some (utf8_of_codepoint 964)
+  | "upsilon" -> Some (utf8_of_codepoint 965)
+  | "phi" -> Some (utf8_of_codepoint 966)
+  | "chi" -> Some (utf8_of_codepoint 967)
+  | "psi" -> Some (utf8_of_codepoint 968)
+  | "omega" -> Some (utf8_of_codepoint 969)
+  | "thetasym" -> Some (utf8_of_codepoint 977)
+  | "upsih" -> Some (utf8_of_codepoint 978)
+  | "piv" -> Some (utf8_of_codepoint 982)
+  | "ensp" -> Some (utf8_of_codepoint 8194)
+  | "emsp" -> Some (utf8_of_codepoint 8195)
+  | "thinsp" -> Some (utf8_of_codepoint 8201)
+  | "zwnj" -> Some (utf8_of_codepoint 8204)
+  | "zwj" -> Some (utf8_of_codepoint 8205)
+  | "lrm" -> Some (utf8_of_codepoint 8206)
+  | "rlm" -> Some (utf8_of_codepoint 8207)
+  | "sbquo" -> Some (utf8_of_codepoint 8218)
+  | "bdquo" -> Some (utf8_of_codepoint 8222)
+  | "dagger" -> Some (utf8_of_codepoint 8224)
+  | "Dagger" -> Some (utf8_of_codepoint 8225)
+  | "bull" -> Some (utf8_of_codepoint 8226)
+  | "permil" -> Some (utf8_of_codepoint 8240)
+  | "prime" -> Some (utf8_of_codepoint 8242)
+  | "Prime" -> Some (utf8_of_codepoint 8243)
+  | "oline" -> Some (utf8_of_codepoint 8254)
+  | "frasl" -> Some (utf8_of_codepoint 8260)
+  | "euro" -> Some (utf8_of_codepoint 8364)
+  | "image" -> Some (utf8_of_codepoint 8465)
+  | "weierp" -> Some (utf8_of_codepoint 8472)
+  | "real" -> Some (utf8_of_codepoint 8476)
+  | "alefsym" -> Some (utf8_of_codepoint 8501)
+  | "larr" -> Some (utf8_of_codepoint 8592)
+  | "uarr" -> Some (utf8_of_codepoint 8593)
+  | "rarr" -> Some (utf8_of_codepoint 8594)
+  | "darr" -> Some (utf8_of_codepoint 8595)
+  | "harr" -> Some (utf8_of_codepoint 8596)
+  | "crarr" -> Some (utf8_of_codepoint 8629)
+  | "lArr" -> Some (utf8_of_codepoint 8656)
+  | "uArr" -> Some (utf8_of_codepoint 8657)
+  | "rArr" -> Some (utf8_of_codepoint 8658)
+  | "dArr" -> Some (utf8_of_codepoint 8659)
+  | "hArr" -> Some (utf8_of_codepoint 8660)
+  | "forall" -> Some (utf8_of_codepoint 8704)
+  | "exist" -> Some (utf8_of_codepoint 8707)
+  | "empty" -> Some (utf8_of_codepoint 8709)
+  | "nabla" -> Some (utf8_of_codepoint 8711)
+  | "isin" -> Some (utf8_of_codepoint 8712)
+  | "notin" -> Some (utf8_of_codepoint 8713)
+  | "ni" -> Some (utf8_of_codepoint 8715)
+  | "prod" -> Some (utf8_of_codepoint 8719)
+  | "sum" -> Some (utf8_of_codepoint 8721)
+  | "minus" -> Some (utf8_of_codepoint 8722)
+  | "lowast" -> Some (utf8_of_codepoint 8727)
+  | "radic" -> Some (utf8_of_codepoint 8730)
+  | "prop" -> Some (utf8_of_codepoint 8733)
+  | "infin" -> Some (utf8_of_codepoint 8734)
+  | "ang" -> Some (utf8_of_codepoint 8736)
+  | "and" -> Some (utf8_of_codepoint 8743)
+  | "or" -> Some (utf8_of_codepoint 8744)
+  | "cap" -> Some (utf8_of_codepoint 8745)
+  | "cup" -> Some (utf8_of_codepoint 8746)
+  | "int" -> Some (utf8_of_codepoint 8747)
+  | "there4" -> Some (utf8_of_codepoint 8756)
+  | "sim" -> Some (utf8_of_codepoint 8764)
+  | "cong" -> Some (utf8_of_codepoint 8773)
+  | "asymp" -> Some (utf8_of_codepoint 8776)
+  | "ne" -> Some (utf8_of_codepoint 8800)
+  | "equiv" -> Some (utf8_of_codepoint 8801)
+  | "le" -> Some (utf8_of_codepoint 8804)
+  | "ge" -> Some (utf8_of_codepoint 8805)
+  | "sub" -> Some (utf8_of_codepoint 8834)
+  | "sup" -> Some (utf8_of_codepoint 8835)
+  | "nsub" -> Some (utf8_of_codepoint 8836)
+  | "sube" -> Some (utf8_of_codepoint 8838)
+  | "supe" -> Some (utf8_of_codepoint 8839)
+  | "oplus" -> Some (utf8_of_codepoint 8853)
+  | "otimes" -> Some (utf8_of_codepoint 8855)
+  | "perp" -> Some (utf8_of_codepoint 8869)
+  | "sdot" -> Some (utf8_of_codepoint 8901)
+  | "lceil" -> Some (utf8_of_codepoint 8968)
+  | "rceil" -> Some (utf8_of_codepoint 8969)
+  | "lfloor" -> Some (utf8_of_codepoint 8970)
+  | "rfloor" -> Some (utf8_of_codepoint 8971)
+  | "lang" -> Some (utf8_of_codepoint 9001)
+  | "rang" -> Some (utf8_of_codepoint 9002)
+  | "loz" -> Some (utf8_of_codepoint 9674)
+  | "spades" -> Some (utf8_of_codepoint 9824)
+  | "clubs" -> Some (utf8_of_codepoint 9827)
+  | "hearts" -> Some (utf8_of_codepoint 9829)
+  | "diams" -> Some (utf8_of_codepoint 9830)
   | _ -> None
 
 let decode_entities s =
@@ -120,12 +342,41 @@ let decode_entities s =
       | Some j when j - i <= 12 && j > i + 1 ->
           let body = String.sub s (i + 1) (j - i - 1) in
           let decoded =
+            let numeric digits base =
+              let valid =
+                digits <> ""
+                && String.for_all
+                     (fun c ->
+                       (c >= '0' && c <= '9')
+                       || (base = 16
+                          && ((c >= 'a' && c <= 'f')
+                             || (c >= 'A' && c <= 'F'))))
+                     digits
+              in
+              if not valid then None
+              else
+                let cp =
+                  String.fold_left
+                    (fun acc c ->
+                      let digit =
+                        if c <= '9' then Char.code c - Char.code '0'
+                        else if c <= 'F' then Char.code c - Char.code 'A' + 10
+                        else Char.code c - Char.code 'a' + 10
+                      in
+                      min 0x110000 ((acc * base) + digit))
+                    0 digits
+                in
+                Some
+                  (utf8_of_codepoint
+                     (if cp = 0 || cp > 0x10ffff
+                         || (cp >= 0xd800 && cp <= 0xdfff)
+                      then 0xfffd
+                      else cp))
+            in
             if starts_with body "#x" || starts_with body "#X" then
-              int_of_string_opt ("0" ^ String.sub body 1 (String.length body - 1))
-              |> Option.map utf8_of_codepoint
+              numeric (String.sub body 2 (String.length body - 2)) 16
             else if starts_with body "#" then
-              int_of_string_opt (String.sub body 1 (String.length body - 1))
-              |> Option.map utf8_of_codepoint
+              numeric (String.sub body 1 (String.length body - 1)) 10
             else named_entity body
           in
           (match decoded with
@@ -138,10 +389,13 @@ let decode_entities s =
       | _ ->
           Buffer.add_char buf s.[i];
           go (i + 1)
-    else begin
-      Buffer.add_char buf s.[i];
-      go (i + 1)
-    end
+    else
+      let rec run_end j =
+        if j < len && s.[j] <> '&' then run_end (j + 1) else j
+      in
+      let j = run_end i in
+      Buffer.add_substring buf s i (j - i);
+      go j
   in
   go 0;
   Buffer.contents buf
@@ -155,19 +409,17 @@ type html_event =
 
 let parse_attrs s =
   let len = String.length s in
-  let rec skip_ws i =
-    if i < len && (s.[i] = ' ' || s.[i] = '\t' || s.[i] = '\n' || s.[i] = '\r')
-    then skip_ws (i + 1)
-    else i
-  in
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\x0c' in
+  let rec skip_ws i = if i < len && is_ws s.[i] then skip_ws (i + 1) else i in
   let rec go i acc =
     let i = skip_ws i in
     if i >= len || s.[i] = '/' then List.rev acc
     else
       let start = i in
       let rec name_end j =
-        if j < len && s.[j] <> '=' && s.[j] <> ' ' && s.[j] <> '\t'
-           && s.[j] <> '\n' && s.[j] <> '/' && s.[j] <> '>'
+        if
+          j < len && s.[j] <> '=' && (not (is_ws s.[j])) && s.[j] <> '/'
+          && s.[j] <> '>'
         then name_end (j + 1)
         else j
       in
@@ -176,33 +428,132 @@ let parse_attrs s =
       else
         let name = String.lowercase_ascii (String.sub s start (j - start)) in
         let j = skip_ws j in
-        if j < len && s.[j] = '=' then
-          let j = skip_ws (j + 1) in
-          if j < len && (s.[j] = '"' || s.[j] = '\'') then
-            let quote = s.[j] in
-            let rec value_end k =
-              if k < len && s.[k] <> quote then value_end (k + 1) else k
-            in
-            let k = value_end (j + 1) in
-            let value = decode_entities (String.sub s (j + 1) (k - j - 1)) in
-            go (min len (k + 1)) ((name, value) :: acc)
-          else
-            let rec value_end k =
-              if k < len && s.[k] <> ' ' && s.[k] <> '\t' && s.[k] <> '\n'
-                 && s.[k] <> '>'
-              then value_end (k + 1)
-              else k
-            in
-            let k = value_end j in
-            go k ((name, decode_entities (String.sub s j (k - j))) :: acc)
-        else go j ((name, "") :: acc)
+        let value, next =
+          if j < len && s.[j] = '=' then
+            let j = skip_ws (j + 1) in
+            if j < len && (s.[j] = '"' || s.[j] = '\'') then
+              let quote = s.[j] in
+              let rec value_end k =
+                if k < len && s.[k] <> quote then value_end (k + 1) else k
+              in
+              let k = value_end (j + 1) in
+              (decode_entities (String.sub s (j + 1) (k - j - 1)), min len (k + 1))
+            else
+              let rec value_end k =
+                if k < len && (not (is_ws s.[k])) && s.[k] <> '>' then
+                  value_end (k + 1)
+                else k
+              in
+              let k = value_end j in
+              (decode_entities (String.sub s j (k - j)), k)
+          else ("", j)
+        in
+        (* htmlparser2 keeps the first occurrence of a duplicate
+           attribute. *)
+        if List.mem_assoc name acc then go next acc
+        else go next ((name, value) :: acc)
   in
   go 0 []
+
+let void_tags =
+  [
+    "area"; "base"; "br"; "col"; "embed"; "hr"; "img"; "input"; "link";
+    "meta"; "param"; "source"; "track"; "wbr";
+  ]
+
+let raw_text_tags =
+  [ "script"; "style"; "xmp"; "iframe"; "noembed"; "noframes" ]
+
+let rcdata_tags = [ "textarea"; "title" ]
+
+(* htmlparser2's openImpliesClose: opening the key tag implicitly closes
+   an open element whose name is in the set, repeatedly. *)
+let implied_close new_tag open_tag =
+  match new_tag with
+  | "tr" -> List.mem open_tag [ "tr"; "th"; "td" ]
+  | "th" | "td" -> List.mem open_tag [ "th"; "td" ]
+  | "thead" | "tbody" | "tfoot" ->
+      List.mem open_tag [ "thead"; "tbody"; "tfoot"; "tr"; "th"; "td" ]
+  | "body" -> List.mem open_tag [ "head"; "link"; "script" ]
+  | "li" -> open_tag = "li"
+  | "option" -> open_tag = "option"
+  | "optgroup" -> List.mem open_tag [ "optgroup"; "option" ]
+  | "dd" | "dt" -> List.mem open_tag [ "dd"; "dt" ]
+  | "button" -> open_tag = "button"
+  | "select" | "input" | "keygen" | "textarea" ->
+      List.mem open_tag [ "input"; "keygen"; "textarea"; "select" ]
+  | "address" | "article" | "aside" | "blockquote" | "details" | "div"
+  | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form"
+  | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup"
+  | "hr" | "listing" | "main" | "menu" | "nav" | "ol" | "p" | "plaintext"
+  | "pre" | "section" | "table" | "ul" ->
+      open_tag = "p"
+  | _ -> false
 
 let html_events html =
   let len = String.length html in
   let events = ref [] in
   let push event = events := event :: !events in
+  let open_stack = ref [] in
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\x0c' in
+  let lower_sub start length =
+    String.lowercase_ascii (String.sub html start length)
+  in
+  let close_through name =
+    if List.mem name !open_stack then
+      let rec go = function
+        | [] -> []
+        | top :: rest ->
+            push (Close_tag top);
+            if top = name then rest else go rest
+      in
+      open_stack := go !open_stack
+  in
+  let emit_open name attrs self_closing =
+    let rec implied () =
+      match !open_stack with
+      | top :: rest when implied_close name top ->
+          push (Close_tag top);
+          open_stack := rest;
+          implied ()
+      | _ -> ()
+    in
+    implied ();
+    push (Open_tag (name, attrs, self_closing));
+    if self_closing || List.mem name void_tags then push (Close_tag name)
+    else open_stack := name :: !open_stack
+  in
+  let find_tag_end i =
+    (* index of the closing '>', respecting quoted attribute values *)
+    let rec go j quote =
+      if j >= len then None
+      else
+        match quote with
+        | Some q -> if html.[j] = q then go (j + 1) None else go (j + 1) quote
+        | None ->
+            if html.[j] = '>' then Some j
+            else if html.[j] = '"' || html.[j] = '\'' then
+              go (j + 1) (Some html.[j])
+            else go (j + 1) None
+    in
+    go i None
+  in
+  let find_raw_close name i =
+    let needle = "</" ^ name in
+    let nlen = String.length needle in
+    let rec go j =
+      if j + nlen > len then None
+      else if lower_sub j nlen = needle then
+        let after = j + nlen in
+        if
+          after >= len || is_ws html.[after] || html.[after] = '/'
+          || html.[after] = '>'
+        then Some j
+        else go (j + 1)
+      else go (j + 1)
+    in
+    go i
+  in
   let rec go i =
     if i >= len then ()
     else if html.[i] = '<' then
@@ -210,47 +561,96 @@ let html_events html =
         match find_sub_from html "-->" (i + 4) with
         | Some j -> go (j + 3)
         | None -> ()
-      else
+      else if
+        starts_with (String.sub html i (min 9 (len - i))) "<![CDATA["
+      then
+        match find_sub_from html "]]>" (i + 9) with
+        | Some j ->
+            push (Html_text (String.sub html (i + 9) (j - i - 9)));
+            go (j + 3)
+        | None -> ()
+      else if
+        i + 1 < len && (html.[i + 1] = '!' || html.[i + 1] = '?')
+      then
+        (* doctype / bogus comment / processing instruction *)
         match String.index_from_opt html i '>' with
-        | None ->
-            push (Html_text (decode_entities (String.sub html i (len - i))))
+        | Some j -> go (j + 1)
+        | None -> ()
+      else if i + 1 < len && html.[i + 1] = '/' then
+        match find_tag_end (i + 2) with
+        | None -> push (Html_text (decode_entities (String.sub html i (len - i))))
+        | Some j ->
+            let inside = trim (String.sub html (i + 2) (j - i - 2)) in
+            let name =
+              inside |> String.split_on_char ' ' |> List.hd
+              |> String.split_on_char '\t' |> List.hd
+              |> String.lowercase_ascii
+            in
+            if name <> "" then close_through name;
+            go (j + 1)
+      else if
+        i + 1 < len
+        && ((html.[i + 1] >= 'a' && html.[i + 1] <= 'z')
+           || (html.[i + 1] >= 'A' && html.[i + 1] <= 'Z'))
+      then
+        match find_tag_end (i + 1) with
+        | None -> push (Html_text (decode_entities (String.sub html i (len - i))))
         | Some j ->
             let inside = String.sub html (i + 1) (j - i - 1) in
             let inside_trim = trim inside in
-            if inside_trim = "" || inside_trim.[0] = '!' || inside_trim.[0] = '?'
-            then go (j + 1)
-            else if inside_trim.[0] = '/' then begin
-              let name =
-                String.sub inside_trim 1 (String.length inside_trim - 1)
-                |> trim
-                |> String.split_on_char ' '
-                |> List.hd
-                |> String.lowercase_ascii
+            let self_closing = ends_with inside_trim "/" in
+            let body =
+              if self_closing then
+                String.sub inside_trim 0 (String.length inside_trim - 1)
+              else inside_trim
+            in
+            let name, rest =
+              let rec name_end k =
+                if
+                  k < String.length body && (not (is_ws body.[k]))
+                  && body.[k] <> '/'
+                then name_end (k + 1)
+                else k
               in
-              push (Close_tag name);
-              go (j + 1)
+              let k = name_end 0 in
+              ( String.lowercase_ascii (String.sub body 0 k),
+                String.sub body k (String.length body - k) )
+            in
+            emit_open name (parse_attrs rest) self_closing;
+            if
+              (not self_closing)
+              && (List.mem name raw_text_tags || List.mem name rcdata_tags)
+            then begin
+              match find_raw_close name (j + 1) with
+              | Some close_start ->
+                  let content =
+                    String.sub html (j + 1) (close_start - j - 1)
+                  in
+                  if content <> "" then
+                    push
+                      (Html_text
+                         (if List.mem name rcdata_tags then
+                            decode_entities content
+                          else content));
+                  go close_start
+              | None ->
+                  let content = String.sub html (j + 1) (len - j - 1) in
+                  if content <> "" then
+                    push
+                      (Html_text
+                         (if List.mem name rcdata_tags then
+                            decode_entities content
+                          else content))
             end
-            else begin
-              let self_closing = ends_with inside_trim "/" in
-              let body =
-                if self_closing then
-                  String.sub inside_trim 0 (String.length inside_trim - 1)
-                else inside_trim
-              in
-              let name, rest =
-                match
-                  List.find_map
-                    (fun sep -> split_once body sep)
-                    [ " "; "\t"; "\n"; "\r" ]
-                with
-                | Some (name, rest) -> (name, rest)
-                | None -> (body, "")
-              in
-              push
-                (Open_tag
-                   (String.lowercase_ascii name, parse_attrs rest, self_closing));
-              go (j + 1)
+            else if (not self_closing) && name = "plaintext" then begin
+              let content = String.sub html (j + 1) (len - j - 1) in
+              if content <> "" then push (Html_text content)
             end
+            else go (j + 1)
+      else begin
+        push (Html_text "<");
+        go (i + 1)
+      end
     else
       let j =
         match String.index_from_opt html i '<' with
@@ -261,6 +661,8 @@ let html_events html =
       go j
   in
   go 0;
+  (* htmlparser2 closes every still-open element at end of input. *)
+  List.iter (fun name -> push (Close_tag name)) !open_stack;
   List.rev !events
 
 let attr name attrs = List.assoc_opt name attrs
@@ -484,222 +886,1220 @@ module Webfetch = struct
       (html_events html);
     trim (Buffer.contents buf)
 
-  let markdown_omitted = omitted_tags @ [ "meta"; "link"; "template"; "head" ]
+  (* HTML to Markdown conversion, ported 1:1 from the original
+     packages/core/src/tool/html-markdown.ts state machine. *)
+  let markdown_omitted =
+    [
+      "script"; "style"; "noscript"; "iframe"; "object"; "embed"; "meta";
+      "link"; "template";
+    ]
 
-  let block_tags =
+  let markdown_blocks =
     [
       "address"; "article"; "aside"; "details"; "dialog"; "div"; "dl";
       "fieldset"; "figcaption"; "figure"; "footer"; "form"; "header";
-      "main"; "nav"; "p"; "section"; "summary"; "h1"; "h2"; "h3"; "h4";
-      "h5"; "h6"; "ul"; "ol"; "table"; "blockquote"; "pre"; "hr";
+      "main"; "nav"; "p"; "section"; "summary";
     ]
 
-  let collapse_ws text =
-    let buf = Buffer.create (String.length text) in
-    let pending = ref false in
-    String.iter
-      (fun c ->
-        if c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\x0c' then
-          pending := true
+  let content_bytes = max_response_bytes - (64 * 1024)
+
+  let is_js_space_at s i =
+    (* ASCII whitespace plus the common Unicode space separators, as
+       matched by JavaScript String.prototype.trim. *)
+    let c = s.[i] in
+    if
+      c = ' ' || c = '\t' || c = '\n' || c = '\x0b' || c = '\x0c'
+      || c = '\r'
+    then 1
+    else if starts_with (String.sub s i (min 2 (String.length s - i))) "\xc2\xa0"
+    then 2
+    else if
+      List.exists
+        (fun seq ->
+          starts_with (String.sub s i (min 3 (String.length s - i))) seq)
+        [
+          "\xe1\x9a\x80"; "\xe2\x80\x80"; "\xe2\x80\x81"; "\xe2\x80\x82";
+          "\xe2\x80\x83"; "\xe2\x80\x84"; "\xe2\x80\x85"; "\xe2\x80\x86";
+          "\xe2\x80\x87"; "\xe2\x80\x88"; "\xe2\x80\x89"; "\xe2\x80\x8a";
+          "\xe2\x80\xa8"; "\xe2\x80\xa9"; "\xe2\x80\xaf"; "\xe2\x81\x9f";
+          "\xe3\x80\x80"; "\xef\xbb\xbf";
+        ]
+    then 3
+    else 0
+
+  let trim_js s =
+    let len = String.length s in
+    let rec left i =
+      if i >= len then i
+      else
+        let width = is_js_space_at s i in
+        if width = 0 then i else left (i + width)
+    in
+    let start = left 0 in
+    let rec right i =
+      if i <= start then i
+      else
+        (* find the start of the last code point *)
+        let rec back j =
+          if j <= start then start
+          else
+            let c = Char.code s.[j - 1] in
+            if c < 0x80 || c >= 0xc0 then j - 1 else back (j - 1)
+        in
+        let j = back i in
+        if is_js_space_at s j > 0 then right j else i
+    in
+    let stop = right len in
+    if stop <= start then "" else String.sub s start (stop - start)
+
+  let replace_ws_runs s replacement =
+    (* [\t\r\n ]+ -> replacement *)
+    let buf = Buffer.create (String.length s) in
+    let rec go i in_run =
+      if i < String.length s then
+        let c = s.[i] in
+        if c = '\t' || c = '\r' || c = '\n' || c = ' ' then begin
+          if not in_run then Buffer.add_string buf replacement;
+          go (i + 1) true
+        end
         else begin
-          if !pending then Buffer.add_char buf ' ';
-          pending := false;
-          Buffer.add_char buf c
-        end)
-      text;
-    if !pending then Buffer.add_char buf ' ';
+          Buffer.add_char buf c;
+          go (i + 1) false
+        end
+    in
+    go 0 false;
     Buffer.contents buf
 
-  let escape_markdown text =
-    let buf = Buffer.create (String.length text + 8) in
-    String.iter
-      (fun c ->
-        if List.mem c [ '\\'; '`'; '*'; '_'; '['; ']'; '<'; '>'; '|'; '~' ]
-        then Buffer.add_char buf '\\';
-        Buffer.add_char buf c)
-      text;
+  let escape_with s chars =
+    let buf = Buffer.create (String.length s + 8) in
+    let len = String.length s in
+    let table = Array.make 256 false in
+    List.iter (fun c -> table.(Char.code c) <- true) chars;
+    let rec go i =
+      if i < len then
+        if table.(Char.code s.[i]) then begin
+          Buffer.add_char buf '\\';
+          Buffer.add_char buf s.[i];
+          go (i + 1)
+        end
+        else
+          let rec run_end j =
+            if j < len && not table.(Char.code s.[j]) then run_end (j + 1)
+            else j
+          in
+          let j = run_end i in
+          Buffer.add_substring buf s i (j - i);
+          go j
+    in
+    go 0;
     Buffer.contents buf
+
+  type md_link = { href : string; title : string option }
+
+  type md_marker = {
+    index : int;
+    block : int;
+    mutable leading_space : bool;
+    previous : md_marker option;
+  }
+
+  type md_code = {
+    inline : bool;
+    text : Buffer.t;
+    mutable language : string option;
+  }
+
+  type md_list = {
+    ordered : bool;
+    mutable next : int;
+    previous : md_list option;
+  }
+
+  type md_item = { indent : string; previous : md_item option }
+
+  type md_table = {
+    start : int;
+    rows : string list list ref;
+    mutable row : string list ref option;
+    mutable caption : string option;
+    mutable fallback : bool;
+    previous : md_table option;
+  }
+
+  type md_details = {
+    open_ : bool;
+    mutable summary : bool;
+    previous : md_details option;
+  }
+
+  type md_frame = {
+    mutable suppressed : bool;
+    mutable link : md_link option;
+    mutable suspended_link : md_link option;
+    mutable marker : md_marker option;
+    mutable code : md_code option;
+    mutable link_code : md_code option;
+    mutable resumed_code : md_code option;
+    mutable list : md_list option;
+    mutable item : md_item option;
+    mutable table : md_table option;
+    mutable cell_start : int option;
+    mutable caption_start : int option;
+    mutable details : md_details option;
+  }
+
+  let new_frame suppressed =
+    {
+      suppressed;
+      link = None;
+      suspended_link = None;
+      marker = None;
+      code = None;
+      link_code = None;
+      resumed_code = None;
+      list = None;
+      item = None;
+      table = None;
+      cell_start = None;
+      caption_start = None;
+      details = None;
+    }
+
+  type md_chunk = { mutable text : string; mutable raw : bool }
+
+  let parse_int_js value =
+    let len = String.length value in
+    let rec skip i =
+      if
+        i < len
+        && (value.[i] = ' ' || value.[i] = '\t' || value.[i] = '\n'
+           || value.[i] = '\r')
+      then skip (i + 1)
+      else i
+    in
+    let i = skip 0 in
+    let sign, i =
+      if i < len && value.[i] = '-' then (-1, i + 1)
+      else if i < len && value.[i] = '+' then (1, i + 1)
+      else (1, i)
+    in
+    let rec digits j acc =
+      if j < len && value.[j] >= '0' && value.[j] <= '9' then
+        digits (j + 1) ((acc * 10) + Char.code value.[j] - Char.code '0')
+      else (j, acc)
+    in
+    let j, acc = digits i 0 in
+    if j = i then None else Some (sign * acc)
 
   let convert_html_to_markdown html =
-    let out = Buffer.create (min (String.length html) max_response_bytes) in
-    let skip = ref 0 in
-    let pre = ref 0 in
-    let quote = ref 0 in
-    let lists = ref [] in
-    (* (ordered, next index) stack *)
-    let link = ref None in
-    (* (href, buffer) while inside <a> *)
-    let row_cells = ref None in
-    let cell_count = ref 0 in
-    let first_row = ref true in
-    let emit text =
-      match !link with
-      | Some (_, buf) -> Buffer.add_string buf text
-      | None -> Buffer.add_string out text
+    let chunks = ref (Array.make 1024 { text = ""; raw = false }) in
+    let chunk_count = ref 0 in
+    let push_chunk text =
+      if !chunk_count >= Array.length !chunks then begin
+        let grown = Array.make (Array.length !chunks * 2) { text = ""; raw = false } in
+        Array.blit !chunks 0 grown 0 !chunk_count;
+        chunks := grown
+      end;
+      !chunks.(!chunk_count) <- { text; raw = false };
+      incr chunk_count
     in
-    let at_line_start () =
-      let len = Buffer.length out in
-      len = 0 || Buffer.nth out (len - 1) = '\n'
-    in
-    let block_break () =
-      if Buffer.length out > 0 && not (ends_with (Buffer.contents out) "\n\n")
-      then begin
-        if not (at_line_start ()) then Buffer.add_char out '\n';
-        Buffer.add_char out '\n'
+    let stack : md_frame list ref = ref [] in
+    let pending_space = ref false in
+    let pending_indent = ref "" in
+    let last = ref "" in
+    let quote_depth = ref 0 in
+    let needs_quote_prefix = ref false in
+    let block_count = ref 0 in
+    let depth = ref 0 in
+    let stopped = ref false in
+    let output_bytes = ref 0 in
+    let active_code : md_code option ref = ref None in
+    let active_link : md_link option ref = ref None in
+    let link_open = ref false in
+    let active_marker : md_marker option ref = ref None in
+    let active_list : md_list option ref = ref None in
+    let active_item : md_item option ref = ref None in
+    let active_table : md_table option ref = ref None in
+    let active_cell = ref false in
+    let table_depth = ref 0 in
+    let fallback_suppressed_depth = ref 0 in
+    let fallback_omitted_depth = ref 0 in
+    let active_details : md_details option ref = ref None in
+    let append ?(content = false) value =
+      let limit = if content then content_bytes else max_response_bytes in
+      if value <> "" && !output_bytes < limit then begin
+        let bytes = String.length value in
+        let remaining = limit - !output_bytes in
+        let next =
+          if bytes <= remaining then value else slice_bytes value remaining
+        in
+        if next <> "" then begin
+          push_chunk next;
+          output_bytes := !output_bytes + String.length next;
+          last := String.sub next (String.length next - 1) 1
+        end
       end
     in
-    let quote_prefix () =
-      if !quote > 0 && at_line_start () then
-        for _ = 1 to min 8 !quote do
-          Buffer.add_string out "> "
-        done
+    let append_raw value =
+      let before = !chunk_count in
+      append value;
+      if !chunk_count > before then !chunks.(!chunk_count - 1).raw <- true
+    in
+    let take start =
+      let parts = ref [] in
+      for i = !chunk_count - 1 downto start do
+        parts := !chunks.(i).text :: !parts
+      done;
+      let value = String.concat "" !parts in
+      chunk_count := start;
+      output_bytes := !output_bytes - String.length value;
+      value
+    in
+    let quote_prefix () = String.concat "" (List.init (min 8 !quote_depth) (fun _ -> "> ")) in
+    let prefix_quote () =
+      if !needs_quote_prefix && !quote_depth > 0 && not !active_cell then begin
+        append (quote_prefix ());
+        needs_quote_prefix := false
+      end
+    in
+    let rec flush_space () =
+      if !pending_space then begin
+        let handled =
+          match !active_marker with
+          | Some marker
+            when !chunk_count = marker.index + 1 && !last <> " "
+                 && !last <> "\n" && marker.index >= 0 ->
+              let chunk = !chunks.(marker.index) in
+              if not chunk.raw then chunk.text <- " " ^ chunk.text;
+              incr output_bytes;
+              marker.leading_space <- true;
+              true
+          | _ -> false
+        in
+        if not handled && !last <> "" && !last <> "\n" && !last <> " " then
+          append " ";
+        pending_space := false
+      end
+    and inline ?(open_ = false) ?(content = false) value =
+      if open_ then flush_space ();
+      prefix_quote ();
+      if !pending_indent <> "" then begin
+        append !pending_indent;
+        pending_indent := ""
+      end;
+      (match !active_link with
+       | Some _ when not !link_open ->
+           append "[";
+           link_open := true
+       | _ -> ());
+      append ~content value
+    and destination value =
+      replace_ws_runs (escape_with value [ '\\'; '('; ')' ]) "%20"
+    and title_text = function
+      | None -> ""
+      | Some value ->
+          let normalized = trim_js (replace_ws_runs value " ") in
+          if normalized = "" && value = "" then ""
+          else " \"" ^ escape_with normalized [ '\\'; '"' ] ^ "\""
+    and close_link link =
+      append ("](" ^ destination link.href ^ title_text link.title ^ ")")
+    and block () =
+      (match !active_link with
+       | Some link when !link_open ->
+           close_link link;
+           link_open := false
+       | _ -> ());
+      pending_space := false;
+      append "\n\n";
+      incr block_count;
+      needs_quote_prefix := !quote_depth > 0;
+      pending_indent :=
+        (match !active_item with Some item -> item.indent | None -> "")
+    and suspend_link frame =
+      match !active_link with
+      | None -> ()
+      | Some link ->
+          frame.suspended_link <- Some link;
+          block ();
+          active_link := None;
+          link_open := false
+    and text value =
+      match !active_code with
+      | Some code -> Buffer.add_string code.text value
+      | None ->
+          let len = String.length value in
+          let rec go i =
+            if i < len then
+              let c = value.[i] in
+              if c = '\t' || c = '\n' || c = '\x0c' || c = '\r' || c = ' '
+              then begin
+                pending_space := true;
+                go (i + 1)
+              end
+              else
+                let rec part_end j =
+                  if
+                    j < len
+                    && not
+                         (List.mem value.[j]
+                            [ '\t'; '\n'; '\x0c'; '\r'; ' ' ])
+                  then part_end (j + 1)
+                  else j
+                in
+                let j = part_end i in
+                let part = String.sub value i (j - i) in
+                let escaped =
+                  escape_with part
+                    [ '\\'; '`'; '*'; '_'; '['; ']'; '<'; '>'; '|'; '~' ]
+                in
+                let escaped =
+                  if
+                    String.length part > 0
+                    && List.mem part.[0] [ '#'; '+'; '-' ]
+                  then "\\" ^ escaped
+                  else escaped
+                in
+                let escaped =
+                  let rec digits k =
+                    if k < String.length part && part.[k] >= '0'
+                       && part.[k] <= '9'
+                    then digits (k + 1)
+                    else k
+                  in
+                  let k = digits 0 in
+                  if k > 0 && k < String.length part && part.[k] = '.' then
+                    (* the dot is unescaped in [escaped] at the same
+                       offset, since digits are never escaped *)
+                    String.sub escaped 0 k ^ "\\."
+                    ^ String.sub escaped (k + 1)
+                        (String.length escaped - k - 1)
+                  else escaped
+                in
+                inline ~open_:true ~content:true escaped;
+                go j
+          in
+          go 0
+    and finish_code (code : md_code) =
+      let code_text = Buffer.contents code.text in
+      if code.inline && code_text = "" then ()
+      else begin
+        let backticks = ref 0 and tildes = ref 0 in
+        let current_backticks = ref 0 and current_tildes = ref 0 in
+        String.iter
+          (fun c ->
+            current_backticks := if c = '`' then !current_backticks + 1 else 0;
+            current_tildes := if c = '~' then !current_tildes + 1 else 0;
+            backticks := max !backticks !current_backticks;
+            tildes := max !tildes !current_tildes)
+          code_text;
+        if code.inline then begin
+          let fence = String.make (max 1 (!backticks + 1)) '`' in
+          flush_space ();
+          prefix_quote ();
+          let available =
+            max 0 (content_bytes - !output_bytes - (String.length fence * 2))
+          in
+          let rec fit payload =
+            if payload <> "" then begin
+              let all_spaces =
+                let rec go i =
+                  i >= String.length payload || (payload.[i] = ' ' && go (i + 1))
+                in
+                go 0
+              in
+              let padding =
+                if
+                  (not all_spaces)
+                  && (payload.[0] = ' ' || payload.[0] = '`'
+                     || payload.[String.length payload - 1] = ' '
+                     || payload.[String.length payload - 1] = '`')
+                then " "
+                else ""
+              in
+              let bytes = String.length payload in
+              if bytes + (String.length padding * 2) <= available then
+                append_raw (fence ^ padding ^ payload ^ padding ^ fence)
+              else fit (slice_bytes payload (bytes - 1))
+            end
+          in
+          fit (slice_bytes code_text available)
+        end
+        else if !active_cell then text code_text
+        else begin
+          let marker = if !backticks <= !tildes then '`' else '~' in
+          let run = if marker = '`' then !backticks else !tildes in
+          let fence = String.make (max 3 (run + 1)) marker in
+          block ();
+          let prefix =
+            fence ^ Option.value code.language ~default:"" ^ "\n"
+          in
+          let quote = if !quote_depth > 0 then quote_prefix () else "" in
+          let rec fit payload =
+            let candidate =
+              prefix ^ payload
+              ^ (if ends_with payload "\n" then "" else "\n")
+              ^ fence
+            in
+            let value =
+              if quote = "" then candidate
+              else
+                String.split_on_char '\n' candidate
+                |> List.map (fun line -> quote ^ line)
+                |> String.concat "\n"
+            in
+            let value_bytes = String.length value in
+            if !output_bytes + value_bytes <= content_bytes then begin
+              append_raw value;
+              block ()
+            end
+            else if payload <> "" then begin
+              let excess =
+                value_bytes - max 0 (content_bytes - !output_bytes)
+              in
+              fit
+                (slice_bytes payload
+                   (max 0 (String.length payload - excess)))
+            end
+          in
+          fit code_text
+        end
+      end
+    in
+    let inline_marker = function
+      | "strong" | "b" -> Some "**"
+      | "em" | "i" -> Some "*"
+      | "s" | "strike" | "del" -> Some "~~"
+      | _ -> None
+    in
+    let language_of_class value =
+      let capture_at i =
+        let rec go j =
+          if
+            j < String.length value
+            && not (List.mem value.[j] [ ' '; '\t'; '\n'; '\x0c'; '\r' ])
+          then go (j + 1)
+          else j
+        in
+        let j = go i in
+        if j = i then None else Some (String.sub value i (j - i))
+      in
+      let rec search i =
+        if i >= String.length value then None
+        else if starts_with (String.sub value i (min 9 (String.length value - i))) "language-"
+        then capture_at (i + 9)
+        else if starts_with (String.sub value i (min 5 (String.length value - i))) "lang-"
+        then capture_at (i + 5)
+        else search (i + 1)
+      in
+      search 0
+    in
+    let find_frame predicate = List.find_opt predicate !stack in
+    let on_open name attrs =
+      incr depth;
+      if !depth > 10_000 then begin
+        (match !stack with
+         | top :: _ when top.suppressed ->
+             let total = List.length !stack in
+             let rec visible index = function
+               | [] -> -1
+               | frame :: _ when not frame.suppressed -> total - 1 - index
+               | _ :: rest -> visible (index + 1) rest
+             in
+             fallback_suppressed_depth := visible 0 !stack + 2
+         | _ -> ());
+        active_code := None;
+        stopped := true
+      end;
+      if !stopped then begin
+        if List.mem name markdown_omitted then incr fallback_omitted_depth
+        else pending_space := true
+      end
+      else begin
+        let parent_suppressed =
+          match !stack with top :: _ -> top.suppressed | [] -> false
+        in
+        let frame =
+          new_frame (parent_suppressed || List.mem name markdown_omitted)
+        in
+        let hidden =
+          attr "hidden" attrs <> None
+          || (match attr "aria-hidden" attrs with
+              | Some value -> String.lowercase_ascii value = "true"
+              | None -> false)
+          || name = "head"
+        in
+        let details = !active_details in
+        if
+          hidden
+          || (match details with
+              | Some details ->
+                  (not details.open_) && (not details.summary)
+                  && name <> "summary"
+              | None -> false)
+        then frame.suppressed <- true;
+        stack := frame :: !stack;
+        if not frame.suppressed then begin
+          match !active_code with
+          | Some code when not code.inline ->
+              if name = "br" then Buffer.add_char code.text '\n';
+              if name = "code" then
+                (match attr "class" attrs with
+                 | Some class_ ->
+                     (match language_of_class class_ with
+                      | Some language -> code.language <- Some language
+                      | None -> ())
+                 | None -> ())
+          | _ -> (
+              match name with
+              | "details" ->
+                  let details =
+                    {
+                      open_ = attr "open" attrs <> None;
+                      summary = false;
+                      previous = !active_details;
+                    }
+                  in
+                  frame.details <- Some details;
+                  active_details := Some details;
+                  block ()
+              | "summary" ->
+                  (match details with
+                   | Some details -> details.summary <- true
+                   | None -> ());
+                  block ()
+              | "pre" ->
+                  suspend_link frame;
+                  let code =
+                    { inline = false; text = Buffer.create 64; language = None }
+                  in
+                  frame.code <- Some code;
+                  active_code := Some code
+              | "code" -> (
+                  match !active_code with
+                  | Some code when code.inline -> ()
+                  | _ ->
+                      let code =
+                        {
+                          inline = true;
+                          text = Buffer.create 64;
+                          language = None;
+                        }
+                      in
+                      frame.code <- Some code;
+                      active_code := Some code)
+              | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" ->
+                  block ();
+                  inline
+                    (String.make (Char.code name.[1] - Char.code '0') '#'
+                    ^ " ")
+              | _ when List.mem name markdown_blocks ->
+                  suspend_link frame;
+                  if not (name = "p" && !last = " ") then block ()
+              | "br" ->
+                  pending_space := false;
+                  inline "  \n";
+                  needs_quote_prefix := !quote_depth > 0
+              | "hr" ->
+                  block ();
+                  inline "---";
+                  block ()
+              | _ when inline_marker name <> None ->
+                  let marker = Option.get (inline_marker name) in
+                  inline ~open_:true marker;
+                  let frame_marker =
+                    {
+                      index = !chunk_count - 1;
+                      block = !block_count;
+                      leading_space = false;
+                      previous = !active_marker;
+                    }
+                  in
+                  frame.marker <- Some frame_marker;
+                  active_marker := Some frame_marker
+              | "a" ->
+                  (match (!active_link, !active_code) with
+                   | Some link, Some code when code.inline -> (
+                       let parent =
+                         find_frame (fun candidate ->
+                             (match candidate.link with
+                              | Some candidate_link -> candidate_link == link
+                              | None -> false)
+                             &&
+                             match candidate.link_code with
+                             | Some candidate_code -> candidate_code == code
+                             | None -> false)
+                       in
+                       match parent with
+                       | Some parent ->
+                           finish_code code;
+                           if !link_open then close_link link;
+                           active_code := parent.resumed_code;
+                           parent.link <- None;
+                           parent.link_code <- None;
+                           active_link := None;
+                           link_open := false
+                       | None -> ())
+                   | _ -> ());
+                  (match !active_code with
+                   | Some code when code.inline ->
+                       frame.resumed_code <- Some code;
+                       if Buffer.length code.text > 0 then finish_code code;
+                       Buffer.clear code.text;
+                       active_code := None;
+                       let link =
+                         {
+                           href = Option.value (attr "href" attrs) ~default:"";
+                           title = attr "title" attrs;
+                         }
+                       in
+                       frame.link <- Some link;
+                       active_link := Some link;
+                       link_open := true;
+                       inline ~open_:true "[";
+                       let link_code =
+                         {
+                           inline = true;
+                           text = Buffer.create 64;
+                           language = None;
+                         }
+                       in
+                       frame.link_code <- Some link_code;
+                       active_code := Some link_code
+                   | _ ->
+                       (match !active_link with
+                        | Some link ->
+                            if !link_open then close_link link;
+                            (match
+                               find_frame (fun candidate ->
+                                   match candidate.link with
+                                   | Some candidate_link ->
+                                       candidate_link == link
+                                   | None -> false)
+                             with
+                             | Some parent -> parent.link <- None
+                             | None -> ());
+                            active_link := None;
+                            link_open := false
+                        | None -> ());
+                       let link =
+                         {
+                           href = Option.value (attr "href" attrs) ~default:"";
+                           title = attr "title" attrs;
+                         }
+                       in
+                       frame.link <- Some link;
+                       active_link := Some link;
+                       link_open := true;
+                       inline ~open_:true "[")
+              | "img" ->
+                  let alt =
+                    escape_with
+                      (Option.value (attr "alt" attrs) ~default:"")
+                      [ '\\'; ']' ]
+                  in
+                  let close =
+                    "]("
+                    ^ destination (Option.value (attr "src" attrs) ~default:"")
+                    ^ title_text (attr "title" attrs)
+                    ^ ")"
+                  in
+                  let available =
+                    content_bytes - !output_bytes
+                    - String.length ("![" ^ close)
+                  in
+                  inline ~open_:true
+                    ("![" ^ slice_bytes alt (max 0 available) ^ close)
+              | "blockquote" ->
+                  suspend_link frame;
+                  block ();
+                  incr quote_depth;
+                  needs_quote_prefix := true
+              | "ul" | "ol" ->
+                  suspend_link frame;
+                  let start =
+                    match attr "start" attrs with
+                    | Some value -> Option.value (parse_int_js value) ~default:1
+                    | None -> 1
+                  in
+                  let list =
+                    {
+                      ordered = name = "ol";
+                      next = start;
+                      previous = !active_list;
+                    }
+                  in
+                  frame.list <- Some list;
+                  active_list := Some list;
+                  block ()
+              | "li" ->
+                  block ();
+                  (match (attr "value" attrs, !active_list) with
+                   | Some value, Some list when list.ordered -> (
+                       match parse_int_js value with
+                       | Some parsed -> list.next <- parsed
+                       | None -> ())
+                   | _ -> ());
+                  let marker =
+                    match !active_list with
+                    | Some list when list.ordered ->
+                        let marker = string_of_int list.next ^ "." in
+                        list.next <- list.next + 1;
+                        marker
+                    | _ -> "-"
+                  in
+                  let parent_indent =
+                    match !active_item with
+                    | Some item ->
+                        String.sub item.indent 0
+                          (min 24 (String.length item.indent))
+                    | None -> ""
+                  in
+                  let prefix = parent_indent ^ marker ^ " " in
+                  let item =
+                    {
+                      indent = String.make (String.length prefix) ' ';
+                      previous = !active_item;
+                    }
+                  in
+                  frame.item <- Some item;
+                  active_item := Some item;
+                  pending_indent := "";
+                  inline prefix
+              | "table" ->
+                  suspend_link frame;
+                  incr table_depth;
+                  if !table_depth = 1 then begin
+                    block ();
+                    let table =
+                      {
+                        start = !chunk_count;
+                        rows = ref [];
+                        row = None;
+                        caption = None;
+                        fallback = false;
+                        previous = !active_table;
+                      }
+                    in
+                    frame.table <- Some table;
+                    active_table := Some table
+                  end
+                  else pending_space := true
+              | "tr" ->
+                  if !table_depth <> 1 then pending_space := true
+                  else
+                    (match !active_table with
+                     | Some table -> table.row <- Some (ref [])
+                     | None -> ())
+              | "th" | "td" ->
+                  if !table_depth <> 1 then pending_space := true
+                  else begin
+                    if attr "colspan" attrs <> None
+                       || attr "rowspan" attrs <> None
+                    then
+                      (match !active_table with
+                       | Some table -> table.fallback <- true
+                       | None -> ());
+                    frame.cell_start <- Some !chunk_count;
+                    active_cell := true
+                  end
+              | "caption" -> frame.caption_start <- Some !chunk_count
+              | "dt" ->
+                  block ();
+                  inline "**"
+              | "dd" -> inline "\n: "
+              | _ -> ())
+        end
+      end
+    in
+    let on_text value =
+      if !stopped then begin
+        if !fallback_suppressed_depth = 0 && !fallback_omitted_depth = 0
+        then text value
+      end
+      else
+        match !stack with
+        | top :: _ when top.suppressed -> ()
+        | _ -> text value
+    in
+    let normalize_cell value =
+      let value = trim_js (replace_ws_runs value " ") in
+      let buf = Buffer.create (String.length value + 4) in
+      String.iteri
+        (fun i c ->
+          if c = '|' && (i = 0 || value.[i - 1] <> '\\') then
+            Buffer.add_char buf '\\';
+          Buffer.add_char buf c)
+        value;
+      Buffer.contents buf
+    in
+    let on_close name =
+      decr depth;
+      if !stopped then begin
+        if !fallback_omitted_depth > 0 && List.mem name markdown_omitted
+        then decr fallback_omitted_depth;
+        if !fallback_suppressed_depth > 0 && !depth < !fallback_suppressed_depth
+        then fallback_suppressed_depth := 0
+      end
+      else
+        match !stack with
+        | [] -> ()
+        | frame :: rest ->
+            stack := rest;
+            if not frame.suppressed then begin
+              match frame.link_code with
+              | Some link_code -> (
+                  let link_matches =
+                    match (frame.link, !active_link) with
+                    | Some link, Some active -> link == active
+                    | _ -> false
+                  in
+                  if (not link_matches) || not !link_open then begin
+                    (match frame.resumed_code with
+                     | Some resumed ->
+                         Buffer.add_buffer resumed.text link_code.text
+                     | None -> ());
+                    active_code := frame.resumed_code;
+                    if link_matches then active_link := None;
+                    link_open := false
+                  end
+                  else begin
+                    active_code := None;
+                    finish_code link_code;
+                    (match frame.link with
+                     | Some link when !link_open -> close_link link
+                     | _ -> ());
+                    active_link := None;
+                    link_open := false;
+                    active_code := frame.resumed_code
+                  end)
+              | None -> (
+                  match (!active_code, frame.code) with
+                  | Some code, None when not code.inline -> ()
+                  | _, Some code ->
+                      active_code := None;
+                      finish_code code;
+                      (match frame.suspended_link with
+                       | Some link -> active_link := Some link
+                       | None -> ())
+                  | _ -> (
+                      match name with
+                      | "summary" ->
+                          (match !active_details with
+                           | Some details -> details.summary <- false
+                           | None -> ());
+                          block ()
+                      | "details" ->
+                          active_details :=
+                            (match frame.details with
+                             | Some details -> details.previous
+                             | None -> None);
+                          block ()
+                      | "dt" -> inline "**"
+                      | "dd" -> block ()
+                      | _ when inline_marker name <> None ->
+                          let marker = Option.get (inline_marker name) in
+                          let trailing_space = !pending_space in
+                          pending_space := false;
+                          (match frame.marker with
+                           | Some frame_marker ->
+                               active_marker := frame_marker.previous
+                           | None -> ());
+                          let removed =
+                            match frame.marker with
+                            | Some frame_marker
+                              when frame_marker.block <> !block_count
+                                   || !chunk_count = frame_marker.index + 1 ->
+                                if
+                                  frame_marker.index >= 0
+                                  && frame_marker.index < !chunk_count
+                                then
+                                  !chunks.(frame_marker.index).text <- "";
+                                pending_space :=
+                                  trailing_space || frame_marker.leading_space;
+                                true
+                            | _ -> false
+                          in
+                          if not removed then begin
+                            inline marker;
+                            pending_space :=
+                              trailing_space
+                              ||
+                              match frame.marker with
+                              | Some frame_marker -> frame_marker.leading_space
+                              | None -> false
+                          end
+                      | "a" -> (
+                          match frame.link with
+                          | Some link
+                            when (match !active_link with
+                                  | Some active -> active == link
+                                  | None -> true) ->
+                              active_link := Some link;
+                              if !link_open || (!last <> "" && !last <> "\n")
+                              then close_link link;
+                              link_open := false;
+                              active_link := None
+                          | _ -> ())
+                      | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" ->
+                          block ();
+                          (match frame.suspended_link with
+                           | Some link -> active_link := Some link
+                           | None -> ())
+                      | _ when List.mem name markdown_blocks ->
+                          block ();
+                          (match frame.suspended_link with
+                           | Some link -> active_link := Some link
+                           | None -> ())
+                      | "blockquote" ->
+                          decr quote_depth;
+                          block ();
+                          (match frame.suspended_link with
+                           | Some link -> active_link := Some link
+                           | None -> ())
+                      | "li" ->
+                          active_item :=
+                            (match frame.item with
+                             | Some item -> item.previous
+                             | None -> None);
+                          block ()
+                      | "ul" | "ol" ->
+                          active_list :=
+                            (match frame.list with
+                             | Some list -> list.previous
+                             | None -> None);
+                          block ();
+                          (match frame.suspended_link with
+                           | Some link -> active_link := Some link
+                           | None -> ())
+                      | "th" | "td" when !table_depth = 1 ->
+                          active_cell := false;
+                          (match frame.cell_start with
+                           | Some start ->
+                               let value = normalize_cell (take start) in
+                               (match !active_table with
+                                | Some table -> (
+                                    match table.row with
+                                    | Some row -> row := !row @ [ value ]
+                                    | None -> ())
+                                | None -> ())
+                           | None -> ())
+                      | "tr" ->
+                          if !table_depth = 1 then begin
+                            (match !active_table with
+                             | Some table -> (
+                                 (match table.row with
+                                  | Some row ->
+                                      table.rows := !(table.rows) @ [ !row ]
+                                  | None -> ());
+                                 table.row <- None)
+                             | None -> ());
+                            pending_space := true
+                          end
+                      | "caption" -> (
+                          match (frame.caption_start, !active_table) with
+                          | Some start, Some table ->
+                              table.caption <-
+                                Some
+                                  (trim_js
+                                     (replace_ws_runs (take start) " "))
+                          | _ -> ())
+                      | "table" ->
+                          decr table_depth;
+                          if !table_depth = 0 then begin
+                            let table = frame.table in
+                            active_table :=
+                              (match table with
+                               | Some table -> table.previous
+                               | None -> None);
+                            (match table with
+                             | Some table ->
+                                 let loose =
+                                   trim_js
+                                     (replace_ws_runs (take table.start) " ")
+                                 in
+                                 let rows = !(table.rows) in
+                                 let width =
+                                   match rows with
+                                   | first :: _ -> List.length first
+                                   | [] -> 0
+                                 in
+                                 let rectangular =
+                                   width > 0
+                                   && List.for_all
+                                        (fun row -> List.length row = width)
+                                        rows
+                                 in
+                                 if loose <> "" then begin
+                                   append loose;
+                                   block ()
+                                 end;
+                                 (match table.caption with
+                                  | Some caption when caption <> "" ->
+                                      append caption;
+                                      block ()
+                                  | _ -> ());
+                                 if (not table.fallback) && rectangular then begin
+                                   let prefix =
+                                     (if !quote_depth > 0 then quote_prefix ()
+                                      else "")
+                                     ^ !pending_indent
+                                   in
+                                   pending_indent := "";
+                                   let separator =
+                                     String.concat ""
+                                       (List.init width (fun _ -> " --- |"))
+                                   in
+                                   (match rows with
+                                    | first :: rest ->
+                                        append
+                                          (prefix ^ "| "
+                                          ^ String.concat " | " first
+                                          ^ " |\n" ^ prefix ^ "|" ^ separator);
+                                        List.iter
+                                          (fun row ->
+                                            append
+                                              ("\n" ^ prefix ^ "| "
+                                              ^ String.concat " | " row
+                                              ^ " |"))
+                                          rest
+                                    | [] -> ())
+                                 end
+                                 else
+                                   List.iteri
+                                     (fun index row ->
+                                       if index > 0 then block ();
+                                       append (String.concat " | " row))
+                                     rows
+                             | None -> ());
+                            block ();
+                            (match frame.suspended_link with
+                             | Some link -> active_link := Some link
+                             | None -> ())
+                          end
+                          else pending_space := true
+                      | _ -> ()))
+            end
     in
     List.iter
       (function
-        | Html_text text ->
-            if !skip = 0 then
-              if !pre > 0 then emit text
-              else
-                let text = collapse_ws text in
-                if trim text <> "" || text = " " then begin
-                  quote_prefix ();
-                  emit (escape_markdown text)
-                end
-        | Open_tag (tag, attrs, self_closing) ->
-            if !skip > 0 || List.mem tag markdown_omitted
-               || attr "hidden" attrs <> None
-            then begin
-              if not self_closing then incr skip
+        | Open_tag (name, attrs, _) -> on_open name attrs
+        | Close_tag name -> on_close name
+        | Html_text value -> on_text value)
+      (html_events html);
+    (* Final normalization: raw code chunks pass through untouched;
+       prose chunks get trailing-space and blank-line cleanup, with
+       blank lines between quote levels filled to the shallower depth. *)
+    let normalize_prose pending =
+      let buf = Buffer.create (String.length pending) in
+      let len = String.length pending in
+      let rec go i =
+        if i < len then
+          let c = pending.[i] in
+          if c = ' ' || c = '\t' then begin
+            let rec run_end j =
+              if j < len && (pending.[j] = ' ' || pending.[j] = '\t') then
+                run_end (j + 1)
+              else j
+            in
+            let j = run_end i in
+            if j < len && pending.[j] = '\n' then begin
+              if j - i >= 2 && pending.[i] = ' ' && pending.[i + 1] = ' '
+              then Buffer.add_string buf "  \n"
+              else Buffer.add_char buf '\n';
+              go (j + 1)
             end
             else begin
-              (match tag with
-               | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" ->
-                   block_break ();
-                   quote_prefix ();
-                   let level = Char.code tag.[1] - Char.code '0' in
-                   Buffer.add_string out (String.make level '#' ^ " ")
-               | "p" | "div" | "section" | "article" | "main" | "header"
-               | "footer" | "nav" | "aside" | "figure" | "figcaption"
-               | "details" | "summary" | "form" | "fieldset" | "address"
-               | "dl" | "dt" | "dd" ->
-                   block_break ()
-               | "br" -> emit "\n"
-               | "hr" ->
-                   block_break ();
-                   Buffer.add_string out "---";
-                   block_break ()
-               | "strong" | "b" -> emit "**"
-               | "em" | "i" -> emit "*"
-               | "del" | "s" -> emit "~~"
-               | "code" -> if !pre = 0 then emit "`"
-               | "pre" ->
-                   block_break ();
-                   Buffer.add_string out "```\n";
-                   incr pre
-               | "blockquote" ->
-                   block_break ();
-                   incr quote;
-                   quote_prefix ()
-               | "ul" ->
-                   block_break ();
-                   lists := (false, 1) :: !lists
-               | "ol" ->
-                   block_break ();
-                   let start =
-                     attr "start" attrs
-                     |> Option.map int_of_string_opt
-                     |> Option.join
-                     |> Option.value ~default:1
-                   in
-                   lists := (true, start) :: !lists
-               | "li" -> (
-                   if not (at_line_start ()) then Buffer.add_char out '\n';
-                   let indent =
-                     String.make (max 0 (List.length !lists - 1) * 2) ' '
-                   in
-                   match !lists with
-                   | (true, next) :: rest ->
-                       lists := (true, next + 1) :: rest;
-                       Buffer.add_string out
-                         (indent ^ string_of_int next ^ ". ")
-                   | _ -> Buffer.add_string out (indent ^ "- "))
-               | "a" ->
-                   let href = Option.value (attr "href" attrs) ~default:"" in
-                   link := Some (href, Buffer.create 64)
-               | "img" ->
-                   let alt = Option.value (attr "alt" attrs) ~default:"" in
-                   let src = Option.value (attr "src" attrs) ~default:"" in
-                   emit (Printf.sprintf "![%s](%s)" alt src)
-               | "table" ->
-                   block_break ();
-                   first_row := true
-               | "tr" ->
-                   row_cells := Some [];
-                   cell_count := 0;
-                   if not (at_line_start ()) then Buffer.add_char out '\n';
-                   Buffer.add_string out "| "
-               | "td" | "th" ->
-                   if !cell_count > 0 then Buffer.add_string out " | ";
-                   incr cell_count
-               | _ -> ());
-              if self_closing && List.mem tag block_tags then block_break ()
+              Buffer.add_substring buf pending i (j - i);
+              go j
             end
-        | Close_tag tag ->
-            if !skip > 0 then decr skip
+          end
+          else
+            let rec run_end j =
+              if j < len && pending.[j] <> ' ' && pending.[j] <> '\t' then
+                run_end (j + 1)
+              else j
+            in
+            let j = run_end i in
+            Buffer.add_substring buf pending i (j - i);
+            go j
+      in
+      go 0;
+      let collapsed =
+        let text = Buffer.contents buf in
+        let buf = Buffer.create (String.length text) in
+        let rec go i =
+          if i < String.length text then
+            if text.[i] = '\n' then begin
+              let rec run_end j =
+                if j < String.length text && text.[j] = '\n' then
+                  run_end (j + 1)
+                else j
+              in
+              let j = run_end i in
+              Buffer.add_string buf
+                (if j - i >= 3 then "\n\n" else String.sub text i (j - i));
+              go j
+            end
             else
-              match tag with
-              | "strong" | "b" -> emit "**"
-              | "em" | "i" -> emit "*"
-              | "del" | "s" -> emit "~~"
-              | "code" -> if !pre = 0 then emit "`"
-              | "pre" ->
-                  if !pre > 0 then decr pre;
-                  if not (at_line_start ()) then Buffer.add_char out '\n';
-                  Buffer.add_string out "```";
-                  block_break ()
-              | "blockquote" ->
-                  if !quote > 0 then decr quote;
-                  block_break ()
-              | "ul" | "ol" -> (
-                  (match !lists with _ :: rest -> lists := rest | [] -> ());
-                  block_break ())
-              | "li" -> Buffer.add_char out '\n'
-              | "a" -> (
-                  match !link with
-                  | Some (href, buf) ->
-                      link := None;
-                      let text = trim (Buffer.contents buf) in
-                      if href = "" || text = "" then emit text
-                      else emit (Printf.sprintf "[%s](%s)" text href)
-                  | None -> ())
-              | "td" | "th" -> ()
-              | "tr" -> (
-                  match !row_cells with
-                  | Some _ ->
-                      row_cells := None;
-                      Buffer.add_string out " |\n";
-                      if !first_row && !cell_count > 0 then begin
-                        first_row := false;
-                        Buffer.add_string out "|";
-                        for _ = 1 to !cell_count do
-                          Buffer.add_string out " --- |"
-                        done;
-                        Buffer.add_char out '\n'
-                      end
-                  | None -> ())
-              | tag when List.mem tag block_tags -> block_break ()
-              | _ -> ())
-      (html_events html);
-    let text = Buffer.contents out in
-    let rec squeeze s =
-      match find_sub_from s "\n\n\n" 0 with
-      | None -> s
-      | Some i ->
-          squeeze
-            (String.sub s 0 i ^ "\n\n"
-            ^ String.sub s (i + 3) (String.length s - i - 3))
+              let rec run_end j =
+                if j < String.length text && text.[j] <> '\n' then
+                  run_end (j + 1)
+                else j
+              in
+              let j = run_end i in
+              Buffer.add_substring buf text i (j - i);
+              go j
+        in
+        go 0;
+        Buffer.contents buf
+      in
+      let quote_len line =
+        let rec go i =
+          if
+            i + 1 < String.length line && line.[i] = '>' && line.[i + 1] = ' '
+          then go (i + 2)
+          else i
+        in
+        go 0
+      in
+      let lines = Array.of_list (String.split_on_char '\n' collapsed) in
+      Array.mapi
+        (fun index line ->
+          if line <> "" then line
+          else
+            let before =
+              if index > 0 then quote_len lines.(index - 1) else 0
+            in
+            let after =
+              if index + 1 < Array.length lines then
+                quote_len lines.(index + 1)
+              else 0
+            in
+            if before = 0 || after = 0 || before = after then line
+            else
+              let depth = min before after / 2 in
+              String.concat " " (List.init depth (fun _ -> ">")))
+        lines
+      |> Array.to_list |> String.concat "\n"
     in
-    slice_bytes (trim (squeeze text)) max_response_bytes
+    let normalized = Buffer.create 1024 in
+    let pending = Buffer.create 1024 in
+    let flush_pending () =
+      if Buffer.length pending > 0 then begin
+        Buffer.add_string normalized (normalize_prose (Buffer.contents pending));
+        Buffer.clear pending
+      end
+    in
+    for i = 0 to !chunk_count - 1 do
+      let chunk = !chunks.(i) in
+      if chunk.raw then begin
+        flush_pending ();
+        Buffer.add_string normalized chunk.text
+      end
+      else Buffer.add_string pending chunk.text
+    done;
+    flush_pending ();
+    slice_bytes (trim_js (Buffer.contents normalized)) max_response_bytes
 
   let convert content content_type format =
     if not (contains_sub (String.lowercase_ascii content_type) "text/html")
