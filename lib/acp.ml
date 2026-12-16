@@ -1,0 +1,855 @@
+(* ACP (Agent Client Protocol) server aligned with opencode
+   packages/cli/src/acp/{agent,service,error,capabilities,directories,
+   prompt,translate,connection}.ts and commands/handlers/acp.ts.
+
+   The original serves newline-delimited JSON-RPC over stdio
+   (ndJsonStream on stdout/stdin), delegating session work to the
+   standalone server client. This module implements the wire layer:
+   request dispatch, initialize/authenticate, session lifecycle,
+   prompt/cancel, session/update notifications and the error mapping
+   of error.ts. The prompt turn itself is injected by the caller
+   (transport seam), mirroring how the original injects the server
+   client; cli wiring is a later segment. *)
+
+let protocol_version = 1
+let auth_method_id = "opencode-login"
+let child_session_updates_meta = "opencode/child-session-updates"
+let default_version = "2.5.1"
+
+(* --- JSON helpers --- *)
+
+let obj fields = Json.Object fields
+let str s = Json.String s
+let bool b = Json.Bool b
+let int i = Json.Number (string_of_int i)
+let arr items = Json.Array items
+
+let opt_field name value fields =
+  match value with None -> fields | Some v -> fields @ [ (name, v) ]
+
+let field name json = Json.find name json
+let string_field name json = Option.bind (field name json) Json.as_string
+let array_field name json = Option.bind (field name json) Json.as_array
+
+(* --- errors (acp/error.ts toRequestError) --- *)
+
+type rpc_error = { code : int; message : string; data : Json.t }
+
+let invalid_params ?(data = obj []) message =
+  { code = -32602; message = "Invalid params: " ^ message; data }
+
+let internal_error ?(data = obj []) message =
+  { code = -32603; message = "Internal error: " ^ message; data }
+
+let session_not_found session_id =
+  invalid_params
+    ~data:(obj [ ("sessionId", str session_id) ])
+    ("session not found: " ^ session_id)
+
+let session_directory_mismatch ~session_id ~cwd ~directory =
+  invalid_params
+    ~data:
+      (obj
+         [
+           ("sessionId", str session_id);
+           ("cwd", str cwd);
+           ("directory", str directory);
+         ])
+    (Printf.sprintf "session %s does not belong to cwd: %s" session_id cwd)
+
+let unknown_config_option config_id =
+  invalid_params
+    ~data:(obj [ ("configId", str config_id) ])
+    ("unknown config option: " ^ config_id)
+
+let model_not_found ?provider_id model_id =
+  invalid_params
+    ~data:
+      (obj
+         (opt_field "providerId" (Option.map str provider_id)
+            [ ("modelId", str model_id) ]))
+    ("model not found: " ^ model_id)
+
+let effort_not_found effort =
+  invalid_params ~data:(obj [ ("effort", str effort) ])
+    ("effort not found: " ^ effort)
+
+let mode_not_found mode =
+  invalid_params ~data:(obj [ ("mode", str mode) ])
+    ("mode not found: " ^ mode)
+
+let invalid_additional_directory directory =
+  invalid_params
+    ~data:(obj [ ("additionalDirectory", str directory) ])
+    ("additional directory must be an absolute path without glob \
+      characters: "
+    ^ directory)
+
+let auth_required =
+  {
+    code = -32000;
+    message = "Authentication required: provider authentication required";
+    data = obj [];
+  }
+
+let unknown_auth_method method_id =
+  invalid_params
+    ~data:(obj [ ("methodId", str method_id) ])
+    ("unknown auth method: " ^ method_id)
+
+let invalid_request ?field message =
+  invalid_params
+    ~data:(obj (opt_field "field" (Option.map str field) []))
+    message
+
+let service_failure ?service ?error_name ?status ?retry_after_ms message =
+  let data =
+    []
+    |> opt_field "service" (Option.map str service)
+    |> opt_field "errorName" (Option.map str error_name)
+    |> opt_field "status" (Option.map int status)
+    |> opt_field "retryAfterMs" (Option.map int retry_after_ms)
+  in
+  internal_error ~data:(obj data) message
+
+let server_unavailable =
+  internal_error
+    ~data:(obj [ ("errorName", str "ServerUnavailable") ])
+    "OpenCode server is unavailable"
+
+(* error.ts fromUnknown: never leak raw defect details. *)
+let from_unknown () = service_failure "Internal service failure"
+
+let error_json error =
+  obj
+    [
+      ("code", int error.code);
+      ("message", str error.message);
+      ("data", error.data);
+    ]
+
+(* --- client capabilities (acp/capabilities.ts) --- *)
+
+type capabilities = {
+  child_session_updates : bool;
+  form_elicitation : bool;
+  compaction : bool;
+}
+
+let no_capabilities =
+  { child_session_updates = false; form_elicitation = false; compaction = false }
+
+let present = function None | Some Json.Null -> false | Some _ -> true
+
+let parse_capabilities client =
+  match client with
+  | None -> no_capabilities
+  | Some client ->
+      let meta = field "_meta" client in
+      let child =
+        match Option.bind meta (field child_session_updates_meta) with
+        | Some (Json.Bool true) -> true
+        | _ -> false
+      in
+      let elicitation = field "elicitation" client in
+      let session = field "session" client in
+      {
+        child_session_updates = child;
+        form_elicitation =
+          present (Option.bind elicitation (field "form"));
+        compaction = present (Option.bind session (field "compaction"));
+      }
+
+(* --- initialize / authenticate (acp/service.ts) --- *)
+
+let initialize_result ?(version = default_version) params =
+  let client = field "clientCapabilities" params in
+  let auth_terminal =
+    match Option.bind client (field "auth") with
+    | Some auth -> present (field "terminal" auth)
+    | None -> false
+  in
+  let terminal_auth_meta =
+    match Option.bind client (field "_meta") with
+    | Some meta -> (
+        match field "terminal-auth" meta with
+        | Some (Json.Bool true) -> true
+        | _ -> false)
+    | None -> false
+  in
+  let auth_method =
+    let base =
+      [
+        ("description", str "Run `opencode auth login` in the terminal");
+        ("name", str "Login with opencode");
+        ("id", str auth_method_id);
+      ]
+    in
+    let base =
+      if auth_terminal then
+        base @ [ ("type", str "terminal"); ("args", arr [ str "--login" ]) ]
+      else base
+    in
+    let base =
+      if terminal_auth_meta then
+        base
+        @ [
+            ( "_meta",
+              obj
+                [
+                  ( "terminal-auth",
+                    obj
+                      [
+                        ("command", str "opencode");
+                        ("args", arr [ str "auth"; str "login" ]);
+                        ("label", str "OpenCode Login");
+                      ] );
+                ] );
+          ]
+      else base
+    in
+    obj base
+  in
+  obj
+    [
+      ("protocolVersion", int protocol_version);
+      ( "agentCapabilities",
+        obj
+          [
+            ("loadSession", bool true);
+            ( "mcpCapabilities",
+              obj [ ("http", bool true); ("sse", bool false) ] );
+            ( "promptCapabilities",
+              obj [ ("embeddedContext", bool true); ("image", bool true) ]
+            );
+            ( "sessionCapabilities",
+              obj
+                [
+                  ("additionalDirectories", obj []);
+                  ("close", obj []);
+                  ("delete", obj []);
+                  ("fork", obj []);
+                  ("list", obj []);
+                  ("resume", obj []);
+                ] );
+            ( "_meta",
+              obj [ (child_session_updates_meta, bool true) ] );
+          ] );
+      ("authMethods", arr [ auth_method ]);
+      ("_meta", obj [ ("steering", obj [ ("supported", bool true) ]) ]);
+      ( "agentInfo",
+        obj [ ("name", str "OpenCode"); ("version", str version) ] );
+    ]
+
+let authenticate params =
+  match string_field "methodId" params with
+  | Some id when id = auth_method_id -> Ok (obj [])
+  | Some id -> Error (unknown_auth_method id)
+  | None -> Error (invalid_request ~field:"methodId" "methodId is required")
+
+(* --- directories (acp/directories.ts) --- *)
+
+let is_absolute path = String.length path > 0 && path.[0] = '/'
+
+let parse_cwd cwd =
+  if is_absolute cwd then Ok cwd
+  else
+    Error
+      (invalid_request ~field:"cwd"
+         ("cwd must be an absolute path: " ^ cwd))
+
+let has_glob path =
+  String.contains path '*' || String.contains path '?'
+
+let parse_directories ~cwd additional =
+  match parse_cwd cwd with
+  | Error e -> Error e
+  | Ok _ -> (
+      match
+        List.find_opt
+          (fun d -> (not (is_absolute d)) || has_glob d)
+          additional
+      with
+      | Some invalid -> Error (invalid_additional_directory invalid)
+      | None ->
+          let dedup =
+            List.fold_left
+              (fun acc d ->
+                if d = cwd || List.mem d acc then acc else acc @ [ d ])
+              [] additional
+          in
+          Ok dedup)
+
+(* service.ts supportedMcpServers: stdio (no type) and http only. *)
+let supported_mcp_servers params =
+  let servers = Option.value (array_field "mcpServers" params) ~default:[] in
+  let supported server =
+    match string_field "type" server with
+    | None -> true
+    | Some "http" -> true
+    | Some _ -> false
+  in
+  if List.for_all supported servers then Ok servers
+  else
+    Error
+      (invalid_request ~field:"mcpServers"
+         "Only stdio and HTTP MCP servers are supported")
+
+(* --- prompt content (acp/prompt.ts, content.ts subset) --- *)
+
+type prompt_content = {
+  text : string;
+  files : (string * string option) list; (* uri, name *)
+  slash : (string * string) option; (* name, args *)
+}
+
+let detect_slash text =
+  let trimmed = String.trim text in
+  if String.length trimmed < 2 || trimmed.[0] <> '/' then None
+  else
+    let rest = String.sub trimmed 1 (String.length trimmed - 1) in
+    let parts =
+      String.split_on_char ' ' rest
+      |> List.filter (fun p -> p <> "")
+    in
+    match parts with
+    | [] -> None
+    | name :: args -> Some (name, String.concat " " args)
+
+let prepare_prompt blocks =
+  let image_without_data =
+    List.exists
+      (fun block ->
+        string_field "type" block = Some "image"
+        && string_field "data" block = None
+        && string_field "uri" block = None)
+      blocks
+  in
+  if image_without_data then
+    Error
+      (invalid_request ~field:"prompt" "image content has no data or uri")
+  else
+    let texts =
+      List.filter_map
+        (fun block ->
+          match string_field "type" block with
+          | Some "text" -> string_field "text" block
+          | _ -> None)
+        blocks
+    in
+    let files =
+      List.filter_map
+        (fun block ->
+          match string_field "type" block with
+          | Some "resource_link" ->
+              Option.map
+                (fun uri -> (uri, string_field "name" block))
+                (string_field "uri" block)
+          | Some "resource" -> (
+              match field "resource" block with
+              | Some resource ->
+                  Option.map
+                    (fun uri -> (uri, string_field "name" resource))
+                    (string_field "uri" resource)
+              | None -> None)
+          | Some "image" ->
+              Option.map
+                (fun uri -> (uri, None))
+                (string_field "uri" block)
+          | _ -> None)
+        blocks
+    in
+    let text = String.concat "\n" texts in
+    Ok { text; files; slash = detect_slash text }
+
+(* --- session/update notifications (acp/translate.ts, replay.ts) --- *)
+
+let text_content text = obj [ ("type", str "text"); ("text", str text) ]
+
+let update_notification ~session_id update =
+  obj
+    [
+      ("jsonrpc", str "2.0");
+      ("method", str "session/update");
+      ("params", obj [ ("sessionId", str session_id); ("update", update) ]);
+    ]
+
+let agent_message_chunk ~message_id text =
+  obj
+    [
+      ("sessionUpdate", str "agent_message_chunk");
+      ("messageId", str message_id);
+      ("content", text_content text);
+    ]
+
+let user_message_chunk ~message_id text =
+  obj
+    [
+      ("sessionUpdate", str "user_message_chunk");
+      ("messageId", str message_id);
+      ("content", text_content text);
+    ]
+
+(* translate.ts reasoningMessageID *)
+let reasoning_message_id message_id ordinal =
+  Printf.sprintf "%s:reasoning:%d" message_id ordinal
+
+let agent_thought_chunk ~message_id ~ordinal text =
+  obj
+    [
+      ("sessionUpdate", str "agent_thought_chunk");
+      ("messageId", str (reasoning_message_id message_id ordinal));
+      ("content", text_content text);
+    ]
+
+let tool_call ~tool_call_id ~title ?kind ?status ?raw_input () =
+  obj
+    ([
+       ("sessionUpdate", str "tool_call");
+       ("toolCallId", str tool_call_id);
+       ("title", str title);
+     ]
+    |> opt_field "kind" (Option.map str kind)
+    |> opt_field "status" (Option.map str status)
+    |> opt_field "rawInput" raw_input)
+
+let tool_call_update ~tool_call_id ?status ?content ?raw_output () =
+  obj
+    ([
+       ("sessionUpdate", str "tool_call_update");
+       ("toolCallId", str tool_call_id);
+     ]
+    |> opt_field "status" (Option.map str status)
+    |> opt_field "content" content
+    |> opt_field "rawOutput" raw_output)
+
+let session_info_update ?title ?meta () =
+  obj
+    ([ ("sessionUpdate", str "session_info_update") ]
+    |> opt_field "title" (Option.map str title)
+    |> opt_field "_meta" meta)
+
+(* --- prompt response (translate.ts response/resolveStopReason) --- *)
+
+type usage = {
+  input_tokens : int;
+  output_tokens : int;
+  reasoning_tokens : int;
+  cache_read_tokens : int;
+  cache_write_tokens : int;
+}
+
+let usage_json usage =
+  let total =
+    usage.input_tokens + usage.output_tokens + usage.reasoning_tokens
+    + usage.cache_read_tokens + usage.cache_write_tokens
+  in
+  obj
+    ([
+       ("inputTokens", int usage.input_tokens);
+       ("outputTokens", int usage.output_tokens);
+       ("totalTokens", int total);
+     ]
+    |> opt_field "thoughtTokens"
+         (if usage.reasoning_tokens > 0 then Some (int usage.reasoning_tokens)
+          else None)
+    |> opt_field "cachedReadTokens"
+         (if usage.cache_read_tokens > 0 then Some (int usage.cache_read_tokens)
+          else None)
+    |> opt_field "cachedWriteTokens"
+         (if usage.cache_write_tokens > 0 then
+            Some (int usage.cache_write_tokens)
+          else None))
+
+type terminal = Succeeded | Interrupted | Failed
+
+let stop_reason ~terminal ?finish ?error () =
+  if terminal = Interrupted || error = Some "aborted" then "cancelled"
+  else if finish = Some "length" then "max_tokens"
+  else if finish = Some "content-filter"
+          || error = Some "provider.content-filter"
+  then "refusal"
+  else "end_turn"
+
+let prompt_response ~terminal ?finish ?error ?usage () =
+  obj
+    ([ ("stopReason", str (stop_reason ~terminal ?finish ?error ())) ]
+    |> opt_field "usage" (Option.map usage_json usage)
+    |> fun fields -> fields @ [ ("_meta", obj []) ])
+
+(* --- server state and dispatch --- *)
+
+type attached = {
+  session : Session.t;
+  cwd : string;
+  additional_directories : string list;
+  mutable prompted : bool;
+  mutable cancelled : bool;
+}
+
+(* The prompt turn seam: given the session and prepared prompt, emit
+   session/update values through [emit] and return the prompt
+   response JSON (see prompt_response) or an rpc_error. *)
+type turn =
+  session_id:string ->
+  prompt:prompt_content ->
+  emit:(Json.t -> unit) ->
+  (Json.t, rpc_error) result
+
+type server = {
+  version : string;
+  store : Session_store.t;
+  attached : (string, attached) Hashtbl.t;
+  mutable capabilities : capabilities;
+  config_options : attached -> Json.t list;
+  turn : turn;
+}
+
+let create_server ?(version = default_version) ?(config_options = fun _ -> [])
+    ~turn () =
+  {
+    version;
+    store = Session_store.create_store ();
+    attached = Hashtbl.create 16;
+    capabilities = no_capabilities;
+    config_options;
+    turn;
+  }
+
+let attach server session cwd additional_directories =
+  let attached =
+    {
+      session;
+      cwd;
+      additional_directories;
+      prompted = false;
+      cancelled = false;
+    }
+  in
+  Hashtbl.replace server.attached session.Session.id attached;
+  attached
+
+let require_attached server session_id =
+  match Hashtbl.find_opt server.attached session_id with
+  | Some attached -> Ok attached
+  | None -> Error (session_not_found session_id)
+
+let additional_of params =
+  Option.value (array_field "additionalDirectories" params) ~default:[]
+  |> List.filter_map Json.as_string
+
+let session_params server params ~create =
+  let cwd = Option.value (string_field "cwd" params) ~default:"" in
+  match parse_directories ~cwd (additional_of params) with
+  | Error e -> Error e
+  | Ok additional -> (
+      match supported_mcp_servers params with
+      | Error e -> Error e
+      | Ok _ ->
+          let session =
+            if create then
+              match Session_store.create server.store () with
+              | Ok session -> session
+              | Error _ -> Session.create_new ()
+            else Session.create_new ()
+          in
+          Ok (attach server session cwd additional))
+
+let new_session server params =
+  match session_params server params ~create:true with
+  | Error e -> Error e
+  | Ok attached ->
+      Ok
+        (obj
+           [
+             ("sessionId", str attached.session.Session.id);
+             ( "configOptions",
+               arr (server.config_options attached) );
+           ])
+
+let get_existing server params =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  let cwd = Option.value (string_field "cwd" params) ~default:"" in
+  match parse_directories ~cwd (additional_of params) with
+  | Error e -> Error e
+  | Ok additional -> (
+      match supported_mcp_servers params with
+      | Error e -> Error e
+      | Ok _ -> (
+          match Session_store.get server.store session_id with
+          | None -> Error (session_not_found session_id)
+          | Some session ->
+              let known_cwd =
+                match Hashtbl.find_opt server.attached session_id with
+                | Some attached -> attached.cwd
+                | None -> cwd
+              in
+              if known_cwd <> cwd then
+                Error
+                  (session_directory_mismatch ~session_id ~cwd
+                     ~directory:known_cwd)
+              else Ok (attach server session cwd additional)))
+
+let load_session server params =
+  match get_existing server params with
+  | Error e -> Error e
+  | Ok attached ->
+      Ok (obj [ ("configOptions", arr (server.config_options attached)) ])
+
+let resume_session = load_session
+
+let fork_session server params =
+  match get_existing server params with
+  | Error e -> Error e
+  | Ok source -> (
+      match
+        Session_store.create server.store
+          ~parentID:source.session.Session.id ()
+      with
+      | Error _ -> Error (from_unknown ())
+      | Ok forked ->
+          let attached =
+            attach server forked source.cwd source.additional_directories
+          in
+          Ok
+            (obj
+               [
+                 ("sessionId", str forked.Session.id);
+                 ("configOptions", arr (server.config_options attached));
+               ]))
+
+let iso_of_ms ms =
+  let seconds = Int64.to_float ms /. 1000.0 in
+  let tm = Unix.gmtime seconds in
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.000Z" (tm.Unix.tm_year + 1900)
+    (tm.Unix.tm_mon + 1) tm.Unix.tm_mday tm.Unix.tm_hour tm.Unix.tm_min
+    tm.Unix.tm_sec
+
+let list_sessions server params =
+  let cwd_filter = string_field "cwd" params in
+  let cwd_ok =
+    match cwd_filter with
+    | Some cwd -> (
+        match parse_cwd cwd with Error e -> Error e | Ok _ -> Ok ())
+    | None -> Ok ()
+  in
+  match cwd_ok with
+  | Error e -> Error e
+  | Ok () ->
+      let sessions =
+        Session_store.list server.store ~order:Session_store.Desc
+          ~limit:100 ()
+        |> List.filter (fun session ->
+               match cwd_filter with
+               | None -> true
+               | Some cwd -> (
+                   match Hashtbl.find_opt server.attached session.Session.id with
+                   | Some attached -> attached.cwd = cwd
+                   | None -> false))
+        |> List.map (fun session ->
+               let attached =
+                 Hashtbl.find_opt server.attached session.Session.id
+               in
+               let cwd =
+                 match attached with Some a -> a.cwd | None -> ""
+               in
+               let additional =
+                 match attached with
+                 | Some a -> a.additional_directories
+                 | None -> []
+               in
+               obj
+                 ([
+                    ("sessionId", str session.Session.id);
+                    ("cwd", str cwd);
+                  ]
+                 |> opt_field "additionalDirectories"
+                      (if additional = [] then None
+                       else Some (arr (List.map str additional)))
+                 |> fun fields ->
+                 fields
+                 @ [
+                     ( "title",
+                       str
+                         (Option.value session.Session.title
+                            ~default:"Untitled session") );
+                     ("updatedAt", str (iso_of_ms session.Session.time_updated));
+                   ]))
+      in
+      Ok (obj [ ("sessions", arr sessions) ])
+
+let delete_session server params =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  ignore (Session_store.remove server.store session_id);
+  Hashtbl.remove server.attached session_id;
+  Ok (obj [])
+
+let close_session server params =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  (match Hashtbl.find_opt server.attached session_id with
+  | Some attached ->
+      attached.cancelled <- true;
+      (* service.ts discardUnprompted: closing a never-prompted empty
+         session removes it instead of keeping it. *)
+      if (not attached.prompted) && Session.count attached.session = 0 then
+        ignore (Session_store.remove server.store session_id)
+  | None -> ());
+  Hashtbl.remove server.attached session_id;
+  Ok (obj [])
+
+let set_mode server params =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  match require_attached server session_id with
+  | Error e -> Error e
+  | Ok attached -> (
+      match string_field "modeId" params with
+      | None -> Error (invalid_request ~field:"modeId" "modeId is required")
+      | Some mode ->
+          attached.session.Session.agent <- Some mode;
+          Ok (obj []))
+
+let set_config_option server params =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  match require_attached server session_id with
+  | Error e -> Error e
+  | Ok attached -> (
+      let config_id =
+        Option.value (string_field "configId" params) ~default:""
+      in
+      match field "value" params with
+      | Some (Json.String _) ->
+          Ok
+            (obj
+               [ ("configOptions", arr (server.config_options attached)) ])
+      | _ -> Error (unknown_config_option config_id))
+
+let prompt server ~emit params =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  match require_attached server session_id with
+  | Error e -> Error e
+  | Ok attached -> (
+      let blocks = Option.value (array_field "prompt" params) ~default:[] in
+      match prepare_prompt blocks with
+      | Error e -> Error e
+      | Ok prepared ->
+          attached.prompted <- true;
+          attached.cancelled <- false;
+          Session.add_user attached.session prepared.text;
+          server.turn ~session_id ~prompt:prepared ~emit)
+
+let cancel server params =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  (match Hashtbl.find_opt server.attached session_id with
+  | Some attached -> attached.cancelled <- true
+  | None -> ());
+  ()
+
+let steer server params =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  match Hashtbl.find_opt server.attached session_id with
+  | Some _ -> Ok (obj [ ("outcome", str "injected") ])
+  | None ->
+      Ok
+        (obj
+           [
+             ("outcome", str "promptRequired");
+             ("reason", str "noRunningTurn");
+           ])
+
+(* --- JSON-RPC framing --- *)
+
+let result_response id result =
+  obj [ ("jsonrpc", str "2.0"); ("id", id); ("result", result) ]
+
+let error_response id error =
+  obj [ ("jsonrpc", str "2.0"); ("id", id); ("error", error_json error) ]
+
+let method_not_found method_ =
+  {
+    code = -32601;
+    message = "Method not found: " ^ method_;
+    data = obj [];
+  }
+
+(* Handle one decoded message. Returns response lines to write, in
+   order: session/update notifications emitted during a prompt come
+   before the prompt response, as in the original connection. *)
+let handle server message =
+  let id = field "id" message in
+  let method_ = string_field "method" message in
+  let params = Option.value (field "params" message) ~default:(obj []) in
+  let notifications = ref [] in
+  let emit update =
+    let session_id =
+      Option.value (string_field "sessionId" params) ~default:""
+    in
+    notifications :=
+      update_notification ~session_id update :: !notifications
+  in
+  let dispatch () =
+    match method_ with
+    | Some "initialize" ->
+        server.capabilities <-
+          parse_capabilities (field "clientCapabilities" params);
+        Ok (initialize_result ~version:server.version params)
+    | Some "authenticate" -> authenticate params
+    | Some "session/new" -> new_session server params
+    | Some "session/load" -> load_session server params
+    | Some "session/list" -> list_sessions server params
+    | Some "session/delete" -> delete_session server params
+    | Some "session/resume" -> resume_session server params
+    | Some "session/close" -> close_session server params
+    | Some "session/fork" -> fork_session server params
+    | Some "session/set_config_option" -> set_config_option server params
+    | Some "session/set_mode" -> set_mode server params
+    | Some "session/prompt" -> prompt server ~emit params
+    | Some "_session/steering" -> steer server params
+    | Some other -> Error (method_not_found other)
+    | None ->
+        Error
+          {
+            code = -32600;
+            message = "Invalid Request";
+            data = obj [];
+          }
+  in
+  match (id, method_) with
+  | None, Some "session/cancel" ->
+      cancel server params;
+      []
+  | None, _ -> [] (* other notifications are ignored *)
+  | Some id, _ ->
+      let response =
+        match dispatch () with
+        | Ok result -> result_response id result
+        | Error error -> error_response id error
+      in
+      List.rev !notifications @ [ response ]
+
+let handle_line server line =
+  let trimmed = String.trim line in
+  if trimmed = "" then []
+  else
+    match Json.parse trimmed with
+    | Error _ ->
+        [
+          error_response Json.Null
+            { code = -32700; message = "Parse error"; data = obj [] };
+        ]
+    | Ok message -> handle server message
+
+(* ndJsonStream stdio loop: one JSON value per line each way. *)
+let serve_stdio server ?(input = stdin) ?(output = stdout) () =
+  let rec loop () =
+    match input_line input with
+    | line ->
+        List.iter
+          (fun message ->
+            output_string output (Json.to_string message);
+            output_char output '\n';
+            flush output)
+          (handle_line server line);
+        loop ()
+    | exception End_of_file -> ()
+  in
+  loop ()
