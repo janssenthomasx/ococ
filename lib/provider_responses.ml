@@ -1,0 +1,1167 @@
+(* OpenAI Responses protocol adapter, aligned with opencode
+   packages/ai/src/protocols/openai-responses.ts (adapter id
+   "openai-responses", DEFAULT_BASE_URL, PATH) on top of the
+   provider-neutral baseline in protocols/open-responses.ts (request
+   lowering, stream parser state machine, finish/usage mapping,
+   errorDetail/providerFailure) and protocols/utils/
+   open-responses-options.ts. Error classification reuses the core
+   cases of packages/ai/src/provider-error.ts via Provider_openai. *)
+
+let adapter = "openai-responses"
+let name = "OpenAI Responses"
+let default_base_url = "https://api.openai.com/v1"
+let path = "/responses"
+
+type tool = Provider_openai.tool
+type tool_call = Provider_openai.tool_call
+type message = Provider_openai.message
+type tool_choice = Provider_openai.tool_choice
+type error = Provider_openai.error
+
+(* OpenResponsesOptions: every field optional, malformed options are
+   dropped one at a time by the caller-side decoder; here they arrive
+   already typed. *)
+type options = {
+  store : bool option;
+  metadata : (string * string) list option;
+  safety_identifier : string option;
+  include_obfuscation : bool option;
+  top_logprobs : int option;
+  reasoning_effort : string option;
+  reasoning_summary : string option;
+  include_ : string list option;
+  text_verbosity : string option;
+  service_tier : string option;
+  truncation : string option;
+  allowed_tools : (string * string list) option; (* mode, tool names *)
+  max_tool_calls : int option;
+  parallel_tool_calls : bool option;
+}
+
+let default_options =
+  {
+    store = None;
+    metadata = None;
+    safety_identifier = None;
+    include_obfuscation = None;
+    top_logprobs = None;
+    reasoning_effort = None;
+    reasoning_summary = None;
+    include_ = None;
+    text_verbosity = None;
+    service_tier = None;
+    truncation = None;
+    allowed_tools = None;
+    max_tool_calls = None;
+    parallel_tool_calls = None;
+  }
+
+type request = {
+  provider : string;
+  model : string;
+  system : string list;
+  messages : message list;
+  tools : tool list;
+  tool_choice : tool_choice option;
+  max_output_tokens : int option;
+  temperature : float option;
+  top_p : float option;
+  presence_penalty : float option;
+  frequency_penalty : float option;
+  prompt_cache_key : string option;
+  (* OpenAI extension: reasoning.mode/context and
+     context_management compaction entries. *)
+  reasoning_mode : string option;
+  reasoning_context : string option;
+  context_management : int option list;
+  options : options;
+}
+
+let default_request ~provider ~model messages =
+  {
+    provider;
+    model;
+    system = [];
+    messages;
+    tools = [];
+    tool_choice = None;
+    max_output_tokens = None;
+    temperature = None;
+    top_p = None;
+    presence_penalty = None;
+    frequency_penalty = None;
+    prompt_cache_key = None;
+    reasoning_mode = None;
+    reasoning_context = None;
+    context_management = [];
+    options = default_options;
+  }
+
+(* --- JSON helpers over Message.json --- *)
+
+let obj = Provider_openai.obj
+let str = Provider_openai.str
+let opt_field = Provider_openai.opt_field
+let field = Provider_openai.field
+let string_field = Provider_openai.string_field
+let float_field = Provider_openai.float_field
+let int_field = Provider_openai.int_field
+let json_to_string = Provider_openai.json_to_string
+let classify = Provider_openai.classify
+
+let opt_string_field name value fields =
+  opt_field name (Option.map str value) fields
+
+let opt_int_field name value fields =
+  opt_field name (Option.map (fun i -> Message.Int i) value) fields
+
+let opt_float_field name value fields =
+  opt_field name (Option.map (fun f -> Message.Float f) value) fields
+
+let opt_bool_field name value fields =
+  opt_field name (Option.map (fun b -> Message.Bool b) value) fields
+
+(* --- request lowering (lowerConversation / lowerMessages) --- *)
+
+(* The system prompt leads input as a developer message; GPT-6.2
+   models never cache top-level instructions. *)
+let lower_system system =
+  let text = String.concat "\n" system in
+  if text = "" then []
+  else
+    [
+      obj
+        [
+          ("type", str "message");
+          ("role", str "developer");
+          ("content", str text);
+        ];
+    ]
+
+let lower_message = function
+  | Provider_openai.System text ->
+      [
+        obj
+          [
+            ("type", str "message");
+            ("role", str "developer");
+            ("content", str text);
+          ];
+      ]
+  | Provider_openai.User text ->
+      if text = "" then []
+      else
+        [
+          obj
+            [
+              ("type", str "message");
+              ("role", str "user");
+              ( "content",
+                Message.Array
+                  [ obj [ ("type", str "input_text"); ("text", str text) ] ] );
+            ];
+        ]
+  | Provider_openai.Assistant { text; reasoning; tool_calls } ->
+      let reasoning_items =
+        match reasoning with
+        | Some text when text <> "" ->
+            [
+              obj
+                [
+                  ("type", str "reasoning");
+                  ( "summary",
+                    Message.Array
+                      [
+                        obj
+                          [
+                            ("type", str "summary_text");
+                            ("text", str text);
+                          ];
+                      ] );
+                  ("encrypted_content", Message.Null);
+                ];
+            ]
+        | _ -> []
+      in
+      let text_items =
+        if text = "" then []
+        else
+          [
+            obj
+              [
+                ("type", str "message");
+                ("role", str "assistant");
+                ("status", str "completed");
+                ( "content",
+                  Message.Array
+                    [
+                      obj
+                        [ ("type", str "output_text"); ("text", str text) ];
+                    ] );
+              ];
+          ]
+      in
+      let call_items =
+        List.map
+          (fun (call : tool_call) ->
+            obj
+              [
+                ("type", str "function_call");
+                ("call_id", str call.id);
+                ("name", str call.name);
+                ("arguments", str (json_to_string call.input));
+                ("status", str "completed");
+              ])
+          tool_calls
+      in
+      reasoning_items @ text_items @ call_items
+  | Provider_openai.Tool_result { id; content } ->
+      [
+        obj
+          [
+            ("type", str "function_call_output");
+            ("call_id", str id);
+            ("output", str content);
+          ];
+      ]
+
+(* lowerTool: function tools carry strict:false; the common tool
+   definition does not express Responses strict-schema policy. *)
+let lower_tool (tool : tool) =
+  obj
+    [
+      ("type", str "function");
+      ("name", str tool.name);
+      ("description", str tool.description);
+      ("parameters", tool.input_schema);
+      ("strict", Message.Bool false);
+    ]
+
+let lower_tool_choice = function
+  | Provider_openai.Auto -> str "auto"
+  | Provider_openai.None_choice -> str "none"
+  | Provider_openai.Required -> str "required"
+  | Provider_openai.Function name ->
+      obj [ ("type", str "function"); ("name", str name) ]
+
+(* lowerGeneration + OpenAI extension fields. Undefined options are
+   omitted, matching the original object construction. *)
+let body request =
+  let options = request.options in
+  let input =
+    lower_system request.system
+    @ List.concat_map lower_message request.messages
+  in
+  let fields =
+    [ ("model", str request.model); ("input", Message.Array input) ]
+  in
+  let fields = fields @ [ ("stream", Message.Bool true) ] in
+  let fields = opt_int_field "max_output_tokens" request.max_output_tokens fields in
+  let fields = opt_float_field "temperature" request.temperature fields in
+  let fields = opt_float_field "top_p" request.top_p fields in
+  let fields =
+    opt_float_field "presence_penalty" request.presence_penalty fields
+  in
+  let fields =
+    opt_float_field "frequency_penalty" request.frequency_penalty fields
+  in
+  let fields = opt_bool_field "store" options.store fields in
+  let fields =
+    opt_field "metadata"
+      (Option.map
+         (fun pairs -> obj (List.map (fun (k, v) -> (k, str v)) pairs))
+         options.metadata)
+      fields
+  in
+  let fields =
+    opt_string_field "safety_identifier" options.safety_identifier fields
+  in
+  let fields =
+    opt_field "stream_options"
+      (Option.map
+         (fun include_obfuscation ->
+           obj
+             [
+               ( "include_obfuscation",
+                 Message.Bool include_obfuscation );
+             ])
+         options.include_obfuscation)
+      fields
+  in
+  let fields = opt_int_field "top_logprobs" options.top_logprobs fields in
+  let fields =
+    opt_string_field "prompt_cache_key" request.prompt_cache_key fields
+  in
+  let fields =
+    match options.include_ with
+    | Some (_ :: _ as include_) ->
+        fields
+        @ [ ("include", Message.Array (List.map str include_)) ]
+    | _ -> fields
+  in
+  let fields =
+    if
+      options.reasoning_effort <> None
+      || options.reasoning_summary <> None
+      || request.reasoning_mode <> None
+      || request.reasoning_context <> None
+    then
+      let reasoning =
+        []
+        |> opt_string_field "effort" options.reasoning_effort
+        |> opt_string_field "summary" options.reasoning_summary
+        |> opt_string_field "mode" request.reasoning_mode
+        |> opt_string_field "context" request.reasoning_context
+      in
+      fields @ [ ("reasoning", obj reasoning) ]
+    else fields
+  in
+  let fields =
+    opt_field "text"
+      (Option.map
+         (fun verbosity -> obj [ ("verbosity", str verbosity) ])
+         options.text_verbosity)
+      fields
+  in
+  let fields = opt_string_field "service_tier" options.service_tier fields in
+  let fields = opt_int_field "max_tool_calls" options.max_tool_calls fields in
+  let fields =
+    opt_bool_field "parallel_tool_calls" options.parallel_tool_calls fields
+  in
+  let fields = opt_string_field "truncation" options.truncation fields in
+  let fields =
+    if request.context_management = [] then fields
+    else
+      fields
+      @ [
+          ( "context_management",
+            Message.Array
+              (List.map
+                 (fun threshold ->
+                   obj
+                     (opt_int_field "compact_threshold" threshold
+                        [ ("type", str "compaction") ]))
+                 request.context_management) );
+        ]
+  in
+  let fields =
+    if request.tools = [] then fields
+    else
+      fields
+      @ [ ("tools", Message.Array (List.map lower_tool request.tools)) ]
+  in
+  (* lowerChoice: no tools means no tool_choice; allowed_tools wins
+     over the request choice. *)
+  let fields =
+    if request.tools = [] then fields
+    else
+      match options.allowed_tools with
+      | Some (mode, (_ :: _ as names)) ->
+          fields
+          @ [
+              ( "tool_choice",
+                obj
+                  [
+                    ("type", str "allowed_tools");
+                    ("mode", str mode);
+                    ( "tools",
+                      Message.Array
+                        (List.map
+                           (fun name ->
+                             obj
+                               [
+                                 ("type", str "function");
+                                 ("name", str name);
+                               ])
+                           names) );
+                  ] );
+            ]
+      | _ -> (
+          match request.tool_choice with
+          | None -> fields
+          | Some choice ->
+              fields @ [ ("tool_choice", lower_tool_choice choice) ])
+  in
+  obj fields
+
+(* --- usage mapping (mapUsage) --- *)
+
+let map_usage usage_json =
+  match usage_json with
+  | None -> None
+  | Some usage ->
+      let input = float_field "input_tokens" usage in
+      let output = float_field "output_tokens" usage in
+      let input_details = field "input_tokens_details" usage in
+      let cached =
+        Option.bind input_details (float_field "cached_tokens")
+      in
+      let cache_write =
+        Option.bind input_details (float_field "cache_write_tokens")
+      in
+      let reasoning =
+        Option.bind (field "output_tokens_details" usage)
+          (float_field "reasoning_tokens")
+      in
+      let non_cached =
+        match input with
+        | None -> None
+        | Some i ->
+            Some
+              (max 0.
+                 (i
+                  -. Option.value
+                       (Provider_openai.sum_tokens [ cached; cache_write ])
+                       ~default:0.))
+      in
+      Some
+        {
+          Turn.empty_usage with
+          inputTokens = input;
+          outputTokens = output;
+          nonCachedInputTokens = non_cached;
+          cacheReadInputTokens = cached;
+          cacheWriteInputTokens = cache_write;
+          reasoningTokens = reasoning;
+          totalTokens =
+            (match float_field "total_tokens" usage with
+             | Some _ as total -> total
+             | None -> Provider_openai.sum_tokens [ input; output ]);
+        }
+
+(* --- stream parser --- *)
+
+type tool_state = {
+  call_id : string;
+  name : string;
+  namespace : string option;
+  custom : bool;
+  input : Buffer.t;
+  native : Turn.native;
+}
+
+type parser = {
+  metadata_key : string;
+  mutable message_id : string option;
+  mutable message_phase : Message.json option;
+  text_open : (string, unit) Hashtbl.t;
+  reasoning_open : (string, unit) Hashtbl.t;
+  reasoning_items : (string, unit) Hashtbl.t;
+  tools : (string, tool_state) Hashtbl.t;
+  mutable tool_order : string list;
+  output_items : (int, string) Hashtbl.t;
+  mutable has_function_call : bool;
+  mutable refused : bool;
+  mutable finished : bool;
+}
+
+let create_parser ?(metadata_key = "openresponses") () =
+  {
+    metadata_key;
+    message_id = None;
+    message_phase = None;
+    text_open = Hashtbl.create 4;
+    reasoning_open = Hashtbl.create 4;
+    reasoning_items = Hashtbl.create 4;
+    tools = Hashtbl.create 4;
+    tool_order = [];
+    output_items = Hashtbl.create 4;
+    has_function_call = false;
+    refused = false;
+    finished = false;
+  }
+
+let native parser fields : Turn.native =
+  Some [ (parser.metadata_key, obj fields) ]
+
+let message_native parser id phase =
+  native parser
+    (("itemId", str id)
+    :: (match phase with
+        | Some phase -> [ ("phase", phase) ]
+        | None -> []))
+
+let reasoning_native parser item =
+  let encrypted =
+    match field "encrypted_content" item with
+    | Some (Message.String _ as value) -> value
+    | _ -> Message.Null
+  in
+  native parser
+    [
+      ("itemId", str (Option.value (string_field "id" item) ~default:""));
+      ("reasoningEncryptedContent", encrypted);
+    ]
+
+let event_error message : error =
+  { message; problem = "invalid-output"; status = None; code = None }
+
+(* MessagePhase is intentionally strict in the original: only
+   commentary/final_answer/null survive, anything else is dropped. *)
+let message_phase item =
+  match field "phase" item with
+  | Some Message.Null -> Some Message.Null
+  | Some (Message.String ("commentary" | "final_answer") as phase) ->
+      Some phase
+  | _ -> None
+
+let item_id_prefix = function
+  | "message" -> "msg"
+  | "reasoning" -> "rs"
+  | "function_call" -> "fc"
+  | "custom_tool_call" -> "ctc"
+  | "compaction" -> "cmp"
+  | _ -> "item"
+
+let mint_counter = ref 0
+
+(* resolveItem: an item adopts the id already open in its output
+   slot; otherwise it keeps its id or gets a locally minted one. *)
+let resolve_item_id parser item output_index =
+  match
+    Option.bind output_index (Hashtbl.find_opt parser.output_items)
+  with
+  | Some id -> id
+  | None -> (
+      match string_field "id" item with
+      | Some id -> id
+      | None ->
+          incr mint_counter;
+          Printf.sprintf "%s_local%d"
+            (item_id_prefix
+               (Option.value (string_field "type" item) ~default:""))
+            !mint_counter)
+
+let text_start parser events id native =
+  if not (Hashtbl.mem parser.text_open id) then begin
+    Hashtbl.replace parser.text_open id ();
+    events :=
+      Turn.Text_start { id; native } :: !events
+  end
+
+let text_end parser events id native text =
+  if Hashtbl.mem parser.text_open id then begin
+    Hashtbl.remove parser.text_open id;
+    events := Turn.Text_end { id; text; native } :: !events
+  end
+
+let reasoning_start parser events id native =
+  if not (Hashtbl.mem parser.reasoning_open id) then begin
+    Hashtbl.replace parser.reasoning_open id ();
+    events := Turn.Reasoning_start { id; native } :: !events
+  end
+
+let reasoning_end parser events id native text =
+  if Hashtbl.mem parser.reasoning_open id then begin
+    Hashtbl.remove parser.reasoning_open id;
+    events := Turn.Reasoning_end { id; text; native } :: !events
+  end
+
+let finish_tool parser events item_id tool override =
+  Hashtbl.remove parser.tools item_id;
+  parser.tool_order <-
+    List.filter (fun id -> id <> item_id) parser.tool_order;
+  let raw = Option.value override ~default:(Buffer.contents tool.input) in
+  let call =
+    if tool.custom then
+      (* Custom (freeform) calls carry raw text input. *)
+      Turn.Tool_call
+        {
+          id = tool.call_id;
+          name = tool.name;
+          namespace = tool.namespace;
+          input = str raw;
+          providerExecuted = None;
+          native = tool.native;
+        }
+    else
+      let parsed =
+        if String.trim raw = "" then Some (obj [])
+        else Stream.Json.parse_opt raw
+      in
+      match parsed with
+      | Some input ->
+          Turn.Tool_call
+            {
+              id = tool.call_id;
+              name = tool.name;
+              namespace = tool.namespace;
+              input;
+              providerExecuted = None;
+              native = tool.native;
+            }
+      | None ->
+          Turn.Tool_input_error
+            {
+              id = tool.call_id;
+              name = tool.name;
+              namespace = tool.namespace;
+              raw;
+            }
+  in
+  parser.has_function_call <- true;
+  events :=
+    call
+    :: Turn.Tool_input_end
+         {
+           id = tool.call_id;
+           name = tool.name;
+           namespace = tool.namespace;
+           native = tool.native;
+         }
+    :: !events
+
+let on_output_item_added parser events item output_index =
+  let id = resolve_item_id parser item output_index in
+  (match output_index with
+   | Some index -> Hashtbl.replace parser.output_items index id
+   | None -> ());
+  match string_field "type" item with
+  | Some "message" ->
+      (* A new message closes earlier messages. *)
+      let open_ids =
+        Hashtbl.fold (fun id () acc -> id :: acc) parser.text_open []
+      in
+      List.iter
+        (fun open_id ->
+          if open_id <> id then
+            text_end parser events open_id
+              (message_native parser open_id
+                 (if parser.message_id = Some open_id then
+                    parser.message_phase
+                  else None))
+              None)
+        open_ids;
+      let phase = message_phase item in
+      parser.message_phase <-
+        (match phase with
+         | Some _ -> phase
+         | None ->
+             if parser.message_id = Some id then parser.message_phase
+             else None);
+      parser.message_id <- Some id;
+      Ok ()
+  | Some "reasoning" ->
+      if Hashtbl.mem parser.reasoning_items id then Ok ()
+      else if Hashtbl.length parser.reasoning_open > 0 then
+        Error
+          (event_error
+             "response.output_item.added started reasoning before the \
+              previous item ended")
+      else begin
+        Hashtbl.replace parser.reasoning_items id ();
+        reasoning_start parser events (id ^ ":0")
+          (reasoning_native parser item);
+        Ok ()
+      end
+  | Some ("function_call" | "custom_tool_call" as kind) -> (
+      match string_field "call_id" item with
+      | None -> Ok ()
+      | Some call_id ->
+          if Hashtbl.mem parser.tools id then Ok ()
+          else begin
+            let custom = kind = "custom_tool_call" in
+            let tool =
+              {
+                call_id;
+                name = Option.value (string_field "name" item) ~default:"";
+                namespace = string_field "namespace" item;
+                custom;
+                input = Buffer.create 64;
+                native =
+                  native parser
+                    (("itemId", str id)
+                    :: (if custom then [ ("custom", Message.Bool true) ]
+                        else []));
+              }
+            in
+            if not custom then
+              Buffer.add_string tool.input
+                (Option.value (string_field "arguments" item) ~default:"");
+            Hashtbl.replace parser.tools id tool;
+            parser.tool_order <- parser.tool_order @ [ id ];
+            events :=
+              Turn.Tool_input_start
+                {
+                  id = call_id;
+                  name = tool.name;
+                  namespace = tool.namespace;
+                  providerExecuted = None;
+                  native = tool.native;
+                }
+              :: !events;
+            Ok ()
+          end)
+  | _ -> Ok ()
+
+let join_parts parts =
+  let present = List.filter_map (fun part -> part) parts in
+  if List.exists (fun text -> text <> "") present then
+    Some (String.concat "\n\n" present)
+  else None
+
+let on_output_item_done parser events item output_index =
+  let id = resolve_item_id parser item output_index in
+  match string_field "type" item with
+  | Some "message" ->
+      let active = parser.message_id = Some id in
+      let phase =
+        match message_phase item with
+        | Some _ as phase -> phase
+        | None -> if active then parser.message_phase else None
+      in
+      let parts =
+        match field "content" item with
+        | Some (Message.Array parts) -> parts
+        | _ -> []
+      in
+      let texts =
+        List.filter_map
+          (fun part ->
+            match string_field "type" part with
+            | Some "output_text" -> string_field "text" part
+            | Some "refusal" -> string_field "refusal" part
+            | _ -> None)
+          parts
+      in
+      let refused =
+        List.exists
+          (fun part ->
+            string_field "type" part = Some "refusal"
+            && string_field "refusal" part <> Some ""
+            && string_field "refusal" part <> None)
+          parts
+      in
+      if refused then parser.refused <- true;
+      let text =
+        match texts with [] -> None | _ -> Some (String.concat "" texts)
+      in
+      let native = message_native parser id phase in
+      (match text with
+       | Some text when text <> "" -> text_start parser events id native
+       | _ -> ());
+      text_end parser events id native text;
+      if active then begin
+        parser.message_id <- None;
+        parser.message_phase <- None
+      end;
+      Ok ()
+  | Some ("function_call" | "custom_tool_call" as kind) -> (
+      match (string_field "call_id" item, string_field "name" item) with
+      | Some call_id, Some tool_name ->
+          let custom = kind = "custom_tool_call" in
+          let registered = Hashtbl.mem parser.tools id in
+          let tool =
+            match Hashtbl.find_opt parser.tools id with
+            | Some tool -> tool
+            | None ->
+                let tool =
+                  {
+                    call_id;
+                    name = tool_name;
+                    namespace = string_field "namespace" item;
+                    custom;
+                    input = Buffer.create 64;
+                    native =
+                      native parser
+                        (("itemId", str id)
+                        :: (if custom then
+                              [ ("custom", Message.Bool true) ]
+                            else []));
+                  }
+                in
+                Hashtbl.replace parser.tools id tool;
+                parser.tool_order <- parser.tool_order @ [ id ];
+                tool
+          in
+          (* A done-only call never streamed a start event, so open
+             its lifecycle here. *)
+          if not registered then
+            events :=
+              Turn.Tool_input_start
+                {
+                  id = call_id;
+                  name = tool_name;
+                  namespace = tool.namespace;
+                  providerExecuted = None;
+                  native = tool.native;
+                }
+              :: !events;
+          finish_tool parser events id tool
+            (if custom then string_field "input" item
+             else string_field "arguments" item);
+          Ok ()
+      | _ -> Ok ())
+  | Some "reasoning" ->
+      let native = reasoning_native parser item in
+      let summary =
+        match field "summary" item with
+        | Some (Message.Array parts) ->
+            List.map
+              (fun part ->
+                if string_field "type" part = Some "summary_text" then
+                  string_field "text" part
+                else None)
+              parts
+        | _ -> []
+      in
+      let content =
+        match field "content" item with
+        | Some (Message.Array parts) ->
+            List.filter_map
+              (fun part ->
+                if string_field "type" part = Some "reasoning_text" then
+                  string_field "text" part
+                else None)
+              parts
+        | _ -> []
+      in
+      let text =
+        match join_parts summary with
+        | Some _ as text -> text
+        | None -> join_parts (List.map Option.some content)
+      in
+      if Hashtbl.mem parser.reasoning_items id then begin
+        Hashtbl.remove parser.reasoning_items id;
+        reasoning_end parser events (id ^ ":0") native text
+      end
+      else begin
+        events :=
+          Turn.Reasoning_end { id; text; native }
+          :: Turn.Reasoning_start { id; native }
+          :: !events
+      end;
+      Ok ()
+  | Some "compaction" -> (
+      match string_field "encrypted_content" item with
+      | Some _ -> Ok ()
+      | None ->
+          Error
+            (event_error
+               "Compaction output is missing its encrypted content"))
+  | _ -> Ok ()
+
+let on_text_delta parser events id delta =
+  if delta <> "" && parser.message_id = Some id then begin
+    let native = message_native parser id parser.message_phase in
+    text_start parser events id native;
+    events :=
+      Turn.Text_delta { id; text = delta; native = None } :: !events
+  end
+
+let on_text_done parser events id text =
+  if parser.message_id = Some id then begin
+    if (not (Hashtbl.mem parser.text_open id)) && text <> None then
+      on_text_delta parser events id (Option.value text ~default:"")
+  end
+  else text_end parser events id None None
+
+let on_reasoning_delta parser events id delta =
+  if delta <> "" && Hashtbl.mem parser.reasoning_items id then begin
+    reasoning_start parser events (id ^ ":0")
+      (native parser [ ("itemId", str id) ]);
+    events :=
+      Turn.Reasoning_delta
+        { id = id ^ ":0"; text = delta; native = None }
+      :: !events
+  end
+
+let on_arguments parser events item_id delta final =
+  match Hashtbl.find_opt parser.tools item_id with
+  | None -> Ok ()
+  | Some tool ->
+      let delta =
+        match final with
+        | None -> delta
+        | Some final ->
+            let current = Buffer.contents tool.input in
+            if
+              String.length final >= String.length current
+              && String.sub final 0 (String.length current) = current
+            then
+              String.sub final (String.length current)
+                (String.length final - String.length current)
+            else begin
+              Buffer.clear tool.input;
+              Buffer.add_string tool.input final;
+              ""
+            end
+      in
+      if delta <> "" then begin
+        Buffer.add_string tool.input delta;
+        events :=
+          Turn.Tool_input_delta
+            {
+              id = tool.call_id;
+              name = tool.name;
+              namespace = tool.namespace;
+              text = delta;
+            }
+          :: !events
+      end;
+      Ok ()
+
+(* mapFinishReason *)
+let map_finish_reason parser event_type response =
+  let reason =
+    Option.bind response (fun response ->
+        Option.bind (field "incomplete_details" response)
+          (string_field "reason"))
+  in
+  match reason with
+  | None ->
+      if parser.has_function_call then (Turn.Tool_calls, None)
+      else if event_type = "response.incomplete" then (Turn.Unknown, None)
+      else (Turn.Stop, None)
+  | Some "max_output_tokens" -> (Turn.Length, reason)
+  | Some "content_filter" -> (Turn.Content_filter, reason)
+  | Some "reasoning_deadline_exceeded" ->
+      ( (if parser.has_function_call then Turn.Tool_calls else Turn.Stop),
+        reason )
+  | Some _ ->
+      ( (if parser.has_function_call then Turn.Tool_calls else Turn.Unknown),
+        reason )
+
+let on_response_finish parser events event_type json =
+  let response = field "response" json in
+  if event_type = "response.completed" then begin
+    (* Recover tool calls whose output_item.done was omitted, then
+       finish any still-pending tools. *)
+    let output =
+      match Option.bind response (field "output") with
+      | Some (Message.Array items) -> items
+      | _ -> []
+    in
+    List.iteri
+      (fun index item ->
+        let kind = string_field "type" item in
+        if kind = Some "function_call" || kind = Some "custom_tool_call"
+        then
+          let id = resolve_item_id parser item (Some index) in
+          if Hashtbl.mem parser.tools id then
+            ignore (on_output_item_done parser events item (Some index)))
+      output;
+    List.iter
+      (fun item_id ->
+        match Hashtbl.find_opt parser.tools item_id with
+        | Some tool -> finish_tool parser events item_id tool None
+        | None -> ())
+      parser.tool_order
+  end;
+  let reason, raw = map_finish_reason parser event_type response in
+  (* Lifecycle.finish closes open blocks before the finish event and
+     turns a refused stop into content-filter/refusal. *)
+  let reasoning_ids =
+    Hashtbl.fold (fun id () acc -> id :: acc) parser.reasoning_open []
+  in
+  List.iter
+    (fun id -> reasoning_end parser events id None None)
+    (List.sort compare reasoning_ids);
+  let text_ids =
+    Hashtbl.fold (fun id () acc -> id :: acc) parser.text_open []
+  in
+  List.iter
+    (fun id -> text_end parser events id None None)
+    (List.sort compare text_ids);
+  let finish =
+    if parser.refused && reason = Turn.Stop then
+      { Turn.reason = Turn.Content_filter; detail = None; raw = Some "refusal" }
+    else { Turn.reason; detail = None; raw }
+  in
+  let usage =
+    map_usage (Option.bind response (field "usage"))
+  in
+  let native =
+    match response with
+    | Some response
+      when string_field "id" response <> None
+           || string_field "service_tier" response <> None ->
+        native parser
+          (opt_string_field "serviceTier"
+             (string_field "service_tier" response)
+             (opt_string_field "responseId"
+                (string_field "id" response) []))
+    | _ -> None
+  in
+  events := Turn.Finish { finish; usage; native } :: !events;
+  parser.finished <- true;
+  Ok ()
+
+(* errorDetail / providerFailure: top-level fields win over nested
+   ones; prefix the code when both are present. *)
+let as_text = function
+  | Some (Message.String text) when text <> "" -> Some text
+  | Some (Message.Int i) -> Some (string_of_int i)
+  | Some (Message.Float f) -> Some (Printf.sprintf "%g" f)
+  | _ -> None
+
+let provider_failure json fallback =
+  let raw =
+    match field "error" json with
+    | Some _ as raw -> raw
+    | None ->
+        Option.bind (field "response" json) (field "error")
+  in
+  let nested_message, nested_code =
+    match raw with
+    | Some (Message.String message) -> (Some message, None)
+    | Some nested -> (as_text (field "message" nested), as_text (field "code" nested))
+    | None -> (None, None)
+  in
+  let message =
+    match as_text (field "message" json) with
+    | Some _ as message -> message
+    | None -> nested_message
+  in
+  let code =
+    match as_text (field "code" json) with
+    | Some _ as code -> code
+    | None -> nested_code
+  in
+  let summary =
+    match (message, code) with
+    | Some message, Some code -> Some (code ^ ": " ^ message)
+    | Some message, None -> Some message
+    | None, Some code -> Some code
+    | None, None -> None
+  in
+  let body = json_to_string json in
+  let message =
+    match summary with
+    | Some summary -> summary
+    | None -> if body = "{}" then fallback else body
+  in
+  let status =
+    match int_field "status" json with
+    | Some _ as status -> status
+    | None -> int_field "status_code" json
+  in
+  Error (classify ~message ?status ?code ())
+
+let missing_item_id event_type =
+  Error (event_error (event_type ^ " is missing item_id"))
+
+let step parser payload =
+  match Stream.Json.parse_opt payload with
+  | None -> Error (event_error "Invalid openai-responses stream event")
+  | Some json -> (
+      let events = ref [] in
+      let result =
+        match string_field "type" json with
+        | Some "response.output_text.delta" -> (
+            match string_field "item_id" json with
+            | None -> missing_item_id "response.output_text.delta"
+            | Some id ->
+                on_text_delta parser events id
+                  (Option.value (string_field "delta" json) ~default:"");
+                Ok ())
+        | Some "response.output_text.done" -> (
+            match string_field "item_id" json with
+            | None -> missing_item_id "response.output_text.done"
+            | Some id ->
+                on_text_done parser events id (string_field "text" json);
+                Ok ())
+        | Some ("response.refusal.delta" | "response.refusal.done" as kind) ->
+            let value =
+              if kind = "response.refusal.delta" then
+                string_field "delta" json
+              else string_field "refusal" json
+            in
+            (match (string_field "item_id" json, value) with
+             | Some id, Some value ->
+                 if parser.message_id = Some id && value <> "" then
+                   parser.refused <- true;
+                 if kind = "response.refusal.delta" then
+                   on_text_delta parser events id value
+                 else on_text_done parser events id (Some value);
+                 Ok ()
+             | _ -> Error (event_error (kind ^ " is malformed")))
+        | Some
+            ( "response.reasoning.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta" as kind ) -> (
+            match string_field "item_id" json with
+            | None -> missing_item_id kind
+            | Some id ->
+                on_reasoning_delta parser events id
+                  (Option.value (string_field "delta" json) ~default:"");
+                Ok ())
+        | Some
+            ( "response.reasoning.done"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.done" as kind ) -> (
+            match string_field "item_id" json with
+            | None -> missing_item_id kind
+            | Some _ -> Ok ())
+        | Some "response.reasoning_summary_part.added" -> (
+            match string_field "item_id" json with
+            | None -> missing_item_id "response.reasoning_summary_part.added"
+            | Some _ -> Ok ())
+        | Some "response.reasoning_summary_part.done" -> (
+            match string_field "item_id" json with
+            | None -> missing_item_id "response.reasoning_summary_part.done"
+            | Some _ -> Ok ())
+        | Some "response.output_item.added" -> (
+            match field "item" json with
+            | Some item ->
+                on_output_item_added parser events item
+                  (int_field "output_index" json)
+            | None -> Ok ())
+        | Some "response.output_item.done" -> (
+            match field "item" json with
+            | Some item ->
+                on_output_item_done parser events item
+                  (int_field "output_index" json)
+            | None -> Ok ())
+        | Some "response.function_call_arguments.delta" -> (
+            match string_field "item_id" json with
+            | None ->
+                missing_item_id "response.function_call_arguments.delta"
+            | Some id ->
+                on_arguments parser events id
+                  (Option.value (string_field "delta" json) ~default:"")
+                  None)
+        | Some "response.function_call_arguments.done" -> (
+            match string_field "item_id" json with
+            | None ->
+                missing_item_id "response.function_call_arguments.done"
+            | Some id -> (
+                match string_field "arguments" json with
+                | None -> Ok ()
+                | Some arguments ->
+                    on_arguments parser events id "" (Some arguments)))
+        | Some "response.custom_tool_call_input.delta" -> (
+            match string_field "item_id" json with
+            | None ->
+                missing_item_id "response.custom_tool_call_input.delta"
+            | Some id ->
+                on_arguments parser events id
+                  (Option.value (string_field "delta" json) ~default:"")
+                  None)
+        | Some ("response.completed" | "response.incomplete" as kind) ->
+            on_response_finish parser events kind json
+        | Some "response.failed" ->
+            provider_failure json (name ^ " response failed")
+        | Some "error" -> provider_failure json (name ^ " stream error")
+        | _ -> Ok ()
+      in
+      match result with
+      | Ok () -> Ok (List.rev !events)
+      | Error e -> Error e)
+
+let terminal_types =
+  [ "error"; "response.completed"; "response.incomplete"; "response.failed" ]
+
+(* Parse a whole SSE body into neutral events. Unknown event types
+   are tolerated and ignored (forward compatibility). *)
+let parse_sse ?metadata_key body =
+  let parser = create_parser ?metadata_key () in
+  let payloads = Stream.parse_all body in
+  let rec go acc = function
+    | [] -> Ok (List.rev acc)
+    | payload :: rest -> (
+        match step parser payload with
+        | Ok events -> go (List.rev_append events acc) rest
+        | Error e -> Error e)
+  in
+  go [] payloads
