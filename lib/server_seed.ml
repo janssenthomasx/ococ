@@ -841,27 +841,28 @@ type flag_state = { enabled : bool; source : string }
 let resolve_flags ?(getenv = Sys.getenv_opt) ~channel entries =
   let overrides = Option.value (getenv "OPENCODE_FLAGS") ~default:"" in
   let env =
+    (* A Map in the original: a repeated key's last entry wins. *)
     String.split_on_char ',' overrides
     |> List.map (fun item ->
-           let item =
-             let rec trim text =
-               if text <> "" && (text.[0] = ' ' || text.[0] = '\t') then
-                 trim (String.sub text 1 (String.length text - 1))
-               else if
-                 text <> ""
-                 && (text.[String.length text - 1] = ' '
-                    || text.[String.length text - 1] = '\t')
-               then trim (String.sub text 0 (String.length text - 1))
-               else text
-             in
-             trim item
+           let is_space c =
+             c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\x0b'
+             || c = '\x0c'
            in
-           item)
+           let len = String.length item in
+           let start = ref 0 and stop = ref len in
+           while !start < len && is_space item.[!start] do
+             incr start
+           done;
+           while !stop > !start && is_space item.[!stop - 1] do
+             decr stop
+           done;
+           String.sub item !start (!stop - !start))
     |> List.filter (fun item -> item <> "")
     |> List.map (fun item ->
            if item.[0] = '-' then
              (String.sub item 1 (String.length item - 1), false)
            else (item, true))
+    |> List.rev
   in
   let all = List.assoc_opt "all" env = Some true in
   let experimental_of entry =

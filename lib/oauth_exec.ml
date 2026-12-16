@@ -257,65 +257,18 @@ let base64_encode s =
   loop 0;
   Buffer.contents buf
 
-(* --- callback pages (oauth/page.ts titles/messages) --- *)
+(* --- callback pages (oauth/page.ts, lib/oauth_page.ml) --- *)
 
-let escape_html s =
-  let buf = Buffer.create (String.length s) in
-  String.iter
-    (function
-      | '&' -> Buffer.add_string buf "&amp;"
-      | '<' -> Buffer.add_string buf "&lt;"
-      | '>' -> Buffer.add_string buf "&gt;"
-      | '"' -> Buffer.add_string buf "&quot;"
-      | '\'' -> Buffer.add_string buf "&#39;"
-      | c -> Buffer.add_char buf c)
-    s;
-  Buffer.contents buf
+let page_success provider = Oauth_page.success ?provider ()
 
-let callback_page ~title ~headline ~message =
-  Printf.sprintf
-    "<!doctype html><html><head><meta charset=\"utf-8\"><title>%s \
-     \xc2\xb7 OpenCode</title></head><body><h1>%s</h1><p>%s</p><p>You can \
-     close this window.</p></body></html>"
-    (escape_html title) (escape_html headline) (escape_html message)
+let page_error provider detail = Oauth_page.error ?provider detail
 
-let page_success provider =
-  callback_page ~title:"Authorization successful"
-    ~headline:"Authorization successful"
-    ~message:
-      (match provider with
-       | Some provider -> "OpenCode is now connected to " ^ provider ^ "."
-       | None -> "OpenCode is now authorized.")
-
-let page_error provider detail =
-  callback_page ~title:"Authorization failed" ~headline:"Authorization failed"
-    ~message:
-      ((match provider with
-        | Some provider ->
-            "OpenCode couldn't finish connecting to " ^ provider ^ "."
-        | None -> "OpenCode couldn't finish authorizing.")
-      ^ if detail = "" then "" else " " ^ detail)
-
-let page_cancelled provider =
-  callback_page ~title:"Authorization cancelled"
-    ~headline:"Authorization cancelled"
-    ~message:
-      (match provider with
-       | Some provider -> "You didn't connect OpenCode to " ^ provider ^ "."
-       | None -> "OpenCode wasn't connected.")
+let page_cancelled provider = Oauth_page.cancelled ?provider ()
 
 (* digitalocean bootstrap: moves the implicit-flow fragment into a
    POST to tokenPath (oauth/page.ts bootstrap). *)
 let page_bootstrap ~token_path ~provider =
-  Printf.sprintf
-    "<!doctype html><html><head><meta charset=\"utf-8\"><title>Finishing \
-     sign-in \xc2\xb7 OpenCode</title></head><body><h1>Finishing \
-     sign-in</h1><p>Completing your %s authorization.</p><script>var \
-     p=new URLSearchParams(location.hash.slice(1));var \
-     body={};p.forEach(function(v,k){body[k]=v});fetch(%s,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify(body)}).then(function(r){document.body.innerHTML=r.ok?\"<h1>Authorization successful</h1><p>OpenCode is now connected to %s.</p><p>You can close this window.</p>\":\"<h1>Authorization failed</h1><p>You can close this window.</p>\"})</script></body></html>"
-    (escape_html provider)
-    (Json.to_string (Json.String token_path))
-    (escape_html provider)
+  Oauth_page.bootstrap ~token_path ~provider ()
 
 (* --- loopback listener (oauth/loopback.ts) --- *)
 
