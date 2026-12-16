@@ -2772,7 +2772,6 @@ and driver_process = {
   mutable exit : Json.t option;
   mutable delivered : int;
   output : Buffer.t;
->>>>>>> 1df4099 (feat(machine): mux-v1 channels credits bulk and driver processes)
 }
 
 let make_registry identity =
