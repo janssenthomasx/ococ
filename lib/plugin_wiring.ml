@@ -1,0 +1,530 @@
+(* Plugin load wiring: discovery + configured entries -> Plugin_js
+   host -> hook dispatch + tool registration into the tool loop.
+
+   Semantics transcribed from the original (read as plain text):
+   - core/config/plugin/source.ts: discovered plugins first,
+     explicit config last (it can remove auto-discovered ones with
+     "-target"); "./" "../" resolve against the config directory,
+     "file://" unwraps; a configured local path that is a file is
+     warned about ("configured plugin path must be a directory")
+     and skipped, while auto-discovered standalone .ts/.js files
+     are the legacy form and still load.
+   - core/plugin/source-directory.ts: each config directory's
+     "plugin"/"plugins" children, sorted by target path.
+   - core/plugin/module.ts: a directory loads its server
+     entrypoint; failures become Plugin.Info state failed with the
+     original message, never abort the remaining plugins.
+   - core/plugin/hooks.ts: callbacks run in registration (load)
+     order over a shared mutable event; provider-scoped callbacks
+     only run for that provider; only tool execute.before may
+     fail and reject the call, every other failure is swallowed.
+   - plugin tool transform: tools a plugin adds join the tool
+     registry by name and execute through the same settlement as
+     built-in tools (tool/runtime.ts content normalization:
+     string content becomes one text part).
+
+   Package (npm/git) specifiers are not installed here; they are
+   reported failed with the entrypoint wording until the package
+   installer section lands. Nothing is invented for them. *)
+
+type target_kind = Discovered | Configured
+
+type plan_item = {
+  target : string;
+  options : (string * Json.t) list;
+  kind : target_kind;
+}
+
+type plan = { items : plan_item list; diagnostics : string list }
+
+(* Lexical cleanup so "./mine" resolved against the config
+   directory and a discovered path naming the same directory
+   compare equal for remove operations. *)
+let normalize_path path =
+  let parts = String.split_on_char '/' path in
+  let rec go acc = function
+    | [] -> List.rev acc
+    | "." :: rest -> go acc rest
+    | ".." :: rest -> (
+        match acc with
+        | [] -> go [ ".." ] rest
+        | ".." :: _ -> go (".." :: acc) rest
+        | "" :: _ -> go acc rest
+        | _ :: tail -> go tail rest)
+    | part :: rest -> go (part :: acc) rest
+  in
+  String.concat "/" (go [] parts)
+
+let is_local_path target =
+  String.starts_with ~prefix:"/" target
+  || String.starts_with ~prefix:"./" target
+  || String.starts_with ~prefix:"../" target
+  || Sys.file_exists target
+
+(* Build the load plan: discovery across [config_directories] in
+   order, then configured [entries] resolved against
+   [config_directory]; remove operations and skipped targets
+   (wildcards, builtin ids) drop out through Plugin.apply_operations
+   and Plugin.is_skipped_target. *)
+let plan ~config_directories ~config_directory (entries : Plugin.entry list) :
+    plan =
+  let discovered =
+    List.concat_map Plugin.discover_in config_directories
+    |> List.map normalize_path
+    |> List.map (fun target ->
+           ( Plugin.Add { target; options = [] },
+             { target; options = []; kind = Discovered } ))
+  in
+  let diagnostics = ref [] in
+  let configured =
+    List.filter_map
+      (fun entry ->
+        match Plugin.operation_of_entry entry with
+        | Error message ->
+            diagnostics := message :: !diagnostics;
+            None
+        | Ok operation ->
+            let operation =
+              match
+                Plugin.operation_resolved ~config_directory operation
+              with
+              | Plugin.Add { target; options } ->
+                  Plugin.Add { target = normalize_path target; options }
+              | Plugin.Remove target -> Plugin.Remove (normalize_path target)
+            in
+            let item =
+              match operation with
+              | Plugin.Add { target; options } ->
+                  Some { target; options; kind = Configured }
+              | Plugin.Remove _ -> None
+            in
+            Some (operation, item))
+      entries
+  in
+  let operations =
+    List.map fst discovered @ List.map fst configured
+    |> Plugin.apply_operations
+  in
+  let lookup target kind =
+    let pool =
+      match kind with
+      | Discovered -> List.map snd discovered
+      | Configured -> List.filter_map snd configured
+    in
+    List.find_opt (fun item -> item.target = target) pool
+  in
+  (* apply_operations keeps Add order; recover each surviving Add's
+     origin so configured-file warnings only apply to configured
+     targets. A target present in both keeps the configured item
+     (explicit config wins, matching source.ts layering). *)
+  let items =
+    List.filter_map
+      (function
+        | Plugin.Remove _ -> None
+        | Plugin.Add { target; options } ->
+            if Plugin.is_skipped_target target then None
+            else
+              let item =
+                match lookup target Configured with
+                | Some item -> { item with options }
+                | None -> (
+                    match lookup target Discovered with
+                    | Some item -> item
+                    | None -> { target; options; kind = Configured })
+              in
+              if
+                item.kind = Configured && is_local_path target
+                && Sys.file_exists target && not (Sys.is_directory target)
+              then begin
+                diagnostics :=
+                  Plugin.configured_path_must_be_directory :: !diagnostics;
+                None
+              end
+              else Some item)
+      operations
+  in
+  { items; diagnostics = List.rev !diagnostics }
+
+(* ---------- loaded set ---------- *)
+
+type loaded_plugin = {
+  info : Plugin.info;
+  loaded : Plugin_js.loaded option;
+}
+
+type t = {
+  host : Plugin_js.host option;
+  plugins : loaded_plugin list;
+  diagnostics : string list;
+}
+
+let infos wiring = List.map (fun plugin -> plugin.info) wiring.plugins
+
+let active wiring =
+  List.filter_map
+    (fun plugin ->
+      match plugin.loaded with
+      | Some loaded -> Some (plugin, loaded)
+      | None -> None)
+    wiring.plugins
+
+let entrypoint_of item =
+  if not (is_local_path item.target) then
+    Error (Plugin.no_entrypoint_package item.target)
+  else if not (Sys.file_exists item.target) then
+    Error (Plugin.entrypoint_not_found item.target)
+  else if Sys.is_directory item.target then
+    match (Plugin.resolve_entrypoints item.target).server with
+    | Some path -> Ok path
+    | None -> Error (Plugin.entrypoint_not_found item.target)
+  else Ok item.target
+
+let features_of item =
+  if is_local_path item.target && Sys.file_exists item.target
+     && Sys.is_directory item.target
+  then
+    let entrypoints = Plugin.resolve_entrypoints item.target in
+    {
+      Plugin.server = entrypoints.server <> None;
+      tui = entrypoints.tui <> None;
+      rpc = entrypoints.rpc <> None;
+      gui = entrypoints.gui <> None;
+    }
+  else { Plugin.no_features with server = true }
+
+let source_of item =
+  if is_local_path item.target then Plugin.Local item.target
+  else
+    Plugin.Package
+      { target = item.target; version = None; outdated = false; updating = false }
+
+(* Load every planned plugin into one shared host (spawned lazily,
+   only when something is loadable). One plugin's failure is its
+   own failed state; the rest still load, in plan order. *)
+let load ?runtime ?timeout_ms ?(location = Json.Object []) (plan : plan) : t =
+  let host = ref None in
+  let host_error = ref None in
+  let ensure_host () =
+    match (!host, !host_error) with
+    | Some host, _ -> Ok host
+    | None, Some message -> Error message
+    | None, None -> (
+        match Plugin_js.spawn ?runtime () with
+        | Ok spawned ->
+            host := Some spawned;
+            Ok spawned
+        | Error message ->
+            host_error := Some message;
+            Error message)
+  in
+  let plugins =
+    List.map
+      (fun item ->
+        let base_info =
+          {
+            Plugin.id = None;
+            source = source_of item;
+            features = features_of item;
+            state = Plugin.Active;
+          }
+        in
+        let failed error =
+          {
+            info = { base_info with state = Plugin.failed_state error };
+            loaded = None;
+          }
+        in
+        match entrypoint_of item with
+        | Error message -> failed message
+        | Ok path -> (
+            match ensure_host () with
+            | Error message -> failed message
+            | Ok host -> (
+                match
+                  Plugin_js.load ?timeout_ms
+                    ~options:(Json.Object item.options) ~location host ~path
+                with
+                | Error message -> failed message
+                | Ok loaded ->
+                    {
+                      info = { base_info with id = Some loaded.id };
+                      loaded = Some loaded;
+                    })))
+      plan.items
+  in
+  { host = !host; plugins; diagnostics = plan.diagnostics }
+
+let shutdown wiring =
+  match wiring.host with
+  | Some host -> Plugin_js.shutdown host
+  | None -> ()
+
+(* ---------- hook dispatch ---------- *)
+
+let has_hook loaded ~domain ~name ~provider_id =
+  List.exists
+    (fun (hook : Plugin_js.hook_registration) ->
+      hook.domain = domain && hook.name = name
+      && (hook.provider_id = None || hook.provider_id = provider_id))
+    loaded.Plugin_js.hooks
+
+(* Thread the mutable event through every active plugin that
+   registered this hook point, in load order. Only tool
+   execute.before propagates an error (rejecting the call); any
+   other failure keeps the event as it was before that plugin. *)
+let trigger ?timeout_ms ?provider_id wiring ~domain ~name event =
+  match wiring.host with
+  | None -> Ok event
+  | Some host ->
+      let may_fail = Plugin.hook_may_fail domain name in
+      let rec go event = function
+        | [] -> Ok event
+        | (_, loaded) :: rest ->
+            if not (has_hook loaded ~domain ~name ~provider_id) then
+              go event rest
+            else (
+              match
+                Plugin_js.trigger_hook ?timeout_ms ?provider_id host
+                  ~plugin_id:loaded.id ~domain ~name event
+              with
+              | Ok mutated -> go mutated rest
+              | Error message ->
+                  if may_fail then Error message else go event rest)
+      in
+      go event (active wiring)
+
+(* ---------- tool registration into the tool loop ---------- *)
+
+type plugin_tool = {
+  plugin_id : string;
+  info : Plugin_js.tool_info;
+}
+
+let plugin_tools wiring =
+  List.concat_map
+    (fun (_, loaded) ->
+      List.map
+        (fun info -> { plugin_id = loaded.Plugin_js.id; info })
+        loaded.tools)
+    (active wiring)
+
+(* Registry view: built-ins first, plugin tools appended by name;
+   a plugin tool shadowing a built-in name is dropped, matching
+   the transform editor applying over the existing registry. *)
+let definitions wiring : Tool_loop.definition list =
+  let builtin_names = Tool_loop.names in
+  let extra =
+    plugin_tools wiring
+    |> List.filter (fun tool -> not (List.mem tool.info.name builtin_names))
+    |> List.map (fun tool ->
+           {
+             Tool_loop.name = tool.info.name;
+             id = tool.plugin_id ^ "." ^ tool.info.name;
+             description = tool.info.description;
+             permission_action = tool.info.name;
+           })
+  in
+  Tool_loop.registry @ extra
+
+let find_plugin_tool wiring name =
+  List.find_opt (fun tool -> tool.info.name = name) (plugin_tools wiring)
+
+let rec json_of_message : Message.json -> Json.t = function
+  | Message.Null -> Json.Null
+  | Message.Bool value -> Json.Bool value
+  | Message.Int value -> Json.Number (string_of_int value)
+  | Message.Float value -> Json.Number (Printf.sprintf "%g" value)
+  | Message.String value -> Json.String value
+  | Message.Array items -> Json.Array (List.map json_of_message items)
+  | Message.Object fields ->
+      Json.Object
+        (List.map (fun (key, value) -> (key, json_of_message value)) fields)
+
+let rec message_of_json : Json.t -> Message.json = function
+  | Json.Null -> Message.Null
+  | Json.Bool value -> Message.Bool value
+  | Json.Number text -> (
+      match int_of_string_opt text with
+      | Some value -> Message.Int value
+      | None -> (
+          match float_of_string_opt text with
+          | Some value -> Message.Float value
+          | None -> Message.String text))
+  | Json.String value -> Message.String value
+  | Json.Array items -> Message.Array (List.map message_of_json items)
+  | Json.Object fields ->
+      Message.Object
+        (List.map (fun (key, value) -> (key, message_of_json value)) fields)
+
+(* tool/runtime.ts normalization: a string result (or {content:
+   string}) is one text part; {content: [...]} parts pass through
+   text/file shapes; anything else is kept as structured output. *)
+let normalize_result (result : Json.t) :
+    Message.tool_content list * Message.json option =
+  let text_part text = [ Message.ToolText { text } ] in
+  match result with
+  | Json.String text -> (text_part text, None)
+  | Json.Object _ -> (
+      let output =
+        match Json.find "output" result with
+        | Some value -> Some (message_of_json value)
+        | None -> None
+      in
+      match Json.find "content" result with
+      | Some (Json.String text) -> (text_part text, output)
+      | Some (Json.Array parts) ->
+          let content =
+            List.filter_map
+              (fun part ->
+                match Json.find "type" part with
+                | Some (Json.String "text") -> (
+                    match Json.find "text" part with
+                    | Some (Json.String text) ->
+                        Some (Message.ToolText { text })
+                    | _ -> None)
+                | Some (Json.String "file") -> (
+                    match (Json.find "uri" part, Json.find "mime" part) with
+                    | Some (Json.String uri), Some (Json.String mime) ->
+                        Some
+                          (Message.ToolFile
+                             {
+                               uri;
+                               mime;
+                               name =
+                                 (match Json.find "name" part with
+                                  | Some (Json.String name) -> Some name
+                                  | _ -> None);
+                             })
+                    | _ -> None)
+                | _ -> None)
+              parts
+          in
+          (content, output)
+      | _ -> ([], Some (message_of_json result)))
+  | other -> ([], Some (message_of_json other))
+
+(* Execute one call with plugin hooks around it: execute.before
+   may mutate the input or reject the call; plugin tools run in
+   the host, built-ins delegate to Tool_loop.execute_call;
+   execute.after observes (and may annotate) the settled output
+   but cannot fail the call. *)
+let execute_call ?timeout_ms wiring (context : Tool_loop.context)
+    (call : Tool_loop.call) : Tool_loop.settled =
+  let before_event =
+    Json.Object
+      [
+        ("tool", Json.String call.name);
+        ("sessionID", Json.String context.session_id);
+        ("callID", Json.String call.id);
+        ("input", json_of_message call.input);
+      ]
+  in
+  match
+    trigger ?timeout_ms wiring ~domain:"tool" ~name:"execute.before"
+      before_event
+  with
+  | Error message -> Tool_loop.failed call "tool.execution" message
+  | Ok mutated ->
+      let call =
+        match Json.find "input" mutated with
+        | Some input -> { call with input = message_of_json input }
+        | None -> call
+      in
+      let settled =
+        match find_plugin_tool wiring call.name with
+        | None -> Tool_loop.execute_call context call
+        | Some tool -> (
+            if call.provider_executed then
+              Tool_loop.settle call (Tool_loop.Failed Tool_loop.result_missing)
+            else if
+              context.last_step && Some call.name <> context.ends_turn_tool
+            then
+              Tool_loop.failed call "tool.execution"
+                "Tools are disabled on the last step."
+            else
+              match wiring.host with
+              | None ->
+                  Tool_loop.failed call "tool.execution"
+                    "Plugin host is not running"
+              | Some host -> (
+                  let tool_context =
+                    Json.Object
+                      [
+                        ("sessionID", Json.String context.session_id);
+                        ("callID", Json.String call.id);
+                        ("directory", Json.String context.cwd);
+                      ]
+                  in
+                  match
+                    Plugin_js.call_tool ?timeout_ms ~context:tool_context host
+                      ~plugin_id:tool.plugin_id ~name:call.name
+                      ~input:(json_of_message call.input)
+                  with
+                  | Error message ->
+                      Tool_loop.failed call "tool.execution" message
+                  | Ok result ->
+                      let content, output = normalize_result result in
+                      Tool_loop.settle call
+                        (Tool_loop.Completed
+                           { content; metadata = None; output })))
+      in
+      let after_event =
+        Json.Object
+          [
+            ("tool", Json.String call.name);
+            ("sessionID", Json.String context.session_id);
+            ("callID", Json.String call.id);
+            ("input", json_of_message call.input);
+            ( "output",
+              match settled.outcome with
+              | Tool_loop.Completed { output = Some output; _ } ->
+                  json_of_message output
+              | Tool_loop.Completed { content; _ } ->
+                  Json.Array
+                    (List.map
+                       (fun part ->
+                         match part with
+                         | Message.ToolText { text } ->
+                             Json.Object
+                               [
+                                 ("type", Json.String "text");
+                                 ("text", Json.String text);
+                               ]
+                         | Message.ToolFile { uri; mime; name } ->
+                             Json.Object
+                               ([
+                                  ("type", Json.String "file");
+                                  ("uri", Json.String uri);
+                                  ("mime", Json.String mime);
+                                ]
+                               @
+                               match name with
+                               | Some name -> [ ("name", Json.String name) ]
+                               | None -> []))
+                       content)
+              | Tool_loop.Failed error -> Json.String error.message
+              | Tool_loop.Declined ->
+                  Json.String Tool_loop.declined_error.message );
+          ]
+      in
+      ignore
+        (trigger ?timeout_ms wiring ~domain:"tool" ~name:"execute.after"
+           after_event);
+      settled
+
+(* A step's calls in order, with the same decline short-circuit
+   as Tool_loop.execute_calls. *)
+let execute_calls ?timeout_ms wiring context calls =
+  let rec go declined acc = function
+    | [] -> List.rev acc
+    | call :: rest ->
+        if declined then
+          go true
+            (Tool_loop.settle call (Tool_loop.Failed Tool_loop.tools_interrupted)
+             :: acc)
+            rest
+        else
+          let settled = execute_call ?timeout_ms wiring context call in
+          go (settled.outcome = Tool_loop.Declined) (settled :: acc) rest
+  in
+  go false [] calls
