@@ -805,9 +805,10 @@ let ends_with suffix value =
   let len = String.length value and slen = String.length suffix in
   len >= slen && String.sub value (len - slen) slen = suffix
 
-(* route() in models-dev.ts, without the bundled-entrypoint check:
-   an unknown @opencode/ai entrypoint is kept here instead of being
-   treated as no package (see gaps in the section report). *)
+(* route() in models-dev.ts. loadable(): a newer catalog may name
+   @opencode/ai entrypoints this build does not ship; those count as
+   no package. The unknown-name set the original collects for its
+   warning is not surfaced here. *)
 let decode_route ~provider_id ~type_ ~recommended model =
   match field "api" model with
   | Some (Json.Object apis) ->
@@ -822,8 +823,26 @@ let decode_route ~provider_id ~type_ ~recommended model =
       let sdk entry name =
         Option.bind (field "sdk" entry) (field_string name)
       in
-      let package_of entry =
+      let loadable entry =
         match sdk entry "opencodeai" with
+        | None -> None
+        | Some name ->
+            let normalized =
+              if
+                String.length name >= 16
+                && String.sub name 0 16 = "@opencode-ai/ai/"
+              then "@opencode/" ^ String.sub name 13 (String.length name - 13)
+              else name
+            in
+            if
+              String.length normalized >= 13
+              && String.sub normalized 0 13 = "@opencode/ai/"
+              && not (List.mem normalized Provider_packages.all)
+            then None
+            else Some name
+      in
+      let package_of entry =
+        match loadable entry with
         | Some _ as value -> value
         | None ->
             Option.map
@@ -851,7 +870,7 @@ let decode_route ~provider_id ~type_ ~recommended model =
         let eligible (_, entry) =
           if type_ = "chat" then package_of entry <> None
           else
-            match sdk entry "opencodeai" with
+            match loadable entry with
             | Some name -> ends_with suffix name
             | None -> false
         in
@@ -905,16 +924,31 @@ let decode_source_model ~collect ~today ~provider_id value =
              in
              Option.map
                (fun route ->
-                 let variants =
-                   match field_bool "supported" reasoning with
-                   | Some true ->
-                       Option.value (field_string_list "effort" reasoning)
-                         ~default:[]
-                       |> List.map (fun id ->
-                              ({ id; settings = None; headers = None; body = None } : variant))
-                   | _ -> []
-                 in
                  let limit = field "limit" value in
+                 (* models-dev.ts: variants are spelled for the
+                    route's package from the reasoning support. *)
+                 let variants =
+                   Variant.resolve
+                     ~supports:(Variant.supports reasoning)
+                     {
+                       Variant.provider_id;
+                       id;
+                       model_id = Some id;
+                       package = route.package;
+                       limit_output =
+                         Option.value
+                           (Option.bind limit (field_int "output"))
+                           ~default:0;
+                     }
+                   |> List.map (fun (v : Variant.variant) ->
+                          ({
+                             id = v.id;
+                             settings = v.settings;
+                             headers = None;
+                             body = v.body;
+                           }
+                            : variant))
+                 in
                  let status =
                    match field_string "status" value with
                    | Some ("alpha" | "beta" | "deprecated" as status) -> status
@@ -1342,7 +1376,7 @@ let overlay_cost value =
   | Json.Array entries -> List.filter_map one entries
   | entry -> Option.to_list (one entry)
 
-let overlay_model provider_id id base (config : Json.t) =
+let overlay_model ?provider_package provider_id id base (config : Json.t) =
   let model = Option.value base ~default:(empty_model provider_id id) in
   let capabilities =
     match field "capabilities" config with
@@ -1363,6 +1397,39 @@ let overlay_model provider_id id base (config : Json.t) =
              | None -> model.capabilities.temperature);
         }
     | None -> model.capabilities
+  in
+  let limit = field "limit" config in
+  (* config/plugin/provider.ts: configured reasoning replaces the
+     base variants (spelled for the final package); configured
+     variants still overlay them, in place. *)
+  let base_variants : variant list =
+    match Option.bind (field "capabilities" config) (field "reasoning") with
+    | Some reasoning ->
+        Variant.resolve
+          ~supports:(Variant.supports reasoning)
+          {
+            Variant.provider_id;
+            id;
+            model_id =
+              Some
+                (Option.value (field_string "modelID" config)
+                   ~default:model.model_id);
+            package =
+              (match field_string "package" config with
+               | Some _ as value -> value
+               | None -> (
+                   match model.package with
+                   | Some _ as value -> value
+                   | None -> provider_package));
+            limit_output =
+              Option.value
+                (Option.bind limit (field_int "output"))
+                ~default:model.limit_output;
+          }
+        |> List.map (fun (v : Variant.variant) ->
+               ({ id = v.id; settings = v.settings; headers = None; body = v.body }
+                 : variant))
+    | None -> model.variants
   in
   let variants : variant list =
     match field "variants" config with
@@ -1393,12 +1460,15 @@ let overlay_model provider_id id base (config : Json.t) =
                       merge_overlay base_variant.body (field "body" entry);
                   }
                 in
-                List.filter (fun (variant : variant) -> variant.id <> variant_id) acc
-                @ [ updated ])
-          model.variants entries
-    | _ -> model.variants
+                if existing = None then acc @ [ updated ]
+                else
+                  List.map
+                    (fun (variant : variant) ->
+                      if variant.id = variant_id then updated else variant)
+                    acc)
+          base_variants entries
+    | _ -> base_variants
   in
-  let limit = field "limit" config in
   {
     model with
     id;
@@ -1566,7 +1636,8 @@ let apply_config catalog (config : Config.t) =
                      | None -> None)
               in
               let updated =
-                overlay_model provider_id model_id base model_config
+                overlay_model ~provider_package:provider.package provider_id
+                  model_id base model_config
               in
               List.filter (fun (model : model_info) -> model.id <> model_id) acc @ [ updated ])
             models

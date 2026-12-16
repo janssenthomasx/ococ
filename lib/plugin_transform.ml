@@ -523,6 +523,9 @@ module State = struct
   and grouped_registration = {
     remove : unit -> bool;
     notify : unit -> unit;
+    (* The owning State, for per-domain notification dedupe: each
+       registration has its own notify closure. *)
+    owner : Obj.t;
   }
 
   let group report = { failed = false; registrations = []; report }
@@ -536,11 +539,17 @@ module State = struct
       List.iter
         (fun registration ->
           ignore (registration.remove ());
-          if not (List.exists (fun n -> n == registration.notify) !notifications)
-          then notifications := registration.notify :: !notifications)
+          if
+            not
+              (List.exists
+                 (fun (owner, _) -> owner == registration.owner)
+                 !notifications)
+          then
+            notifications :=
+              (registration.owner, registration.notify) :: !notifications)
         group.registrations;
       group.report failure (fun () ->
-          List.iter (fun notify -> notify ()) (List.rev !notifications))
+          List.iter (fun (_, notify) -> notify ()) (List.rev !notifications))
     end
 
   type batch = {
@@ -723,6 +732,7 @@ module State = struct
                 end
                 else false);
             notify = (fun () -> changed state);
+            owner = Obj.repr state;
           }
         in
         registration_ref := Some registration;

@@ -12,7 +12,7 @@ let fixture =
         "capabilities": {"tools": {"supported": true}, "reasoning": {"supported": true, "effort": ["low", "high"]}, "temperature": true},
         "limit": {"context": 200000, "output": 64000},
         "cost": {"text": {"input": {"price": 3, "cache": {"read": 0.3, "write": {"5m": 3.75}}}, "output": {"price": 15}}},
-        "api": {"messages": {"base_url": "https://api.anthropic.com", "sdk": {"opencodeai": "@opencode/ai/providers/anthropic/messages"}}}
+        "api": {"messages": {"base_url": "https://api.anthropic.com", "sdk": {"opencodeai": "@opencode/ai/providers/anthropic"}}}
       },
       "claude-old": {
         "id": "claude-old", "type": "chat", "name": "Claude Old", "status": "deprecated",
@@ -85,6 +85,16 @@ let () =
   assert (sonnet.capabilities.input = [ "text"; "image"; "pdf" ]);
   assert (sonnet.limit_context = 200_000 && sonnet.limit_output = 64_000);
   assert (List.map (fun (v : Models_catalog.variant) -> v.id) sonnet.variants = [ "low"; "high" ]);
+  (* Variant.resolve spells the anthropic-messages effort settings. *)
+  assert (
+    List.map
+      (fun (v : Models_catalog.variant) ->
+        Option.map Json.to_string v.settings)
+      sonnet.variants
+    = [
+        Some {|{"thinking":{"type":"adaptive","display":"summarized"},"effort":"low"}|};
+        Some {|{"thinking":{"type":"adaptive","display":"summarized"},"effort":"high"}|};
+      ]);
   (match sonnet.cost with
    | [ cost ] ->
        assert (cost.input = 3. && cost.output = 15.);
