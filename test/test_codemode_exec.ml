@@ -9,18 +9,30 @@ let entries =
       description = "Read a file";
       signature = "tools.read(input: { path: string }): Promise<string>";
       freeform = false;
+      parameters = [];
+      namespace_description = [];
+      input_schema = None;
+      output_schema = None;
     };
     {
       Codemode_exec.path = "github.get_issue";
       description = "Get a GitHub issue";
       signature = "tools.github.get_issue(input: { id: number }): Promise<object>";
       freeform = false;
+      parameters = [];
+      namespace_description = [];
+      input_schema = None;
+      output_schema = None;
     };
     {
       Codemode_exec.path = "github.list_issues";
       description = "List GitHub issues";
       signature = "tools.github.list_issues(input: {}): Promise<array>";
       freeform = false;
+      parameters = [];
+      namespace_description = [];
+      input_schema = None;
+      output_schema = None;
     };
   ]
 
@@ -168,8 +180,7 @@ let () =
           ])
    with
   | Ok (text, Some job_id) ->
-      assert (text = Codemode_exec.backgrounded job_id);
-      assert (Codemode_exec.job_status job_id = Some "completed");
+      assert (text = Codemode_exec.started_text ~wait:false job_id);
       (match Codemode_exec.wait_job job_id with
       | Some outcome -> assert (value_of outcome = Message.Int 9)
       | None -> assert false)
