@@ -1153,6 +1153,89 @@ let missing_value_message ~command canonical =
   Printf.sprintf "Missing value for flag %s. Expected: %s" canonical
     (expected_of_flag ~command canonical)
 
+(* Integer flags (commands.ts Flag.Int + optional Schema checks):
+   the value first parses as a finite decimal number (non-numeric
+   text reports "a string representing a finite number"), then
+   must be a safe integer ("Expected an integer" for 1.5, .5,
+   5e-1 and magnitudes past 2^53-1), then the per-flag schema
+   range. Verified against the original binary: +5, 007 and 1e3
+   are accepted; 0x10, 5., Infinity and NaN are not numeric. *)
+let int_flag_range = function
+  | "--days" -> Some (0, None)
+  | "--year" -> Some (1970, Some 9999)
+  | "--limit" | "--max-count" -> Some (1, None)
+  | "--port" -> Some (0, Some 65535)
+  | "--replay-limit" -> None
+  | _ -> None
+
+let is_int_flag canonical =
+  List.mem canonical
+    [ "--port"; "--days"; "--year"; "--limit"; "--max-count";
+      "--replay-limit" ]
+
+let parse_int_flag canonical text =
+  let invalid expected =
+    Error
+      (Printf.sprintf "Invalid value for flag %s: %S. %s" canonical text
+         expected)
+  in
+  let numeric =
+    let n = String.length text in
+    let digit i = i < n && text.[i] >= '0' && text.[i] <= '9' in
+    let rec digits i = if digit i then digits (i + 1) else i in
+    let i = if n > 0 && (text.[0] = '+' || text.[0] = '-') then 1 else 0 in
+    let int_end = digits i in
+    let mantissa_end, mantissa_ok =
+      if int_end > i then
+        if int_end < n && text.[int_end] = '.' then
+          let frac_end = digits (int_end + 1) in
+          (frac_end, frac_end > int_end + 1)
+        else (int_end, true)
+      else if i < n && text.[i] = '.' then
+        let frac_end = digits (i + 1) in
+        (frac_end, frac_end > i + 1)
+      else (i, false)
+    in
+    if not mantissa_ok then false
+    else if mantissa_end = n then true
+    else if text.[mantissa_end] = 'e' || text.[mantissa_end] = 'E' then
+      let j =
+        if
+          mantissa_end + 1 < n
+          && (text.[mantissa_end + 1] = '+'
+             || text.[mantissa_end + 1] = '-')
+        then mantissa_end + 2
+        else mantissa_end + 1
+      in
+      let exp_end = digits j in
+      exp_end > j && exp_end = n
+    else false
+  in
+  if not numeric then
+    invalid "Expected a string representing a finite number"
+  else
+    let value = float_of_string text in
+    if
+      (not (Float.is_integer value))
+      || abs_float value > 9007199254740991.
+    then invalid "Expected an integer"
+    else
+      let n = int_of_float value in
+      match int_flag_range canonical with
+      | Some (minimum, None) when n < minimum ->
+          invalid
+            (Printf.sprintf
+               "Expected: Schema validation failed: Expected a value \
+                greater than or equal to %d"
+               minimum)
+      | Some (minimum, Some maximum) when n < minimum || n > maximum ->
+          invalid
+            (Printf.sprintf
+               "Expected: Schema validation failed: Expected a value \
+                between %d and %d"
+               minimum maximum)
+      | _ -> Ok n
+
 (* Empty inline value (--format=): choice/integer flags report a
    missing value with the validation phrasing; string flags accept
    the empty string (verified against the original binary). *)
@@ -1287,6 +1370,10 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
                "Missing value for flag --server. Expected an http(s) \
                 server URL or a host such as example.com";
              ]
+     | canonical, value when is_int_flag canonical -> (
+         match parse_int_flag canonical value with
+         | Ok _ -> ()
+         | Error message -> validation := !validation @ [ message ])
      | _ -> ());
     (canonical, value) :: values
   in
@@ -4537,6 +4624,11 @@ let run_command args =
           | Ok directory ->
               Run_cmd.execute ~store:ctx.store
                 ~transport:(run_transport ctx) ~sink ?piped ~directory
+                ~validate_agent:(fun agent ->
+                  match Agent.get ctx.agents agent with
+                  | Some _ -> Ok ()
+                  | None ->
+                      Error (Printf.sprintf "Agent not found: %S" agent))
                 options
         in
         (match outcome.Run_cmd.session_id with
@@ -4793,18 +4885,18 @@ let mini_command args =
           let replay_limit =
             match value_of parsed "--replay-limit" with
             | None -> Ok None
-            | Some text -> (
-                match int_of_string_opt text with
-                | Some n -> Ok (Some n)
-                | None ->
-                    Error
-                      (Printf.sprintf
-                         "Invalid value for flag --replay-limit: \"%s\". Expected a string representing a finite number"
-                         text))
+            | Some text ->
+                Result.map Option.some (parse_int_flag "--replay-limit" text)
           in
           (match replay_limit with
            | Error message -> error_exit mini_help message
            | Ok replay_limit ->
+               (* mini.ts validate(): the TTY check runs before any
+                  context/server load, so a piped stdout fails
+                  immediately instead of after startup. *)
+               if not (Unix.isatty Unix.stdout) then
+                 Mini.fail "opencode mini requires a TTY stdout"
+               else
                let ctx = load_context () in
                let session =
                  match value_of parsed "--session" with
@@ -5824,8 +5916,23 @@ let auth_account_command ~kind args =
   | Ok parsed -> (
       match parsed.positionals with
       | [] | [ _ ] | [ _; _ ] ->
-          let ctx = load_context () in
+          (* switch.ts/logout.ts: requireInteractive runs before
+             intro/client creation, so a non-TTY omission fails
+             immediately instead of after context load. *)
           let interactive = auth_interactive () in
+          if (not interactive) && parsed.positionals = [] then
+            auth_fail
+              "Pass an integration ID or name when running without an \
+               interactive terminal"
+          else if
+            (not interactive)
+            && (match parsed.positionals with [ _ ] -> true | _ -> false)
+          then
+            auth_fail
+              "Pass a credential ID or label when running without an \
+               interactive terminal"
+          else
+          let ctx = load_context () in
           let integrations =
             Auth_login.sort_integrations (auth_integrations ctx)
           in
@@ -6164,14 +6271,8 @@ let session_list_command args =
         let max_count =
           match value_of parsed "--max-count" with
           | None -> Ok None
-          | Some text -> (
-              match int_of_string_opt text with
-              | Some n -> Ok (Some n)
-              | None ->
-                  Error
-                    (Printf.sprintf
-                       "Invalid value for flag --max-count: \"%s\". Expected a string representing a finite number"
-                       text))
+          | Some text ->
+              Result.map Option.some (parse_int_flag "--max-count" text)
         in
         match (format, max_count) with
         | Error message, _ | _, Error message ->
@@ -6667,14 +6768,7 @@ let stats_command args =
         let int_flag name =
           match value_of parsed name with
           | None -> Ok None
-          | Some text -> (
-              match int_of_string_opt text with
-              | Some n -> Ok (Some n)
-              | None ->
-                  Error
-                    (Printf.sprintf
-                       "Invalid value for flag %s: \"%s\". Expected a string representing a finite number"
-                       name text))
+          | Some text -> Result.map Option.some (parse_int_flag name text)
         in
         match (int_flag "--days", int_flag "--year", int_flag "--limit") with
         | Error message, _, _ | _, Error message, _ | _, _, Error message ->
@@ -7691,14 +7785,8 @@ let serve_command args =
         let port =
           match value_of parsed "--port" with
           | None -> Ok None
-          | Some text -> (
-              match int_of_string_opt text with
-              | Some n -> Ok (Some n)
-              | None ->
-                  Error
-                    (Printf.sprintf
-                       "Invalid value for flag --port: \"%s\". Expected a string representing a finite number"
-                       text))
+          | Some text ->
+              Result.map Option.some (parse_int_flag "--port" text)
         in
         match port with
         | Error message -> error_exit serve_help message

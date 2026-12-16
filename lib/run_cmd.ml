@@ -796,7 +796,8 @@ let failed_outcome (options : options) =
   }
 
 let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
-    ?(now = Message.now_ms) (options : options) =
+    ?(now = Message.now_ms) ?(validate_agent = fun _ -> Ok ())
+    (options : options) =
   let fail ?session_id message =
     report_error ~sink ~format:options.format ?session_id message;
     { (failed_outcome options) with session_id }
@@ -828,6 +829,16 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
               match explicit_model with
               | Error message -> fail message
               | Ok explicit_model -> (
+                  (* Session creation validates the agent before the
+                     model is resolved for the prompt, so an unknown
+                     --agent beats an unavailable -m model. *)
+                  match
+                    match options.agent with
+                    | None -> Ok ()
+                    | Some agent -> validate_agent agent
+                  with
+                  | Error message -> fail message
+                  | Ok () -> (
                   match resolve_target store options ~explicit_model with
                   | Error message -> fail message
                   | Ok target ->
@@ -1291,7 +1302,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                   (Session.add_message session
                                      (Message.idle "succeeded"));
                                 base_outcome
-                              end)))))
+                              end))))))
 
 (* Convenience for cli wiring: parse then execute; parse
    failures are reported like run errors (help display stays in

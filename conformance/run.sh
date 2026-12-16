@@ -7,17 +7,11 @@
 # Known remaining diffs (probed 2026-12-17, not covered by cases
 # here): handler errors lack the original's stack traces (service
 # get+set+unset unknown key verified; mcp logout/plugin
-# check+update/session import missing file recorded earlier);
-# session list --max-count 0/-1 is accepted here (then lists) but
-# schema-rejected by the original (Expected a value greater than
-# or equal to 1); non-integer/overflow integer-flag values
-# (--max-count 1.5, stats --limit and serve --port huge) say
-# "Expected an integer" in the original vs "Expected a string
-# representing a finite number" here; mini without a TTY stdout
-# errors immediately in the original but hangs here; auth switch
-# <unknown> without a TTY errors in the original but hangs here;
-# run --agent <unknown> validation order vs model resolution
-# recorded earlier (both sides timed out under load on re-probe).
+# check+update/session import missing file recorded earlier).
+# Integer-flag schema ranges/safe-integer wording, mini and
+# auth switch/logout non-TTY immediate errors, and run --agent
+# validation before model resolution were aligned in gap11 and
+# are covered by cases below.
 # State/network-dependent surfaces (api, upgrade, machine remove,
 # stats content, auth logout, models --search) are excluded by
 # design.
@@ -479,6 +473,28 @@ run_case mini-model-unknown mini --model nope/nope --prompt hi
 run_case pair-url-invalid pair --url notaurl
 run_case serve-hostname-missing serve --hostname
 run_case session-show-unknown session show nope
+
+# Integer flag schema ranges + safe-integer wording, mini/auth
+# non-TTY immediate errors, run --agent before model resolution
+run_case session-list-max-count-zero session list --max-count 0
+run_case session-list-max-count-negative session list --max-count -1
+run_case session-list-max-count-fraction session list --max-count 1.5
+run_case session-list-max-count-overflow session list --max-count 99999999999999999999
+run_case stats-limit-zero stats --limit 0
+run_case stats-limit-fraction stats --limit 1.5
+run_case stats-days-negative stats --days -1
+run_case stats-year-low stats --year 1969
+run_case stats-year-high stats --year 10000
+run_case serve-port-negative serve --port -1
+run_case serve-port-high serve --port 70000
+run_case serve-port-fraction serve --port 1.5
+run_case mini-replay-limit-fraction mini --replay-limit 1.5
+run_case mini-no-tty mini
+run_case mini-replay-limit-zero-no-tty mini --replay-limit 0
+run_case auth-switch-unknown-no-tty auth switch nope
+run_case auth-switch-no-args-no-tty auth switch
+run_case auth-logout-unknown-no-tty auth logout nope
+run_case run-agent-unknown run --agent nope -m nope/nope hi
 
 echo "----"
 echo "pass=$pass fail=$fail"
