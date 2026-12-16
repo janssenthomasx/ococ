@@ -13,42 +13,62 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-16, batches 1–9 integrated)
+## Status (2026-12-17, batches 1–10 + audit/gap/wiring batches integrated)
 
-- 72 library modules, 64 tests, all passing (`dune runtest --force`).
-- CLI command surface wired: root TUI, `run`, `mini`, `acp`, `auth`,
-  `models`, `session`, `mcp`, `plugin`, `stats`, `debug`, `service`,
-  `serve`, `upgrade`/`uninstall` logic.
-- Core: global paths/config discovery, JSONC config load/merge,
-  session/message model, SQLite persistence (system sqlite3 CLI) with
-  migration-journal check, permission engine, agent system,
-  instructions/skills discovery, context compaction.
-- Providers: OpenAI Chat, Anthropic Messages, OpenAI Responses,
-  Gemini, Bedrock Converse (SigV4 + event-stream), Vertex routing;
-  curl transport with aligned timeouts/retry; catalog fetch/cache
-  (models.dev) and the official opencode free-model path wired into
-  the CLI (public-key injection, free-model filtering, default model
-  selection, companion request headers).
-- Tools: read/glob/grep/edit/write/shell, webfetch/websearch,
-  subagent/question/todowrite, skill; tool loop with permission
-  wiring; multi-step runner shared by run/TUI/ACP.
-- Server: HTTP skeleton, core handlers, SSE event stream, service
-  lifecycle. MCP stdio + remote HTTP/OAuth. Plugin config/hooks plus
-  a JS plugin host subprocess. ACP stdio JSON-RPC server.
-- TUI: notty rendering/input backend, shell layout, message/markdown/
-  diff rendering, command palette and select dialogs, sidebar/session
-  tabs/composer, prompt input editing, 35 builtin themes, integrated
-  live turn. Mini: live turn with streaming scrollback, queue and
-  permission/form blockers.
-- Release packaging: `release/build.sh` + `release/install.sh`
-  aligned with the original installer shape (see `docs/RELEASE.md`).
-- Conformance vs the original binary: 46/73 cases byte-identical
-  (stdout+stderr+exit code); the 27 differences are listed in
-  `docs/CONFORMANCE.md`.
-- Bench vs original: see `docs/BENCH.md` (`bench/compare.sh`).
+- 116 library modules, 117 tests, all passing (`dune runtest --force`);
+  conformance vs the original binary 73/73 byte-identical
+  (stdout+stderr+exit code), and all 46 help entries diffed identical.
+- CLI: every command executes for real (no stubs) — root TUI, `run`,
+  `mini`, `acp`, `api` (incl. streaming), `auth` login/logout/export/
+  import/switch, `login`, `mcp` (+ auth/logout), `plugin`
+  add/check/update/remove, `models`, `stats`, `session`, `machine`
+  add/list/remove/update, `pair` (QR), `reload`, `service`, `serve`,
+  `upgrade`/`uninstall`, shell completions (bash/zsh/fish/powershell,
+  byte-identical scripts).
+- Core: paths/config discovery, JSONC load/merge, session/message
+  model, SQLite persistence with all 78 migrations ported (old DBs
+  upgrade in place, legacy auth.json imported), permission engine,
+  shell-command analysis, agents, instructions/skills, compaction,
+  goal state machine, worktree/workspace subsystem, identity
+  (OIDC + command) sign-in.
+- Providers: OpenAI Chat/Responses, Anthropic Messages, Gemini,
+  Bedrock Converse + Vertex, plus 22 core provider plugins and
+  Meta/Cohere/Mistral/ZAI/Venice/Alibaba/Google Interactions/xAI
+  adapters with ported unit tests; media routes; models.dev catalog
+  fetch/cache plus a bundled offline snapshot (332 providers /
+  10557 models); system prompts byte-identical to the original's
+  10 prompt files; companion request headers/body audited against
+  the original (see `docs/FREE-AUDIT-*.md`).
+- Auth: `/connect` core (integration list, account management,
+  method select, OAuth polling, console device OAuth) and OAuth
+  executors for copilot/xai/openai/gitlab/poe/snowflake/chatgpt/
+  google/litellm/digitalocean plus refresh/revoke wired into the
+  runner and `auth logout`.
+- Tools: read/glob/grep/edit/write/patch/shell, webfetch (full
+  html-markdown port)/websearch, subagent/question/todowrite,
+  skill, image resize normalization, codemode `execute` (JS host,
+  search, repl persistence, jobs, agents) registered in the tool
+  loop; multi-step runner shared by run/TUI/ACP.
+- Server: 217 protocol routes with handlers (incl. pair/connect,
+  machine, location-scoped lists seeded with real data), SSE event
+  stream, service lifecycle. MCP stdio + remote HTTP/OAuth. Plugin
+  hooks, JS plugin host (promise + Effect forms, reverse RPC,
+  generation activation/restart, transform editors). ACP stdio
+  JSON-RPC.
+- TUI: notty backend, shell layout, message/markdown/diff, 39 slash
+  commands incl. singular aliases (`/model` `/agent` `/session`
+  `/theme` `/q` `/quit` `/connect`), dialogs (help/settings/status/
+  debug/usage/mcp/variant/skill/rename) with side effects wired,
+  sidebar/tabs/composer, input editing, 35 builtin themes, live
+  turn. Mini: live turn, streaming scrollback, queue, blockers.
+- Original unit tests ported in part (session/permission/ai-core/
+  tool/tui/provider/server/config groups).
+- Release packaging aligned with the original installer shape
+  (see `docs/RELEASE.md`). Bench vs original: `docs/BENCH.md`.
 
-Known gaps are tracked per section in `docs/` and summarized in
-`docs/ALIGNMENT.md`. The replica is not yet complete.
+Known gaps are summarized in `docs/ALIGNMENT.md`. The replica is
+not yet complete; official free-model inference is the success
+criterion and is tested only after the remaining gaps close.
 
 ## Toolchain (local)
 
@@ -96,3 +116,21 @@ reported; then the next batch opens automatically.
 - [x] Batch 9: live-run stdin fix, catalog fetch, multi-step runner,
   protocol routing, OAuth refresh, TUI integration, mini live,
   conformance harness; free-model catalog wiring into CLI
+- [x] Batch 10 + audit: completions byte-identical, mini/plugin/TUI/
+  server wiring, conformance 73/73; free-request audit (headers,
+  body, catalog companion requests, system prompts verbatim);
+  provider plugins (22 core + Meta/Cohere/Mistral/ZAI/Venice/
+  Alibaba/Google/xAI, media routes)
+- [x] Unit-test port + slash registry: original test groups ported;
+  39 slash commands with singular aliases; `/connect` core
+- [x] CLI execution: auth/mcp/plugin/machine/upgrade/uninstall/api/
+  reload/pair real execution, stub count zero
+- [x] Gap batch: patch tool, bundled catalog snapshot, 78/78
+  migrations, OAuth executors, pair QR + api streaming, shell
+  analysis, webfetch depth, image resizer
+- [x] Gap batch 2: identity OIDC/command, OAuth refresh/revoke,
+  TUI dialogs, server gap handlers (217 routes), plugin Effect +
+  reverse RPC + generation, codemode semantics, goal, worktree
+- [x] Wiring batch: codemode executor, goal/identity/refresh/
+  worktree wiring, TUI dialog side effects, server list real data,
+  plugin transform editors
