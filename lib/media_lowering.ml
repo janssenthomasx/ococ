@@ -658,11 +658,248 @@ module Pdf = struct
       done;
     !key
 
+
+  (* SHA-512 / SHA-384 (FIPS 180-4), for revision 6's hardened
+     hash. Constants are the fractional parts of the square /
+     cube roots of the first primes. *)
+  let sha512_h = [| 0x6a09e667f3bcc908L; 0xbb67ae8584caa73bL; 0x3c6ef372fe94f82bL; 0xa54ff53a5f1d36f1L; 0x510e527fade682d1L; 0x9b05688c2b3e6c1fL; 0x1f83d9abfb41bd6bL; 0x5be0cd19137e2179L |]
+  let sha384_h = [| 0xcbbb9d5dc1059ed8L; 0x629a292a367cd507L; 0x9159015a3070dd17L; 0x152fecd8f70e5939L; 0x67332667ffc00b31L; 0x8eb44a8768581511L; 0xdb0c2e0d64f98fa7L; 0x47b5481dbefa4fa4L |]
+  let sha512_k = [| 0x428a2f98d728ae22L; 0x7137449123ef65cdL; 0xb5c0fbcfec4d3b2fL; 0xe9b5dba58189dbbcL; 0x3956c25bf348b538L; 0x59f111f1b605d019L; 0x923f82a4af194f9bL; 0xab1c5ed5da6d8118L; 0xd807aa98a3030242L; 0x12835b0145706fbeL; 0x243185be4ee4b28cL; 0x550c7dc3d5ffb4e2L; 0x72be5d74f27b896fL; 0x80deb1fe3b1696b1L; 0x9bdc06a725c71235L; 0xc19bf174cf692694L; 0xe49b69c19ef14ad2L; 0xefbe4786384f25e3L; 0x0fc19dc68b8cd5b5L; 0x240ca1cc77ac9c65L; 0x2de92c6f592b0275L; 0x4a7484aa6ea6e483L; 0x5cb0a9dcbd41fbd4L; 0x76f988da831153b5L; 0x983e5152ee66dfabL; 0xa831c66d2db43210L; 0xb00327c898fb213fL; 0xbf597fc7beef0ee4L; 0xc6e00bf33da88fc2L; 0xd5a79147930aa725L; 0x06ca6351e003826fL; 0x142929670a0e6e70L; 0x27b70a8546d22ffcL; 0x2e1b21385c26c926L; 0x4d2c6dfc5ac42aedL; 0x53380d139d95b3dfL; 0x650a73548baf63deL; 0x766a0abb3c77b2a8L; 0x81c2c92e47edaee6L; 0x92722c851482353bL; 0xa2bfe8a14cf10364L; 0xa81a664bbc423001L; 0xc24b8b70d0f89791L; 0xc76c51a30654be30L; 0xd192e819d6ef5218L; 0xd69906245565a910L; 0xf40e35855771202aL; 0x106aa07032bbd1b8L; 0x19a4c116b8d2d0c8L; 0x1e376c085141ab53L; 0x2748774cdf8eeb99L; 0x34b0bcb5e19b48a8L; 0x391c0cb3c5c95a63L; 0x4ed8aa4ae3418acbL; 0x5b9cca4f7763e373L; 0x682e6ff3d6b2b8a3L; 0x748f82ee5defb2fcL; 0x78a5636f43172f60L; 0x84c87814a1f0ab72L; 0x8cc702081a6439ecL; 0x90befffa23631e28L; 0xa4506cebde82bde9L; 0xbef9a3f7b2c67915L; 0xc67178f2e372532bL; 0xca273eceea26619cL; 0xd186b8c721c0c207L; 0xeada7dd6cde0eb1eL; 0xf57d4f7fee6ed178L; 0x06f067aa72176fbaL; 0x0a637dc5a2c898a6L; 0x113f9804bef90daeL; 0x1b710b35131c471bL; 0x28db77f523047d84L; 0x32caab7b40c72493L; 0x3c9ebe0a15c9bebcL; 0x431d67c49c100d4cL; 0x4cc5d4becb3e42b6L; 0x597f299cfc657e2aL; 0x5fcb6fab3ad6faecL; 0x6c44198c4a475817L |]
+
+  let sha512_family initial output_len message =
+    let open Int64 in
+    let rotr x n = logor (shift_right_logical x n) (shift_left x (64 - n)) in
+    let len = String.length message in
+    let padded_len = ((len + 17 + 127) / 128) * 128 in
+    let padded = Bytes.make padded_len '\000' in
+    Bytes.blit_string message 0 padded 0 len;
+    Bytes.set padded len '\x80';
+    let bit_len = mul (of_int len) 8L in
+    for i = 0 to 7 do
+      Bytes.set padded (padded_len - 1 - i)
+        (Char.chr (to_int (logand (shift_right_logical bit_len (8 * i)) 0xffL)))
+    done;
+    let h = Array.copy initial in
+    let w = Array.make 80 0L in
+    for block = 0 to padded_len / 128 - 1 do
+      for i = 0 to 15 do
+        let word = ref 0L in
+        for j = 0 to 7 do
+          word :=
+            logor (shift_left !word 8)
+              (of_int (Char.code (Bytes.get padded (block * 128 + i * 8 + j))))
+        done;
+        w.(i) <- !word
+      done;
+      for i = 16 to 79 do
+        let s0 =
+          logxor (rotr w.(i - 15) 1)
+            (logxor (rotr w.(i - 15) 8) (shift_right_logical w.(i - 15) 7))
+        in
+        let s1 =
+          logxor (rotr w.(i - 2) 19)
+            (logxor (rotr w.(i - 2) 61) (shift_right_logical w.(i - 2) 6))
+        in
+        w.(i) <- add (add w.(i - 16) s0) (add w.(i - 7) s1)
+      done;
+      let a = ref h.(0) and b = ref h.(1) and c = ref h.(2) and d = ref h.(3) in
+      let e = ref h.(4) and f = ref h.(5) and g = ref h.(6) and hh = ref h.(7) in
+      for i = 0 to 79 do
+        let s1 = logxor (rotr !e 14) (logxor (rotr !e 18) (rotr !e 41)) in
+        let ch = logxor (logand !e !f) (logand (lognot !e) !g) in
+        let temp1 = add (add (add !hh s1) ch) (add sha512_k.(i) w.(i)) in
+        let s0 = logxor (rotr !a 28) (logxor (rotr !a 34) (rotr !a 39)) in
+        let maj = logxor (logand !a !b) (logxor (logand !a !c) (logand !b !c)) in
+        let temp2 = add s0 maj in
+        hh := !g;
+        g := !f;
+        f := !e;
+        e := add !d temp1;
+        d := !c;
+        c := !b;
+        b := !a;
+        a := add temp1 temp2
+      done;
+      h.(0) <- add h.(0) !a;
+      h.(1) <- add h.(1) !b;
+      h.(2) <- add h.(2) !c;
+      h.(3) <- add h.(3) !d;
+      h.(4) <- add h.(4) !e;
+      h.(5) <- add h.(5) !f;
+      h.(6) <- add h.(6) !g;
+      h.(7) <- add h.(7) !hh
+    done;
+    let out = Bytes.make 64 '\000' in
+    for i = 0 to 7 do
+      for j = 0 to 7 do
+        Bytes.set out (i * 8 + j)
+          (Char.chr
+             (to_int (logand (shift_right_logical h.(i) (56 - 8 * j)) 0xffL)))
+      done
+    done;
+    Bytes.sub_string out 0 output_len
+
+  let sha512 message = sha512_family sha512_h 64 message
+  let sha384 message = sha512_family sha384_h 48 message
+
+  (* AES-128 block encryption (FIPS 197), S-box derived from the
+     GF(2^8) inverse and affine transform. *)
+  let aes_sbox =
+    let gf_mul a b =
+      let rec go a b acc =
+        if b = 0 then acc
+        else
+          go
+            (if a land 0x80 <> 0 then ((a lsl 1) lxor 0x11b) land 0xff
+             else (a lsl 1) land 0xff)
+            (b lsr 1)
+            (if b land 1 <> 0 then acc lxor a else acc)
+      in
+      go a b 0
+    in
+    let gf_pow a exponent =
+      let rec go base exponent acc =
+        if exponent = 0 then acc
+        else
+          go (gf_mul base base) (exponent lsr 1)
+            (if exponent land 1 <> 0 then gf_mul acc base else acc)
+      in
+      go a exponent 1
+    in
+    Array.init 256 (fun i ->
+        let inverse = if i = 0 then 0 else gf_pow i 254 in
+        let rotl x n = ((x lsl n) lor (x lsr (8 - n))) land 0xff in
+        inverse lxor rotl inverse 1 lxor rotl inverse 2 lxor rotl inverse 3
+        lxor rotl inverse 4 lxor 0x63)
+
+  let aes128_encrypt_block key block =
+    let words = Array.make 44 0 in
+    let byte text i = Char.code text.[i] in
+    for i = 0 to 3 do
+      words.(i) <-
+        (byte key (4 * i) lsl 24)
+        lor (byte key (4 * i + 1) lsl 16)
+        lor (byte key (4 * i + 2) lsl 8)
+        lor byte key (4 * i + 3)
+    done;
+    let rcon = [| 1; 2; 4; 8; 16; 32; 64; 128; 27; 54 |] in
+    let sub_word word =
+      (aes_sbox.((word lsr 24) land 0xff) lsl 24)
+      lor (aes_sbox.((word lsr 16) land 0xff) lsl 16)
+      lor (aes_sbox.((word lsr 8) land 0xff) lsl 8)
+      lor aes_sbox.(word land 0xff)
+    in
+    for i = 4 to 43 do
+      let temp =
+        if i mod 4 = 0 then
+          let rotated =
+            ((words.(i - 1) lsl 8) lor (words.(i - 1) lsr 24))
+            land 0xffffffff
+          in
+          sub_word rotated lxor (rcon.(i / 4 - 1) lsl 24)
+        else words.(i - 1)
+      in
+      words.(i) <- words.(i - 4) lxor temp
+    done;
+    let state = Array.init 16 (fun i -> byte block i) in
+    let add_round_key round =
+      for column = 0 to 3 do
+        let word = words.(round * 4 + column) in
+        for row = 0 to 3 do
+          state.(column * 4 + row) <-
+            state.(column * 4 + row)
+            lxor ((word lsr (24 - 8 * row)) land 0xff)
+        done
+      done
+    in
+    let xtime x =
+      if x land 0x80 <> 0 then ((x lsl 1) lxor 0x11b) land 0xff
+      else (x lsl 1) land 0xff
+    in
+    add_round_key 0;
+    for round = 1 to 10 do
+      for i = 0 to 15 do
+        state.(i) <- aes_sbox.(state.(i))
+      done;
+      let shifted = Array.copy state in
+      for row = 0 to 3 do
+        for column = 0 to 3 do
+          shifted.(column * 4 + row) <-
+            state.(((column + row) mod 4) * 4 + row)
+        done
+      done;
+      Array.blit shifted 0 state 0 16;
+      if round < 10 then
+        for column = 0 to 3 do
+          let a0 = state.(column * 4) in
+          let a1 = state.(column * 4 + 1) in
+          let a2 = state.(column * 4 + 2) in
+          let a3 = state.(column * 4 + 3) in
+          state.(column * 4) <- xtime a0 lxor (xtime a1 lxor a1) lxor a2 lxor a3;
+          state.(column * 4 + 1) <-
+            a0 lxor xtime a1 lxor (xtime a2 lxor a2) lxor a3;
+          state.(column * 4 + 2) <-
+            a0 lxor a1 lxor xtime a2 lxor (xtime a3 lxor a3);
+          state.(column * 4 + 3) <-
+            (xtime a0 lxor a0) lxor a1 lxor a2 lxor xtime a3
+        done;
+      add_round_key round
+    done;
+    String.init 16 (fun i -> Char.chr state.(i))
+
+  let aes128_cbc_encrypt ~key ~iv data =
+    let out = Buffer.create (String.length data) in
+    let previous = ref iv in
+    for block = 0 to String.length data / 16 - 1 do
+      let chunk =
+        String.init 16 (fun i ->
+            Char.chr
+              (Char.code data.[block * 16 + i]
+               lxor Char.code !previous.[i]))
+      in
+      let encrypted = aes128_encrypt_block key chunk in
+      Buffer.add_string out encrypted;
+      previous := encrypted
+    done;
+    Buffer.contents out
+
+  (* The AES-256 password hash for the empty password: plain
+     SHA-256 at revision 5, algorithm 2.B of ISO 32000-2 at 6. *)
+  let hardened salt revision =
+    let key = ref (Provider_bedrock.sha256_raw salt) in
+    if revision = 5 then !key
+    else begin
+      let last = ref 0 in
+      let round = ref 0 in
+      while !round < 64 || !last > !round - 32 do
+        let repeated =
+          let buf = Buffer.create (64 * String.length !key) in
+          for _ = 1 to 64 do
+            Buffer.add_string buf !key
+          done;
+          Buffer.contents buf
+        in
+        let encrypted =
+          aes128_cbc_encrypt ~key:(sub !key 0 16) ~iv:(sub !key 16 16)
+            repeated
+        in
+        let sum = ref 0 in
+        for i = 0 to 15 do
+          sum := !sum + Char.code encrypted.[i]
+        done;
+        key :=
+          (match !sum mod 3 with
+          | 0 -> Provider_bedrock.sha256_raw encrypted
+          | 1 -> sha384 encrypted
+          | _ -> sha512 encrypted);
+        last := Char.code encrypted.[String.length encrypted - 1];
+        incr round
+      done;
+      sub !key 0 32
+    end
+
   (** Whether the PDF can only be opened with a password
-      (pdf.ts needsPassword). Revision 6's hardened hash needs
-      SHA-384/512 + AES-128-CBC, which this replica does not
-      carry; such PDFs are assumed to open, like an unparseable
-      one. *)
+      (pdf.ts needsPassword). *)
   let needs_password bytes =
     if find_all bytes "/Encrypt" = [] then false
     else
@@ -677,10 +914,8 @@ module Pdf = struct
               | Some (VNumber revision), Some (VBytes owner), Some (VBytes user)
                 ->
                   let revision = int_of_float revision in
-                  if revision >= 6 then false
-                  else if revision = 5 then
-                    Provider_bedrock.sha256_raw (sub user 32 8)
-                    <> sub user 0 32
+                  if revision >= 5 then
+                    hardened (sub user 32 8) revision <> sub user 0 32
                   else
                     let id =
                       match
