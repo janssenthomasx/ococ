@@ -1661,40 +1661,67 @@ let render_lines ?color ~width ~height state =
         ~color_enabled:(tui state).Tui.color_enabled ~width
         state.toast_queue lines)
 
-(* Cell-exact notty image: Pair/Update/Image-preview panels and the
-   toast overlay render through Tui_pixel (dialog columns, button
-   row, toast box, halfblock image) over the line-rendered base;
-   everything else is the line model as before. *)
+(* Cell-exact notty image: every panel renders through Tui_pixel
+   (dialog columns, button row, toast box, halfblock image,
+   help/status/debug/usage/highlights/shell/error panels) over
+   the line-rendered base; select dialogs stay on the line model. *)
 let image_of_state state =
   let width = width state and height = height state in
   let theme = (tui state).Tui.theme in
   let base_lines st =
     Tui_notty.image_of_lines (render_lines ~width ~height st)
   in
+  let base () =
+    base_lines
+      { state with panel = None; toast_queue = Tui_screens.toast_empty }
+  in
   match state.panel with
   | Some (Pair, _) ->
-      let base =
-        base_lines
-          { state with panel = None; toast_queue = Tui_screens.toast_empty }
-      in
-      Tui_pixel.pair_image ~base ~theme ~width ~height
+      Tui_pixel.pair_image ~base:(base ()) ~theme ~width ~height
         ~scroll:state.screen_scroll state.screens.pair_load
   | Some (Update, _) ->
-      let base =
-        base_lines
-          { state with panel = None; toast_queue = Tui_screens.toast_empty }
-      in
-      Tui_pixel.update_image ~base ~theme ~width ~height
+      Tui_pixel.update_image ~base:(base ()) ~theme ~width ~height
         ~active:state.update_active state.screens.update_state
   | Some (Image_preview, _) ->
-      let base =
-        base_lines
-          { state with panel = None; toast_queue = Tui_screens.toast_empty }
-      in
-      Tui_pixel.image_preview_image ~base ~theme ~width ~height
+      Tui_pixel.image_preview_image ~base:(base ()) ~theme ~width ~height
         ~failed:state.image_failed ~index:state.image_index
         state.screens.images
-  | _ ->
+  | Some (Help, _) ->
+      Tui_pixel.help_image ~base:(base ()) ~theme ~width ~height "ctrl+p"
+  | Some (Status, _) ->
+      Tui_pixel.status_image ~base:(base ()) ~theme ~width ~height
+        state.mcp_servers
+  | Some (Debug, _) ->
+      Tui_pixel.debug_image ~base:(base ()) ~theme ~width ~height
+        ~copied:state.debug_copied state.debug_entries
+  | Some (Usage, _) ->
+      Tui_pixel.usage_image ~base:(base ()) ~theme ~width ~height
+        state.usage_lines
+  | Some (Highlights, _) ->
+      Tui_pixel.highlights_image ~base:(base ()) ~theme ~width ~height
+        ~offset:state.screen_scroll
+        ~version:state.screens.highlights_version
+        state.screens.highlights_items
+  | Some (Shell_output, _) -> (
+      match state.screens.shell_view with
+      | Some view ->
+          Tui_pixel.shell_image ~base:(base ()) ~theme ~width ~height
+            ~offset:state.screen_scroll ~copied:state.shell_copied view
+      | None ->
+          Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height
+            (Tui_dialogs.make_panel ~theme ~title:Tui_screens.shell_title
+               [ Tui_screens.shell_loading ]))
+  | Some (Error_details, _) -> (
+      match state.screens.error_details with
+      | Some details ->
+          Tui_pixel.error_image ~base:(base ()) ~theme ~width ~height
+            ~offset:state.screen_scroll ~copied:state.error_copied details
+      | None ->
+          Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height
+            (Tui_dialogs.make_panel ~theme ~title:"Error" []))
+  | Some ((Rename | Mcp_detail), panel) ->
+      Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height panel
+  | None ->
       let base =
         base_lines { state with toast_queue = Tui_screens.toast_empty }
       in

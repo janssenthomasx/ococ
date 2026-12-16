@@ -98,22 +98,43 @@ let inset = Tui_dialog.dialog_inset (* DIALOG_INSET = 3 *)
 let box_width ~width size =
   min (Tui_dialog.dialog_width size) (max 1 (width - 2))
 
-(* DialogHeader: title left (bold only without new-designs), esc
-   right, space-between. *)
-let header_image ?(new_designs = true) ~theme ~width title =
+(* DialogHeader: title left (bold only without new-designs, or
+   always for a bold titleView), optional children between title
+   and the close label, close label right, space-between with
+   [gap] minimum. A new-designs description renders muted below. *)
+let header_image ?(new_designs = true) ?(close_label = "esc") ?description
+    ?extra ?(gap = 1) ?title_bold ~theme ~width title =
   let bg = theme.Tui_theme.dialog_background_base in
-  let shown =
-    Tui.truncate (max 0 (width - 4)) title
+  let close_w = Tui.text_width close_label in
+  let extra_w =
+    match extra with Some (label, _) -> Tui.text_width label + gap | None -> 0
   in
-  let gap = max 1 (width - Tui.text_width shown - 3) in
-  I.hcat
-    [
-      text ~fg:theme.text_base ~bg ~bold:(not new_designs)
-        ~width:(Tui.text_width shown) shown;
-      fill ~width:gap ~height:1 bg;
-      text ~fg:theme.text_muted ~bg ~width:3 "esc";
-    ]
-  |> row ~bg ~width
+  let shown =
+    Tui.truncate (max 0 (width - close_w - extra_w - gap)) title
+  in
+  let title_w = Tui.text_width shown in
+  let fill_w = max gap (width - title_w - extra_w - close_w) in
+  let bold = Option.value title_bold ~default:(not new_designs) in
+  let row_img =
+    I.hcat
+      ([
+         text ~fg:theme.text_base ~bg ~bold ~width:title_w shown;
+         fill ~width:fill_w ~height:1 bg;
+       ]
+      @ (match extra with
+         | Some (label, fg) ->
+             [
+               text ~fg ~bg ~width:(Tui.text_width label) label;
+               fill ~width:gap ~height:1 bg;
+             ]
+         | None -> [])
+      @ [ text ~fg:theme.text_muted ~bg ~width:close_w close_label ])
+    |> row ~bg ~width
+  in
+  match (new_designs, description) with
+  | true, Some description ->
+      I.vcat [ row_img; paragraph ~fg:theme.text_muted ~bg ~width description ]
+  | _ -> row_img
 
 (* DialogButtons: right-aligned row (space-between when hints are
    present), each button paddingLeft/Right 1, active highlighted
@@ -171,17 +192,30 @@ let buttons_image ~theme ~width ?(hints = []) ~active labels =
    inset, paddingTop/Bottom 1, secondary left / primary right,
    items padding 1 with columnGap 1. [children] renders before the
    secondary actions, as in dialog-image-preview. *)
-let footer_band_image ~theme ~box_width ?children ?(secondary = [])
+(* DialogFooterAction: color overrides title and key (copied). *)
+type footer_action = {
+  action_title : string;
+  action_key : string;
+  action_color : Tui_theme.color option;
+}
+
+let footer_action ?color title key =
+  { action_title = title; action_key = key; action_color = color }
+
+let footer_band_actions_image ~theme ~box_width ?children ?(secondary = [])
     ?(primary = []) () =
   let band = theme.Tui_theme.dialog_background_raised_high in
-  let item (title, key) =
+  let item action =
+    let title = action.action_title and key = action.action_key in
+    let title_fg = Option.value action.action_color ~default:theme.text_base in
+    let key_fg = Option.value action.action_color ~default:theme.text_muted in
     I.hcat
       [
         fill ~width:1 ~height:1 band;
-        text ~fg:theme.text_base ~bg:band ~width:(Tui.text_width title) title;
+        text ~fg:title_fg ~bg:band ~width:(Tui.text_width title) title;
         (if key = "" then blank ~width:0 ~height:1
          else
-           text ~fg:theme.text_muted ~bg:band
+           text ~fg:key_fg ~bg:band
              ~width:(1 + Tui.text_width key) (" " ^ key));
         fill ~width:1 ~height:1 band;
       ]
@@ -221,6 +255,13 @@ let footer_band_image ~theme ~box_width ?children ?(secondary = [])
       fill ~width:box_width ~height:1 band;
     ]
 
+let footer_band_image ~theme ~box_width ?children ?(secondary = [])
+    ?(primary = []) () =
+  footer_band_actions_image ~theme ~box_width ?children
+    ~secondary:(List.map (fun (t, k) -> footer_action t k) secondary)
+    ~primary:(List.map (fun (t, k) -> footer_action t k) primary)
+    ()
+
 (* DialogLayout + Dialog shell: width dialogWidth(size) capped at
    terminal-2, paddingTop 1, header, gap 1, body, gap 1,
    footer/buttons, paddingBottom 1, side inset 3 (the footer band
@@ -229,21 +270,26 @@ let footer_band_image ~theme ~box_width ?children ?(secondary = [])
    height/4. Over [base] when given (backdrop is rgba(0,0,0,150)
    in the original; notty cells have no alpha, so outside cells
    keep the base undimmed). *)
-let dialog_image ?base ?(new_designs = true) ~theme ~width ~height ~size
-    ~centered ~title ~body ?footer ?buttons () =
+let dialog_image ?base ?(new_designs = true) ?close_label ?description
+    ?header_extra ?header_gap ?title_bold ?(bleed_body = false)
+    ?(footer_gap = 1) ~theme ~width ~height ~size ~centered ~title ~body
+    ?footer ?buttons () =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width size in
   let inner = max 0 (bw - (2 * inset)) in
   let inset_row img =
-    row ~bg ~width:bw
+    exact ~bg ~width:bw ~height:(I.height img)
       (I.hcat
          [
-           fill ~width:inset ~height:1 bg;
+           fill ~width:inset ~height:(I.height img) bg;
            exact ~bg ~width:inner ~height:(I.height img) img;
-           fill ~width:inset ~height:1 bg;
+           fill ~width:inset ~height:(I.height img) bg;
          ])
   in
-  let body_img = exact ~bg ~width:inner ~height:(I.height body) body in
+  let body_img =
+    if bleed_body then exact ~width:bw ~height:(I.height body) body
+    else exact ~bg ~width:inner ~height:(I.height body) body
+  in
   let tail =
     match (buttons, footer) with
     | Some buttons, _ ->
@@ -253,22 +299,28 @@ let dialog_image ?base ?(new_designs = true) ~theme ~width ~height ~size
           fill ~width:bw ~height:1 bg;
         ]
     | None, Some band ->
-        (* footerGap 1 blank row, then the band flush to the bottom *)
-        [ fill ~width:bw ~height:1 bg; exact ~bg ~width:bw ~height:(I.height band) band ]
+        (* footerGap blank rows, then the band flush to the bottom *)
+        List.init (max 0 footer_gap) (fun _ -> fill ~width:bw ~height:1 bg)
+        @ [ exact ~bg ~width:bw ~height:(I.height band) band ]
     | None, None -> [ fill ~width:bw ~height:1 bg ]
   in
   let box =
     I.vcat
       ([
          fill ~width:bw ~height:1 bg;
-         inset_row (header_image ~new_designs ~theme ~width:inner title);
+         inset_row
+           (header_image ~new_designs ?close_label ?description
+              ?extra:header_extra ?gap:header_gap ?title_bold ~theme
+              ~width:inner title);
          fill ~width:bw ~height:1 bg;
-         I.hcat
-           [
-             fill ~width:inset ~height:(I.height body_img) bg;
-             body_img;
-             fill ~width:inset ~height:(I.height body_img) bg;
-           ];
+         (if bleed_body then body_img
+          else
+            I.hcat
+              [
+                fill ~width:inset ~height:(I.height body_img) bg;
+                body_img;
+                fill ~width:inset ~height:(I.height body_img) bg;
+              ]);
        ]
       @ tail)
   in
@@ -770,3 +822,490 @@ let image_preview_image ?base ~theme ~width ~height ~failed ~index images =
     ~centered:true
     ~title:(Tui_screens.image_title ~index ~count)
     ~body ~footer ()
+
+(* ---------- remaining info panels ----------
+   ui/dialog-help.tsx, component/dialog-status.tsx,
+   component/dialog-debug.tsx, component/usage.tsx (flattened
+   lines), component/dialog-highlights.tsx,
+   component/dialog-shell-output.tsx,
+   component/dialog-error-details.tsx. Same DialogLayout shell:
+   medium unless the component sets a size, topGap height/4
+   unless centered, footer actions in the raised band. *)
+
+(* Styled span paragraph: word wrap preserving per-span fg/bold
+   (highlights code spans, status name/detail, debug label/value
+   hanging indent via a leading fixed span). Spaces keep the
+   style of the span they came from; a space at a wrap point is
+   dropped, as in wrapMode="word". *)
+type span = { span_text : string; span_fg : Tui_theme.color; span_bold : bool }
+
+let span ?(bold = false) fg text = { span_text = text; span_fg = fg; span_bold = bold }
+
+let span_tokens spans =
+  let split text =
+    let n = String.length text in
+    let rec go i acc =
+      if i >= n then List.rev acc
+      else
+        let space = text.[i] = ' ' in
+        let rec scan j =
+          if j < n && (text.[j] = ' ') = space then scan (j + 1) else j
+        in
+        let j = scan i in
+        go j ((String.sub text i (j - i), space) :: acc)
+    in
+    go 0 []
+  in
+  spans
+  |> List.concat_map (fun sp ->
+         split sp.span_text
+         |> List.map (fun (text, space) -> (text, space, sp)))
+
+let span_image bg sp s =
+  text ~fg:sp.span_fg ~bg ~bold:sp.span_bold ~width:(Tui.text_width s) s
+
+let styled_paragraph ~bg ~width spans =
+  if width <= 0 then blank ~width:0 ~height:1
+  else
+    let tokens = span_tokens spans in
+    (* hard-split a word wider than the line into cell chunks *)
+    let chunks text =
+      let rec go text acc =
+        if Tui.text_width text <= width then List.rev (text :: acc)
+        else
+          let head = Tui.truncate width text in
+          let head =
+            if head = "" then String.sub text 0 (min 1 (String.length text))
+            else head
+          in
+          go
+            (String.sub text (String.length head)
+               (String.length text - String.length head))
+            (head :: acc)
+      in
+      go text []
+    in
+    let lines = ref [] in
+    let current = ref [] in
+    let current_w = ref 0 in
+    let flush () =
+      lines := List.rev !current :: !lines;
+      current := [];
+      current_w := 0
+    in
+    let push text sp =
+      current := (text, sp) :: !current;
+      current_w := !current_w + Tui.text_width text
+    in
+    List.iter
+      (fun (text, space, sp) ->
+        if space then begin
+          if !current <> [] && !current_w + Tui.text_width text <= width then
+            push text sp
+        end
+        else
+          List.iter
+            (fun chunk ->
+              let w = Tui.text_width chunk in
+              if !current <> [] && !current_w + w > width then begin
+                (* drop trailing spaces at the wrap point
+                   (current is reversed: head is the line end) *)
+                let rec drop = function
+                  | (t, _) :: rest when String.trim t = "" -> drop rest
+                  | rest -> rest
+                in
+                current := drop !current;
+                flush ()
+              end;
+              push chunk sp;
+              if w >= width then flush ())
+            (chunks text))
+      tokens;
+    if !current <> [] || !lines = [] then flush ();
+    List.rev !lines
+    |> List.map (fun line ->
+           row ~bg ~width
+             (I.hcat
+                (List.map (fun (text, sp) -> span_image bg sp text) line)))
+    |> I.vcat
+
+
+(* Scrollbox window over a body image: exact view height, offset
+   clamped, no scrollbar (scrollbarOptions visible:false). *)
+let scroll_image ~bg ~width ~view_height ~offset body =
+  let total = I.height body in
+  let view = max 0 view_height in
+  let offset = max 0 (min offset (max 0 (total - view))) in
+  exact ~bg ~width ~height:view
+    (I.vcrop offset (max 0 (total - offset - view)) body)
+
+let gap_rows ~bg ~width images =
+  images
+  |> List.mapi (fun i img ->
+         if i = 0 then img
+         else I.vcat [ fill ~width ~height:1 bg; img ])
+  |> I.vcat
+
+(* DialogHelp: medium, esc/enter close label, muted body,
+   primary ok/enter. *)
+let help_image ?base ~theme ~width ~height palette_shortcut =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let body =
+    paragraph ~fg:theme.text_muted ~bg ~width:inner
+      (Tui_dialogs.help_text palette_shortcut)
+  in
+  let footer =
+    footer_band_image ~theme ~box_width:bw ~primary:[ ("ok", "enter") ] ()
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
+    ~centered:false ~title:Tui_dialogs.help_title
+    ~close_label:Tui_dialogs.help_close_label ~body ~footer ()
+
+(* DialogStatus: medium; bullet colored by status, bold name,
+   muted detail word-wrapped in the column after bullet+gap. *)
+let status_image ?base ~theme ~width ~height servers =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let bullet_color (server : Tui_dialogs.mcp_server) =
+    match server.status with
+    | "connected" -> theme.text_feedback_success.base
+    | "failed" -> theme.text_feedback_error.base
+    | "needs_auth" -> theme.text_feedback_warning.base
+    | _ -> theme.text_muted
+  in
+  let detail (server : Tui_dialogs.mcp_server) =
+    match server.status with
+    | "connected" -> "Connected"
+    | "failed" -> Option.value server.error ~default:"failed"
+    | "disabled" -> "Disabled in configuration"
+    | "needs_auth" ->
+        "Needs authentication: " ^ Option.value server.error ~default:""
+    | other -> other
+  in
+  let body =
+    match servers with
+    | [] ->
+        row ~bg ~width:inner
+          (text ~fg:theme.text_base ~bg ~width:inner "No MCP servers")
+    | _ ->
+        let header =
+          row ~bg ~width:inner
+            (text ~fg:theme.text_base ~bg ~width:inner
+               (Printf.sprintf "%d MCP server%s" (List.length servers)
+                  (if List.length servers = 1 then "" else "s")))
+        in
+        let rows =
+          List.map
+            (fun (server : Tui_dialogs.mcp_server) ->
+              let text_col = max 1 (inner - 2) in
+              let wrapped =
+                styled_paragraph ~bg ~width:text_col
+                  [
+                    span ~bold:true theme.text_base server.name;
+                    span theme.text_muted (" " ^ detail server);
+                  ]
+              in
+              I.hcat
+                [
+                  text ~fg:(bullet_color server) ~bg ~width:1 "•";
+                  fill ~width:1 ~height:(I.height wrapped) bg;
+                  exact ~bg ~width:text_col ~height:(I.height wrapped)
+                    wrapped;
+                ])
+            servers
+        in
+        I.vcat (header :: rows)
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
+    ~centered:false ~title:Tui_dialogs.status_title ~body ()
+
+(* DialogDebug: large, description under the title (new-designs),
+   label padEnd(10) muted + gap 1 + value base word-wrapped,
+   primary copy/c (success-colored once copied, key kept). *)
+let debug_image ?base ~theme ~width ~height ~copied entries =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Large in
+  let inner = max 0 (bw - (2 * inset)) in
+  let body =
+    entries
+    |> List.map (fun (entry : Tui_dialogs.debug_entry) ->
+           let label =
+             entry.label
+             ^ String.make (max 0 (10 - String.length entry.label)) ' '
+           in
+           let value_col = max 1 (inner - 11) in
+           let wrapped =
+             paragraph ~fg:theme.text_base ~bg ~width:value_col entry.value
+           in
+           I.hcat
+             [
+               text ~fg:theme.text_muted ~bg ~width:10 label;
+               fill ~width:1 ~height:(I.height wrapped) bg;
+               exact ~bg ~width:value_col ~height:(I.height wrapped) wrapped;
+             ])
+    |> I.vcat
+  in
+  let footer =
+    footer_band_actions_image ~theme ~box_width:bw
+      ~primary:
+        [
+          footer_action
+            ?color:
+              (if copied then Some theme.text_feedback_success.base else None)
+            (if copied then "✓ copied" else "copy")
+            "c";
+        ]
+      ()
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Large
+    ~centered:false ~title:Tui_dialogs.debug_title
+    ~description:Tui_dialogs.debug_description ~body ~footer ()
+
+(* DialogUsage over the flattened lines the caller feeds:
+   loading / signed-out / empty are muted word-wrapped text;
+   workspace+reset description and category headings muted,
+   model rows base. (The original limits view is a DialogSelect;
+   the replica state carries lines, not structured rows.) *)
+let usage_image ?base ~theme ~width ~height lines =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let muted_line line =
+    line = Tui_dialogs.usage_loading
+    || line = "OpenCode Go" || line = "Console limits"
+    || (String.length line >= 11 && String.sub line 0 11 = "Workspace: ")
+    || (String.length line >= 7 && String.sub line 0 7 = "Resets ")
+    || (String.length line >= 20
+        && String.sub line 0 20 = "Console limits reset")
+    || (String.length line >= 8 && String.sub line 0 8 = "Sign in ")
+    || (String.length line >= 17
+        && String.sub line 0 17 = "No limits apply t")
+  in
+  let body =
+    match lines with
+    | [] -> blank ~width:inner ~height:0
+    | _ ->
+        lines
+        |> List.map (fun line ->
+               paragraph
+                 ~fg:(if muted_line line then theme.text_muted else theme.text_base)
+                 ~bg ~width:inner line)
+        |> I.vcat
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
+    ~centered:false ~title:Tui_dialogs.usage_title ~body ()
+
+(* DialogHighlights: centered medium, raised.high DialogBleed
+   band (paddingTop/Bottom 1) holding a scrollbox of
+   maxHeight max(6, floor(h*0.6)-2), items gap 1 with inset
+   padding, bold title, muted body with backtick code spans in
+   text.base. Primary ok/enter. *)
+let highlights_body_image ~theme ~width items =
+  let band = theme.Tui_theme.background_raised_high in
+  let inner = max 0 (width - (2 * inset)) in
+  let item_image (item : Tui_screens.highlight) =
+    let spans =
+      item.body |> String.split_on_char '`'
+      |> List.mapi (fun i part ->
+             span
+               (if i mod 2 = 1 then theme.text_base else theme.text_muted)
+               part)
+    in
+    I.vcat
+      [
+        row ~bg:band ~width:inner
+          (text ~fg:theme.text_base ~bg:band ~bold:true ~width:inner
+             item.highlight_title);
+        styled_paragraph ~bg:band ~width:inner spans;
+      ]
+  in
+  let content =
+    match items with
+    | [] -> blank ~width:inner ~height:0
+    | _ -> gap_rows ~bg:band ~width:inner (List.map item_image items)
+  in
+  I.hcat
+    [
+      fill ~width:inset ~height:(I.height content) band;
+      exact ~bg:band ~width:inner ~height:(I.height content) content;
+      fill ~width:inset ~height:(I.height content) band;
+    ]
+
+let highlights_image ?base ~theme ~width ~height ?(offset = 0) ~version items =
+  let band = theme.Tui_theme.background_raised_high in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let max_height = Tui_screens.highlights_max_height ~terminal_height:height in
+  let scrolled =
+    scroll_image ~bg:band ~width:bw ~view_height:max_height ~offset
+      (highlights_body_image ~theme ~width:bw items)
+  in
+  let body =
+    I.vcat
+      [
+        fill ~width:bw ~height:1 band;
+        scrolled;
+        fill ~width:bw ~height:1 band;
+      ]
+  in
+  let footer =
+    footer_band_image ~theme ~box_width:bw ~primary:[ ("ok", "enter") ] ()
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
+    ~centered:true ~title:(Tui_screens.highlights_title version)
+    ~bleed_body:true ~body ~footer ()
+
+(* DialogShellOutput: xlarge centered, bold title + muted status
+   in the header (gap 1 under 60 cols, else 2), body gap 1:
+   command muted maxHeight 3, omitted note, scrollbox of fixed
+   height max(3, floor(h*0.6)-6) with base output, error in
+   feedback error. Primary follow/end, copy command/c, copy
+   output/o (success-colored ✓ copied, no key, once copied). *)
+let shell_image ?base ~theme ~width ~height ?(offset = 0) ~copied view =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Xlarge in
+  let inner = max 0 (bw - (2 * inset)) in
+  let command =
+    let wrapped =
+      paragraph ~fg:theme.text_muted ~bg ~width:inner
+        view.Tui_screens.shell_command
+    in
+    exact ~bg ~width:inner ~height:(min 3 (I.height wrapped)) wrapped
+  in
+  let output_text =
+    match view.shell_output with
+    | None -> Tui_screens.shell_loading
+    | Some raw ->
+        let text = Tui_screens.shell_text raw in
+        if text = "" then Tui_screens.shell_no_output else text
+  in
+  let output =
+    output_text |> String.split_on_char '\n'
+    |> List.map (paragraph ~fg:theme.text_base ~bg ~width:inner)
+    |> I.vcat
+  in
+  let scroll =
+    scroll_image ~bg ~width:inner
+      ~view_height:(Tui_screens.shell_height ~terminal_height:height)
+      ~offset output
+  in
+  let blocks =
+    [ command ]
+    @ (if view.shell_omitted then
+         [
+           row ~bg ~width:inner
+             (text ~fg:theme.text_muted ~bg ~width:inner
+                Tui_screens.shell_omitted);
+         ]
+       else [])
+    @ [ scroll ]
+    @ (match view.shell_error with
+       | Some message ->
+           [
+             paragraph ~fg:theme.text_feedback_error.base ~bg ~width:inner
+               message;
+           ]
+       | None -> [])
+  in
+  let body = gap_rows ~bg ~width:inner blocks in
+  let copy_action kind =
+    let title, key = Tui_screens.shell_copy_action ~copied kind in
+    footer_action
+      ?color:
+        (if copied = Some kind then Some theme.text_feedback_success.base
+         else None)
+      title key
+  in
+  let footer =
+    footer_band_actions_image ~theme ~box_width:bw
+      ~primary:
+        [
+          footer_action "follow" "end";
+          copy_action Tui_screens.Shell_copy_command;
+          copy_action Tui_screens.Shell_copy_output;
+        ]
+      ()
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Xlarge
+    ~centered:true ~title:Tui_screens.shell_title ~title_bold:true
+    ~header_extra:
+      (Tui_screens.shell_status_label view.shell_status, theme.text_muted)
+    ~header_gap:(if width < 60 then 1 else 2)
+    ~body ~footer ()
+
+(* DialogErrorDetails: medium, bold truncated title (gap 2),
+   source FilePath muted under the header, scrollbox maxHeight
+   20 of base error text, diagnostic reference muted below,
+   primary investigate/i + copy details/c (✓ copied success). *)
+let error_image ?base ~theme ~width ~height ?(offset = 0) ~copied details =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let error_body =
+    details.Tui_screens.error |> String.split_on_char '\n'
+    |> List.map (paragraph ~fg:theme.text_base ~bg ~width:inner)
+    |> I.vcat
+  in
+  let scroll =
+    scroll_image ~bg ~width:inner
+      ~view_height:(min Tui_screens.error_max_height (I.height error_body))
+      ~offset error_body
+  in
+  let body =
+    I.vcat
+      ([ scroll ]
+      @ (match details.diagnostic_ref with
+         | Some ref_ ->
+             [
+               row ~bg ~width:inner
+                 (text ~fg:theme.text_muted ~bg ~width:inner
+                    ("Reference: " ^ ref_));
+             ]
+         | None -> []))
+  in
+  let description =
+    Option.map
+      (fun source -> Tui_screens.truncate_file_path inner source)
+      details.source
+  in
+  let footer =
+    footer_band_actions_image ~theme ~box_width:bw
+      ~primary:
+        [
+          footer_action "investigate" "i";
+          footer_action
+            ?color:
+              (if copied then Some theme.text_feedback_success.base else None)
+            (if copied then "✓ copied" else "copy details")
+            (if copied then "" else "c");
+        ]
+      ()
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
+    ~centered:false ~title:details.error_title ~title_bold:true
+    ~header_gap:2 ?description ~body ~footer ()
+
+(* Generic info panel (rename / mcp-detail placeholders) through
+   the same shell: lines base, footer actions primary. *)
+let panel_image ?base ~theme ~width ~height (panel : Tui_dialogs.panel) =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width panel.size in
+  let inner = max 0 (bw - (2 * inset)) in
+  let body =
+    match panel.lines with
+    | [] -> blank ~width:inner ~height:0
+    | lines ->
+        lines
+        |> List.map (paragraph ~fg:theme.text_base ~bg ~width:inner)
+        |> I.vcat
+  in
+  let footer =
+    match panel.footer_actions with
+    | [] -> None
+    | actions ->
+        Some (footer_band_image ~theme ~box_width:bw ~primary:actions ())
+  in
+  dialog_image ?base ~theme ~width ~height ~size:panel.size ~centered:false
+    ~title:panel.title ~close_label:panel.close_label ~body ?footer ()
