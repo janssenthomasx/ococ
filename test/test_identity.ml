@@ -168,7 +168,7 @@ let () =
   check "not owns other method"
     (not (Identity.owns identity (credential ~method_id:"browser" ())));
   (match Identity.invalidated (credential ()) with
-   | Credential.OAuth { access = ""; refresh = ""; expires = 0; metadata } ->
+   | Credential.OAuth { access = ""; refresh = ""; expires = 0; metadata; _ } ->
        check "invalidated rejected"
          (match metadata with
           | Some fields ->
