@@ -122,6 +122,22 @@ let mini_help =
       "";
     ]
 
+let debug_paths_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Show global paths (data, config, cache, state)";
+      "";
+      "USAGE";
+      "  opencode debug paths [flags] [<name>]";
+      "";
+      "ARGUMENTS";
+      "  name choice    Print only one path: db, home, data, config, cache, state, tmp, bin, log, repos (optional)";
+      "";
+      global_flags;
+      "";
+    ]
+
 let help_text = root_help
 
 let is_directory path =
@@ -199,6 +215,45 @@ let mini_command args =
         1
     | Ok _ -> Repl.run ()
 
+let debug_paths_command args =
+  if has_help args then begin
+    print_string debug_paths_help;
+    0
+  end
+  else if has_version args then begin
+    print_endline ("opencode v" ^ version);
+    0
+  end
+  else
+    let paths = Global_paths.current () in
+    match args with
+    | [] ->
+        List.iter
+          (fun (key, value) ->
+            Printf.printf "%-10s %s\n" key value)
+          (Global_paths.entries paths);
+        0
+    | [ name ] -> (
+        match Global_paths.get paths name with
+        | Some value ->
+            print_endline value;
+            0
+        | None ->
+            print_string debug_paths_help;
+            Printf.eprintf
+              "\nERROR\n  Invalid value for argument <name>: \"%s\". Expected: \"db\" | \"home\" | \"data\" | \"config\" | \"cache\" | \"state\" | \"tmp\" | \"bin\" | \"log\" | \"repos\"\n"
+              name;
+            1)
+    | _ ->
+        print_string debug_paths_help;
+        1
+
+let debug_command = function
+  | "paths" :: rest -> debug_paths_command rest
+  | _ ->
+      print_string root_help;
+      1
+
 let run argv =
   match Array.to_list argv with
   | [] -> 1
@@ -211,6 +266,7 @@ let run argv =
       0
   | _ :: "run" :: rest -> run_command rest
   | _ :: "mini" :: rest -> mini_command rest
+  | _ :: "debug" :: rest -> debug_command rest
   | _ :: arg :: _ when is_directory arg -> Repl.run ()
   | _ :: _ ->
       print_string root_help;
