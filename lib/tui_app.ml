@@ -358,17 +358,11 @@ let rec dispatch_command state command =
   | _ -> (state, Command command)
 
 and dispatch_slash state name =
-  match name with
-  | "exit" | "quit" | "q" -> (state, Exit)
-  | "editor" -> dispatch_command state "prompt.editor"
-  | "new" -> (state, Command "session.new")
-  | "compact" -> (state, Command "session.compact")
-  | "model" | "models" -> dispatch_command state "model.list"
-  | "agent" | "agents" -> dispatch_command state "agent.list"
-  | "session" | "sessions" -> dispatch_command state "session.list"
-  | "theme" | "themes" -> dispatch_command state "theme.switch"
-  | "help" -> dispatch_command state "help.show"
-  | other -> (state, Command other)
+  (* Tui_slash registry: name/alias -> command id, 1:1. Unknown
+     names pass through as server (custom) commands. *)
+  match Tui_slash.resolve name with
+  | Some command -> dispatch_command state command.Tui_slash.id
+  | None -> (state, Command name)
 
 let select_dialog state kind value =
   let state = close_dialog state in

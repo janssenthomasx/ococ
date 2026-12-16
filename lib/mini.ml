@@ -112,6 +112,7 @@ let is_exit_command input =
 let is_new_command input = lower (trim input) = "/new"
 let is_compact_command input = lower (trim input) = "/compact"
 let is_settings_command input = lower (trim input) = "/settings"
+let is_editor_command input = lower (trim input) = "/editor"
 
 let take_last limit list =
   let len = List.length list in

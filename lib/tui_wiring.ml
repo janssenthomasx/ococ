@@ -141,6 +141,7 @@ let file_candidates ?(cap = 2000) directory =
   List.rev !found
 
 let candidates_of ~directory ~agents ~commands =
+  ignore commands;
   {
     Tui_input.files = file_candidates directory;
     agents =
@@ -160,19 +161,11 @@ let candidates_of ~directory ~agents ~commands =
     skills = [];
     references = [];
     commands =
-      List.map
-        (fun (command : Tui_dialog.command) ->
-          {
-            Tui_input.display = command.id;
-            value = command.id;
-            description = command.description;
-            kind = Tui_input.OCommand;
-            is_directory = false;
-            aliases = [];
-            queueable = false;
-            takes_arguments = false;
-          })
-        commands;
+      (* slash completion candidates are the Tui_slash registry
+         (display "/name", padded, aliases, argument commands
+         insert); palette-only commands have no slash entry.
+         [commands] still drives the command palette. *)
+      Tui_slash.completion_options ();
   }
 
 (* Sidebar usage from the session history: last assistant tokens
