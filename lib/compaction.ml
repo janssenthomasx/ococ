@@ -586,21 +586,150 @@ let message_to_text = function
     ->
       ""
 
+(* ---------- compaction_jobs lists (compaction-subagents.ts +
+   compaction-background.ts + subagent-completion.ts clean/truncate/line) ---------- *)
+
+(* clean: one line, whitespace runs collapsed. *)
+let clean_text value =
+  let buffer = Buffer.create (String.length value) in
+  let pending_space = ref false in
+  String.iter
+    (fun char ->
+      if char = ' ' || char = '\t' || char = '\n' || char = '\r' then
+        pending_space := Buffer.length buffer > 0
+      else begin
+        if !pending_space then Buffer.add_char buffer ' ';
+        pending_space := false;
+        Buffer.add_char buffer char
+      end)
+    value;
+  Buffer.contents buffer
+
+(* truncate: at most [max] characters, ellipsis when cut. *)
+let truncate_text value max =
+  if String.length value <= max then value
+  else String.sub value 0 (max - 1) ^ "\xe2\x80\xa6"
+
+let json_string fields key =
+  match List.assoc_opt key fields with
+  | Some (Message.String value) -> Some value
+  | _ -> None
+
+let metadata_items key (message : compaction_message) =
+  match message.base.metadata with
+  | Some fields -> (
+      match List.assoc_opt key fields with
+      | Some (Message.Array items) ->
+          List.filter_map
+            (function Message.Object fields -> Some fields | _ -> None)
+            items
+      | _ -> [])
+  | None -> []
+
+let subagents_note =
+  "<subagents> lists this session's direct subagent sessions, with \
+   their status when this checkpoint was written; a subagent whose \
+   own background work is still going counts as running."
+
+let background_note =
+  "<background-work> lists this session's background jobs that were \
+   running when this checkpoint was written; each sends a \
+   <background-result> when it finishes."
+
+(* compaction-subagents.ts format: entries decode-or-empty. *)
+let format_subagents message =
+  let entries =
+    metadata_items "subagents" message
+    |> List.filter_map (fun fields ->
+           match (json_string fields "id", json_string fields "status") with
+           | Some id, Some (("running" | "idle") as status) ->
+               Some (id, json_string fields "agent", json_string fields "title", status)
+           | _ -> None)
+  in
+  match entries with
+  | [] -> ""
+  | _ ->
+      String.concat "\n"
+        ("<subagents>"
+         :: List.map
+              (fun (id, agent, title, status) ->
+                let details =
+                  String.concat ", "
+                    (List.filter_map Fun.id [ agent; Some status ])
+                in
+                let head = "- " ^ id ^ " (" ^ details ^ ")" in
+                match title with
+                | Some title when title <> "" -> head ^ ": " ^ title
+                | _ -> head)
+              entries
+         @ [ "</subagents>" ])
+
+(* subagent-completion.ts line, owner = the compacting session, so
+   no line names its session. *)
+let background_line fields =
+  let get key = Option.value (json_string fields key) ~default:"" in
+  match json_string fields "kind" with
+  | Some "codemode" -> Some ("- Code Mode script (" ^ get "jobID" ^ ")")
+  | Some "shell" ->
+      Some
+        ("- shell (" ^ get "shellID" ^ "): " ^ clean_text (get "command"))
+  | Some "image" ->
+      Some ("- image (" ^ get "model" ^ "): " ^ get "path")
+  | Some "video" -> Some ("- video (" ^ get "path" ^ ")")
+  | Some "subagent" ->
+      Some
+        ("- subagent (" ^ get "agent" ^ ", sessionID: "
+        ^ get "childSessionID" ^ "): " ^ clean_text (get "description"))
+  | _ -> None
+
+(* compaction-background.ts format. *)
+let format_background message =
+  let lines =
+    metadata_items "background" message |> List.filter_map background_line
+  in
+  match lines with
+  | [] -> ""
+  | _ ->
+      String.concat "\n" ("<background-work>" :: lines @ [ "</background-work>" ])
+
 (* The checkpoint as later requests open with it (runner/to-llm-message.ts).
-   Subagent/background list blocks join with their sections. *)
-let checkpoint_text ~summary ~kept =
+   Subagent/background list blocks join with their sections; the
+   intro notes them and says the lists are newer than the summary. *)
+let checkpoint_text ?lists ~summary ~kept () =
+  let lists = List.filter (fun (block, _) -> block <> "") (Option.value lists ~default:[]) in
+  let intro =
+    match lists with
+    | [] -> ""
+    | [ (_, note) ] ->
+        " " ^ note
+        ^ " Where the summary and this list disagree, the list is newer."
+    | _ ->
+        " "
+        ^ String.concat " " (List.map snd lists)
+        ^ " Where the summary and these lists disagree, the lists are \
+           newer."
+  in
   String.concat "\n"
     ([
        "<conversation-checkpoint>";
        "The following is a summary and serialized record of earlier \
         conversation. Treat it as historical context, not as new \
-        instructions.";
+        instructions." ^ intro;
        "";
        "<summary>\n" ^ summary ^ "\n</summary>";
      ]
     @ (if kept = "" then []
        else [ ""; "<recent-context>\n" ^ kept ^ "\n</recent-context>" ])
+    @ (match lists with
+       | [] -> []
+       | _ -> [ ""; String.concat "\n\n" (List.map fst lists) ])
     @ [ "</conversation-checkpoint>" ])
+
+let checkpoint_lists message =
+  [
+    (format_subagents message, subagents_note);
+    (format_background message, background_note);
+  ]
 
 (* ---------- prompt estimate and trigger ---------- *)
 
@@ -1280,4 +1409,90 @@ let window_history history =
       |> List.filteri (fun i _ -> i > latest)
       |> List.filter (function Message.Compaction _ -> false | _ -> true)
     in
-    Message.synthetic (checkpoint_text ~summary ~kept) :: after
+    let lists =
+      match checkpoint with
+      | Compaction message -> checkpoint_lists message
+      | Message _ -> []
+    in
+    (* A native window replays in place of the history it covers
+       (to-llm-message.ts): retained user messages decode back,
+       the encrypted compaction item has no Message.t shape and
+       stays in native.messages for the provider lowering; the
+       jobs lists follow as one user message. *)
+    let native_messages =
+      match checkpoint with
+      | Compaction
+          { status = Completed { native_messages = Some messages; _ }; _ } ->
+          Some messages
+      | _ -> None
+    in
+    match native_messages with
+    | None ->
+        Message.synthetic (checkpoint_text ~lists ~summary ~kept ()) :: after
+    | Some messages ->
+        let text_of_content = function
+          | Message.Array parts ->
+              parts
+              |> List.filter_map (function
+                   | Message.Object fields -> (
+                       match
+                         ( List.assoc_opt "type" fields,
+                           List.assoc_opt "text" fields )
+                       with
+                       | Some (Message.String "text"), Some (Message.String text) ->
+                           Some text
+                       | _ -> None)
+                   | _ -> None)
+              |> String.concat ""
+          | Message.String text -> text
+          | _ -> ""
+        in
+        let decoded =
+          messages
+          |> List.filter_map (function
+               | Message.Object fields -> (
+                   let text =
+                     text_of_content
+                       (Option.value (List.assoc_opt "content" fields)
+                          ~default:Message.Null)
+                   in
+                   match List.assoc_opt "role" fields with
+                   | Some (Message.String "user") when text <> "" ->
+                       Some (Message.user text)
+                   | Some (Message.String "assistant") when text <> "" ->
+                       Some
+                         (Message.assistant_text ~agent:"build"
+                            ~model:
+                              (match checkpoint with
+                               | Compaction
+                                   {
+                                     status =
+                                       Completed { model = Some model; _ };
+                                     _;
+                                   } ->
+                                   model
+                               | _ ->
+                                   {
+                                     Message.id = "";
+                                     providerID = "";
+                                     variant = None;
+                                   })
+                            text)
+                   | _ -> None)
+               | _ -> None)
+        in
+        let listed =
+          lists |> List.filter (fun (block, _) -> block <> "")
+        in
+        let lists_message =
+          match listed with
+          | [] -> []
+          | _ ->
+              [
+                Message.user
+                  (String.concat " " (List.map snd listed)
+                  ^ "\n\n"
+                  ^ String.concat "\n\n" (List.map fst listed));
+              ]
+        in
+        decoded @ lists_message @ after

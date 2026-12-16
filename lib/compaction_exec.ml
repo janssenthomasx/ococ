@@ -18,6 +18,13 @@
    inputID), consumes the inbox row, runs the summary, and
    settles the compaction message (running -> completed/failed,
    id = inputID) with session.compaction.ended/failed.
+   Native models compact through the provider (compactNatively:
+   replacement window in native.messages, summary text empty);
+   background precompute holds a summary written near the ceiling
+   (or armed for idle) and compact() swaps it in when the tail
+   still fits; foreground summary text streams as
+   session.compaction.delta; under compaction_jobs the ended
+   metadata lists subagents/background work read at publish time.
 
    The summary model call is injected ([summarize] receives the
    full request messages and returns reply text + recorded
@@ -43,11 +50,15 @@ type event =
       reason : string;
       input_id : string option;
     }
+  | Compaction_delta of { session_id : string; text : string }
   | Compaction_ended of {
       session_id : string;
       reason : string;
       summary : string;
       model : Message.model_ref option;
+      native_messages : Message.json list option;
+      cost : float option;
+      tokens : Message.tokens option;
     }
   | Compaction_failed of {
       session_id : string;
@@ -62,6 +73,63 @@ type event =
    plus recorded usage out. A failed call still carries the usage
    it was billed for (compaction.ts spend on finish). *)
 type summary_call = { text : string; usage : Session_usage.recorded option }
+
+(* compactNatively result: the replacement window as plain JSON
+   LLM messages, billed like a summary call. *)
+type native_call = {
+  native_messages : Message.json list;
+  usage : Session_usage.recorded option;
+}
+
+type idle_window = { id : string; start : int64; expires : int64 }
+
+type held_result = {
+  summary : string;
+  metadata : (string * Message.json) list;
+}
+
+(* Precomputed: a background summary of everything before keep_id,
+   held until automatic compaction is due. The fiber is a thread;
+   interrupting marks it cancelled and its result is discarded. *)
+type precomputed = {
+  idle : idle_window option ref;
+  first_id : string option;
+  keep_id : string;
+  tail_limit : int;
+  failures : int;
+  usage : Session_usage.recorded list ref;
+  result : (held_result, Message.error) result option ref;
+  cancelled : bool ref;
+  thread : Thread.t option ref;
+}
+
+(* Result of a compaction, however produced (publish outcome). *)
+type acquired = {
+  text : string;
+  native_messages : Message.json list option;
+  metadata : (string * Message.json) list;
+}
+
+(* Later fields win, as JS object spread. *)
+let merge_metadata base overlay =
+  List.filter (fun (key, _) -> not (List.mem_assoc key overlay)) base
+  @ overlay
+
+(* heldIndex: where the messages kept beside a held summary start,
+   or -1 when it no longer describes this conversation. *)
+let held_index held entries =
+  let first_id =
+    match entries with [] -> None | entry :: _ -> Some (Compaction.entry_id entry)
+  in
+  if held.first_id <> first_id then -1
+  else
+    let rec find index = function
+      | [] -> -1
+      | entry :: rest ->
+          if Compaction.entry_id entry = held.keep_id then index
+          else find (index + 1) rest
+    in
+    find 0 entries
 
 type ops = {
   summarize :
@@ -79,6 +147,23 @@ type ops = {
   (* context.model.limit for the selected model. *)
   limit_of : Message.model_ref -> Compaction.limit;
   jobs : bool;
+  summarize_stream :
+    (session_id:string ->
+    messages:Message.t list ->
+    on_delta:(string -> unit) ->
+    (summary_call, Message.error * Session_usage.recorded option) result)
+    option;
+  native_of : Message.model_ref -> bool;
+  native_compact :
+    session_id:string ->
+    messages:Message.t list ->
+    keep:int ->
+    budget:int ->
+    (native_call, Message.error * Session_usage.recorded option) result;
+  cache_ttl_of : Message.model_ref -> string option;
+  idle_compaction : bool;
+  now_ms : unit -> int64;
+  running_background : unit -> Message.json list;
 }
 
 let default_ops ~summarize =
@@ -92,6 +177,22 @@ let default_ops ~summarize =
     limit_of =
       (fun _ -> { Compaction.context = 0; input = 0; output = 0 });
     jobs = false;
+    summarize_stream = None;
+    native_of = (fun _ -> false);
+    native_compact =
+      (fun ~session_id:_ ~messages:_ ~keep:_ ~budget:_ ->
+        Error
+          ( {
+              Message.type_ = "provider.unsupported-operation";
+              message = "Native compaction is not supported";
+              status = None;
+              retryAfterMs = None;
+            },
+            None ));
+    cache_ttl_of = (fun _ -> None);
+    idle_compaction = false;
+    now_ms = Message.now_ms;
+    running_background = (fun () -> []);
   }
 
 (* ---------- summary execution (compaction.ts summarize) ---------- *)
@@ -125,123 +226,20 @@ let append_compaction session ~id ~reason ~metadata status =
   ignore (Session.add_message session message);
   message
 
-(* One compaction run over the current history. [input_id] is the
-   delivered inbox item for a manual compaction (its id becomes
-   the compaction message id); automatic runs mint a fresh id.
-   Returns the outcome; the compaction message and events settle
-   exactly as publish() does. *)
-let execute ops store ~session_id ~reason ~input_id =
-  match Session_store.get store session_id with
-  | None -> Skipped
-  | Some session ->
-      let entries = entries_of session in
-      let model =
-        match ops.model_of session_id with
-        | Some _ as selected -> selected
-        | None -> session.Session.model
-      in
-      let model_ref =
-        Option.value model
-          ~default:{ Message.id = ""; providerID = ""; variant = None }
-      in
-      let limit = ops.limit_of model_ref in
-      let estimate = Compaction.estimate_prompt ~model:model_ref entries in
-      let trigger =
-        match reason with
-        | "manual" -> Compaction.Manual_trigger
-        | "overflow" -> Compaction.Overflow_trigger
-        | _ -> Compaction.Auto_trigger
-      in
-      (match
-         Compaction.plan ~jobs:ops.jobs ~settings:ops.settings ~limit
-           ~model:model_ref ~reason:trigger ~estimate entries
-       with
-       | Compaction.Skipped -> Skipped
-       | Compaction.Proceed { split; prompt; budget; _ } -> (
-           let reason = if reason = "manual" then "manual" else "auto" in
-           let message_id =
-             Option.value input_id ~default:(Message.create_id ())
-           in
-           (* spend(): every finished call is billed as it lands;
-              the compaction message shows the total across calls,
-              failed ones included. *)
-           let spent = ref None in
-           let spend usage =
-             Option.iter
-               (fun usage ->
-                 spent :=
-                   Some
-                     (match !spent with
-                      | None -> usage
-                      | Some total -> Session_usage.add total usage))
-               usage
-           in
-           let spent_cost () =
-             Option.map (fun (u : Session_usage.recorded) -> u.cost) !spent
-           in
-           let spent_tokens () =
-             Option.map
-               (fun (u : Session_usage.recorded) -> u.tokens)
-               !spent
-           in
-           let settle_failed error =
-             (match
-                List.find_opt
-                  (fun message -> Message.id message = message_id)
-                  (Session.history session)
-              with
-              | Some (Message.Compaction running) ->
-                  replace_compaction session
-                    (Message.Compaction
-                       {
-                         running with
-                         status =
-                           Message.Compaction_failed
-                             {
-                               error;
-                               cost = spent_cost ();
-                               tokens = spent_tokens ();
-                             };
-                       })
-              | _ ->
-                  ignore
-                    (append_compaction session ~id:message_id ~reason
-                       ~metadata:None
-                       (Message.Compaction_failed
-                          {
-                            error;
-                            cost = spent_cost ();
-                            tokens = spent_tokens ();
-                          })));
-             ops.publish
-               (Compaction_failed
-                  { session_id; reason; input_id; error });
-             ops.persist session;
-             Failed error
-           in
-           match split with
-           | None -> settle_failed Compaction.nothing_to_compact
-           | Some split ->
-               if reason <> "manual" then begin
-                 ignore
-                   (append_compaction session ~id:message_id ~reason
-                      ~metadata:None
-                      (Message.Compaction_running { summary = "" }));
-                 ops.publish
-                   (Compaction_started
-                      { session_id; reason; input_id = None });
-                 ops.persist session
-               end;
+(* summarize(): one summary over [entries]/[window], deliver()
+   shrinking as needed. Foreground runs stream deltas through
+   [on_delta]; a background summary passes None and streams none.
+   [keep_id] is the tail kept beside the summary (undefined for a
+   non-idle background summary, whose tail is whatever follows). *)
+let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
+    ~(limit : Compaction.limit) ~estimate ~trigger ~spend ~on_delta =
                (* deliver() inputs (summarize): the unchanged
                   conversation window, the same window without the
                   kept tail, and the flattened transcript of the
                   pre-tail history. Sending the prefix unchanged
                   reuses the prompt cache; text is the fallback. *)
-               let window =
-                 Compaction.window_history (Session.history session)
-               in
                let without_tail =
-                 match split.keep_id with
+                 match keep_id with
                  | None -> window
                  | Some keep_id -> (
                      let rec take acc = function
@@ -253,7 +251,7 @@ let execute ops store ~session_id ~reason ~input_id =
                      Option.value (take [] window) ~default:window)
                in
                let tail_entries =
-                 match split.keep_id with
+                 match keep_id with
                  | None -> entries
                  | Some keep_id -> (
                      let rec take acc = function
@@ -273,7 +271,7 @@ let execute ops store ~session_id ~reason ~input_id =
                        ~kept:
                          (match Compaction.previous_compaction entries with
                           | Some message -> Compaction.kept_text message
-                          | None -> "")
+                          | None -> "") ()
                  | None -> ""
                in
                let overhead =
@@ -294,7 +292,12 @@ let execute ops store ~session_id ~reason ~input_id =
                   appended after it, then counts as a failure. *)
                let send messages =
                  let call messages =
-                   match ops.summarize ~session_id ~messages with
+                   match
+                     match (on_delta, ops.summarize_stream) with
+                     | Some on_delta, Some stream ->
+                         stream ~session_id ~messages ~on_delta
+                     | _ -> ops.summarize ~session_id ~messages
+                   with
                    | Ok reply ->
                        spend reply.usage;
                        Ok reply.text
@@ -431,20 +434,276 @@ let execute ops store ~session_id ~reason ~input_id =
                     ~rejections:0 ~rejected:None
                     ~as_text:(trigger = Compaction.Overflow_trigger)
                 with
+                | Error error -> Error error
+                | Ok summary -> Ok summary)
+
+(* compactNatively through deliver(): the unchanged window, then
+   the flattened transcript aimed at each shrink step after a
+   too-long rejection. The window replays only on its model, so
+   the summary text stays empty. *)
+let run_native ops ~session_id ~entries ~window ~budget ~spend =
+  let estimate_messages messages =
+    List.fold_left
+      (fun sum message ->
+        sum
+        + Compaction.estimate_text
+            (Compaction.message_to_text
+               (Compaction.entry_of_message message)))
+      0 messages
+  in
+  let rec attempt ~messages ~rejections ~rejected =
+    match
+      ops.native_compact ~session_id ~messages ~keep:ops.settings.keep
+        ~budget
+    with
+    | Ok call ->
+        spend call.usage;
+        Ok
+          {
+            text = "";
+            native_messages = Some call.native_messages;
+            metadata = [];
+          }
+    | Error (error, usage) -> (
+        spend usage;
+        let too_long =
+          error.Message.type_ = "context-overflow"
+          || error.Message.type_ = "payload-too-large"
+        in
+        if not too_long then Error error
+        else
+          let rejected =
+            Option.value rejected ~default:(estimate_messages messages)
+          in
+          match
+            Compaction.next_shrink_target ~rejections ~rejected
+          with
+          | None -> Error error
+          | Some target -> (
+              match
+                Compaction.flatten_and_drop_oldest ~lead:"" ~target entries
+              with
+              | None -> Error Compaction.cannot_reduce
+              | Some (transcript, _) ->
+                  attempt
+                    ~messages:[ Message.user transcript ]
+                    ~rejections:(rejections + 1) ~rejected:(Some rejected)))
+  in
+  attempt ~messages:window ~rejections:0 ~rejected:None
+
+(* One compaction run over the current history. [input_id] is the
+   delivered inbox item for a manual compaction (its id becomes
+   the compaction message id); automatic runs mint a fresh id.
+   Returns the outcome; the compaction message and events settle
+   exactly as publish() does. *)
+let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false) () =
+  match Session_store.get store session_id with
+  | None -> Skipped
+  | Some session ->
+      let entries = entries_of session in
+      (* native is the session model's compaction type; selectModel
+         then skips the compaction agent. *)
+      let native =
+        match session.Session.model with
+        | Some model -> ops.native_of model
+        | None -> false
+      in
+      let model =
+        if native then session.Session.model
+        else
+          match ops.model_of session_id with
+          | Some _ as selected -> selected
+          | None -> session.Session.model
+      in
+      let model_ref =
+        Option.value model
+          ~default:{ Message.id = ""; providerID = ""; variant = None }
+      in
+      let limit = ops.limit_of model_ref in
+      let estimate = Compaction.estimate_prompt ~model:model_ref entries in
+      let trigger =
+        match reason with
+        | "manual" -> Compaction.Manual_trigger
+        | "overflow" -> Compaction.Overflow_trigger
+        | _ -> Compaction.Auto_trigger
+      in
+      let plan =
+        match
+          Compaction.plan ~jobs:ops.jobs ~settings:ops.settings ~limit
+            ~model:model_ref ~reason:trigger ~estimate entries
+        with
+        | Compaction.Skipped when force ->
+            (* resume(): a ready idle summary is taken without the
+               due check. *)
+            Compaction.plan ~jobs:ops.jobs ~settings:ops.settings ~limit
+              ~model:model_ref ~reason:Compaction.Manual_trigger ~estimate
+              entries
+        | plan -> plan
+      in
+      (match plan with
+       | Compaction.Skipped -> Skipped
+       | Compaction.Proceed { split; prompt; budget; _ } -> (
+           let reason = if reason = "manual" then "manual" else "auto" in
+           let message_id =
+             Option.value input_id ~default:(Message.create_id ())
+           in
+           (* spend(): every finished call is billed as it lands;
+              the compaction message shows the total across calls,
+              failed ones included. *)
+           let spent = ref None in
+           let spend usage =
+             Option.iter
+               (fun usage ->
+                 spent :=
+                   Some
+                     (match !spent with
+                      | None -> usage
+                      | Some total -> Session_usage.add total usage))
+               usage
+           in
+           let spent_cost () =
+             Option.map (fun (u : Session_usage.recorded) -> u.cost) !spent
+           in
+           let spent_tokens () =
+             Option.map
+               (fun (u : Session_usage.recorded) -> u.tokens)
+               !spent
+           in
+           let settle_failed error =
+             (match
+                List.find_opt
+                  (fun message -> Message.id message = message_id)
+                  (Session.history session)
+              with
+              | Some (Message.Compaction running) ->
+                  replace_compaction session
+                    (Message.Compaction
+                       {
+                         running with
+                         status =
+                           Message.Compaction_failed
+                             {
+                               error;
+                               cost = spent_cost ();
+                               tokens = spent_tokens ();
+                             };
+                       })
+              | _ ->
+                  ignore
+                    (append_compaction session ~id:message_id ~reason
+                       ~metadata:None
+                       (Message.Compaction_failed
+                          {
+                            error;
+                            cost = spent_cost ();
+                            tokens = spent_tokens ();
+                          })));
+             ops.publish
+               (Compaction_failed
+                  { session_id; reason; input_id; error });
+             ops.persist session;
+             Failed error
+           in
+           match split with
+           | None -> settle_failed Compaction.nothing_to_compact
+           | Some split ->
+               if reason <> "manual" then begin
+                 ignore
+                   (append_compaction session ~id:message_id ~reason
+                      ~metadata:None
+                      (Message.Compaction_running { summary = "" }));
+                 ops.publish
+                   (Compaction_started
+                      { session_id; reason; input_id = None });
+                 ops.persist session
+               end;
+               let window =
+                 Compaction.window_history (Session.history session)
+               in
+               let acquired =
+                 let from_held held =
+                   let index = held_index held entries in
+                   if
+                     native || index < 0
+                     || Compaction.tail_tokens entries index
+                        > Compaction.tail_limit budget
+                   then begin
+                     held.cancelled := true;
+                     None
+                   end
+                   else begin
+                     Option.iter Thread.join !(held.thread);
+                     match !(held.result) with
+                     | Some (Ok result) ->
+                         List.iter (fun recorded -> spend (Some recorded)) !(held.usage);
+                         Some
+                           {
+                             text = result.summary;
+                             native_messages = None;
+                             metadata =
+                               merge_metadata
+                                 [ ("keepID", Message.String held.keep_id) ]
+                                 result.metadata;
+                           }
+                     | _ -> None
+                   end
+                 in
+                 match Option.bind held from_held with
+                 | Some _ as acquired -> Ok acquired
+                 | None ->
+                     if native then
+                       run_native ops ~session_id ~entries ~window ~budget
+                         ~spend
+                       |> Result.map Option.some
+                     else
+                       run_summary ops ~session_id ~entries ~window
+                         ~keep_id:split.keep_id ~prompt ~budget ~limit
+                         ~estimate ~trigger ~spend
+                         ~on_delta:
+                           (Some
+                              (fun text ->
+                                ops.publish
+                                  (Compaction_delta { session_id; text })))
+                       |> Result.map (fun summary ->
+                              Some
+                                {
+                                  text = summary;
+                                  native_messages = None;
+                                  metadata =
+                                    (match split.keep_id with
+                                     | Some keep_id ->
+                                         [
+                                           ( "keepID",
+                                             Message.String keep_id );
+                                         ]
+                                     | None -> []);
+                                })
+               in
+               (match acquired with
                 | Error error -> settle_failed error
-                | Ok summary ->
+                | Ok None -> settle_failed Compaction.nothing_to_compact
+                | Ok (Some acquired) ->
+                    let summary = acquired.text in
+                    (* publish(): lists read when the compaction
+                       lands, under the outcome's own metadata. *)
                     let metadata =
-                      match split.keep_id with
-                      | Some keep_id ->
-                          Some [ ("keepID", Message.String keep_id) ]
-                      | None -> None
+                      let listed =
+                        if ops.jobs then
+                          Option.value
+                            (Option.map (fun collect -> collect ()) lists)
+                            ~default:[]
+                        else []
+                      in
+                      match merge_metadata listed acquired.metadata with
+                      | [] -> None
+                      | fields -> Some fields
                     in
                     let completed =
                       Message.Compaction_completed
                         {
                           model;
                           credentialID = None;
-                          native_messages = None;
+                          native_messages = acquired.native_messages;
                           summary;
                           cost = spent_cost ();
                           tokens = spent_tokens ();
@@ -480,7 +739,15 @@ let execute ops store ~session_id ~reason ~input_id =
                               ~metadata completed));
                     ops.publish
                       (Compaction_ended
-                         { session_id; reason; summary; model });
+                         {
+                           session_id;
+                           reason;
+                           summary;
+                           model;
+                           native_messages = acquired.native_messages;
+                           cost = spent_cost ();
+                           tokens = spent_tokens ();
+                         });
                     ops.clear_media session_id;
                     ops.persist session;
                     Completed { summary })))
@@ -492,9 +759,194 @@ type t = {
   store : Session_store.t;
   ops : ops;
   active : (string, Session_runner.promotable option ref) Hashtbl.t;
+  precomputed : (string, precomputed) Hashtbl.t;
+  timers : (string, bool ref) Hashtbl.t;
 }
 
-let create ~deep ~store ~ops = { deep; store; ops; active = Hashtbl.create 8 }
+let create ~deep ~store ~ops =
+  {
+    deep;
+    store;
+    ops;
+    active = Hashtbl.create 8;
+    precomputed = Hashtbl.create 8;
+    timers = Hashtbl.create 8;
+  }
+
+let take_held t session_id =
+  let held = Hashtbl.find_opt t.precomputed session_id in
+  Hashtbl.remove t.precomputed session_id;
+  held
+
+let cancel_timer t session_id =
+  match Hashtbl.find_opt t.timers session_id with
+  | Some cancelled ->
+      cancelled := true;
+      Hashtbl.remove t.timers session_id
+  | None -> ()
+
+(* ---------- compaction_jobs lists (publish) ---------- *)
+
+let json_field fields key = List.assoc_opt key fields
+
+let json_string_field fields key =
+  match json_field fields key with
+  | Some (Message.String value) -> Some value
+  | _ -> None
+
+let outstanding_items t =
+  t.ops.running_background ()
+  |> List.filter_map (function Message.Object fields -> Some fields | _ -> None)
+
+(* compaction-background.ts collect: the session's own running
+   jobs, subagents excluded, shell commands cut, at most 20. *)
+let collect_background t session_id =
+  outstanding_items t
+  |> List.filter_map (fun fields ->
+         match json_string_field fields "kind" with
+         | Some "subagent" -> None
+         | _ when json_string_field fields "sessionID" <> Some session_id ->
+             None
+         | Some "shell" ->
+             Some
+               (Message.Object
+                  (List.map
+                     (fun (key, value) ->
+                       if key = "command" then
+                         match value with
+                         | Message.String command ->
+                             ( key,
+                               Message.String
+                                 (Compaction.truncate_text
+                                    (Compaction.clean_text command) 200) )
+                         | value -> (key, value)
+                       else (key, value))
+                     fields))
+         | Some "video" ->
+             Some
+               (Message.Object
+                  [
+                    ("kind", Message.String "video");
+                    ("sessionID", Message.String session_id);
+                    ( "path",
+                      Message.String
+                        (Option.value (json_string_field fields "path")
+                           ~default:"") );
+                  ])
+         | Some _ -> Some (Message.Object fields)
+         | None -> None)
+  |> List.filteri (fun index _ -> index < 20)
+
+let direct_child t ~from ~root =
+  let seen = Hashtbl.create 8 in
+  let rec loop current =
+    if current = root || Hashtbl.mem seen current then None
+    else begin
+      Hashtbl.replace seen current ();
+      match Session_store.get t.store current with
+      | None -> None
+      | Some session -> (
+          match session.Session.parentID with
+          | Some parent when parent = root -> Some current
+          | Some parent -> loop parent
+          | None -> None)
+    end
+  in
+  loop from
+
+(* compaction-subagents.ts collect: running direct children, then
+   up to 10 most recently updated idle ones, 20 in all. Automation
+   and Code Mode children list only while delegated as subagents. *)
+let collect_subagents t session_id =
+  let children =
+    Session_store.children t.store session_id
+    |> List.filter (fun child -> child.Session.time_archived = None)
+  in
+  if children = [] then []
+  else
+    let outstanding = outstanding_items t in
+    let working =
+      outstanding
+      |> List.filter_map (fun fields ->
+             let from =
+               if json_string_field fields "kind" = Some "subagent" then
+                 json_string_field fields "childSessionID"
+               else json_string_field fields "sessionID"
+             in
+             Option.bind from (fun from ->
+                 direct_child t ~from ~root:session_id))
+    in
+    let delegated =
+      outstanding
+      |> List.filter_map (fun fields ->
+             if json_string_field fields "kind" = Some "subagent" then
+               json_string_field fields "childSessionID"
+             else None)
+    in
+    let is_busy (child : Session.t) =
+      match child.time_busy with
+      | Some busy ->
+          child.time_idle = None
+          || busy > Option.value child.time_idle ~default:0L
+      | None -> false
+    in
+    let entries =
+      children
+      |> List.filter (fun child ->
+             (not
+                (String.length child.Session.id >= 8
+                && String.sub child.Session.id 0 8 = "ses_aut_")
+             && Codemode_agents_wire.marker_of child = None)
+             || List.mem child.Session.id delegated)
+      |> List.map (fun child ->
+             let title =
+               match child.Session.title with
+               | Some title ->
+                   Compaction.truncate_text (Compaction.clean_text title) 120
+               | None -> ""
+             in
+             ( child,
+               Message.Object
+                 ([ ("id", Message.String child.Session.id) ]
+                 @ (match child.Session.agent with
+                    | Some agent -> [ ("agent", Message.String agent) ]
+                    | None -> [])
+                 @ (if title = "" then []
+                    else [ ("title", Message.String title) ])
+                 @ [
+                     ( "status",
+                       Message.String
+                         (if
+                            List.mem child.Session.id working
+                            || is_busy child
+                          then "running"
+                          else "idle") );
+                   ]) ))
+    in
+    let status_of (_, entry) =
+      match entry with
+      | Message.Object fields -> json_string_field fields "status"
+      | _ -> None
+    in
+    let running =
+      List.filter (fun entry -> status_of entry = Some "running") entries
+    in
+    let idle =
+      List.filter (fun entry -> status_of entry = Some "idle") entries
+      |> List.filteri (fun index _ -> index < 10)
+    in
+    (running @ idle)
+    |> List.filteri (fun index _ -> index < 20)
+    |> List.map snd
+
+let collect_lists t session_id () =
+  [
+    ("subagents", collect_subagents t session_id);
+    ("background", collect_background t session_id);
+  ]
+  |> List.filter_map (fun (key, items) ->
+         if items = [] then None else Some (key, Message.Array items))
+
 
 let is_active t session_id = Hashtbl.mem t.active session_id
 
@@ -551,8 +1003,18 @@ let consume_boundary t ~session_id ~reach =
           Session_deep.mark_active t.deep session_id true;
           let outcome =
             try
-              execute t.ops t.store ~session_id ~reason:"manual"
-                ~input_id:(Some inbox_item.id)
+              cancel_timer t session_id;
+              let held = take_held t session_id in
+              let outcome =
+                execute t.ops t.store ~session_id ~reason:"manual"
+                  ~input_id:(Some inbox_item.id) ?held
+                  ~lists:(collect_lists t session_id) ()
+              in
+              (match (outcome, held) with
+               | Skipped, Some held ->
+                   Hashtbl.replace t.precomputed session_id held
+               | _ -> ());
+              outcome
             with exn ->
               let error : Message.error =
                 {
@@ -642,12 +1104,19 @@ let run_trigger t ~session_id ~reason =
   else begin
     let pending = ref None in
     Hashtbl.replace t.active session_id pending;
+    cancel_timer t session_id;
+    let held = take_held t session_id in
     let outcome =
-      try execute t.ops t.store ~session_id ~reason ~input_id:None
+      try
+        execute t.ops t.store ~session_id ~reason ~input_id:None ?held
+          ~lists:(collect_lists t session_id) ()
       with exn ->
         Hashtbl.remove t.active session_id;
         raise exn
     in
+    (match (outcome, held) with
+     | Skipped, Some held -> Hashtbl.replace t.precomputed session_id held
+     | _ -> ());
     Hashtbl.remove t.active session_id;
     (match !pending with
      | Some promotable -> wake t ~session_id ~promotable ()
@@ -658,3 +1127,404 @@ let run_trigger t ~session_id ~reason =
 let auto t ~session_id = run_trigger t ~session_id ~reason:"auto"
 
 let overflow t ~session_id = run_trigger t ~session_id ~reason:"overflow"
+
+(* ---------- precompute / idle resume (compaction.ts) ---------- *)
+
+let anchor_of entries model =
+  let rec find index found = function
+    | [] -> found
+    | entry :: rest ->
+        find (index + 1)
+          (if Compaction.has_measured_prompt model entry then
+             Some (index, entry)
+           else found)
+          rest
+  in
+  find 0 None entries
+
+let anchor_tokens = function
+  | Compaction.Message (Message.Assistant { tokens = Some tokens; _ }) ->
+      Some tokens
+  | _ -> None
+
+let anchor_model = function
+  | Compaction.Message (Message.Assistant { model; _ }) -> Some model
+  | _ -> None
+
+(* idleAnchor: a measured, large, same-model latest response in a
+   root session with nothing outstanding, under idle_compaction. *)
+let idle_anchor t session entries =
+  let settings = t.ops.settings in
+  if
+    (not settings.auto) || (not settings.background)
+    || session.Session.parentID <> None || not t.ops.idle_compaction
+  then None
+  else
+    match session.Session.model with
+    | None -> None
+    | Some model ->
+        if t.ops.native_of model then None
+        else
+          let last_assistant =
+            List.fold_left
+              (fun found entry ->
+                match entry with
+                | Compaction.Message (Message.Assistant _) -> Some entry
+                | _ -> found)
+              None entries
+          in
+          match last_assistant with
+          | Some entry -> (
+              match (anchor_tokens entry, anchor_model entry) with
+              | Some tokens, Some anchor_model
+                when Compaction.has_measured_prompt model entry
+                     && anchor_model.id = model.id
+                     && anchor_model.variant = model.variant
+                     && Compaction.prompt_tokens tokens >= 200_000
+                     && outstanding_items t
+                        |> List.for_all (fun fields ->
+                               (* SessionBackground.outstanding for
+                                  this session: own jobs and
+                                  descendant subagents. *)
+                               let owner =
+                                 json_string_field fields "sessionID"
+                               in
+                               owner <> Some session.Session.id
+                               && Option.bind owner (fun owner ->
+                                      direct_child t ~from:owner
+                                        ~root:session.Session.id)
+                                  = None) ->
+                  Some (Compaction.entry_id entry)
+              | _ -> None)
+          | None -> None
+
+(* startSummary: summarize everything before the latest measured
+   response in the background and hold it. One per session; a
+   held summary that still fits is kept, a failed/behind one is
+   replaced (at most PRECOMPUTE_MAX_FAILURES failures). *)
+let start_summary t session entries ?window ?(idle = false) () =
+  let session_id = session.Session.id in
+  match session.Session.model with
+  | None -> ()
+  | Some model -> (
+      match anchor_of entries model with
+      | Some (anchor_index, anchor) when anchor_index > 0 -> (
+          let existing = Hashtbl.find_opt t.precomputed session_id in
+          let failed =
+            match existing with
+            | Some held -> (
+                match !(held.result) with Some (Error _) -> true | _ -> false)
+            | None -> false
+          in
+          let failures =
+            (match existing with Some held -> held.failures | None -> 0)
+            + if failed then 1 else 0
+          in
+          let keep_existing =
+            match existing with
+            | None -> false
+            | Some held ->
+                let index = held_index held entries in
+                if
+                  index >= 0 && not failed
+                  && Compaction.tail_tokens entries index <= held.tail_limit
+                then begin
+                  (match window with
+                   | Some window -> held.idle := Some window
+                   | None -> ());
+                  true
+                end
+                else if
+                  index >= 0
+                  && (held.keep_id = Compaction.entry_id anchor
+                     || failures >= Compaction.precompute_max_failures)
+                then true
+                else begin
+                  held.cancelled := true;
+                  Hashtbl.remove t.precomputed session_id;
+                  false
+                end
+          in
+          if keep_existing then ()
+          else
+            match anchor_model anchor with
+            | Some anchor_model
+              when anchor_model.id = model.id
+                   && anchor_model.variant = model.variant ->
+                let expires =
+                  match window with
+                  | Some window -> window.expires
+                  | None ->
+                      Int64.add
+                        (match anchor with
+                         | Compaction.Message message ->
+                             Message.time_created message
+                         | Compaction.Compaction message ->
+                             message.base.time_created)
+                        (Int64.of_int
+                           (Compaction.cache_lifetime
+                              (t.ops.cache_ttl_of model)))
+                in
+                if
+                  t.ops.now_ms ()
+                  > Int64.sub expires
+                      (Int64.of_int Compaction.cache_margin_ms)
+                then ()
+                else
+                  (* selectModel for the summary; cap is its ceiling. *)
+                  let summary_model =
+                    match t.ops.model_of session_id with
+                    | Some _ as selected -> selected
+                    | None -> Some model
+                  in
+                  let limit =
+                    t.ops.limit_of
+                      (Option.value summary_model ~default:model)
+                  in
+                  let cap =
+                    Compaction.cap limit t.ops.settings.buffer
+                  in
+                  let background_entries =
+                    List.filteri (fun index _ -> index < anchor_index) entries
+                  in
+                  let usage = ref [] in
+                  let result = ref None in
+                  let cancelled = ref false in
+                  let held =
+                    {
+                      idle = ref window;
+                      first_id =
+                        (match entries with
+                         | [] -> None
+                         | entry :: _ -> Some (Compaction.entry_id entry));
+                      keep_id = Compaction.entry_id anchor;
+                      tail_limit = Compaction.tail_limit cap;
+                      failures;
+                      usage;
+                      result;
+                      cancelled;
+                      thread = ref None;
+                    }
+                  in
+                  let run () =
+                    let outcome =
+                      try
+                        let split =
+                          Compaction.split_conversation background_entries
+                            t.ops.settings.keep
+                        in
+                        match split with
+                        | None -> Error Compaction.nothing_to_compact
+                        | Some split ->
+                            let prompt =
+                              Compaction.build_prompt
+                                ~update:
+                                  (Compaction.previous_summary
+                                     background_entries
+                                  <> None)
+                                ~jobs:t.ops.jobs ()
+                            in
+                            let window_messages =
+                              background_entries
+                              |> List.filter_map (function
+                                   | Compaction.Message message ->
+                                       Some message
+                                   | Compaction.Compaction _ -> None)
+                            in
+                            let keep_id =
+                              if idle then split.keep_id else None
+                            in
+                            run_summary t.ops ~session_id
+                              ~entries:background_entries
+                              ~window:window_messages ~keep_id ~prompt
+                              ~budget:cap ~limit
+                              ~estimate:
+                                (Compaction.estimate_prompt ~model
+                                   background_entries)
+                              ~trigger:Compaction.Auto_trigger
+                              ~spend:(fun recorded ->
+                                Option.iter
+                                  (fun recorded ->
+                                    usage := recorded :: !usage)
+                                  recorded)
+                              ~on_delta:None
+                            |> Result.map (fun summary ->
+                                   {
+                                     summary;
+                                     metadata =
+                                       (match keep_id with
+                                        | Some keep_id ->
+                                            [
+                                              ( "keepID",
+                                                Message.String keep_id );
+                                            ]
+                                        | None -> []);
+                                   })
+                      with exn ->
+                        Error
+                          {
+                            Message.type_ = "compaction.failed";
+                            message = Printexc.to_string exn;
+                            status = None;
+                            retryAfterMs = None;
+                          }
+                    in
+                    if not !cancelled then result := Some outcome
+                  in
+                  held.thread := Some (Thread.create run ());
+                  Hashtbl.replace t.precomputed session_id held
+            | _ -> ())
+      | _ -> ())
+
+let idle_window_of t session entries ~started ~ttl =
+  let lifetime =
+    match ttl with
+    | Some _ as ttl -> ttl
+    | None ->
+        Option.bind session.Session.model t.ops.cache_ttl_of
+  in
+  let ttl_ms =
+    Compaction.cache_lifetime (Option.value lifetime ~default:"1h" |> Option.some)
+  in
+  if ttl_ms < 30 * 60_000 then None
+  else
+    match idle_anchor t session entries with
+    | None -> None
+    | Some id ->
+        let start =
+          if lifetime <> None then started else t.ops.now_ms ()
+        in
+        Some
+          {
+            id;
+            start =
+              Int64.add start
+                (Int64.of_float (float_of_int ttl_ms *. 0.9));
+            expires = Int64.add start (Int64.of_int ttl_ms);
+          }
+
+(* precompute: near the ceiling, start now; with an idle window,
+   arm a timer that reloads and re-checks the anchor when it
+   fires. Never waits. *)
+let precompute t ~session_id ?estimate_total ?idle () =
+  let settings = t.ops.settings in
+  if (not settings.background) || not settings.auto then ()
+  else
+    match Session_store.get t.store session_id with
+    | None -> ()
+    | Some session -> (
+        match session.Session.model with
+        | None -> ()
+        | Some model ->
+            if t.ops.native_of model then ()
+            else
+              let entries = entries_of session in
+              let limit = t.ops.limit_of model in
+              let ceiling =
+                Compaction.calculate_ceiling limit settings.buffer
+              in
+              let estimate_total =
+                Option.value estimate_total
+                  ~default:
+                    (Compaction.total
+                       (Compaction.estimate_prompt ~model entries))
+              in
+              let cycle_start =
+                match
+                  List.find_opt
+                    (Compaction.has_measured_prompt model)
+                    entries
+                with
+                | Some entry -> (
+                    match anchor_tokens entry with
+                    | Some tokens -> Compaction.prompt_tokens tokens
+                    | None -> 0)
+                | None -> 0
+              in
+              let window =
+                Option.bind idle (fun (started, ttl) ->
+                    idle_window_of t session entries ~started ~ttl)
+              in
+              if
+                Compaction.precompute_due ~ceiling ~cycle_start
+                  ~estimate_total
+              then start_summary t session entries ?window ()
+              else
+                match window with
+                | None -> ()
+                | Some window ->
+                    cancel_timer t session_id;
+                    let cancelled = ref false in
+                    Hashtbl.replace t.timers session_id cancelled;
+                    ignore
+                      (Thread.create
+                         (fun () ->
+                           let delay_ms =
+                             Int64.to_float
+                               (Int64.sub window.start (t.ops.now_ms ()))
+                           in
+                           if delay_ms > 0. then
+                             Thread.delay (delay_ms /. 1000.);
+                           if not !cancelled then
+                             match Session_store.get t.store session_id with
+                             | Some current
+                               when current.Session.time_archived = None
+                                    && current.Session.model
+                                       = session.Session.model
+                                    && current.Session.location
+                                       = session.Session.location ->
+                                 let entries = entries_of current in
+                                 if
+                                   idle_anchor t current entries
+                                   = Some window.id
+                                 then
+                                   start_summary t current entries
+                                     ~window ~idle:true ()
+                             | _ -> ())
+                         ()))
+
+(* resume: take a ready idle summary before promoting the next
+   prompt. Opportunistic: never waits, never pays for a fallback. *)
+let resume t ~session_id =
+  cancel_timer t session_id;
+  match Hashtbl.find_opt t.precomputed session_id with
+  | Some held -> (
+      match !(held.idle) with
+      | Some window when t.ops.now_ms () >= window.expires -> (
+          match !(held.result) with
+          | Some (Ok _) -> (
+              match Session_store.get t.store session_id with
+              | None -> false
+              | Some session ->
+                  let entries = entries_of session in
+                  if idle_anchor t session entries <> Some window.id then
+                    false
+                  else
+                    let cap =
+                      match session.Session.model with
+                      | Some model ->
+                          Compaction.cap
+                            (t.ops.limit_of model)
+                            t.ops.settings.buffer
+                      | None -> 0
+                    in
+                    let index = held_index held entries in
+                    ignore (take_held t session_id);
+                    if
+                      index < 0
+                      || Compaction.tail_tokens entries index
+                         > Compaction.tail_limit cap
+                    then false
+                    else
+                      match
+                        execute t.ops t.store ~session_id ~reason:"auto"
+                          ~input_id:None ~held ~force:true
+                          ~lists:(collect_lists t session_id) ()
+                      with
+                      | Completed _ -> true
+                      | _ -> false)
+          | _ -> false)
+      | _ -> false)
+  | None -> false
+
+let held t session_id = Hashtbl.find_opt t.precomputed session_id

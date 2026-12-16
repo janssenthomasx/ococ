@@ -194,7 +194,7 @@ let () =
   assert (nothing_to_compact.type_ = "compaction.unavailable");
 
   (* checkpoint text *)
-  let checkpoint = checkpoint_text ~summary:"S" ~kept:"R" in
+  let checkpoint = checkpoint_text ~summary:"S" ~kept:"R" () in
   assert (contains checkpoint "<summary>\nS\n</summary>");
   assert (contains checkpoint "<recent-context>\nR\n</recent-context>");
 

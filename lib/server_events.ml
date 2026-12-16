@@ -444,10 +444,45 @@ let compaction_failed producer ~session_id ~reason ?input_id ~error () =
                   (Message_json.error_to_json error) );
             ]))
 
-let compaction_ended producer ~session_id ~summary =
+(* session-event.ts Compaction.Delta (ephemeral) / Ended (durable:
+   reason, model, credentialID, native, text, cost, tokens). *)
+let compaction_delta producer ~session_id ~text =
+  publish producer ~type_:"session.compaction.delta"
+    ~data:(Json.Object (base session_id @ [ ("text", Json.String text) ]))
+
+let compaction_ended producer ~session_id ~summary ?reason ?model
+    ?native_messages ?cost ?tokens () =
+  let fields =
+    base session_id
+    @ [ ("text", Json.String summary) ]
+    |> opt_string "reason" reason
+    |> opt "model"
+         (Option.map
+            (fun model ->
+              Session_cmd.json_of_message_json
+                (Message_json.model_ref_to_json model))
+            model)
+    |> opt "native"
+         (Option.map
+            (fun messages ->
+              Json.Object
+                [
+                  ( "messages",
+                    Json.Array
+                      (List.map Session_cmd.json_of_message_json messages) );
+                ])
+            native_messages)
+    |> opt "cost"
+         (Option.map (fun cost -> Json.Number (string_of_float cost)) cost)
+    |> opt "tokens"
+         (Option.map
+            (fun tokens ->
+              Session_cmd.json_of_message_json
+                (Message_json.tokens_to_json tokens))
+            tokens)
+  in
   publish producer ~type_:"session.compaction.ended"
-    ~data:
-      (Json.Object (base session_id @ [ ("summary", Json.String summary) ]))
+    ~data:(Json.Object fields)
 
 let publish_compaction_event producer (event : Compaction_exec.event) =
   match event with
@@ -455,8 +490,12 @@ let publish_compaction_event producer (event : Compaction_exec.event) =
       inbox_delivered producer ~session_id ~inbox_id
   | Compaction_exec.Compaction_started { session_id; reason; input_id } ->
       compaction_started producer ~session_id ~reason ?input_id ()
-  | Compaction_exec.Compaction_ended { session_id; summary; _ } ->
-      compaction_ended producer ~session_id ~summary
+  | Compaction_exec.Compaction_delta { session_id; text } ->
+      compaction_delta producer ~session_id ~text
+  | Compaction_exec.Compaction_ended
+      { session_id; reason; summary; model; native_messages; cost; tokens } ->
+      compaction_ended producer ~session_id ~summary ~reason ?model
+        ?native_messages ?cost ?tokens ()
   | Compaction_exec.Compaction_failed { session_id; reason; input_id; error } ->
       compaction_failed producer ~session_id ~reason ?input_id ~error ()
 
@@ -568,7 +607,7 @@ let publish_multistep_event producer (event : Runner_multistep.event) =
   | Runner_multistep.Compaction_started { session_id; reason } ->
       compaction_started producer ~session_id ~reason ()
   | Runner_multistep.Compaction_completed { session_id; summary } ->
-      compaction_ended producer ~session_id ~summary
+      compaction_ended producer ~session_id ~summary ()
   | Runner_multistep.Compaction_skipped _ -> ()
 
 (* --- handler wrapper --- *)

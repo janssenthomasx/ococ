@@ -72,13 +72,16 @@ deliberately not covered), all 46 help entries identical.
   and the model parameter (patch vs edit/write hiding) are not
   fed from cli; subagent description lacks the
   available-subagents context hook and wait/join variants.
-- Compaction: native provider compaction (ai.compact) is
-  implemented at the provider layer but not wired into the
-  session compaction path; precompute/background/idle resume,
-  compaction_jobs lists and Delta streaming events not done;
-  retry policy inside deliver not done; fitOutput cap not fed to
-  transport; estimate is a recent-text approximation; prompt/move
-  controls still drain on their own paths.
+- Compaction: native provider compaction, background precompute
+  with idle resume, compaction_jobs lists and Delta streaming
+  events are implemented in the executor; cli does not yet feed
+  native_of/native_compact/summarize_stream/cache ttl/idle and
+  jobs flags/running_background, nor call precompute/resume from
+  the runner; encrypted native items stay in native.messages
+  (provider lowering does not replay them yet); retry policy
+  inside deliver not done; fitOutput cap not fed to transport;
+  estimate is a recent-text approximation; prompt/move controls
+  still drain on their own paths.
 - Codemode: vm subprocess host with context-realm guest globals;
   program suspend/resume via journal replay (plain blocks,
   idempotent reruns with the same key, durable start/wait/cancel,
