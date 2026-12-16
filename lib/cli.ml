@@ -1042,6 +1042,17 @@ type context = {
   connected : bool;
   connected_ids : string list;
   agents : Agent.registry;
+  (* Wired subsystems (Cli_wire): formatter service for this
+     location, identity token service and goal plugin (built
+     lazily through hooks below, their env/generate live further
+     down this file), plugin transform commands/default model and
+     the loaded plugin host. *)
+  formatter : Formatter.t;
+  identity_service : Identity.service option ref;
+  goal : Goal_wire.t option ref;
+  plugin_commands : (string * string option) list;
+  plugin_default_model : Model_ref.t option;
+  plugin_wiring : Plugin_wiring.t option;
 }
 
 (* App identity for the companion request headers the gateway
@@ -1149,12 +1160,39 @@ let load_context () =
   let catalog =
     let base = Models_catalog.prepare (load_catalog paths) in
     let overlaid, _configured = Models_catalog.apply_config base config in
-    Free_models.prepare ~getenv:Sys.getenv_opt ~connected overlaid
+    overlaid
   in
   let agents =
     Agent.apply_config ~home:paths.home
       (Agent.registry_of (Agent.builtins ~home:paths.home ()))
       config
+  in
+  (* Plugin transform state: configured/discovered plugins load
+     over the seeded registries and their agent/command/provider/
+     model snapshots merge back (core/state.ts replay), before the
+     free-model transforms run over the merged catalog. *)
+  let plugin_entries, _diagnostics = Plugin.entries_of_config config in
+  let seed_commands =
+    Server_seed.commands config
+    |> List.filter_map (fun command ->
+           match Json.find "name" command with
+           | Some (Json.String name) ->
+               Some
+                 ( name,
+                   match Json.find "description" command with
+                   | Some (Json.String description) -> Some description
+                   | _ -> None )
+           | _ -> None)
+  in
+  let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
+    Cli_wire.load_plugins
+      ~config_directories:
+        [ paths.config; Filename.concat start ".opencode" ]
+      ~config_directory:paths.config ~entries:plugin_entries ~agents
+      ~catalog ~commands:seed_commands
+  in
+  let catalog =
+    Free_models.prepare ~getenv:Sys.getenv_opt ~connected catalog
   in
   {
     config;
@@ -1166,9 +1204,18 @@ let load_context () =
     connected;
     connected_ids;
     agents;
+    formatter = Cli_wire.formatter_of_config ~directory:start config;
+    identity_service = ref None;
+    goal = ref None;
+    plugin_commands;
+    plugin_default_model;
+    plugin_wiring;
   }
 
 let close_context ctx =
+  (match ctx.plugin_wiring with
+   | Some wiring -> Plugin_wiring.shutdown wiring
+   | None -> ());
   match ctx.wired with Some wired -> Store_wiring.close wired | None -> ()
 
 let project_id_of directory = Project_id.resolve directory
@@ -1192,7 +1239,11 @@ let default_model_ref ctx : Message.model_ref option =
       (recent_model ctx)
   in
   Free_models.default_model ~getenv:Sys.getenv_opt ~connected:ctx.connected
-    ~connected_ids:ctx.connected_ids ~configured:ctx.config.Config.model
+    ~connected_ids:ctx.connected_ids
+    ~configured:
+      (match ctx.config.Config.model with
+       | Some _ as configured -> configured
+       | None -> ctx.plugin_default_model)
     ~recent ctx.catalog
   |> Option.map (fun (model : Models_catalog.model_info) ->
          {
@@ -1205,6 +1256,36 @@ let default_model_ref ctx : Message.model_ref option =
    runner_config (above it) reaches it through this hook, filled
    at module load before any command runs. *)
 let oauth_env_hook : (context -> Oauth_exec.env) option ref = ref None
+
+(* Identity service / goal plugin builders live with the auth and
+   turn sections below; load_context callers reach them through
+   these hooks, filled at module load before any command runs. *)
+let identity_service_hook : (context -> Identity.service) option ref =
+  ref None
+
+let goal_hook : (context -> Goal_wire.t) option ref = ref None
+
+let identity_service_of ctx =
+  match !(ctx.identity_service) with
+  | Some service -> Some service
+  | None -> (
+      match !identity_service_hook with
+      | None -> None
+      | Some build ->
+          let service = build ctx in
+          ctx.identity_service := Some service;
+          Some service)
+
+let goal_of ctx =
+  match !(ctx.goal) with
+  | Some goal -> Some goal
+  | None -> (
+      match !goal_hook with
+      | None -> None
+      | Some build ->
+          let goal = build ctx in
+          ctx.goal := Some goal;
+          Some goal)
 
 let runner_config ?session ctx =
   let recent =
@@ -1228,7 +1309,11 @@ let runner_config ?session ctx =
       | Some wired ->
           ignore (Store_wiring.credential_update wired id ~value ())
       | None -> ())
-    ?configured_model:ctx.config.Config.model
+    ?identity_service:(identity_service_of ctx)
+    ?configured_model:
+      (match ctx.config.Config.model with
+       | Some _ as configured -> configured
+       | None -> ctx.plugin_default_model)
     ?recent_model:recent ~app_name:(app_name ()) ~app_version:version
     ~app_channel ~project_id:(project_id_of (Sys.getcwd ()))
     ?parent_session_id:
@@ -1307,8 +1392,18 @@ let system_parts_for ctx agent =
    Responses/Gemini/Bedrock/Vertex packages routed to their own
    adapters; callers keep their own event rendering/settlement.
    Run, root TUI and ACP all share this turn. *)
-let stream_turn ctx ~session ~agent_id ~model ~emit =
+let rec stream_turn ctx ~session ~agent_id ~model ~emit =
+  stream_turn_depth ctx ~depth:0 ~session ~agent_id ~model ~emit
+
+and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
   let agent = agent_info ctx agent_id in
+  let history =
+    match goal_of ctx with
+    | Some goal ->
+        Goal_wire.context goal ~session_id:session.Session.id
+          (Session.history session)
+    | None -> Session.history session
+  in
   let request : Session_runner.request =
     {
       session_id = session.Session.id;
@@ -1318,12 +1413,106 @@ let stream_turn ctx ~session ~agent_id ~model ~emit =
       attempt = 1;
       last_step = false;
       system = system_parts_for ctx agent;
-      history = Session.history session;
+      history;
     }
   in
-  match Runner_routing.stream ~on_event:emit (runner_config ~session ctx) request with
-  | Ok _ -> Ok ()
+  match
+    Runner_routing.stream ~on_event:emit (runner_config ~session ctx) request
+  with
   | Error error -> Error error.Session_runner.error.message
+  | Ok _ ->
+      (* Goal idle hook: judge the round; a synthetic continuation
+         wakes the session for another turn, bounded by the goal
+         round cap the judge loop itself enforces. *)
+      (match goal_of ctx with
+       | Some goal when depth < Goal.max_rounds ->
+           let before = Session.count session in
+           Goal_wire.idle goal ~session_id:session.Session.id
+             ~background:[];
+           if Session.count session > before then
+             stream_turn_depth ctx ~depth:(depth + 1) ~session ~agent_id
+               ~model ~emit
+           else Ok ()
+       | _ -> Ok ())
+
+(* Goal plugin real ops: kv storage, synthetic/prompt admission
+   into the session store, judge generate through the same runner
+   (collecting text, overflow mapped to the goal layer's
+   ContextOverflow convention), compaction admission, rpc changed
+   onto the server event bus when serving. *)
+let goal_event_producer : Server_events.t option ref = ref None
+
+let build_goal ctx =
+  let generate ~session_id ~prompt =
+    let session = Session_store.get ctx.store session_id in
+    let agent_id =
+      Option.value
+        (Option.bind session (fun session -> session.Session.agent))
+        ~default:Session.default_agent
+    in
+    let model =
+      match Option.bind session (fun session -> session.Session.model) with
+      | Some model -> model
+      | None -> (
+          match default_model_ref ctx with
+          | Some model -> model
+          | None -> { Message.id = ""; providerID = ""; variant = None })
+    in
+    let text = Buffer.create 256 in
+    let request : Session_runner.request =
+      {
+        session_id;
+        agent = agent_info ctx agent_id;
+        model;
+        step = 1;
+        attempt = 1;
+        last_step = false;
+        system = [];
+        history = [ Message.user prompt ];
+      }
+    in
+    match
+      Runner_routing.stream
+        ~on_event:(function
+          | Turn.Text_delta { text = delta; _ } ->
+              Buffer.add_string text delta
+          | _ -> ())
+        (runner_config ?session ctx) request
+    with
+    | Ok _ -> Ok (Buffer.contents text)
+    | Error error ->
+        if error.Session_runner.error.type_ = "context-overflow" then
+          Error "ContextOverflow"
+        else Error error.Session_runner.error.message
+  in
+  Cli_wire.goal_create ~store:ctx.store
+    ~db:(Option.map Store_wiring.db ctx.wired)
+    ~generate
+    ~emit_changed:(fun ~session_id goal ->
+      match !goal_event_producer with
+      | Some producer ->
+          Server_events.publish producer ~type_:"goal.changed"
+            ~data:
+              (Json.Object
+                 [
+                   ("sessionID", Json.String session_id);
+                   ( "goal",
+                     match goal with
+                     | Some goal -> Goal.state_to_json goal
+                     | None -> Json.Null );
+                 ])
+      | None -> ())
+    ~persist:(persist_session ctx)
+    ~compact:(fun ~session_id ->
+      match Session_store.get ctx.store session_id with
+      | Some session ->
+          ignore
+            (Session.add_message session
+               (Message.synthetic ~description:"compaction" ""));
+          persist_session ctx session
+      | None -> ())
+
+let () = goal_hook := Some build_goal
 
 let empty_model_ref : Message.model_ref =
   { id = ""; providerID = ""; variant = None }
@@ -1443,11 +1632,9 @@ let worktree_wiring ctx ~directory =
     | None -> directory
   in
   let project =
-    {
-      Worktree.id = project_id;
-      worktree = checkout;
-      start_command = None;
-    }
+    Cli_wire.worktree_project
+      ~db:(Option.map Store_wiring.db ctx.wired)
+      ~id:project_id ~worktree:checkout
   in
   let wiring =
     Worktree_wire.make ~data_dir:paths.data
@@ -1878,6 +2065,31 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
     | None -> (None, None, None)
   in
   let transport (request : Tui_live.request) emit _ask =
+    (* /goal server command: execute against the goal plugin, then
+       the kickoff/continuation synthetic drives the turn. *)
+    let prompt = String.trim request.prompt in
+    let goal_text =
+      if prompt = "/goal" then Some ""
+      else if
+        String.length prompt > 6 && String.sub prompt 0 6 = "/goal "
+      then Some (String.sub prompt 6 (String.length prompt - 6))
+      else None
+    in
+    (match (goal_text, goal_of ctx) with
+     | Some text, Some goal -> (
+         match
+           Goal_wire.execute goal ~session_id:session.Session.id
+             {
+               Goal_wire.text;
+               files = [];
+               agents = [];
+               skills = [];
+               delivery = Session_runner.Steer;
+             }
+         with
+         | Ok () -> ()
+         | Error message -> Session.add_system session message)
+     | _ -> ());
     stream_turn ctx ~session ~agent_id:request.agent ~model:request.model
       ~emit
   in
@@ -1909,7 +2121,28 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
            ~usage_lines:(Tui_data.usage_lines_of_env env)
            ~settings_stored:(Tui_data.settings_stored_of_env env)
            ())
-      ~hooks:(Tui_wiring.hooks_of_env env)
+      ~hooks:
+        {
+          (Tui_wiring.hooks_of_env env) with
+          on_command =
+            (fun name ->
+              if name = "goal" then
+                match goal_of ctx with
+                | Some goal ->
+                    ignore
+                      (Goal_wire.execute goal
+                         ~session_id:session.Session.id
+                         {
+                           Goal_wire.text = "";
+                           files = [];
+                           agents = [];
+                           skills = [];
+                           delivery = Session_runner.Steer;
+                         });
+                    true
+                | None -> true
+              else true);
+        }
       ~transport session
   in
   persist_session ctx session;
@@ -2026,22 +2259,24 @@ let auth_integrations ctx : Auth_login.integration list =
           (Credential.all ctx.credentials))
     |> List.filter (fun id -> not (List.mem id known))
   in
-  builtin
-  @ List.map
-      (fun id ->
-        {
-          Auth_login.id;
-          name = name_of id;
-          metadata_source = None;
-          methods =
-            [
-              Auth_login.Key_method { label = None; form = None };
-              Auth_login.Env_method
-                { names = provider_env_names ctx id };
-            ];
-          connections = auth_connections ctx id;
-        })
-      extra_ids
+  Cli_wire.auth_integrations ~entries:ctx.config_entries
+    ~credentials:ctx.credentials
+    (builtin
+    @ List.map
+        (fun id ->
+          {
+            Auth_login.id;
+            name = name_of id;
+            metadata_source = None;
+            methods =
+              [
+                Auth_login.Key_method { label = None; form = None };
+                Auth_login.Env_method
+                  { names = provider_env_names ctx id };
+              ];
+            connections = auth_connections ctx id;
+          })
+        extra_ids)
 
 let auth_credential_create ctx ?label ?activate ~integration_id value =
   match ctx.wired with
@@ -2339,6 +2574,84 @@ let oauth_executor ctx = Oauth_exec.create (oauth_env ctx)
 
 let () = oauth_env_hook := Some oauth_env
 
+(* Identity token service over the same transport/clock; renewed
+   credentials persist under the identity integration. *)
+let build_identity_service ctx =
+  Cli_wire.identity_service ~env:(oauth_env ctx)
+    ~entries:ctx.config_entries ~credentials:ctx.credentials
+    ~save:(fun ~integration_id value ->
+      ignore (auth_credential_create ctx ~integration_id value))
+
+let () = identity_service_hook := Some build_identity_service
+
+(* Identity sign-in attempt (identity/oidc.ts authorize): loopback
+   callback or pasted redirect, settled credential stored under
+   the identity integration. *)
+let identity_attempt :
+    (string * string * Oauth_exec.authorization) option ref =
+  ref None
+
+let identity_oauth_connect ctx ~integration_id:_ ~method_id =
+  let prefix = "identity:" in
+  if
+    String.length method_id <= String.length prefix
+    || String.sub method_id 0 (String.length prefix) <> prefix
+  then None
+  else
+    let identity_id =
+      String.sub method_id (String.length prefix)
+        (String.length method_id - String.length prefix)
+    in
+    let entries = Cli_wire.entries_configs ctx.config_entries in
+    match List.assoc_opt identity_id (Identity_wire.configured entries) with
+    | Some (Identity.Oidc identity) -> (
+        match
+          Identity.authorize (oauth_env ctx) ~id:identity_id ~identity
+        with
+        | Error message -> Some (Error message)
+        | Ok authorization ->
+            let attempt_id =
+              "con_" ^ Message.Identifier.ascending ()
+            in
+            identity_attempt :=
+              Some (attempt_id, identity_id, authorization);
+            let now = int_of_float (Unix.gettimeofday () *. 1000.) in
+            Some
+              (Ok
+                 {
+                   Auth_login.attempt_id;
+                   url = authorization.url;
+                   instructions = authorization.instructions;
+                   mode = "auto";
+                   paste = authorization.paste;
+                   notice = authorization.notice;
+                   created_ms = now;
+                   expires_ms =
+                     Option.value authorization.expires_at
+                       ~default:(now + 10 * 60 * 1000);
+                 }))
+    | _ -> None
+
+let identity_oauth_status ctx ~attempt_id =
+  match !identity_attempt with
+  | Some (id, identity_id, authorization) when id = attempt_id -> (
+      match authorization.poll () with
+      | None -> Some (Ok Auth_login.Pending)
+      | Some (Oauth_exec.Failed message) ->
+          identity_attempt := None;
+          Some (Ok (Auth_login.Failed message))
+      | Some (Oauth_exec.Settled (label, value)) ->
+          identity_attempt := None;
+          Some
+            (match
+               auth_credential_create ctx ?label
+                 ~integration_id:(Identity.integration_id identity_id)
+                 value
+             with
+             | Ok () -> Ok Auth_login.Complete
+             | Error message -> Ok (Auth_login.Failed message)))
+  | _ -> None
+
 let auth_client ctx : Auth_login.client =
   let device = ref None in
   let executor = oauth_executor ctx in
@@ -2441,11 +2754,17 @@ let auth_client ctx : Auth_login.client =
                              })
                   | _ -> Error "Device authorization failed"))
         else
-          executor.Oauth_exec.oauth_connect ~integration_id ~method_id
-            ~answer ~label);
+          match identity_oauth_connect ctx ~integration_id ~method_id with
+          | Some result -> result
+          | None ->
+              executor.Oauth_exec.oauth_connect ~integration_id ~method_id
+                ~answer ~label);
     oauth_status =
       (fun ~integration_id ~attempt_id ->
-        match !device with
+        match identity_oauth_status ctx ~attempt_id with
+        | Some result -> result
+        | None -> (
+            match !device with
         | None -> executor.Oauth_exec.oauth_status ~integration_id ~attempt_id
         | Some (server, device_code, interval) -> (
             Unix.sleepf (float_of_int !interval /. 1000.);
@@ -2505,11 +2824,25 @@ let auth_client ctx : Auth_login.client =
                          with
                          | Ok () -> Ok Auth_login.Complete
                          | Error message -> Ok (Auth_login.Failed message))
-                    | _ -> Ok Auth_login.Pending))));
-    oauth_complete = executor.Oauth_exec.oauth_complete;
+                    | _ -> Ok Auth_login.Pending)))));
+    oauth_complete =
+      (fun ~integration_id ~attempt_id ~code ->
+        match !identity_attempt with
+        | Some (id, _, authorization) when id = attempt_id -> (
+            match authorization.submit with
+            | Some submit -> submit code
+            | None -> Error "This sign-in does not accept a pasted code")
+        | _ ->
+            executor.Oauth_exec.oauth_complete ~integration_id ~attempt_id
+              ~code);
     oauth_cancel =
       (fun ~integration_id ~attempt_id ->
         device := None;
+        (match !identity_attempt with
+         | Some (id, _, authorization) when id = attempt_id ->
+             authorization.cancel ();
+             identity_attempt := None
+         | _ -> ());
         executor.Oauth_exec.oauth_cancel ~integration_id ~attempt_id);
     command_connect = executor.Oauth_exec.command_connect;
     command_status = executor.Oauth_exec.command_status;
@@ -3754,6 +4087,7 @@ let serve_with_events paths options server_ctx =
           let producer =
             Server_events.of_context server_ctx (Server_sse.create_bus ())
           in
+          goal_event_producer := Some producer;
           let last_check = ref (Unix.gettimeofday ()) in
           let replaced = ref false in
           let should_stop () =
@@ -3798,8 +4132,16 @@ let seed_server_lists ctx paths directory =
   in
   let mcp_registry =
     Mcp_wiring.of_config ~directory ~version
-      ~credentials:ctx.credentials ctx.config
+      ~credentials:ctx.credentials
+      ?identity_service:(identity_service_of ctx)
+      ~identities:
+        (Identity_wire.configured
+           (Cli_wire.entries_configs ctx.config_entries))
+      ctx.config
   in
+  (* Location load connects MCP servers; failures are statuses,
+     prompts then feed command.list. *)
+  ignore (Mcp_wiring.connect_all mcp_registry);
   let mcp_statuses =
     List.map
       (fun (server : Mcp_wiring.server_state) ->
@@ -3845,7 +4187,8 @@ let seed_server_lists ctx paths directory =
         (Plugin.discover_in paths.config
         @ Plugin.discover_in (Filename.concat directory ".opencode"))
   in
-  Server_seed.seed Server_gap.default_state
+  Server_seed.seed_with_mcp_prompts
+    ~plugin_commands:ctx.plugin_commands Server_gap.default_state
     {
       Server_seed.config = ctx.config;
       entries = ctx.config_entries;
@@ -3863,7 +4206,10 @@ let seed_server_lists ctx paths directory =
       forms = [];
       shells = [];
       ptys = [];
-    };
+    }
+    (Mcp_wiring.prompts mcp_registry);
+  Server_gap.set_migration_status Server_gap.default_state (fun () ->
+      Cli_wire.v1_status_json ~db_path:paths.db);
   Server_gap.configure ~directory ()
 
 let serve_command args =
@@ -3918,6 +4264,11 @@ let serve_command args =
                  let ctx = load_context () in
                  let paths = Global_paths.current () in
                  let directory = Sys.getcwd () in
+                 (* V1Migration.layer fork + goal plugin load
+                    (startup sweep) beside the server. *)
+                 Cli_wire.start_v1_migration ~db_path:paths.db
+                   ~data_dir:paths.data;
+                 ignore (goal_of ctx);
                  seed_server_lists ctx paths directory;
                  let worktree, _project =
                    worktree_wiring ctx ~directory
@@ -4057,7 +4408,12 @@ let clack_log symbol message = Printf.printf "%s  %s\n%!" symbol message
 
 let mcp_registry ctx =
   Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
-    ~credentials:ctx.credentials ctx.config
+    ~credentials:ctx.credentials
+    ?identity_service:(identity_service_of ctx)
+    ~identities:
+      (Identity_wire.configured
+         (Cli_wire.entries_configs ctx.config_entries))
+    ctx.config
 
 (* Mcp_wiring mutates the in-memory credential store; write the
    difference through to sqlite so logout/re-auth persist. *)
@@ -4105,8 +4461,32 @@ let fetch_json url =
    metadata, RFC 8414/OpenID authorization-server metadata, static /
    CIMD / dynamic client registration, browser open, loopback
    callback listener, token exchange. *)
-let mcp_authorize (plan : Mcp_wiring.auth_plan) =
+let mcp_authorize ctx (plan : Mcp_wiring.auth_plan) =
   match plan.server.config with
+  | Mcp.Remote { identity = Some identity_id; _ } -> (
+      let entries = Cli_wire.entries_configs ctx.config_entries in
+      match
+        List.assoc_opt identity_id (Identity_wire.configured entries)
+      with
+      | Some (Identity.Oidc identity) -> (
+          match
+            Identity.authorize (oauth_env ctx) ~id:identity_id ~identity
+          with
+          | Error message -> Error message
+          | Ok authorization ->
+              Printf.printf "Sign in: %s\n%!" authorization.url;
+              let rec poll () =
+                match authorization.poll () with
+                | Some (Oauth_exec.Settled (_, value)) -> Ok value
+                | Some (Oauth_exec.Failed message) -> Error message
+                | None ->
+                    Unix.sleepf 0.5;
+                    poll ()
+              in
+              poll ())
+      | _ -> Error (Mcp_remote.auth_not_oauth_capable plan.server.name))
+  | _ -> (
+      match plan.server.config with
   | Mcp.Local _ -> Error (Mcp_remote.auth_not_oauth_capable plan.server.name)
   | Mcp.Remote remote ->
       let oauth =
@@ -4356,7 +4736,7 @@ let mcp_authorize (plan : Mcp_wiring.auth_plan) =
       (match !listener with
       | Some sock -> ( try Unix.close sock with _ -> ())
       | None -> ());
-      Result.map (fun (r : Mcp_remote.authorize_result) -> r.credential) result
+      Result.map (fun (r : Mcp_remote.authorize_result) -> r.credential) result)
 
 let pick_mcp_server choices =
   List.iteri
@@ -4441,7 +4821,7 @@ let mcp_auth_command args =
             | Ok true -> (
                 match
                   Mcp_wiring.complete_auth registry plan
-                    ~authorize:mcp_authorize
+                    ~authorize:(mcp_authorize ctx)
                 with
                 | Ok _ ->
                     clack_outro "Done";

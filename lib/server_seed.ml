@@ -284,7 +284,7 @@ let evaluate_template ~run_shell template input =
    plugin/command.ts, then config documents and markdown
    directories in entry order (config/plugin/command.ts).
    Editor.add replaces by name, keeping first insertion order. *)
-let commands_with ~entries ~mcp_prompts (config : Config.t) =
+let commands_with ?(plugin_commands = []) ~entries ~mcp_prompts (config : Config.t) =
   let configured_of info =
     Option.value info.Config.commands ~default:[]
     |> List.map (fun (name, info) ->
@@ -323,7 +323,7 @@ let commands_with ~entries ~mcp_prompts (config : Config.t) =
             acc
         else acc @ [ (name, description) ])
       (builtin_commands @ mcp_commands)
-      configured
+      (configured @ plugin_commands)
   in
   List.map (fun (name, description) -> command_info name description) merged
 
@@ -960,9 +960,10 @@ type input = {
   ptys : Json.t list;
 }
 
-let seed_with_mcp_prompts state input mcp_prompts =
+let seed_with_mcp_prompts ?plugin_commands state input mcp_prompts =
   Server_gap.seed state "command"
-    (commands_with ~entries:input.entries ~mcp_prompts input.config);
+    (commands_with ?plugin_commands ~entries:input.entries ~mcp_prompts
+       input.config);
   Server_gap.seed state "reference"
     (references ~directory:input.directory ~home:input.home
        ~repos:input.repos input.entries);

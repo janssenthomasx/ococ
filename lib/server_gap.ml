@@ -39,6 +39,7 @@ type state = {
   mutable persistent_pty : Pty.Persistent.registry option;
   mutable shell : Shell_registry.registry option;
   tickets : Pty.Ticket.t;
+  mutable migration_status : (unit -> Json.t) option;
 }
 
 let record_event state type_ data =
@@ -117,6 +118,7 @@ let make_state ?(password = None) ?(machines_enabled = false)
     persistent_pty = None;
     shell = None;
     tickets = Pty.Ticket.make ();
+    migration_status = None;
   }
 
 let default_state = make_state ()
@@ -708,6 +710,7 @@ let seed state name items = (collection state name) := items
 
 let set_policies state policies = state.policies <- policies
 let set_flags state flags = state.flags <- flags
+let set_migration_status state status = state.migration_status <- Some status
 
 let item_id item =
   match Json.find "id" item with
@@ -1335,7 +1338,11 @@ let handler state (request : Http_server.request)
   | "debug.location" -> Some (bare (Json.Array []))
   | "experimental.debug.location.evict" -> Some no_content
   | "experimental.migration.v1.status" ->
-      Some (bare (Json.Object [ ("status", Json.String "completed") ]))
+      Some
+        (bare
+           (match state.migration_status with
+            | Some status -> status ()
+            | None -> Json.Object [ ("status", Json.String "completed") ]))
   | "project.list" -> crud state request route params ~wrap:plain
   | "credential.list" -> crud state request route params ~wrap:plain
   | _ -> (

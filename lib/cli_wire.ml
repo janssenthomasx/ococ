@@ -1,0 +1,710 @@
+(* CLI wiring summary: feeds the already-aligned subsystems their
+   real inputs at the CLI surface, mirroring the original's
+   location-service composition (server routes layer merge,
+   model-resolver identity prepare, mcp register/identityProvider,
+   goal plugin ctx, formatter service, plugin transform state,
+   worktree project row, V1Migration.layer fork at server start).
+   No new commands, flags, or wording are invented here. *)
+
+(* ---------- config entries / flags ---------- *)
+
+let entries_configs (entries : Config_load.entry list) : Config.t list =
+  List.filter_map
+    (function
+      | Config_load.Document { info; _ } -> Some info
+      | Config_load.Directory _ -> None)
+    entries
+
+(* experimental flag resolution (Server_seed.resolve_flags is the
+   flag registry port); channel is the build channel. *)
+let flag_enabled ?(channel = "latest") entries key =
+  Server_seed.resolve_flags ~channel entries
+  |> List.assoc_opt key
+  |> Option.map (fun (state : Server_seed.flag_state) -> state.enabled)
+  |> Option.value ~default:false
+
+(* ---------- identity service (core/src/identity.ts) ---------- *)
+
+(* Latest saved credential value for an integration (credentials.list
+   order, last wins), the shape Identity.create_service reads. *)
+let latest_credential_value credentials integration_id =
+  match Credential.list credentials integration_id with
+  | [] -> None
+  | rows -> Some (List.nth rows (List.length rows - 1)).Credential.value
+
+(* Identity token service fed from config entries; [save] persists a
+   renewed/invalidated credential under its integration id. *)
+let identity_service ~env ~entries ~credentials ~save =
+  Identity_wire.service env ~entries:(entries_configs entries)
+    ~credentials:(latest_credential_value credentials)
+    ~save
+
+(* /connect registration: identity sign-ins onto the integration
+   list (config/plugin/identity.ts + integration offered). *)
+let connect_integrations ~entries ~credentials integrations =
+  Identity_wire.register_connect ~entries:(entries_configs entries)
+    ~required:(flag_enabled entries "identity_status")
+    ~credentials:(latest_credential_value credentials)
+    integrations
+
+let auth_integrations ~entries ~credentials integrations =
+  connect_integrations ~entries ~credentials
+    (List.map Connect.of_auth_login integrations)
+  |> List.map Connect.to_auth_login
+
+(* MCP identity auth provider (mcp/oauth.ts identityProvider). *)
+let mcp_identity_provider = Mcp_wiring.identity_provider
+
+(* ---------- formatter feed (formatter.ts service) ---------- *)
+
+let formatter_of_config ~directory config =
+  Formatter.of_config ~directory config
+
+(* Session runner with the location formatter fed in, so
+   edit/write/patch format after writing (FileWrite.commit). *)
+let session_runner ~store ~agents ~cwd ~provider ?title_provider ?sleep_ms
+    ?on_event ?ask ?formatter () =
+  Session_runner.create ~store ~agents ~cwd ~provider ?title_provider
+    ?sleep_ms ?on_event ?ask ?formatter ()
+
+let multistep_runner ~surface ~store ~agents ~cwd ~provider ?title_provider
+    ?sleep_ms ?on_event ?compaction ?formatter ~permission_mode () =
+  Runner_multistep.create ~surface ~store ~agents ~cwd ~provider
+    ?title_provider ?sleep_ms ?on_event ?compaction ?formatter
+    ~permission_mode ()
+
+(* ---------- goal plugin real ops (plugin/goal.ts ctx) ---------- *)
+
+(* Plugin storage namespace (plugin/host.ts storage): kv keys are
+   plugin:<hex of plugin id, 4 digits per char>:<key>. *)
+let plugin_storage_namespace plugin_id =
+  let buffer = Buffer.create 64 in
+  Buffer.add_string buffer "plugin:";
+  String.iter
+    (fun c -> Printf.bprintf buffer "%04x" (Char.code c))
+    plugin_id;
+  Buffer.add_char buffer ':';
+  Buffer.contents buffer
+
+let goal_plugin_id = "opencode.goal"
+
+(* Goal storage over the kv table when a database is wired, an
+   in-memory table otherwise (the original always has the kv
+   service; the fallback keeps --standalone in-memory runs working
+   for the process lifetime). *)
+let goal_storage ~db () : Goal_wire.storage =
+  let namespace = plugin_storage_namespace goal_plugin_id in
+  match db with
+  | None ->
+      let table = Hashtbl.create 8 in
+      {
+        Goal_wire.get = (fun key -> Hashtbl.find_opt table key);
+        set = (fun key value -> Hashtbl.replace table key value);
+        remove = (fun key -> Hashtbl.remove table key);
+        scan =
+          (fun prefix ->
+            Hashtbl.fold
+              (fun key value acc ->
+                if
+                  String.length key >= String.length prefix
+                  && String.sub key 0 (String.length prefix) = prefix
+                then (key, value) :: acc
+                else acc)
+              table []
+            |> List.sort (fun (a, _) (b, _) -> String.compare a b));
+      }
+  | Some db ->
+      let ensure () =
+        ignore
+          (Sqlite_store.exec db
+             "CREATE TABLE IF NOT EXISTS `kv` (`key` text PRIMARY KEY, \
+              `value` text NOT NULL, `time_created` integer NOT NULL, \
+              `time_updated` integer NOT NULL);")
+      in
+      ensure ();
+      let now () = int_of_float (Unix.gettimeofday () *. 1000.) in
+      {
+        Goal_wire.get =
+          (fun key ->
+            match
+              Sqlite_store.query_one db [ "value" ]
+                ("FROM kv WHERE key = "
+                ^ Sqlite_store.sql_text (namespace ^ key))
+            with
+            | Ok (Some [ Some text ]) -> (
+                match Json.parse text with Ok value -> Some value | _ -> None)
+            | _ -> None);
+        set =
+          (fun key value ->
+            let at = now () in
+            ignore
+              (Sqlite_store.exec db
+                 (Printf.sprintf
+                    "INSERT INTO kv (key, value, time_created, \
+                     time_updated) VALUES (%s, %s, %d, %d) ON CONFLICT(key) \
+                     DO UPDATE SET value = excluded.value, time_updated = \
+                     excluded.time_updated;"
+                    (Sqlite_store.sql_text (namespace ^ key))
+                    (Sqlite_store.sql_text (Json.to_string value))
+                    at at)));
+        remove =
+          (fun key ->
+            ignore
+              (Sqlite_store.exec db
+                 ("DELETE FROM kv WHERE key = "
+                 ^ Sqlite_store.sql_text (namespace ^ key)
+                 ^ ";")));
+        scan =
+          (fun prefix ->
+            match
+              Sqlite_store.query db [ "key"; "value" ]
+                ("FROM kv WHERE key >= "
+                ^ Sqlite_store.sql_text (namespace ^ prefix)
+                ^ " AND key < "
+                ^ Sqlite_store.sql_text (namespace ^ prefix ^ "\xff")
+                ^ " ORDER BY key")
+            with
+            | Ok rows ->
+                List.filter_map
+                  (function
+                    | [ Some key; Some text ] -> (
+                        match Json.parse text with
+                        | Ok value ->
+                            Some
+                              ( String.sub key (String.length namespace)
+                                  (String.length key
+                                  - String.length namespace),
+                                value )
+                        | Error _ -> None)
+                    | _ -> None)
+                  rows
+            | Error _ -> []);
+      }
+
+(* Watchdog timers (FiberMap in the original): deadlines checked on
+   SIGALRM; arming replaces any previous timer for the session. *)
+type timers = {
+  mutable entries : (string * float * (unit -> unit)) list;
+}
+
+let timers = { entries = [] }
+let timers_installed = ref false
+
+let fire_due_timers () =
+  let now = Unix.gettimeofday () in
+  let due, pending =
+    List.partition (fun (_, deadline, _) -> deadline <= now) timers.entries
+  in
+  timers.entries <- pending;
+  List.iter (fun (_, _, callback) -> try callback () with _ -> ()) due
+
+let schedule_alarm () =
+  match timers.entries with
+  | [] -> ignore (Unix.alarm 0)
+  | entries ->
+      let earliest =
+        List.fold_left
+          (fun acc (_, deadline, _) -> min acc deadline)
+          infinity entries
+      in
+      let delay = max 1 (int_of_float (ceil (earliest -. Unix.gettimeofday ()))) in
+      ignore (Unix.alarm delay)
+
+let install_timers () =
+  if not !timers_installed then begin
+    timers_installed := true;
+    Sys.set_signal Sys.sigalrm
+      (Sys.Signal_handle
+         (fun _ ->
+           fire_due_timers ();
+           schedule_alarm ()))
+  end
+
+let arm_timer ~session_id ~delay_ms callback =
+  install_timers ();
+  timers.entries <-
+    (session_id, Unix.gettimeofday () +. (float_of_int delay_ms /. 1000.), callback)
+    :: List.filter (fun (id, _, _) -> id <> session_id) timers.entries;
+  schedule_alarm ()
+
+let disarm_timer ~session_id =
+  timers.entries <-
+    List.filter (fun (id, _, _) -> id <> session_id) timers.entries;
+  if !timers_installed then schedule_alarm ()
+
+let has_timer ~session_id =
+  List.exists (fun (id, _, _) -> id = session_id) timers.entries
+
+(* Process boot id (goal.ts boot(): one random UUID per process). *)
+let boot_id =
+  lazy
+    (let random = Random.State.make_self_init () in
+     let hex n =
+       String.init n (fun _ -> "0123456789abcdef".[Random.State.int random 16])
+     in
+     Printf.sprintf "%s-%s-4%s-%s-%s" (hex 8) (hex 4) (hex 3)
+       (let variant = hex 4 in
+        String.make 1 "89ab".[Random.State.int random 4]
+        ^ String.sub variant 1 3)
+       (hex 12))
+
+(* Real goal ops over the session store. [generate] is the judge
+   model call, [emit_changed] publishes rpc changed, [persist]
+   writes a session through after synthetic/prompt/title changes,
+   [compact] admits compaction for the session. *)
+let goal_ops ~store ~db ~generate ~emit_changed ~persist ~compact :
+    Goal_wire.ops =
+  let append session_id message =
+    match Session_store.get store session_id with
+    | Some session ->
+        ignore (Session.add_message session message);
+        persist session
+    | None -> ()
+  in
+  {
+    Goal_wire.storage = goal_storage ~db ();
+    emit_changed;
+    synthetic =
+      (fun ~session_id ~text ~description ~metadata ~delivery:_ ->
+        append session_id
+          (Message.synthetic ~metadata ?description text));
+    prompt =
+      (fun ~session_id ~input ~text ~metadata ->
+        let convert items =
+          match items with
+          | [] -> None
+          | items ->
+              Some
+                (List.map Runner_provider.message_json_of_json items)
+        in
+        append session_id
+          (Message.user ~metadata ?files:(convert input.Goal_wire.files)
+             ?agents:(convert input.agents) ?skills:(convert input.skills)
+             text));
+    generate;
+    compact;
+    get_session = (fun session_id -> Session_store.get store session_id);
+    update_title =
+      (fun ~session_id ~title ->
+        match Session_store.get store session_id with
+        | Some session ->
+            session.Session.title <- Some title;
+            Session.touch session;
+            persist session
+        | None -> ());
+    history =
+      (fun ~session_id ->
+        match Session_store.get store session_id with
+        | Some session -> List.rev (Session.history session)
+        | None -> []);
+    now_ms = (fun () -> Unix.gettimeofday () *. 1000.);
+    new_id = (fun () -> Message.create_id ());
+    boot = Lazy.force boot_id;
+    arm_timer;
+    disarm_timer;
+    has_timer;
+    log_warning = (fun message -> prerr_endline message);
+  }
+
+let goal_create ~store ~db ~generate ~emit_changed ~persist ~compact =
+  let goal =
+    Goal_wire.create
+      (goal_ops ~store ~db ~generate ~emit_changed ~persist ~compact)
+  in
+  Goal_wire.sweep goal;
+  goal
+
+(* ---------- plugin transform snapshot merge ---------- *)
+
+(* Seed state for Plugin_js.load: the real agent registry, catalog
+   providers/models and command list, in the host state shape, so
+   transform callbacks edit the live registries (core/state.ts
+   replay over the seeded state). *)
+let agent_seed_json (agent : Agent.info) =
+  Json.Object
+    ([
+       ("id", Json.String agent.id);
+       ("name", Json.String agent.name);
+       ("mode", Json.String (Agent.mode_to_string agent.mode));
+       ("hidden", Json.Bool agent.hidden);
+     ]
+    @ (match agent.description with
+       | Some description -> [ ("description", Json.String description) ]
+       | None -> [])
+    @ (match agent.system with
+       | Some system -> [ ("system", Json.String system) ]
+       | None -> [])
+    @
+    match agent.model with
+    | Some ref ->
+        [
+          ( "model",
+            Json.Object
+              ([
+                 ("id", Json.String ref.Model_ref.model_id);
+                 ("providerID", Json.String ref.provider_id);
+               ]
+              @
+              match ref.variant with
+              | Some variant -> [ ("variant", Json.String variant) ]
+              | None -> []) );
+        ]
+    | None -> [])
+
+let plugin_seed_state ~agents ~catalog ~commands =
+  let agent_map =
+    Json.Object
+      (List.map
+         (fun (agent : Agent.info) -> (agent.id, agent_seed_json agent))
+         agents.Agent.agents)
+  in
+  let provider_map =
+    Json.Object
+      (List.map
+         (fun (snapshot : Models_catalog.snapshot) ->
+           ( snapshot.provider.id,
+             Json.Object
+               [
+                 ("provider", Models_catalog.provider_to_json snapshot.provider);
+                 ( "models",
+                   Json.Object
+                     (List.map
+                        (fun (model : Models_catalog.model_info) ->
+                          (model.id, Models_catalog.model_to_json model))
+                        snapshot.models) );
+               ] ))
+         catalog)
+  in
+  let model_map =
+    Json.Object
+      (List.map
+         (fun (snapshot : Models_catalog.snapshot) ->
+           ( snapshot.provider.id,
+             Json.Object
+               (List.map
+                  (fun (model : Models_catalog.model_info) ->
+                    (model.id, Models_catalog.model_to_json model))
+                  snapshot.models) ))
+         catalog)
+  in
+  Json.Object
+    [
+      ( "agent",
+        Json.Object
+          (("agents", agent_map)
+          ::
+          (match agents.default with
+           | Some default -> [ ("default", Json.String default) ]
+           | None -> [])) );
+      ( "command",
+        Json.Object
+          (List.map
+             (fun (name, description) ->
+               ( name,
+                 Json.Object
+                   (("name", Json.String name)
+                   ::
+                   (match description with
+                    | Some description ->
+                        [ ("description", Json.String description) ]
+                    | None -> [])) ))
+             commands) );
+      ("provider", provider_map);
+      ("model", Json.Object [ ("models", model_map) ]);
+    ]
+
+let string_field name value =
+  Option.bind (Json.find name value) Json.as_string
+
+let bool_field name value =
+  match Json.find name value with Some (Json.Bool flag) -> Some flag | _ -> None
+
+(* Merge one plugin's transform snapshot back into the registries.
+   Agents: fields the snapshot carries overlay the existing info
+   (new ids start from Agent.default_info); a snapshot agent list
+   is the full seeded list, so ids missing from it were removed.
+   Providers/models: snapshot records replace by id, missing
+   providers/models were removed. Commands replace by name.
+   Returns (agents, catalog, commands, default_model). *)
+let merge_transforms ~agents ~catalog ~commands transforms =
+  let agents =
+    match Json.find "agent" transforms with
+    | None -> agents
+    | Some agent_state -> (
+        match Json.find "agents" agent_state with
+        | Some (Json.Array entries) ->
+            let merged =
+              List.filter_map
+                (fun entry ->
+                  match string_field "id" entry with
+                  | None -> None
+                  | Some id ->
+                      let base =
+                        match Agent.get agents id with
+                        | Some existing -> existing
+                        | None -> Agent.default_info id
+                      in
+                      let model =
+                        match Json.find "model" entry with
+                        | Some model_json -> (
+                            match
+                              ( string_field "providerID" model_json,
+                                string_field "id" model_json )
+                            with
+                            | Some provider_id, Some model_id ->
+                                Some
+                                  {
+                                    Model_ref.provider_id;
+                                    model_id;
+                                    variant =
+                                      string_field "variant" model_json;
+                                  }
+                            | _ -> base.model)
+                        | None -> base.model
+                      in
+                      Some
+                        {
+                          base with
+                          Agent.name =
+                            Option.value (string_field "name" entry)
+                              ~default:base.name;
+                          description =
+                            (match string_field "description" entry with
+                             | Some _ as value -> value
+                             | None -> base.description);
+                          system =
+                            (match string_field "system" entry with
+                             | Some _ as value -> value
+                             | None -> base.system);
+                          mode =
+                            (match string_field "mode" entry with
+                             | Some "subagent" -> Agent.Subagent
+                             | Some "primary" -> Agent.Primary
+                             | Some "all" -> Agent.All
+                             | _ -> base.mode);
+                          hidden =
+                            Option.value (bool_field "hidden" entry)
+                              ~default:base.hidden;
+                          model;
+                        })
+                entries
+            in
+            {
+              Agent.agents = merged;
+              default =
+                (match string_field "default" agent_state with
+                 | Some _ as value -> value
+                 | None -> agents.default);
+            }
+        | _ -> agents)
+  in
+  let catalog =
+    match Json.find "provider" transforms with
+    | Some (Json.Array records) when records <> [] ->
+        List.filter_map
+          (fun record ->
+            match Json.find "provider" record with
+            | Some provider_json -> (
+                match Models_catalog.provider_of_json provider_json with
+                | Some provider ->
+                    let existing =
+                      List.find_opt
+                        (fun (snapshot : Models_catalog.snapshot) ->
+                          snapshot.provider.id = provider.id)
+                        catalog
+                    in
+                    let models =
+                      match Json.find "models" record with
+                      | Some (Json.Array entries) ->
+                          List.filter_map Models_catalog.model_of_json entries
+                      | _ ->
+                          Option.value
+                            (Option.map
+                               (fun (snapshot : Models_catalog.snapshot) ->
+                                 snapshot.models)
+                               existing)
+                            ~default:[]
+                    in
+                    Some
+                      {
+                        Models_catalog.provider;
+                        models;
+                        environment =
+                          Option.value
+                            (Option.map
+                               (fun (snapshot : Models_catalog.snapshot) ->
+                                 snapshot.environment)
+                               existing)
+                            ~default:[];
+                      }
+                | None -> None)
+            | None -> None)
+          records
+    | _ -> catalog
+  in
+  let catalog, default_model =
+    match Json.find "model" transforms with
+    | None -> (catalog, None)
+    | Some model_state ->
+        let catalog =
+          match Json.find "models" model_state with
+          | Some (Json.Object by_provider) ->
+              List.map
+                (fun (snapshot : Models_catalog.snapshot) ->
+                  match List.assoc_opt snapshot.provider.id by_provider with
+                  | Some (Json.Array entries) ->
+                      {
+                        snapshot with
+                        Models_catalog.models =
+                          List.filter_map Models_catalog.model_of_json entries;
+                      }
+                  | _ -> snapshot)
+                catalog
+          | _ -> catalog
+        in
+        let default_model =
+          match Json.find "defaultModel" model_state with
+          | Some value -> (
+              match
+                (string_field "providerID" value, string_field "modelID" value)
+              with
+              | Some provider_id, Some model_id ->
+                  Some { Model_ref.provider_id; model_id; variant = None }
+              | _ -> None)
+          | None -> None
+        in
+        (catalog, default_model)
+  in
+  let commands =
+    match Json.find "command" transforms with
+    | Some (Json.Array entries) ->
+        List.fold_left
+          (fun acc entry ->
+            match string_field "name" entry with
+            | None -> acc
+            | Some name ->
+                (name, string_field "description" entry)
+                :: List.remove_assoc name acc)
+          commands entries
+        |> List.rev
+    | _ -> commands
+  in
+  (agents, catalog, commands, default_model)
+
+(* Load configured/discovered plugins with the seeded state and
+   merge each transform snapshot back in plan order. No plugins
+   planned = no host spawned, registries unchanged. *)
+let load_plugins ~config_directories ~config_directory ~entries ~agents
+    ~catalog ~commands =
+  let plan =
+    Plugin_wiring.plan ~config_directories ~config_directory entries
+  in
+  if plan.items = [] then (agents, catalog, commands, None, None)
+  else
+    let state = plugin_seed_state ~agents ~catalog ~commands in
+    let wiring = Plugin_wiring.load ~state plan in
+    let agents, catalog, commands, default_model =
+      List.fold_left
+        (fun (agents, catalog, commands, default_model)
+             (plugin : Plugin_wiring.loaded_plugin) ->
+          match plugin.loaded with
+          | None -> (agents, catalog, commands, default_model)
+          | Some loaded ->
+              let agents, catalog, commands, plugin_default =
+                merge_transforms ~agents ~catalog ~commands loaded.transforms
+              in
+              ( agents,
+                catalog,
+                commands,
+                match plugin_default with
+                | Some _ as value -> value
+                | None -> default_model ))
+        (agents, catalog, commands, None) wiring.plugins
+    in
+    (agents, catalog, commands, default_model, Some wiring)
+
+(* ---------- worktree start command (project row commands.start) ---------- *)
+
+let worktree_project ~db ~id ~worktree : Worktree.project =
+  let start_command =
+    match db with
+    | None -> None
+    | Some db -> (
+        match
+          Sqlite_store.query_one db [ "commands" ]
+            ("FROM project WHERE id = " ^ Sqlite_store.sql_text id)
+        with
+        | Ok (Some [ Some text ]) -> (
+            match Json.parse text with
+            | Ok value -> string_field "start" value
+            | Error _ -> None)
+        | _ -> None)
+  in
+  { Worktree.id; worktree; start_command }
+
+(* ---------- v1 migration startup (V1Migration.layer) ---------- *)
+
+let resolve_directory directory : V1_migration.resolved_directory option =
+  if not (Sys.file_exists directory && Sys.is_directory directory) then None
+  else
+    let canonical, vcs =
+      match Worktree.git_discover directory with
+      | Some (top, _) -> (top, Some "git")
+      | None -> (directory, None)
+    in
+    Some
+      {
+        V1_migration.project_id = Project_id.resolve directory;
+        project_canonical = canonical;
+        project_vcs = vcs;
+        path = directory;
+      }
+
+let v1_options ~data_dir =
+  {
+    (V1_migration.default_options ~data_dir) with
+    V1_migration.resolve_directory;
+    on_warning =
+      (fun message -> prerr_endline ("V1 migration warning: " ^ message));
+  }
+
+(* Synchronous run (tests, and the forked child below). *)
+let run_v1_migration ~db_path ~data_dir =
+  if db_path = ":memory:" then Ok V1_migration.Completed
+  else
+    match Sqlite_store.open_store ~schema:false db_path with
+    | Error _ as error -> error
+    | Ok db ->
+        let result = V1_migration.run_layer db (v1_options ~data_dir) in
+        Sqlite_store.close db;
+        result
+
+(* Server-start fork (Layer.effectDiscard + forkScoped): migration
+   runs beside the server; failure is logged, never fatal. *)
+let start_v1_migration ~db_path ~data_dir =
+  if db_path <> ":memory:" && Sys.file_exists db_path then
+    match Unix.fork () with
+    | 0 ->
+        (try ignore (run_v1_migration ~db_path ~data_dir) with _ -> ());
+        Unix._exit 0
+    | _pid -> Sys.set_signal Sys.sigchld Sys.Signal_ignore
+    | exception Unix.Unix_error _ -> ()
+
+(* experimental.migration.v1.status over the real database. *)
+let v1_status_json ~db_path =
+  if db_path = ":memory:" || not (Sys.file_exists db_path) then
+    V1_migration.status_to_json V1_migration.Completed
+  else
+    match Sqlite_store.open_store ~schema:false db_path with
+    | Error error ->
+        V1_migration.status_to_json
+          (V1_migration.Error (Sqlite_store.error_to_string error))
+    | Ok db ->
+        let status =
+          match V1_migration.status db with
+          | Ok status -> status
+          | Error error ->
+              V1_migration.Error (Sqlite_store.error_to_string error)
+        in
+        Sqlite_store.close db;
+        V1_migration.status_to_json status

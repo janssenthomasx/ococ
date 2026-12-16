@@ -78,6 +78,7 @@ type t = {
 }
 
 let path store = store.path
+let db store = store.db
 let is_memory store = store.path = ":memory:"
 let migration_status store = store.status
 let sessions store = store.sessions

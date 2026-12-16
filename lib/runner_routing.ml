@@ -423,10 +423,24 @@ let resolve config (request : Session_runner.request) =
                             "Cannot initialize %s/%s: baseURL is required"
                             model.provider_id model.id))
                   in
+                  (* Identity prepare (model-resolver.ts): filled
+                     headers, and a named identity replaces the
+                     configured key on every route. *)
+                  let identity =
+                    RP.identity_apply config snapshot headers
+                  in
                   let finish ~base_url ~url ~auth ~auth_source ~credential_id
                       ?bedrock_auth ?vertex_auth () =
-                    Ok
-                      {
+                    match identity with
+                    | Error _ as error -> error
+                    | Ok (headers, identity_auth) ->
+                        let auth, auth_source, credential_id =
+                          match identity_auth with
+                          | Some override -> override
+                          | None -> (auth, auth_source, credential_id)
+                        in
+                        Ok
+                          {
                         snapshot;
                         model;
                         variant;
@@ -440,20 +454,27 @@ let resolve config (request : Session_runner.request) =
                         settings;
                         headers;
                         body_overlay;
-                        timeouts = RP.timeouts_of config settings model;
-                        bedrock_auth;
-                        vertex_auth;
-                      }
+                            timeouts = RP.timeouts_of config settings model;
+                            bedrock_auth;
+                            vertex_auth;
+                          }
                   in
                   let with_secret ~env_names ~make_auth ~base_url ~url =
-                    match
-                      resolve_secret config snapshot model settings ~env_names
-                    with
+                    match identity with
+                    | Ok (_, Some _) ->
+                        finish ~base_url ~url
+                          ~auth:Provider_transport.No_auth
+                          ~auth_source:RP.Keyless ~credential_id:None ()
+                    | _ -> (
+                        match
+                          resolve_secret config snapshot model settings
+                            ~env_names
+                        with
                     | Error _ as error -> error
                     | Ok (secret, auth_source, credential_id) ->
-                        finish ~base_url ~url
-                          ~auth:(make_auth secret)
-                          ~auth_source ~credential_id ()
+                            finish ~base_url ~url
+                              ~auth:(make_auth secret)
+                              ~auth_source ~credential_id ())
                   in
                   (match route with
                    | Openai_responses -> (

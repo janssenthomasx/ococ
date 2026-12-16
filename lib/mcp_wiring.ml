@@ -123,17 +123,59 @@ let integration_id ~name ~url =
 let method_id ~name ~url = integration_id ~name ~url
 
 (* A remote server is OAuth-capable unless oauth is disabled or it
-   signs in through an identity (identity sign-in is not wired
-   here, so such servers connect anonymously / by header). *)
+   signs in through an identity (index.ts register: an oidc
+   identity registers its shared sign-in under the server's mcp_
+   integration; a command/unknown identity registers nothing). *)
 let oauth_capable = function
   | Mcp.Remote remote ->
       remote.oauth <> Mcp.Oauth_disabled && remote.identity = None
   | Mcp.Local _ -> false
 
-let server_integration_id name = function
-  | Mcp.Remote remote when oauth_capable (Mcp.Remote remote) ->
-      Some (integration_id ~name ~url:remote.url)
-  | _ -> None
+let server_integration_id ?(identities = []) name = function
+  | Mcp.Remote remote -> (
+      match remote.identity with
+      | Some identity -> (
+          match List.assoc_opt identity identities with
+          | Some (Identity.Oidc _) ->
+              Some (integration_id ~name ~url:remote.url)
+          | _ -> None)
+      | None ->
+          if oauth_capable (Mcp.Remote remote) then
+            Some (integration_id ~name ~url:remote.url)
+          else None)
+  | Mcp.Local _ -> None
+
+(* mcp/oauth.ts identityProvider: token read as the connection
+   goes; a refused token ends in the sign-in-again wording. *)
+let identity_provider (service : Identity.service) ~server ~identity :
+    Mcp_remote.auth_provider =
+  let refused = ref None in
+  {
+    Mcp_remote.token =
+      (fun () ->
+        match service.token identity with
+        | Ok token ->
+            refused := None;
+            Some token
+        | Error error ->
+            refused := Some (Identity.error_message error);
+            None);
+    on_unauthorized =
+      (fun _ ->
+        match !refused with
+        | Some message -> Error message
+        | None ->
+            let name =
+              match service.get identity with
+              | Some info -> Identity.name_of info
+              | None -> identity
+            in
+            Error
+              (Printf.sprintf
+                 "MCP server \"%s\" refused the %s token. Sign in to %s \
+                  again in /connect."
+                 server name name));
+  }
 
 (* ---------- registry ---------- *)
 
@@ -154,6 +196,14 @@ type server_state = {
   mutable credential_id : string option;
 }
 
+(* Where a server's credentials live (index.ts credentialsOf): its
+   identity's integration for an identity server, else its own. *)
+let credentials_integration server =
+  match server.config with
+  | Mcp.Remote { identity = Some identity; _ } ->
+      Some (Identity.integration_id identity)
+  | _ -> server.integration_id
+
 type t = {
   directory : string;
   version : string;
@@ -172,12 +222,15 @@ type t = {
   mutable form_counter : int;
   url_elicitations : (string, string) Hashtbl.t;
   mutable changed_events : (string * string) list;
+  identity_service : Identity.service option;
+  identities : (string * Identity.info) list;
   servers : server_state list;
 }
 
 let create ~directory ?(version = "unknown") ~credentials
     ?(refresh_send = fun _ -> Error "no refresh transport")
-    ?elicitation_ask ?elicitation_reply (config : Mcp.config) =
+    ?elicitation_ask ?elicitation_reply ?identity_service
+    ?(identities = []) (config : Mcp.config) =
   {
     directory;
     version;
@@ -189,13 +242,15 @@ let create ~directory ?(version = "unknown") ~credentials
     form_counter = 0;
     url_elicitations = Hashtbl.create 8;
     changed_events = [];
+    identity_service;
+    identities;
     servers =
       List.map
         (fun (name, server) ->
           {
             name;
             config = server;
-            integration_id = server_integration_id name server;
+            integration_id = server_integration_id ~identities name server;
             status =
               (if Mcp.server_disabled server then Mcp.Disabled else Mcp.Pending);
             title = None;
@@ -209,9 +264,9 @@ let create ~directory ?(version = "unknown") ~credentials
   }
 
 let of_config ~directory ?version ~credentials ?refresh_send ?elicitation_ask
-    ?elicitation_reply config =
+    ?elicitation_reply ?identity_service ?identities config =
   create ~directory ?version ~credentials ?refresh_send ?elicitation_ask
-    ?elicitation_reply (Mcp.of_config config)
+    ?elicitation_reply ?identity_service ?identities (Mcp.of_config config)
 
 let find registry name =
   List.find_opt (fun server -> server.name = name) registry.servers
@@ -243,7 +298,11 @@ let now_ms () = int_of_float (Unix.gettimeofday () *. 1000.)
    refresh signs out (rows removed) and ends in needs_auth, a
    transient failure keeps the credential. *)
 let auth_provider registry server =
-  match server.integration_id with
+  match (server.config, registry.identity_service) with
+  | Mcp.Remote { identity = Some identity; _ }, Some service ->
+      identity_provider service ~server:server.name ~identity
+  | _ -> (
+      match server.integration_id with
   | None -> Mcp_remote.anonymous_provider
   | Some integration_id ->
       let spent = ref None in
@@ -339,7 +398,7 @@ let auth_provider registry server =
                   (Credential.list registry.credentials integration_id);
                 Error "needs_auth"
             | Mcp_remote.Keep_and_fail message -> Error message);
-      }
+      })
 
 let close_connection = function
   | Local_client client -> Mcp.close client
@@ -480,7 +539,7 @@ let connect registry server =
                  ~timeout_ms:(catalog_timeout local.timeout) client))
     | Mcp.Remote remote -> (
         server.credential_id <-
-          (match server.integration_id with
+          (match credentials_integration server with
            | Some integration_id ->
                Option.map
                  (fun entry -> entry.Credential.id)
@@ -756,7 +815,7 @@ let plan_auth ?(interactive = true) registry name =
   match find registry name with
   | None -> Error (Mcp_remote.auth_not_found name)
   | Some server -> (
-      match server.integration_id with
+      match credentials_integration server with
       | None -> Error (Mcp_remote.auth_not_oauth_capable name)
       | Some integration_id ->
           let previous = Credential.list registry.credentials integration_id in
@@ -776,6 +835,8 @@ let plan_auth ?(interactive = true) registry name =
               integration_id;
               method_id =
                 (match server.config with
+                 | Mcp.Remote { identity = Some identity; _ } ->
+                     "identity:" ^ identity
                  | Mcp.Remote remote -> method_id ~name ~url:remote.url
                  | Mcp.Local _ -> integration_id);
               warning;
@@ -836,7 +897,7 @@ let logout registry name =
   match find registry name with
   | None -> Error (Mcp_remote.auth_not_found name)
   | Some server -> (
-      match server.integration_id with
+      match credentials_integration server with
       | None -> Ok (Mcp_remote.logout_no_credentials name)
       | Some integration_id -> (
           match Credential.list registry.credentials integration_id with

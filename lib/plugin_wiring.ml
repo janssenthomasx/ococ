@@ -206,14 +206,19 @@ let source_of (item : plan_item) =
    only when something is loadable). One plugin's failure is its
    own failed state; the rest still load, in plan order. *)
 let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
-    ?registry_seed ?on_registry_event ?registry:given_registry (plan : plan) :
-    t =
+    ?registry_seed ?on_registry_event ?registry:given_registry
+    ?(state = Json.Object []) (plan : plan) : t =
   let registry =
     match given_registry with
     | Some registry -> registry
     | None ->
         Plugin_transform.create_registry ?seed:registry_seed
           ?on_event:on_registry_event ()
+  in
+  let state =
+    if state = Json.Object [] then
+      Plugin_transform.registry_seed_json registry
+    else state
   in
   let host = ref given_host in
   let host_error = ref None in
@@ -273,10 +278,8 @@ let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
             | Error message -> failed message
             | Ok host -> (
                 match
-                  Plugin_js.load ?timeout_ms
-                    ~options:(Json.Object item.options) ~location
-                    ~state:(Plugin_transform.registry_seed_json registry)
-                    host ~path
+                  Plugin_js.load ?timeout_ms ~state
+                    ~options:(Json.Object item.options) ~location host ~path
                 with
                 | Error message -> failed message
                 | Ok loaded ->

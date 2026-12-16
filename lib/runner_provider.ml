@@ -39,6 +39,7 @@ type auth_source =
   | Environment of string
   | Configured_settings
   | Keyless
+  | Identity_token of string
 
 type resolved = {
   snapshot : Models_catalog.snapshot;
@@ -80,6 +81,11 @@ type config = {
   oauth_env : Oauth_exec.env option;
   credential_lock_dir : string option;
   persist_credential : (string -> Credential.value -> unit) option;
+  (* Identity token service (model-resolver prepare): a provider
+     naming an identity sends its current token in headers and no
+     configured key; {identity:<id>} header placeholders fill from
+     the same service. *)
+  identity_service : Identity.service option;
 }
 
 (* ---------- tool definitions ---------- *)
@@ -193,7 +199,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     ?(curl_path = "curl") ?(app_name = "opencode") ?(app_version = "unknown")
     ?(app_channel = "unknown") ?project_id ?parent_session_id
     ?fork_session_id ?(on_event = fun _ -> ()) ?oauth_env
-    ?credential_lock_dir ?persist_credential () =
+    ?credential_lock_dir ?persist_credential ?identity_service () =
   {
     catalog;
     credentials;
@@ -213,6 +219,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     oauth_env;
     credential_lock_dir;
     persist_credential;
+    identity_service;
   }
 
 (* ---------- errors ---------- *)
@@ -367,8 +374,15 @@ let integration_id (snapshot : Models_catalog.snapshot) =
 
 let connected_provider_ids config =
   List.filter_map
-    (fun snapshot ->
-      if Credential.list config.credentials (integration_id snapshot) = []
+    (fun (snapshot : Models_catalog.snapshot) ->
+      let identity_connected =
+        match (snapshot.provider.identity, config.identity_service) with
+        | Some identity, Some service -> service.get identity <> None
+        | _ -> false
+      in
+      if
+        (not identity_connected)
+        && Credential.list config.credentials (integration_id snapshot) = []
       then None
       else Some snapshot.provider.id)
     config.catalog
@@ -720,6 +734,49 @@ let resolved_credential_value config (entry : Credential.entry) =
                ~message:(Oauth_refresh.error_message error) ()))
   | value, _ -> Ok value
 
+(* model-resolver.ts prepare: read the identity token on every
+   resolve; only an identity the provider names explicitly is used
+   and an undefined one fails rather than falling back. Returns
+   filled headers and, for a named identity, the auth override
+   (no configured key; the bearer header carries the token). *)
+let identity_apply config snapshot headers =
+  let provider = snapshot.Models_catalog.provider in
+  match config.identity_service with
+  | None -> (
+      match provider.identity with
+      | None -> Ok (headers, None)
+      | Some identity ->
+          Error
+            (make_provider_error ~type_:"provider.auth"
+               ~message:
+                 (Identity.error_message (Identity.Not_found identity))
+               ()))
+  | Some service -> (
+      match provider.identity with
+      | None -> (
+          match service.headers (Some headers) with
+          | Ok filled -> Ok (Option.value filled ~default:headers, None)
+          | Error error ->
+              Error
+                (make_provider_error ~type_:"provider.auth"
+                   ~message:(Identity.error_message error) ()))
+      | Some identity -> (
+          match
+            Identity_wire.provider_headers service ~identity
+              ~headers:(Some headers)
+          with
+          | Ok filled ->
+              Ok
+                ( filled,
+                  Some
+                    ( Provider_transport.No_auth,
+                      Identity_token identity,
+                      None ) )
+          | Error error ->
+              Error
+                (make_provider_error ~type_:"provider.auth"
+                   ~message:(Identity.error_message error) ())))
+
 let resolve_auth config snapshot model route settings =
   let provider = snapshot.Models_catalog.provider in
   let credential =
@@ -857,20 +914,27 @@ let resolve config (request : Session_runner.request) =
                        with
                        | Error _ as error -> error
                        | Ok base_url -> (
-                           match
-                             resolve_auth config snapshot model route settings
-                           with
+                           let headers =
+                             merge_header_options
+                               [
+                                 snapshot.provider.headers;
+                                 model.headers;
+                                 Option.bind variant (fun v -> v.headers);
+                                 Some request.agent.request.headers;
+                               ]
+                           in
+                           match identity_apply config snapshot headers with
                            | Error _ as error -> error
-                           | Ok (auth, auth_source, credential_id) ->
-                               let headers =
-                                 merge_header_options
-                                   [
-                                     snapshot.provider.headers;
-                                     model.headers;
-                                     Option.bind variant (fun v -> v.headers);
-                                     Some request.agent.request.headers;
-                                   ]
-                               in
+                           | Ok (headers, identity_auth) -> (
+                               match
+                                 match identity_auth with
+                                 | Some auth -> Ok auth
+                                 | None ->
+                                     resolve_auth config snapshot model route
+                                       settings
+                               with
+                               | Error _ as error -> error
+                               | Ok (auth, auth_source, credential_id) ->
                                let body_overlay =
                                  merge_json_options
                                    [
@@ -897,7 +961,7 @@ let resolve config (request : Session_runner.request) =
                                    body_overlay;
                                    timeouts =
                                      timeouts_of config settings model;
-                                 }))))))
+                                 })))))))
 
 (* ---------- history lowering ---------- *)
 
