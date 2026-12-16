@@ -1,0 +1,1198 @@
+(* TUI prompt input editing mirroring opencode's prompt textarea.
+   Evidence (original source read as plain text only):
+   - packages/tui/src/component/prompt/index.tsx: shell mode entry/exit,
+     history previous/next cursor rules, submit/exit words, paste folding
+     ([Pasted ~N lines] at >= 3 lines or > 150 chars), clear-prompt draft
+     retention (>= 20 trimmed chars), external editor flow.
+   - packages/tui/src/component/prompt/autocomplete.tsx: @ reference and
+     / command completion, option ordering, select/complete/hide keys,
+     empty messages.
+   - packages/tui/src/prompt/history.tsx: MAX_HISTORY_ENTRIES = 50,
+     consecutive-duplicate suppression, draft save/restore on move.
+   - packages/tui/src/prompt/display.ts: mention/slash trigger rules.
+   - packages/tui/src/prompt/content.ts: normalizePromptContent.
+   - packages/tui/src/editor.ts: $VISUAL/$EDITOR, temp .md file, error
+     wording.
+   - packages/tui/src/config/keybind.ts: input and prompt bindings bindings.
+   Pure state/step like Tui; terminal wiring is the caller's job. Cursor
+   and ranges are byte offsets into the UTF-8 text; movement is by code
+   point (the original measures editor cells/graphemes via OpenTUI). *)
+
+type mode = Normal | Shell
+
+type pasted = { text : string; label : string; start : int; stop : int }
+
+type mention_kind = File | Agent | Skill | Reference
+
+type mention = {
+  kind : mention_kind;
+  name : string;
+  start : int;
+  stop : int;
+  text : string; (* "@name" as shown *)
+}
+
+type history_entry = { text : string; mode : mode; pasted : pasted list }
+
+let max_history_entries = 50
+let draft_retention_min_chars = 20
+
+(* --- autocomplete types (autocomplete.tsx AutocompleteOption) --- *)
+
+type option_kind = OFile | OAgent | OSkill | OReference | OCommand
+
+type completion_option = {
+  display : string;
+  value : string; (* inserted name/path, without @ or / *)
+  description : string option;
+  kind : option_kind;
+  is_directory : bool;
+  aliases : string list;
+  queueable : bool; (* server commands *)
+  takes_arguments : bool; (* slash commands with arguments *)
+}
+
+let completion_option ?description ?(is_directory = false) ?(aliases = [])
+    ?(queueable = false) ?(takes_arguments = false) ~kind ~display value =
+  {
+    display;
+    value;
+    description;
+    kind;
+    is_directory;
+    aliases;
+    queueable;
+    takes_arguments;
+  }
+
+type autocomplete_mode = Reference | Command
+
+type autocomplete = {
+  mode : autocomplete_mode;
+  index : int; (* byte offset of the @ or / trigger *)
+  query : string;
+  options : completion_option list;
+  selected : int;
+}
+
+type candidates = {
+  files : completion_option list; (* already fuzzy-ranked by file search *)
+  agents : completion_option list;
+  skills : completion_option list;
+  references : completion_option list;
+  commands : completion_option list;
+}
+
+let no_candidates =
+  { files = []; agents = []; skills = []; references = []; commands = [] }
+
+type state = {
+  text : string;
+  cursor : int;
+  anchor : int option; (* selection anchor; cursor is the moving end *)
+  mode : mode;
+  width : int; (* textarea inner width, for visual-line movement *)
+  paste_full : bool; (* config prompt.paste = "full" *)
+  pasted : pasted list;
+  mentions : mention list;
+  history : history_entry list; (* chronological *)
+  history_index : int; (* 0 = draft, negative = into history *)
+  draft : history_entry option;
+  undo : (string * int) list;
+  redo : (string * int) list;
+  autocomplete : autocomplete option;
+  dismissed : string option; (* value at which autocomplete was dismissed *)
+  goal_col : int option; (* remembered column for up/down *)
+}
+
+let create ?(width = 80) ?(paste_full = false) ?(history = []) () =
+  {
+    text = "";
+    cursor = 0;
+    anchor = None;
+    mode = Normal;
+    width = max 1 width;
+    paste_full;
+    pasted = [];
+    mentions = [];
+    history;
+    history_index = 0;
+    draft = None;
+    undo = [];
+    redo = [];
+    autocomplete = None;
+    dismissed = None;
+    goal_col = None;
+  }
+
+let of_text ?width ?paste_full ?history text =
+  let s = create ?width ?paste_full ?history () in
+  { s with text; cursor = String.length text }
+
+(* --- UTF-8 helpers --- *)
+
+let cp_len s i =
+  let c = Char.code s.[i] in
+  if c < 0x80 then 1 else if c < 0xE0 then 2 else if c < 0xF0 then 3 else 4
+
+let cp_at s i =
+  let c = Char.code s.[i] in
+  if c < 0x80 then c
+  else if c < 0xE0 then ((c land 0x1F) lsl 6) lor (Char.code s.[i + 1] land 0x3F)
+  else if c < 0xF0 then
+    ((c land 0x0F) lsl 12)
+    lor ((Char.code s.[i + 1] land 0x3F) lsl 6)
+    lor (Char.code s.[i + 2] land 0x3F)
+  else
+    ((c land 0x07) lsl 18)
+    lor ((Char.code s.[i + 1] land 0x3F) lsl 12)
+    lor ((Char.code s.[i + 2] land 0x3F) lsl 6)
+    lor (Char.code s.[i + 3] land 0x3F)
+
+let next_cp s i = min (String.length s) (i + cp_len s i)
+
+let prev_cp s i =
+  let rec go j = if j <= 0 || Char.code s.[j] land 0xC0 <> 0x80 then j else go (j - 1) in
+  go (i - 1)
+
+let cp_count s =
+  let rec go i acc = if i >= String.length s then acc else go (next_cp s i) (acc + 1) in
+  go 0 0
+
+(* Display width approximation: wide CJK/fullwidth ranges count 2. *)
+let cp_width cp =
+  if cp = 0x09 then 1
+  else if
+    (cp >= 0x1100 && cp <= 0x115F)
+    || (cp >= 0x2E80 && cp <= 0xA4CF)
+    || (cp >= 0xAC00 && cp <= 0xD7A3)
+    || (cp >= 0xF900 && cp <= 0xFAFF)
+    || (cp >= 0xFE30 && cp <= 0xFE6F)
+    || (cp >= 0xFF00 && cp <= 0xFF60)
+    || (cp >= 0x20000 && cp <= 0x2FFFD)
+  then 2
+  else 1
+
+let text_width_range s a b =
+  let rec go i acc =
+    if i >= b then acc else go (next_cp s i) (acc + cp_width (cp_at s i))
+  in
+  go a 0
+
+let is_space_cp cp = cp = 0x20 || cp = 0x09 || cp = 0x0A || cp = 0x0D
+
+let is_word_cp cp =
+  (cp >= 0x30 && cp <= 0x39)
+  || (cp >= 0x41 && cp <= 0x5A)
+  || (cp >= 0x61 && cp <= 0x7A)
+  || cp = 0x5F || cp >= 0x80
+
+(* --- line geometry --- *)
+
+let line_start s i =
+  let rec go j = if j <= 0 || s.[j - 1] = '\n' then j else go (j - 1) in
+  go i
+
+let line_end s i =
+  let rec go j = if j >= String.length s || s.[j] = '\n' then j else go (j + 1) in
+  go i
+
+(* Visual rows: logical lines wrapped at [width] display cells. Returns
+   (row_start_byte, row_end_byte) for the row containing [cursor]; a cursor
+   exactly at a wrap point belongs to the following row, as in a textarea. *)
+let visual_row state cursor =
+  let s = state.text in
+  let ls = line_start s cursor and le = line_end s cursor in
+  let rec rows start col i =
+    if i >= le then (start, le)
+    else if i = cursor && col >= state.width then (i, snd (rows i 0 i))
+    else
+      let w = cp_width (cp_at s i) in
+      if col + w > state.width && i > start then
+        if cursor < i then (start, i) else rows i 0 i
+      else rows start (col + w) (next_cp s i)
+  in
+  if cursor = le && cursor > ls then begin
+    (* end of line: row is the last wrapped row unless it wraps exactly *)
+    let rec last start col i =
+      if i >= le then (start, le)
+      else
+        let w = cp_width (cp_at s i) in
+        if col + w > state.width && i > start then last i 0 i
+        else last start (col + w) (next_cp s i)
+    in
+    last ls 0 ls
+  end
+  else rows ls 0 ls
+
+let visual_col state cursor =
+  let start, _ = visual_row state cursor in
+  text_width_range state.text start cursor
+
+let offset_at_visual_col state row_start row_end col =
+  let s = state.text in
+  let rec go i acc =
+    if i >= row_end || acc >= col then i
+    else
+      let w = cp_width (cp_at s i) in
+      if acc + w > col then i else go (next_cp s i) (acc + w)
+  in
+  go row_start 0
+
+(* --- range bookkeeping for pasted/mention chips --- *)
+
+(* An edit replacing [a,b) with [len] bytes: chips fully before stay, chips
+   after shift, overlapping chips are dropped (their extmark text changed). *)
+let adjust_range a b len (start, stop) =
+  if stop <= a then Some (start, stop)
+  else if start >= b then
+    let shift = len - (b - a) in
+    Some (start + shift, stop + shift)
+  else None
+
+let adjust_chips state a b len =
+  let pasted =
+    List.filter_map
+      (fun (p : pasted) ->
+        match adjust_range a b len (p.start, p.stop) with
+        | Some (start, stop) -> Some { p with start; stop }
+        | None -> None)
+      state.pasted
+  in
+  let mentions =
+    List.filter_map
+      (fun (m : mention) ->
+        match adjust_range a b len (m.start, m.stop) with
+        | Some (start, stop) -> Some { m with start; stop }
+        | None -> None)
+      state.mentions
+  in
+  (pasted, mentions)
+
+(* --- core edit --- *)
+
+let selection_range state =
+  match state.anchor with
+  | None -> None
+  | Some anchor ->
+      if anchor = state.cursor then None
+      else Some (min anchor state.cursor, max anchor state.cursor)
+
+let selected_text state =
+  match selection_range state with
+  | None -> ""
+  | Some (a, b) -> String.sub state.text a (b - a)
+
+let replace state a b insert =
+  let text =
+    String.sub state.text 0 a ^ insert
+    ^ String.sub state.text b (String.length state.text - b)
+  in
+  let pasted, mentions = adjust_chips state a b (String.length insert) in
+  {
+    state with
+    text;
+    cursor = a + String.length insert;
+    anchor = None;
+    pasted;
+    mentions;
+    undo = (state.text, state.cursor) :: state.undo;
+    redo = [];
+    goal_col = None;
+  }
+
+let insert_text state insert =
+  match selection_range state with
+  | Some (a, b) -> replace state a b insert
+  | None -> replace state state.cursor state.cursor insert
+
+let delete_range state a b = if a = b then state else replace state a b ""
+
+(* --- word movement (input.word.forward/backward) --- *)
+
+let word_forward s i =
+  let n = String.length s in
+  let rec skip_space j =
+    if j < n && is_space_cp (cp_at s j) then skip_space (next_cp s j) else j
+  in
+  let rec skip_word j =
+    if j < n && is_word_cp (cp_at s j) then skip_word (next_cp s j) else j
+  in
+  let rec skip_punct j =
+    if j < n && (not (is_space_cp (cp_at s j))) && not (is_word_cp (cp_at s j))
+    then skip_punct (next_cp s j)
+    else j
+  in
+  let j = skip_space i in
+  if j >= n then n else if is_word_cp (cp_at s j) then skip_word j else skip_punct j
+
+let word_backward s i =
+  let rec skip_space j =
+    if j > 0 && is_space_cp (cp_at s (prev_cp s j)) then skip_space (prev_cp s j)
+    else j
+  in
+  let rec skip_word j =
+    if j > 0 && is_word_cp (cp_at s (prev_cp s j)) then skip_word (prev_cp s j)
+    else j
+  in
+  let rec skip_punct j =
+    if
+      j > 0
+      && (let cp = cp_at s (prev_cp s j) in
+          (not (is_space_cp cp)) && not (is_word_cp cp))
+    then skip_punct (prev_cp s j)
+    else j
+  in
+  let j = skip_space i in
+  if j <= 0 then 0
+  else if is_word_cp (cp_at s (prev_cp s j)) then skip_word j
+  else skip_punct j
+
+(* --- history (prompt/history.tsx) --- *)
+
+let append_history state (entry : history_entry) =
+  let duplicate =
+    match List.rev state.history with
+    | last :: _ -> last.text = entry.text && last.mode = entry.mode
+    | [] -> false
+  in
+  if duplicate then { state with history_index = 0; draft = None }
+  else
+    let history = state.history @ [ entry ] in
+    let history =
+      let excess = List.length history - max_history_entries in
+      if excess > 0 then List.filteri (fun i _ -> i >= excess) history else history
+    in
+    { state with history; history_index = 0; draft = None }
+
+(* usePromptHistory.move: index 0 is the live draft, -1 the newest entry.
+   Moving while the shown entry was edited is refused. *)
+let history_move state direction =
+  let next = state.history_index + direction in
+  if next < -List.length state.history || next > 0 then None
+  else if
+    state.history_index < 0
+    && state.text <> ""
+    && (List.nth state.history
+          (List.length state.history + state.history_index))
+         .text
+       <> state.text
+  then None
+  else
+    let draft =
+      if state.history_index = 0 then
+        Some { text = state.text; mode = state.mode; pasted = state.pasted }
+      else state.draft
+    in
+    if next <> 0 then
+      let entry =
+        List.nth state.history (List.length state.history + next)
+      in
+      Some (entry, { state with history_index = next; draft })
+    else
+      match draft with
+      | Some entry -> Some (entry, { state with history_index = 0; draft = None })
+      | None -> None
+
+let apply_history_entry state (entry : history_entry) cursor_at_end =
+  {
+    state with
+    text = entry.text;
+    mode = entry.mode;
+    pasted = entry.pasted;
+    mentions = [];
+    cursor = (if cursor_at_end then String.length entry.text else 0);
+    anchor = None;
+    autocomplete = None;
+    goal_col = None;
+  }
+
+(* prompt.history.previous: up first moves within the textarea; only at
+   offset 0 does it recall history. On the first visual row but not offset
+   0, up jumps to offset 0. *)
+let history_previous state =
+  if state.cursor <> 0 then
+    let start, _ = visual_row state state.cursor in
+    if line_start state.text state.cursor = 0 && start = 0 then
+      { state with cursor = 0; anchor = None }
+    else
+      let col = Option.value state.goal_col ~default:(visual_col state state.cursor) in
+      let prev_end = line_start state.text state.cursor - 1 in
+      if prev_end < 0 then { state with cursor = 0; anchor = None }
+      else
+        let ps = line_start state.text prev_end in
+        (* last visual row of the previous logical line *)
+        let probe = { state with cursor = prev_end } in
+        let rs, re = visual_row probe prev_end in
+        ignore ps;
+        {
+          state with
+          cursor = offset_at_visual_col state rs re col;
+          anchor = None;
+          goal_col = Some col;
+        }
+  else
+    match history_move state (-1) with
+    | None -> state
+    | Some (entry, state) -> apply_history_entry state entry false
+
+let history_next state =
+  let len = String.length state.text in
+  if state.cursor <> len then
+    let _, row_end = visual_row state state.cursor in
+    if row_end = len then { state with cursor = len; anchor = None }
+    else
+      let col = Option.value state.goal_col ~default:(visual_col state state.cursor) in
+      let next_start = line_end state.text state.cursor + 1 in
+      if next_start > len then { state with cursor = len; anchor = None }
+      else
+        let ne = line_end state.text next_start in
+        {
+          state with
+          cursor = offset_at_visual_col state next_start ne col;
+          anchor = None;
+          goal_col = Some col;
+        }
+  else
+    match history_move state 1 with
+    | None -> state
+    | Some (entry, state) -> apply_history_entry state entry true
+
+(* --- paste (prompt/index.tsx pasteInputText) --- *)
+
+let strip_ansi s =
+  let buf = Buffer.create (String.length s) in
+  let n = String.length s in
+  let rec go i =
+    if i < n then
+      if s.[i] = '\027' && i + 1 < n && s.[i + 1] = '[' then begin
+        let rec skip j =
+          if j < n && not (s.[j] >= '@' && s.[j] <= '~') then skip (j + 1)
+          else j + 1
+        in
+        go (skip (i + 2))
+      end
+      else if s.[i] = '\027' && i + 1 < n && s.[i + 1] = ']' then begin
+        let rec skip j =
+          if j >= n then n
+          else if s.[j] = '\007' then j + 1
+          else if s.[j] = '\027' && j + 1 < n && s.[j + 1] = '\\' then j + 2
+          else skip (j + 1)
+        in
+        go (skip (i + 2))
+      end
+      else begin
+        Buffer.add_char buf s.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents buf
+
+let normalize_newlines s =
+  let buf = Buffer.create (String.length s) in
+  let n = String.length s in
+  let rec go i =
+    if i < n then
+      if s.[i] = '\r' then begin
+        Buffer.add_char buf '\n';
+        go (if i + 1 < n && s.[i + 1] = '\n' then i + 2 else i + 1)
+      end
+      else begin
+        Buffer.add_char buf s.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents buf
+
+let count_lines s =
+  let rec go i acc =
+    if i >= String.length s then acc
+    else go (i + 1) (if s.[i] = '\n' then acc + 1 else acc)
+  in
+  go 0 1
+
+let paste state raw =
+  let normalized = normalize_newlines (strip_ansi raw) in
+  let content = String.trim normalized in
+  let line_count = count_lines content in
+  if (line_count >= 3 || cp_count content > 150) && not state.paste_full then
+    (* Pasting the same folded text again next to its chip expands it. *)
+    let adjacent =
+      List.find_opt
+        (fun (p : pasted) ->
+          (p.stop = state.cursor || p.stop + 1 = state.cursor)
+          && p.text = content)
+        state.pasted
+    in
+    match adjacent with
+    | Some p ->
+        let state = delete_range state p.start p.stop in
+        let state = { state with cursor = p.start } in
+        insert_text state p.text
+    | None ->
+        let label = Printf.sprintf "[Pasted ~%d lines]" line_count in
+        let start =
+          match selection_range state with Some (a, _) -> a | None -> state.cursor
+        in
+        let state = insert_text state (label ^ " ") in
+        {
+          state with
+          pasted =
+            state.pasted
+            @ [ { text = content; label; start; stop = start + String.length label } ];
+        }
+  else insert_text state normalized
+
+(* expandTrackedPastedText: submission/editor text with chips expanded. *)
+let expanded_text state =
+  let ranges =
+    List.sort (fun (a : pasted) (b : pasted) -> compare b.start a.start) state.pasted
+  in
+  List.fold_left
+    (fun text (p : pasted) ->
+      if p.stop <= String.length text && p.start >= 0 then
+        String.sub text 0 p.start ^ p.text
+        ^ String.sub text p.stop (String.length text - p.stop)
+      else text)
+    state.text ranges
+
+(* --- autocomplete triggers (prompt/display.ts) --- *)
+
+let is_ws_byte c = c = ' ' || c = '\t' || c = '\n' || c = '\r'
+
+let mention_trigger text cursor =
+  let before = String.sub text 0 cursor in
+  let rec find i =
+    if i < 0 then None
+    else if before.[i] = '@' then Some i
+    else find (i - 1)
+  in
+  match find (String.length before - 1) with
+  | None -> None
+  | Some index ->
+      let query = String.sub before index (String.length before - index) in
+      let before_ok = index = 0 || is_ws_byte before.[index - 1] in
+      let has_ws =
+        let rec go i = i < String.length query && (is_ws_byte query.[i] || go (i + 1)) in
+        go 0
+      in
+      if before_ok && not has_ws then Some index else None
+
+let slash_trigger text cursor =
+  let before = String.sub text 0 cursor in
+  let rec find i =
+    if i < 0 then None
+    else if before.[i] <> '/' then find (i - 1)
+    else
+      let query = String.sub before i (String.length before - i) in
+      let before_ok = i = 0 || is_ws_byte before.[i - 1] in
+      if not before_ok then find (i - 1)
+      else
+        let has_ws =
+          let rec go j =
+            j < String.length query && (is_ws_byte query.[j] || go (j + 1))
+          in
+          go 0
+        in
+        let inner_slash =
+          String.length query > 1
+          && (let rec go j =
+                j < String.length query && (query.[j] = '/' || go (j + 1))
+              in
+              go 1)
+        in
+        if has_ws || inner_slash then None else Some i
+  in
+  find (String.length before - 1)
+
+(* fuzzysort approximation: subsequence match, prefix matches first. *)
+let fuzzy_score query target =
+  let q = String.lowercase_ascii query and t = String.lowercase_ascii target in
+  let rec go qi ti score =
+    if qi >= String.length q then Some score
+    else if ti >= String.length t then None
+    else if q.[qi] = t.[ti] then
+      go (qi + 1) (ti + 1) (score + if qi = ti then 2 else 1)
+    else go qi (ti + 1) score
+  in
+  go 0 0 0
+
+let filter_options mode query options =
+  if query = "" then options
+  else
+    let scored =
+      List.filter_map
+        (fun (opt : completion_option) ->
+          let target =
+            match opt.kind with
+            | OCommand -> opt.value
+            | _ -> opt.value
+          in
+          let best =
+            List.fold_left
+              (fun acc candidate ->
+                match (acc, fuzzy_score query candidate) with
+                | Some a, Some b -> Some (max a b)
+                | Some a, None -> Some a
+                | None, b -> b)
+              None (target :: opt.aliases)
+          in
+          let best =
+            match (best, mode, opt.description) with
+            | None, Command, Some description -> fuzzy_score query description
+            | best, _, _ -> best
+          in
+          Option.map (fun score -> (score, opt)) best)
+        options
+    in
+    List.sort (fun (a, _) (b, _) -> compare b a) scored |> List.map snd
+
+let take n list = List.filteri (fun i _ -> i < n) list
+
+(* Autocomplete.onInput: slash at offset 0 opens command completion, an @
+   trigger opens reference completion; whitespace or moving before the
+   trigger hides it. Options: reference = skills, references, agents
+   (fuzzy) then files (pre-ranked), capped at 10; command = commands
+   sorted by display. *)
+let refresh_autocomplete state candidates =
+  if state.dismissed = Some state.text then { state with autocomplete = None }
+  else
+    let state = { state with dismissed = None } in
+    match state.autocomplete with
+    | Some ac
+      when state.cursor <= ac.index
+           || (let span =
+                 String.sub state.text ac.index (state.cursor - ac.index)
+               in
+               let rec go i =
+                 i < String.length span && (is_ws_byte span.[i] || go (i + 1))
+               in
+               go 0) ->
+        { state with autocomplete = None }
+    | _ -> (
+        if state.cursor = 0 then { state with autocomplete = None }
+        else
+          match slash_trigger state.text state.cursor with
+          | Some 0 ->
+              let query = String.sub state.text 1 (state.cursor - 1) in
+              let commands =
+                List.sort
+                  (fun (a : completion_option) (b : completion_option) -> String.compare a.display b.display)
+                  candidates.commands
+              in
+              let options = take 10 (filter_options Command query commands) in
+              {
+                state with
+                autocomplete =
+                  Some { mode = Command; index = 0; query; options; selected = 0 };
+              }
+          | _ -> (
+              match mention_trigger state.text state.cursor with
+              | None -> { state with autocomplete = None }
+              | Some index ->
+                  let query =
+                    String.sub state.text (index + 1) (state.cursor - index - 1)
+                  in
+                  let non_file =
+                    candidates.skills @ candidates.references @ candidates.agents
+                  in
+                  let options =
+                    take 10
+                      (filter_options Reference query non_file @ candidates.files)
+                  in
+                  {
+                    state with
+                    autocomplete =
+                      Some
+                        { mode = Reference; index; query; options; selected = 0 };
+                  }))
+
+let autocomplete_empty_message = function
+  | Command -> "No matching commands"
+  | Reference -> "No matching files, agents, or references"
+
+let autocomplete_move state direction =
+  match state.autocomplete with
+  | None -> state
+  | Some ac ->
+      let count = List.length ac.options in
+      if count = 0 then state
+      else
+        let selected = (ac.selected + direction + count) mod count in
+        { state with autocomplete = Some { ac with selected } }
+
+type action =
+  | Continue
+  | Submit of { text : string; mode : mode }
+  | Run_command of string (* slash command without arguments *)
+  | Open_editor of string (* expanded prompt text for the editor *)
+  | Exit
+
+let mention_kind_of_option = function
+  | OFile -> File
+  | OAgent -> Agent
+  | OSkill -> Skill
+  | OReference -> Reference
+  | OCommand -> File
+
+(* insertPart: replace trigger..cursor with @value, plus a trailing space
+   unless one already follows; record the mention chip. *)
+let select_reference state ac opt =
+  let needs_space =
+    state.cursor >= String.length state.text || state.text.[state.cursor] <> ' '
+  in
+  let shown = "@" ^ opt.value in
+  let state =
+    replace state ac.index state.cursor (shown ^ if needs_space then " " else "")
+  in
+  let mention =
+    {
+      kind = mention_kind_of_option opt.kind;
+      name = opt.value;
+      start = ac.index;
+      stop = ac.index + String.length shown;
+      text = shown;
+    }
+  in
+  let mentions =
+    (* a second chip for the same file moves the first mention *)
+    if opt.kind = OFile then
+      List.filter (fun (m : mention) -> not (m.kind = File && m.name = opt.value)) state.mentions
+    else if
+      (opt.kind = OSkill || opt.kind = OAgent)
+      && List.exists (fun (m : mention) -> m.kind = mention.kind && m.name = opt.value) state.mentions
+    then state.mentions
+    else state.mentions
+  in
+  let mentions =
+    if
+      (opt.kind = OSkill || opt.kind = OAgent)
+      && List.exists (fun (m : mention) -> m.kind = mention.kind && m.name = opt.value) mentions
+    then mentions
+    else mentions @ [ mention ]
+  in
+  ({ state with mentions; autocomplete = None }, Continue)
+
+(* insertSlash: delete from line start to cursor, insert "/name ". *)
+let insert_slash state name =
+  let start = line_start state.text state.cursor in
+  let state = replace state start state.cursor ("/" ^ name ^ " ") in
+  { state with autocomplete = None }
+
+let autocomplete_select state =
+  match state.autocomplete with
+  | None -> (state, Continue)
+  | Some ac -> (
+      match List.nth_opt ac.options ac.selected with
+      | None -> (state, Continue)
+      | Some opt -> (
+          match ac.mode with
+          | Reference -> select_reference state ac opt
+          | Command ->
+              if opt.queueable || opt.takes_arguments then
+                (insert_slash state opt.value, Continue)
+              else
+                (* keymap slash command without arguments runs at once;
+                   the typed /token is removed first (hide(true)) *)
+                let state = delete_range state ac.index state.cursor in
+                ({ state with autocomplete = None }, Run_command opt.value)))
+
+(* prompt.autocomplete.complete (tab): directories expand in place. *)
+let autocomplete_complete state =
+  match state.autocomplete with
+  | Some ac -> (
+      match List.nth_opt ac.options ac.selected with
+      | Some opt when opt.is_directory && ac.mode = Reference ->
+          let path =
+            if String.ends_with ~suffix:"/" opt.value then opt.value
+            else opt.value ^ "/"
+          in
+          let state = replace state ac.index state.cursor ("@" ^ path) in
+          ({ state with autocomplete = Some { ac with selected = 0 } }, Continue)
+      | _ -> autocomplete_select state)
+  | None -> (state, Continue)
+
+let autocomplete_hide state remove_token =
+  match state.autocomplete with
+  | None -> state
+  | Some ac ->
+      let state =
+        if remove_token && ac.mode = Command then
+          delete_range state ac.index state.cursor
+        else state
+      in
+      { state with autocomplete = None; dismissed = Some state.text }
+
+(* --- external editor (editor.ts + prompt/index.tsx prompt.editor) --- *)
+
+let editor_command () =
+  match Sys.getenv_opt "VISUAL" with
+  | Some v when v <> "" -> Some v
+  | _ -> (
+      match Sys.getenv_opt "EDITOR" with
+      | Some v when v <> "" -> Some v
+      | _ -> None)
+
+(* normalizePromptContent: a single trailing newline on single-line
+   content is the editor's, not the prompt's. *)
+let normalize_editor_content content =
+  let strip suffix =
+    if String.ends_with ~suffix content then
+      let body =
+        String.sub content 0 (String.length content - String.length suffix)
+      in
+      if String.contains body '\n' || String.contains body '\r' then content
+      else body
+    else content
+  in
+  if String.ends_with ~suffix:"\r\n" content then strip "\r\n"
+  else if String.ends_with ~suffix:"\n" content then strip "\n"
+  else content
+
+(* After the editor: empty result keeps the prompt; otherwise text is the
+   normalized content, pasted chips are gone (expanded before editing),
+   mentions realign to their text, cursor at end. *)
+let apply_editor_result state = function
+  | None -> state
+  | Some content ->
+      if content = "" then state
+      else
+        let text = normalize_editor_content content in
+        let search_from = ref 0 in
+        let mentions =
+          List.filter_map
+            (fun (m : mention) ->
+              let rec find i =
+                if i + String.length m.text > String.length text then None
+                else if String.sub text i (String.length m.text) = m.text then
+                  Some i
+                else find (i + 1)
+              in
+              match find !search_from with
+              | None -> None
+              | Some start ->
+                  search_from := start + String.length m.text;
+                  Some { m with start; stop = start + String.length m.text })
+            state.mentions
+        in
+        {
+          state with
+          text;
+          cursor = String.length text;
+          anchor = None;
+          pasted = [];
+          mentions;
+          autocomplete = None;
+          undo = (state.text, state.cursor) :: state.undo;
+          redo = [];
+        }
+
+(* openEditor: temp <millis>.md, editor split on spaces, inherit stdio,
+   suspend/resume around it, exact error wording. *)
+let open_editor ?cwd ?(suspend = fun () -> ()) ?(resume = fun () -> ()) value =
+  match editor_command () with
+  | None -> Error "Set $VISUAL or $EDITOR to open an external editor"
+  | Some editor ->
+      let file =
+        Filename.concat (Filename.get_temp_dir_name ())
+          (Printf.sprintf "%d.md" (int_of_float (Unix.gettimeofday () *. 1000.)))
+      in
+      let write () =
+        let oc = open_out_bin file in
+        output_string oc value;
+        close_out oc
+      in
+      (try write ()
+       with Sys_error message -> raise (Failure message));
+      suspend ();
+      let result =
+        try
+          let parts = String.split_on_char ' ' editor |> List.filter (fun p -> p <> "") in
+          let argv = Array.of_list (parts @ [ file ]) in
+          let pid =
+            Unix.create_process_env argv.(0) argv (Unix.environment ())
+              Unix.stdin Unix.stdout Unix.stderr
+          in
+          ignore cwd;
+          match Unix.waitpid [] pid with
+          | _, Unix.WEXITED 0 ->
+              let ic = open_in_bin file in
+              let content = really_input_string ic (in_channel_length ic) in
+              close_in ic;
+              if content = "" then Ok None else Ok (Some content)
+          | _, Unix.WEXITED code ->
+              Error (Printf.sprintf "Editor exited with code %d" code)
+          | _, Unix.WSIGNALED signal ->
+              Error (Printf.sprintf "Editor exited with signal %d" signal)
+          | _, Unix.WSTOPPED signal ->
+              Error (Printf.sprintf "Editor exited with signal %d" signal)
+        with Unix.Unix_error (error, _, _) -> Error (Unix.error_message error)
+      in
+      (try Sys.remove file with Sys_error _ -> ());
+      resume ();
+      result
+
+(* --- submit / clear --- *)
+
+let reset_composer state =
+  {
+    state with
+    text = "";
+    cursor = 0;
+    anchor = None;
+    pasted = [];
+    mentions = [];
+    history_index = 0;
+    draft = None;
+    autocomplete = None;
+    goal_col = None;
+  }
+
+let submit state =
+  if state.autocomplete <> None then (state, Continue)
+  else
+    let trimmed = String.trim state.text in
+    if trimmed = "" then (state, Continue)
+    else if trimmed = "exit" || trimmed = "quit" || trimmed = ":q" then
+      (state, Exit)
+    else
+      let entry = { text = state.text; mode = state.mode; pasted = state.pasted } in
+      let text = expanded_text state in
+      let state = append_history state entry in
+      (reset_composer state, Submit { text; mode = entry.mode })
+
+(* prompt.clear (ctrl+c): long drafts are kept in history first. *)
+let clear_prompt state =
+  let keep =
+    cp_count (String.trim state.text) >= draft_retention_min_chars
+    || state.pasted <> [] || state.mentions <> []
+  in
+  let state =
+    if keep then
+      append_history state
+        { text = state.text; mode = state.mode; pasted = state.pasted }
+    else state
+  in
+  reset_composer state
+
+(* --- key step (config/keybind.ts input and prompt bindings) --- *)
+
+type key =
+  | Char of string
+  | Enter (* input.submit return *)
+  | Newline (* input.newline shift+return/ctrl+return/alt+return/ctrl+j *)
+  | Left (* left, ctrl+b *)
+  | Right (* right, ctrl+f *)
+  | Up (* prompt.history.previous / input.move.up *)
+  | Down (* prompt.history.next / input.move.down *)
+  | Select_left
+  | Select_right
+  | Select_up
+  | Select_down
+  | Line_home (* ctrl+a *)
+  | Line_end (* ctrl+e *)
+  | Select_line_home
+  | Select_line_end
+  | Visual_line_home (* alt+a *)
+  | Visual_line_end (* alt+e *)
+  | Buffer_home
+  | Buffer_end
+  | Select_buffer_home (* shift+home *)
+  | Select_buffer_end (* shift+end *)
+  | Select_all (* super+a *)
+  | Word_forward (* alt+f, alt+right, ctrl+right *)
+  | Word_backward (* alt+b, alt+left, ctrl+left *)
+  | Select_word_forward
+  | Select_word_backward
+  | Backspace (* backspace, shift+backspace *)
+  | Delete (* delete, shift+delete; ctrl+d only when text non-empty *)
+  | Delete_line (* ctrl+shift+d *)
+  | Delete_to_line_end (* ctrl+k *)
+  | Delete_to_line_start (* ctrl+u *)
+  | Delete_word_forward (* alt+d, alt+delete, ctrl+delete *)
+  | Delete_word_backward (* ctrl+w, ctrl+backspace, alt+backspace *)
+  | Undo (* ctrl+-, super+z *)
+  | Redo (* ctrl+., super+shift+z *)
+  | Tab (* prompt.autocomplete.complete *)
+  | Ctrl_p (* prompt.autocomplete.prev *)
+  | Ctrl_n (* prompt.autocomplete.next *)
+  | Escape (* prompt.autocomplete.hide / exit shell mode *)
+  | Ctrl_c (* prompt.clear; empty shell exits shell mode *)
+  | Paste of string
+  | Editor (* prompt.editor <leader>e, slash /editor *)
+  | Other
+
+let move_to state cursor select =
+  let anchor =
+    if select then
+      Some (Option.value state.anchor ~default:state.cursor)
+    else None
+  in
+  { state with cursor; anchor; goal_col = None }
+
+let step state key =
+  (* Autocomplete layer claims its keys first. *)
+  match (state.autocomplete, key) with
+  | Some _, (Up | Ctrl_p) -> (autocomplete_move state (-1), Continue)
+  | Some _, (Down | Ctrl_n) -> (autocomplete_move state 1, Continue)
+  | Some _, Escape -> (autocomplete_hide state false, Continue)
+  | Some _, Enter -> autocomplete_select state
+  | Some _, Tab -> autocomplete_complete state
+  | Some _, Ctrl_c -> (autocomplete_hide state true, Continue)
+  | _ -> (
+      match key with
+      | Char "!" when state.text = "" && state.cursor = 0 && state.mode = Normal ->
+          ({ state with mode = Shell }, Continue)
+      | Char text -> (insert_text state text, Continue)
+      | Paste text -> (paste state text, Continue)
+      | Enter -> submit state
+      | Newline -> (insert_text state "\n", Continue)
+      | Editor -> (state, Open_editor (expanded_text state))
+      | Escape ->
+          if state.mode = Shell then ({ state with mode = Normal }, Continue)
+          else (state, Continue)
+      | Ctrl_c ->
+          if state.mode = Shell && state.text = "" then
+            ({ state with mode = Normal }, Continue)
+          else if state.text <> "" then (clear_prompt state, Continue)
+          else (state, Continue)
+      | Left -> (
+          match selection_range state with
+          | Some (a, _) -> (move_to state a false, Continue)
+          | None ->
+              (move_to state (if state.cursor > 0 then prev_cp state.text state.cursor else 0) false, Continue))
+      | Right -> (
+          match selection_range state with
+          | Some (_, b) -> (move_to state b false, Continue)
+          | None ->
+              (move_to state
+                 (if state.cursor < String.length state.text then
+                    next_cp state.text state.cursor
+                  else state.cursor)
+                 false, Continue))
+      | Select_left ->
+          (move_to state (if state.cursor > 0 then prev_cp state.text state.cursor else 0) true, Continue)
+      | Select_right ->
+          (move_to state
+             (if state.cursor < String.length state.text then
+                next_cp state.text state.cursor
+              else state.cursor)
+             true, Continue)
+      | Up -> (history_previous state, Continue)
+      | Down -> (history_next state, Continue)
+      | Select_up ->
+          let anchor = Option.value state.anchor ~default:state.cursor in
+          let moved = history_previous { state with anchor = None } in
+          ({ moved with anchor = Some anchor }, Continue)
+      | Select_down ->
+          let anchor = Option.value state.anchor ~default:state.cursor in
+          let moved = history_next { state with anchor = None } in
+          ({ moved with anchor = Some anchor }, Continue)
+      | Line_home -> (move_to state (line_start state.text state.cursor) false, Continue)
+      | Line_end -> (move_to state (line_end state.text state.cursor) false, Continue)
+      | Select_line_home ->
+          (move_to state (line_start state.text state.cursor) true, Continue)
+      | Select_line_end ->
+          (move_to state (line_end state.text state.cursor) true, Continue)
+      | Visual_line_home ->
+          let start, _ = visual_row state state.cursor in
+          (move_to state start false, Continue)
+      | Visual_line_end ->
+          let _, stop = visual_row state state.cursor in
+          (move_to state stop false, Continue)
+      | Buffer_home -> (move_to state 0 false, Continue)
+      | Buffer_end -> (move_to state (String.length state.text) false, Continue)
+      | Select_buffer_home -> (move_to state 0 true, Continue)
+      | Select_buffer_end ->
+          (move_to state (String.length state.text) true, Continue)
+      | Select_all ->
+          ({ state with anchor = Some 0; cursor = String.length state.text }, Continue)
+      | Word_forward ->
+          (move_to state (word_forward state.text state.cursor) false, Continue)
+      | Word_backward ->
+          (move_to state (word_backward state.text state.cursor) false, Continue)
+      | Select_word_forward ->
+          (move_to state (word_forward state.text state.cursor) true, Continue)
+      | Select_word_backward ->
+          (move_to state (word_backward state.text state.cursor) true, Continue)
+      | Backspace ->
+          if state.mode = Shell && state.cursor = 0 && selection_range state = None
+          then ({ state with mode = Normal }, Continue)
+          else
+            let state =
+              match selection_range state with
+              | Some (a, b) -> delete_range state a b
+              | None ->
+                  if state.cursor > 0 then
+                    delete_range state (prev_cp state.text state.cursor) state.cursor
+                  else state
+            in
+            (state, Continue)
+      | Delete ->
+          let state =
+            match selection_range state with
+            | Some (a, b) -> delete_range state a b
+            | None ->
+                if state.cursor < String.length state.text then
+                  delete_range state state.cursor (next_cp state.text state.cursor)
+                else state
+          in
+          (state, Continue)
+      | Delete_line ->
+          let a = line_start state.text state.cursor in
+          let b = line_end state.text state.cursor in
+          let b = if b < String.length state.text then b + 1 else b in
+          let a = if b = String.length state.text && a > 0 then a - 1 else a in
+          (delete_range state a b, Continue)
+      | Delete_to_line_end ->
+          (delete_range state state.cursor (line_end state.text state.cursor), Continue)
+      | Delete_to_line_start ->
+          (delete_range state (line_start state.text state.cursor) state.cursor, Continue)
+      | Delete_word_forward ->
+          (delete_range state state.cursor (word_forward state.text state.cursor), Continue)
+      | Delete_word_backward ->
+          (delete_range state (word_backward state.text state.cursor) state.cursor, Continue)
+      | Undo -> (
+          match state.undo with
+          | [] -> (state, Continue)
+          | (text, cursor) :: undo ->
+              ( {
+                  state with
+                  text;
+                  cursor;
+                  anchor = None;
+                  undo;
+                  redo = (state.text, state.cursor) :: state.redo;
+                  autocomplete = None;
+                },
+                Continue ))
+      | Redo -> (
+          match state.redo with
+          | [] -> (state, Continue)
+          | (text, cursor) :: redo ->
+              ( {
+                  state with
+                  text;
+                  cursor;
+                  anchor = None;
+                  redo;
+                  undo = (state.text, state.cursor) :: state.undo;
+                  autocomplete = None;
+                },
+                Continue ))
+      | Tab | Ctrl_p | Ctrl_n | Other -> (state, Continue))
+
+(* After a text-changing key the caller refreshes autocomplete with fresh
+   candidates (Autocomplete.onInput); this is the combined convenience. *)
+let step_with_candidates state candidates key =
+  let state, action = step state key in
+  let state =
+    match key with
+    | Char _ | Backspace | Delete | Delete_word_backward | Delete_word_forward
+    | Paste _ ->
+        refresh_autocomplete state candidates
+    | _ -> state
+  in
+  (state, action)
