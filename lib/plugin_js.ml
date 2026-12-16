@@ -65,11 +65,11 @@ function makeEffectModule() {
   };
   const childEnv = (env, patch) => Object.assign({}, env, patch || {});
   class Eff {
-    constructor(run) { this._run = run; }
+    constructor(run, sync) { this._run = run; this._sync = sync; }
     pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this); }
     *[Symbol.iterator]() { return yield this; }
   }
-  const eff = (run) => new Eff(run);
+  const eff = (run, sync) => new Eff(run, sync);
   const isEff = (value) =>
     value instanceof Eff ||
     (value && typeof value._run === "function" && typeof value.pipe === "function");
@@ -123,10 +123,12 @@ function makeEffectModule() {
       catch (e) { process.stderr.write("plugin cleanup failed: " + errText(e) + "\n"); }
     }
   }
+  let fiberCounter = 0;
   function forkFiber(self, env, scoped) {
     let rejectInterrupt;
     const signal = {
       interrupted: false,
+      cancelers: [],
       promise: new Promise((_, reject) => { rejectInterrupt = reject; }),
     };
     signal.promise.catch(() => {});
@@ -139,6 +141,10 @@ function makeEffectModule() {
     const interrupt = eff(async () => {
       if (!signal.interrupted) {
         signal.interrupted = true;
+        // Registered cancelers (Effect.callback, sleep timers) run
+        // uninterruptibly before the fiber settles as interrupted.
+        for (const cancel of signal.cancelers.splice(0).reverse())
+          await cancel().catch(() => {});
         rejectInterrupt(new InterruptedError());
       }
       await promise.catch(() => {});
@@ -146,6 +152,7 @@ function makeEffectModule() {
     if (scoped && env.scope) env.scope.finalizers.push(() => interrupt);
     return {
       _tag: "Fiber",
+      id: { _tag: "Runtime", id: ++fiberCounter },
       join: eff(async () => promise),
       await: eff(async () => {
         try { return { _tag: "Success", value: await promise }; }
@@ -169,26 +176,57 @@ function makeEffectModule() {
   const tagKey = (tag) => (tag && (tag.key || tag.id)) || String(tag);
   const Context = {
     Service: function () {
-      // Context.Service<Service, Impl>()("id") and Context.Service("id")
-      if (typeof arguments[0] === "string") return makeTag(arguments[0]);
-      return (id) => makeTag(id);
+      // Context.Service<Service, Impl>()("id", opts?) and Context.Service("id", opts?)
+      const withOptions = (id, opts) => {
+        const tag = makeTag(id);
+        if (opts && opts.default !== undefined)
+          tag.defaultLayer = tag.layer = Layer.succeed(tag, opts.default);
+        if (opts && opts.make)
+          tag.defaultLayer = tag.layer = Layer.effect(tag, opts.make);
+        if (opts && opts.defaultValue) tag._defaultValue = opts.defaultValue;
+        return tag;
+      };
+      if (typeof arguments[0] === "string") return withOptions(arguments[0], arguments[1]);
+      return (id, opts) => withOptions(id, opts);
     },
     GenericTag: (id) => makeTag(id),
     Tag: (id) => makeTag(id),
     empty: () => new Map(),
     make: (tag, impl) => new Map([[tagKey(tag), impl]]),
-    add: (ctx, tag, impl) => { const next = new Map(ctx); next.set(tagKey(tag), impl); return next; },
+    add: function (ctx, tag, impl) {
+      if (!(ctx instanceof Map)) {
+        const tagArg = ctx, implArg = tag;
+        return (context) => Context.add(context, tagArg, implArg);
+      }
+      const next = new Map(ctx); next.set(tagKey(tag), impl); return next;
+    },
     get: (ctx, tag) => {
-      if (!ctx || !ctx.has(tagKey(tag))) throw new Error("Service not found: " + tagKey(tag));
-      return ctx.get(tagKey(tag));
+      if (ctx && ctx.has(tagKey(tag))) return ctx.get(tagKey(tag));
+      if (tag && tag._defaultValue) return tag._defaultValue();
+      throw new Error("Service not found: " + tagKey(tag));
     },
     getOption: (ctx, tag) =>
-      ctx && ctx.has(tagKey(tag)) ? { _tag: "Some", value: ctx.get(tagKey(tag)) } : { _tag: "None" },
+      ctx && ctx.has(tagKey(tag)) ? { _tag: "Some", value: ctx.get(tagKey(tag)) }
+      : tag && tag._defaultValue ? { _tag: "Some", value: tag._defaultValue() }
+      : { _tag: "None" },
     merge: (a, b) => new Map([...(a || []), ...(b || [])]),
     isContext: (v) => v instanceof Map,
   };
   const isLayer = (v) => !!(v && v._layer);
-  const makeLayer = (build) => ({ _layer: true, build, pipe(...fns) { return fns.reduce((a, f) => f(a), this); } });
+  const makeLayer = (build) => {
+    const layer = { _layer: true, pipe(...fns) { return fns.reduce((a, f) => f(a), this); } };
+    layer.build = (env) => {
+      const memo = env && env.memoMap;
+      if (memo && !layer._fresh) {
+        if (memo.has(layer)) return memo.get(layer);
+        const built = build(env);
+        memo.set(layer, built);
+        return built;
+      }
+      return build(env);
+    };
+    return layer;
+  };
   // build(env) -> Promise<Map> of provided services; finalizers go to env.scope
   const Layer = {
     succeed: (tag, impl) => makeLayer(async () => new Map([[tagKey(tag), impl]])),
@@ -226,6 +264,57 @@ function makeEffectModule() {
     };
   }
   Layer.mergeAll = Layer.merge;
+  // ---- Layer / Context: remaining combinators ----
+  // Layers are memoized within one build (memoMap on the env);
+  // Layer.fresh bypasses the memo for that layer.
+  Layer.fresh = (layer) => {
+    const fresh = makeLayer((env) => layer.build(env));
+    fresh._fresh = true;
+    return fresh;
+  };
+  Layer.mock = (tag, impl) => Layer.succeed(tag, impl);
+  Layer.effectDiscard = (effect) => makeLayer(async (env) => {
+    await runEff(effect, env);
+    return new Map();
+  });
+  Layer.unwrap = (effect) => makeLayer(async (env) => {
+    const layer = await runEff(effect, env);
+    return layer.build(env);
+  });
+  Layer.suspend = (fn) => makeLayer((env) => fn().build(env));
+  Layer.tap = dualLayer((self, fn) => makeLayer(async (env) => {
+    const built = await self.build(env);
+    await runEff(fn(built), env);
+    return built;
+  }));
+  Layer.orDie = dualLayer((self) => self);
+  Layer.buildWithScope = (layer, scope) => eff(async (env) =>
+    layer.build(childEnv(env, { scope, memoMap: env.memoMap || new Map() })));
+  Layer.effectContext = (effect) => makeLayer(async (env) =>
+    new Map(await runEff(effect, env)));
+  Layer.makeMemoMap = eff(async () => new Map());
+  Layer.buildWithMemoMap = (layer, memoMap) => eff(async (env) =>
+    layer.build(childEnv(env, { memoMap })));
+  Layer.CurrentMemoMap = makeTag("Layer.CurrentMemoMap");
+  Context.Reference = (id, opts) => {
+    const tag = makeTag(id);
+    tag._defaultValue = opts && opts.defaultValue;
+    return tag;
+  };
+  Context.pick = (ctx, ...tags) => {
+    const out = new Map();
+    for (const tag of tags.flat())
+      if (ctx && ctx.has(tagKey(tag))) out.set(tagKey(tag), ctx.get(tagKey(tag)));
+    return out;
+  };
+  Context.omit = (ctx, ...tags) => {
+    const out = new Map(ctx || []);
+    for (const tag of tags.flat()) out.delete(tagKey(tag));
+    return out;
+  };
+  Context.getOrElse = (ctx, tag, fn) =>
+    ctx && ctx.has(tagKey(tag)) ? ctx.get(tagKey(tag)) : fn();
+  Context.unsafeGet = Context.get;
   // ---- Schedule ----
   const isSchedule = (v) => !!(v && v._schedule);
   const makeSchedule = (next) => ({
@@ -246,10 +335,12 @@ function makeEffectModule() {
       const count = state || 0;
       return { done: false, delay: durationMs(base) * Math.pow(factor || 2, count), output: count + 1, state: count + 1 };
     }),
-    jittered: dualSchedule((self) => makeSchedule((state, input) => {
+    jittered: dualSchedule((self, opts) => makeSchedule((state, input) => {
       const step = self.next(state, input);
       if (step.done) return step;
-      return { ...step, delay: step.delay * (0.5 + Math.random()) };
+      const min = opts && opts.min !== undefined ? opts.min : 0.5;
+      const max = opts && opts.max !== undefined ? opts.max : 1.5;
+      return { ...step, delay: step.delay * (min + Math.random() * (max - min)) };
     })),
     whileInput: dualSchedule((self, pred) => makeSchedule((state, input) =>
       pred(input) ? self.next(state, input) : { done: true, output: undefined })),
@@ -286,6 +377,209 @@ function makeEffectModule() {
       return (self) => fn(self, ...args);
     };
   }
+  // ---- Schedule: cron + remaining combinators ----
+  const cronField = (text, min, max, names) => {
+    const values = new Set();
+    for (const part of text.split(",")) {
+      const [range, stepText] = part.split("/");
+      const step = stepText === undefined ? 1 : parseInt(stepText, 10);
+      if (!Number.isInteger(step) || step <= 0) throw new Error("Invalid cron step: " + part);
+      const parseValue = (token) => {
+        const named = names && names[token.toUpperCase()];
+        const value = named !== undefined ? named : parseInt(token, 10);
+        if (!Number.isInteger(value) || value < min || value > max)
+          throw new Error("Invalid cron value: " + token);
+        return value;
+      };
+      let lo, hi;
+      if (range === "*" || range === "?") { lo = min; hi = max; }
+      else if (range.includes("-")) {
+        const [a, b] = range.split("-");
+        lo = parseValue(a); hi = parseValue(b);
+      } else {
+        lo = parseValue(range);
+        hi = stepText === undefined ? lo : max;
+      }
+      for (let v = lo; v <= hi; v += step) values.add(v);
+    }
+    return values;
+  };
+  const cronAliases = {
+    "@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
+    "@hourly": "0 * * * *",
+  };
+  const monthNames = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6,
+    JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 };
+  const dowNames = { SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 };
+  const parseCron = (expression) => {
+    const text = cronAliases[expression.trim().toLowerCase()] || expression.trim();
+    const fields = text.split(/\s+/);
+    if (fields.length !== 5 && fields.length !== 6)
+      throw new Error("Invalid cron expression: " + expression);
+    const hasSeconds = fields.length === 6;
+    const f = hasSeconds ? fields : ["0", ...fields];
+    return {
+      seconds: cronField(f[0], 0, 59),
+      minutes: cronField(f[1], 0, 59),
+      hours: cronField(f[2], 0, 23),
+      days: cronField(f[3], 1, 31),
+      months: cronField(f[4], 1, 12, monthNames),
+      weekdays: cronField(f[5], 0, 7, dowNames),
+      dayRestricted: f[3] !== "*" && f[3] !== "?",
+      weekdayRestricted: f[5] !== "*" && f[5] !== "?",
+    };
+  };
+  const nextCronDate = (cron, from) => {
+    // Search forward second-by-second with field skipping, up to ~5 years
+    // (an impossible date such as Feb 31 never matches).
+    let t = Math.floor(from.getTime() / 1000) * 1000 + 1000;
+    const limit = t + 5 * 366 * 24 * 3600 * 1000;
+    while (t < limit) {
+      const d = new Date(t);
+      if (!cron.months.has(d.getMonth() + 1)) {
+        t = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+        continue;
+      }
+      const dayMatch = cron.days.has(d.getDate());
+      const weekdayMatch = cron.weekdays.has(d.getDay()) ||
+        (d.getDay() === 0 && cron.weekdays.has(7));
+      // Standard cron: when both day fields are restricted, either matches.
+      const dateMatch = cron.dayRestricted && cron.weekdayRestricted
+        ? dayMatch || weekdayMatch
+        : dayMatch && weekdayMatch;
+      if (!dateMatch) {
+        t = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+        continue;
+      }
+      if (!cron.hours.has(d.getHours())) {
+        t = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 1).getTime();
+        continue;
+      }
+      if (!cron.minutes.has(d.getMinutes())) {
+        t += (60 - d.getSeconds()) * 1000;
+        continue;
+      }
+      if (!cron.seconds.has(d.getSeconds())) { t += 1000; continue; }
+      return d;
+    }
+    throw new Error("Cron expression has no occurrence within 5 years");
+  };
+  Schedule.cron = (expression) => {
+    const cron = parseCron(expression);
+    return makeSchedule((state) => {
+      const now = Date.now();
+      const from = new Date(Math.max(now, state || 0));
+      const next = nextCronDate(cron, from);
+      return { done: false, delay: Math.max(0, next.getTime() - now),
+        output: next, state: next.getTime() };
+    });
+  };
+  Schedule.fibonacci = (base) => makeSchedule((state) => {
+    const a = state ? state.a : 1;
+    const b = state ? state.b : 1;
+    return { done: false, delay: durationMs(base) * a, output: a, state: { a: b, b: a + b } };
+  });
+  Schedule.linear = (base) => makeSchedule((state) => {
+    const count = (state || 0) + 1;
+    return { done: false, delay: durationMs(base) * count, output: count, state: count };
+  });
+  Schedule.fixed = (d) => makeSchedule((state) => {
+    const interval = durationMs(d);
+    const now = Date.now();
+    const start = state && state.start !== undefined ? state.start : now;
+    const count = (state && state.count) || 0;
+    const target = start + interval * (count + 1);
+    return { done: false, delay: Math.max(0, target - now),
+      output: count + 1, state: { start, count: count + 1 } };
+  });
+  Schedule.elapsed = makeSchedule((state) => {
+    const start = state || Date.now();
+    return { done: false, delay: 0, output: Date.now() - start, state: start };
+  });
+  Schedule.duration = (d) => makeSchedule((state) => state
+    ? { done: true, output: durationMs(d) }
+    : { done: false, delay: durationMs(d), output: durationMs(d), state: true });
+  Schedule.upTo = (opts) => dualSchedule((self) => makeSchedule((state, input) => {
+    const limit = durationMs(opts && opts.duration !== undefined ? opts.duration : opts);
+    const start = state && state.start !== undefined ? state.start : Date.now();
+    if (Date.now() - start >= limit) return { done: true, output: undefined };
+    const step = self.next(state && state.inner, input);
+    return step.done ? step : { ...step, state: { start, inner: step.state } };
+  }));
+  Schedule.whileOutput = dualSchedule((self, pred) => makeSchedule((state, input) => {
+    const step = self.next(state, input);
+    return step.done || pred(step.output) ? step : { done: true, output: step.output };
+  }));
+  Schedule.untilOutput = dualSchedule((self, pred) => makeSchedule((state, input) => {
+    const step = self.next(state, input);
+    return step.done || !pred(step.output) ? step : { done: true, output: step.output };
+  }));
+  Schedule.tapInput = dualSchedule((self, fn) => makeSchedule((state, input) => {
+    const step = self.next(state, input);
+    return step.done ? step : { ...step, tap: () => fn(input) };
+  }));
+  Schedule.tapOutput = dualSchedule((self, fn) => makeSchedule((state, input) => {
+    const step = self.next(state, input);
+    return step.done ? step : { ...step, tap: () => fn(step.output) };
+  }));
+  Schedule.addDelay = dualSchedule((self, fn) => makeSchedule((state, input) => {
+    const step = self.next(state, input);
+    return step.done ? step
+      : { ...step, delay: step.delay +
+          durationMs(fn({ input, output: step.output, duration: step.delay })) };
+  }));
+  Schedule.modifyDelay = dualSchedule((self, fn) => makeSchedule((state, input) => {
+    const step = self.next(state, input);
+    return step.done ? step
+      : { ...step, delay: durationMs(fn({ input, output: step.output, duration: step.delay })) };
+  }));
+  Schedule.resetAfter = dualSchedule((self, d) => makeSchedule((state, input) => {
+    const now = Date.now();
+    const stale = state && now - state.at >= durationMs(d);
+    const step = self.next(stale ? undefined : state && state.inner, input);
+    return step.done ? step : { ...step, state: { inner: step.state, at: now } };
+  }));
+  Schedule.collectAll = dualSchedule((self) => makeSchedule((state, input) => {
+    const step = self.next(state && state.inner, input);
+    const outputs = [...((state && state.outputs) || []), step.output];
+    return step.done
+      ? { done: true, output: outputs }
+      : { ...step, output: outputs, state: { inner: step.state, outputs } };
+  }));
+  Schedule.collectWhile = dualSchedule((self, pred) => makeSchedule((state, input) => {
+    const step = self.next(state && state.inner, input);
+    const outputs = [...((state && state.outputs) || [])];
+    if (!step.done && pred(step.output)) outputs.push(step.output);
+    return step.done || !pred(step.output)
+      ? { done: true, output: outputs }
+      : { ...step, output: outputs, state: { inner: step.state, outputs } };
+  }));
+  Schedule.min = (...args) => {
+    if (Array.isArray(args[0])) return args[0].reduce((acc, s) => Schedule.min(acc, s));
+    return dualSchedule((self, other) => makeSchedule((state, input) => {
+    const a = self.next(state && state.a, input);
+    const b = other.next(state && state.b, input);
+    if (a.done || b.done) return { done: true, output: [a.output, b.output] };
+    return { done: false, delay: Math.min(a.delay, b.delay),
+      output: [a.output, b.output], state: { a: a.state, b: b.state } };
+    }))(...args);
+  };
+  Schedule.max = (...args) => {
+    if (Array.isArray(args[0])) return args[0].reduce((acc, s) => Schedule.max(acc, s));
+    return dualSchedule((self, other) => makeSchedule((state, input) => {
+    const a = self.next(state && state.a, input);
+    const b = other.next(state && state.b, input);
+    if (a.done && b.done) return { done: true, output: [a.output, b.output] };
+    return { done: false,
+      delay: Math.max(a.done ? 0 : a.delay, b.done ? 0 : b.delay),
+      output: [a.output, b.output], state: { a: a.state, b: b.state } };
+    }))(...args);
+  };
+  Schedule.both = Schedule.intersect;
+  Schedule.either = Schedule.union;
+  Schedule.setInputType = dualSchedule((self) => self);
+  Schedule.delayed = (d) => Schedule.spaced(d);
   const toSchedule = (opts) => {
     if (isSchedule(opts)) return opts;
     if (typeof opts === "number") return Schedule.recurs(opts);
@@ -299,100 +593,447 @@ function makeEffectModule() {
   };
   // ---- Schema ----
   const isSchema = (v) => !!(v && v._schema);
-  const schemaError = (message) => { const e = new Error(message); e._tag = "SchemaError"; return e; };
+  class SchemaError extends Error {
+    constructor(message) { super(message); this._tag = "SchemaError"; this.name = "SchemaError"; }
+  }
+  const schemaError = (message) => new SchemaError(message);
   const typeName = (v) => v === null ? "null" : Array.isArray(v) ? "array" : typeof v;
-  const makeSchema = (kind, decode, extra) => Object.assign({
-    _schema: true, kind, decode, encode: decode,
-    pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this); },
-  }, extra || {});
+  // decode and encode are distinct directions (Effect Schema codecs):
+  // decode: Encoded -> Type, encode: Type -> Encoded.
+  const makeSchema = (kind, decode, extra) => {
+    const schema = Object.assign({
+      _schema: true, kind, decode, encode: decode,
+      pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this); },
+    }, extra || {});
+    return schema;
+  };
   const check = (pred, expected) => (v) => {
     if (!pred(v)) throw schemaError("Expected " + expected + ", actual " + typeName(v) + ": " + JSON.stringify(v));
     return v;
   };
+  const fieldSchema = (field) => (field && field.schema) || field;
+  // Struct field wrappers: optional (absent or undefined), optionalKey
+  // (absent only), tag/default (absent decodes to the default).
+  const structCodec = (fields, rest, make) => {
+    const run = (direction) => (v) => {
+      if (!v || typeof v !== "object" || Array.isArray(v))
+        throw schemaError("Expected object, actual " + typeName(v));
+      const out = {};
+      for (const [key, field] of Object.entries(fields)) {
+        const inner = fieldSchema(field);
+        const hasKey = Object.prototype.hasOwnProperty.call(v, key);
+        const present = hasKey && v[key] !== undefined;
+        if (hasKey && v[key] === undefined && field && field._optionalKey && !field._optional)
+          throw schemaError(key + ": Expected value, actual undefined");
+        if (!present) {
+          if (direction === "decode" && field && field._default !== undefined) {
+            out[key] = typeof field._default === "function" ? field._default() : field._default;
+            continue;
+          }
+          if (field && (field._optional || field._optionalKey || field._default !== undefined)) {
+            if (direction === "decode" && field._optional && key in v) out[key] = undefined;
+            continue;
+          }
+          if (direction === "encode" && field && field._encodingDefault !== undefined) {
+            out[key] = typeof field._encodingDefault === "function"
+              ? field._encodingDefault() : field._encodingDefault;
+            continue;
+          }
+          throw schemaError("Missing key: " + key);
+        }
+        try { out[key] = inner[direction](v[key]); }
+        catch (e) { throw schemaError(key + ": " + e.message); }
+      }
+      if (rest) {
+        for (const [key, val] of Object.entries(v)) {
+          if (key in fields) continue;
+          try { out[key] = rest[direction](val); }
+          catch (e) { throw schemaError(key + ": " + e.message); }
+        }
+      }
+      return make ? make(out) : out;
+    };
+    return { decode: run("decode"), encode: run("encode") };
+  };
+  const filterSchema = (schema, pred, opts) => makeSchema(schema.kind, (v) => {
+    const out = schema.decode(v);
+    if (!pred(out)) throw schemaError((opts && opts.message) || "Filter failed");
+    return out;
+  }, { encode: (v) => {
+    if (!pred(v)) throw schemaError((opts && opts.message) || "Filter failed");
+    return schema.encode(v);
+  }, schema });
+  const makeFilter = (pred, opts) => (schema) => filterSchema(schema, pred, opts);
+  const checkFilter = (pred, message) => makeFilter(pred, { message });
+  const classSchema = (id, fields, tag, isError) => {
+    // _tag is a literal field with a decoding default of the tag.
+    const effectiveFields = tag
+      ? { _tag: Object.assign(makeSchema("literal", check((v) => v === tag, JSON.stringify(tag))),
+          { _default: tag, schema: makeSchema("literal", check((v) => v === tag, JSON.stringify(tag))) }),
+          ...fields }
+      : fields;
+    const effCodec = structCodec(effectiveFields, null, null);
+    const Base = isError ? Error : Object;
+    class Klass extends Base {
+      constructor(props) {
+        const decoded = effCodec.decode(props || {});
+        if (isError) super(decoded.message || tag || id);
+        else super();
+        Object.assign(this, decoded);
+        if (isError) { this.name = tag || id; this._tag = decoded._tag || tag || id; }
+      }
+      static decode(v) { return new Klass(v); }
+      static encode(v) { return effCodec.encode(v); }
+    }
+    Klass._schema = true;
+    Klass.kind = isError ? "taggedError" : "class";
+    Klass.identifier = id;
+    Klass.fields = effectiveFields;
+    Klass.decode = function (v) { return v instanceof this ? v : new this(v); };
+    Klass.encode = (v) => effCodec.encode(v);
+    Klass.pipe = (...fns) => fns.reduce((acc, fn) => fn(acc), Klass);
+    return Klass;
+  };
   const Schema = {
+    SchemaError,
+    isSchemaError: (v) => v instanceof SchemaError || !!(v && v._tag === "SchemaError"),
     String: makeSchema("string", check((v) => typeof v === "string", "string")),
     Number: makeSchema("number", check((v) => typeof v === "number" && !Number.isNaN(v), "number")),
     Finite: makeSchema("number", check((v) => typeof v === "number" && Number.isFinite(v), "finite number")),
     Int: makeSchema("number", check((v) => Number.isInteger(v), "integer")),
     Boolean: makeSchema("boolean", check((v) => typeof v === "boolean", "boolean")),
+    BigInt: makeSchema("bigint", check((v) => typeof v === "bigint", "bigint")),
+    Symbol: makeSchema("symbol", check((v) => typeof v === "symbol", "symbol")),
     Unknown: makeSchema("unknown", (v) => v),
     Any: makeSchema("unknown", (v) => v),
+    Never: makeSchema("never", (v) => { throw schemaError("Expected never, actual " + JSON.stringify(v)); }),
+    Defect: makeSchema("defect", (v) => v),
     Void: makeSchema("void", (v) => { if (v !== undefined) throw schemaError("Expected void"); return v; }),
     Null: makeSchema("null", check((v) => v === null, "null")),
     Undefined: makeSchema("undefined", check((v) => v === undefined, "undefined")),
     Json: makeSchema("json", (v) => { JSON.stringify(v); return v; }),
+    ObjectKeyword: makeSchema("object", check((v) => v !== null && typeof v === "object", "object")),
     Literal: (...values) => makeSchema("literal", (v) => {
       if (!values.includes(v)) throw schemaError("Expected " + values.map((x) => JSON.stringify(x)).join(" | ") + ", actual " + JSON.stringify(v));
       return v;
-    }),
-    Struct: (fields) => makeSchema("struct", (v) => {
-      if (!v || typeof v !== "object" || Array.isArray(v))
-        throw schemaError("Expected object, actual " + typeName(v));
-      const out = {};
-      for (const [key, field] of Object.entries(fields)) {
-        if (v[key] === undefined) {
-          if (field && field._optional) continue;
-          throw schemaError("Missing key: " + key);
-        }
-        try { out[key] = (field._optional ? field.schema : field).decode(v[key]); }
-        catch (e) { throw schemaError(key + ": " + e.message); }
-      }
-      return out;
-    }),
+    }, { values }),
+    Literals: (values) => Schema.Literal(...values),
+    tag: (value) => Object.assign(
+      makeSchema("literal", check((v) => v === value, JSON.stringify(value)), { values: [value] }),
+      { _default: value }),
+    Struct: (fields) => {
+      const codec = structCodec(fields, null, null);
+      return makeSchema("struct", codec.decode, { encode: codec.encode, fields });
+    },
+    StructWithRest: (fields, rest) => {
+      const codec = structCodec(fields, fieldSchema(rest.valueSchema || rest), null);
+      return makeSchema("struct", codec.decode, { encode: codec.encode, fields, rest });
+    },
     Array: (item) => makeSchema("array", (v) => {
       if (!Array.isArray(v)) throw schemaError("Expected array, actual " + typeName(v));
       return v.map((x, i) => { try { return item.decode(x); } catch (e) { throw schemaError("[" + i + "]: " + e.message); } });
-    }),
-    Record: (keySchema, valueSchema) => makeSchema("record", (v) => {
-      if (!v || typeof v !== "object" || Array.isArray(v)) throw schemaError("Expected record");
-      const out = {};
-      for (const [k, val] of Object.entries(v)) { keySchema.decode(k); out[k] = valueSchema.decode(val); }
-      return out;
-    }),
-    Union: (...members) => makeSchema("union", (v) => {
-      let last;
-      for (const member of members) { try { return member.decode(v); } catch (e) { last = e; } }
-      throw schemaError("Expected union member: " + (last ? last.message : ""));
-    }),
+    }, { encode: (v) => {
+      if (!Array.isArray(v)) throw schemaError("Expected array, actual " + typeName(v));
+      return v.map((x, i) => { try { return item.encode(x); } catch (e) { throw schemaError("[" + i + "]: " + e.message); } });
+    }, item }),
+    NonEmptyArray: (item) => filterSchema(Schema.Array(item), (v) => v.length > 0,
+      { message: "Expected a non-empty array" }),
+    Record: (keySchema, valueSchema) => {
+      const run = (direction) => (v) => {
+        if (!v || typeof v !== "object" || Array.isArray(v)) throw schemaError("Expected record");
+        const out = {};
+        for (const [k, val] of Object.entries(v)) {
+          keySchema[direction](k);
+          try { out[k] = valueSchema[direction](val); }
+          catch (e) { throw schemaError(k + ": " + e.message); }
+        }
+        return out;
+      };
+      return makeSchema("record", run("decode"), { encode: run("encode"), valueSchema });
+    },
+    Union: (...members) => {
+      const flat = members.flat();
+      const run = (direction) => (v) => {
+        let last;
+        for (const member of flat) { try { return member[direction](v); } catch (e) { last = e; } }
+        throw schemaError("Expected union member: " + (last ? last.message : ""));
+      };
+      return makeSchema("union", run("decode"), { encode: run("encode"), members: flat });
+    },
     optional: (schema) => isSchema(schema)
-      ? Object.assign(makeSchema("optional", (v) => v === undefined ? undefined : schema.decode(v)), { _optional: true, schema })
+      ? Object.assign(makeSchema("optional", (v) => v === undefined ? undefined : schema.decode(v),
+          { encode: (v) => v === undefined ? undefined : schema.encode(v), schema }),
+          { _optional: true })
       : (s) => Schema.optional(s),
+    optionalKey: (schema) => isSchema(schema)
+      ? Object.assign(makeSchema("optional", (v) => schema.decode(v),
+          { encode: (v) => schema.encode(v), schema }), { _optionalKey: true })
+      : (s) => Schema.optionalKey(s),
+    optionalWith: (schema, opts) => {
+      const wrapped = opts && opts.exact ? Schema.optionalKey(schema) : Schema.optional(schema);
+      if (opts && opts.default !== undefined) wrapped._default = opts.default;
+      if (opts && opts.nullable) return Schema.NullOr(wrapped);
+      return wrapped;
+    },
     NullOr: (schema) => Schema.Union(Schema.Null, schema),
     UndefinedOr: (schema) => Schema.Union(Schema.Undefined, schema),
-    Tuple: (...items) => makeSchema("tuple", (v) => {
-      if (!Array.isArray(v) || v.length !== items.length) throw schemaError("Expected tuple of " + items.length);
-      return items.map((item, i) => item.decode(v[i]));
+    Tuple: (...items) => {
+      const run = (direction) => (v) => {
+        if (!Array.isArray(v) || v.length !== items.length)
+          throw schemaError("Expected tuple of " + items.length);
+        return items.map((item, i) => item[direction](v[i]));
+      };
+      return makeSchema("tuple", run("decode"), { encode: run("encode"), items });
+    },
+    filter: (pred, opts) => makeFilter(pred, opts),
+    makeFilter,
+    check: (pred, opts) => makeFilter(pred, opts),
+    int: () => checkFilter((v) => Number.isInteger(v), "Expected integer"),
+    isInt: () => checkFilter((v) => Number.isInteger(v), "Expected integer"),
+    minLength: (n) => checkFilter((v) => v.length >= n, "Expected length >= " + n),
+    isMinLength: (n) => checkFilter((v) => v.length >= n, "Expected length >= " + n),
+    maxLength: (n) => checkFilter((v) => v.length <= n, "Expected length <= " + n),
+    isMaxLength: (n) => checkFilter((v) => v.length <= n, "Expected length <= " + n),
+    pattern: (re) => checkFilter((v) => re.test(v), "Expected pattern " + re),
+    isPattern: (re) => checkFilter((v) => re.test(v), "Expected pattern " + re),
+    greaterThanOrEqualTo: (n) => checkFilter((v) => v >= n, "Expected >= " + n),
+    isGreaterThanOrEqualTo: (n) => checkFilter((v) => v >= n, "Expected >= " + n),
+    lessThanOrEqualTo: (n) => checkFilter((v) => v <= n, "Expected <= " + n),
+    isLessThanOrEqualTo: (n) => checkFilter((v) => v <= n, "Expected <= " + n),
+    isGreaterThan: (n) => checkFilter((v) => v > n, "Expected > " + n),
+    isLessThan: (n) => checkFilter((v) => v < n, "Expected < " + n),
+    isBetween: (min, max, opts) => checkFilter((v) =>
+      (opts && opts.exclusiveMin ? v > min : v >= min) &&
+      (opts && opts.exclusiveMax ? v < max : v <= max),
+      "Expected between " + min + " and " + max),
+    isNonEmpty: () => checkFilter((v) => v.length > 0, "Expected non-empty"),
+    isStartingWith: (prefix) => checkFilter((v) => v.startsWith(prefix), "Expected starting with " + JSON.stringify(prefix)),
+    isEndingWith: (suffix) => checkFilter((v) => v.endsWith(suffix), "Expected ending with " + JSON.stringify(suffix)),
+    isIncludes: (part) => checkFilter((v) => v.includes(part), "Expected including " + JSON.stringify(part)),
+    isUUID: () => checkFilter(
+      (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v),
+      "Expected UUID"),
+    NonEmptyString: null,
+    Trim: null,
+    brand: (name) => (schema) => Object.assign(
+      makeSchema(schema.kind, (v) => schema.decode(v), { encode: (v) => schema.encode(v), schema, brand: name }),
+      {}),
+    mutable: (schema) => schema,
+    readonly: (schema) => schema,
+    annotations: (ann) => (schema) => Object.assign(
+      makeSchema(schema.kind, schema.decode, { encode: schema.encode, schema, annotations: ann }),
+      schema.fields ? { fields: schema.fields } : {}),
+    annotate: (ann) => Schema.annotations(ann),
+    declare: (fn) => makeSchema("declare", (v) => {
+      if (!fn(v)) throw schemaError("Expected declared type, actual " + JSON.stringify(v));
+      return v;
     }),
-    filter: (pred, opts) => (schema) => makeSchema(schema.kind, (v) => {
-      const out = schema.decode(v);
-      if (!pred(out)) throw schemaError((opts && opts.message) || "Filter failed");
-      return out;
-    }),
-    int: () => Schema.filter((v) => Number.isInteger(v), { message: "Expected integer" }),
-    minLength: (n) => Schema.filter((v) => v.length >= n, { message: "Expected length >= " + n }),
-    maxLength: (n) => Schema.filter((v) => v.length <= n, { message: "Expected length <= " + n }),
-    pattern: (re) => Schema.filter((v) => re.test(v), { message: "Expected pattern " + re }),
-    greaterThanOrEqualTo: (n) => Schema.filter((v) => v >= n),
-    lessThanOrEqualTo: (n) => Schema.filter((v) => v <= n),
+    suspend: (fn) => makeSchema("suspend", (v) => fn().decode(v),
+      { encode: (v) => fn().encode(v) }),
+    transform: (from, to, opts) => makeSchema("transform",
+      (v) => opts.decode(from.decode(v)),
+      { encode: (v) => from.encode(opts.encode(to.decode(v))) }),
+    decodeTo: (to, opts) => (from) => Schema.transform(from, to, opts),
+    transformOrFail: (from, to, opts) => Schema.transform(from, to, opts),
+    withDecodingDefault: (value) => (schema) => Object.assign(
+      makeSchema(schema.kind, (v) => v === undefined
+        ? (typeof value === "function" ? value() : value) : schema.decode(v),
+        { encode: (v) => schema.encode(v), schema }),
+      { _default: value, _optional: true }),
+    withEncodingDefault: (value) => (schema) => Object.assign(
+      makeSchema(schema.kind, (v) => schema.decode(v),
+        { encode: (v) => v === undefined
+          ? (typeof value === "function" ? value() : value) : schema.encode(v), schema }),
+      { _encodingDefault: value, _optional: true }),
+    catchDecoding: (fn) => (schema) => makeSchema(schema.kind, (v) => {
+      try { return schema.decode(v); }
+      catch (e) { return fn(e, v); }
+    }, { encode: (v) => schema.encode(v), schema }),
+    NumberFromString: null,
+    IntFromString: null,
+    BooleanFromString: null,
+    BigIntFromString: null,
+    DateFromString: null,
+    Date: null,
+    Uint8Array: null,
+    Uint8ArrayFromBase64: null,
+    DurationFromString: null,
+    TemplateLiteral: (...parts) => {
+      let pattern = "^";
+      for (const part of parts) {
+        if (typeof part === "string") pattern += part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        else if (part && part.kind === "number") pattern += "-?\\d+(?:\\.\\d+)?";
+        else if (part && part.values) pattern += "(?:" + part.values.join("|") + ")";
+        else pattern += ".+?";
+      }
+      const re = new RegExp(pattern + "$");
+      return makeSchema("string", check((v) => typeof v === "string" && re.test(v), "template literal"));
+    },
+    Class: function () {
+      // Schema.Class<Self>()("id", fields) and Schema.Class("id", fields)
+      if (typeof arguments[0] === "string") return classSchema(arguments[0], arguments[1] || {}, null, false);
+      return (id, fields) => classSchema(id, fields || {}, null, false);
+    },
+    TaggedClass: function () {
+      if (typeof arguments[0] === "string")
+        return classSchema(arguments[0], arguments[2] || {}, arguments[1], false);
+      return (id, tag, fields) => classSchema(id, fields || {}, tag, false);
+    },
+    TaggedStruct: (tag, fields) => Schema.Struct({ _tag: Schema.tag(tag), ...fields }),
+    TaggedError: function () {
+      // Schema.TaggedError<Self>()("id", fields?) or
+      // Schema.TaggedError<Self>("id")("Tag", fields)
+      const make = (id, tag, fields) => classSchema(id, fields || {}, tag, true);
+      if (typeof arguments[0] === "string") {
+        const id = arguments[0];
+        if (arguments[1] && typeof arguments[1] === "object") return make(id, id, arguments[1]);
+        return (tag, fields) => make(id, tag, fields);
+      }
+      return (id, fields) => make(id, id, fields);
+    },
+    Enums: (obj) => Schema.Literal(...Object.values(obj)),
     isSchema,
     is: (schema) => (v) => { try { schema.decode(v); return true; } catch { return false; } },
     decodeUnknownSync: (schema) => (v) => schema.decode(v),
     encodeSync: (schema) => (v) => schema.encode(v),
     decodeUnknownEffect: (schema) => (v) => eff(async () => schema.decode(v)),
     encodeUnknownEffect: (schema) => (v) => eff(async () => schema.encode(v)),
+    decodeEffect: (schema) => (v) => eff(async () => schema.decode(v)),
+    encodeEffect: (schema) => (v) => eff(async () => schema.encode(v)),
     decodeUnknownOption: (schema) => (v) => {
       try { return { _tag: "Some", value: schema.decode(v) }; } catch { return { _tag: "None" }; }
     },
+    decodeUnknownResult: (schema) => (v) => {
+      try { return { _tag: "Success", value: schema.decode(v) }; }
+      catch (e) { return { _tag: "Failure", cause: e }; }
+    },
+    decodeUnknownPromise: (schema) => async (v) => schema.decode(v),
+    encodePromise: (schema) => async (v) => schema.encode(v),
     fromJsonString: (schema) => makeSchema("jsonString", (v) => {
       if (typeof v !== "string") throw schemaError("Expected JSON string");
-      return schema.decode(JSON.parse(v));
+      let parsed;
+      try { parsed = JSON.parse(v); } catch { throw schemaError("Expected JSON string"); }
+      return schema.decode(parsed);
+    }, { encode: (v) => JSON.stringify(schema.encode(v)), schema }),
+    toType: (schema) => schema,
+    toEncoded: (schema) => schema,
+    toCodecJson: (schema) => makeSchema("json", (v) => schema.decode(v),
+      { encode: (v) => schema.encode(v), schema }),
+    toStandardSchemaV1: (schema) => ({
+      "~standard": {
+        version: 1, vendor: "effect",
+        validate: (v) => {
+          try { return { value: schema.decode(v) }; }
+          catch (e) { return { issues: [{ message: e.message }] }; }
+        },
+      },
     }),
-    suspend: (fn) => makeSchema("suspend", (v) => fn().decode(v)),
-    transform: (from, to, opts) => Object.assign(makeSchema("transform", (v) => opts.decode(from.decode(v))),
-      { encode: (v) => from.encode(opts.encode(to.decode(v))) }),
-    TaggedStruct: (tag, fields) => Schema.Struct({ _tag: Schema.Literal(tag), ...fields }),
-    Enums: (obj) => Schema.Literal(...Object.values(obj)),
+    toJsonSchemaDocument: (schema) => ({ schema: jsonSchemaOf(schema), definitions: {} }),
+    toTaggedUnion: (tagField) => (schema) => {
+      const members = schema.members || [schema];
+      const tagged = makeSchema("union", schema.decode, { encode: schema.encode, members });
+      tagged.cases = {};
+      for (const member of members) {
+        const field = member.fields && member.fields[tagField || "_tag"];
+        const value = field && (field._default !== undefined ? field._default
+          : field.values && field.values[0]);
+        if (value !== undefined) tagged.cases[value] = member;
+      }
+      tagged.match = (value, cases) => {
+        const fn = cases[value[tagField || "_tag"]];
+        if (!fn) throw schemaError("No case for tag " + value[tagField || "_tag"]);
+        return fn(value);
+      };
+      tagged.is = (tag) => (value) => value && value[tagField || "_tag"] === tag;
+      return tagged;
+    },
   };
+  Schema.NonEmptyString = filterSchema(Schema.String, (v) => v.length > 0,
+    { message: "Expected a non-empty string" });
+  Schema.Trim = makeSchema("string", (v) => Schema.String.decode(v).trim(),
+    { encode: (v) => Schema.String.decode(v).trim() });
+  Schema.NumberFromString = makeSchema("number", (v) => {
+    if (typeof v !== "string" || v.trim() === "" || Number.isNaN(Number(v)))
+      throw schemaError("Expected number string, actual " + JSON.stringify(v));
+    return Number(v);
+  }, { encode: (v) => String(Schema.Number.decode(v)) });
+  Schema.IntFromString = makeSchema("number", (v) => {
+    const n = Schema.NumberFromString.decode(v);
+    if (!Number.isInteger(n)) throw schemaError("Expected integer string, actual " + JSON.stringify(v));
+    return n;
+  }, { encode: (v) => String(Schema.Int.decode(v)) });
+  Schema.BooleanFromString = makeSchema("boolean", (v) => {
+    if (v === "true") return true;
+    if (v === "false") return false;
+    throw schemaError("Expected boolean string, actual " + JSON.stringify(v));
+  }, { encode: (v) => String(Schema.Boolean.decode(v)) });
+  Schema.BigIntFromString = makeSchema("bigint", (v) => {
+    try { return BigInt(v); } catch { throw schemaError("Expected bigint string, actual " + JSON.stringify(v)); }
+  }, { encode: (v) => String(v) });
+  Schema.Date = makeSchema("date", (v) => {
+    const d = v instanceof Date ? v : new Date(v);
+    if (Number.isNaN(d.getTime())) throw schemaError("Expected date, actual " + JSON.stringify(v));
+    return d;
+  }, { encode: (v) => (v instanceof Date ? v : new Date(v)).getTime() });
+  Schema.DateFromString = makeSchema("date", (v) => {
+    if (typeof v !== "string") throw schemaError("Expected date string");
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) throw schemaError("Expected date string, actual " + JSON.stringify(v));
+    return d;
+  }, { encode: (v) => (v instanceof Date ? v : new Date(v)).toISOString() });
+  Schema.Uint8Array = makeSchema("uint8array",
+    check((v) => v instanceof Uint8Array, "Uint8Array"));
+  const bytesToBase64 = (bytes) => {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000)
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  };
+  const base64ToBytes = (text) => {
+    const binary = atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  };
+  Schema.Uint8ArrayFromBase64 = makeSchema("uint8array", (v) => {
+    if (typeof v !== "string") throw schemaError("Expected base64 string");
+    try { return base64ToBytes(v); }
+    catch { throw schemaError("Expected base64 string, actual " + JSON.stringify(v)); }
+  }, { encode: (v) => bytesToBase64(v) });
+  Schema.DurationFromString = makeSchema("duration", (v) => {
+    if (typeof v !== "string") throw schemaError("Expected duration string");
+    return { _tag: "Millis", millis: durationMs(v) };
+  }, { encode: (v) => durationMs(v) + "ms" });
+  Schema.JsonObject = Schema.Record(Schema.String, Schema.Json);
+  Schema.JsonArray = Schema.Array(Schema.Json);
+  function jsonSchemaOf(schema) {
+    if (!isSchema(schema)) return {};
+    const inner = fieldSchema(schema);
+    switch (inner.kind) {
+      case "string": return { type: "string" };
+      case "number": return { type: "number" };
+      case "boolean": return { type: "boolean" };
+      case "null": return { type: "null" };
+      case "literal": return inner.values && inner.values.length === 1
+        ? { const: inner.values[0] } : { enum: inner.values || [] };
+      case "array": return { type: "array", items: jsonSchemaOf(inner.item) };
+      case "tuple": return { type: "array", prefixItems: (inner.items || []).map(jsonSchemaOf) };
+      case "record": return { type: "object", additionalProperties: jsonSchemaOf(inner.valueSchema) };
+      case "union": return { anyOf: (inner.members || []).map(jsonSchemaOf) };
+      case "struct": case "class": case "taggedError": {
+        const properties = {};
+        const required = [];
+        for (const [key, field] of Object.entries(inner.fields || {})) {
+          properties[key] = jsonSchemaOf(fieldSchema(field));
+          if (!(field._optional || field._optionalKey || field._default !== undefined))
+            required.push(key);
+        }
+        return { type: "object", properties, required, additionalProperties: false };
+      }
+      case "optional": return jsonSchemaOf(inner.schema);
+      default: return inner.schema ? jsonSchemaOf(inner.schema) : {};
+    }
+  }
   Schema.decodeSync = Schema.decodeUnknownSync;
   Schema.encodeUnknownSync = Schema.encodeSync;
   // Value-schema validation for RPC (core/src/rpc.ts parse/encode):
@@ -476,8 +1117,8 @@ function makeEffectModule() {
     [Symbol.asyncIterator]() { return this._make(normalizeEnv(null)); }
   }
   const isStream = (v) => v instanceof StreamImpl;
-  const dualStream = (fn) => function (...args) {
-    if (args.length >= fn.length && isStream(args[0])) return fn(...args);
+  const dualStream = (fn, dataFirstArity) => function (...args) {
+    if (args.length >= (dataFirstArity || fn.length) && isStream(args[0])) return fn(...args);
     return (self) => fn(self, ...args);
   };
   const Stream = {
@@ -551,6 +1192,453 @@ function makeEffectModule() {
       for await (const item of self._make(childEnv(env, { context: Context.merge(env.context, provided) }))) yield item;
     })),
   };
+  // ---- Stream: concurrency, backpressure, remaining operators ----
+  // Pull-based async generators are inherently backpressured; buffer
+  // decouples producer and consumer with a bounded queue (the producer
+  // pauses while the queue is full), and merge pulls concurrently.
+  const streamFrom = (make) => new StreamImpl(make);
+  Stream.concat = dualStream((self, other) => streamFrom(async function* (env) {
+    for await (const item of self._make(env)) yield item;
+    for await (const item of other._make(env)) yield item;
+  }));
+  Stream.merge = dualStream((self, other, opts) => Stream.mergeAll([self, other], opts), 2);
+  Stream.mergeAll = (streams, opts) => streamFrom(async function* (env) {
+    const iterators = streams.map((s) => s._make(env));
+    const pending = new Map();
+    const pull = (i) => {
+      if (!pending.has(i))
+        pending.set(i, iterators[i].next().then(
+          (result) => ({ i, result }), (error) => ({ i, error })));
+      return pending.get(i);
+    };
+    try {
+      let active = iterators.length;
+      while (active > 0) {
+        const { i, result, error } = await Promise.race(
+          iterators.map((_, idx) => pending.has(idx) || iterators[idx] ? pull(idx) : null)
+            .filter(Boolean));
+        pending.delete(i);
+        if (error) throw error;
+        if (result.done) { iterators[i] = null; active--; continue; }
+        yield result.value;
+      }
+    } finally {
+      for (const it of iterators) if (it && it.return) await it.return().catch(() => {});
+    }
+  });
+  Stream.zip = dualStream((self, other) => Stream.zipWith(self, other, (a, b) => [a, b]));
+  Stream.zipWith = dualStream((self, other, fn) => streamFrom(async function* (env) {
+    const a = self._make(env);
+    const b = other._make(env);
+    try {
+      while (true) {
+        const [ra, rb] = await Promise.all([a.next(), b.next()]);
+        if (ra.done || rb.done) break;
+        yield fn(ra.value, rb.value);
+      }
+    } finally {
+      if (a.return) await a.return().catch(() => {});
+      if (b.return) await b.return().catch(() => {});
+    }
+  }));
+  Stream.interleave = dualStream((self, other) => streamFrom(async function* (env) {
+    const a = self._make(env);
+    const b = other._make(env);
+    let aDone = false, bDone = false;
+    while (!aDone || !bDone) {
+      if (!aDone) { const r = await a.next(); if (r.done) aDone = true; else yield r.value; }
+      if (!bDone) { const r = await b.next(); if (r.done) bDone = true; else yield r.value; }
+    }
+  }));
+  Stream.buffer = dualStream((self, opts) => streamFrom(async function* (env) {
+    const capacity = typeof opts === "number" ? opts
+      : opts && opts.capacity !== undefined ? opts.capacity : 16;
+    const queue = [];
+    let done = false, failure = null, wakeConsumer = null, wakeProducer = null;
+    const iterator = self._make(env);
+    const producer = (async () => {
+      try {
+        while (true) {
+          const result = await iterator.next();
+          if (result.done) break;
+          while (queue.length >= capacity && !done)
+            await new Promise((resolve) => { wakeProducer = resolve; });
+          if (done) break;
+          queue.push(result.value);
+          if (wakeConsumer) { wakeConsumer(); wakeConsumer = null; }
+        }
+      } catch (e) { failure = e; }
+      done = true;
+      if (wakeConsumer) { wakeConsumer(); wakeConsumer = null; }
+    })();
+    producer.catch(() => {});
+    try {
+      while (true) {
+        while (queue.length === 0 && !done)
+          await new Promise((resolve) => { wakeConsumer = resolve; });
+        if (queue.length > 0) {
+          const value = queue.shift();
+          if (wakeProducer) { wakeProducer(); wakeProducer = null; }
+          yield value;
+          continue;
+        }
+        if (failure) throw failure;
+        break;
+      }
+    } finally {
+      done = true;
+      if (wakeProducer) wakeProducer();
+      if (iterator.return) await iterator.return().catch(() => {});
+    }
+  }));
+  Stream.mapEffect = dualStream((self, fn, opts) => {
+    const concurrency = opts && opts.concurrency;
+    if (!concurrency || concurrency === 1)
+      return streamFrom(async function* (env) {
+        for await (const item of self._make(env)) yield await runEff(fn(item), env);
+      });
+    const limit = concurrency === "unbounded" ? Infinity : concurrency;
+    return streamFrom(async function* (env) {
+      const iterator = self._make(env);
+      const window = [];
+      let exhausted = false;
+      try {
+        while (true) {
+          while (!exhausted && window.length < limit) {
+            const result = await iterator.next();
+            if (result.done) { exhausted = true; break; }
+            const promise = runEff(fn(result.value), env);
+            promise.catch(() => {});
+            window.push(promise);
+          }
+          if (window.length === 0) break;
+          yield await window.shift();
+        }
+      } finally {
+        if (iterator.return) await iterator.return().catch(() => {});
+      }
+    });
+  }, 2);
+  Stream.flatMap = dualStream((self, fn, opts) => {
+    const concurrency = opts && opts.concurrency;
+    if (!concurrency || concurrency === 1)
+      return streamFrom(async function* (env) {
+        for await (const item of self._make(env)) {
+          const inner = fn(item);
+          for await (const value of (isStream(inner) ? inner._make(env) : inner)) yield value;
+        }
+      });
+    return streamFrom(async function* (env) {
+      const inners = [];
+      for await (const item of self._make(env)) inners.push(fn(item));
+      for await (const value of Stream.mergeAll(inners)._make(env)) yield value;
+    });
+  }, 2);
+  Stream.filterEffect = dualStream((self, pred) => streamFrom(async function* (env) {
+    for await (const item of self._make(env))
+      if (await runEff(pred(item), env)) yield item;
+  }));
+  Stream.takeWhile = dualStream((self, pred) => streamFrom(async function* (env) {
+    for await (const item of self._make(env)) {
+      if (!pred(item)) break;
+      yield item;
+    }
+  }));
+  Stream.dropWhile = dualStream((self, pred) => streamFrom(async function* (env) {
+    let dropping = true;
+    for await (const item of self._make(env)) {
+      if (dropping && pred(item)) continue;
+      dropping = false;
+      yield item;
+    }
+  }));
+  Stream.takeUntil = dualStream((self, pred) => streamFrom(async function* (env) {
+    for await (const item of self._make(env)) {
+      yield item;
+      if (pred(item)) break;
+    }
+  }));
+  Stream.mapError = dualStream((self, fn) => streamFrom(async function* (env) {
+    try { for await (const item of self._make(env)) yield item; }
+    catch (e) { if (isInterrupted(e)) throw e; throw fn(e); }
+  }));
+  Stream.catchTag = dualStream((self, tag, fn) => streamFrom(async function* (env) {
+    try { for await (const item of self._make(env)) yield item; }
+    catch (e) {
+      if (isInterrupted(e) || !e || e._tag !== tag) throw e;
+      const inner = fn(e);
+      for await (const value of (isStream(inner) ? inner._make(env) : inner)) yield value;
+    }
+  }));
+  Stream.ensuring = dualStream((self, fin) => streamFrom(async function* (env) {
+    try { for await (const item of self._make(env)) yield item; }
+    finally {
+      await runEff(typeof fin === "function" ? fin() : fin,
+        childEnv(env, { uninterruptible: true })).catch(() => {});
+    }
+  }));
+  Stream.onEnd = dualStream((self, fn) => streamFrom(async function* (env) {
+    for await (const item of self._make(env)) yield item;
+    await runEff(typeof fn === "function" ? fn() : fn, env);
+  }));
+  Stream.onStart = dualStream((self, fn) => streamFrom(async function* (env) {
+    await runEff(typeof fn === "function" ? fn() : fn, env);
+    for await (const item of self._make(env)) yield item;
+  }));
+  Stream.interruptWhen = dualStream((self, effect) => streamFrom(async function* (env) {
+    const iterator = self._make(env);
+    const signal = runEff(effect, env).then(() => ({ interrupted: true }));
+    signal.catch(() => {});
+    try {
+      while (true) {
+        const result = await Promise.race([
+          iterator.next().then((r) => ({ next: r })), signal]);
+        if (result.interrupted) break;
+        if (result.next.done) break;
+        yield result.next.value;
+      }
+    } finally {
+      if (iterator.return) await iterator.return().catch(() => {});
+    }
+  }));
+  Stream.unwrap = (effect) => streamFrom(async function* (env) {
+    const inner = await runEff(effect, env);
+    for await (const item of inner._make(env)) yield item;
+  });
+  Stream.suspend = (fn) => streamFrom(async function* (env) {
+    for await (const item of fn()._make(env)) yield item;
+  });
+  Stream.range = (start, end) => streamFrom(async function* () {
+    for (let i = start; i <= end; i++) yield i;
+  });
+  Stream.iterate = (initial, fn) => streamFrom(async function* () {
+    let value = initial;
+    while (true) { yield value; value = fn(value); }
+  });
+  Stream.unfold = (initial, fn) => streamFrom(async function* (env) {
+    let state = initial;
+    while (true) {
+      const result = await runEff(fn(state), env);
+      if (!result || result._tag === "None") break;
+      const [value, next] = result._tag === "Some" ? result.value : result;
+      yield value;
+      state = next;
+    }
+  });
+  Stream.paginate = (initial, fn) => streamFrom(async function* (env) {
+    let state = initial;
+    while (true) {
+      const [chunk, next] = await runEff(fn(state), env);
+      for (const item of chunk) yield item;
+      if (!next || next._tag === "None") break;
+      state = next._tag === "Some" ? next.value : next;
+    }
+  });
+  Stream.repeatEffect = (effect) => streamFrom(async function* (env) {
+    while (true) yield await runEff(effect, env);
+  });
+  Stream.fromEffectRepeat = Stream.repeatEffect;
+  Stream.fromArray = (items) => Stream.fromIterable(items);
+  Stream.die = (e) => Stream.fail(e instanceof Error ? e : new Error(String(e)));
+  Stream.zipWithIndex = dualStream((self) => streamFrom(async function* (env) {
+    let index = 0;
+    for await (const item of self._make(env)) yield [item, index++];
+  }));
+  Stream.withPrevious = dualStream((self) => streamFrom(async function* (env) {
+    let previous = { _tag: "None" };
+    for await (const item of self._make(env)) {
+      yield [previous, item];
+      previous = { _tag: "Some", value: item };
+    }
+  }));
+  Stream.dedupe = dualStream((self) => streamFrom(async function* (env) {
+    let last, first = true;
+    for await (const item of self._make(env)) {
+      if (first || item !== last) yield item;
+      first = false;
+      last = item;
+    }
+  }));
+  Stream.grouped = dualStream((self, n) => streamFrom(async function* (env) {
+    let group = [];
+    for await (const item of self._make(env)) {
+      group.push(item);
+      if (group.length >= n) { yield group; group = []; }
+    }
+    if (group.length > 0) yield group;
+  }));
+  Stream.sliding = dualStream((self, windowSize, step) => streamFrom(async function* (env) {
+    const stride = step || 1;
+    let window = [];
+    let since = 0;
+    for await (const item of self._make(env)) {
+      window.push(item);
+      if (window.length > windowSize) window.shift();
+      since++;
+      if (window.length === windowSize && since >= stride) { yield [...window]; since = 0; }
+    }
+  }));
+  Stream.intersperse = dualStream((self, separator) => streamFrom(async function* (env) {
+    let first = true;
+    for await (const item of self._make(env)) {
+      if (!first) yield separator;
+      first = false;
+      yield item;
+    }
+  }));
+  Stream.debounce = dualStream((self, d) => streamFrom(async function* (env) {
+    const iterator = self._make(env);
+    let pending = iterator.next();
+    pending.catch(() => {});
+    let buffered, hasBuffered = false;
+    try {
+      while (true) {
+        const race = hasBuffered
+          ? await Promise.race([
+              pending.then((r) => ({ next: r })),
+              sleepMs(durationMs(d)).then(() => ({ timeout: true }))])
+          : { next: await pending };
+        if (race.timeout) {
+          yield buffered;
+          hasBuffered = false;
+          continue;
+        }
+        if (race.next.done) {
+          if (hasBuffered) yield buffered;
+          break;
+        }
+        buffered = race.next.value;
+        hasBuffered = true;
+        pending = iterator.next();
+        pending.catch(() => {});
+      }
+    } finally {
+      if (iterator.return) await iterator.return().catch(() => {});
+    }
+  }));
+  Stream.timeout = dualStream((self, d) => streamFrom(async function* (env) {
+    const iterator = self._make(env);
+    try {
+      while (true) {
+        const result = await Promise.race([
+          iterator.next(),
+          sleepMs(durationMs(d)).then(() => null)]);
+        if (result === null) {
+          const e = new Error("Operation timed out");
+          e._tag = "TimeoutException";
+          throw e;
+        }
+        if (result.done) break;
+        yield result.value;
+      }
+    } finally {
+      if (iterator.return) await iterator.return().catch(() => {});
+    }
+  }));
+  Stream.retry = dualStream((self, opts) => streamFrom(async function* (env) {
+    const schedule = toSchedule(opts);
+    let state;
+    while (true) {
+      try {
+        for await (const item of self._make(env)) yield item;
+        return;
+      } catch (e) {
+        if (isInterrupted(e)) throw e;
+        const step = schedule.next(state, e);
+        if (step.done) throw e;
+        state = step.state;
+        if (step.tap) await runEff(step.tap(), env);
+        if (step.delay > 0) await sleepMs(step.delay);
+      }
+    }
+  }));
+  Stream.repeat = dualStream((self, opts) => streamFrom(async function* (env) {
+    const schedule = toSchedule(opts);
+    let state;
+    while (true) {
+      for await (const item of self._make(env)) yield item;
+      const step = schedule.next(state, undefined);
+      if (step.done) return;
+      state = step.state;
+      if (step.delay > 0) await sleepMs(step.delay);
+    }
+  }));
+  Stream.decodeText = dualStream((self) => streamFrom(async function* (env) {
+    const decoder = new TextDecoder();
+    for await (const chunk of self._make(env)) {
+      const text = decoder.decode(chunk, { stream: true });
+      if (text) yield text;
+    }
+    const tail = decoder.decode();
+    if (tail) yield tail;
+  }));
+  Stream.encodeText = dualStream((self) => streamFrom(async function* (env) {
+    const encoder = new TextEncoder();
+    for await (const chunk of self._make(env)) yield encoder.encode(chunk);
+  }));
+  Stream.splitLines = dualStream((self) => streamFrom(async function* (env) {
+    let buffer = "";
+    for await (const chunk of self._make(env)) {
+      buffer += chunk;
+      let index;
+      while ((index = buffer.indexOf("\n")) >= 0) {
+        yield buffer.slice(0, index).replace(/\r$/, "");
+        buffer = buffer.slice(index + 1);
+      }
+    }
+    if (buffer) yield buffer.replace(/\r$/, "");
+  }));
+  Stream.mkString = dualStream((self, separator) => eff(async (env) => {
+    const parts = [];
+    for await (const item of self._make(env)) parts.push(String(item));
+    return parts.join(separator || "");
+  }), 1);
+  Stream.mkUint8Array = dualStream((self) => eff(async (env) => {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of self._make(env)) { chunks.push(chunk); total += chunk.length; }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length; }
+    return out;
+  }));
+  Stream.runHead = dualStream((self) => eff(async (env) => {
+    for await (const item of self._make(env)) return { _tag: "Some", value: item };
+    return { _tag: "None" };
+  }));
+  Stream.runLast = dualStream((self) => eff(async (env) => {
+    let last = { _tag: "None" };
+    for await (const item of self._make(env)) last = { _tag: "Some", value: item };
+    return last;
+  }));
+  Stream.runCount = dualStream((self) => eff(async (env) => {
+    let count = 0;
+    for await (const _ of self._make(env)) count++;
+    return count;
+  }));
+  Stream.fromQueue = (queue) => streamFrom(async function* (env) {
+    while (true) {
+      let value;
+      try { value = await runEff(queue.take, env); }
+      catch (e) { if (isInterrupted(e)) return; throw e; }
+      yield value;
+    }
+  });
+  Stream.fromPubSub = (pubsub) => streamFrom(async function* (env) {
+    const queue = await runEff(pubsub.subscribe, env);
+    try {
+      while (true) {
+        try { yield await runEff(queue.take, env); }
+        catch (e) { if (isInterrupted(e)) return; throw e; }
+      }
+    } finally {
+      if (queue.shutdown) await runEff(queue.shutdown, env).catch(() => {});
+    }
+  });
+  Stream.provideContext = dualStream((self, context) => streamFrom((env) =>
+    self._make(childEnv(env, { context }))));
+  Stream.toAsyncIterableWith = dualStream((self) => streamFrom((env) => self._make(env)));
+  Stream.toAsyncIterable = Stream.toAsyncIterableWith;
   Stream.catch = Stream.catchAll;
   Stream.runFold = dualStream((self, initial, fn) => eff(async (env) => {
     let acc = initial;
@@ -559,8 +1647,8 @@ function makeEffectModule() {
   }));
   // ---- Effect ----
   const Effect = {
-    succeed: (v) => eff(async () => v),
-    sync: (fn) => eff(async () => fn()),
+    succeed: (v) => eff(async () => v, () => v),
+    sync: (fn) => eff(async () => fn(), () => fn()),
     promise: (fn) => eff(async () => fn()),
     tryPromise: (opts) => eff(async () => {
       try { return await (typeof opts === "function" ? opts() : opts.try()); }
@@ -570,10 +1658,10 @@ function makeEffectModule() {
       try { return typeof opts === "function" ? opts() : opts.try(); }
       catch (e) { throw opts && opts.catch ? opts.catch(e) : e; }
     }),
-    fail: (e) => eff(async () => { throw e; }),
+    fail: (e) => eff(async () => { throw e; }, () => { throw e; }),
     die: (e) => eff(async () => { throw e instanceof Error ? e : new Error(String(e)); }),
-    void: eff(async () => undefined),
-    unit: eff(async () => undefined),
+    void: eff(async () => undefined, () => undefined),
+    unit: eff(async () => undefined, () => undefined),
     never: eff(() => new Promise(() => {})),
     interrupt: eff(async () => { throw new InterruptedError(); }),
     suspend: (fn) => eff((env) => runEff(fn(), env)),
@@ -596,8 +1684,12 @@ function makeEffectModule() {
         return isEff(out) ? out : eff(async () => out);
       };
     },
-    map: dual((self, fn) => eff(async (env) => fn(await runEff(self, env)))),
-    flatMap: dual((self, fn) => eff(async (env) => runEff(fn(await runEff(self, env)), env))),
+    map: dual((self, fn) => eff(async (env) => fn(await runEff(self, env)),
+      self._sync ? () => fn(self._sync()) : undefined)),
+    flatMap: dual((self, fn) => eff(async (env) => runEff(fn(await runEff(self, env)), env),
+      self._sync ? () => { const next = fn(self._sync());
+        if (!next._sync) throw new Error("Effect.runSync: asynchronous effect");
+        return next._sync(); } : undefined)),
     tap: dual((self, fn) => eff(async (env) => { const v = await runEff(self, env); await runEff(fn(v), env); return v; })),
     catch: dual((self, fn) => eff(async (env) => {
       try { return await runEff(self, env); }
@@ -639,7 +1731,10 @@ function makeEffectModule() {
     fork: dual((self) => eff(async (env) => forkFiber(self, env, false))),
     forkScoped: dual((self) => eff(async (env) => forkFiber(self, env, true))),
     forkDaemon: dual((self) => eff(async (env) => forkFiber(self, env, false))),
-    sleep: (d) => eff(() => sleepMs(durationMs(d))),
+    sleep: (d) => eff((env) => new Promise((resolve) => {
+      const timer = setTimeout(resolve, Math.max(0, Math.min(durationMs(d), 2147483647)));
+      if (env.signal) env.signal.cancelers.push(async () => clearTimeout(timer));
+    })),
     all: (items, opts) => eff(async (env) => {
       const list = Array.isArray(items) ? items : Object.values(items);
       const concurrency = opts && opts.concurrency;
@@ -673,8 +1768,9 @@ function makeEffectModule() {
       return runEff(self, childEnv(env, { context: Context.add(env.context, tag, impl) }));
     })),
     provide: dual((self, layer) => eff(async (env) => {
-      const provided = isLayer(layer) ? await layer.build(env) : layer;
-      return runEff(self, childEnv(env, { context: Context.merge(env.context, provided) }));
+      const buildEnv = childEnv(env, { memoMap: env.memoMap || new Map() });
+      const provided = isLayer(layer) ? await layer.build(buildEnv) : layer;
+      return runEff(self, childEnv(buildEnv, { context: Context.merge(env.context, provided) }));
     })),
     annotateLogs: dual((self) => self),
     withSpan: dual((self) => self),
@@ -710,6 +1806,7 @@ function makeEffectModule() {
           const step = schedule.next(state, e);
           if (step.done) throw e;
           state = step.state;
+          if (step.tap) await runEff(step.tap(), env);
           if (step.delay > 0) await runEff(Effect.sleep(step.delay), env);
         }
       }
@@ -724,6 +1821,7 @@ function makeEffectModule() {
         output = step.output;
         if (step.done) return output;
         state = step.state;
+        if (step.tap) await runEff(step.tap(), env);
         if (step.delay > 0) await runEff(Effect.sleep(step.delay), env);
       }
     })),
@@ -744,7 +1842,10 @@ function makeEffectModule() {
       runEff(self, childEnv(env, { uninterruptible: false })))),
     isEffect: (v) => isEff(v),
     runPromise: (self) => runEff(self, null),
-    runSync: (self) => { throw new Error("Effect.runSync is not supported in the plugin host"); },
+    runSync: (self) => {
+      if (self && self._sync) return self._sync();
+      throw new Error("Effect.runSync: asynchronous effect cannot be run synchronously");
+    },
   };
   Effect.andThen = Effect.flatMap;
   Effect.catchAll = Effect.catch;
@@ -761,36 +1862,334 @@ function makeEffectModule() {
       throw e;
     }
   }));
+  // ---- Effect: remaining combinators ----
+  Effect.flip = dual((self) => eff(async (env) => {
+    try { await runEff(self, env); }
+    catch (e) { if (isInterrupted(e)) throw e; return e; }
+    throw new Error("Effect.flip: effect succeeded");
+  }));
+  Effect.orDie = dual((self) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) { throw e instanceof Error ? e : new Error(String(e)); }
+  }));
+  Effect.dieMessage = (message) => Effect.die(new Error(message));
+  Effect.mapError = dual((self, fn) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) { if (isInterrupted(e)) throw e; throw fn(e); }
+  }));
+  Effect.catchTag = dual((self, tag, fn) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) {
+      if (isInterrupted(e) || !e || e._tag !== tag) throw e;
+      return runEff(fn(e), env);
+    }
+  }));
+  Effect.catchTags = dual((self, handlers) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) {
+      if (isInterrupted(e) || !e || !handlers[e._tag]) throw e;
+      return runEff(handlers[e._tag](e), env);
+    }
+  }));
+  Effect.catchCause = dual((self, fn) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) { return runEff(fn(e), env); }
+  }));
+  Effect.tapCause = dual((self, fn) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) { await runEff(fn(e), env).catch(() => {}); throw e; }
+  }));
+  Effect.tapBoth = dual((self, opts) => eff(async (env) => {
+    try {
+      const value = await runEff(self, env);
+      if (opts.onSuccess) await runEff(opts.onSuccess(value), env);
+      return value;
+    } catch (e) {
+      if (opts.onFailure) await runEff(opts.onFailure(e), env).catch(() => {});
+      throw e;
+    }
+  }));
+  Effect.orElseSucceed = dual((self, fn) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) { if (isInterrupted(e)) throw e; return typeof fn === "function" ? fn() : fn; }
+  }));
+  Effect.orElseFail = dual((self, fn) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) { if (isInterrupted(e)) throw e; throw typeof fn === "function" ? fn() : fn; }
+  }));
+  Effect.option = dual((self) => eff(async (env) => {
+    try { return { _tag: "Some", value: await runEff(self, env) }; }
+    catch (e) { if (isInterrupted(e)) throw e; return { _tag: "None" }; }
+  }));
+  Effect.result = dual((self) => eff(async (env) => {
+    try { return { _tag: "Success", value: await runEff(self, env) }; }
+    catch (e) { if (isInterrupted(e)) throw e; return { _tag: "Failure", cause: e }; }
+  }));
+  Effect.fromResult = (result) => result._tag === "Success"
+    ? Effect.succeed(result.value) : Effect.fail(result.cause);
+  Effect.fromNullishOr = (value, onNullish) => value === null || value === undefined
+    ? Effect.fail(onNullish()) : Effect.succeed(value);
+  Effect.succeedNone = eff(async () => ({ _tag: "None" }));
+  Effect.succeedSome = (value) => eff(async () => ({ _tag: "Some", value }));
+  Effect.undefined = eff(async () => undefined);
+  Effect.yieldNow = eff(async () => { await sleepMs(0); });
+  Effect.logInfo = Effect.log;
+  Effect.logWithLevel = (level, ...a) => Effect.log(...a);
+  Effect.filterOrFail = dual((self, pred, onFalse) => eff(async (env) => {
+    const value = await runEff(self, env);
+    if (!pred(value)) throw onFalse(value);
+    return value;
+  }));
+  Effect.filter = dual((self, pred) => eff(async (env) => {
+    const value = await runEff(self, env);
+    return pred(value) ? { _tag: "Some", value } : { _tag: "None" };
+  }));
+  Effect.match = dual((self, opts) => eff(async (env) => {
+    try { return opts.onSuccess(await runEff(self, env)); }
+    catch (e) { if (isInterrupted(e)) throw e; return opts.onFailure(e); }
+  }));
+  Effect.matchEffect = dual((self, opts) => eff(async (env) => {
+    try { return runEff(opts.onSuccess(await runEff(self, env)), env); }
+    catch (e) {
+      if (isInterrupted(e)) throw e;
+      return runEff(opts.onFailure(e), env);
+    }
+  }));
+  Effect.if = (condition, opts) => eff((env) =>
+    runEff(condition ? opts.onTrue : opts.onFalse, env));
+  Effect.when = dual((self, condition) => eff(async (env) => {
+    const cond = typeof condition === "boolean" ? condition : await runEff(condition, env);
+    return cond ? { _tag: "Some", value: await runEff(self, env) } : { _tag: "None" };
+  }));
+  Effect.unless = dual((self, condition) => eff(async (env) => {
+    const cond = typeof condition === "boolean" ? condition : await runEff(condition, env);
+    return cond ? { _tag: "None" } : { _tag: "Some", value: await runEff(self, env) };
+  }));
+  Effect.forever = dual((self) => eff(async (env) => {
+    while (true) await runEff(self, env);
+  }));
+  Effect.delay = dual((self, d) => eff(async (env) => {
+    await runEff(Effect.sleep(d), env);
+    return runEff(self, env);
+  }));
+  Effect.cached = dual((self) => {
+    let cached = null;
+    return eff(async (env) => {
+      if (!cached) {
+        cached = runEff(self, env).then(
+          (value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+      }
+      const result = await cached;
+      if (!result.ok) throw result.error;
+      return result.value;
+    });
+  });
+  Effect.once = Effect.cached;
+  Effect.withFiber = (fn) => eff(async (env) => runEff(fn(env.fiber || null), env));
+  Effect.serviceWith = (tag, fn) => eff(async (env) => fn(Context.get(env.context, tag)));
+  Effect.serviceWithEffect = (tag, fn) => eff(async (env) =>
+    runEff(fn(Context.get(env.context, tag)), env));
+  Effect.provideContext = dual((self, context) => eff((env) =>
+    runEff(self, childEnv(env, { context }))));
+  Effect.setContext = (context) => eff(async () => undefined);
+  Effect.callback = (register) => eff((env) => new Promise((resolve, reject) => {
+    const resume = (effect) => {
+      runEff(effect, childEnv(env, { signal: null })).then(resolve, reject);
+    };
+    let canceler;
+    try { canceler = register(resume); }
+    catch (e) { reject(e); return; }
+    if (canceler && env.signal) {
+      env.signal.cancelers.push(async () => {
+        await runEff(typeof canceler === "function" ? canceler() : canceler,
+          childEnv(env, { signal: null, uninterruptible: true })).catch(() => {});
+      });
+    }
+  }));
+  Effect.async = Effect.callback;
+  Effect.asyncInterrupt = (register) => Effect.callback(register);
+  Effect.onInterrupt = dual((self, fn) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) {
+      if (isInterrupted(e))
+        await runEff(typeof fn === "function" ? fn() : fn,
+          childEnv(env, { signal: null, uninterruptible: true })).catch(() => {});
+      throw e;
+    }
+  }));
+  Effect.onExit = dual((self, fn) => eff(async (env) => {
+    try {
+      const value = await runEff(self, env);
+      await runEff(fn({ _tag: "Success", value }), env).catch(() => {});
+      return value;
+    } catch (e) {
+      await runEff(fn({ _tag: "Failure", cause: e }),
+        childEnv(env, { signal: null, uninterruptible: true })).catch(() => {});
+      throw e;
+    }
+  }));
+  Effect.onError = dual((self, fn) => eff(async (env) => {
+    try { return await runEff(self, env); }
+    catch (e) {
+      await runEff(fn(e), childEnv(env, { signal: null, uninterruptible: true }))
+        .catch(() => {});
+      throw e;
+    }
+  }));
+  Effect.acquireUseRelease = (acquire, use, release) => eff(async (env) => {
+    const value = await runEff(acquire, childEnv(env, { uninterruptible: true }));
+    try { return await runEff(use(value), env); }
+    finally {
+      await runEff(release(value, { _tag: "Success" }),
+        childEnv(env, { signal: null, uninterruptible: true })).catch(() => {});
+    }
+  });
+  Effect.acquireDisposable = (acquire) => eff(async (env) => {
+    const value = await runEff(acquire, env);
+    if (env.scope) env.scope.finalizers.push(() =>
+      value[Symbol.dispose] ? value[Symbol.dispose]()
+        : value.dispose ? value.dispose() : undefined);
+    return value;
+  });
+  Effect.forkChild = Effect.fork;
+  Effect.forkDetach = Effect.forkDaemon;
+  Effect.forkIn = dual((self, scope) => eff(async (env) =>
+    forkFiber(self, childEnv(env, { scope }), true)));
+  Effect.uninterruptibleMask = (fn) => eff((env) => {
+    const restore = (effect) => eff((innerEnv) =>
+      runEff(effect, childEnv(innerEnv, { uninterruptible: false })));
+    return runEff(fn(restore), childEnv(env, { uninterruptible: true }));
+  });
+  Effect.interruptibleMask = (fn) => eff((env) => {
+    const restore = (effect) => eff((innerEnv) =>
+      runEff(effect, childEnv(innerEnv, { uninterruptible: true })));
+    return runEff(fn(restore), childEnv(env, { uninterruptible: false }));
+  });
+  // Effect.race: first success wins; fails only when both fail
+  // (raceFirst, above, takes the first completion either way).
+  Effect.race = dual((self, other) => eff(async (env) => {
+    const a = forkFiber(self, env, false);
+    const b = forkFiber(other, env, false);
+    const exits = new Map();
+    const winner = await new Promise((resolve) => {
+      const check = (fiber, loser, exit) => {
+        exits.set(fiber, exit);
+        if (exit._tag === "Success") resolve({ fiber, loser, exit });
+        else if (exits.size === 2) resolve({ fiber, loser, exit });
+      };
+      a.await._run(env).then((exit) => check(a, b, exit));
+      b.await._run(env).then((exit) => check(b, a, exit));
+    });
+    await runEff(winner.loser.interrupt, env).catch(() => {});
+    if (winner.exit._tag === "Failure") throw winner.exit.cause;
+    return winner.exit.value;
+  }));
+  Effect.raceAll = (effects) => eff(async (env) => {
+    let result = effects[0];
+    for (const effect of effects.slice(1)) result = Effect.race(result, effect);
+    return runEff(result, env);
+  });
+  Effect.timeoutOption = dual((self, d) => eff(async (env) => {
+    try { return { _tag: "Some", value: await runEff(Effect.timeout(self, d), env) }; }
+    catch (e) {
+      if (e && e._tag === "TimeoutException") return { _tag: "None" };
+      throw e;
+    }
+  }));
+  Effect.timeoutOrElse = dual((self, opts) => eff(async (env) => {
+    try { return await runEff(Effect.timeout(self, opts.duration), env); }
+    catch (e) {
+      if (e && e._tag === "TimeoutException") return runEff(opts.orElse(), env);
+      throw e;
+    }
+  }));
+  Effect.cause = dual((self) => eff(async (env) => {
+    try { await runEff(self, env); return { _tag: "Empty" }; }
+    catch (e) { return e; }
+  }));
+  Effect.failCause = (cause) => eff(async () => { throw cause; });
+  Effect.runPromiseExit = (self) => runEff(Effect.exit(self), null);
+  Effect.runFork = (self) => forkFiber(self, normalizeEnv(null), false);
+  Effect.runSyncExit = (self) => {
+    try { return { _tag: "Success", value: Effect.runSync(self) }; }
+    catch (e) { return { _tag: "Failure", cause: e }; }
+  };
+  Effect.fnUntraced = Effect.fn;
+  Effect.withTracer = dual((self) => self);
+  Effect.annotateCurrentSpan = () => eff(async () => undefined);
   const Scope = {
     Scope: makeTag("Scope"),
     make: () => eff(async () => ({ finalizers: [] })),
+    makeUnsafe: () => ({ finalizers: [] }),
     close: (scope) => eff(async () => closeScope(scope)),
     addFinalizer: (scope, fin) => eff(async () => { scope.finalizers.push(fin); }),
+    fork: (scope) => eff(async () => {
+      const child = { finalizers: [] };
+      if (scope) scope.finalizers.push(() => closeScope(child));
+      return child;
+    }),
+    provide: (scope) => (effect) => eff((env) =>
+      runEff(effect, childEnv(env, { scope }))),
+    extend: (scope, effect) => eff((env) =>
+      runEff(effect, childEnv(env, { scope }))),
+  };
+  const createDeferred = () => {
+    let resolve, reject, done = false, value, failure;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    promise.catch(() => {});
+    const deferred = {
+      _deferred: true,
+      await: eff(async () => promise),
+      succeed: (v) => eff(async () => {
+        if (done) return false;
+        done = true; value = v; resolve(v); return true;
+      }),
+      fail: (e) => eff(async () => {
+        if (done) return false;
+        done = true; failure = e; reject(e); return true;
+      }),
+      done: (exit) => eff(async () => {
+        if (done) return false;
+        done = true;
+        if (exit._tag === "Success") { value = exit.value; resolve(exit.value); }
+        else { failure = exit.cause; reject(exit.cause); }
+        return true;
+      }),
+      isDone: eff(async () => done),
+      isDoneUnsafe: () => done,
+      poll: eff(async () => !done ? undefined
+        : failure !== undefined ? { _tag: "Failure", cause: failure }
+        : { _tag: "Success", value }),
+      pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this); },
+      *[Symbol.iterator]() { return yield this.await; },
+    };
+    return deferred;
   };
   const Deferred = {
-    make: () => eff(async () => {
-      let resolve, reject, done = false, value;
-      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-      promise.catch(() => {});
-      return {
-        _deferred: true,
-        await: eff(async () => promise),
-        succeed: (v) => eff(async () => { if (!done) { done = true; value = v; resolve(v); } return !done; }),
-        fail: (e) => eff(async () => { if (!done) { done = true; reject(e); } }),
-        isDone: eff(async () => done),
-        poll: eff(async () => done ? { _tag: "Success", value } : undefined),
-      };
-    }),
+    make: () => eff(async () => createDeferred()),
+    makeUnsafe: () => createDeferred(),
     await: (d) => d.await,
     succeed: (d, v) => d.succeed(v),
     fail: (d, e) => d.fail(e),
+    done: (d, exit) => d.done(exit),
+    doneUnsafe: (d, exit) => { runEff(d.done(exit), null); },
     isDone: (d) => d.isDone,
+    isDoneUnsafe: (d) => d.isDoneUnsafe(),
+    poll: (d) => d.poll,
   };
   const Fiber = {
     join: (fiber) => fiber.join,
     await: (fiber) => fiber.await,
     interrupt: (fiber) => fiber.interrupt,
+    interruptWith: (fiber) => fiber.interrupt,
     poll: (fiber) => fiber.poll,
+    awaitAll: (fibers) => eff(async (env) =>
+      Promise.all(fibers.map((fiber) => runEff(fiber.await, env)))),
+    joinAll: (fibers) => eff(async (env) =>
+      Promise.all(fibers.map((fiber) => runEff(fiber.join, env)))),
+    interruptAll: (fibers) => eff(async (env) => {
+      for (const fiber of fibers) await runEff(fiber.interrupt, env);
+    }),
   };
   const Exit = {
     succeed: (value) => ({ _tag: "Success", value }),
@@ -813,7 +2212,542 @@ function makeEffectModule() {
     isRight: (e) => e && e._tag === "Right",
     isLeft: (e) => e && e._tag === "Left",
   };
+  // ---- Cause / Duration ----
+  const Cause = {
+    fail: (error) => error,
+    die: (defect) => {
+      const e = defect instanceof Error ? defect : new Error(String(defect));
+      e._defect = true;
+      return e;
+    },
+    interrupt: () => new InterruptedError(),
+    empty: { _tag: "Empty" },
+    squash: (cause) => cause,
+    pretty: (cause) => cause && cause.stack ? cause.stack : String(cause && cause.message || cause),
+    prettyErrors: (cause) => [cause],
+    hasInterrupts: (cause) => isInterrupted(cause),
+    hasInterruptsOnly: (cause) => isInterrupted(cause),
+    hasDies: (cause) => !!(cause && cause._defect),
+    isDieReason: (cause) => !!(cause && cause._defect),
+    isFailReason: (cause) => !!cause && !cause._defect && !isInterrupted(cause),
+    isInterruptReason: (cause) => isInterrupted(cause),
+    isCause: (cause) => cause instanceof Error,
+    failOption: (cause) => cause && !cause._defect && !isInterrupted(cause)
+      ? { _tag: "Some", value: cause } : { _tag: "None" },
+    dieOption: (cause) => cause && cause._defect
+      ? { _tag: "Some", value: cause } : { _tag: "None" },
+    isTimeoutError: (cause) => !!(cause && cause._tag === "TimeoutException"),
+  };
+  const Duration = {
+    millis: (n) => ({ _tag: "Millis", millis: n }),
+    seconds: (n) => ({ _tag: "Millis", millis: n * 1000 }),
+    minutes: (n) => ({ _tag: "Millis", millis: n * 60000 }),
+    hours: (n) => ({ _tag: "Millis", millis: n * 3600000 }),
+    days: (n) => ({ _tag: "Millis", millis: n * 86400000 }),
+    weeks: (n) => ({ _tag: "Millis", millis: n * 604800000 }),
+    zero: { _tag: "Millis", millis: 0 },
+    infinity: { _tag: "Infinity" },
+    toMillis: (d) => durationMs(d),
+    toSeconds: (d) => durationMs(d) / 1000,
+    fromInputUnsafe: (input) => ({ _tag: "Millis", millis: durationMs(input) }),
+    decode: (input) => ({ _tag: "Millis", millis: durationMs(input) }),
+    isDuration: (v) => !!(v && (v._tag === "Millis" || v._tag === "Infinity")),
+    greaterThan: (a, b) => durationMs(a) > durationMs(b),
+    lessThan: (a, b) => durationMs(a) < durationMs(b),
+    equals: (a, b) => durationMs(a) === durationMs(b),
+    sum: (a, b) => ({ _tag: "Millis", millis: durationMs(a) + durationMs(b) }),
+    times: (d, n) => ({ _tag: "Millis", millis: durationMs(d) * n }),
+    format: (d) => durationMs(d) + "ms",
+  };
+  // ---- Queue / PubSub ----
+  const makeQueue = (capacity, strategy) => {
+    const items = [];
+    const takers = [];
+    const offerers = [];
+    let shutdown = false;
+    let failure = null;
+    const wakeOfferer = () => {
+      while (offerers.length > 0 && items.length < capacity && !shutdown) {
+        const offerer = offerers.shift();
+        items.push(offerer.value);
+        offerer.resolve(true);
+        if (takers.length > 0) takers.shift().resolve(items.shift());
+      }
+    };
+    const queue = {
+      _queue: true,
+      offer: (value) => eff(async () => queue.offerUnsafe(value) === "offered"
+        ? true
+        : queue.offerUnsafe(value) === "dropped"
+          ? false
+          : new Promise((resolve) => offerers.push({ value, resolve }))),
+      offerUnsafe: (value) => {
+        if (shutdown) return "dropped";
+        if (takers.length > 0) { takers.shift().resolve(value); return "offered"; }
+        if (items.length < capacity) { items.push(value); return "offered"; }
+        if (strategy === "sliding") { items.shift(); items.push(value); return "offered"; }
+        if (strategy === "dropping") return "dropped";
+        return "full";
+      },
+      take: eff(async () => {
+        if (items.length > 0) {
+          const value = items.shift();
+          wakeOfferer();
+          return value;
+        }
+        if (failure) throw failure;
+        if (shutdown) throw new InterruptedError();
+        return new Promise((resolve, reject) => takers.push({ resolve, reject }));
+      }),
+      poll: eff(async () => {
+        if (items.length === 0) return { _tag: "None" };
+        const value = items.shift();
+        wakeOfferer();
+        return { _tag: "Some", value };
+      }),
+      pollUnsafe: () => items.length === 0 ? undefined : items.shift(),
+      size: eff(async () => items.length),
+      sizeUnsafe: () => items.length,
+      isShutdown: eff(async () => shutdown),
+      isShutdownUnsafe: () => shutdown,
+      shutdown: eff(async () => {
+        shutdown = true;
+        for (const taker of takers.splice(0)) taker.reject(new InterruptedError());
+        for (const offerer of offerers.splice(0)) offerer.resolve(false);
+      }),
+      end: eff(async () => { await runEff(queue.shutdown, null); }),
+      fail: (error) => eff(async () => {
+        failure = error;
+        shutdown = true;
+        for (const taker of takers.splice(0)) taker.reject(error);
+        for (const offerer of offerers.splice(0)) offerer.resolve(false);
+      }),
+      clear: eff(async () => { items.length = 0; }),
+    };
+    queue.offerAll = (values) => eff(async () => {
+      let count = 0;
+      for (const value of values) if (await runEff(queue.offer(value), null)) count++;
+      return count;
+    });
+    queue.takeAll = eff(async () => items.splice(0));
+    return queue;
+  };
+  const Queue = {
+    unbounded: () => eff(async () => makeQueue(Infinity, "bounded")),
+    bounded: (capacity) => eff(async () => makeQueue(capacity, "bounded")),
+    sliding: (capacity) => eff(async () => makeQueue(capacity, "sliding")),
+    dropping: (capacity) => eff(async () => makeQueue(capacity, "dropping")),
+    offer: (queue, value) => queue.offer(value),
+    take: (queue) => queue.take,
+    poll: (queue) => queue.poll,
+    size: (queue) => queue.size,
+    shutdown: (queue) => queue.shutdown,
+    end: (queue) => queue.end,
+    fail: (queue, error) => queue.fail(error),
+    offerUnsafe: (queue, value) => queue.offerUnsafe(value) === "offered",
+    sizeUnsafe: (queue) => queue.sizeUnsafe(),
+    isShutdownUnsafe: (queue) => queue.isShutdownUnsafe(),
+  };
+  const makePubSub = (capacity, strategy) => {
+    const subscribers = new Set();
+    let shutdown = false;
+    const pubsub = {
+      _pubsub: true,
+      publish: (value) => eff(async () => {
+        if (shutdown) return false;
+        for (const queue of subscribers) queue.offerUnsafe(value);
+        return true;
+      }),
+      subscribe: eff(async (env) => {
+        const queue = makeQueue(capacity, strategy);
+        subscribers.add(queue);
+        if (env.scope) env.scope.finalizers.push(() => {
+          subscribers.delete(queue);
+          return queue.shutdown;
+        });
+        return queue;
+      }),
+      shutdown: eff(async () => {
+        shutdown = true;
+        for (const queue of subscribers) await runEff(queue.shutdown, null);
+        subscribers.clear();
+      }),
+      isShutdown: eff(async () => shutdown),
+    };
+    return pubsub;
+  };
+  const PubSub = {
+    unbounded: () => eff(async () => makePubSub(Infinity, "bounded")),
+    bounded: (capacity) => eff(async () => makePubSub(capacity, "bounded")),
+    sliding: (capacity) => eff(async () => makePubSub(capacity, "sliding")),
+    dropping: (capacity) => eff(async () => makePubSub(capacity, "dropping")),
+    publish: (pubsub, value) => pubsub.publish(value),
+    subscribe: (pubsub) => pubsub.subscribe,
+    shutdown: (pubsub) => pubsub.shutdown,
+  };
+  // ---- Ref / Semaphore / Cache ----
+  const makeRef = (initial) => {
+    let value = initial;
+    const ref = {
+      _ref: true,
+      get: eff(async () => value, () => value),
+      set: (next) => eff(async () => { value = next; }, () => { value = next; }),
+      update: (fn) => eff(async () => { value = fn(value); }),
+      getAndUpdate: (fn) => eff(async () => { const old = value; value = fn(value); return old; }),
+      updateAndGet: (fn) => eff(async () => { value = fn(value); return value; }),
+      modify: (fn) => eff(async () => { const [result, next] = fn(value); value = next; return result; }),
+      pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this); },
+      *[Symbol.iterator]() { return yield this.get; },
+    };
+    ref.unsafeGet = () => value;
+    return ref;
+  };
+  const Ref = {
+    make: (initial) => eff(async () => makeRef(initial)),
+    makeUnsafe: (initial) => makeRef(initial),
+    get: (ref) => ref.get,
+    set: (ref, value) => ref.set(value),
+    update: (ref, fn) => ref.update(fn),
+    getAndUpdate: (ref, fn) => ref.getAndUpdate(fn),
+    updateAndGet: (ref, fn) => ref.updateAndGet(fn),
+    modify: (ref, fn) => ref.modify(fn),
+    getUnsafe: (ref) => ref.unsafeGet(),
+  };
+  const makeSemaphore = (permits) => {
+    let available = permits;
+    const waiters = [];
+    const acquire = (n) => eff((env) => new Promise((resolve, reject) => {
+      const tryAcquire = () => {
+        if (available >= n) { available -= n; resolve(); return true; }
+        return false;
+      };
+      if (!tryAcquire()) {
+        const waiter = { n, resolve, reject };
+        waiters.push(waiter);
+        if (env.signal) env.signal.cancelers.push(async () => {
+          const index = waiters.indexOf(waiter);
+          if (index >= 0) waiters.splice(index, 1);
+        });
+      }
+    }));
+    const release = (n) => eff(async () => {
+      available += n;
+      while (waiters.length > 0 && available >= waiters[0].n) {
+        const waiter = waiters.shift();
+        available -= waiter.n;
+        waiter.resolve();
+      }
+    });
+    const semaphore = {
+      _semaphore: true,
+      take: (n) => acquire(n === undefined ? 1 : n),
+      release: (n) => release(n === undefined ? 1 : n),
+      available: eff(async () => available),
+      withPermits: (n) => (effect) => eff(async (env) => {
+        await runEff(acquire(n), env);
+        try { return await runEff(effect, env); }
+        finally { await runEff(release(n), childEnv(env, { signal: null, uninterruptible: true })); }
+      }),
+      withPermit: (effect) => semaphore.withPermits(1)(effect),
+    };
+    return semaphore;
+  };
+  const Semaphore = {
+    make: (permits) => eff(async () => makeSemaphore(permits)),
+    makeUnsafe: (permits) => makeSemaphore(permits),
+    withPermits: (semaphore, n) => semaphore.withPermits(n),
+    withPermit: (semaphore) => semaphore.withPermit,
+  };
+  const Cache = {
+    make: (opts) => eff(async () => {
+      const entries = new Map();
+      const ttl = opts.timeToLive === undefined ? Infinity : durationMs(opts.timeToLive);
+      const cache = {
+        get: (key) => eff(async (env) => {
+          const entry = entries.get(key);
+          if (entry && Date.now() - entry.at < ttl) return entry.value;
+          const value = await runEff(opts.lookup(key), env);
+          entries.set(key, { value, at: Date.now() });
+          if (opts.capacity && entries.size > opts.capacity)
+            entries.delete(entries.keys().next().value);
+          return value;
+        }),
+        invalidate: (key) => eff(async () => { entries.delete(key); }),
+        invalidateAll: eff(async () => entries.clear()),
+        refresh: (key) => eff(async (env) => {
+          entries.delete(key);
+          return runEff(cache.get(key), env);
+        }),
+        contains: (key) => eff(async () => entries.has(key)),
+        size: eff(async () => entries.size),
+      };
+      return cache;
+    }),
+  };
+  // ---- Clock / Console / Logger / Config / Random ----
+  const Clock = {
+    Clock: makeTag("Clock"),
+    currentTimeMillis: eff(async () => Date.now()),
+    currentTimeNanos: eff(async () => BigInt(Date.now()) * 1000000n),
+    sleep: (d) => Effect.sleep(d),
+  };
+  const Console = {
+    Console: makeTag("Console"),
+    log: (...a) => Effect.log(...a),
+    info: (...a) => Effect.log(...a),
+    warn: (...a) => Effect.logWarning(...a),
+    error: (...a) => Effect.logError(...a),
+    debug: (...a) => Effect.logDebug(...a),
+  };
+  const LogLevel = {
+    All: { _tag: "All", label: "ALL" },
+    Trace: { _tag: "Trace", label: "TRACE" },
+    Debug: { _tag: "Debug", label: "DEBUG" },
+    Info: { _tag: "Info", label: "INFO" },
+    Warning: { _tag: "Warning", label: "WARN" },
+    Error: { _tag: "Error", label: "ERROR" },
+    Fatal: { _tag: "Fatal", label: "FATAL" },
+    None: { _tag: "None", label: "NONE" },
+  };
+  const Logger = {
+    Logger: makeTag("Logger"),
+    make: (fn) => ({ log: fn }),
+    formatStructured: { log: (options) => process.stderr.write(JSON.stringify(options) + "\n") },
+    map: (logger, fn) => ({ log: (options) => logger.log(fn(options)) }),
+    layer: (logger) => Layer.succeed(Logger.Logger, logger),
+    add: (logger) => Layer.succeed(Logger.Logger, logger),
+    replace: (logger) => Layer.succeed(Logger.Logger, logger),
+  };
+  const configValue = (name, parse) => eff(async () => {
+    const raw = process.env[name];
+    if (raw === undefined) {
+      const e = new Error("Missing data at " + name + ": Expected " + name + " to exist in the process context");
+      e._tag = "ConfigError";
+      throw e;
+    }
+    return parse(raw);
+  });
+  const Config = {
+    string: (name) => configValue(name, (v) => v),
+    number: (name) => configValue(name, (v) => Number(v)),
+    integer: (name) => configValue(name, (v) => parseInt(v, 10)),
+    boolean: (name) => configValue(name, (v) => v === "true" || v === "1"),
+    withDefault: dual((self, fallback) => eff(async (env) => {
+      try { return await runEff(self, env); }
+      catch { return fallback; }
+    })),
+    layer: (config, value) => Layer.succeed(makeTag("Config"), value),
+  };
+  const Random = {
+    next: eff(async () => Math.random()),
+    nextInt: eff(async () => Math.floor(Math.random() * 2147483647)),
+    nextRange: (min, max) => eff(async () => min + Math.random() * (max - min)),
+    nextIntBetween: (min, max) => eff(async () =>
+      min + Math.floor(Math.random() * (max - min))),
+    nextBoolean: eff(async () => Math.random() < 0.5),
+    shuffle: (items) => eff(async () => {
+      const out = [...items];
+      for (let i = out.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [out[i], out[j]] = [out[j], out[i]];
+      }
+      return out;
+    }),
+  };
+  // ---- Brand / Redacted / Data / Match / Predicate / Chunk ----
+  const Brand = {
+    nominal: () => (value) => value,
+    refined: (pred, onError) => (value) => {
+      if (!pred(value)) throw onError ? onError(value) : new Error("Brand refinement failed");
+      return value;
+    },
+  };
+  const Redacted = {
+    make: (value) => ({
+      _tag: "Redacted", value,
+      toJSON: () => "<redacted>",
+      toString: () => "<redacted>",
+    }),
+    value: (redacted) => redacted.value,
+    isRedacted: (v) => !!(v && v._tag === "Redacted"),
+    unsafeWipe: (redacted) => { redacted.value = undefined; },
+  };
+  const Data = {
+    TaggedError: (tag) => class extends Error {
+      constructor(props) {
+        super((props && props.message) || tag);
+        this._tag = tag;
+        Object.assign(this, props || {});
+      }
+    },
+    Error: class extends Error {
+      constructor(props) {
+        super((props && props.message) || "Error");
+        Object.assign(this, props || {});
+      }
+    },
+    Case: (props) => ({ ...props }),
+    taggedEnum: () => ({}),
+  };
+  const matchBuilder = (value) => {
+    const cases = [];
+    const builder = {
+      when: (pattern, fn) => {
+        cases.push([pattern, fn]);
+        return builder;
+      },
+      orElse: (fn) => {
+        for (const [pattern, handler] of cases) {
+          const matched = typeof pattern === "function"
+            ? pattern(value)
+            : pattern && typeof pattern === "object"
+              ? Object.entries(pattern).every(([k, v]) => value && value[k] === v)
+              : value === pattern;
+          if (matched) return handler(value);
+        }
+        return fn(value);
+      },
+      exhaustive: () => builder.orElse(() => {
+        throw new Error("Match.exhaustive: no case matched");
+      }),
+    };
+    return builder;
+  };
+  const Match = {
+    value: (value) => matchBuilder(value),
+    type: () => matchBuilder(undefined),
+    discriminators: () => matchBuilder(undefined),
+  };
+  const Predicate = {
+    isString: (v) => typeof v === "string",
+    isNumber: (v) => typeof v === "number",
+    isBoolean: (v) => typeof v === "boolean",
+    isUndefined: (v) => v === undefined,
+    isNotUndefined: (v) => v !== undefined,
+    isNullable: (v) => v === null || v === undefined,
+    isNotNullable: (v) => v !== null && v !== undefined,
+    isObject: (v) => v !== null && typeof v === "object",
+    isArray: (v) => Array.isArray(v),
+    isFunction: (v) => typeof v === "function",
+    hasProperty: (v, property) => v !== null && typeof v === "object" && property in v,
+  };
+  const makeChunk = (items) => Object.assign([...items], { _chunk: true });
+  const Chunk = {
+    empty: makeChunk([]),
+    make: (...items) => makeChunk(items),
+    fromIterable: (items) => makeChunk([...items]),
+    toArray: (chunk) => [...chunk],
+    map: (chunk, fn) => makeChunk(chunk.map(fn)),
+    filter: (chunk, pred) => makeChunk(chunk.filter(pred)),
+    size: (chunk) => chunk.length,
+    isChunk: (v) => !!(v && v._chunk),
+    append: (chunk, item) => makeChunk([...chunk, item]),
+    concat: (a, b) => makeChunk([...a, ...b]),
+  };
+  const Hash = {
+    fast: (value) => {
+      const text = typeof value === "string" ? value : JSON.stringify(value);
+      let hash = 0x811c9dc5;
+      for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+      }
+      return hash >>> 0;
+    },
+    string: (value) => Hash.fast(value),
+    number: (value) => Hash.fast(String(value)),
+  };
+  const Equal = {
+    equals: (a, b) => {
+      if (Object.is(a, b)) return true;
+      if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+      if (Array.isArray(a) !== Array.isArray(b)) return false;
+      const keysA = Object.keys(a);
+      const keysB = Object.keys(b);
+      return keysA.length === keysB.length &&
+        keysA.every((key) => Equal.equals(a[key], b[key]));
+    },
+  };
+  const DateTime = {
+    makeUnsafe: (input) => {
+      const millis = input instanceof Date ? input.getTime()
+        : typeof input === "number" ? input : new Date(input).getTime();
+      return { _tag: "Utc", epochMillis: millis,
+        toISOString: () => new Date(millis).toISOString() };
+    },
+    now: eff(async () => DateTime.makeUnsafe(Date.now())),
+    toEpochMillis: (dateTime) => dateTime.epochMillis,
+    formatIso: (dateTime) => new Date(dateTime.epochMillis).toISOString(),
+    add: (dateTime, duration) =>
+      DateTime.makeUnsafe(dateTime.epochMillis + durationMs(duration)),
+    subtract: (dateTime, duration) =>
+      DateTime.makeUnsafe(dateTime.epochMillis - durationMs(duration)),
+    isDateTime: (v) => !!(v && v._tag === "Utc" && typeof v.epochMillis === "number"),
+  };
+  const ManagedRuntime = {
+    make: (layer) => {
+      const scope = { finalizers: [] };
+      let contextPromise = null;
+      const build = () => contextPromise || (contextPromise =
+        layer.build({ scope, context: new Map(), signal: null,
+          uninterruptible: false, memoMap: new Map() }));
+      return {
+        runPromise: async (effect) => {
+          const context = await build();
+          return runEff(effect, { scope, context, signal: null, uninterruptible: false });
+        },
+        runSync: (effect) => Effect.runSync(effect),
+        runFork: (effect) => forkFiber(effect, normalizeEnv(null), false),
+        dispose: eff(async () => closeScope(scope)),
+        context: eff(async () => build()),
+      };
+    },
+  };
+  const Runtime = {
+    defaultRuntime: {
+      runPromise: (effect) => runEff(effect, null),
+      runSync: (effect) => Effect.runSync(effect),
+    },
+    runPromiseWith: (runtime) => (effect) => runtime.runPromise(effect),
+    runSyncWith: (runtime) => (effect) => runtime.runSync(effect),
+  };
+  Exit.void = { _tag: "Success", value: undefined };
+  Exit.die = (defect) => ({ _tag: "Failure", cause: Cause.die(defect) });
+  Exit.failCause = (cause) => ({ _tag: "Failure", cause });
+  Exit.hasInterrupts = (exit) => exit._tag === "Failure" && isInterrupted(exit.cause);
+  Exit.findErrorOption = (exit) => exit._tag === "Failure" && !isInterrupted(exit.cause)
+    ? { _tag: "Some", value: exit.cause } : { _tag: "None" };
+  Exit.map = dual((exit, fn) => exit._tag === "Success"
+    ? { _tag: "Success", value: fn(exit.value) } : exit);
+  Exit.match = dual((exit, opts) => exit._tag === "Success"
+    ? opts.onSuccess(exit.value) : opts.onFailure(exit.cause));
+  Option.fromNullishOr = (value) => value === null || value === undefined
+    ? { _tag: "None" } : { _tag: "Some", value };
+  Option.flatMap = dual((o, fn) => o && o._tag === "Some" ? fn(o.value) : { _tag: "None" });
+  Option.filter = dual((o, pred) => o && o._tag === "Some" && pred(o.value)
+    ? o : { _tag: "None" });
+  Option.match = dual((o, opts) => o && o._tag === "Some"
+    ? opts.onSome(o.value) : opts.onNone());
+  Option.getOrThrow = (o) => {
+    if (o && o._tag === "Some") return o.value;
+    throw new Error("Option.getOrThrow: None");
+  };
+  Option.toArray = (o) => o && o._tag === "Some" ? [o.value] : [];
+  Option.flatten = (o) => o && o._tag === "Some" ? o.value : { _tag: "None" };
+  Option.liftThrowable = (fn) => (...args) => {
+    try { return { _tag: "Some", value: fn(...args) }; }
+    catch { return { _tag: "None" }; }
+  };
+  Either.map = dual((e, fn) => e._tag === "Right"
+    ? { _tag: "Right", right: fn(e.right) } : e);
+  Either.flatMap = dual((e, fn) => e._tag === "Right" ? fn(e.right) : e);
+  Either.match = dual((e, opts) => e._tag === "Right"
+    ? opts.onRight(e.right) : opts.onLeft(e.left));
+  Either.getOrElse = (e, fn) => e._tag === "Right" ? e.right : fn(e.left);
   return { Effect, Scope, Stream, Layer, Context, Schedule, Schema, Deferred, Fiber, Exit, Option, Either,
+    Cause, Duration, Queue, PubSub, Ref, Semaphore, Cache, ManagedRuntime, Runtime,
+    Clock, Console, Logger, LogLevel, Config, Random, Brand, Redacted, Data, Match,
+    Predicate, Chunk, Hash, Equal, DateTime,
     _Eff: Eff, _run: runEff, _closeScope: closeScope,
     _parseValueSchema: parseValueSchema, _encodeValueSchema: encodeValueSchema,
     _readValueSchema: readValueSchema, _isSchema: isSchema };
@@ -854,6 +2788,14 @@ function installRuntimeModules() {
       "export const Layer = m.Layer; export const Context = m.Context; export const Schedule = m.Schedule;\n" +
       "export const Schema = m.Schema; export const Deferred = m.Deferred; export const Fiber = m.Fiber;\n" +
       "export const Exit = m.Exit; export const Option = m.Option; export const Either = m.Either;\n" +
+      "export const Cause = m.Cause; export const Duration = m.Duration; export const Queue = m.Queue;\n" +
+      "export const PubSub = m.PubSub; export const Ref = m.Ref; export const Semaphore = m.Semaphore;\n" +
+      "export const Cache = m.Cache; export const ManagedRuntime = m.ManagedRuntime; export const Runtime = m.Runtime;\n" +
+      "export const Clock = m.Clock; export const Console = m.Console; export const Logger = m.Logger;\n" +
+      "export const LogLevel = m.LogLevel; export const Config = m.Config; export const Random = m.Random;\n" +
+      "export const Brand = m.Brand; export const Redacted = m.Redacted; export const Data = m.Data;\n" +
+      "export const Match = m.Match; export const Predicate = m.Predicate; export const Chunk = m.Chunk;\n" +
+      "export const Hash = m.Hash; export const Equal = m.Equal; export const DateTime = m.DateTime;\n" +
       "export default m;\n";
     const pluginShim = "export const define = (p) => p;\n" +
       "export const Rpc = { define: (d) => { const r = Object.values(d.methods || {}).flatMap((m) => Object.keys(m.errors || {})).find((n) => n.startsWith('rpc.')); if (r) throw new Error('RPC error names starting with \"rpc.\" are reserved: ' + r); return d; } };\n";
@@ -1422,6 +3364,27 @@ type host = {
 let max_frame = 16 * 1024 * 1024
 let stderr_tail_limit = 1000
 
+(* The host script outgrew the kernel's per-argument exec limit
+   (MAX_ARG_STRLEN, 128 KiB), so it is materialized to a
+   content-addressed temp file and executed by path. *)
+let host_script_path () =
+  let digest = Digest.to_hex (Digest.string host_script) in
+  let path =
+    Filename.concat (Filename.get_temp_dir_name ())
+      ("ocaml-opencode-plugin-host-" ^ digest ^ ".js")
+  in
+  let up_to_date =
+    try (Unix.stat path).Unix.st_size = String.length host_script
+    with _ -> false
+  in
+  if not up_to_date then (
+    let tmp = path ^ "." ^ string_of_int (Unix.getpid ()) ^ ".tmp" in
+    let channel = open_out_bin tmp in
+    output_string channel host_script;
+    close_out channel;
+    Unix.rename tmp path);
+  path
+
 let spawn ?runtime ?on_reverse ?(timeout_ms = 30_000) () =
   ignore timeout_ms;
   let chosen =
@@ -1450,7 +3413,7 @@ let spawn ?runtime ?on_reverse ?(timeout_ms = 30_000) () =
                  stderr_read;
                  stderr_write;
                ];
-             Unix.execv program [| program; "-e"; host_script |]
+             Unix.execv program [| program; host_script_path () |]
            with _ -> ());
           Unix._exit 127
       | pid ->

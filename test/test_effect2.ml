@@ -14,7 +14,7 @@ let () =
   Unix.mkdir dir 0o755;
   let plugin = Filename.concat dir "effect2.mjs" in
   write_file plugin
-    {|import { Effect, Layer, Context, Schedule, Stream, Schema, Deferred, Fiber } from "effect";
+    {|import { Effect, Layer, Context, Schedule, Stream, Schema, Deferred, Fiber, Queue, PubSub, Ref, Semaphore, Duration, Cause } from "effect";
 import { define, Rpc } from "@opencode/plugin/effect/plugin";
 
 const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
@@ -152,6 +152,206 @@ export default define({
     assert(sum.sum === 5, "rpc typed add");
     const std = yield* client.standard({ x: 21 });
     assert(std.x === 42, "standard schema transform: " + std.x);
+    // ---- Schema codecs: encode direction, defaults, checks, classes ----
+    const Port = Schema.NumberFromString;
+    assert(Schema.decodeUnknownSync(Port)("8080") === 8080, "numberFromString decode");
+    assert(Schema.encodeSync(Port)(8080) === "8080", "numberFromString encode");
+    const JsonUser = Schema.fromJsonString(Schema.Struct({ name: Schema.String }));
+    assert(Schema.encodeSync(JsonUser)({ name: "x" }) === '{"name":"x"}', "fromJsonString encode");
+    const WithDefault = Schema.Struct({
+      name: Schema.String,
+      role: Schema.String.pipe(Schema.withDecodingDefault("user")),
+      nick: Schema.optionalKey(Schema.String),
+      tag: Schema.tag("Person"),
+    });
+    const decodedDefault = Schema.decodeUnknownSync(WithDefault)({ name: "a" });
+    assert(decodedDefault.role === "user" && decodedDefault.tag === "Person" && !("nick" in decodedDefault),
+      "decoding default + tag + optionalKey: " + JSON.stringify(decodedDefault));
+    let optionalKeyRejected = false;
+    try { Schema.decodeUnknownSync(WithDefault)({ name: "a", nick: undefined }); }
+    catch { optionalKeyRejected = true; }
+    assert(optionalKeyRejected, "optionalKey rejects present undefined");
+    const Rest = Schema.StructWithRest({ id: Schema.Number }, Schema.Record(Schema.String, Schema.String));
+    assert(Schema.decodeUnknownSync(Rest)({ id: 1, extra: "y" }).extra === "y", "structWithRest");
+    const Checked = Schema.String.pipe(Schema.isMinLength(2), Schema.isPattern(/^a/));
+    assert(Schema.is(Checked)("ab"), "checks pass");
+    assert(!Schema.is(Checked)("b"), "checks fail");
+    assert(Schema.is(Schema.NonEmptyString)("x") && !Schema.is(Schema.NonEmptyString)(""), "nonEmptyString");
+    assert(Schema.decodeUnknownSync(Schema.Trim)("  hi ") === "hi", "trim");
+    const Bytes = Schema.Uint8ArrayFromBase64;
+    assert(Schema.encodeSync(Bytes)(Schema.decodeUnknownSync(Bytes)("aGk=")) === "aGk=", "base64 roundtrip");
+    class NotFound extends Schema.TaggedError()("NotFound", { id: Schema.String }) {}
+    const notFound = new NotFound({ id: "1" });
+    assert(notFound instanceof Error && notFound._tag === "NotFound" && notFound.id === "1", "taggedError");
+    const caughtTag = yield* Effect.fail(notFound).pipe(
+      Effect.catchTag("NotFound", (e) => Effect.succeed("caught " + e.id)));
+    assert(caughtTag === "caught 1", "catchTag");
+    class Point extends Schema.Class()("Point", { x: Schema.Number, y: Schema.Number }) {}
+    const point = Schema.decodeUnknownSync(Point)({ x: 1, y: 2 });
+    assert(point instanceof Point && point.x === 1, "schema class");
+    assert(Schema.encodeSync(Point)(point).y === 2, "schema class encode");
+    const doc = Schema.toJsonSchemaDocument(Schema.Struct({ name: Schema.String, age: Schema.optional(Schema.Number) }));
+    assert(doc.schema.properties.name.type === "string" && doc.schema.required.join() === "name",
+      "json schema document: " + JSON.stringify(doc));
+    const standard = Schema.toStandardSchemaV1(Schema.Number);
+    assert(standard["~standard"].validate(3).value === 3 && standard["~standard"].validate("x").issues,
+      "standard schema");
+    const Shape = Schema.Union(
+      Schema.TaggedStruct("Circle", { r: Schema.Number }),
+      Schema.TaggedStruct("Square", { s: Schema.Number }),
+    ).pipe(Schema.toTaggedUnion("_tag"));
+    assert(Shape.match({ _tag: "Circle", r: 2 }, { Circle: (c) => c.r, Square: (s) => s.s }) === 2,
+      "toTaggedUnion match");
+    assert(Schema.decodeUnknownResult(Schema.Number)("x")._tag === "Failure", "decodeUnknownResult");
+
+    // ---- Schedule cron + combinators ----
+    let cronTicks = 0;
+    const cronSchedule = Schedule.cron("* * * * * *");
+    const cronStep = cronSchedule.next(undefined, undefined);
+    assert(!cronStep.done && cronStep.delay >= 0 && cronStep.delay <= 1000, "cron every second delay " + cronStep.delay);
+    let cronInvalid = false;
+    try { Schedule.cron("61 * * * *"); } catch { cronInvalid = true; }
+    assert(cronInvalid, "cron invalid rejected");
+    const fib = Schedule.fibonacci(1);
+    let fibState;
+    const fibDelays = [];
+    for (let i = 0; i < 5; i++) { const s = fib.next(fibState); fibDelays.push(s.delay); fibState = s.state; }
+    assert(JSON.stringify(fibDelays) === "[1,1,2,3,5]", "fibonacci " + fibDelays);
+    let upToTicks = 0;
+    yield* Effect.sync(() => ++upToTicks).pipe(
+      Effect.repeat(Schedule.spaced(1).pipe(Schedule.upTo({ duration: 5 }))), Effect.ignore);
+    assert(upToTicks >= 2 && upToTicks <= 10, "upTo ticks " + upToTicks);
+    const collectedOutputs = yield* Effect.succeed(1).pipe(
+      Effect.repeat(Schedule.recurs(2).pipe(Schedule.collectAll())));
+    assert(JSON.stringify(collectedOutputs) === "[1,2,2]", "collectAll " + collectedOutputs);
+    let tapped = 0;
+    yield* Effect.fail(new Error("x")).pipe(
+      Effect.retry(Schedule.recurs(1).pipe(Schedule.tapInput(() => Effect.sync(() => tapped++)))),
+      Effect.ignore);
+    assert(tapped === 1, "tapInput");
+    const minStep = Schedule.min([Schedule.spaced(100), Schedule.spaced(5)]).next(undefined);
+    assert(minStep.delay === 5, "schedule min array");
+
+    // ---- Stream concurrency / backpressure / operators ----
+    const merged = yield* Stream.merge(
+      Stream.fromIterable([1, 3]).pipe(Stream.mapEffect((n) => Effect.sleep(2).pipe(Effect.as(n)))),
+      Stream.fromIterable([2, 4]),
+    ).pipe(Stream.runCollect);
+    assert(JSON.stringify([...merged].sort()) === "[1,2,3,4]", "stream merge " + merged);
+    const zipped = yield* Stream.zip(Stream.make(1, 2, 3), Stream.make("a", "b"))
+      .pipe(Stream.runCollect);
+    assert(JSON.stringify(zipped) === '[[1,"a"],[2,"b"]]', "stream zip");
+    const concatted = yield* Stream.concat(Stream.make(1), Stream.make(2)).pipe(Stream.runCollect);
+    assert(JSON.stringify(concatted) === "[1,2]", "stream concat");
+    let produced = 0;
+    const bufferedFiber = yield* Stream.fromIterable([1, 2, 3, 4, 5, 6, 7, 8]).pipe(
+      Stream.tap(() => Effect.sync(() => produced++)),
+      Stream.buffer(2),
+      Stream.mapEffect((n) => Effect.sleep(20).pipe(Effect.as(n))),
+      Stream.runCollect,
+      Effect.fork);
+    yield* Effect.sleep(10);
+    assert(produced <= 4, "buffer backpressure produced " + produced);
+    assert((yield* Fiber.join(bufferedFiber)).length === 8, "buffer collect");
+    const concurrent = yield* Stream.fromIterable([3, 1, 2]).pipe(
+      Stream.mapEffect((n) => Effect.sleep(n).pipe(Effect.as(n * 10)), { concurrency: 3 }),
+      Stream.runCollect);
+    assert(JSON.stringify(concurrent) === "[30,10,20]", "mapEffect concurrency ordered");
+    const lines = yield* Stream.make("ab\nc", "d\nef").pipe(Stream.splitLines, Stream.runCollect);
+    assert(JSON.stringify(lines) === '["ab","cd","ef"]', "splitLines " + lines);
+    const text = yield* Stream.make(new TextEncoder().encode("hé")).pipe(
+      Stream.decodeText, Stream.mkString);
+    assert(text === "hé", "decodeText mkString");
+    const debounced = yield* Stream.make(1, 2, 3).pipe(Stream.debounce(5), Stream.runCollect);
+    assert(JSON.stringify(debounced) === "[3]", "debounce " + debounced);
+    const head = yield* Stream.make(9, 8).pipe(Stream.runHead);
+    assert(head._tag === "Some" && head.value === 9, "runHead");
+    let streamAttempts = 0;
+    const streamRetried = yield* Stream.suspend(() => {
+      streamAttempts++;
+      return streamAttempts < 2 ? Stream.fail(new Error("flaky")) : Stream.make(5);
+    }).pipe(Stream.retry(Schedule.recurs(2)), Stream.runCollect);
+    assert(JSON.stringify(streamRetried) === "[5]" && streamAttempts === 2, "stream retry");
+
+    // ---- Effect combinators / interrupt cancelers / runSync ----
+    assert(Effect.runSync(Effect.succeed(3).pipe(Effect.map((n) => n + 1))) === 4, "runSync");
+    let runSyncAsync = false;
+    try { Effect.runSync(Effect.sleep(1)); } catch { runSyncAsync = true; }
+    assert(runSyncAsync, "runSync rejects async");
+    const flipped = yield* Effect.fail(new Error("nope")).pipe(Effect.flip);
+    assert(flipped.message === "nope", "flip");
+    const racedSuccess = yield* Effect.race(
+      Effect.fail(new Error("fast fail")),
+      Effect.sleep(5).pipe(Effect.as("slow success")));
+    assert(racedSuccess === "slow success", "race first success");
+    let canceled = false;
+    const callbackFiber = yield* Effect.callback((resume) => {
+      const timer = setTimeout(() => resume(Effect.succeed("late")), 5000);
+      return Effect.sync(() => { canceled = true; clearTimeout(timer); });
+    }).pipe(Effect.fork);
+    yield* Effect.sleep(5);
+    yield* Fiber.interrupt(callbackFiber);
+    assert(canceled, "callback canceler runs on interrupt");
+    let onInterruptRan = false;
+    const oiFiber = yield* Effect.never.pipe(
+      Effect.onInterrupt(() => Effect.sync(() => { onInterruptRan = true; })),
+      Effect.fork);
+    yield* Fiber.interrupt(oiFiber);
+    assert(onInterruptRan, "onInterrupt");
+    const timeoutNone = yield* Effect.sleep(100).pipe(Effect.timeoutOption(5));
+    assert(timeoutNone._tag === "None", "timeoutOption");
+    const optioned = yield* Effect.fail(new Error("x")).pipe(Effect.option);
+    assert(optioned._tag === "None", "effect option");
+
+    // ---- Layer memoization / Context.Reference / mock ----
+    let builds = 0;
+    class Counter extends Context.Service()("test/Counter") {}
+    const counterLive = Layer.effect(Counter, Effect.sync(() => ({ n: ++builds })));
+    const both = yield* Effect.gen(function* () {
+      const a = yield* Effect.service(Counter);
+      return a.n;
+    }).pipe(Effect.provide(Layer.merge(counterLive, counterLive)));
+    assert(builds === 1 && both === 1, "layer memoized builds " + builds);
+    const fresh = yield* Effect.service(Counter).pipe(
+      Effect.map((c) => c.n),
+      Effect.provide(Layer.fresh(counterLive)));
+    assert(builds === 2 && fresh === 2, "layer fresh rebuilds");
+    const Current = Context.Reference("test/Current", { defaultValue: () => "fallback" });
+    assert((yield* Effect.service(Current)) === "fallback", "context reference default");
+    const mocked = yield* Effect.service(Greeter).pipe(
+      Effect.map((g) => g.greet("z")),
+      Effect.provide(Layer.mock(Greeter, { greet: (n) => "mock " + n })));
+    assert(mocked === "mock z", "layer mock");
+
+    // ---- Queue / PubSub / Ref / Semaphore / Deferred ----
+    const queue = yield* Queue.bounded(1);
+    yield* Queue.offer(queue, "a");
+    const offerFiber = yield* Queue.offer(queue, "b").pipe(Effect.fork);
+    yield* Effect.sleep(5);
+    assert((yield* Queue.take(queue)) === "a", "queue take");
+    assert((yield* Fiber.join(offerFiber)) === true, "bounded offer unblocks");
+    assert((yield* Queue.take(queue)) === "b", "queue second");
+    const pubsub = yield* PubSub.unbounded();
+    const subQueue = yield* PubSub.subscribe(pubsub);
+    yield* PubSub.publish(pubsub, 7);
+    assert((yield* Queue.take(subQueue)) === 7, "pubsub");
+    const ref = yield* Ref.make(1);
+    yield* Ref.update(ref, (n) => n + 1);
+    assert((yield* Ref.get(ref)) === 2 && (yield* ref) === 2, "ref");
+    const semaphore = yield* Semaphore.make(1);
+    let inside = 0, maxInside = 0;
+    const guarded = semaphore.withPermits(1)(Effect.gen(function* () {
+      inside++; maxInside = Math.max(maxInside, inside);
+      yield* Effect.sleep(5);
+      inside--;
+    }));
+    yield* Effect.all([guarded, guarded], { concurrency: "unbounded" });
+    assert(maxInside === 1, "semaphore mutual exclusion " + maxInside);
+    const deferred2 = yield* Deferred.make();
+    assert((yield* Deferred.succeed(deferred2, 1)) === true, "deferred succeed true");
+    assert((yield* Deferred.succeed(deferred2, 2)) === false, "deferred succeed twice false");
+    assert(Duration.toMillis(Duration.seconds(2)) === 2000, "duration");
+    assert(Cause.hasInterruptsOnly((yield* Effect.interrupt.pipe(Effect.exit)).cause), "cause interrupts");
   }),
 });
 |};
