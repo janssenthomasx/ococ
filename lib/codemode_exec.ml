@@ -12,11 +12,19 @@
    - packages/core/src/codemode/agents.ts (agent/agent.start/llm)
    The original runs programs in the psychoscript confined
    interpreter; here a Bun/Node subprocess host runs them in a vm
-   context with only the Code Mode globals, reverse-calling this
-   process over NDJSON for tools/search/agent/llm, the same host
-   shape as Plugin_js. Observable semantics (globals, diagnostics,
-   result shape, search, limits) follow the original; see the
-   section report for confinement gaps. *)
+   context whose guest-visible functions, promises, errors and
+   objects are all context-realm (only JSON strings cross the host
+   bridge closure), reverse-calling this process over NDJSON for
+   tools/search/agent/llm/fetch. Suspend/resume is journal replay:
+   completed calls return recorded outcomes, queued idempotent
+   calls rerun with the same key, started durable calls reconnect
+   through wait(data); limits and active time carry across resumes.
+   Remaining confinement gaps: replay re-executes the program (a
+   non-deterministic program can diverge; Math.random is seeded per
+   run), host functions inside results are lost (LostNative has no
+   equivalent), session unload/trim blob store and snapshot hooks
+   are not implemented, and cli has not wired program suspend or
+   durable shell phases into the execute tool yet. *)
 
 (* ---------- diagnostics / result (codemode.ts Result) ---------- *)
 
@@ -131,6 +139,36 @@ type handler = {
   call_tool : string -> Message.json -> (Message.json, diagnostic) result;
   agents : agents_handler option;
 }
+(* ---------- suspend / resume (codemode.ts Program) ----------
+
+   A tool call is plain (a suspend is refused while it runs),
+   idempotent (interrupted on suspend, rerun on resume with the same
+   key, not double-counted against maxToolCalls), or durable (start
+   blocks suspend; once started, wait(data) reconnects on resume and
+   cancel(data) runs on a real interrupt or program end, never on
+   suspend). Extension globals follow the same rules: llm() is
+   idempotent, fetch GET/HEAD is idempotent, search/agent/agent.start
+   and other fetch methods block. *)
+type durable_phases = {
+  start : key:string -> Message.json -> (Message.json, diagnostic) result;
+  wait : key:string -> Message.json -> (Message.json, diagnostic) result;
+  cancel : Message.json -> unit;
+}
+
+type call_kind = Plain | Idempotent | Durable of durable_phases
+
+(* SuspendError: running names each blocking call by key and path
+   (tools.x.y, search, fetch). *)
+type suspend_error = { message : string; running : (string * string) list }
+
+(* SnapshotError: a saved state this runtime cannot resume. *)
+type snapshot_error = { message : string }
+
+(* The build a saved state is pinned to; another build refuses it. *)
+let snapshot_build = "ocaml-codemode/1"
+let run_state_format = "run-state/1"
+let snapshot_max_bytes = 64 * 1024 * 1024
+
 
 let default_search_limit = 10
 
@@ -1152,74 +1190,444 @@ function reverse(method, params) {
   });
 }
 const sessions = new Map();
-function toolProxy(path) {
-  const fn = function (input) { return reverse("tool", { path: path.join("."), input: input === undefined ? {} : input }); };
-  return new Proxy(fn, {
-    get(_t, prop) {
-      if (typeof prop !== "string") return undefined;
-      if (prop === "then") return undefined;
-      return toolProxy([...path, prop]);
-    },
-    apply(_t, _this, args) { return fn(args[0]); },
-  });
-}
-function makeContext(opts) {
-  const logs = opts.logs;
-  const ctx = {
-    console: {
-      log: (...a) => logs.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-      info: (...a) => logs.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-      warn: (...a) => logs.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-      error: (...a) => logs.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-    },
-    tools: toolProxy([]),
-    search: (q) => reverse("search", { input: q === undefined ? {} : q }),
-    sessionID: opts.sessionID,
-    inputs: opts.inputs || {},
-    fetch: async (url, init) => {
-      const u = String(url);
-      if (u.startsWith("opencode://")) {
-        const r = await reverse("api", { url: u, init: init ? { method: init.method, body: typeof init.body === "string" ? init.body : undefined } : {} });
-        return new Response(typeof r === "string" ? r : JSON.stringify(r), { status: 200, headers: { "content-type": "application/json" } });
+
+/* Local host work that never crosses to the OCaml side as a journaled
+   call: Bun file/glob and path (full mode only). Fetch is journaled
+   through fetch_begin/fetch_end so suspend can classify it. */
+async function localCall(method, params) {
+  if (method === "bun_file_text") return fs.readFileSync(params.path, "utf8");
+  if (method === "bun_file_json") return JSON.parse(fs.readFileSync(params.path, "utf8"));
+  if (method === "bun_file_exists") return fs.existsSync(params.path);
+  if (method === "bun_file_size") { try { return fs.statSync(params.path).size; } catch (e) { return 0; } }
+  if (method === "bun_write") {
+    fs.mkdirSync(pathMod.dirname(params.path), { recursive: true });
+    fs.writeFileSync(params.path, params.data);
+    return params.data.length;
+  }
+  if (method === "bun_glob") {
+    const root = params.cwd || ".";
+    const out = [];
+    const walk = (dir, prefix) => {
+      let entries = [];
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+      for (const e of entries) {
+        const rel = prefix ? prefix + "/" + e.name : e.name;
+        if (e.isDirectory()) walk(pathMod.join(dir, e.name), rel);
+        else out.push(rel);
       }
-      return fetch(url, init);
-    },
-    setTimeout: undefined, setInterval: undefined, setImmediate: undefined,
-    queueMicrotask: undefined, process: undefined, require: undefined,
-    module: undefined, exports: undefined, Buffer: undefined,
+    };
+    walk(root, "");
+    return out;
+  }
+  if (method === "path") {
+    const mod = params.flavor === "posix" ? pathMod.posix : params.flavor === "win32" ? pathMod.win32 : pathMod;
+    const fn = mod[params.op];
+    if (typeof fn !== "function") throw new Error("path." + params.op + " is not a function");
+    return fn(...params.args);
+  }
+  if (method === "fetch_http") {
+    const init = { method: params.method || "GET", headers: params.headers || undefined, redirect: params.redirect || "follow" };
+    if (params.body !== undefined && params.body !== null) init.body = params.bodyBase64 ? Buffer.from(params.body, "base64") : params.body;
+    const response = await fetch(params.url, init);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const headers = [];
+    response.headers.forEach((value, key) => headers.push([key, value]));
+    return { status: response.status, statusText: response.statusText, url: response.url, redirected: response.redirected, headers, bodyBase64: bytes.toString("base64") };
+  }
+  throw new Error("unknown local method " + method);
+}
+
+/* The guest bootstrap runs inside the vm context, so every function,
+   promise, error and object the program can reach is context-realm:
+   tools.read.constructor is the context Function, whose global has no
+   process/require. The host bridge exists only in this closure and
+   only JSON strings cross it. */
+const bootstrapSource = `(function (bridge, optsJson) {
+  const opts = JSON.parse(optsJson);
+  const logs = [];
+  function call(method, params) {
+    return new Promise((resolve, reject) => {
+      bridge(method, JSON.stringify(params === undefined ? null : params), (errJson, resJson) => {
+        if (errJson) {
+          const e = JSON.parse(errJson);
+          const err = new Error(e.message);
+          err.__kind = e.kind;
+          err.__suggestions = e.suggestions || [];
+          reject(err);
+        } else resolve(resJson === undefined ? undefined : JSON.parse(resJson));
+      });
+    });
+  }
+  let seed = (opts.seed >>> 0) || 1;
+  Math.random = function () {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let t = seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  function fmt(x) {
+    if (typeof x === "string") return x;
+    if (typeof x === "number" || typeof x === "boolean" || typeof x === "bigint") return String(x);
+    if (x === undefined) return "undefined";
+    if (x === null) return "null";
+    if (typeof x === "function") return "[Function" + (x.name ? ": " + x.name : "") + "]";
+    if (typeof x === "symbol") return String(x);
+    try {
+      const text = JSON.stringify(x, (k, v) => typeof v === "number" && !Number.isFinite(v) ? String(v) : typeof v === "bigint" ? String(v) + "n" : v);
+      return text === undefined ? String(x) : text;
+    } catch (e) { return "[Circular]"; }
+  }
+  const writeLog = (...a) => logs.push(a.map(fmt).join(" "));
+  globalThis.console = { log: writeLog, info: writeLog, warn: writeLog, error: writeLog, debug: writeLog,
+    dir: (x) => logs.push(fmt(x)), table: (x) => logs.push(fmt(x)), trace: writeLog,
+    assert: (cond, ...a) => { if (!cond) logs.push("Assertion failed" + (a.length ? ": " + a.map(fmt).join(" ") : "")); },
+    count: () => {}, time: () => {}, timeEnd: () => {}, group: () => {}, groupEnd: () => {} };
+  function toolProxy(path) {
+    const fn = function (input) { return call("tool", { path: path.join("."), input: input === undefined ? {} : input }); };
+    return new Proxy(fn, {
+      get(_t, prop) {
+        if (typeof prop !== "string") return undefined;
+        if (prop === "then") return undefined;
+        if (["constructor", "prototype", "name", "length", "call", "apply", "bind", "toString", "valueOf", "hasOwnProperty"].includes(prop)) return fn[prop];
+        return toolProxy([...path, prop]);
+      },
+      apply(_t, _this, args) { return fn(args[0]); },
+    });
+  }
+  globalThis.tools = toolProxy([]);
+  globalThis.search = (q) => call("search", { input: q === undefined ? {} : q });
+  globalThis.sessionID = opts.sessionID;
+  globalThis.inputs = opts.inputs || {};
+  function b64decode(text) {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const clean = String(text).replace(/[^A-Za-z0-9+/=]/g, "");
+    const bytes = [];
+    let acc = 0, bits = 0;
+    for (const c of clean) {
+      if (c === "=") break;
+      acc = (acc << 6) | chars.indexOf(c); bits += 6;
+      if (bits >= 8) { bits -= 8; bytes.push((acc >> bits) & 255); }
+    }
+    return new Uint8Array(bytes);
+  }
+  function b64encode(bytes) {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i], b = i + 1 < bytes.length ? bytes[i + 1] : 0, c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += chars[a >> 2] + chars[((a & 3) << 4) | (b >> 4)] + (i + 1 < bytes.length ? chars[((b & 15) << 2) | (c >> 6)] : "=") + (i + 2 < bytes.length ? chars[c & 63] : "=");
+    }
+    return out;
+  }
+  globalThis.atob = (text) => { const bytes = b64decode(text); let out = ""; for (const b of bytes) out += String.fromCharCode(b); return out; };
+  globalThis.btoa = (text) => { const bytes = new Uint8Array(text.length); for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 255; return b64encode(bytes); };
+  globalThis.TextEncoder = class { encode(text) { const s = unescape(encodeURIComponent(String(text))); const bytes = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i); return bytes; } };
+  globalThis.TextDecoder = class { decode(bytes) { const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); let s = ""; for (const b of view) s += String.fromCharCode(b); try { return decodeURIComponent(escape(s)); } catch (e) { return s; } } };
+  globalThis.structuredClone = (value) => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  globalThis.crypto = {
+    randomUUID: () => { const h = () => Math.floor(Math.random() * 65536).toString(16).padStart(4, "0"); return h() + h() + "-" + h() + "-4" + h().slice(1) + "-" + (8 + Math.floor(Math.random() * 4)).toString(16) + h().slice(1) + "-" + h() + h() + h(); },
+    getRandomValues: (array) => { for (let i = 0; i < array.length; i++) array[i] = Math.floor(Math.random() * 256); return array; },
+  };
+  class URLSearchParams {
+    constructor(init) {
+      this._pairs = [];
+      if (typeof init === "string") {
+        for (const part of init.replace(/^\\?/, "").split("&")) {
+          if (!part) continue;
+          const eq = part.indexOf("=");
+          const dec = (s) => { try { return decodeURIComponent(s.replace(/\\+/g, " ")); } catch (e) { return s; } };
+          this._pairs.push(eq < 0 ? [dec(part), ""] : [dec(part.slice(0, eq)), dec(part.slice(eq + 1))]);
+        }
+      } else if (Array.isArray(init)) for (const pair of init) this._pairs.push([String(pair[0]), String(pair[1])]);
+      else if (init && typeof init === "object") for (const k of Object.keys(init)) this._pairs.push([k, String(init[k])]);
+    }
+    get(name) { const found = this._pairs.find((p) => p[0] === name); return found ? found[1] : null; }
+    getAll(name) { return this._pairs.filter((p) => p[0] === name).map((p) => p[1]); }
+    has(name) { return this._pairs.some((p) => p[0] === name); }
+    set(name, value) { this.delete(name); this._pairs.push([String(name), String(value)]); }
+    append(name, value) { this._pairs.push([String(name), String(value)]); }
+    delete(name) { this._pairs = this._pairs.filter((p) => p[0] !== name); }
+    toString() { return this._pairs.map((p) => encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1])).join("&"); }
+    entries() { return this._pairs[Symbol.iterator](); }
+    keys() { return this._pairs.map((p) => p[0])[Symbol.iterator](); }
+    values() { return this._pairs.map((p) => p[1])[Symbol.iterator](); }
+    forEach(fn) { for (const p of this._pairs) fn(p[1], p[0], this); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  class URL {
+    constructor(url, base) {
+      let text = String(url);
+      if (base !== undefined && !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(text)) {
+        const b = new URL(base);
+        text = text.startsWith("//") ? b.protocol + text : text.startsWith("/") ? b.origin + text : b.origin + b.pathname.replace(/[^/]*$/, "") + text;
+      }
+      const m = /^([A-Za-z][A-Za-z0-9+.-]*:)(\\/\\/([^/?#]*))?([^?#]*)(\\?[^#]*)?(#.*)?$/.exec(text);
+      if (!m) throw new TypeError("Invalid URL: " + text);
+      this.protocol = m[1].toLowerCase();
+      const authority = m[3] || "";
+      const at = authority.lastIndexOf("@");
+      this.username = at >= 0 ? authority.slice(0, at).split(":")[0] : "";
+      this.password = at >= 0 && authority.slice(0, at).includes(":") ? authority.slice(0, at).split(":").slice(1).join(":") : "";
+      const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
+      const colon = hostPort.lastIndexOf(":");
+      this.hostname = colon > 0 && /^\\d+$/.test(hostPort.slice(colon + 1)) ? hostPort.slice(0, colon) : hostPort;
+      this.port = colon > 0 && /^\\d+$/.test(hostPort.slice(colon + 1)) ? hostPort.slice(colon + 1) : "";
+      this.host = this.port ? this.hostname + ":" + this.port : this.hostname;
+      this.pathname = m[4] || (m[2] ? "/" : "");
+      this.search = m[5] || "";
+      this.hash = m[6] || "";
+      this.searchParams = new URLSearchParams(this.search);
+      this.origin = m[2] ? this.protocol + "//" + this.host : "null";
+      this.href = this.protocol + (m[2] ? "//" + authority : "") + this.pathname + this.search + this.hash;
+    }
+    toString() { return this.href; }
+    toJSON() { return this.href; }
+  }
+  globalThis.URL = URL;
+  globalThis.URLSearchParams = URLSearchParams;
+  class Headers {
+    constructor(init) {
+      this._map = new Map();
+      if (Array.isArray(init)) for (const pair of init) this.set(pair[0], pair[1]);
+      else if (init && typeof init === "object") for (const k of Object.keys(init)) this.set(k, init[k]);
+    }
+    get(name) { const v = this._map.get(String(name).toLowerCase()); return v === undefined ? null : v; }
+    has(name) { return this._map.has(String(name).toLowerCase()); }
+    set(name, value) { this._map.set(String(name).toLowerCase(), String(value)); }
+    append(name, value) { const k = String(name).toLowerCase(); this._map.set(k, this._map.has(k) ? this._map.get(k) + ", " + value : String(value)); }
+    delete(name) { this._map.delete(String(name).toLowerCase()); }
+    entries() { return this._map.entries(); }
+    keys() { return this._map.keys(); }
+    values() { return this._map.values(); }
+    forEach(fn) { this._map.forEach((v, k) => fn(v, k, this)); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  globalThis.Headers = Headers;
+  class Response {
+    constructor(data) {
+      this.status = data.status;
+      this.statusText = data.statusText || "";
+      this.ok = data.status >= 200 && data.status < 300;
+      this.url = data.url || "";
+      this.redirected = !!data.redirected;
+      this.headers = new Headers(data.headers || []);
+      this._bytes = data.bodyBase64 ? b64decode(data.bodyBase64) : new TextEncoder().encode(data.body || "");
+      this.bodyUsed = false;
+      const self = this;
+      this.body = {
+        getReader: () => { let done = false; return { read: async () => { if (done) return { done: true, value: undefined }; done = true; self.bodyUsed = true; return { done: false, value: self._bytes }; }, cancel: async () => { done = true; }, releaseLock: () => {} }; },
+        [Symbol.asyncIterator]: async function* () { self.bodyUsed = true; yield self._bytes; },
+      };
+    }
+    async text() { this.bodyUsed = true; return new TextDecoder().decode(this._bytes); }
+    async json() { return JSON.parse(await this.text()); }
+    async arrayBuffer() { this.bodyUsed = true; return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
+    async bytes() { this.bodyUsed = true; return this._bytes; }
+    async blob() { const type = this.headers.get("content-type") || ""; const bytes = this._bytes; return { type, size: bytes.length, text: async () => new TextDecoder().decode(bytes), arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }; }
+    clone() { const copy = new Response({ status: this.status, statusText: this.statusText, url: this.url, redirected: this.redirected, headers: [...this.headers.entries()], bodyBase64: b64encode(this._bytes) }); return copy; }
+  }
+  globalThis.Response = Response;
+  globalThis.fetch = async (url, init) => {
+    const text = String(url && url.href ? url.href : url);
+    const given = init || {};
+    if (given.method !== undefined && typeof given.method !== "string") throw new TypeError("fetch method must be a string");
+    const method = typeof given.method === "string" ? given.method.toUpperCase() : "GET";
+    let body = given.body;
+    let bodyBase64 = false;
+    if (body !== undefined && body !== null) {
+      if (typeof body === "string") {}
+      else if (body instanceof URLSearchParams) body = body.toString();
+      else if (body instanceof Uint8Array) { body = b64encode(body); bodyBase64 = true; }
+      else if (body instanceof ArrayBuffer) { body = b64encode(new Uint8Array(body)); bodyBase64 = true; }
+      else if (body && typeof body.text === "function" && typeof body.name === "string") body = await body.text();
+      else throw new TypeError("A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().");
+    }
+    const headers = given.headers instanceof Headers ? [...given.headers.entries()] : given.headers;
+    const begun = await call("fetch_begin", { url: text, method, body: body === undefined ? null : body, bodyBase64, headers: headers || null, redirect: given.redirect || null });
+    if (begun && begun.replayed) return new Response(begun.replayed);
+    if (begun && begun.api) return new Response(begun.api);
+    try {
+      const data = await call("fetch_http", { url: text, method, body: body === undefined ? null : body, bodyBase64, headers: headers || null, redirect: given.redirect || null });
+      await call("fetch_end", { seq: begun.seq, result: data });
+      return new Response(data);
+    } catch (e) {
+      await call("fetch_end", { seq: begun.seq, error: { kind: e.__kind || "ExecutionFailure", message: e.message } }).catch(() => {});
+      throw e;
+    }
   };
   if (opts.agents) {
-    ctx.agent = Object.assign(
-      (prompt, options) => reverse("agent", { args: [prompt, options || {}] }),
-      { start: (options) => reverse("agent_start", { args: [options || {}] }).then(h => ({
+    const agent = Object.assign(
+      (prompt, options) => call("agent", { args: [prompt, options || {}] }),
+      { start: (options) => call("agent_start", { args: [options || {}] }).then((h) => ({
           id: h && h.id,
-          ask: (message, options) => reverse("worker", { op: "ask", id: h && h.id, args: [message, options || {}] }),
-          jobs: () => reverse("worker", { op: "jobs", id: h && h.id, args: [] }),
-          stop: () => reverse("worker", { op: "stop", id: h && h.id, args: [] }),
-          close: () => reverse("worker", { op: "close", id: h && h.id, args: [] }),
+          ask: (message, options2) => call("worker", { op: "ask", id: h && h.id, args: [message, options2 || {}] }),
+          jobs: () => call("worker", { op: "jobs", id: h && h.id, args: [] }),
+          stop: () => call("worker", { op: "stop", id: h && h.id, args: [] }),
+          close: () => call("worker", { op: "close", id: h && h.id, args: [] }),
         })) });
-    ctx.llm = (prompt, options) => reverse("llm", { args: [prompt, options || {}] });
+    globalThis.agent = agent;
+    globalThis.llm = (prompt, options) => call("llm", { args: [prompt, options || {}] });
   }
   if (opts.full) {
-    ctx.path = pathMod;
-    ctx.Bun = {
-      file: (p) => ({ text: async () => fs.readFileSync(p, "utf8"),
-                      json: async () => JSON.parse(fs.readFileSync(p, "utf8")),
-                      exists: async () => fs.existsSync(p) }),
-      write: async (p, data) => { fs.mkdirSync(pathMod.dirname(p), { recursive: true }); fs.writeFileSync(p, String(data)); return String(data).length; },
-      Glob: class { constructor(pattern) { this.pattern = pattern; }
-        async *scan(dir) { const root = (dir && dir.cwd) || "."; for (const e of fs.readdirSync(root, { recursive: true })) yield String(e); } },
+    const pathFlavor = (flavor) => {
+      const flavored = {};
+      for (const op of ["join", "resolve", "normalize", "dirname", "basename", "extname", "isAbsolute", "relative", "parse", "format", "toNamespacedPath"]) {
+        flavored[op] = (...args) => {
+          let result;
+          bridge("path_sync", JSON.stringify({ flavor, op, args }), (errJson, resJson) => {
+            if (errJson) throw new Error(JSON.parse(errJson).message);
+            result = JSON.parse(resJson);
+          });
+          return result;
+        };
+      }
+      flavored.sep = flavor === "win32" ? "\\\\" : "/";
+      flavored.delimiter = flavor === "win32" ? ";" : ":";
+      return flavored;
+    };
+    const pathGlobal = pathFlavor("default");
+    pathGlobal.posix = pathFlavor("posix");
+    pathGlobal.win32 = pathFlavor("win32");
+    globalThis.path = pathGlobal;
+    const globMatch = (pattern, name) => {
+      const source = pattern.split("**").map((part) => part.replace(/[.+^$()|[\\]\\\\]/g, "\\\\$&").replace(/\\*/g, "[^/]*").replace(/\\?/g, "[^/]")).join(".*");
+      return new RegExp("^" + source + "$").test(name);
+    };
+    globalThis.Bun = {
+      file: (p) => {
+        const name = String(p && p.href ? p.href.replace(/^file:\\/\\//, "") : p);
+        return { name, text: () => call("bun_file_text", { path: name }), json: () => call("bun_file_json", { path: name }),
+                 exists: () => call("bun_file_exists", { path: name }), size: 0,
+                 arrayBuffer: async () => new TextEncoder().encode(await call("bun_file_text", { path: name })).buffer };
+      },
+      write: async (p, data) => {
+        const name = String(p && p.name ? p.name : p);
+        const text = typeof data === "string" ? data : data && typeof data.text === "function" ? await data.text() : String(data);
+        return call("bun_write", { path: name, data: text });
+      },
+      Glob: class {
+        constructor(pattern) { if (typeof pattern !== "string") throw new TypeError("Bun.Glob expects a pattern string."); this.pattern = pattern; }
+        match(name) { return globMatch(this.pattern, String(name)); }
+        async *scan(dir) {
+          const root = typeof dir === "string" ? dir : (dir && dir.cwd) || ".";
+          const files = await call("bun_glob", { cwd: root });
+          for (const file of files) if (globMatch(this.pattern, file)) yield file;
+        }
+        scanSync(dir) { throw new Error("Bun.Glob scanSync is not available here; use scan()."); }
+      },
     };
   }
-  ctx.globalThis = ctx;
-  return vm.createContext(ctx);
+  const modules = {};
+  modules.url = { URL, URLSearchParams, default: { URL, URLSearchParams } };
+  modules.crypto = { randomUUID: globalThis.crypto.randomUUID, getRandomValues: globalThis.crypto.getRandomValues, webcrypto: globalThis.crypto };
+  modules.util = { TextEncoder, TextDecoder, format: (...a) => a.map(fmt).join(" "), inspect: (x) => fmt(x) };
+  modules.buffer = { Buffer: undefined };
+  if (opts.full) { modules.path = globalThis.path; modules.bun = globalThis.Bun; }
+  const moduleError = (name) => {
+    if (name.startsWith(".") || name.startsWith("/")) return new Error("Cannot import " + JSON.stringify(name) + ": local files can't be imported.");
+    const bare = name.replace(/^node:/, "");
+    if (["fs", "fs/promises", "child_process", "os", "net", "http", "https", "stream", "events", "worker_threads", "path", "bun"].includes(bare))
+      return new Error("Cannot import " + JSON.stringify(name) + ": this runtime doesn't provide it.");
+    return new Error("Cannot import " + JSON.stringify(name) + ": packages can't be installed here.");
+  };
+  const loadModule = (name) => {
+    const bare = String(name).replace(/^node:/, "");
+    if (Object.prototype.hasOwnProperty.call(modules, bare)) return modules[bare];
+    throw moduleError(String(name));
+  };
+  globalThis.require = (name) => loadModule(name);
+  globalThis.__importModule = (name) => {
+    try { const mod = loadModule(name); return Promise.resolve(mod && mod.default !== undefined && (mod === modules.url) ? { ...mod } : Object.assign({ default: mod }, mod)); }
+    catch (e) { return Promise.reject(e); }
+  };
+  globalThis.__importNamed = (name, names) => {
+    const mod = loadModule(name);
+    for (const wanted of names) {
+      if (!(wanted in mod) && !(mod.default && wanted in mod.default))
+        throw new SyntaxError(JSON.stringify(name) + " has no export named " + JSON.stringify(wanted) + ".");
+    }
+    return mod;
+  };
+  for (const name of ["process", "module", "exports", "Buffer", "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "Deno", "global", "__dirname", "__filename", "WebSocket", "XMLHttpRequest", "Worker", "navigator", "location", "document", "window", "alert", "prompt", "confirm"]) {
+    if (!(name in globalThis) || name !== "Buffer") globalThis[name] = undefined;
+  }
+  if (!opts.full) globalThis.Bun = undefined;
+  return {
+    resetLogs: () => { logs.length = 0; },
+    logsJson: () => JSON.stringify(logs),
+    setInputs: (json) => { globalThis.inputs = JSON.parse(json); },
+    snapshotJson: () => {
+      const skip = new Set(["console", "tools", "search", "sessionID", "inputs", "fetch", "agent", "llm", "path", "Bun", "globalThis", "require", "__importModule", "__importNamed", "URL", "URLSearchParams", "Headers", "Response", "TextEncoder", "TextDecoder", "structuredClone", "crypto", "atob", "btoa", "process", "module", "exports", "Buffer", "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "Deno", "global", "__dirname", "__filename", "WebSocket", "XMLHttpRequest", "Worker", "navigator", "location", "document", "window", "alert", "prompt", "confirm"]);
+      const bindings = {};
+      const info = [];
+      for (const key of Object.keys(globalThis)) {
+        if (skip.has(key)) continue;
+        const value = globalThis[key];
+        const kind = typeof value === "function" ? "function" : Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
+        let size = 0;
+        try { const text = JSON.stringify(value); size = text === undefined ? 0 : text.length; if (typeof value !== "function" && text !== undefined) bindings[key] = value; } catch (e) {}
+        info.push({ name: key, kind, bytes: size });
+      }
+      return JSON.stringify({ bindings, info });
+    },
+    restoreJson: (json) => { const bindings = JSON.parse(json); for (const key of Object.keys(bindings)) globalThis[key] = bindings[key]; },
+  };
+})`;
+
+function bridgeFor() {
+  return (method, paramsJson, cb) => {
+    const params = JSON.parse(paramsJson);
+    const done = (result) => cb(null, JSON.stringify(result === undefined ? null : result));
+    const fail = (e) => cb(JSON.stringify({ kind: e && e.__kind ? e.__kind : "ExecutionFailure", message: e && e.message ? String(e.message) : String(e), suggestions: e && e.__suggestions ? e.__suggestions : [] }), null);
+    if (method === "path_sync") {
+      try {
+        const mod = params.flavor === "posix" ? pathMod.posix : params.flavor === "win32" ? pathMod.win32 : pathMod;
+        done(mod[params.op](...params.args));
+      } catch (e) { fail(e); }
+      return;
+    }
+    if (["bun_file_text", "bun_file_json", "bun_file_exists", "bun_write", "bun_glob", "fetch_http"].includes(method)) {
+      localCall(method, params).then(done, fail);
+      return;
+    }
+    reverse(method, params).then(done, fail);
+  };
+}
+
+function makeContext(opts) {
+  const sandbox = {};
+  const ctx = vm.createContext(sandbox);
+  const api = vm.runInContext(bootstrapSource, ctx, { filename: "<bootstrap>" })(
+    bridgeFor(),
+    JSON.stringify({ sessionID: opts.sessionID, inputs: opts.inputs || {}, agents: !!opts.agents, full: !!opts.full, seed: opts.seed || 1 })
+  );
+  return { ctx, api };
 }
 function transform(code) {
   let src = code;
   if (typeof Bun !== "undefined" && Bun.Transpiler) {
     try { const out = new Bun.Transpiler({ loader: "ts" }).transformSync(src); const text = typeof out === "string" ? out : out && out.code; if (typeof text === "string") src = text; } catch (e) { /* compile reports */ }
   }
-  // redeclarable top-level declarations persist on the context
+  /* Static imports load extension/builtin globals by module name. */
+  src = src.replace(/^[ \t]*import\s+["']([^"']+)["'];?[ \t]*$/gm, "require(\"$1\");");
+  src = src.replace(/^[ \t]*import\s+([A-Za-z_$][\w$]*)\s*,\s*\{([^}]*)\}\s+from\s+["']([^"']+)["'];?[ \t]*$/gm, (m, def, named, mod) => {
+    const names = named.split(",").map((s) => s.trim()).filter(Boolean);
+    const checks = names.map((n) => JSON.stringify(n.split(/\s+as\s+/)[0].trim())).join(",");
+    const binds = names.map((n) => { const parts = n.split(/\s+as\s+/); return parts.length > 1 ? parts[0].trim() + ": " + parts[1].trim() : n; }).join(", ");
+    return "const __mod = __importNamed(\"" + mod + "\", [" + checks + "]); const " + def + " = __mod.default !== undefined ? __mod.default : __mod; const { " + binds + " } = __mod;";
+  });
+  src = src.replace(/^[ \t]*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'];?[ \t]*$/gm, "const $1 = __importNamed(\"$2\", []);");
+  src = src.replace(/^[ \t]*import\s+\{([^}]*)\}\s+from\s+["']([^"']+)["'];?[ \t]*$/gm, (m, named, mod) => {
+    const names = named.split(",").map((s) => s.trim()).filter(Boolean);
+    const checks = names.map((n) => JSON.stringify(n.split(/\s+as\s+/)[0].trim())).join(",");
+    const binds = names.map((n) => { const parts = n.split(/\s+as\s+/); return parts.length > 1 ? parts[0].trim() + ": " + parts[1].trim() : n; }).join(", ");
+    return "const { " + binds + " } = __importNamed(\"" + mod + "\", [" + checks + "]);";
+  });
+  src = src.replace(/^[ \t]*import\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'];?[ \t]*$/gm,
+    "const $1 = (() => { const __mod = __importNamed(\"$2\", []); return __mod.default !== undefined ? __mod.default : __mod; })();");
+  src = src.replace(/\bimport\s*\(\s*(["'][^"']*["'])\s*\)/g, "__importModule($1)");
+  /* redeclarable top-level declarations persist on the context */
   src = src.replace(/^([ \t]*)(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*=/gm, "$1globalThis.$2 =");
   src = src.replace(/^([ \t]*)(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*;/gm, "$1globalThis.$2 = globalThis.$2;");
   src = src.replace(/^([ \t]*)function\s+([A-Za-z_$][\w$]*)\s*\(/gm, "$1globalThis.$2 = function $2(");
@@ -1252,39 +1660,29 @@ function diagOf(e) {
            suggestions: e && e.__suggestions ? e.__suggestions : [] };
 }
 async function runEval(params) {
-  const logs = [];
-  let ctx;
-  if (params.repl && sessions.has(params.sessionID)) ctx = sessions.get(params.sessionID);
-  else { ctx = makeContext({ sessionID: params.sessionID, inputs: params.inputs, agents: params.agents, full: params.full, logs }); if (params.repl) sessions.set(params.sessionID, ctx); }
-  ctx.inputs = params.inputs || {};
-  ctx.__logs = logs;
-  ctx.console = { log: (...a) => logs.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-                  info: (...a) => logs.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-                  warn: (...a) => logs.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")),
-                  error: (...a) => logs.push(a.map(x => typeof x === "string" ? x : JSON.stringify(x)).join(" ")) };
+  let session;
+  if (params.repl && sessions.has(params.sessionID)) session = sessions.get(params.sessionID);
+  else { session = makeContext({ sessionID: params.sessionID, inputs: params.inputs, agents: params.agents, full: params.full, seed: params.seed }); if (params.repl) sessions.set(params.sessionID, session); }
+  session.api.resetLogs();
+  session.api.setInputs(JSON.stringify(params.inputs || {}));
+  if (params.bindings) session.api.restoreJson(JSON.stringify(params.bindings));
   const wrapped = wrap(params.code);
-  if (wrapped.error) return { ok: false, error: diagOf(wrapped.error), logs };
+  if (wrapped.error) return { ok: false, error: diagOf(wrapped.error), logs: JSON.parse(session.api.logsJson()) };
   try {
     const script = new vm.Script("(async () => {\n" + wrapped.src + "\n})()", { filename: "<program>" });
-    let value = await script.runInContext(ctx);
+    let value = await script.runInContext(session.ctx);
     if (value === undefined) value = null;
     JSON.stringify(value);
-    return { ok: true, value, logs };
+    return { ok: true, value, logs: JSON.parse(session.api.logsJson()) };
   } catch (e) {
-    if (e instanceof TypeError && /circular|BigInt/.test(e.message)) return { ok: false, error: { kind: "InvalidDataValue", message: e.message, suggestions: [] }, logs };
-    return { ok: false, error: diagOf(e), logs };
+    if (e instanceof TypeError && /circular|BigInt/.test(e.message)) return { ok: false, error: { kind: "InvalidDataValue", message: e.message, suggestions: [] }, logs: JSON.parse(session.api.logsJson()) };
+    return { ok: false, error: diagOf(e), logs: JSON.parse(session.api.logsJson()) };
   }
 }
 function snapshotOf(sessionID) {
-  const ctx = sessions.get(sessionID);
-  if (!ctx) return { bindings: {} };
-  const skip = new Set(["console","tools","search","sessionID","inputs","fetch","agent","llm","path","Bun","globalThis","__logs"]);
-  const bindings = {};
-  for (const key of Object.keys(ctx)) {
-    if (skip.has(key)) continue;
-    try { const v = ctx[key]; if (typeof v === "function") continue; JSON.stringify(v); bindings[key] = v; } catch (e) {}
-  }
-  return { bindings };
+  const session = sessions.get(sessionID);
+  if (!session) return { bindings: {}, info: [] };
+  return JSON.parse(session.api.snapshotJson());
 }
 async function handle(msg) {
   try {
@@ -1295,12 +1693,11 @@ async function handle(msg) {
       result = wrapped.error ? { ok: false, error: diagOf(wrapped.error) } : { ok: true };
     } else if (msg.method === "snapshot") result = snapshotOf(msg.params.sessionID);
     else if (msg.method === "restore") {
-      const logs = [];
-      const ctx = makeContext({ sessionID: msg.params.sessionID, inputs: {}, agents: msg.params.agents, full: msg.params.full, logs });
-      Object.assign(ctx, msg.params.bindings || {});
-      sessions.set(msg.params.sessionID, ctx);
+      const session = makeContext({ sessionID: msg.params.sessionID, inputs: {}, agents: msg.params.agents, full: msg.params.full, seed: msg.params.seed });
+      session.api.restoreJson(JSON.stringify(msg.params.bindings || {}));
+      sessions.set(msg.params.sessionID, session);
       result = { ok: true };
-    } else if (msg.method === "bindings") result = { names: Object.keys(snapshotOf(msg.params.sessionID).bindings) };
+    } else if (msg.method === "bindings") result = { names: Object.keys(snapshotOf(msg.params.sessionID).bindings), info: snapshotOf(msg.params.sessionID).info };
     else if (msg.method === "drop") { sessions.delete(msg.params.sessionID); result = { ok: true }; }
     else result = { ok: false, error: { kind: "ExecutionFailure", message: "unknown method " + msg.method, suggestions: [] } };
     send({ id: msg.id, result });
@@ -1321,26 +1718,99 @@ process.stdin.on("data", (chunk) => {
     } else if (msg.id !== undefined) handle(msg);
   }
 });
+process.on("unhandledRejection", () => {});
 process.stdin.on("end", () => process.exit(0));
 send({ ready: true });
 |host}
 
 (* ---------- subprocess host ---------- *)
 
+(* One admitted host call of a run, journaled so a suspended run can
+   resume by replay: completed calls return their recorded outcome,
+   queued idempotent calls rerun with the same key, started durable
+   calls reconnect through wait(data). *)
+type call_phase =
+  | Running_blocking (* plain tool/search/agent/fetch write/durable start *)
+  | Running_idempotent
+  | Durable_started of Message.json
+  | Settled of (Message.json, diagnostic) result
+
+type journal_entry = {
+  seq : int;
+  key : string;
+  display : string; (* tools.x.y / search / fetch / agent / llm *)
+  name : string; (* tool path, or search/fetch/agent/llm/agent.start *)
+  method_name : string;
+  input : Message.json;
+  counted : bool; (* burns maxToolCalls: tools and search *)
+  durable : bool;
+  mutable phase : call_phase;
+  mutable cancel_done : bool;
+}
+
+type run_state = {
+  run_id : string;
+  mutex : Mutex.t;
+  mutable next_seq : int;
+  mutable journal : journal_entry list;
+  mutable admitted : int;
+  replay : (int, journal_entry) Hashtbl.t;
+  mutable detached : bool; (* suspended or interrupted: discard outcomes *)
+}
+
+let make_run_state ~run_id ?(admitted = 0) ?(journal = []) () =
+  let replay = Hashtbl.create 16 in
+  List.iter (fun entry -> Hashtbl.replace replay entry.seq entry) journal;
+  {
+    run_id;
+    mutex = Mutex.create ();
+    next_seq = 0;
+    journal;
+    admitted;
+    replay;
+    detached = false;
+  }
+
+let with_run_lock run f =
+  Mutex.lock run.mutex;
+  match f () with
+  | value ->
+      Mutex.unlock run.mutex;
+      value
+  | exception e ->
+      Mutex.unlock run.mutex;
+      raise e
+
 type host = {
-  pid : int;
-  stdin : Unix.file_descr;
-  stdout : Unix.file_descr;
+  mutable pid : int;
+  mutable stdin : Unix.file_descr;
+  mutable stdout : Unix.file_descr;
   mutable next_id : int;
   mutable buffer : string;
   entries : tool_entry list;
   handler : handler;
-  limits : limits;
+  mutable limits : limits;
   mutable calls : tool_call_record list;
   mutable call_count : int;
   api : (string -> (Message.json, diagnostic) result) option;
   runtime : string;
+  write_mutex : Mutex.t;
+  kinds : (string, call_kind) Hashtbl.t;
+  mutable current_run : run_state option;
+  mutable seed : int;
 }
+
+(* Tool kinds by path: read and websearch are idempotent in the
+   original registry; everything else is plain until registered. *)
+let default_tool_kind path =
+  match path with "read" | "websearch" -> Idempotent | _ -> Plain
+
+let tool_kind host path =
+  match Hashtbl.find_opt host.kinds path with
+  | Some kind -> kind
+  | None -> default_tool_kind path
+
+let set_tool_kind host path kind = Hashtbl.replace host.kinds path kind
 
 let find_in_path name =
   match Sys.getenv_opt "PATH" with
@@ -1360,7 +1830,10 @@ let write_all fd text =
   in
   go 0
 
-let send_json host json = write_all host.stdin (Json.to_string json ^ "\n")
+let send_json host json =
+  Mutex.lock host.write_mutex;
+  (try write_all host.stdin (Json.to_string json ^ "\n") with _ -> ());
+  Mutex.unlock host.write_mutex
 
 let read_line host ~deadline =
   let rec find_newline () =
@@ -1421,6 +1894,10 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
       call_count = 0;
       api;
       runtime;
+      write_mutex = Mutex.create ();
+      kinds = Hashtbl.create 8;
+      current_run = None;
+      seed = 1;
     }
   in
   (* ready frame *)
@@ -1432,6 +1909,33 @@ let shutdown host =
   (try Unix.kill host.pid Sys.sigterm with _ -> ());
   (try Unix.close host.stdout with _ -> ());
   try ignore (Unix.waitpid [] host.pid) with _ -> ()
+
+let kill_host host =
+  (try Unix.kill host.pid Sys.sigkill with _ -> ());
+  try ignore (Unix.waitpid [ Unix.WNOHANG ] host.pid) with _ -> ()
+
+(* Replace a killed host process in place (same entries/handler/
+   limits/kinds), so a timed-out execute leaves a usable runtime. *)
+let respawn_host host =
+  let program =
+    match find_in_path host.runtime with Some p -> p | None -> host.runtime
+  in
+  let stdin_read, stdin_write = Unix.pipe () in
+  let stdout_read, stdout_write = Unix.pipe () in
+  let pid =
+    Unix.create_process program [| program; "-e"; host_script |] stdin_read
+      stdout_write Unix.stderr
+  in
+  Unix.close stdin_read;
+  Unix.close stdout_write;
+  (try Unix.close host.stdin with _ -> ());
+  (try Unix.close host.stdout with _ -> ());
+  host.pid <- pid;
+  host.stdin <- stdin_write;
+  host.stdout <- stdout_read;
+  host.buffer <- "";
+  host.current_run <- None;
+  ignore (read_line host ~deadline:(Unix.gettimeofday () +. 10.))
 
 let diagnostic_json d =
   Json.Object
@@ -1459,73 +1963,189 @@ let reverse_result host reverse_id outcome =
              ("error", diagnostic_json d);
            ])
 
-let handle_reverse host msg =
-  let reverse_id =
-    match Json.find "reverseId" msg with
-    | Some (Json.Number raw) -> int_of_string raw
-    | _ -> 0
+(* tools["a-b"].work display for a dotted path. *)
+let tool_display path =
+  let ident segment =
+    segment <> ""
+    && (let c = segment.[0] in
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_' || c = '$')
+    && String.for_all
+         (fun c ->
+           (c >= 'a' && c <= 'z')
+           || (c >= 'A' && c <= 'Z')
+           || (c >= '0' && c <= '9')
+           || c = '_' || c = '$')
+         segment
   in
-  let method_name =
-    match Json.find "method" msg with Some (Json.String m) -> m | _ -> ""
+  "tools"
+  ^ String.concat ""
+      (List.map
+         (fun segment ->
+           if ident segment then "." ^ segment
+           else "[\"" ^ String.escaped segment ^ "\"]")
+         (String.split_on_char '.' path))
+
+let field_of params name =
+  match params with
+  | Message.Object fields -> List.assoc_opt name fields
+  | _ -> None
+
+let string_field params name =
+  match field_of params name with Some (Message.String s) -> s | _ -> ""
+
+(* Classify a reverse call: display, name, counted, initial phase
+   kind. Fetch is journaled at fetch_begin; fetch_end settles it. *)
+let classify host method_name params =
+  match method_name with
+  | "tool" ->
+      let path = string_field params "path" in
+      (tool_display path, path, true, tool_kind host path)
+  | "search" -> ("search", "search", true, Plain)
+  | "llm" -> ("llm", "llm", false, Idempotent)
+  | "agent" -> ("agent", "agent", false, Plain)
+  | "agent_start" -> ("agent.start", "agent.start", false, Plain)
+  | "worker" -> ("agent.start", "agent.start", false, Plain)
+  | "fetch_begin" ->
+      let method_ = string_field params "method" in
+      let kind =
+        if method_ = "GET" || method_ = "HEAD" then Idempotent else Plain
+      in
+      ("fetch", "fetch", false, kind)
+  | other -> (other, other, false, Plain)
+
+let journal_input method_name params =
+  match method_name with
+  | "tool" -> Option.value (field_of params "input") ~default:(Message.Object [])
+  | "search" -> Option.value (field_of params "input") ~default:Message.Null
+  | _ -> params
+
+let record_call _host _entry _status = ()
+
+(* toolCalls in admission order, from the journal. *)
+let calls_of_run run =
+  with_run_lock run (fun () ->
+      List.filter_map
+        (fun entry ->
+          if not entry.counted then None
+          else
+            Some
+              {
+                name = entry.name;
+                status =
+                  (match entry.phase with
+                  | Settled (Ok _) -> "completed"
+                  | Settled (Error _) -> "error"
+                  | Running_blocking | Running_idempotent
+                  | Durable_started _ ->
+                      "running");
+                input = Some entry.input;
+              })
+        run.journal)
+
+(* Settle an entry with its outcome unless the run detached
+   (suspended/interrupted) while it ran: a detached idempotent or
+   durable call fires no completion and its outcome is discarded. *)
+let settle host run entry outcome =
+  let detached =
+    with_run_lock run (fun () ->
+        match entry.phase with
+        | Settled _ -> true
+        | _ ->
+            if run.detached then true
+            else (
+              entry.phase <- Settled outcome;
+              false))
   in
-  let params =
-    match Json.find "params" msg with Some p -> message_of_json p | None -> Message.Null
-  in
-  let field name =
-    match params with Message.Object fields -> List.assoc_opt name fields | _ -> None
-  in
+  if not detached then
+    record_call host entry
+      (match outcome with Ok _ -> "completed" | Error _ -> "error")
+
+let execute_call host run entry method_name params =
   let outcome =
     match method_name with
-    | "tool" ->
-        let path =
-          match field "path" with Some (Message.String p) -> p | _ -> ""
-        in
-        let input = Option.value (field "input") ~default:(Message.Object []) in
-        host.call_count <- host.call_count + 1;
-        (match host.limits.max_tool_calls with
-        | Some max when host.call_count > max ->
-            host.calls <-
-              host.calls @ [ { name = path; status = "error"; input = Some input } ];
-            Error
-              (diagnostic "ToolCallLimitExceeded"
-                 (Printf.sprintf "Tool call limit of %d exceeded." max))
-        | _ ->
-            if not (List.exists (fun e -> e.path = path) host.entries) then (
-              host.calls <-
-                host.calls
-                @ [ { name = path; status = "error"; input = Some input } ];
-              Error (unknown_tool host.entries path))
-            else
-              let entry = List.find (fun e -> e.path = path) host.entries in
-              let input =
-                if entry.freeform then
-                  match input with
-                  | Message.String s -> Message.Object [ ("input", Message.String s) ]
-                  | other -> other
-                else input
-              in
-              (match host.handler.call_tool path input with
-              | Ok value ->
-                  host.calls <-
-                    host.calls
-                    @ [ { name = path; status = "completed"; input = Some input } ];
-                  Ok value
-              | Error d ->
-                  host.calls <-
-                    host.calls
-                    @ [ { name = path; status = "error"; input = Some input } ];
-                  Error d))
-    | "search" ->
-        Ok (search host.entries (Option.value (field "input") ~default:Message.Null))
-    | "api" -> (
-        let url = match field "url" with Some (Message.String u) -> u | _ -> "" in
-        match Codemode.api_path url with
-        | Error message -> Error (diagnostic "ExecutionFailure" message)
-        | Ok _ -> (
-            match host.api with
-            | Some api -> api url
-            | None ->
-                Error (diagnostic "ExecutionFailure" Codemode.api_unavailable_message)))
+    | "tool" -> (
+        let path = entry.name in
+        if not (List.exists (fun e -> e.path = path) host.entries) then
+          Error (unknown_tool host.entries path)
+        else
+          let tool = List.find (fun e -> e.path = path) host.entries in
+          let input =
+            if tool.freeform then
+              match entry.input with
+              | Message.String s -> Message.Object [ ("input", Message.String s) ]
+              | other -> other
+            else entry.input
+          in
+          match tool_kind host path with
+          | Durable phases -> (
+              match phases.start ~key:entry.key input with
+              | Error d -> Error d
+              | Ok data ->
+                  let detached =
+                    with_run_lock run (fun () ->
+                        entry.phase <- Durable_started data;
+                        run.detached)
+                  in
+                  if detached then (
+                    (* Suspended while start ran is refused, so this is
+                       an interrupt/end: cancel the started work. *)
+                    let cancel =
+                      with_run_lock run (fun () ->
+                          if entry.cancel_done then false
+                          else (
+                            entry.cancel_done <- true;
+                            true))
+                    in
+                    if cancel then (try phases.cancel data with _ -> ());
+                    Error (diagnostic "ExecutionFailure" "interrupted"))
+                  else phases.wait ~key:entry.key data)
+          | Plain | Idempotent -> host.handler.call_tool path input)
+    | "search" -> Ok (search host.entries entry.input)
+    | "fetch_begin" -> (
+        let url = string_field params "url" in
+        if String.length url >= 11 && String.sub url 0 11 = "opencode://" then
+          match Codemode.api_path url with
+          | Error message -> Error (diagnostic "ExecutionFailure" message)
+          | Ok _ -> (
+              match host.api with
+              | Some api -> (
+                  match api url with
+                  | Ok value ->
+                      Ok
+                        (Message.Object
+                           [
+                             ( "api",
+                               Message.Object
+                                 [
+                                   ("status", Message.Int 200);
+                                   ("statusText", Message.String "OK");
+                                   ("url", Message.String url);
+                                   ("redirected", Message.Bool false);
+                                   ( "headers",
+                                     Message.Array
+                                       [
+                                         Message.Array
+                                           [
+                                             Message.String "content-type";
+                                             Message.String "application/json";
+                                           ];
+                                       ] );
+                                   ( "body",
+                                     Message.String
+                                       (match value with
+                                       | Message.String s -> s
+                                       | other -> Codemode.json_compact other) );
+                                 ] );
+                           ])
+                  | Error d -> Error d)
+              | None ->
+                  Error
+                    (diagnostic "ExecutionFailure"
+                       Codemode.api_unavailable_message))
+        else
+          (* The guest performs the HTTP request and settles the
+             entry through fetch_end. *)
+          Ok (Message.Object [ ("seq", Message.Int entry.seq) ]))
     | ("agent" | "llm" | "agent_start" | "worker") as kind -> (
         match host.handler.agents with
         | None ->
@@ -1534,7 +2154,9 @@ let handle_reverse host msg =
                  "agent() and llm() are not available in this session.")
         | Some agents ->
             let args =
-              match field "args" with Some (Message.Array items) -> items | _ -> []
+              match field_of params "args" with
+              | Some (Message.Array items) -> items
+              | _ -> []
             in
             let wrap = function
               | Ok v -> Ok v
@@ -1546,19 +2168,164 @@ let handle_reverse host msg =
               | "llm" -> agents.llm args
               | "agent_start" -> agents.agent_start args
               | _ ->
-                  let op =
-                    match field "op" with Some (Message.String o) -> o | _ -> ""
-                  in
-                  let id =
-                    match field "id" with
-                    | Some (Message.String id) -> id
-                    | _ -> ""
-                  in
+                  let op = string_field params "op" in
+                  let id = string_field params "id" in
                   agents.worker op (Message.String id :: args)))
     | other ->
         Error (diagnostic "ExecutionFailure" ("unknown reverse method " ^ other))
   in
+  outcome
+
+(* Handle one reverse call in its own thread so Promise.all calls run
+   concurrently, as in the original. Admission (seq, journal, limit)
+   happens in the request loop, in call order. *)
+let handle_reverse host run entry method_name params reverse_id =
+  let replayed =
+    with_run_lock run (fun () ->
+        match Hashtbl.find_opt run.replay entry.seq with
+        | Some saved when saved == entry -> (
+            match entry.phase with
+            | Settled outcome -> Some outcome
+            | Durable_started _ | Running_idempotent | Running_blocking ->
+                None)
+        | _ -> None)
+  in
+  let outcome =
+    match replayed with
+    | Some outcome ->
+        (* Completed before the suspend: recorded outcome, no rerun,
+           no second admission against maxToolCalls. *)
+        if entry.counted then
+          record_call host entry
+            (match outcome with Ok _ -> "completed" | Error _ -> "error");
+        (match (method_name, outcome) with
+        | "fetch_begin", Ok (Message.Object fields)
+          when not (List.mem_assoc "api" fields) ->
+            Ok (Message.Object [ ("replayed", Message.Object fields) ])
+        | _ -> outcome)
+    | None -> (
+        let saved_phase =
+          with_run_lock run (fun () -> entry.phase)
+        in
+        match (method_name, saved_phase) with
+        | "tool", Durable_started data -> (
+            (* Resume reconnects through wait(data); start never reruns. *)
+            match tool_kind host entry.name with
+            | Durable phases ->
+                let outcome = phases.wait ~key:entry.key data in
+                settle host run entry outcome;
+                outcome
+            | Plain | Idempotent ->
+                Error
+                  (diagnostic "ExecutionFailure"
+                     "cannot resume because that function is no longer a \
+                      durable function"))
+        | "fetch_begin", Settled _ -> assert false
+        | _ ->
+            let detached = with_run_lock run (fun () -> run.detached) in
+            let outcome =
+              if detached then
+                Error (diagnostic "ExecutionFailure" "interrupted")
+              else execute_call host run entry method_name params
+            in
+            (* fetch_begin for a real HTTP request settles at fetch_end. *)
+            let pending_fetch =
+              method_name = "fetch_begin"
+              && (match outcome with
+                 | Ok (Message.Object fields) ->
+                     List.mem_assoc "seq" fields
+                 | _ -> false)
+            in
+            if not pending_fetch then settle host run entry outcome;
+            outcome)
+  in
   reverse_result host reverse_id outcome
+
+let handle_fetch_end host run params reverse_id =
+  let seq =
+    match field_of params "seq" with Some (Message.Int n) -> n | _ -> -1
+  in
+  let entry =
+    with_run_lock run (fun () ->
+        List.find_opt (fun e -> e.seq = seq) run.journal)
+  in
+  (match entry with
+  | Some entry ->
+      let outcome =
+        match field_of params "result" with
+        | Some result -> Ok result
+        | None ->
+            let error =
+              Option.value (field_of params "error") ~default:Message.Null
+            in
+            Error
+              (diagnostic
+                 (match field_of error "kind" with
+                 | Some (Message.String k) -> k
+                 | _ -> "ExecutionFailure")
+                 (string_field error "message"))
+      in
+      settle host run entry outcome
+  | None -> ());
+  reverse_result host reverse_id (Ok Message.Null)
+
+(* Admit a reverse call: assign its seq/key in call order, journal
+   it, and enforce maxToolCalls. A call over the limit is not
+   admitted and does not appear in toolCalls. *)
+let admit host run method_name params =
+  let display, name, counted, kind = classify host method_name params in
+  with_run_lock run (fun () ->
+      let seq = run.next_seq in
+      run.next_seq <- seq + 1;
+      match Hashtbl.find_opt run.replay seq with
+      | Some saved ->
+          (* Replay of a saved call: same entry, same key. *)
+          saved
+      | None ->
+          let entry =
+            {
+              seq;
+              key = run.run_id ^ ":" ^ string_of_int seq;
+              display;
+              name;
+              method_name;
+              input = journal_input method_name params;
+              counted;
+              durable = (match kind with Durable _ -> true | Plain | Idempotent -> false);
+              phase =
+                (match kind with
+                | Idempotent -> Running_idempotent
+                | Plain | Durable _ -> Running_blocking);
+              cancel_done = false;
+            }
+          in
+          run.journal <- run.journal @ [ entry ];
+          entry)
+
+let over_limit host run entry =
+  entry.counted
+  &&
+  match host.limits.max_tool_calls with
+  | None -> false
+  | Some max ->
+      with_run_lock run (fun () ->
+          match Hashtbl.find_opt run.replay entry.seq with
+          | Some saved when saved == entry -> false
+          | _ ->
+              if run.admitted >= max then (
+                entry.phase <-
+                  Settled
+                    (Error
+                       (diagnostic "ToolCallLimitExceeded"
+                          (Printf.sprintf "Tool call limit of %d exceeded."
+                             max)));
+                run.journal <-
+                  List.filter (fun e -> e.seq <> entry.seq) run.journal;
+                true)
+              else (
+                run.admitted <- run.admitted + 1;
+                host.call_count <- run.admitted;
+                false))
 
 let request host ~timeout_ms method_name params =
   let id = host.next_id in
@@ -1579,10 +2346,49 @@ let request host ~timeout_ms method_name params =
         | Error _ -> loop ()
         | Ok msg -> (
             match Json.find "reverseId" msg with
-            | Some _ ->
-                handle_reverse host msg;
+            | Some (Json.Number raw) ->
+                let reverse_id = int_of_string raw in
+                let reverse_method =
+                  match Json.find "method" msg with
+                  | Some (Json.String m) -> m
+                  | _ -> ""
+                in
+                let reverse_params =
+                  match Json.find "params" msg with
+                  | Some p -> message_of_json p
+                  | None -> Message.Null
+                in
+                (match host.current_run with
+                | Some run when reverse_method = "fetch_end" ->
+                    ignore
+                      (Thread.create
+                         (fun () ->
+                           handle_fetch_end host run reverse_params reverse_id)
+                         ())
+                | Some run ->
+                    let entry = admit host run reverse_method reverse_params in
+                    if over_limit host run entry then
+                      reverse_result host reverse_id
+                        (Error
+                           (diagnostic "ToolCallLimitExceeded"
+                              (Printf.sprintf
+                                 "Tool call limit of %d exceeded."
+                                 (Option.value host.limits.max_tool_calls
+                                    ~default:0))))
+                    else
+                      ignore
+                        (Thread.create
+                           (fun () ->
+                             handle_reverse host run entry reverse_method
+                               reverse_params reverse_id)
+                           ())
+                | None ->
+                    reverse_result host reverse_id
+                      (Error
+                         (diagnostic "ExecutionFailure"
+                            "Code Mode host call outside a run.")));
                 loop ()
-            | None -> (
+            | _ -> (
                 match Json.find "id" msg with
                 | Some (Json.Number raw) when int_of_string raw = id ->
                     Some
@@ -1592,6 +2398,58 @@ let request host ~timeout_ms method_name params =
                 | _ -> loop ())))
   in
   loop ()
+
+(* Cancel started durable work left in flight when a run ends or is
+   interrupted for real. Never called on suspend. *)
+let cancel_started host run =
+  (* A durable call admitted just before the program ended may still
+     be in start on its thread; wait for it to settle into started
+     (or finish) so its work is cancelled, not leaked. *)
+  let deadline = Unix.gettimeofday () +. 2. in
+  let rec wait_starts () =
+    let pending =
+      with_run_lock run (fun () ->
+          List.exists
+            (fun entry ->
+              entry.durable
+              &&
+              match entry.phase with
+              | Running_blocking -> true
+              | Running_idempotent | Durable_started _ | Settled _ -> false)
+            run.journal)
+    in
+    if pending && Unix.gettimeofday () < deadline then (
+      Thread.delay 0.001;
+      wait_starts ())
+  in
+  wait_starts ();
+  let started =
+    with_run_lock run (fun () ->
+        run.detached <- true;
+        List.filter_map
+          (fun entry ->
+            match entry.phase with
+            | Durable_started data when not entry.cancel_done ->
+                entry.cancel_done <- true;
+                Some (entry, data)
+            | _ -> None)
+          run.journal)
+  in
+  List.iter
+    (fun (entry, data) ->
+      match tool_kind host entry.name with
+      | Durable phases -> (try phases.cancel data with _ -> ())
+      | Plain | Idempotent -> ())
+    started
+
+let blocking_calls run =
+  with_run_lock run (fun () ->
+      List.filter_map
+        (fun entry ->
+          match entry.phase with
+          | Running_blocking -> Some (entry.key, entry.display)
+          | Running_idempotent | Durable_started _ | Settled _ -> None)
+        run.journal)
 
 (* ---------- compile / execute ---------- *)
 
@@ -1639,110 +2497,767 @@ let truncate_output limits value logs =
           logs,
           true )
 
-let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings:_ code =
+let uuid_counter = ref 0
+
+let new_run_id () =
+  incr uuid_counter;
+  let seed =
+    int_of_float (Unix.gettimeofday () *. 1000.)
+    lxor (Unix.getpid () lsl 16) lxor (!uuid_counter * 2654435761)
+  in
+  let state = ref seed in
+  let next () =
+    state := (!state * 1103515245 + 12345) land 0x7fffffff;
+    !state
+  in
+  Printf.sprintf "%04x%04x-%04x-4%03x-%04x-%04x%04x%04x" (next () land 0xffff)
+    (next () land 0xffff) (next () land 0xffff) (next () land 0xfff)
+    (0x8000 lor (next () land 0x3fff))
+    (next () land 0xffff) (next () land 0xffff) (next () land 0xffff)
+
+let seed_of_run_id run_id =
+  let hash = ref 2166136261 in
+  String.iter
+    (fun c -> hash := (!hash lxor Char.code c) * 16777619 land 0xffffffff)
+    run_id;
+  if !hash = 0 then 1 else !hash
+
+let outcome_of_response host run parsed response ~timeout_ms =
+  match response with
+  | None ->
+      Failure
+        {
+          error =
+            diagnostic "TimeoutExceeded"
+              (match timeout_ms with
+              | Some t ->
+                  Printf.sprintf "Code Mode execution timed out after %dms." t
+              | None -> "Code Mode execution timed out.");
+          logs = [];
+          truncated = false;
+          tool_calls = calls_of_run run;
+        }
+  | Some (Message.Object fields) -> (
+      let logs =
+        match List.assoc_opt "logs" fields with
+        | Some (Message.Array items) ->
+            List.filter_map
+              (function Message.String s -> Some s | _ -> None)
+              items
+        | _ -> []
+      in
+      match List.assoc_opt "ok" fields with
+      | Some (Message.Bool true) ->
+          let value =
+            Option.value (List.assoc_opt "value" fields) ~default:Message.Null
+          in
+          let value, logs, truncated = truncate_output host.limits value logs in
+          Success
+            { value; warnings = []; logs; truncated; tool_calls = calls_of_run run }
+      | _ ->
+          let error =
+            diagnostic_of_json
+              (Option.value (List.assoc_opt "error" fields)
+                 ~default:Message.Null)
+          in
+          let error =
+            let explained =
+              Codemode.explain_input_error parsed
+                {
+                  Codemode.kind = error.kind;
+                  message = error.message;
+                  line = Option.value error.line ~default:0;
+                  column = Option.value error.column ~default:0;
+                }
+            in
+            { error with message = explained.message }
+          in
+          Failure { error; logs; truncated = false; tool_calls = calls_of_run run })
+  | Some _ ->
+      Failure
+        {
+          error = diagnostic "ExecutionFailure" "Code Mode host error.";
+          logs = [];
+          truncated = false;
+          tool_calls = calls_of_run run;
+        }
+
+let eval_params ~session_id ~mode ~inputs ?bindings ~seed code =
+  Message.Object
+    ([
+       ("code", Message.String code);
+       ("sessionID", Message.String session_id);
+       ("inputs", inputs);
+       ("repl", Message.Bool mode.Codemode.repl);
+       ("agents", Message.Bool mode.Codemode.agents);
+       ("full", Message.Bool mode.Codemode.full);
+       ("seed", Message.Int seed);
+     ]
+    @
+    match bindings with
+    | Some bindings -> [ ("bindings", bindings) ]
+    | None -> [])
+
+let inputs_of_parsed parsed =
+  match parsed.Codemode.inputs with
+  | None -> Message.Object []
+  | Some pairs ->
+      Message.Object (List.map (fun (k, v) -> (k, Message.String v)) pairs)
+
+let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings code =
   host.calls <- [];
   host.call_count <- 0;
   match Codemode.parse_input_blocks code with
   | Error e ->
       Failure
         {
-          error =
-            diagnostic ~line:e.line ~column:e.column e.kind e.message;
+          error = diagnostic ~line:e.line ~column:e.column e.kind e.message;
           logs = [];
           truncated = false;
           tool_calls = [];
         }
   | Ok parsed ->
-      let inputs =
-        match parsed.inputs with
-        | None -> Message.Object []
-        | Some pairs ->
-            Message.Object
-              (List.map (fun (k, v) -> (k, Message.String v)) pairs)
-      in
+      let run_id = new_run_id () in
+      let run = make_run_state ~run_id () in
+      host.current_run <- Some run;
+      host.seed <- seed_of_run_id run_id;
       let timeout_ms =
         match host.limits.timeout_ms with Some t -> t + 5_000 | None -> 600_000
       in
       let response =
         request host ~timeout_ms "eval"
-          (Message.Object
-             [
-               ("code", Message.String parsed.code);
-               ("sessionID", Message.String session_id);
-               ("inputs", inputs);
-               ("repl", Message.Bool mode.repl);
-               ("agents", Message.Bool mode.agents);
-               ("full", Message.Bool mode.full);
-             ])
+          (eval_params ~session_id ~mode ~inputs:(inputs_of_parsed parsed)
+             ?bindings ~seed:host.seed parsed.code)
       in
+      (* Unfinished work is interrupted when the program ends; started
+         durable work is cancelled. *)
+      cancel_started host run;
+      host.current_run <- None;
+      host.calls <- calls_of_run run;
       (match response with
       | None ->
-          Failure
+          (* A busy loop outlived the timeout: replace the host so the
+             runtime stays usable (repl sessions in it are lost). *)
+          kill_host host;
+          respawn_host host
+      | Some _ -> ());
+      outcome_of_response host run parsed response
+        ~timeout_ms:host.limits.timeout_ms
+
+(* ---------- program / suspend / resume ---------- *)
+
+type suspended_state = {
+  build : string;
+  run_id : string;
+  session_id : string;
+  code : string;
+  source_hash : string;
+  bindings : Message.json option;
+  mode : Codemode.mode;
+  extensions : string list;
+  limits : limits;
+  active_ms : int;
+  admitted : int;
+  seed : int;
+  journal : journal_entry list;
+}
+
+type program_outcome =
+  | Completed of outcome
+  | Suspended of suspended_state
+  | Interrupted
+
+type program_status =
+  | Not_started
+  | Running of host * run_state * float
+  | Ended of (program_outcome, snapshot_error) result
+
+type program = {
+  entries : tool_entry list;
+  handler : handler;
+  api : (string -> (Message.json, diagnostic) result) option;
+  mode : Codemode.mode;
+  session_id : string;
+  code : string;
+  bindings : Message.json option;
+  run_id : string;
+  limits : limits;
+  seed : int;
+  kinds : (string, call_kind) Hashtbl.t;
+  resume_state : suspended_state option;
+  mutex : Mutex.t;
+  cond : Condition.t;
+  mutable status : program_status;
+  mutable interrupt_requested : bool;
+}
+
+let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
+    ?(session_id = "") ?run_id ?(limits = no_limits) ?bindings code =
+  validate_limits limits;
+  let run_id = Option.value run_id ~default:(new_run_id ()) in
+  {
+    entries;
+    handler;
+    api;
+    mode;
+    session_id;
+    code;
+    bindings;
+    run_id;
+    limits;
+    seed = seed_of_run_id run_id;
+    kinds = Hashtbl.create 8;
+    resume_state = None;
+    mutex = Mutex.create ();
+    cond = Condition.create ();
+    status = Not_started;
+    interrupt_requested = false;
+  }
+
+let set_program_tool_kind program path kind =
+  Hashtbl.replace program.kinds path kind
+
+let program_tool_kind program path =
+  match Hashtbl.find_opt program.kinds path with
+  | Some kind -> kind
+  | None -> default_tool_kind path
+
+let resume_program ~entries ~handler ?api ?mode (state : suspended_state) =
+  {
+    entries;
+    handler;
+    api;
+    mode = Option.value mode ~default:state.mode;
+    session_id = state.session_id;
+    code = state.code;
+    bindings = state.bindings;
+    run_id = state.run_id;
+    limits = state.limits;
+    seed = state.seed;
+    kinds = Hashtbl.create 8;
+    resume_state = Some state;
+    mutex = Mutex.create ();
+    cond = Condition.create ();
+    status = Not_started;
+    interrupt_requested = false;
+  }
+
+let source_hash code = Digest.to_hex (Digest.string code)
+
+let validate_resume program (state : suspended_state) =
+  if state.build <> snapshot_build then
+    Error
+      {
+        message =
+          Printf.sprintf
+            "The state was saved by another psychoscript build (%s)."
+            state.build;
+      }
+  else if
+    List.sort compare (Codemode.run_extensions program.mode)
+    <> List.sort compare state.extensions
+  then
+    Error
+      { message = "The state was saved by a runtime with other host globals." }
+  else if state.source_hash <> source_hash state.code then
+    Error { message = "Source main does not match its hash." }
+  else
+    let durable_gone =
+      List.exists
+        (fun entry ->
+          match entry.phase with
+          | Durable_started _ -> (
+              match program_tool_kind program entry.name with
+              | Durable _ ->
+                  not
+                    (List.exists
+                       (fun e -> e.path = entry.name)
+                       program.entries)
+              | Plain | Idempotent -> true)
+          | Running_blocking | Running_idempotent | Settled _ -> false)
+        state.journal
+    in
+    if durable_gone then
+      Error
+        {
+          message =
+            "The state cannot resume because that function is no longer a \
+             durable function.";
+        }
+    else Ok ()
+
+let finish_program program result =
+  Mutex.lock program.mutex;
+  (match program.status with
+  | Ended _ -> ()
+  | Not_started | Running _ ->
+      program.status <- Ended result;
+      Condition.broadcast program.cond);
+  let final =
+    match program.status with Ended result -> result | _ -> result
+  in
+  Mutex.unlock program.mutex;
+  final
+
+let rec run_program program =
+  Mutex.lock program.mutex;
+  let already =
+    match program.status with
+    | Not_started -> None
+    | Running _ | Ended _ -> Some ()
+  in
+  Mutex.unlock program.mutex;
+  if already <> None then
+    invalid_arg "A program runs once; make another with program or resume.";
+  match program.resume_state with
+  | Some state -> (
+      match validate_resume program state with
+      | Error e -> finish_program program (Error e)
+      | Ok () -> run_program_started program (Some state))
+  | None -> run_program_started program None
+
+and run_program_started program state =
+  match Codemode.parse_input_blocks program.code with
+  | Error e ->
+      finish_program program
+        (Ok
+           (Completed
+              (Failure
+                 {
+                   error =
+                     diagnostic ~line:e.line ~column:e.column e.kind e.message;
+                   logs = [];
+                   truncated = false;
+                   tool_calls = [];
+                 })))
+  | Ok parsed ->
+      let limits =
+        match state with Some state -> state.limits | None -> program.limits
+      in
+      let host =
+        spawn ~entries:program.entries ~handler:program.handler ~limits
+          ?api:program.api ()
+      in
+      Hashtbl.iter (set_tool_kind host) program.kinds;
+      let journal, admitted, active_ms =
+        match state with
+        | Some state -> (state.journal, state.admitted, state.active_ms)
+        | None -> ([], 0, 0)
+      in
+      let run = make_run_state ~run_id:program.run_id ~admitted ~journal () in
+      host.current_run <- Some run;
+      host.seed <- program.seed;
+      Mutex.lock program.mutex;
+      program.status <- Running (host, run, Unix.gettimeofday ());
+      Condition.broadcast program.cond;
+      let interrupted = program.interrupt_requested in
+      Mutex.unlock program.mutex;
+      if interrupted then (
+        cancel_started host run;
+        kill_host host;
+        shutdown host;
+        finish_program program (Ok Interrupted))
+      else
+        let remaining_ms =
+          match limits.timeout_ms with
+          | Some t -> max 1 (t - active_ms)
+          | None -> 600_000
+        in
+        let response =
+          request host ~timeout_ms:remaining_ms "eval"
+            (eval_params ~session_id:program.session_id ~mode:program.mode
+               ~inputs:(inputs_of_parsed parsed) ?bindings:program.bindings
+               ~seed:program.seed parsed.code)
+        in
+        Mutex.lock program.mutex;
+        let status = program.status in
+        let interrupted = program.interrupt_requested in
+        Mutex.unlock program.mutex;
+        (match status with
+        | Ended result ->
+            (* Suspended from another thread: run() returns the same
+               Suspended. *)
+            shutdown host;
+            result
+        | Not_started | Running _ ->
+            if interrupted then (
+              shutdown host;
+              finish_program program (Ok Interrupted))
+            else (
+              cancel_started host run;
+              host.current_run <- None;
+              shutdown host;
+              finish_program program
+                (Ok
+                   (Completed
+                      (outcome_of_response host run parsed response
+                         ~timeout_ms:limits.timeout_ms)))))
+
+let state_of_run (program : program) (host : host) (run : run_state) started =
+  let active_ms =
+    (match program.resume_state with
+    | Some state -> state.active_ms
+    | None -> 0)
+    + int_of_float ((Unix.gettimeofday () -. started) *. 1000.)
+  in
+  {
+    build = snapshot_build;
+    run_id = program.run_id;
+    session_id = program.session_id;
+    code = program.code;
+    source_hash = source_hash program.code;
+    bindings = program.bindings;
+    mode = program.mode;
+    extensions = Codemode.run_extensions program.mode;
+    limits = host.limits;
+    active_ms;
+    admitted = run.admitted;
+    seed = program.seed;
+    journal = run.journal;
+  }
+
+let rec suspend_program ?max_bytes program =
+  Mutex.lock program.mutex;
+  match program.status with
+  | Ended (Ok outcome) ->
+      Mutex.unlock program.mutex;
+      Ok outcome
+  | Ended (Error e) ->
+      Mutex.unlock program.mutex;
+      Error { message = e.message; running = [] }
+  | Not_started ->
+      (* Before run() starts, suspend waits for it to start. *)
+      Condition.wait program.cond program.mutex;
+      Mutex.unlock program.mutex;
+      suspend_program ?max_bytes program
+  | Running (host, run, started) ->
+      Mutex.unlock program.mutex;
+      (* Detach under the run lock so no new call is admitted into
+         the saved state after the blocker check. *)
+      let blocked_or_state =
+        with_run_lock run (fun () ->
+            let blockers =
+              List.filter_map
+                (fun entry ->
+                  match entry.phase with
+                  | Running_blocking -> Some (entry.key, entry.display)
+                  | Running_idempotent | Durable_started _ | Settled _ ->
+                      None)
+                run.journal
+            in
+            if blockers <> [] then Error blockers
+            else (
+              run.detached <- true;
+              Ok (state_of_run program host run started)))
+      in
+      (match blocked_or_state with
+      | Error running ->
+          Error
             {
-              error =
-                diagnostic "TimeoutExceeded"
-                  "Code Mode execution timed out.";
-              logs = [];
-              truncated = false;
-              tool_calls = host.calls;
+              message =
+                Printf.sprintf "The run can't be suspended while %s is running."
+                  (String.concat ", " (List.map snd running));
+              running;
             }
-      | Some (Message.Object fields) -> (
-          let logs =
-            match List.assoc_opt "logs" fields with
-            | Some (Message.Array items) ->
-                List.filter_map
-                  (function Message.String s -> Some s | _ -> None)
-                  items
-            | _ -> []
-          in
-          match List.assoc_opt "ok" fields with
-          | Some (Message.Bool true) ->
-              let value =
-                Option.value (List.assoc_opt "value" fields) ~default:Message.Null
-              in
-              let value, logs, truncated =
-                truncate_output host.limits value logs
-              in
-              Success
+      | Ok state -> (
+          let bytes = state_to_bytes state in
+          match max_bytes with
+          | Some max when String.length bytes > max ->
+              (* Too large: the suspend fails and the run goes on. *)
+              with_run_lock run (fun () -> run.detached <- false);
+              Error
                 {
-                  value;
-                  warnings = [];
-                  logs;
-                  truncated;
-                  tool_calls = host.calls;
+                  message =
+                    Printf.sprintf
+                      "Code mode snapshot is %d bytes, over the %d byte limit"
+                      (String.length bytes) max;
+                  running = [];
                 }
           | _ ->
-              let error =
-                diagnostic_of_json
-                  (Option.value (List.assoc_opt "error" fields)
-                     ~default:Message.Null)
+              let result =
+                finish_program program (Ok (Suspended state))
               in
-              let error =
-                let explained =
-                  Codemode.explain_input_error parsed
-                    {
-                      Codemode.kind = error.kind;
-                      message = error.message;
-                      line = Option.value error.line ~default:0;
-                      column = Option.value error.column ~default:0;
-                    }
-                in
-                { error with message = explained.message }
-              in
-              Failure
-                { error; logs; truncated = false; tool_calls = host.calls })
-      | Some _ ->
-          Failure
+              kill_host host;
+              (match result with
+              | Ok outcome -> Ok outcome
+              | Error e -> Error { message = e.message; running = [] })))
+
+and state_to_bytes state = Codemode.json_compact (state_to_json state)
+
+and state_to_json state =
+  let opt_int = function
+    | Some n -> Message.Int n
+    | None -> Message.Null
+  in
+  let diagnostic_json d =
+    Message.Object
+      [
+        ("kind", Message.String d.kind);
+        ("message", Message.String d.message);
+        ( "suggestions",
+          Message.Array (List.map (fun s -> Message.String s) d.suggestions) );
+      ]
+  in
+  let entry_json entry =
+    let status, extra =
+      match entry.phase with
+      | Settled (Ok value) -> ("completed", [ ("result", value) ])
+      | Settled (Error d) -> ("completed", [ ("error", diagnostic_json d) ])
+      | Running_idempotent -> ("queued", [])
+      | Durable_started data -> ("started", [ ("data", data) ])
+      | Running_blocking -> ("queued", [])
+    in
+    Message.Object
+      ([
+         ("seq", Message.Int entry.seq);
+         ("key", Message.String entry.key);
+         ("display", Message.String entry.display);
+         ("name", Message.String entry.name);
+         ("method", Message.String entry.method_name);
+         ("input", entry.input);
+         ("counted", Message.Bool entry.counted);
+         ("status", Message.String status);
+       ]
+      @ extra)
+  in
+  Message.Object
+    [
+      ( "header",
+        Message.Object
+          [
+            ("build", Message.String state.build);
+            ("fingerprint", Message.String run_state_format);
+            ("runId", Message.String state.run_id);
+            ("sessionID", Message.String state.session_id);
+            ( "limits",
+              Message.Object
+                [
+                  ("timeoutMs", opt_int state.limits.timeout_ms);
+                  ("maxOutputBytes", opt_int state.limits.max_output_bytes);
+                  ("maxValueDepth", Message.Int 256);
+                ] );
+            ( "metadata",
+              Message.Object
+                [
+                  ("maxToolCalls", opt_int state.limits.max_tool_calls);
+                  ( "calls",
+                    Message.Array
+                      (List.filter_map
+                         (fun entry ->
+                           if entry.counted then
+                             Some
+                               (Message.Object
+                                  [ ("name", Message.String entry.name) ])
+                           else None)
+                         state.journal) );
+                ] );
+            ( "budget",
+              Message.Object [ ("activeMs", Message.Int state.active_ms) ] );
+            ( "sources",
+              Message.Array
+                [
+                  Message.Object
+                    [
+                      ("name", Message.String "main");
+                      ("code", Message.String state.code);
+                      ("hash", Message.String state.source_hash);
+                    ];
+                ] );
+            ( "extensions",
+              Message.Array
+                (List.map (fun name -> Message.String name) state.extensions) );
+          ] );
+      ("bindings", Option.value state.bindings ~default:Message.Null);
+      ( "mode",
+        Message.Object
+          [
+            ("full", Message.Bool state.mode.Codemode.full);
+            ("agents", Message.Bool state.mode.Codemode.agents);
+            ("repl", Message.Bool state.mode.Codemode.repl);
+            ("subagent", Message.Bool state.mode.Codemode.subagent);
+          ] );
+      ("admitted", Message.Int state.admitted);
+      ("seed", Message.Int state.seed);
+      ("journal", Message.Array (List.map entry_json state.journal));
+    ]
+
+let state_of_json json =
+  let field name = field_of json name in
+  let header = Option.value (field "header") ~default:Message.Null in
+  let hfield name = field_of header name in
+  let int_opt = function Some (Message.Int n) -> Some n | _ -> None in
+  let limits_json = Option.value (hfield "limits") ~default:Message.Null in
+  let metadata = Option.value (hfield "metadata") ~default:Message.Null in
+  let budget = Option.value (hfield "budget") ~default:Message.Null in
+  let source =
+    match hfield "sources" with
+    | Some (Message.Array (first :: _)) -> first
+    | _ -> Message.Null
+  in
+  let mode_json = Option.value (field "mode") ~default:Message.Null in
+  let bool_field json name =
+    match field_of json name with Some (Message.Bool b) -> b | _ -> false
+  in
+  let journal =
+    match field "journal" with
+    | Some (Message.Array items) ->
+        List.map
+          (fun item ->
+            let phase =
+              match string_field item "status" with
+              | "completed" -> (
+                  match field_of item "error" with
+                  | Some error ->
+                      Settled
+                        (Error
+                           {
+                             kind = string_field error "kind";
+                             message = string_field error "message";
+                             line = None;
+                             column = None;
+                             suggestions =
+                               (match field_of error "suggestions" with
+                               | Some (Message.Array items) ->
+                                   List.filter_map
+                                     (function
+                                       | Message.String s -> Some s
+                                       | _ -> None)
+                                     items
+                               | _ -> []);
+                           })
+                  | None ->
+                      Settled
+                        (Ok
+                           (Option.value (field_of item "result")
+                              ~default:Message.Null)))
+              | "started" ->
+                  Durable_started
+                    (Option.value (field_of item "data") ~default:Message.Null)
+              | _ -> Running_idempotent
+            in
             {
-              error = diagnostic "ExecutionFailure" "Code Mode host error.";
-              logs = [];
-              truncated = false;
-              tool_calls = host.calls;
+              seq =
+                (match field_of item "seq" with
+                | Some (Message.Int n) -> n
+                | _ -> 0);
+              key = string_field item "key";
+              display = string_field item "display";
+              name = string_field item "name";
+              method_name = string_field item "method";
+              input =
+                Option.value (field_of item "input") ~default:Message.Null;
+              counted = bool_field item "counted";
+              durable = string_field item "status" = "started";
+              phase;
+              cancel_done = false;
             })
+          items
+    | _ -> []
+  in
+  {
+    build = string_field header "build";
+    run_id = string_field header "runId";
+    session_id = string_field header "sessionID";
+    code = string_field source "code";
+    source_hash = string_field source "hash";
+    bindings =
+      (match field "bindings" with
+      | Some Message.Null | None -> None
+      | Some bindings -> Some bindings);
+    mode =
+      {
+        Codemode.full = bool_field mode_json "full";
+        agents = bool_field mode_json "agents";
+        repl = bool_field mode_json "repl";
+        subagent = bool_field mode_json "subagent";
+      };
+    extensions =
+      (match hfield "extensions" with
+      | Some (Message.Array items) ->
+          List.filter_map
+            (function Message.String s -> Some s | _ -> None)
+            items
+      | _ -> []);
+    limits =
+      {
+        timeout_ms = int_opt (field_of limits_json "timeoutMs");
+        max_tool_calls = int_opt (field_of metadata "maxToolCalls");
+        max_output_bytes = int_opt (field_of limits_json "maxOutputBytes");
+      };
+    active_ms =
+      (match field_of budget "activeMs" with
+      | Some (Message.Int n) -> n
+      | _ -> 0);
+    admitted =
+      (match field "admitted" with Some (Message.Int n) -> n | _ -> 0);
+    seed =
+      (match field "seed" with Some (Message.Int n) -> n | _ -> 1);
+    journal;
+  }
+
+let state_of_bytes bytes =
+  match Json.parse bytes with
+  | Error e -> Error { message = "Invalid snapshot: " ^ e.Json.message }
+  | Ok json -> (
+      let state = state_of_json (message_of_json json) in
+      if state.run_id = "" || state.build = "" then
+        Error { message = "Invalid snapshot: missing header." }
+      else Ok state)
+
+let interrupt_program program =
+  Mutex.lock program.mutex;
+  program.interrupt_requested <- true;
+  let running =
+    match program.status with
+    | Running (host, run, _) -> Some (host, run)
+    | Not_started | Ended _ -> None
+  in
+  Mutex.unlock program.mutex;
+  match running with
+  | Some (host, run) ->
+      cancel_started host run;
+      kill_host host
+  | None -> ()
+
+(* execute() over a program: a suspended outcome is the original's
+   ExecutionFailure diagnostic, with the admitted tool calls. *)
+let outcome_of_program = function
+  | Completed outcome -> outcome
+  | Interrupted ->
+      Failure
+        {
+          error = diagnostic "ExecutionFailure" "interrupted";
+          logs = [];
+          truncated = false;
+          tool_calls = [];
+        }
+  | Suspended state ->
+      Failure
+        {
+          error =
+            diagnostic "ExecutionFailure"
+              "The program suspended, which isn't supported here.";
+          logs = [];
+          truncated = false;
+          tool_calls =
+            List.filter_map
+              (fun entry ->
+                if entry.counted then
+                  Some
+                    {
+                      name = entry.name;
+                      status = "running";
+                      input = Some entry.input;
+                    }
+                else None)
+              state.journal;
+        }
 
 (* ---------- repl snapshot / restore ---------- *)
 
 type snapshot = { session_id : string; bindings : Message.json }
+
+type binding_info = { binding_name : string; binding_kind : string; binding_bytes : int }
 
 let snapshot host ~session_id =
   match
@@ -1775,6 +3290,22 @@ let snapshot_of_json = function
       }
   | _ -> { session_id = ""; bindings = Message.Object [] }
 
+(* session.save: the snapshot, or a SuspendError when over maxBytes. *)
+let session_save host ~session_id ?max_bytes () =
+  let snap = snapshot host ~session_id in
+  let bytes = Codemode.json_compact (snapshot_to_json snap) in
+  match max_bytes with
+  | Some max when String.length bytes > max ->
+      Error
+        {
+          message =
+            Printf.sprintf
+              "Code mode snapshot is %d bytes, over the %d byte limit"
+              (String.length bytes) max;
+          running = [];
+        }
+  | _ -> Ok snap
+
 let restore host ?(mode = Codemode.plain_mode) snap =
   ignore
     (request host ~timeout_ms:30_000 "restore"
@@ -1784,6 +3315,7 @@ let restore host ?(mode = Codemode.plain_mode) snap =
             ("bindings", snap.bindings);
             ("agents", Message.Bool mode.agents);
             ("full", Message.Bool mode.full);
+            ("seed", Message.Int host.seed);
           ]))
 
 let bindings host ~session_id =
@@ -1795,6 +3327,28 @@ let bindings host ~session_id =
       match List.assoc_opt "names" fields with
       | Some (Message.Array items) ->
           List.filter_map (function Message.String s -> Some s | _ -> None) items
+      | _ -> [])
+  | _ -> []
+
+let session_bindings_info host ~session_id =
+  match
+    request host ~timeout_ms:30_000 "bindings"
+      (Message.Object [ ("sessionID", Message.String session_id) ])
+  with
+  | Some (Message.Object fields) -> (
+      match List.assoc_opt "info" fields with
+      | Some (Message.Array items) ->
+          List.map
+            (fun item ->
+              {
+                binding_name = string_field item "name";
+                binding_kind = string_field item "kind";
+                binding_bytes =
+                  (match field_of item "bytes" with
+                  | Some (Message.Int n) -> n
+                  | _ -> 0);
+              })
+            items
       | _ -> [])
   | _ -> []
 
@@ -1957,7 +3511,7 @@ let start_job host ~session_id ?(mode = Codemode.plain_mode) code =
           | Some handler ->
               let calls tool_calls =
                 List.map
-                  (fun c ->
+                  (fun (c : tool_call_record) ->
                     {
                       Codemode.tool = c.name;
                       status = c.status;
@@ -2183,7 +3737,7 @@ let format_outcome outcome =
           (List.map (fun w -> (w.kind, w.message)) warnings)
         ~logs
         (List.map
-           (fun c ->
+           (fun (c : tool_call_record) ->
              {
                Codemode.tool = c.name;
                status = c.status;
@@ -2195,7 +3749,7 @@ let format_outcome outcome =
         ~error_message:error.message ~error_kind:error.kind
         ~suggestions:error.suggestions ~warnings:[] ~logs
         (List.map
-           (fun c ->
+           (fun (c : tool_call_record) ->
              {
                Codemode.tool = c.name;
                status = c.status;

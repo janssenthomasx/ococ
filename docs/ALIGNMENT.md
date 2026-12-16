@@ -157,9 +157,13 @@ stdout/stderr/退出码全部一致。
   真实推理是成功标准，按用户指令待全部完成后再以指定 free
   模型实测（不用 big-pickle 测试，不行换下一个，并与原版
   二进制同条件对照）。
-- codemode：vm 子进程宿主弱于原版 psychoscript 沙箱；
-  snapshot 只存 JSON bindings，无 suspend 中途保存/durable
-  idempotent；agents turn ops 注入式，cli 未喂真实 subagent/llm
+- codemode：vm 子进程宿主，guest globals 全 context-realm；
+  program suspend/resume 为 journal replay（plain 阻断、
+  idempotent 同 key 重跑、durable start/wait/cancel、limits/
+  active time 跨 resume、snapshot 拒绝）；replay 重执行程序，
+  非确定程序可分叉；LostNative、session unload/trim blob
+  store、snapshot hooks 未实现；cli 未把 program suspend/
+  durable shell phases 接进 execute 工具
   执行；job notice 未投递 session。
 - cache-policy/media-limit：纯层已移植，未接 anthropic/bedrock/
   chat body lowering 与 runner 请求路径（granular/ttl/manual

@@ -53,11 +53,14 @@ vs the original v2.5.1 binary: 73/73; all 46 help entries identical.
   and is tested only after completion (designated free model first,
   never big-pickle for testing, compared against the original
   binary under identical conditions).
-- Codemode: vm subprocess host is weaker than the original
-  psychoscript sandbox; snapshot stores JSON bindings only, no
-  suspend/resume or durable idempotent tools; agents turn ops are
-  injected (cli has not fed real subagent/llm execution); job
-  notices are not delivered to the session.
+- Codemode: vm subprocess host with context-realm guest globals;
+  program suspend/resume via journal replay (plain blocks,
+  idempotent reruns with the same key, durable start/wait/cancel,
+  limits/active time across resumes, snapshot refusals). Replay
+  re-executes the program, so non-deterministic programs can
+  diverge; LostNative, session unload/trim blob store and snapshot
+  hooks are not implemented; cli has not wired program suspend or
+  durable shell phases into the execute tool yet.
 - Cache-policy / media-limit: pure layers ported but not wired into
   anthropic/bedrock/chat body lowering or the runner request path
   (granular/ttl/manual cache, bound_media/record not fed).
