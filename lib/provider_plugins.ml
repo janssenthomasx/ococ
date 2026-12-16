@@ -819,15 +819,23 @@ let all =
     plugin "opencode.provider.xai" "xai"
       [
         oauth_method ~method_id:"device" "SuperGrok Subscription";
-        oauth_method "SuperGrok Subscription";
         key_method "Manually enter API Key";
       ];
     {
       (plugin "opencode.provider.chatgpt" "openai"
-         [ oauth_method ~method_id:"chatgpt-token-sharing" "Sign in with ChatGPT" ])
+         [
+           oauth_method ~method_id:"chatgpt-token-sharing"
+             "Sign in with ChatGPT";
+           oauth_method ~method_id:"chatgpt-browser"
+             "Codex browser (legacy)";
+           oauth_method ~method_id:"chatgpt-headless"
+             "Codex device code (legacy)";
+         ])
       with
       integration_id = "openai";
     };
+    plugin "opencode.provider.digitalocean" "digitalocean"
+      [ oauth_method "Login with DigitalOcean" ];
     plugin "opencode.provider.claude-agent" Claude_agent.provider_id
       [ external_method "claude-login" "Claude Agent" ];
     plugin "opencode.provider.gitlab" "gitlab"

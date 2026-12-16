@@ -2057,8 +2057,8 @@ let auth_prompt_text message =
   auth_read_line ()
 
 (* Console device flow over curl (connect.ml request shapes); the
-   attempt state lives in this closure. Other OAuth methods have no
-   local executor yet and report the gap instead of faking success. *)
+   attempt state lives in this closure. Non-console OAuth and
+   command methods run through Oauth_exec. *)
 let auth_http_json ~url ~body ~headers =
   let args =
     [ "curl"; "-sS"; "--max-time"; "30"; "-X"; "POST"; url;
@@ -2096,8 +2096,171 @@ let auth_http_json ~url ~body ~headers =
            | Error _ -> Error text)
        | _ -> Error (if text = "" then "request failed" else text))
 
+(* Oauth_exec transport over curl: status/headers/body, no redirect
+   following (LiteLLM posts must not replay codes). *)
+let oauth_transport (request : Oauth_exec.http_request) =
+  let args =
+    [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; request.meth;
+      request.url ]
+    @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) request.headers
+    @ (if request.body = "" then [] else [ "--data-binary"; "@-" ])
+  in
+  let stdin_read, stdin_write = Unix.pipe () in
+  let stdout_read, stdout_write = Unix.pipe () in
+  match Unix.fork () with
+  | 0 ->
+      Unix.dup2 stdin_read Unix.stdin;
+      Unix.dup2 stdout_write Unix.stdout;
+      List.iter Unix.close
+        [ stdin_read; stdin_write; stdout_read; stdout_write ];
+      (try Unix.execvp "curl" (Array.of_list args) with _ -> ());
+      exit 127
+  | pid ->
+      Unix.close stdin_read;
+      Unix.close stdout_write;
+      (try
+         ignore
+           (Unix.write stdin_write (Bytes.of_string request.body) 0
+              (String.length request.body))
+       with _ -> ());
+      Unix.close stdin_write;
+      let text = read_fd_all stdout_read in
+      Unix.close stdout_read;
+      let _, status = Unix.waitpid [] pid in
+      (match status with
+       | Unix.WEXITED 0 ->
+           (* Skip proxy CONNECT / 1xx header blocks. *)
+           let rec split_blocks text =
+             let rec find i =
+               if i + 3 < String.length text
+                  && String.sub text i 4 = "\r\n\r\n"
+               then Some i
+               else if i < String.length text then find (i + 1)
+               else None
+             in
+             match find 0 with
+             | None -> (text, "")
+             | Some i ->
+                 let head = String.sub text 0 i in
+                 let rest =
+                   String.sub text (i + 4) (String.length text - i - 4)
+                 in
+                 let first =
+                   match String.split_on_char '\n' head with
+                   | line :: _ -> String.trim line
+                   | [] -> ""
+                 in
+                 if
+                   String.length first > 12
+                   && String.sub first 0 12 = "HTTP/1.1 200"
+                   && String.length rest > 5
+                   && String.sub rest 0 5 = "HTTP/"
+                 then split_blocks rest
+                 else (head, rest)
+           in
+           let head, body = split_blocks text in
+           let lines = String.split_on_char '\n' head in
+           let status =
+             match lines with
+             | first :: _ -> (
+                 match String.split_on_char ' ' (String.trim first) with
+                 | _ :: code :: _ ->
+                     Option.value (int_of_string_opt code) ~default:0
+                 | _ -> 0)
+             | [] -> 0
+           in
+           let headers =
+             List.filter_map
+               (fun line ->
+                 match String.index_opt line ':' with
+                 | Some i ->
+                     Some
+                       ( String.trim (String.sub line 0 i),
+                         String.trim
+                           (String.sub line (i + 1)
+                              (String.length line - i - 1)) )
+                 | None -> None)
+               (match lines with _ :: rest -> rest | [] -> [])
+           in
+           Ok { Oauth_exec.status; headers; body }
+       | _ -> Error "request failed")
+
+let oauth_storage_path () =
+  Filename.concat (Global_paths.current ()).state "plugin-storage.json"
+
+let oauth_storage_load () =
+  match
+    (let ic = open_in_bin (oauth_storage_path ()) in
+     let text = really_input_string ic (in_channel_length ic) in
+     close_in ic;
+     Json.parse text)
+  with
+  | Ok (Json.Object fields) -> fields
+  | _ -> []
+  | exception _ -> []
+
+let oauth_executor ctx =
+  Oauth_exec.create
+    {
+      Oauth_exec.transport = oauth_transport;
+      user_agent = user_agent ();
+      now_ms = (fun () -> int_of_float (Unix.gettimeofday () *. 1000.));
+      sleep_ms = (fun ms -> Unix.sleepf (float_of_int ms /. 1000.));
+      getenv = Sys.getenv_opt;
+      save =
+        (fun ~integration_id ~label value ->
+          auth_credential_create ctx ?label ~integration_id value);
+      storage_get =
+        (fun key -> List.assoc_opt key (oauth_storage_load ()));
+      storage_set =
+        (fun key value ->
+          let fields =
+            (key, value)
+            :: List.remove_assoc key (oauth_storage_load ())
+          in
+          let path = oauth_storage_path () in
+          (try Unix.mkdir (Filename.dirname path) 0o700 with _ -> ());
+          let oc = open_out_bin path in
+          output_string oc (Json.to_string (Json.Object fields));
+          close_out oc;
+          Unix.chmod path 0o600);
+      active_credential =
+        (fun integration_id ->
+          Credential.all ctx.credentials
+          |> List.filter (fun (entry : Credential.entry) ->
+                 entry.integration_id = integration_id && entry.active)
+          |> (function
+               | entry :: _ -> Some entry.Credential.value
+               | [] -> None));
+      command_of =
+        (fun ~integration_id ~method_id ->
+          auth_integrations ctx
+          |> List.find_opt (fun item -> item.Auth_login.id = integration_id)
+          |> fun found ->
+          Option.bind found (fun item ->
+                 List.find_map
+                   (function
+                     | Auth_login.Command_method { id; command; _ }
+                       when id = method_id ->
+                         Some command
+                     | _ -> None)
+                   item.Auth_login.methods));
+      litellm_base_url =
+        (match List.assoc_opt "litellm" (configured_providers ctx) with
+         | Some provider -> (
+             match provider.Config.settings with
+             | Some settings -> (
+                 match Json.find "baseURL" settings with
+                 | Some (Json.String url) -> Some url
+                 | _ -> None)
+             | None -> None)
+         | None -> None);
+    }
+
+
 let auth_client ctx : Auth_login.client =
   let device = ref None in
+  let executor = oauth_executor ctx in
   let json_string json key =
     Option.bind (Json.find key json) Json.as_string
   in
@@ -2132,7 +2295,7 @@ let auth_client ctx : Auth_login.client =
         auth_credential_create ctx ~integration_id
           (Credential.External { method_id; metadata }));
     oauth_connect =
-      (fun ~integration_id ~method_id ~answer ~label:_ ->
+      (fun ~integration_id ~method_id ~answer ~label ->
         if
           integration_id = Connect.console_integration_id
           && method_id = Connect.console_method_id
@@ -2197,14 +2360,12 @@ let auth_client ctx : Auth_login.client =
                              })
                   | _ -> Error "Device authorization failed"))
         else
-          Error
-            (Printf.sprintf
-               "OAuth login for %s (%s) is not available in this build"
-               integration_id method_id));
+          executor.Oauth_exec.oauth_connect ~integration_id ~method_id
+            ~answer ~label);
     oauth_status =
-      (fun ~integration_id:_ ~attempt_id:_ ->
+      (fun ~integration_id ~attempt_id ->
         match !device with
-        | None -> Ok Auth_login.Expired
+        | None -> executor.Oauth_exec.oauth_status ~integration_id ~attempt_id
         | Some (server, device_code, interval) -> (
             Unix.sleepf (float_of_int !interval /. 1000.);
             let url, body =
@@ -2264,19 +2425,14 @@ let auth_client ctx : Auth_login.client =
                          | Ok () -> Ok Auth_login.Complete
                          | Error message -> Ok (Auth_login.Failed message))
                     | _ -> Ok Auth_login.Pending))));
-    oauth_complete =
-      (fun ~integration_id:_ ~attempt_id:_ ~code:_ ->
-        Error "Authorization code completion is not available in this build");
-    oauth_cancel = (fun ~integration_id:_ ~attempt_id:_ -> device := None);
-    command_connect =
-      (fun ~integration_id ~method_id ->
-        Error
-          (Printf.sprintf
-             "Command login for %s (%s) is not available in this build"
-             integration_id method_id));
-    command_status =
-      (fun ~integration_id:_ ~attempt_id:_ -> Ok Auth_login.Command_expired);
-    command_cancel = (fun ~integration_id:_ ~attempt_id:_ -> ());
+    oauth_complete = executor.Oauth_exec.oauth_complete;
+    oauth_cancel =
+      (fun ~integration_id ~attempt_id ->
+        device := None;
+        executor.Oauth_exec.oauth_cancel ~integration_id ~attempt_id);
+    command_connect = executor.Oauth_exec.command_connect;
+    command_status = executor.Oauth_exec.command_status;
+    command_cancel = executor.Oauth_exec.command_cancel;
     select_integration =
       (fun choices ->
         auth_prompt_select "Select integration"

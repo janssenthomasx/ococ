@@ -837,6 +837,49 @@ let claude_agent_label = "Claude Agent"
    registrations that Provider_plugins does not carry. Names for
    catalog providers come from the catalog at runtime; here the id
    is the fallback name. *)
+
+(* OAuth method forms (github-copilot.ts / gitlab.ts /
+   snowflake-cortex.ts / litellm.ts registration form fields). *)
+let oauth_form integration_id method_id =
+  match (integration_id, method_id) with
+  | "github-copilot", "device" ->
+      Some
+        [
+          Auth_login.form_field ~required:true
+            ~title:"Select GitHub deployment type"
+            ~options:
+              [ ("github.com", "GitHub.com"); ("enterprise", "GitHub Enterprise") ]
+            ~key:"deploymentType" "string";
+          Auth_login.form_field ~required:true
+            ~title:"Enter your GitHub Enterprise URL or domain"
+            ~when_:[ ("deploymentType", "eq", Json.String "enterprise") ]
+            ~key:"enterpriseUrl" "string";
+        ]
+  | "gitlab", "pkce" ->
+      Some
+        [
+          Auth_login.form_field ~title:"GitLab instance URL"
+            ~description:
+              "Leave the default to use gitlab.com, or enter your                self-managed GitLab URL."
+            ~default:(Json.String "https://gitlab.com")
+            ~key:"instanceUrl" "string";
+        ]
+  | "snowflake-cortex", "browser" ->
+      Some
+        [
+          Auth_login.form_field ~required:true ~title:"Snowflake account"
+            ~key:"account" "string";
+          Auth_login.form_field ~title:"Snowflake role (optional)" ~key:"role"
+            "string";
+        ]
+  | "litellm", "browser" ->
+      Some
+        [
+          Auth_login.form_field ~required:true ~title:"LiteLLM proxy URL"
+            ~key:"baseURL" "string";
+        ]
+  | _ -> None
+
 let builtin_integrations ~connections_of =
   let console =
     integration ~id:console_integration_id ~name:console_integration_name
@@ -890,7 +933,9 @@ let builtin_integrations ~connections_of =
                     {
                       id = Option.value method_.method_id ~default:"browser";
                       label = Option.value method_.label ~default:"";
-                      form = None;
+                      form =
+                        oauth_form plugin.integration_id
+                          (Option.value method_.method_id ~default:"browser");
                     }
               | Provider_plugins.External ->
                   Auth_login.External_method
