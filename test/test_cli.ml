@@ -252,6 +252,25 @@ let () =
       [| "opencode"; "plugin"; "remove" |];
       [| "opencode"; "mcp"; "logout" |];
     ];
+  (* upgrade/uninstall/api/reload/pair real execution: upgrade to the
+     installed version skips without network, uninstall --dry-run
+     only reports, invalid method and pair flag conflicts error. *)
+  assert (
+    Cli.run [| "opencode"; "upgrade"; "--method"; "curl"; Cli.version |] = 0);
+  assert (Cli.run [| "opencode"; "update"; "-m"; "npm"; "v" ^ Cli.version |] = 0);
+  assert (Cli.run [| "opencode"; "upgrade"; "--method"; "bogus" |] = 1);
+  assert (Cli.run [| "opencode"; "uninstall"; "--dry-run" |] = 0);
+  assert (
+    Cli.run
+      [| "opencode"; "pair"; "--remote"; "--url"; "https://example.com" |]
+    = 1);
+  assert (
+    Cli.run
+      [| "opencode"; "api"; "GET"; "/api/info"; "--server";
+         "http://127.0.0.1:1" |]
+    = 1);
+  assert (
+    Cli.run [| "opencode"; "reload"; "--server"; "http://127.0.0.1:1" |] = 1);
   (* Regression (live run hang): with a message argument, an open,
      silent socket stdin (spawn's default stdio) must not hold the
      run; read_piped_input gives up after the grace period. A pipe

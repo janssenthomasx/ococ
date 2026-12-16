@@ -4996,36 +4996,1282 @@ let debug_command args =
       error_exit debug_help
         (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode debug\"" arg)
 
-(* --- upgrade / uninstall / api / reload / machine / pair --- *)
+(* --- upgrade / uninstall / api / reload / pair ---
+   Real execution aligned with packages/cli/src/commands/handlers/
+   {upgrade,uninstall,api,reload,pair}.ts and services/updater.ts,
+   server-connection.ts, service-urls.ts. Clack intro/log/outro
+   rendering matches the original binary's non-TTY output. *)
+
+let clack_intro title = Printf.printf "┌  %s\n│\n%!" title
+let clack_log symbol message =
+  List.iter
+    (fun line -> Printf.printf "%s  %s\n" symbol line)
+    (String.split_on_char '\n' message);
+  Printf.printf "│\n%!"
+let clack_info message = clack_log "●" message
+let clack_warn message = clack_log "▲" message
+let clack_error message = clack_log "■" message
+let clack_message message =
+  List.iter
+    (fun line -> Printf.printf "│  %s\n" line)
+    (String.split_on_char '\n' message);
+  Printf.printf "│\n%!"
+let clack_outro message = Printf.printf "└  %s\n\n%!" message
+let clack_fail message =
+  clack_error message;
+  clack_outro "Failed";
+  1
+
+let parse_command ~help ~command ?(server_flags = true) ~value_flags
+    ~bool_flags args =
+  if has_help args then begin
+    print_string help;
+    Error 0
+  end
+  else if has_version args then Error (print_version ())
+  else
+    match parse_spec ~server_flags ~command ~value_flags ~bool_flags args with
+    | Error message -> Error (error_exit help message)
+    | Ok parsed -> Ok parsed
+
+(* Run a command capturing stdout/stderr; [None] on spawn failure. *)
+let run_capture ?(timeout_s = 300) argv =
+  match argv with
+  | [] -> None
+  | prog :: _ -> (
+      try
+        let out_r, out_w = Unix.pipe () in
+        let err_r, err_w = Unix.pipe () in
+        let pid =
+          Unix.create_process prog (Array.of_list argv) Unix.stdin out_w err_w
+        in
+        Unix.close out_w;
+        Unix.close err_w;
+        Unix.set_nonblock out_r;
+        Unix.set_nonblock err_r;
+        let out_buf = Buffer.create 4096 in
+        let err_buf = Buffer.create 4096 in
+        let chunk = Bytes.create 4096 in
+        let deadline = Unix.gettimeofday () +. float_of_int timeout_s in
+        let rec drain fds =
+          match fds with
+          | [] -> ()
+          | _ ->
+              let remaining = deadline -. Unix.gettimeofday () in
+              if remaining <= 0.0 then begin
+                (try Unix.kill pid Sys.sigkill with _ -> ());
+                List.iter Unix.close fds
+              end
+              else
+                let readable, _, _ = Unix.select fds [] [] (min remaining 1.0) in
+                let next =
+                  List.filter
+                    (fun fd ->
+                      if not (List.mem fd readable) then true
+                      else
+                        match Unix.read fd chunk 0 (Bytes.length chunk) with
+                        | 0 ->
+                            Unix.close fd;
+                            false
+                        | n ->
+                            Buffer.add_subbytes
+                              (if fd = out_r then out_buf else err_buf)
+                              chunk 0 n;
+                            true
+                        | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> true)
+                    fds
+                in
+                drain next
+        in
+        drain [ out_r; err_r ];
+        let _, status = Unix.waitpid [] pid in
+        let code =
+          match status with
+          | Unix.WEXITED code -> code
+          | Unix.WSIGNALED signal -> 128 + signal
+          | Unix.WSTOPPED signal -> 128 + signal
+        in
+        Some (code, Buffer.contents out_buf, Buffer.contents err_buf)
+      with Unix.Unix_error _ -> None)
+
+let realpath path =
+  try Unix.realpath path with Unix.Unix_error _ -> path
+
+let file_exists path = try Sys.file_exists path with Sys_error _ -> false
+
+let read_file_opt path =
+  try
+    let ic = open_in_bin path in
+    let buf = Buffer.create 1024 in
+    (try
+       while true do
+         Buffer.add_channel buf ic 4096
+       done
+     with End_of_file -> ());
+    close_in ic;
+    Some (Buffer.contents buf)
+  with Sys_error _ -> None
+
+let contains_sub haystack needle =
+  let n = String.length needle and m = String.length haystack in
+  let rec go i =
+    i + n <= m && (String.sub haystack i n = needle || go (i + 1))
+  in
+  n = 0 || go 0
+
+(* updater.ts install detection: executable identity, installed
+   package manifest, formula/winget paths, Volta/mise ownership. *)
+type install_info = {
+  executable : string;
+  installed_package : string option;
+  installed_formula : string option;
+  installed_winget : bool;
+  owner : (string * string) option; (* name, command prefix *)
+  npm : string;
+  npm_prefix_args : string list;
+}
+
+let install_info (paths : Global_paths.t) =
+  let executable = realpath Sys.executable_name in
+  let package_dir = Filename.dirname (Filename.dirname executable) in
+  let installed_package =
+    match read_file_opt (Filename.concat package_dir "package.json") with
+    | Some text -> (
+        match Json.parse text with
+        | Ok json -> (
+            match Json.find "name" json with
+            | Some (Json.String name)
+              when List.mem name
+                     [ "@opencode/cli"; "@opencode-ai/cli";
+                       "@opencode/cli-node"; "@opencode-ai/cli-node" ] -> (
+                match Json.find "bin" json with
+                | Some (Json.Object fields) ->
+                    if
+                      List.exists
+                        (function
+                          | _, Json.String bin ->
+                              realpath (Filename.concat package_dir bin)
+                              = executable
+                          | _ -> false)
+                        fields
+                    then Some name
+                    else None
+                | _ -> None)
+            | _ -> None)
+        | Error _ -> None)
+    | None -> None
+  in
+  let installed_formula =
+    List.find_opt
+      (fun name -> contains_sub executable ("/Cellar/" ^ name ^ "/"))
+      [ "opencode"; "opencode-beta"; "opencode-v2" ]
+  in
+  let lower = String.lowercase_ascii executable in
+  let installed_winget =
+    contains_sub lower "/winget/packages/anomaly.opencode_"
+  in
+  let owner =
+    match installed_package with
+    | None -> None
+    | Some _ ->
+        if contains_sub executable "/tools/image/packages/" then
+          Some ("Volta", "volta install ")
+        else if contains_sub executable "/installs/npm-" then
+          Some ("mise", "mise use -g npm:")
+        else None
+  in
+  let npm_prefix =
+    match installed_package with
+    | Some package when owner = None ->
+        let suffix = "/lib/node_modules/" ^ package in
+        if
+          String.length package_dir > String.length suffix
+          && String.sub package_dir
+               (String.length package_dir - String.length suffix)
+               (String.length suffix)
+             = suffix
+        then
+          Some
+            (String.sub package_dir 0
+               (String.length package_dir - String.length suffix))
+        else None
+    | _ -> None
+  in
+  let npm =
+    match npm_prefix with
+    | Some prefix ->
+        let candidate = Filename.concat (Filename.concat prefix "bin") "npm" in
+        if file_exists candidate then candidate else "npm"
+    | None -> "npm"
+  in
+  ignore paths;
+  {
+    executable;
+    installed_package;
+    installed_formula;
+    installed_winget;
+    owner;
+    npm;
+    npm_prefix_args =
+      (match npm_prefix with Some prefix -> [ "--prefix"; prefix ] | None -> []);
+  }
+
+let detect_method paths info =
+  let curl_path =
+    Filename.concat
+      (Filename.concat (Filename.concat paths.Global_paths.home ".opencode") "bin")
+      "opencode"
+  in
+  if info.executable = realpath curl_path then Some Stats_debug.Curl
+  else if info.installed_formula <> None then Some Stats_debug.Brew
+  else if info.installed_winget then Some Stats_debug.Winget
+  else
+    match info.installed_package with
+    | None -> None
+    | Some _ when info.owner <> None -> None
+    | Some package ->
+        let checks =
+          [
+            ( Stats_debug.Npm,
+              [ info.npm; "list"; "-g"; "--depth=0" ] @ info.npm_prefix_args
+              @ [ package ] );
+            (Stats_debug.Pnpm, [ "pnpm"; "list"; "-g"; "--depth=0"; package ]);
+            (Stats_debug.Bun, [ "bun"; "pm"; "ls"; "-g" ]);
+            (Stats_debug.Yarn, [ "yarn"; "global"; "list" ]);
+            (Stats_debug.Vp, [ "vp"; "list"; "-g"; "--json"; package ]);
+          ]
+        in
+        let parts =
+          String.split_on_char '/' (String.lowercase_ascii info.executable)
+          |> List.map (fun part ->
+                 if String.length part > 0 && part.[0] = '.' then
+                   String.sub part 1 (String.length part - 1)
+                 else part)
+        in
+        let checks =
+          List.stable_sort
+            (fun (a, _) (b, _) ->
+              compare
+                (List.mem (Stats_debug.method_name b) parts)
+                (List.mem (Stats_debug.method_name a) parts))
+            checks
+        in
+        List.find_map
+          (fun (method_, command) ->
+            match run_capture ~timeout_s:30 command with
+            | Some (_, stdout, _) ->
+                let found =
+                  if method_ = Stats_debug.Vp then
+                    match Json.parse stdout with
+                    | Ok (Json.Array items) ->
+                        List.exists
+                          (fun item ->
+                            Json.find "name" item = Some (Json.String package))
+                          items
+                    | _ -> false
+                  else contains_sub stdout package
+                in
+                if found then Some method_ else None
+            | None -> None)
+          checks
+
+(* HTTP via curl subprocess: status, body. Headers never carry
+   secrets in argv beyond the service password the original also
+   sends as a header; body goes through stdin. *)
+let http_request ~method_ ~url ~headers ~body =
+  let header_args =
+    List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
+  in
+  let header_args =
+    match body with
+    | Some body ->
+        header_args
+        @ [ "-H"; "content-length: " ^ string_of_int (String.length body);
+            "-H"; "expect:" ]
+    | None -> header_args
+  in
+  let argv =
+    [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; method_ ] @ header_args
+    @ (match body with Some _ -> [ "--data-binary"; "@-" ] | None -> [])
+    @ [ url ]
+  in
+  try
+    let stdin_r, stdin_w = Unix.pipe () in
+    let stdout_r, stdout_w = Unix.pipe () in
+    let stderr_r, stderr_w = Unix.pipe () in
+    List.iter Unix.set_close_on_exec
+      [ stdin_w; stdout_r; stderr_r ];
+    let pid =
+      Unix.create_process "curl" (Array.of_list argv) stdin_r stdout_w stderr_w
+    in
+    Unix.close stdin_r;
+    Unix.close stdout_w;
+    Unix.close stderr_w;
+    (match body with
+     | Some body ->
+         let oc = Unix.out_channel_of_descr stdin_w in
+         output_string oc body;
+         close_out oc
+     | None -> Unix.close stdin_w);
+    let read_all fd =
+      let buf = Buffer.create 4096 in
+      let chunk = Bytes.create 4096 in
+      let rec loop () =
+        match Unix.read fd chunk 0 (Bytes.length chunk) with
+        | 0 -> ()
+        | n ->
+            Buffer.add_subbytes buf chunk 0 n;
+            loop ()
+      in
+      loop ();
+      Unix.close fd;
+      Buffer.contents buf
+    in
+    let raw = read_all stdout_r in
+    let _stderr = read_all stderr_r in
+    let _, status = Unix.waitpid [] pid in
+    match status with
+    | Unix.WEXITED 0 -> (
+        (* Skip intermediate header blocks (proxy CONNECT, 1xx). *)
+        let rec parse raw =
+          match String.index_opt raw '\n' with
+          | None -> None
+          | Some line_end -> (
+              let line = String.trim (String.sub raw 0 line_end) in
+              match String.split_on_char ' ' line with
+              | _version :: code :: rest -> (
+                  match int_of_string_opt code with
+                  | Some status -> (
+                      let header_end =
+                        let rec find i =
+                          if i + 4 <= String.length raw
+                             && String.sub raw i 4 = "\r\n\r\n" then Some (i + 4)
+                          else if i + 2 <= String.length raw
+                                  && String.sub raw i 2 = "\n\n" then
+                            Some (i + 2)
+                          else if i < String.length raw then find (i + 1)
+                          else None
+                        in
+                        find 0
+                      in
+                      match header_end with
+                      | Some start ->
+                          let body =
+                            String.sub raw start (String.length raw - start)
+                          in
+                          if
+                            (status >= 100 && status < 200)
+                            || contains_sub line "Connection established"
+                          then parse body
+                          else
+                            Some
+                              ( status,
+                                String.concat " " rest,
+                                body )
+                      | None -> Some (status, String.concat " " rest, ""))
+                  | None -> None)
+              | _ -> None)
+        in
+        parse raw)
+    | _ -> None
+  with Unix.Unix_error _ -> None
+
+let endpoint_headers (endpoint : Service.endpoint) =
+  Service.auth_headers endpoint
+
+let resolve_endpoint parsed =
+  let paths = Global_paths.current () in
+  match
+    Service.resolve_connection ?server:(value_of parsed "--server")
+      ~standalone:(has_bool parsed "--standalone") ~mismatch:`Ignore
+      ~version
+      ~standalone_command:[ Sys.executable_name; "serve" ]
+      ~command:[ Sys.executable_name; "serve"; "--service" ]
+      paths ()
+  with
+  | Ok connection -> Ok (Service.connection_endpoint connection)
+  | Error message -> Error message
+
+let release_info method_ info =
+  let brew_core =
+    method_ = Stats_debug.Brew && info.installed_formula = Some "opencode"
+  in
+  let url =
+    Stats_debug.release_url ~channel:app_channel ~artifact:"cli"
+      ~method_:(Some method_) ~current:version ~brew_core
+  in
+  match http_request ~method_:"GET" ~url ~headers:[] ~body:None with
+  | None ->
+      Error
+        {
+          Stats_debug.title = "Could not check for OpenCode updates";
+          detail = "The update service could not be reached.";
+          command = None;
+          retry = "Check your network, then run opencode upgrade again.";
+        }
+  | Some (status, _, _) when status < 200 || status >= 300 ->
+      Error
+        {
+          Stats_debug.title = "Could not check for OpenCode updates";
+          detail =
+            Printf.sprintf "The update service returned HTTP %d." status;
+          command = None;
+          retry = "Try again in a few minutes.";
+        }
+  | Some (_, _, body) -> (
+      match Json.parse body with
+      | Ok json ->
+          let version_field =
+            if brew_core then
+              match Json.find "versions" json with
+              | Some versions -> Json.find "stable" versions
+              | None -> None
+            else Json.find "version" json
+          in
+          let package_field =
+            if brew_core then Some (Json.String "opencode")
+            else
+              match Json.find "metadata" json with
+              | Some metadata -> Json.find "package" metadata
+              | None -> None
+          in
+          (match (version_field, package_field) with
+           | Some (Json.String version), Some (Json.String package) ->
+               Ok (package, version)
+           | _ ->
+               Error
+                 {
+                   Stats_debug.title =
+                     "Could not read the OpenCode update information";
+                   detail =
+                     "The update service returned incomplete release information.";
+                   command = None;
+                   retry = "Try again in a few minutes.";
+                 })
+      | Error _ ->
+          Error
+            {
+              Stats_debug.title =
+                "Could not read the OpenCode update information";
+              detail = "The update service returned invalid release information.";
+              command = None;
+              retry = "Try again in a few minutes.";
+            })
 
 let upgrade_command args =
-  stub_command ~help:upgrade_help ~command:"opencode upgrade"
-    ~server_flags:false
-    ~value_flags:[ ("--method", "--method"); ("-m", "--method") ]
-    ~bool_flags:[] args
+  match
+    parse_command ~help:upgrade_help ~command:"opencode upgrade"
+      ~server_flags:false
+      ~value_flags:[ ("--method", "--method"); ("-m", "--method") ]
+      ~bool_flags:[] args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      match value_of parsed "--method" with
+      | Some value when Stats_debug.method_of_string value = None ->
+          error_exit upgrade_help
+            (Printf.sprintf
+               "Invalid value for flag --method: %S. Expected: \"curl\" | \"npm\" | \"pnpm\" | \"bun\" | \"yarn\" | \"vp\" | \"brew\" | \"winget\""
+               value)
+      | _ ->
+          clack_intro "Upgrade";
+          let paths = Global_paths.current () in
+          let info = install_info paths in
+          let requested =
+            Option.bind (value_of parsed "--method")
+              Stats_debug.method_of_string
+          in
+          let target = List.nth_opt parsed.positionals 0 in
+          match
+            match requested with
+            | Some _ -> requested
+            | None -> detect_method paths info
+          with
+          | None -> (
+              match info.owner with
+              | Some (owner_name, owner_command) -> (
+                  match release_info Stats_debug.Npm info with
+                  | Error error ->
+                      clack_fail
+                        (Stats_debug.format_upgrade_error ~width:80 error)
+                  | Ok (package, latest) ->
+                      let version =
+                        match target with
+                        | Some target -> Stats_debug.normalize_version target
+                        | None -> latest
+                      in
+                      let error =
+                        Stats_debug.managed_error ~owner_name ~owner_command
+                          ~target:(package ^ "@" ^ version)
+                      in
+                      clack_fail
+                        (Stats_debug.format_upgrade_error ~width:80 error))
+              | None ->
+                  clack_fail Stats_debug.could_not_detect_method_error)
+          | Some method_ ->
+              clack_info
+                ("Using method: " ^ Stats_debug.method_name method_);
+              let latest =
+                match target with
+                | Some target -> Ok target
+                | None -> (
+                    match release_info method_ info with
+                    | Ok (_, latest) -> Ok latest
+                    | Error error -> Error error)
+              in
+              (match latest with
+               | Error error ->
+                   clack_fail
+                     (Stats_debug.format_upgrade_error ~width:80 error)
+               | Ok target ->
+                   let target_version = Stats_debug.normalize_version target in
+                   if target_version = version then begin
+                     clack_warn
+                       (Printf.sprintf
+                          "OpenCode upgrade skipped: %s is already installed"
+                          target_version);
+                     clack_outro "Done";
+                     0
+                   end
+                   else if
+                     Stats_debug.parse_release_version target = None
+                   then clack_fail ("Invalid version: " ^ target)
+                   else begin
+                     clack_info
+                       (Printf.sprintf "From %s → %s" version target_version);
+                     let package =
+                       match method_ with
+                       | Stats_debug.Winget -> Ok Stats_debug.winget_package
+                       | Stats_debug.Brew
+                         when info.installed_formula = Some "opencode" ->
+                           Ok "opencode"
+                       | _ -> (
+                           match release_info method_ info with
+                           | Ok (package, _) -> Ok package
+                           | Error error -> Error error)
+                     in
+                     match package with
+                     | Error error ->
+                         clack_log "◇" "Upgrade failed";
+                         clack_fail
+                           (Stats_debug.format_upgrade_error ~width:80 error)
+                     | Ok package -> (
+                         match
+                           Stats_debug.upgrade_migration_error ~method_
+                             ~package ~version:target_version
+                             ~installed_package:info.installed_package
+                         with
+                         | Some message -> clack_fail message
+                         | None ->
+                             let cache_dir =
+                               Filename.concat paths.Global_paths.cache
+                                 ("update-" ^ string_of_int (Unix.getpid ()))
+                             in
+                             (try Unix.mkdir cache_dir 0o755 with _ -> ());
+                             let installer =
+                               Filename.concat cache_dir "install"
+                             in
+                             let commands =
+                               Stats_debug.upgrade_commands ~method_
+                                 ~version:target_version ~package
+                                 ~installed_package:info.installed_package
+                                 ~artifact:"cli" ~npm:info.npm
+                                 ~npm_prefix_args:info.npm_prefix_args
+                                 ~bash:"bash" ~installer ~cache_dir
+                             in
+                             clack_log "◇" "Upgrading...";
+                             let rec run = function
+                               | [] -> Ok ()
+                               | (command : Stats_debug.upgrade_command)
+                                 :: rest -> (
+                                   match
+                                     run_capture ~timeout_s:300
+                                       command.command
+                                   with
+                                   | Some (0, _, _) -> run rest
+                                   | Some (code, stdout, stderr) ->
+                                       Error
+                                         {
+                                           Stats_debug.title =
+                                             Option.value command.title
+                                               ~default:
+                                                 (Stats_debug.install_name
+                                                    method_
+                                                 ^ " could not install OpenCode");
+                                           detail =
+                                             Stats_debug.result_detail ~code
+                                               ~stdout ~stderr;
+                                           command =
+                                             Some
+                                               (String.concat " "
+                                                  command.display_command);
+                                           retry =
+                                             Option.value command.retry
+                                               ~default:
+                                                 "Fix the issue above, then run opencode upgrade again.";
+                                         }
+                                   | None ->
+                                       Error
+                                         {
+                                           Stats_debug.title =
+                                             Option.value command.title
+                                               ~default:
+                                                 (Stats_debug.install_name
+                                                    method_
+                                                 ^ " could not install OpenCode");
+                                           detail =
+                                             "Failed to update with "
+                                             ^ Stats_debug.method_name method_;
+                                           command =
+                                             Some
+                                               (String.concat " "
+                                                  command.display_command);
+                                           retry =
+                                             Option.value command.retry
+                                               ~default:
+                                                 "Fix the issue above, then run opencode upgrade again.";
+                                         })
+                             in
+                             (match run commands with
+                              | Ok () ->
+                                  clack_log "◇" "Upgrade complete";
+                                  clack_outro "Done";
+                                  0
+                              | Error error ->
+                                  clack_log "◇" "Upgrade failed";
+                                  clack_fail
+                                    (Stats_debug.format_upgrade_error
+                                       ~width:80 error)))
+                   end))
+
+let remove_tree path =
+  let rec go path =
+    match Unix.lstat path with
+    | { Unix.st_kind = Unix.S_DIR; _ } ->
+        Array.iter
+          (fun name -> go (Filename.concat path name))
+          (Sys.readdir path);
+        Unix.rmdir path
+    | _ -> Unix.unlink path
+    | exception Unix.Unix_error (Unix.ENOENT, _, _) -> ()
+  in
+  go path
 
 let uninstall_command args =
-  stub_command ~help:uninstall_help ~command:"opencode uninstall"
-    ~server_flags:false ~value_flags:[]
-    ~bool_flags:[ "--dry-run"; "--force"; "-f" ] args
+  match
+    parse_command ~help:uninstall_help ~command:"opencode uninstall"
+      ~server_flags:false ~value_flags:[]
+      ~bool_flags:[ "--dry-run"; "--force"; "-f" ] args
+  with
+  | Error code -> code
+  | Ok parsed ->
+      clack_intro "Uninstall OpenCode";
+      let paths = Global_paths.current () in
+      let info = install_info paths in
+      let method_ = detect_method paths info in
+      let removal =
+        Option.bind method_ (fun method_ ->
+            Stats_debug.removal_command ~npm:info.npm
+              ~npm_prefix_args:info.npm_prefix_args
+              ~package:info.installed_package method_)
+      in
+      let services =
+        if file_exists paths.Global_paths.state then
+          Sys.readdir paths.Global_paths.state |> Array.to_list
+          |> List.filter Stats_debug.is_service_registration
+        else []
+      in
+      let shell_files =
+        if method_ <> Some Stats_debug.Curl then []
+        else
+          let bin = Filename.dirname info.executable in
+          let others =
+            try
+              Sys.readdir bin |> Array.to_list
+              |> List.exists (fun name -> name <> Filename.basename info.executable)
+            with Sys_error _ -> false
+          in
+          if others then []
+          else
+            let shell =
+              match Sys.getenv_opt "SHELL" with
+              | Some shell -> Filename.basename shell
+              | None -> "bash"
+            in
+            Stats_debug.shell_config_candidates
+              ~home:paths.Global_paths.home
+              ~xdg_config:
+                (match Sys.getenv_opt "XDG_CONFIG_HOME" with
+                 | Some value when value <> "" -> value
+                 | _ -> Filename.concat paths.Global_paths.home ".config")
+              ~zdotdir:
+                (match Sys.getenv_opt "ZDOTDIR" with
+                 | Some value when value <> "" -> value
+                 | _ -> paths.Global_paths.home)
+              ~shell
+            |> List.filter (fun file ->
+                   match read_file_opt file with
+                   | Some content ->
+                       Stats_debug.clean_shell_config content <> content
+                   | None -> false)
+      in
+      clack_info
+        ("Installation method: "
+        ^ match method_ with
+          | Some method_ -> Stats_debug.method_name method_
+          | None -> "unknown");
+      clack_message
+        "The following global files will be removed (shared by OpenCode versions and channels):";
+      if file_exists paths.Global_paths.cache then
+        clack_info ("  Cache: " ^ paths.Global_paths.cache);
+      List.iter
+        (fun name ->
+          clack_info
+            ("  Stop background service and persistent terminals: "
+            ^ Filename.concat paths.Global_paths.state name))
+        services;
+      List.iter (fun file -> clack_info ("  Shell PATH: " ^ file)) shell_files;
+      (match removal with
+       | Some command -> clack_info ("  Package: " ^ String.concat " " command)
+       | None -> ());
+      if method_ = Some Stats_debug.Curl then
+        clack_info ("  Binary (manual removal): " ^ info.executable);
+      if method_ = None then
+        clack_warn
+          "Could not detect the installation method. Remove the installation manually after cleanup.";
+      if has_bool parsed "--dry-run" then begin
+        clack_warn "Dry run - no changes made";
+        clack_outro "Done";
+        0
+      end
+      else
+        let confirmed =
+          if has_bool parsed "--force" || has_bool parsed "-f" then Ok true
+          else if not (Unix.isatty Unix.stdin && Unix.isatty Unix.stdout) then
+            Error Stats_debug.uninstall_noninteractive_error
+          else begin
+            Printf.printf "◆  %s (y/N) %!"
+              Stats_debug.uninstall_confirm_message;
+            match read_line () with
+            | answer ->
+                Ok
+                  (List.mem
+                     (String.lowercase_ascii (String.trim answer))
+                     [ "y"; "yes" ])
+            | exception End_of_file -> Ok false
+          end
+        in
+        (match confirmed with
+         | Error message -> clack_fail message
+         | Ok false ->
+             clack_outro "Cancelled";
+             0
+         | Ok true ->
+             let errors = ref [] in
+             if services <> [] then begin
+               clack_log "◇" "Stopping background services...";
+               List.iter
+                 (fun name ->
+                   ignore
+                     (Service.stop
+                        ~file:(Filename.concat paths.Global_paths.state name)
+                        ()))
+                 services;
+               clack_log "◇" "Background services stopped"
+             end;
+             clack_log "◇" "Removing Cache...";
+             (try
+                remove_tree paths.Global_paths.cache;
+                clack_log "◇" "Removed Cache"
+              with Unix.Unix_error (error, _, _) ->
+                clack_log "◇" "Failed to remove Cache";
+                errors :=
+                  ("Cache: " ^ Unix.error_message error) :: !errors);
+             List.iter
+               (fun file ->
+                 match read_file_opt file with
+                 | Some content -> (
+                     try
+                       let oc = open_out_bin file in
+                       output_string oc
+                         (Stats_debug.clean_shell_config content);
+                       close_out oc
+                     with Sys_error message ->
+                       errors :=
+                         Printf.sprintf "Shell config %s: %s" file message
+                         :: !errors)
+                 | None -> ())
+               shell_files;
+             (match removal with
+              | Some command ->
+                  clack_log "◇"
+                    ("Running " ^ String.concat " " command ^ "...");
+                  (match run_capture ~timeout_s:300 command with
+                   | Some (0, _, _) -> clack_log "◇" "Package removed"
+                   | Some (code, stdout, stderr) ->
+                       clack_log "◇" "Package manager uninstall failed";
+                       errors :=
+                         Stats_debug.result_detail ~code ~stdout ~stderr
+                         :: !errors;
+                       clack_warn
+                         ("Run manually: " ^ String.concat " " command)
+                   | None ->
+                       clack_log "◇" "Package manager uninstall failed";
+                       errors :=
+                         ("Failed to run " ^ String.concat " " command)
+                         :: !errors;
+                       clack_warn
+                         ("Run manually: " ^ String.concat " " command))
+              | None -> ());
+             if method_ = Some Stats_debug.Curl then
+               List.iter clack_info
+                 (Stats_debug.uninstall_binary_removal_lines info.executable);
+             match List.rev !errors with
+             | [] ->
+                 clack_outro "Done";
+                 0
+             | errors -> clack_fail (String.concat "\n" errors))
+
+let api_methods =
+  [ "delete"; "get"; "head"; "options"; "patch"; "post"; "put" ]
+
+let percent_encode value =
+  let buf = Buffer.create (String.length value) in
+  String.iter
+    (fun c ->
+      match c with
+      | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '~' ->
+          Buffer.add_char buf c
+      | c -> Printf.bprintf buf "%%%02X" (Char.code c))
+    value;
+  Buffer.contents buf
 
 let api_command args =
-  stub_command ~help:api_help ~command:"opencode api"
-    ~value_flags:
-      [
-        ("--data", "--data"); ("-d", "--data"); ("--header", "--header");
-        ("-H", "--header"); ("--param", "--param");
-      ]
-    ~bool_flags:[] ~required:"operation | method path" args
+  match
+    parse_command ~help:api_help ~command:"opencode api"
+      ~value_flags:
+        [
+          ("--data", "--data"); ("-d", "--data"); ("--header", "--header");
+          ("-H", "--header"); ("--param", "--param");
+        ]
+      ~bool_flags:[] args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      match parsed.positionals with
+      | [] -> error_exit api_help "Missing required argument: operation | method path"
+      | _ -> (
+          match resolve_endpoint parsed with
+          | Error message ->
+              Printf.eprintf "Error: %s\n%!" message;
+              1
+          | Ok endpoint ->
+              let params =
+                parsed.values
+                |> List.filter_map (fun (name, value) ->
+                       if name <> "--param" then None
+                       else
+                         match String.index_opt value '=' with
+                         | Some i ->
+                             Some
+                               ( String.sub value 0 i,
+                                 String.sub value (i + 1)
+                                   (String.length value - i - 1) )
+                         | None -> Some (value, ""))
+              in
+              let request =
+                match parsed.positionals with
+                | [ method_; path ]
+                  when List.mem (String.lowercase_ascii method_) api_methods
+                       && String.length path > 0 && path.[0] = '/' ->
+                    Ok (String.uppercase_ascii method_, path)
+                | [ operation ] -> (
+                    match
+                      http_request ~method_:"GET"
+                        ~url:(endpoint.Service.url ^ "/openapi.json")
+                        ~headers:(endpoint_headers endpoint) ~body:None
+                    with
+                    | Some (status, _, _) when status < 200 || status >= 300 ->
+                        Error
+                          (Printf.sprintf
+                             "Failed to load OpenAPI document: HTTP %d" status)
+                    | Some (_, _, body) -> (
+                        match Json.parse body with
+                        | Ok json -> (
+                            let found = ref None in
+                            (match Json.find "paths" json with
+                             | Some (Json.Object paths) ->
+                                 List.iter
+                                   (fun (path, operations) ->
+                                     match operations with
+                                     | Json.Object operations ->
+                                         List.iter
+                                           (fun (method_, op) ->
+                                             if
+                                               !found = None
+                                               && List.mem method_ api_methods
+                                               && Json.find "operationId" op
+                                                  = Some (Json.String operation)
+                                             then
+                                               found :=
+                                                 Some
+                                                   ( String.uppercase_ascii
+                                                       method_,
+                                                     path ))
+                                           operations
+                                     | _ -> ())
+                                   paths
+                             | _ -> ());
+                            match !found with
+                            | None ->
+                                Error ("Operation not found: " ^ operation)
+                            | Some (method_, path) ->
+                                let used = ref [] in
+                                let missing = ref None in
+                                let buf = Buffer.create (String.length path) in
+                                let rec go i =
+                                  if i < String.length path then
+                                    if path.[i] = '{' then
+                                      match String.index_from_opt path i '}' with
+                                      | Some j ->
+                                          let name =
+                                            String.sub path (i + 1)
+                                              (j - i - 1)
+                                          in
+                                          (match List.assoc_opt name params with
+                                           | Some value ->
+                                               used := name :: !used;
+                                               Buffer.add_string buf
+                                                 (percent_encode value)
+                                           | None -> missing := Some name);
+                                          go (j + 1)
+                                      | None ->
+                                          Buffer.add_char buf path.[i];
+                                          go (i + 1)
+                                    else begin
+                                      Buffer.add_char buf path.[i];
+                                      go (i + 1)
+                                    end
+                                in
+                                go 0;
+                                (match !missing with
+                                 | Some name ->
+                                     Error ("Missing path parameter: " ^ name)
+                                 | None ->
+                                     let query =
+                                       params
+                                       |> List.filter (fun (name, _) ->
+                                              not (List.mem name !used))
+                                       |> List.map (fun (name, value) ->
+                                              percent_encode name ^ "="
+                                              ^ percent_encode value)
+                                       |> String.concat "&"
+                                     in
+                                     Ok
+                                       ( method_,
+                                         Buffer.contents buf
+                                         ^ if query = "" then ""
+                                           else "?" ^ query )))
+                        | Error _ ->
+                            Error "Failed to load OpenAPI document: invalid JSON")
+                    | None ->
+                        Error
+                          ("Could not reach server at " ^ endpoint.Service.url))
+                | _ ->
+                    Error
+                      "Expected an operation name or an HTTP method and path"
+              in
+              (match request with
+               | Error message ->
+                   Printf.eprintf "Error: %s\n%!" message;
+                   1
+               | Ok (method_, path) ->
+                   let headers = ref (endpoint_headers endpoint) in
+                   let invalid = ref None in
+                   List.iter
+                     (fun (name, value) ->
+                       if name = "--header" then
+                         match String.index_opt value ':' with
+                         | Some i when i >= 1 ->
+                             headers :=
+                               ( String.trim (String.sub value 0 i),
+                                 String.trim
+                                   (String.sub value (i + 1)
+                                      (String.length value - i - 1)) )
+                               :: List.remove_assoc
+                                    (String.trim (String.sub value 0 i))
+                                    !headers
+                         | _ ->
+                             invalid :=
+                               Some
+                                 ("Invalid header, expected name:value: "
+                                 ^ value))
+                     parsed.values;
+                   (match !invalid with
+                    | Some message ->
+                        Printf.eprintf "Error: %s\n%!" message;
+                        1
+                    | None ->
+                        let body = value_of parsed "--data" in
+                        let headers =
+                          if
+                            body <> None
+                            && not
+                                 (List.exists
+                                    (fun (name, _) ->
+                                      String.lowercase_ascii name
+                                      = "content-type")
+                                    !headers)
+                          then ("content-type", "application/json") :: !headers
+                          else !headers
+                        in
+                        (match
+                           http_request ~method_
+                             ~url:(endpoint.Service.url ^ path) ~headers ~body
+                         with
+                         | None ->
+                             Printf.eprintf "Error: Could not reach server at %s\n%!"
+                               endpoint.Service.url;
+                             1
+                         | Some (status, status_text, body) ->
+                             print_string body;
+                             if
+                               body <> ""
+                               && body.[String.length body - 1] <> '\n'
+                             then print_newline ();
+                             flush stdout;
+                             if status < 200 || status >= 300 then begin
+                               Printf.eprintf "HTTP %d %s\n%!" status
+                                 status_text;
+                               1
+                             end
+                             else 0)))))
 
 let reload_command args =
-  stub_command ~help:reload_help ~command:"opencode reload" ~value_flags:[]
-    ~bool_flags:[] args
+  match
+    parse_command ~help:reload_help ~command:"opencode reload"
+      ~value_flags:[] ~bool_flags:[] args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      match resolve_endpoint parsed with
+      | Error message ->
+          Printf.eprintf "Error: %s\n%!" message;
+          1
+      | Ok endpoint -> (
+          match
+            http_request ~method_:"POST"
+              ~url:(endpoint.Service.url ^ "/api/location/reload")
+              ~headers:(endpoint_headers endpoint) ~body:None
+          with
+          | Some (status, _, _) when status >= 200 && status < 300 ->
+              print_endline "Configuration reloaded";
+              0
+          | Some (status, status_text, body) ->
+              Printf.eprintf "Error: HTTP %d %s%s\n%!" status status_text
+                (if body = "" then "" else ": " ^ String.trim body);
+              1
+          | None ->
+              Printf.eprintf "Error: Could not reach server at %s\n%!"
+                endpoint.Service.url;
+              1))
 
 let pair_command args =
-  stub_command ~help:pair_help ~command:"opencode pair" ~server_flags:false
-    ~value_flags:[ ("--url", "--url") ]
-    ~bool_flags:[ "--remote"; "--yes"; "-y" ] args
+  match
+    parse_command ~help:pair_help ~command:"opencode pair"
+      ~server_flags:false ~value_flags:[ ("--url", "--url") ]
+      ~bool_flags:[ "--remote"; "--yes"; "-y" ] args
+  with
+  | Error code -> code
+  | Ok parsed ->
+      let paths = Global_paths.current () in
+      let config =
+        match Service.read_config paths () with
+        | Ok config -> config
+        | Error _ -> Service.empty_config
+      in
+      let remote = has_bool parsed "--remote" in
+      let url = value_of parsed "--url" in
+      if config.Service.disabled = Some true then begin
+        Printf.eprintf
+          "Error: Pairing requires the background service; run `opencode service unset disabled` first\n%!";
+        1
+      end
+      else if remote && url <> None then begin
+        Printf.eprintf "Error: --remote cannot be combined with --url\n%!";
+        1
+      end
+      else
+        let consent =
+          if (not remote) || config.Service.remote_route <> None then Ok true
+          else if config.Service.remote_accepted then Ok true
+          else
+            let yes = has_bool parsed "--yes" || has_bool parsed "-y" in
+            if (not yes) && not (Unix.isatty Unix.stdin && Unix.isatty Unix.stdout)
+            then begin
+              Printf.eprintf
+                "This will expose your OpenCode server to the internet.\nTraffic is end-to-end encrypted, and access requires your server password.\nTo pair locally instead, run `opencode pair` without the --remote flag.\nRun interactively or pass --yes to continue.\n%!";
+              Error 1
+            end
+            else begin
+              clack_warn
+                "This will expose your OpenCode server to the internet.\nTraffic is end-to-end encrypted, and access requires your server password.\nTo pair locally instead, run `opencode pair` without the --remote flag.";
+              if yes then Ok true
+              else begin
+                Printf.printf "◆  Expose your server to the internet? (Y/n) %!";
+                match read_line () with
+                | answer ->
+                    let answer =
+                      String.lowercase_ascii (String.trim answer)
+                    in
+                    if List.mem answer [ ""; "y"; "yes" ] then Ok true
+                    else begin
+                      clack_info
+                        "Remote access was not enabled. To pair locally, run `opencode pair`.";
+                      Ok false
+                    end
+                | exception End_of_file -> Ok false
+              end
+            end
+        in
+        (match consent with
+         | Error code -> code
+         | Ok false -> 0
+         | Ok true ->
+             if remote && config.Service.remote_route = None then
+               ignore
+                 (Service.service_set paths ~key:"remote" ~value:"true" ());
+             (match
+                Service.ensure ~version
+                  ~command:[ Sys.executable_name; "serve"; "--service" ]
+                  ()
+              with
+              | Error message ->
+                  Printf.eprintf "Error: %s\n%!" message;
+                  1
+              | Ok endpoint -> (
+                  let urls =
+                    match url with
+                    | Some url -> Ok [ url ]
+                    | None -> (
+                        match
+                          http_request ~method_:"GET"
+                            ~url:(endpoint.Service.url ^ "/api/info")
+                            ~headers:(endpoint_headers endpoint) ~body:None
+                        with
+                        | Some (status, _, body)
+                          when status >= 200 && status < 300 -> (
+                            match Json.parse body with
+                            | Ok json -> (
+                                match Json.find "urls" json with
+                                | Some (Json.Array items) ->
+                                    Ok
+                                      (List.filter_map
+                                         (function
+                                           | Json.String url -> Some url
+                                           | _ -> None)
+                                         items)
+                                | _ -> Ok [ endpoint.Service.url ])
+                            | Error _ -> Ok [ endpoint.Service.url ])
+                        | _ -> Ok [ endpoint.Service.url ])
+                  in
+                  match urls with
+                  | Error message ->
+                      Printf.eprintf "Error: %s\n%!" message;
+                      1
+                  | Ok urls -> (
+                      let urls =
+                        if remote then
+                          List.filter
+                            (fun candidate ->
+                              not (contains_sub candidate "127.0.0.1")
+                              && not (contains_sub candidate "localhost"))
+                            urls
+                        else urls
+                      in
+                      match
+                        http_request ~method_:"POST"
+                          ~url:(endpoint.Service.url ^ "/api/pair")
+                          ~headers:(endpoint_headers endpoint) ~body:None
+                      with
+                      | Some (status, _, body)
+                        when status >= 200 && status < 300 -> (
+                          match Json.parse body with
+                          | Ok json -> (
+                              match
+                                ( Json.find "code" json,
+                                  Json.find "expires_in" json )
+                              with
+                              | Some (Json.String code), expires ->
+                                  let expires_in =
+                                    match expires with
+                                    | Some (Json.Number n) ->
+                                        int_of_float (float_of_string n)
+                                    | _ -> 0
+                                  in
+                                  let links =
+                                    List.map
+                                      (fun url ->
+                                        let base =
+                                          if
+                                            String.length url > 0
+                                            && url.[String.length url - 1]
+                                               = '/'
+                                          then
+                                            String.sub url 0
+                                              (String.length url - 1)
+                                          else url
+                                        in
+                                        base ^ "/auth/connect/" ^ code)
+                                      urls
+                                  in
+                                  Printf.printf
+                                    "\n  Open a link to connect. Links work once and expire in %d minutes.\n\n"
+                                    (int_of_float
+                                       (Float.round
+                                          (float_of_int expires_in /. 60.0)));
+                                  (match links with
+                                   | [] -> print_endline "  (no server URLs)"
+                                   | links ->
+                                       List.iter
+                                         (fun link ->
+                                           print_endline ("  " ^ link))
+                                         links);
+                                  print_newline ();
+                                  flush stdout;
+                                  if remote || url <> None then 0
+                                  else
+                                    let host_port =
+                                      match Service.parse_http_url endpoint.Service.url with
+                                      | Some (host, port, _) -> Some (host, port)
+                                      | None -> None
+                                    in
+                                    (match host_port with
+                                     | Some (host, port)
+                                       when List.mem host
+                                              [ "localhost"; "127.0.0.1"; "::1" ] ->
+                                         Printf.eprintf
+                                           "  Over SSH? Forward the port, then open the link on your machine:\n  ssh -L %d:%s:%d <host>\n  If port %d is busy locally, forward another port and use it in the link.\n\n  To connect from other devices, run `opencode service set hostname 0.0.0.0`.\n\n%!"
+                                           port host port port;
+                                         0
+                                     | _ -> 0)
+                              | _ ->
+                                  Printf.eprintf
+                                    "Error: Pairing response did not include a code\n%!";
+                                  1)
+                          | Error _ ->
+                              Printf.eprintf
+                                "Error: Pairing response was not valid JSON\n%!";
+                              1)
+                      | Some (status, status_text, _) ->
+                          Printf.eprintf "Error: HTTP %d %s\n%!" status
+                            status_text;
+                          1
+                      | None ->
+                          Printf.eprintf
+                            "Error: Could not reach server at %s\n%!"
+                            endpoint.Service.url;
+                          1))))
 
 (* --- machine execution (handlers/machine/*.ts) --- *)
 
