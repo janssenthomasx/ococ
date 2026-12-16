@@ -172,16 +172,28 @@ let permission_requests ~cwd (input : input) =
         };
       ]
   in
-  let commands = split_commands input.command in
-  let resources = if commands = [] then [ input.command ] else commands in
-  external_req
-  @ [
-      {
-        action = "shell";
-        resources;
-        save = Some (List.map save_pattern resources);
-      };
-    ]
+  (* Static analysis (shell/scan+parse+permissions): nested
+     substitutions and redirect targets are resources, declarations
+     and fully-resolved cd need none, unanalyzable commands ask for
+     the exact command and any directory without saving. *)
+  let home = Sys.getenv_opt "HOME" in
+  match
+    Shell_analysis.requests ?home ~cwd:workdir ~has_shell_deny:false
+      input.command
+  with
+  | Shell_analysis.Unverifiable _ ->
+      external_req
+      @ [ { action = "shell"; resources = [ input.command ]; save = None } ]
+  | Shell_analysis.Requests requests ->
+      external_req
+      @ List.map
+          (fun (request : Shell_analysis.request) ->
+            {
+              action = request.action;
+              resources = request.resources;
+              save = request.save;
+            })
+          requests
 
 (* ---------- shell selection (shell/select.ts, Linux) ---------- *)
 

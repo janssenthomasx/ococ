@@ -30,7 +30,7 @@ let () =
        assert (
          request.resources = [ "git status"; "ls -la"; "head" ]);
        assert (
-         request.save = Some [ "git *"; "ls *"; "head *" ])
+         request.save = Some [ "git status *"; "ls *"; "head *" ])
    | _ -> assert false);
   (* external workdir asks external_directory first *)
   let requests =
