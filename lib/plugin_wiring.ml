@@ -150,6 +150,8 @@ let plan ~config_directories ~config_directory (entries : Plugin.entry list) :
 type loaded_plugin = {
   info : Plugin.info;
   loaded : Plugin_js.loaded option;
+  plugin_target : string;
+  plugin_revision : string;
 }
 
 type t = {
@@ -168,7 +170,7 @@ let active wiring =
       | None -> None)
     wiring.plugins
 
-let entrypoint_of item =
+let entrypoint_of (item : plan_item) =
   if not (is_local_path item.target) then
     Error (Plugin.no_entrypoint_package item.target)
   else if not (Sys.file_exists item.target) then
@@ -179,7 +181,7 @@ let entrypoint_of item =
     | None -> Error (Plugin.entrypoint_not_found item.target)
   else Ok item.target
 
-let features_of item =
+let features_of (item : plan_item) =
   if is_local_path item.target && Sys.file_exists item.target
      && Sys.is_directory item.target
   then
@@ -192,7 +194,7 @@ let features_of item =
     }
   else { Plugin.no_features with server = true }
 
-let source_of item =
+let source_of (item : plan_item) =
   if is_local_path item.target then Plugin.Local item.target
   else
     Plugin.Package
@@ -201,8 +203,9 @@ let source_of item =
 (* Load every planned plugin into one shared host (spawned lazily,
    only when something is loadable). One plugin's failure is its
    own failed state; the rest still load, in plan order. *)
-let load ?runtime ?timeout_ms ?(location = Json.Object []) (plan : plan) : t =
-  let host = ref None in
+let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
+    (plan : plan) : t =
+  let host = ref given_host in
   let host_error = ref None in
   let ensure_host () =
     match (!host, !host_error) with
@@ -219,7 +222,7 @@ let load ?runtime ?timeout_ms ?(location = Json.Object []) (plan : plan) : t =
   in
   let plugins =
     List.map
-      (fun item ->
+      (fun (item : plan_item) ->
         let base_info =
           {
             Plugin.id = None;
@@ -228,10 +231,28 @@ let load ?runtime ?timeout_ms ?(location = Json.Object []) (plan : plan) : t =
             state = Plugin.Active;
           }
         in
+        let revision =
+          match entrypoint_of item with
+          | Ok path ->
+              let bytes =
+                match open_in_bin path with
+                | exception Sys_error _ -> ""
+                | channel ->
+                    Fun.protect
+                      ~finally:(fun () -> close_in_noerr channel)
+                      (fun () -> In_channel.input_all channel)
+              in
+              Digest.to_hex
+                (Digest.string
+                   (bytes ^ Json.to_string (Json.Object item.options)))
+          | Error _ -> ""
+        in
         let failed error =
           {
             info = { base_info with state = Plugin.failed_state error };
             loaded = None;
+            plugin_target = item.target;
+            plugin_revision = revision;
           }
         in
         match entrypoint_of item with
@@ -249,6 +270,8 @@ let load ?runtime ?timeout_ms ?(location = Json.Object []) (plan : plan) : t =
                     {
                       info = { base_info with id = Some loaded.id };
                       loaded = Some loaded;
+                      plugin_target = item.target;
+                      plugin_revision = revision;
                     })))
       plan.items
   in
@@ -528,3 +551,399 @@ let execute_calls ?timeout_ms wiring context calls =
           go (settled.outcome = Tool_loop.Declined) (settled :: acc) rest
   in
   go false [] calls
+
+(* ---------- generation activation (core/src/plugin.ts,
+   core/src/plugin/supervisor.ts) ---------- *)
+
+(* Supervisor resolve: operations select already-known generations
+   by id selector ("*", "<prefix>.*", exact, "opencode.*" builtin
+   ids), remove drops non-guarded matches, other targets load.
+   A failed load keeps the running generation in place and records
+   a failure; blocked drops the target; pending waits for install.
+   Duplicate ids keep the first in boot order and fail the rest. *)
+type generation = {
+  id : string;
+  revision : string;
+  source : Plugin.source option;
+  features : Plugin.features option;
+}
+
+type load_outcome =
+  | Loaded of generation
+  | Blocked
+  | Pending
+  | Load_failed of string
+
+type resolve_result = {
+  plugins : generation list;
+  packages : (string * generation) list;
+  failures : Plugin.info list;
+  pending : string list;
+}
+
+let selector_matches selector target =
+  selector = "*"
+  || (String.ends_with ~suffix:".*" selector
+      && String.starts_with
+           ~prefix:(String.sub selector 0 (String.length selector - 1))
+           target)
+  || selector = target
+
+let resolve ~pre ~post ~guarded ~running ~load operations =
+  let definitions = pre @ post in
+  let enabled = ref (List.map (fun plugin -> plugin.id) definitions) in
+  let packages = ref [] in
+  let pending = ref [] in
+  let failures = ref [] in
+  let plugins () = definitions @ List.map snd !packages in
+  let enable id =
+    if not (List.mem id !enabled) then enabled := !enabled @ [ id ]
+  in
+  let disable id = enabled := List.filter (fun other -> other <> id) !enabled in
+  List.iter
+    (function
+      | Plugin.Remove target ->
+          if target = "*" then failures := [];
+          plugins ()
+          |> List.filter (fun plugin ->
+                 selector_matches target plugin.id
+                 && not (List.mem plugin.id guarded))
+          |> List.iter (fun plugin -> disable plugin.id)
+      | Plugin.Add { target; _ } ->
+          let matched =
+            List.filter
+              (fun plugin -> selector_matches target plugin.id)
+              (plugins ())
+          in
+          let selects =
+            matched <> [] || target = "*"
+            || String.ends_with ~suffix:".*" target
+            || String.starts_with ~prefix:"opencode." target
+          in
+          if selects then List.iter (fun plugin -> enable plugin.id) matched
+          else (
+            match load target with
+            | Blocked ->
+                (match List.assoc_opt target !packages with
+                 | Some previous -> disable previous.id
+                 | None -> ());
+                packages := List.remove_assoc target !packages;
+                failures := List.remove_assoc target !failures
+            | Pending -> pending := target :: !pending
+            | Load_failed error ->
+                failures :=
+                  ( target,
+                    {
+                      Plugin.id = None;
+                      source =
+                        (if is_local_path target then Plugin.Local target
+                         else
+                           Plugin.Package
+                             {
+                               target;
+                               version = None;
+                               outdated = false;
+                               updating = false;
+                             });
+                      features = { Plugin.no_features with server = true };
+                      state = Plugin.failed_state error;
+                    } )
+                  :: List.remove_assoc target !failures;
+                (* The new revision never became a generation, so the
+                   one already running keeps its place. *)
+                let retained =
+                  match List.assoc_opt target !packages with
+                  | Some _ as found -> found
+                  | None -> List.assoc_opt target running
+                in
+                (match retained with
+                 | Some kept ->
+                     packages :=
+                       (target, kept) :: List.remove_assoc target !packages;
+                     enable kept.id
+                 | None -> ())
+            | Loaded plugin ->
+                failures := List.remove_assoc target !failures;
+                (match List.assoc_opt target !packages with
+                 | Some previous -> disable previous.id
+                 | None -> ());
+                packages :=
+                  (target, plugin) :: List.remove_assoc target !packages;
+                enable plugin.id))
+    operations;
+  let ordered =
+    List.filter (fun plugin -> List.mem plugin.id !enabled) pre
+    @ List.filter
+        (fun plugin -> List.mem plugin.id !enabled)
+        (List.map snd (List.rev !packages))
+    @ List.filter (fun plugin -> List.mem plugin.id !enabled) post
+  in
+  let seen = ref [] in
+  let kept, duplicates =
+    List.partition
+      (fun plugin ->
+        if List.mem plugin.id !seen then false
+        else begin
+          seen := plugin.id :: !seen;
+          true
+        end)
+      ordered
+  in
+  {
+    plugins = kept;
+    packages =
+      List.filter (fun (_, plugin) -> List.mem plugin.id !enabled) !packages;
+    failures =
+      List.map snd (List.rev !failures)
+      @ List.map
+          (fun plugin ->
+            {
+              Plugin.id = Some plugin.id;
+              source = Option.value plugin.source ~default:Plugin.Builtin;
+              features =
+                Option.value plugin.features
+                  ~default:{ Plugin.no_features with server = true };
+              state =
+                Plugin.failed_state ("Duplicate plugin ID: " ^ plugin.id);
+            })
+          duplicates;
+    pending = List.rev !pending;
+  }
+
+(* Registry activation: only the unchanged prefix (same id and
+   revision, index-aligned) stays alive; the suffix closes in
+   reverse order and reloads in order. A failed new revision
+   restores the previous activation when there is one; a failed
+   revision is not retried until it changes. Duplicate ids are a
+   hard error, as in Plugin.activate. *)
+type 'a generation_def = {
+  def_id : string;
+  def_revision : string;
+  def_load : unit -> ('a, string) result;
+  def_close : 'a -> unit;
+}
+
+type 'a slot = {
+  slot_def : 'a generation_def;
+  slot_value : 'a option;
+  slot_error : string option;
+  slot_failed_revision : bool;
+}
+
+type 'a registry = { mutable slots : 'a slot list }
+
+let create_registry () = { slots = [] }
+
+let activate registry (definitions : 'a generation_def list) :
+    (unit, string) result =
+  let ids = List.map (fun def -> def.def_id) definitions in
+  match
+    List.find_opt
+      (fun id -> List.length (List.filter (fun other -> other = id) ids) > 1)
+      ids
+  with
+  | Some id -> Error ("Duplicate plugin ID: " ^ id)
+  | None ->
+      let current = registry.slots in
+      let rec prefix_length index = function
+        | [] -> index
+        | def :: rest -> (
+            match List.nth_opt current index with
+            | Some slot
+              when slot.slot_def.def_id = def.def_id
+                   && slot.slot_def.def_revision = def.def_revision ->
+                prefix_length (index + 1) rest
+            | _ -> index)
+      in
+      let prefix = prefix_length 0 definitions in
+      if prefix = List.length definitions
+         && List.length current = List.length definitions
+      then begin
+        registry.slots <-
+          List.map2
+            (fun slot def -> { slot with slot_def = def })
+            current definitions;
+        Ok ()
+      end
+      else begin
+        let prefix_slots =
+          List.filteri (fun index _ -> index < prefix) current
+          |> List.mapi (fun index slot ->
+                 { slot with slot_def = List.nth definitions index })
+        in
+        let previous =
+          List.filteri (fun index _ -> index >= prefix) current
+        in
+        (* Close the suffix in reverse order; a failing finalizer
+           must not abort the swap. *)
+        List.iter
+          (fun slot ->
+            match slot.slot_value with
+            | Some value when not slot.slot_failed_revision ->
+                (try slot.slot_def.def_close value with _ -> ())
+            | _ -> ())
+          (List.rev previous);
+        let suffix_defs =
+          List.filteri (fun index _ -> index >= prefix) definitions
+        in
+        let suffix_slots =
+          List.map
+            (fun def ->
+              let slot =
+                List.find_opt
+                  (fun slot -> slot.slot_def.def_id = def.def_id)
+                  previous
+              in
+              match slot with
+              | Some slot
+                when slot.slot_failed_revision
+                     && slot.slot_def.def_revision = def.def_revision ->
+                  { slot with slot_def = def }
+              | _ -> (
+                  match def.def_load () with
+                  | Ok value ->
+                      {
+                        slot_def = def;
+                        slot_value = Some value;
+                        slot_error = None;
+                        slot_failed_revision = false;
+                      }
+                  | Error error -> (
+                      (* Restore the previous activation if it was
+                         healthy; the requested revision stays failed. *)
+                      match slot with
+                      | Some
+                          {
+                            slot_value = Some _;
+                            slot_def = old;
+                            slot_failed_revision = false;
+                            _;
+                          } -> (
+                          match old.def_load () with
+                          | Ok value ->
+                              {
+                                slot_def = def;
+                                slot_value = Some value;
+                                slot_error = Some error;
+                                slot_failed_revision = false;
+                              }
+                          | Error _ ->
+                              {
+                                slot_def = def;
+                                slot_value = None;
+                                slot_error = Some error;
+                                slot_failed_revision = true;
+                              })
+                      | _ ->
+                          {
+                            slot_def = def;
+                            slot_value = None;
+                            slot_error = Some error;
+                            slot_failed_revision = true;
+                          })))
+            suffix_defs
+        in
+        registry.slots <- prefix_slots @ suffix_slots;
+        Ok ()
+      end
+
+let registry_slots registry = registry.slots
+
+(* Reload the wiring against a new plan: unchanged target+revision
+   plugins keep running, removed/changed ones dispose in reverse
+   order, new/changed ones load in plan order, and a failed reload
+   keeps the previously running plugin with a failed info. *)
+let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
+    (plan : plan) : t =
+  let host =
+    match previous.host with
+    | Some _ as found -> found
+    | None -> (
+        match Plugin_js.spawn () with Ok host -> Some host | Error _ -> None)
+  in
+  let revision_of (item : plan_item) =
+    match entrypoint_of item with
+    | Ok path ->
+        let bytes =
+          match open_in_bin path with
+          | exception Sys_error _ -> ""
+          | channel ->
+              Fun.protect
+                ~finally:(fun () -> close_in_noerr channel)
+                (fun () -> In_channel.input_all channel)
+        in
+        Digest.to_hex
+          (Digest.string (bytes ^ Json.to_string (Json.Object item.options)))
+    | Error _ -> ""
+  in
+  let wanted =
+    List.map (fun (item : plan_item) -> (item.target, revision_of item)) plan.items
+  in
+  let keep plugin =
+    List.exists
+      (fun (target, revision) ->
+        target = plugin.plugin_target && revision = plugin.plugin_revision
+        && plugin.loaded <> None)
+      wanted
+  in
+  (match host with
+   | Some host ->
+       previous.plugins
+       |> List.filter (fun plugin -> not (keep plugin))
+       |> List.rev
+       |> List.iter (fun plugin ->
+              match plugin.loaded with
+              | Some loaded ->
+                  ignore
+                    (Plugin_js.dispose ?timeout_ms host
+                       ~plugin_id:loaded.id)
+              | None -> ())
+   | None -> ());
+  let plugins =
+    List.map
+      (fun (item : plan_item) ->
+        let revision = revision_of item in
+        let existing =
+          List.find_opt
+            (fun plugin ->
+              plugin.plugin_target = item.target && plugin.plugin_revision = revision
+              && plugin.loaded <> None)
+            previous.plugins
+        in
+        match existing with
+        | Some plugin -> plugin
+        | None -> (
+            let old =
+              List.find_opt
+                (fun plugin ->
+                  plugin.plugin_target = item.target && plugin.loaded <> None)
+                previous.plugins
+            in
+            let fresh =
+              load ?host ?timeout_ms ~location
+                { items = [ item ]; diagnostics = [] }
+            in
+            match fresh.plugins with
+            | [ plugin ] when plugin.loaded <> None ->
+                (* load spawned its own host only when previous had
+                   none; prefer the shared host going forward. *)
+                plugin
+            | [ plugin ] -> (
+                match old with
+                | Some old ->
+                    {
+                      old with
+                      info =
+                        {
+                          old.info with
+                          state =
+                            (match plugin.info.state with
+                             | Plugin.Failed _ as state -> state
+                             | Plugin.Active -> old.info.state);
+                        };
+                    }
+                | None -> plugin)
+            | _ -> assert false))
+      plan.items
+  in
+  { host; plugins; diagnostics = plan.diagnostics }

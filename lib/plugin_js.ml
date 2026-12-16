@@ -40,17 +40,285 @@ let host_script =
   {|const readline = require("node:readline");
 const { pathToFileURL } = require("node:url");
 const plugins = new Map();
+const rpcRegistry = new Map();
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
 const errText = (e) => (e && e.message ? String(e.message) : String(e));
 
-function makeContext(record, options, location) {
+// ---- minimal Effect runtime (host-provided "effect" module) ----
+// Effect values are lazy thunks run against a scope; registrations
+// add finalizers to the scope and dispose in reverse order, as in
+// the original (plugin/src/effect/plugin.ts, core/src/plugin.ts).
+function makeEffectModule() {
+  class Eff {
+    constructor(run) { this._run = run; }
+    pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this); }
+    *[Symbol.iterator]() { return yield this; }
+  }
+  const eff = (run) => new Eff(run);
+  const isEff = (value) =>
+    value instanceof Eff ||
+    (value && typeof value._run === "function" && typeof value.pipe === "function");
+  const runEff = (value, scope) => {
+    if (isEff(value)) return value._run(scope);
+    if (value && typeof value.then === "function") return value;
+    return Promise.resolve(value);
+  };
+  const dual = (fn) => function (...args) {
+    if (isEff(args[0])) return fn(args[0], ...args.slice(1));
+    return (self) => fn(self, ...args);
+  };
+  const Effect = {
+    succeed: (v) => eff(async () => v),
+    sync: (fn) => eff(async () => fn()),
+    promise: (fn) => eff(async () => fn()),
+    tryPromise: (opts) => eff(async () => {
+      try { return await (typeof opts === "function" ? opts() : opts.try()); }
+      catch (e) { throw opts && opts.catch ? opts.catch(e) : e; }
+    }),
+    try: (opts) => eff(async () => {
+      try { return typeof opts === "function" ? opts() : opts.try(); }
+      catch (e) { throw opts && opts.catch ? opts.catch(e) : e; }
+    }),
+    fail: (e) => eff(async () => { throw e; }),
+    die: (e) => eff(async () => { throw e instanceof Error ? e : new Error(String(e)); }),
+    void: eff(async () => undefined),
+    unit: eff(async () => undefined),
+    never: eff(() => new Promise(() => {})),
+    suspend: (fn) => eff((scope) => runEff(fn(), scope)),
+    gen: (fn) => eff(async (scope) => {
+      const it = fn();
+      let step = it.next();
+      while (!step.done) {
+        try { step = it.next(await runEff(step.value, scope)); }
+        catch (e) { step = it.throw(e); }
+      }
+      return step.value;
+    }),
+    fn: function (...args) {
+      const impl = args[args.length - 1];
+      if (typeof impl !== "function") return (f) => Effect.fn(f);
+      return (...callArgs) => {
+        const out = impl(...callArgs);
+        if (out && typeof out.next === "function" && typeof out.throw === "function")
+          return Effect.gen(() => out);
+        return isEff(out) ? out : eff(async () => out);
+      };
+    },
+    map: dual((self, fn) => eff(async (scope) => fn(await runEff(self, scope)))),
+    flatMap: dual((self, fn) => eff(async (scope) => runEff(fn(await runEff(self, scope)), scope))),
+    tap: dual((self, fn) => eff(async (scope) => { const v = await runEff(self, scope); await runEff(fn(v), scope); return v; })),
+    catch: dual((self, fn) => eff(async (scope) => { try { return await runEff(self, scope); } catch (e) { return runEff(fn(e), scope); } })),
+    ensuring: dual((self, fin) => eff(async (scope) => {
+      try { return await runEff(self, scope); }
+      finally { await runEff(typeof fin === "function" ? fin() : fin, scope).catch(() => {}); }
+    })),
+    ignore: dual((self) => eff(async (scope) => { try { await runEff(self, scope); } catch {} })),
+    as: dual((self, v) => eff(async (scope) => { await runEff(self, scope); return v; })),
+    exit: dual((self) => eff(async (scope) => {
+      try { return { _tag: "Success", value: await runEff(self, scope) }; }
+      catch (e) { return { _tag: "Failure", cause: e }; }
+    })),
+    either: dual((self) => eff(async (scope) => {
+      try { return { _tag: "Right", right: await runEff(self, scope) }; }
+      catch (e) { return { _tag: "Left", left: e }; }
+    })),
+    addFinalizer: (fn) => eff(async (scope) => { if (scope) scope.finalizers.push(fn); }),
+    acquireRelease: (acquire, release) => eff(async (scope) => {
+      const value = await runEff(acquire, scope);
+      if (scope) scope.finalizers.push(() => release(value));
+      return value;
+    }),
+    scoped: dual((self) => eff(async () => {
+      const scope = { finalizers: [] };
+      try { return await runEff(self, scope); }
+      finally { await closeScope(scope); }
+    })),
+    fork: dual((self) => eff(async (scope) => forkFiber(self, scope))),
+    forkScoped: dual((self) => eff(async (scope) => forkFiber(self, scope))),
+    sleep: (ms) => eff(() => new Promise((r) => setTimeout(r, typeof ms === "number" ? ms : 0))),
+    all: (items, opts) => eff(async (scope) => {
+      const list = Array.isArray(items) ? items : Object.values(items);
+      const out = [];
+      for (const item of list) out.push(await runEff(item, scope));
+      return Array.isArray(items) ? out : Object.fromEntries(Object.keys(items).map((k, i) => [k, out[i]]));
+    }),
+    forEach: (items, fn) => eff(async (scope) => {
+      const out = [];
+      for (const item of items) out.push(await runEff(fn(item), scope));
+      return out;
+    }),
+    log: (...a) => eff(async () => process.stderr.write(a.map(String).join(" ") + "\n")),
+    logWarning: (...a) => eff(async () => process.stderr.write(a.map(String).join(" ") + "\n")),
+    logError: (...a) => eff(async () => process.stderr.write(a.map(String).join(" ") + "\n")),
+    logDebug: (...a) => eff(async () => process.stderr.write(a.map(String).join(" ") + "\n")),
+    context: () => eff(async () => ({})),
+    provide: dual((self) => self),
+    provideService: dual((self) => self),
+    annotateLogs: dual((self) => self),
+    withSpan: dual((self) => self),
+    timeout: dual((self) => self),
+    retry: dual((self) => self),
+    repeat: dual((self) => self),
+    raceFirst: dual((self) => self),
+    isEffect: (v) => isEff(v),
+  };
+  Effect.andThen = Effect.flatMap;
+  Effect.catchAll = Effect.catch;
+  Effect.asVoid = dual((self) => Effect.as(self, undefined));
+  Effect.tapError = dual((self, fn) => eff(async (scope) => {
+    try { return await runEff(self, scope); } catch (e) { await runEff(fn(e), scope).catch(() => {}); throw e; }
+  }));
+  function forkFiber(self, scope) {
+    const promise = runEff(self, scope);
+    promise.catch(() => {});
+    return { join: eff(async () => promise), interrupt: eff(async () => {}), poll: eff(async () => undefined) };
+  }
+  async function closeScope(scope) {
+    const finalizers = scope.finalizers.splice(0).reverse();
+    for (const fn of finalizers) {
+      try { await runEff(fn(), scope); }
+      catch (e) { process.stderr.write("plugin cleanup failed: " + errText(e) + "\n"); }
+    }
+  }
+  const Scope = { Scope: "Scope", make: () => eff(async () => ({ finalizers: [] })) };
+  const Stream = {
+    fromAsyncIterable: (iterable) => iterable,
+    empty: { [Symbol.asyncIterator]: async function* () {} },
+    never: { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) },
+    succeed: (v) => ({ [Symbol.asyncIterator]: async function* () { yield v; } }),
+  };
+  return { Effect, Scope, Stream, _Eff: Eff, _run: runEff, _closeScope: closeScope };
+}
+const effectModule = makeEffectModule();
+const { Effect } = effectModule;
+const runEff = effectModule._run;
+
+// Host-provided modules, as in plugin/src/runtime.ts: plugins use
+// the host's "effect" and "@opencode/plugin", not their own copies.
+function installRuntimeModules() {
+  const define = (plugin) => plugin;
+  const pluginExports = { define, Rpc: { define } };
+  if (typeof Bun !== "undefined" && Bun.plugin) {
+    Bun.plugin({
+      name: "opencode-plugin-runtime",
+      setup(build) {
+        build.module("effect", () => ({ exports: effectModule, loader: "object" }));
+        for (const spec of ["@opencode/plugin", "@opencode/plugin/effect/plugin",
+          "@opencode/plugin/promise/plugin", "@opencode/plugin/effect/rpc",
+          "@opencode/plugin/promise/rpc"])
+          build.module(spec, () => ({ exports: pluginExports, loader: "object" }));
+      },
+    });
+    return;
+  }
+  try {
+    const { register } = require("node:module");
+    const shim = "const m = (" + makeEffectModule.toString() + ")();\n" +
+      "export const Effect = m.Effect; export const Scope = m.Scope; export const Stream = m.Stream;\n" +
+      "export default m;\n";
+    const pluginShim = "export const define = (p) => p; export const Rpc = { define: (d) => d };\n";
+    const loader = "export async function resolve(specifier, context, next) {\n" +
+      "  if (specifier === 'effect') return { url: " + JSON.stringify("data:text/javascript," + encodeURIComponent(shim)) + ", shortCircuit: true };\n" +
+      "  if (specifier.startsWith('@opencode/plugin')) return { url: " + JSON.stringify("data:text/javascript," + encodeURIComponent(pluginShim)) + ", shortCircuit: true };\n" +
+      "  return next(specifier, context);\n}\n";
+    register("data:text/javascript," + encodeURIComponent(loader));
+  } catch (e) {
+    process.stderr.write("plugin runtime modules unavailable: " + errText(e) + "\n");
+  }
+}
+installRuntimeModules();
+
+// ---- reverse RPC to the OCaml host ----
+let nextReverseId = 1;
+const reversePending = new Map();
+function reverse(method, params) {
+  const id = nextReverseId++;
+  return new Promise((resolve, reject) => {
+    reversePending.set(id, { resolve, reject });
+    send({ reverse_id: id, method, params });
+  });
+}
+
+// ---- RPC registry (core/src/rpc.ts) ----
+class DeclaredError extends Error {
+  constructor(type, message, data) { super(message); this.type = type; this.data = data; this.declared = true; }
+}
+const rpcFailure = (type, message, data) => {
+  const failure = { type, message };
+  if (data !== undefined) failure.data = data;
+  return failure;
+};
+async function rpcCall(rpcID, name, input) {
+  const entries = rpcRegistry.get(rpcID);
+  const entry = entries && entries[entries.length - 1];
+  if (!entry) throw rpcFailure("rpc.unavailable", "RPC is unavailable: " + rpcID);
+  if (!Object.hasOwn(entry.definition.methods || {}, name) || !Object.hasOwn(entry.handlers, name))
+    throw rpcFailure("rpc.method_not_found", "Unknown RPC method: " + rpcID + "." + name);
+  const method = entry.definition.methods[name];
+  const context = { error: (type, message, data) => new DeclaredError(type, message, data) };
+  try {
+    return await runEff(entry.handlers[name](input, context), entry.scope);
+  } catch (e) {
+    if (e && e.declared) {
+      if (!method.errors || !Object.hasOwn(method.errors, e.type))
+        throw rpcFailure("rpc.internal", "RPC call failed");
+      throw rpcFailure(e.type, e.message, e.data);
+    }
+    process.stderr.write("rpc handler failed (" + rpcID + " " + name + "): " + errText(e) + "\n");
+    throw rpcFailure("rpc.internal", "RPC call failed");
+  }
+}
+const eventSubscribers = new Map();
+function emitRpcEvent(definition, name, data) {
+  if (!definition.events || !Object.hasOwn(definition.events, name))
+    throw new Error("Unknown RPC event: " + definition.id + "." + name);
+  const type = "rpc." + definition.id + "." + name;
+  send({ event: "rpc.event", rpcID: definition.id, name, type, data: data ?? null });
+  const subs = eventSubscribers.get(type);
+  if (subs) for (const push of [...subs]) push({ type, data });
+}
+function subscribeRpcEvent(definition, name) {
+  if (!definition.events || !Object.hasOwn(definition.events, name))
+    throw new Error("Unknown RPC event: " + definition.id + "." + name);
+  const type = "rpc." + definition.id + "." + name;
+  const queue = [];
+  let waiting = null;
+  const push = (value) => { if (waiting) { const w = waiting; waiting = null; w({ value, done: false }); } else queue.push(value); };
+  if (!eventSubscribers.has(type)) eventSubscribers.set(type, new Set());
+  eventSubscribers.get(type).add(push);
+  return {
+    [Symbol.asyncIterator]() { return this; },
+    next() {
+      if (queue.length) return Promise.resolve({ value: queue.shift(), done: false });
+      return new Promise((resolve) => { waiting = resolve; });
+    },
+    return() {
+      eventSubscribers.get(type)?.delete(push);
+      return Promise.resolve({ value: undefined, done: true });
+    },
+  };
+}
+
+// ---- plugin context (effect and promise forms) ----
+function makeContext(record, options, location, form) {
+  const isEffect = form === "effect";
+  const wrap = (promiseFn) => isEffect
+    ? new effectModule._Eff(async () => promiseFn())
+    : promiseFn();
+  const registration = (dispose) => isEffect
+    ? { dispose: new effectModule._Eff(async () => dispose()) }
+    : { dispose: async () => dispose() };
   const hookDomain = (domain) => ({
     hook: (name, callback, opts) => {
-      record.hooks.push({ domain, name, providerID: opts && opts.providerID, callback });
-      return () => {
-        const i = record.hooks.findIndex((h) => h.callback === callback);
+      const entry = { domain, name, providerID: opts && opts.providerID, callback };
+      record.hooks.push(entry);
+      const dispose = () => {
+        const i = record.hooks.indexOf(entry);
         if (i >= 0) record.hooks.splice(i, 1);
       };
+      if (isEffect) record.scope.finalizers.push(dispose);
+      const reg = registration(dispose);
+      return isEffect ? Effect.succeed(reg) : reg;
     },
   });
   const editor = {
@@ -61,28 +329,96 @@ function makeContext(record, options, location) {
     update: (id, update) => { const t = record.tools.get(id); if (t) update(t); },
     remove: (id) => { record.tools.delete(id); },
   };
+  const transformDomain = (domain) => ({
+    transform: (callback) => {
+      const apply = () => { if (domain === "tool") callback(editor); else callback({ list: () => [], get: () => undefined, add: () => {}, update: () => {}, remove: () => {}, namespace: () => {} }); };
+      apply();
+      const reg = registration(() => {});
+      return isEffect ? Effect.succeed(reg) : reg;
+    },
+    reload: () => wrap(async () => { await reverse(domain + ".reload", {}).catch(() => {}); }),
+    list: () => wrap(async () => {
+      if (domain === "tool") return editor.list();
+      const result = await reverse(domain + ".list", {}).catch(() => ({ data: [] }));
+      return result && result.data !== undefined ? result : { data: result ?? [] };
+    }),
+  });
+  const rpcClient = (definition) => {
+    const methods = {};
+    for (const name of Object.keys(definition.methods || {}))
+      methods[name] = (input) => wrap(() => rpcCall(definition.id, name, input));
+    methods.events = { subscribe: (name) => subscribeRpcEvent(definition, name) };
+    return methods;
+  };
+  const rpc = Object.assign(rpcClient, {
+    register: (definition, handlers) => {
+      const entry = { definition, handlers, scope: record.scope };
+      if (!rpcRegistry.has(definition.id)) rpcRegistry.set(definition.id, []);
+      rpcRegistry.get(definition.id).push(entry);
+      record.rpcs.push(definition.id);
+      const dispose = () => {
+        const remaining = (rpcRegistry.get(definition.id) || []).filter((c) => c !== entry);
+        if (remaining.length === 0) rpcRegistry.delete(definition.id);
+        else rpcRegistry.set(definition.id, remaining);
+      };
+      if (isEffect) record.scope.finalizers.push(dispose);
+      const reg = Object.assign(registration(dispose), {
+        events: { emit: (name, data) => wrap(async () => emitRpcEvent(definition, name, data)) },
+      });
+      return isEffect ? Effect.succeed(reg) : reg;
+    },
+    call: (rpcID, name, input) => wrap(() => rpcCall(rpcID, name, input)),
+  });
+  const storage = {
+    get: (key) => wrap(async () => {
+      const result = await reverse("storage.get", { pluginID: record.id, key }).catch(() => null);
+      return result === null ? undefined : result;
+    }),
+    set: (key, value) => wrap(() => reverse("storage.set", { pluginID: record.id, key, value }).catch(() => {})),
+    remove: (key) => wrap(() => reverse("storage.remove", { pluginID: record.id, key }).catch(() => {})),
+    scan: (opts) => wrap(() => reverse("storage.scan", { pluginID: record.id, ...(opts || {}) }).catch(() => ({ entries: [] }))),
+  };
   return {
     app: {},
     location: location || {},
     options: options || {},
     aisdk: hookDomain("aisdk"),
-    session: hookDomain("session"),
+    session: Object.assign(hookDomain("session"), {
+      list: () => wrap(() => reverse("session.list", {}).catch(() => ({ data: [] }))),
+    }),
     permission: hookDomain("permission"),
     shell: hookDomain("shell"),
     experimental: { push: hookDomain("push") },
     push: hookDomain("push"),
-    tool: Object.assign(hookDomain("tool"), {
-      transform: (callback) => { callback(editor); },
-      reload: async () => {},
-      list: async () => editor.list(),
-    }),
-    agent: { transform: () => {}, reload: async () => {}, list: async () => ({ data: [] }) },
-    command: { transform: () => {}, reload: async () => {}, list: async () => ({ data: [] }) },
-    provider: { transform: () => {}, reload: async () => {}, list: async () => ({ data: [] }) },
-    model: { transform: () => {}, reload: async () => {}, list: async () => ({ data: [] }) },
-    event: { subscribe: () => () => {} },
-    storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
-    rpc: { register: () => {}, call: async () => { throw new Error("rpc is not available in this host"); } },
+    tool: Object.assign(hookDomain("tool"), transformDomain("tool")),
+    agent: transformDomain("agent"),
+    command: transformDomain("command"),
+    provider: transformDomain("provider"),
+    model: transformDomain("model"),
+    event: { subscribe: (input) => subscribeHostEvents(input) },
+    storage,
+    rpc,
+    plugin: { list: () => wrap(() => reverse("plugin.list", {}).catch(() => ({ data: [] }))) },
+    credential: { activate: (input) => wrap(() => reverse("credential.activate", input || {})) },
+  };
+}
+const hostEventSubscribers = new Set();
+function subscribeHostEvents(input) {
+  const types = input && input.types;
+  const queue = [];
+  let waiting = null;
+  const push = (value) => {
+    if (types && !types.includes(value.type)) return;
+    if (waiting) { const w = waiting; waiting = null; w({ value, done: false }); } else queue.push(value);
+  };
+  hostEventSubscribers.add(push);
+  return {
+    [Symbol.asyncIterator]() { return this; },
+    next() {
+      if (queue.length) return Promise.resolve({ value: queue.shift(), done: false });
+      return new Promise((resolve) => { waiting = resolve; });
+    },
+    return() { hostEventSubscribers.delete(push); return Promise.resolve({ value: undefined, done: true }); },
   };
 }
 
@@ -93,25 +429,46 @@ async function load(params) {
       (typeof def.setup !== "function" && typeof def.effect !== "function")) {
     throw new Error("Plugin must export a default definition with an id and an effect or setup function.");
   }
-  const record = { id: def.id, hooks: [], tools: new Map() };
-  const context = makeContext(record, params.options, params.location);
-  if (typeof def.setup === "function") {
-    await def.setup(context);
-  } else {
-    const out = def.effect(context);
-    if (out && typeof out.then === "function") await out;
-    else throw new Error("Plugin effect form requires the Effect runtime, which this host does not provide yet.");
+  const form = typeof def.effect === "function" ? "effect" : "promise";
+  const record = { id: def.id, hooks: [], tools: new Map(), rpcs: [], scope: { finalizers: [] }, cleanup: null, form };
+  const context = makeContext(record, params.options, params.location, form);
+  try {
+    if (form === "effect") {
+      await runEff(def.effect(context), record.scope);
+    } else {
+      const cleanup = await def.setup(context);
+      if (typeof cleanup === "function") record.cleanup = cleanup;
+    }
+  } catch (e) {
+    await effectModule._closeScope(record.scope);
+    throw e;
   }
+  const previous = plugins.get(def.id);
+  if (previous) await disposeRecord(previous);
   plugins.set(def.id, record);
   return {
     id: def.id,
+    form,
     hooks: record.hooks.map((h) => ({ domain: h.domain, name: h.name, providerID: h.providerID ?? null })),
     tools: [...record.tools.values()].map((t) => ({
       name: t.name,
       description: t.description || "",
       input: t.input && typeof t.input === "object" ? t.input : null,
     })),
+    rpcs: [...new Set(record.rpcs)],
   };
+}
+
+async function disposeRecord(record) {
+  if (record.cleanup) {
+    try { await record.cleanup(); } catch (e) {
+      process.stderr.write("plugin cleanup failed (" + record.id + "): " + errText(e) + "\n");
+    }
+    record.cleanup = null;
+  }
+  await effectModule._closeScope(record.scope);
+  record.hooks.length = 0;
+  record.tools.clear();
 }
 
 async function hook(params) {
@@ -123,7 +480,7 @@ async function hook(params) {
     if (h.providerID !== undefined && h.providerID !== null &&
         h.providerID !== params.providerID) continue;
     try {
-      await h.callback(event);
+      await runEff(h.callback(event), record.scope);
     } catch (e) {
       if (params.domain === "tool" && params.name === "execute.before") throw e;
       process.stderr.write("plugin hook failed (" + record.id + " " +
@@ -138,7 +495,7 @@ async function tool(params) {
   if (!record) throw new Error("Plugin not loaded: " + params.pluginID);
   const t = record.tools.get(params.name);
   if (!t) throw new Error("Tool not found: " + params.name);
-  const result = await t.execute(params.input, params.context || {});
+  const result = await runEff(t.execute(params.input, params.context || {}), record.scope);
   if (typeof result === "string") return { content: result };
   return result ?? {};
 }
@@ -148,7 +505,23 @@ const methods = {
   load,
   hook,
   tool,
-  dispose: async (params) => { plugins.delete(params.pluginID); return { ok: true }; },
+  rpc_call: async (params) => {
+    try {
+      const result = await rpcCall(params.rpcID, params.method, params.input);
+      return { ok: true, result: result ?? null };
+    } catch (failure) {
+      return { ok: false, failure };
+    }
+  },
+  emit_event: async (params) => {
+    for (const push of [...hostEventSubscribers]) push(params.event);
+    return { ok: true };
+  },
+  dispose: async (params) => {
+    const record = plugins.get(params.pluginID);
+    if (record) { plugins.delete(params.pluginID); await disposeRecord(record); }
+    return { ok: true };
+  },
 };
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -156,6 +529,15 @@ rl.on("line", async (line) => {
   if (!line.trim()) return;
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
+  if (msg.reverse_id !== undefined) {
+    const pending = reversePending.get(msg.reverse_id);
+    if (pending) {
+      reversePending.delete(msg.reverse_id);
+      if (msg.error !== undefined) pending.reject(new Error(String(msg.error)));
+      else pending.resolve(msg.result ?? null);
+    }
+    return;
+  }
   try {
     const fn = methods[msg.method];
     if (!fn) throw new Error("Unknown method: " + msg.method);
@@ -167,8 +549,17 @@ rl.on("line", async (line) => {
 });
 |}
 
+(* Reverse RPC: plugin code calling back into the host (storage,
+   list domains, credential activation). The handler receives the
+   method name ("storage.get", "agent.list", ...) and JSON params;
+   an Error reply rejects the plugin-side promise/effect. *)
+type reverse_handler = string -> Json.t -> (Json.t, string) result
+
 type host = {
   runtime : runtime;
+  on_reverse : reverse_handler option;
+  mutable events : Json.t list;
+  mutable stashed : (int * Json.t) list;
   pid : int;
   stdin : Unix.file_descr;
   stdout : Unix.file_descr;
@@ -182,7 +573,7 @@ type host = {
 let max_frame = 16 * 1024 * 1024
 let stderr_tail_limit = 1000
 
-let spawn ?runtime ?(timeout_ms = 30_000) () =
+let spawn ?runtime ?on_reverse ?(timeout_ms = 30_000) () =
   ignore timeout_ms;
   let chosen =
     match runtime with
@@ -221,6 +612,9 @@ let spawn ?runtime ?(timeout_ms = 30_000) () =
           Ok
             {
               runtime = kind;
+              on_reverse;
+              events = [];
+              stashed = [];
               pid;
               stdin = stdin_write;
               stdout = stdout_read;
@@ -331,23 +725,87 @@ let request ?(timeout_ms = 30_000) host method_name params =
     | exception Unix.Unix_error (error, _, _) ->
         Error (Unix.error_message error)
     | () -> (
+        let reply_of message =
+          match Json.find "error" message with
+          | Some (Json.String text) -> Error text
+          | _ ->
+              Ok
+                (match Json.find "result" message with
+                 | Some result -> result
+                 | None -> Json.Null)
+        in
+        (* While awaiting our reply, service reverse RPC calls from
+           plugin code and queue unsolicited rpc events; replies to
+           nested requests (a reverse handler calling back in) are
+           stashed for their own await. *)
+        let service_reverse message =
+          match
+            ( Json.find "reverse_id" message,
+              Json.find "method" message )
+          with
+          | Some reverse_id, Some (Json.String method_name) ->
+              let params =
+                match Json.find "params" message with
+                | Some params -> params
+                | None -> Json.Object []
+              in
+              let outcome =
+                match host.on_reverse with
+                | Some handler -> (
+                    match handler method_name params with
+                    | Ok result ->
+                        Json.Object
+                          [ ("reverse_id", reverse_id); ("result", result) ]
+                    | Error text ->
+                        Json.Object
+                          [
+                            ("reverse_id", reverse_id);
+                            ("error", Json.String text);
+                          ])
+                | None ->
+                    Json.Object
+                      [
+                        ("reverse_id", reverse_id);
+                        ( "error",
+                          Json.String
+                            ("Reverse RPC is not available: " ^ method_name)
+                        );
+                      ]
+              in
+              (try write_all host.stdin (Json.to_string outcome ^ "\n")
+               with Unix.Unix_error _ -> ());
+              true
+          | _ -> false
+        in
         let rec await_reply () =
-          match read_line host ~timeout_ms with
-          | Error _ as error -> error
-          | Ok line -> (
-              match Json.parse line with
-              | Error _ -> await_reply ()
-              | Ok reply -> (
-                  match Json.find "id" reply with
-                  | Some value when Json.as_int value = Some id -> (
-                      match Json.find "error" reply with
-                      | Some (Json.String message) -> Error message
-                      | _ ->
-                          Ok
-                            (match Json.find "result" reply with
-                             | Some result -> result
-                             | None -> Json.Null))
-                  | _ -> await_reply ()))
+          match List.assoc_opt id host.stashed with
+          | Some message ->
+              host.stashed <- List.remove_assoc id host.stashed;
+              reply_of message
+          | None -> (
+              match read_line host ~timeout_ms with
+              | Error _ as error -> error
+              | Ok line -> (
+                  match Json.parse line with
+                  | Error _ -> await_reply ()
+                  | Ok message ->
+                      if service_reverse message then await_reply ()
+                      else if Json.find "event" message <> None then begin
+                        host.events <- host.events @ [ message ];
+                        await_reply ()
+                      end
+                      else (
+                        match Json.find "id" message with
+                        | Some value when Json.as_int value = Some id ->
+                            reply_of message
+                        | Some value -> (
+                            match Json.as_int value with
+                            | Some other ->
+                                host.stashed <-
+                                  (other, message) :: host.stashed;
+                                await_reply ()
+                            | None -> await_reply ())
+                        | None -> await_reply ())))
         in
         await_reply ())
 
@@ -363,10 +821,14 @@ type tool_info = {
   input : Json.t option;
 }
 
+type form = Effect_form | Promise_form
+
 type loaded = {
   id : string;
+  form : form;
   hooks : hook_registration list;
   tools : tool_info list;
+  rpcs : string list;
 }
 
 let string_field name json =
@@ -433,7 +895,20 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
                     items
               | _ -> []
             in
-            Ok { id; hooks; tools })
+            let form =
+              match string_field "form" result with
+              | Some "effect" -> Effect_form
+              | _ -> Promise_form
+            in
+            let rpcs =
+              match Json.find "rpcs" result with
+              | Some (Json.Array items) ->
+                  List.filter_map
+                    (function Json.String id -> Some id | _ -> None)
+                    items
+              | _ -> []
+            in
+            Ok { id; form; hooks; tools; rpcs })
 
 (* Trigger one plugin's callbacks for a hook point over the shared
    mutable event; the mutated event comes back. Only tool
@@ -478,6 +953,62 @@ let dispose ?timeout_ms host ~plugin_id =
 
 let ping ?timeout_ms host =
   match request ?timeout_ms host "ping" (Json.Object []) with
+  | Ok _ -> Ok ()
+  | Error _ as error -> error
+
+(* RPC failure shape from core/src/rpc.ts: {type, message, data?}
+   with rpc.unavailable / rpc.method_not_found / rpc.internal for
+   system errors and the declared type for handler errors. *)
+type rpc_failure = { type_ : string; message : string; data : Json.t option }
+
+let rpc_call ?timeout_ms host ~rpc_id ~method_name ~input :
+    (Json.t, rpc_failure) result =
+  let params =
+    Json.Object
+      [
+        ("rpcID", Json.String rpc_id);
+        ("method", Json.String method_name);
+        ("input", input);
+      ]
+  in
+  match request ?timeout_ms host "rpc_call" params with
+  | Error message ->
+      Error { type_ = "rpc.internal"; message; data = None }
+  | Ok result -> (
+      match Json.find "ok" result with
+      | Some (Json.Bool true) ->
+          Ok
+            (match Json.find "result" result with
+             | Some value -> value
+             | None -> Json.Null)
+      | _ ->
+          let failure =
+            match Json.find "failure" result with
+            | Some failure -> failure
+            | None -> Json.Object []
+          in
+          Error
+            {
+              type_ =
+                Option.value (string_field "type" failure)
+                  ~default:"rpc.internal";
+              message =
+                Option.value (string_field "message" failure)
+                  ~default:"RPC call failed";
+              data = Json.find "data" failure;
+            })
+
+(* Unsolicited rpc events emitted by plugins, oldest first. *)
+let drain_events host =
+  let events = host.events in
+  host.events <- [];
+  events
+
+let emit_event ?timeout_ms host event =
+  match
+    request ?timeout_ms host "emit_event"
+      (Json.Object [ ("event", event) ])
+  with
   | Ok _ -> Ok ()
   | Error _ as error -> error
 
