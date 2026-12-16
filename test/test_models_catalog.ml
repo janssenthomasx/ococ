@@ -239,6 +239,10 @@ let () =
   in
   assert (restored_fast.name = "Fast" && restored_fast.limit_output = 1024);
   assert (Models_catalog.cache_key Models_catalog.default_source = "models-dev:v8:catalog");
+  (* Hash.fast = SHA-1 hex of the source (util/hash.ts) *)
+  assert (
+    Models_catalog.cache_key "https://example.com"
+    = "models-dev:v8:catalog:327c3fda87ce286848a574982ddd0b7c7487f816");
   assert (
     Models_catalog.catalog_path
     = "/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription,speech&include=openai-codex,openai-chatgpt");

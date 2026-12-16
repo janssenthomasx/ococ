@@ -140,6 +140,14 @@ let () =
    | Ok catalog -> check ("populate provider: " ^ String.concat "," (provider_ids catalog)) (provider_ids catalog = [ "anthropic" ])
    | Error e -> failwith ("populate: " ^ e.Catalog_fetch.message));
   check "one request" (request_count log = 1);
+  check "accept sent"
+    (let log = read_log log in
+     let needle = "Accept: */*" in
+     let rec find i =
+       i + String.length needle <= String.length log
+       && (String.sub log i (String.length needle) = needle || find (i + 1))
+     in
+     find 0);
   check "user agent sent"
     (let log = read_log log in
      let rec find i =

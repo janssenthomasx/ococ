@@ -108,10 +108,10 @@ let catalog_path =
 let cache_ttl_ms = 5 * 60 * 1000
 
 (* models-dev.ts cacheKey: the default source has a fixed key; other
-   sources append Hash.fast(source), which is not reproduced here. *)
+   sources append Hash.fast(source) (SHA-1 hex, util/hash.ts). *)
 let cache_key source =
   if source = default_source then "models-dev:v8:catalog"
-  else "models-dev:v8:catalog:" ^ Digest.to_hex (Digest.string source)
+  else "models-dev:v8:catalog:" ^ Service.sha1_hex source
 
 let cache_meta_key source = cache_key source ^ ":meta"
 

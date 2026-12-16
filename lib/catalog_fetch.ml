@@ -465,9 +465,12 @@ let curl_once t ~url ~etag =
       "-i";
       "-L";
       "--max-redirs";
-      "5";
+      "20";
+      "--compressed";
       "--max-time";
       string_of_int t.options.timeout_seconds;
+      "-H";
+      "Accept: */*";
       "-H";
       "User-Agent: " ^ t.options.user_agent;
     ]
