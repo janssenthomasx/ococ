@@ -369,67 +369,10 @@ let local_path ~directory ~home value =
 (* Repository.cachePath: <repos>/<host>/<owner>/<repo>[@branch];
    non-remote repositories are dropped from the list. *)
 let repository_cache_path ~repos repository branch =
-  let strip_suffix suffix text =
-    let ls = String.length suffix and lt = String.length text in
-    if lt > ls && String.sub text (lt - ls) ls = suffix then
-      String.sub text 0 (lt - ls)
-    else text
-  in
-  let path =
-    let text = strip_suffix ".git" repository in
-    match String.index_opt text ':' with
-    | Some i
-      when not (String.contains (String.sub text 0 i) '/')
-           && not
-                (i + 2 < String.length text
-                && String.sub text (i + 1) 2 = "//") ->
-        (* scp-like git@host:owner/repo *)
-        let host_part = String.sub text 0 i in
-        let host =
-          match String.rindex_opt host_part '@' with
-          | Some at ->
-              String.sub host_part (at + 1)
-                (String.length host_part - at - 1)
-          | None -> host_part
-        in
-        host ^ "/"
-        ^ String.sub text (i + 1) (String.length text - i - 1)
-    | _ -> (
-        match String.index_opt text '/' with
-        | _ -> (
-            let scheme_end =
-              let rec find i =
-                if i + 2 < String.length text
-                   && String.sub text i 3 = "://"
-                then Some (i + 3)
-                else if i < String.length text then find (i + 1)
-                else None
-              in
-              find 0
-            in
-            match scheme_end with
-            | Some start ->
-                let rest =
-                  String.sub text start (String.length text - start)
-                in
-                let rest =
-                  match String.rindex_opt rest '@' with
-                  | Some at
-                    when not
-                           (String.contains
-                              (String.sub rest 0 at) '/') ->
-                      String.sub rest (at + 1)
-                        (String.length rest - at - 1)
-                  | _ -> rest
-                in
-                rest
-            | None -> text))
-  in
-  if not (String.contains path '/') then None
-  else
-    Some
-      (Filename.concat repos path
-      ^ match branch with Some branch -> "@" ^ branch | None -> "")
+  match Repository.parse repository with
+  | Some reference when Repository.is_remote reference ->
+      Some (Repository.cache_path repos reference ?branch ())
+  | _ -> None
 
 let references ~directory ~home ~repos entries =
   List.concat_map

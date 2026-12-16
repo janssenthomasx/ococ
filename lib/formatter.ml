@@ -101,7 +101,7 @@ let find_up ~start ~stop target =
   in
   go start []
 
-let is_executable path =
+let _is_executable path =
   try
     let stat = Unix.stat path in
     stat.Unix.st_kind <> Unix.S_DIR
@@ -113,22 +113,15 @@ let is_executable path =
   with Unix.Unix_error _ -> false
 
 (* core/src/util/which.ts: PATH with the global bin directory
-   appended. *)
+   appended (lib/which_util.ml). *)
 let which ~getenv ~bin command =
-  if String.contains command '/' then
-    if is_executable command then Some command else None
-  else
-    let base = Option.value (getenv "PATH") ~default:"" in
-    let search =
-      if base <> "" && bin <> "" then base ^ ":" ^ bin
-      else if base <> "" then base
-      else bin
-    in
-    String.split_on_char ':' search
-    |> List.find_map (fun directory ->
-           let directory = if directory = "" then "." else directory in
-           let candidate = join directory command in
-           if is_executable candidate then Some candidate else None)
+  let env =
+    [ ("PATH", Option.value (getenv "PATH") ~default:"") ]
+    @ (match getenv "Path" with
+      | Some path -> [ ("Path", path) ]
+      | None -> [])
+  in
+  Which_util.which ~env ~bin command
 
 let environment_array ~getenv overrides =
   let base =
