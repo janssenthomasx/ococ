@@ -24,6 +24,10 @@ type route =
   | Openai_responses
   | Gemini
   | Bedrock_converse
+  | Bedrock_mantle_responses
+  | Bedrock_mantle_chat
+  | Bedrock_mantle_messages
+  | Alibaba_responses
   | Vertex_gemini
   | Vertex_messages
   | Vertex_responses
@@ -32,6 +36,10 @@ let route_to_string = function
   | Openai_responses -> Provider_responses.adapter
   | Gemini -> Provider_gemini.adapter
   | Bedrock_converse -> Provider_bedrock.adapter
+  | Bedrock_mantle_responses -> "amazon-bedrock-mantle/responses"
+  | Bedrock_mantle_chat -> "amazon-bedrock-mantle/chat"
+  | Bedrock_mantle_messages -> "amazon-bedrock-mantle/messages"
+  | Alibaba_responses -> Provider_alibaba.responses_adapter
   | Vertex_gemini -> "google-vertex/gemini"
   | Vertex_messages -> "google-vertex/messages"
   | Vertex_responses -> "google-vertex/responses"
@@ -84,13 +92,41 @@ let route_of_package package =
   let vertex_responses =
     [ "@opencode/ai/providers/google-vertex/responses" ]
   in
-  if List.mem package responses then Some Openai_responses
+  if package = "@opencode/ai/providers/alibaba/responses" then
+    Some Alibaba_responses
+  else if
+    package = "@opencode/ai/providers/amazon-bedrock/mantle"
+    || package = "@opencode/ai/providers/amazon-bedrock/mantle/responses"
+  then Some Bedrock_mantle_responses
+  else if package = "@opencode/ai/providers/amazon-bedrock/mantle/chat" then
+    Some Bedrock_mantle_chat
+  else if package = "@opencode/ai/providers/amazon-bedrock/mantle/messages"
+  then Some Bedrock_mantle_messages
+  else if List.mem package responses then Some Openai_responses
   else if List.mem package gemini then Some Gemini
   else if List.mem package bedrock then Some Bedrock_converse
   else if List.mem package vertex_gemini then Some Vertex_gemini
   else if List.mem package vertex_messages then Some Vertex_messages
   else if List.mem package vertex_responses then Some Vertex_responses
   else None
+
+(* Legacy/AI-SDK Mantle packages resolve by model id
+   (aisdk-native.ts): anthropic. -> Messages, gpt-oss -> Chat,
+   otherwise Responses. *)
+let route_of_package_model package model_id =
+  let package = RP.normalize_package package in
+  if
+    package = "@opencode/ai/providers/amazon-bedrock-mantle"
+    || package = "aisdk:@ai-sdk/amazon-bedrock/mantle"
+    || package = "@ai-sdk/amazon-bedrock/mantle"
+  then
+    Some
+      (if Provider_openai.contains_ci model_id "anthropic." then
+         Bedrock_mantle_messages
+       else if Provider_openai.contains_ci model_id "gpt-oss" then
+         Bedrock_mantle_chat
+       else Bedrock_mantle_responses)
+  else route_of_package package
 
 (* ---------- errors ---------- *)
 
@@ -324,7 +360,8 @@ let select_model config (request : Session_runner.request) =
         | None -> error
         | Some (snapshot, model) -> (
             match RP.package_of snapshot model with
-            | Some package when route_of_package package <> None ->
+            | Some package
+              when route_of_package_model package model.model_id <> None ->
                 let settings =
                   RP.merge_json_options
                     [ snapshot.provider.settings; model.settings ]
@@ -376,7 +413,7 @@ let resolve config (request : Session_runner.request) =
                    (Printf.sprintf "Unsupported package for %s/%s: %s"
                       model.provider_id model.id "unknown"))
           | Some package -> (
-              match route_of_package package with
+              match route_of_package_model package model.model_id with
               | None ->
                   Error
                     (RP.no_route
@@ -535,7 +572,8 @@ let resolve config (request : Session_runner.request) =
                              ~url:
                                (join_path base_url
                                   (Provider_gemini.path model.model_id)))
-                   | Bedrock_converse -> (
+                   | ( Bedrock_converse | Bedrock_mantle_responses
+                     | Bedrock_mantle_chat | Bedrock_mantle_messages ) -> (
                        let env = env_assoc config bedrock_env_names in
                        let stored_key =
                          match
@@ -566,8 +604,12 @@ let resolve config (request : Session_runner.request) =
                        in
                        let credentials = bedrock_credentials config settings in
                        match
-                         Provider_bedrock.resolve_auth ?api_key ?credentials
-                           ?profile
+                         Provider_bedrock.resolve_auth
+                           ~name:
+                             (if route = Bedrock_converse then
+                                "Amazon Bedrock"
+                              else "Amazon Bedrock Mantle")
+                           ?api_key ?credentials ?profile
                            ?region:(setting_string settings [ "region" ])
                            ?mode ~env ()
                        with
@@ -601,7 +643,16 @@ let resolve config (request : Session_runner.request) =
                            in
                            let base =
                              Option.value configured_base
-                               ~default:(Provider_bedrock.base_url region)
+                               ~default:
+                                 (match route with
+                                  | Bedrock_converse ->
+                                      Provider_bedrock.base_url region
+                                  | Bedrock_mantle_messages ->
+                                      Provider_bedrock.mantle_base_url region
+                                        "/anthropic/v1"
+                                  | _ ->
+                                      Provider_bedrock.mantle_base_url region
+                                        "/v1")
                            in
                            match substitute base with
                            | Error _ as error -> error
@@ -609,13 +660,45 @@ let resolve config (request : Session_runner.request) =
                                finish ~base_url
                                  ~url:
                                    (join_path base_url
-                                      (Provider_bedrock.path model.model_id))
+                                      (match route with
+                                       | Bedrock_converse ->
+                                           Provider_bedrock.path
+                                             model.model_id
+                                       | Bedrock_mantle_chat ->
+                                           Provider_openai.path
+                                       | Bedrock_mantle_messages ->
+                                           Provider_anthropic.path
+                                       | _ -> Provider_responses.path))
                                  ~auth:Provider_transport.No_auth
                                  ~auth_source:
                                    (if stored_key <> None then
                                       RP.Configured_settings
                                     else RP.Keyless)
                                  ~credential_id:None ~bedrock_auth:plan ()))
+                   | Alibaba_responses -> (
+                       match
+                         Provider_alibaba.resolve_placement
+                           ?region:(setting_string settings [ "region" ])
+                           ?workspace_id:
+                             (setting_string settings [ "workspaceID" ])
+                           ?base_url:configured_base ()
+                       with
+                       | Error error -> Error (error_of_provider error)
+                       | Ok placement -> (
+                           let base = placement.responses_base_url in
+                           match substitute base with
+                           | Error _ as error -> error
+                           | Ok base_url ->
+                               with_secret
+                                 ~env_names:Provider_alibaba.env_keys
+                                 ~make_auth:(function
+                                   | Some (secret, _) ->
+                                       Provider_transport.openai_auth secret
+                                   | None -> Provider_transport.No_auth)
+                                 ~base_url
+                                 ~url:
+                                   (join_path base_url
+                                      Provider_responses.path)))
                    | Vertex_gemini | Vertex_messages | Vertex_responses -> (
                        let env =
                          env_assoc config
@@ -766,12 +849,12 @@ let tool_names (request : Session_runner.request) =
       | _ -> [])
     (Compaction.window_history request.history)
 
-let gemini_messages (request : Session_runner.request) =
+let gemini_messages ?paths (request : Session_runner.request) =
   let names = tool_names request in
   List.concat_map
     (function
       | Message.User _ as message -> (
-          match RP.user_parts message with
+          match RP.user_parts ?paths message with
           | Some parts -> [ Provider_gemini.User_content parts ]
           | None ->
               let text = RP.user_text message in
@@ -823,11 +906,11 @@ let gemini_messages (request : Session_runner.request) =
           [])
     (Compaction.window_history request.history)
 
-let bedrock_messages (request : Session_runner.request) =
+let bedrock_messages ?paths (request : Session_runner.request) =
   List.concat_map
     (function
       | Message.User _ as message -> (
-          match RP.user_parts message with
+          match RP.user_parts ?paths message with
           | Some parts -> [ Provider_bedrock.User_content parts ]
           | None ->
               let text = RP.user_text message in
@@ -889,6 +972,45 @@ let effort_of resolved settings overlay =
           Some variant.id
       | _ -> None)
 
+(* Hosted tool declarations from settings/body: a hostedTools array,
+   or tools entries whose type is not function. *)
+let hosted_declarations settings overlay =
+  let from json =
+    match RP.json_field "hostedTools" json with
+    | Some (Json.Array items) -> List.map RP.message_json_of_json items
+    | _ -> (
+        match RP.json_field "tools" json with
+        | Some (Json.Array items) ->
+            items
+            |> List.filter (fun item ->
+                   RP.json_string_field "type" (Some item) <> Some "function")
+            |> List.map RP.message_json_of_json
+        | _ -> [])
+  in
+  match from overlay with [] -> from settings | hosted -> hosted
+
+let strip_hosted_overlay overlay =
+  match overlay with
+  | Some (Json.Object fields) ->
+      Some
+        (Json.Object
+           (fields
+           |> List.filter (fun (name, _) -> name <> "hostedTools")
+           |> List.map (fun (name, value) ->
+                  if name = "tools" then
+                    match value with
+                    | Json.Array items ->
+                        ( name,
+                          Json.Array
+                            (List.filter
+                               (fun item ->
+                                 RP.json_string_field "type" (Some item)
+                                 = Some "function")
+                               items) )
+                    | _ -> (name, value)
+                  else (name, value))))
+  | other -> other
+
 let body_of config (request : Session_runner.request) resolved =
   let settings = resolved.settings in
   let overlay = resolved.body_overlay in
@@ -914,9 +1036,22 @@ let body_of config (request : Session_runner.request) resolved =
     if resolved.model.capabilities.tools then config.RP.tools else []
   in
   let top_p = RP.generation_float [ "topP"; "top_p" ] settings overlay in
+  let paths = config.RP.attachment_paths request.history in
+  let hosted_tools = hosted_declarations settings overlay in
+  let hosted_items = RP.hosted_items request in
+  let hosted_ids =
+    List.filter_map
+      (function
+        | Message.Object fields -> (
+            match List.assoc_opt "id" fields with
+            | Some (Message.String id) -> Some id
+            | _ -> None)
+        | _ -> None)
+      hosted_items
+  in
   let body =
     match resolved.route with
-    | Openai_responses | Vertex_responses ->
+    | Openai_responses | Vertex_responses | Bedrock_mantle_responses ->
         let options =
           {
             Provider_responses.default_options with
@@ -971,7 +1106,7 @@ let body_of config (request : Session_runner.request) resolved =
             (Provider_responses.default_request
                ~provider:resolved.model.provider_id
                ~model:resolved.model.model_id
-               (RP.openai_messages request))
+               (RP.openai_messages ?paths ~exclude_result_ids:hosted_ids request))
             with
             Provider_responses.tools;
             max_output_tokens = max_tokens;
@@ -986,6 +1121,8 @@ let body_of config (request : Session_runner.request) resolved =
                 [ "frequencyPenalty"; "frequency_penalty" ]
                 settings overlay;
             prompt_cache_key = Some (RP.prompt_cache_key request.session_id);
+            hosted_tools;
+            hosted_items;
             options;
           }
     | Gemini | Vertex_gemini ->
@@ -1017,7 +1154,7 @@ let body_of config (request : Session_runner.request) resolved =
           {
             (Provider_gemini.default_request
                ~provider:resolved.model.provider_id
-               ~model:resolved.model.model_id (gemini_messages request))
+               ~model:resolved.model.model_id (gemini_messages ?paths request))
             with
             Provider_gemini.system =
               List.filter (fun text -> text <> "") request.system;
@@ -1055,7 +1192,7 @@ let body_of config (request : Session_runner.request) resolved =
         Provider_bedrock.body
           {
             (Provider_bedrock.default_request ~model:resolved.model.model_id
-               (bedrock_messages request))
+               (bedrock_messages ?paths request))
             with
             Provider_bedrock.system = RP.anthropic_system request;
             cache = RP.cache_policy_of_settings settings;
@@ -1075,12 +1212,97 @@ let body_of config (request : Session_runner.request) resolved =
                   RP.generation_string [ "serviceTier" ] settings overlay;
               };
           }
+    | Bedrock_mantle_chat ->
+        Provider_openai.body
+          {
+            (Provider_openai.default_request
+               ~provider:resolved.model.provider_id
+               ~model:resolved.model.model_id
+               (RP.openai_messages ?paths request))
+            with
+            Provider_openai.base_url = resolved.base_url;
+            tools;
+            max_tokens;
+            temperature;
+            top_p;
+            seed = RP.generation_int [ "seed" ] settings overlay;
+            stop = RP.generation_stop settings overlay;
+            reasoning_effort = effort_of resolved settings overlay;
+          }
+    | Bedrock_mantle_messages ->
+        Provider_anthropic.body
+          {
+            (Provider_anthropic.default_request
+               ~model:resolved.model.model_id
+               (RP.anthropic_messages ?paths request))
+            with
+            Provider_anthropic.system = RP.anthropic_system request;
+            cache = RP.cache_policy_of_settings settings;
+            cache_explicit = RP.cache_explicit_of_settings settings;
+            tools;
+            max_tokens;
+            temperature;
+            top_p;
+            top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
+            stop_sequences = RP.generation_stop settings overlay;
+            output_effort = effort_of resolved settings overlay;
+          }
+    | Alibaba_responses ->
+        let hosted =
+          hosted_tools
+          |> List.filter_map (fun tool ->
+                 match Provider_openai.string_field "type" tool with
+                 | Some "web_search" -> Some Provider_alibaba.Web_search
+                 | Some "web_extractor" ->
+                     Some Provider_alibaba.Web_extractor
+                 | Some "code_interpreter" ->
+                     Some Provider_alibaba.Code_interpreter
+                 | _ -> None)
+        in
+        let base =
+          {
+            (Provider_responses.default_request
+               ~provider:resolved.model.provider_id
+               ~model:resolved.model.model_id
+               (RP.openai_messages ?paths ~exclude_result_ids:hosted_ids
+                  request))
+            with
+            Provider_responses.tools;
+            max_output_tokens = max_tokens;
+            temperature;
+            top_p;
+            hosted_items;
+            options =
+              {
+                Provider_responses.default_options with
+                store = Some false;
+                include_ = Some [ "reasoning.encrypted_content" ];
+                reasoning_effort = effort_of resolved settings overlay;
+              };
+          }
+        in
+        (match
+           Provider_alibaba.responses_body
+             {
+               Provider_alibaba.base;
+               hosted_tools = hosted;
+               hosted_items = [];
+               native =
+                 RP.native_json settings overlay
+                   [
+                     "reasoningEffort"; "enableThinking"; "store";
+                     "previousResponseId"; "conversation";
+                   ];
+             }
+         with
+         | Ok body -> body
+         | Error error -> failwith error.message)
     | Vertex_messages ->
         Vertex.messages_body
           {
             (Provider_anthropic.default_request
                ~model:resolved.model.model_id
-               (RP.anthropic_messages request))
+               (RP.anthropic_messages ?paths request))
             with
             Provider_anthropic.system = RP.anthropic_system request;
             cache = RP.cache_policy_of_settings settings;
@@ -1093,9 +1315,10 @@ let body_of config (request : Session_runner.request) resolved =
             stop_sequences = RP.generation_stop settings overlay;
           }
   in
-  let body = RP.apply_body_overlay body overlay in
+  let body = RP.apply_body_overlay body (strip_hosted_overlay overlay) in
   match resolved.route with
-  | Openai_responses | Vertex_responses ->
+  | Openai_responses | Vertex_responses | Bedrock_mantle_responses
+  | Bedrock_mantle_chat | Bedrock_mantle_messages | Alibaba_responses ->
       RP.force_stream_and_model body resolved.model.model_id
   | Gemini | Vertex_gemini -> remove_fields [ "model"; "stream" ] body
   | Bedrock_converse ->
@@ -1122,10 +1345,12 @@ let prepare_extended config (request : Session_runner.request) resolved =
       ~api:
         (Some
            (match resolved.route with
-            | Openai_responses | Vertex_responses -> "responses"
+            | Openai_responses | Vertex_responses
+            | Bedrock_mantle_responses | Alibaba_responses -> "responses"
             | Gemini | Vertex_gemini -> "generate-content"
             | Bedrock_converse -> "converse"
-            | Vertex_messages -> "messages"))
+            | Bedrock_mantle_chat -> "chat-completions"
+            | Vertex_messages | Bedrock_mantle_messages -> "messages"))
       request.history
   in
   let history, _sent =
@@ -1141,7 +1366,8 @@ let prepare_extended config (request : Session_runner.request) resolved =
     RP.merge_header_options
       [
         (match resolved.route with
-         | Vertex_messages -> Some Provider_anthropic.headers
+         | Vertex_messages | Bedrock_mantle_messages ->
+             Some Provider_anthropic.headers
          | _ -> None);
         Some resolved.headers;
         Some (RP.session_headers config request);
@@ -1149,14 +1375,27 @@ let prepare_extended config (request : Session_runner.request) resolved =
   in
   let headers, auth =
     match (resolved.route, resolved.bedrock_auth, resolved.vertex_auth) with
-    | Bedrock_converse, Some (Provider_bedrock.Bearer_auth token), _ ->
+    | ( ( Bedrock_converse | Bedrock_mantle_responses | Bedrock_mantle_chat
+        | Bedrock_mantle_messages ),
+        Some (Provider_bedrock.Bearer_auth token),
+        _ ) ->
         (headers, Provider_transport.openai_auth token)
-    | Bedrock_converse, Some (Provider_bedrock.Sigv4_auth credentials), _ ->
-        ( Provider_bedrock.sign_request ~url:resolved.url
+    | ( ( Bedrock_converse | Bedrock_mantle_responses | Bedrock_mantle_chat
+        | Bedrock_mantle_messages ),
+        Some (Provider_bedrock.Sigv4_auth credentials),
+        _ ) ->
+        ( Provider_bedrock.sign_request
+            ~service:
+              (if resolved.route = Bedrock_converse then "bedrock"
+               else "bedrock-mantle")
+            ~url:resolved.url
             ~headers:(("content-type", "application/json") :: headers)
             ~body ~credentials ~datetime:(datetime_now ()) (),
           Provider_transport.No_auth )
-    | Bedrock_converse, Some (Provider_bedrock.Default_chain _), _ ->
+    | ( ( Bedrock_converse | Bedrock_mantle_responses | Bedrock_mantle_chat
+        | Bedrock_mantle_messages ),
+        Some (Provider_bedrock.Default_chain _),
+        _ ) ->
         (headers, Provider_transport.No_auth)
     | (Vertex_gemini | Vertex_messages | Vertex_responses), _, Some plan ->
         ( RP.merge_header_options
@@ -1168,7 +1407,10 @@ let prepare_extended config (request : Session_runner.request) resolved =
      would invalidate it, so that route sends uncompressed. *)
   let encoding =
     match (resolved.route, resolved.bedrock_auth) with
-    | Bedrock_converse, Some (Provider_bedrock.Sigv4_auth _) -> None
+    | ( ( Bedrock_converse | Bedrock_mantle_responses | Bedrock_mantle_chat
+        | Bedrock_mantle_messages ),
+        Some (Provider_bedrock.Sigv4_auth _) ) ->
+        None
     | _ ->
         RP.encoding_of config resolved.settings
           ~provider_id:resolved.model.provider_id
@@ -1185,7 +1427,8 @@ let prepare_inner config (request : Session_runner.request) =
     match select_model config request with
     | Ok (snapshot, model, _) -> (
         match RP.package_of snapshot model with
-        | Some package -> route_of_package package <> None
+        | Some package ->
+            route_of_package_model package model.model_id <> None
         | None -> false)
     | Error _ -> false
   in
@@ -1293,26 +1536,114 @@ let stream_responses ?(metadata_key = "openresponses") ?include_raw
           })
     ~on_event
 
-let stream_gemini ?(metadata_key = "google") ?route ?include_raw
-    transport_request ~on_event =
+(* Gemini continuation (protocols/gemini.ts transport): a chunk may
+   carry candidates[0].continuationToken; reaching the output cap
+   finishes CONTINUATION and the transport resends the original body
+   with the latest token. A dropped connection resumes the same way;
+   a timeout does not. *)
+let gemini_checkpoint payload =
+  match Stream.Json.parse_opt payload with
+  | Some json -> (
+      match Provider_openai.field "candidates" json with
+      | Some (Message.Array (candidate :: _)) ->
+          let finish =
+            match Provider_openai.string_field "finishReason" candidate with
+            | Some "FINISH_REASON_UNSPECIFIED" | None -> None
+            | Some reason -> Some reason
+          in
+          ( Provider_openai.string_field "continuationToken" candidate,
+            finish )
+      | _ -> (None, None))
+  | None -> (None, None)
+
+let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
+    ?include_raw transport_request ~on_event =
   let parser =
     Provider_gemini.create_parser ~metadata_key ?route ?include_raw ()
   in
-  stream_sse_parser transport_request
-    ~step:(Provider_gemini.step parser)
-    ~finish:(fun () ->
-      let events = Provider_gemini.finish_events parser in
-      if events = [] && not parser.finished then
-        Error
-          {
-            Provider_openai.message =
-              "The stream ended without a finish event.";
-            problem = "incomplete-stream";
-            status = None;
-            code = None;
-          }
-      else Ok events)
-    ~on_event
+  let token = ref None in
+  let finish_reason = ref None in
+  let with_token token =
+    let body =
+      match Json.parse transport_request.Provider_transport.body with
+      | Ok (Json.Object fields) ->
+          Json.to_string
+            (Json.Object
+               (("continuationToken", Json.String token)
+               :: List.remove_assoc "continuationToken" fields))
+      | _ -> transport_request.body
+    in
+    { transport_request with Provider_transport.body }
+  in
+  let rec attempt request =
+    let failure = ref None in
+    let result =
+      send_sse request ~on_payload:(fun payload ->
+          if !failure = None then begin
+            let candidate_token, candidate_finish =
+              gemini_checkpoint payload
+            in
+            (match candidate_token with
+             | Some _ -> token := candidate_token
+             | None ->
+                 if candidate_finish <> None then token := None);
+            (match candidate_finish with
+             | Some _ -> finish_reason := candidate_finish
+             | None -> ());
+            match Provider_gemini.step parser payload with
+            | Ok events -> List.iter on_event events
+            | Error e -> failure := Some e
+          end)
+    in
+    match !failure with
+    | Some e -> Error (error_of_provider e)
+    | None -> (
+        let resumable =
+          !token <> None
+          && (!finish_reason = None || !finish_reason = Some "CONTINUATION")
+        in
+        match result with
+        | Error error ->
+            if resumable && error.Provider_transport.problem = "network" then
+              begin
+                ignore (Provider_gemini.next_request parser);
+                finish_reason := None;
+                attempt (with_token (Option.get !token))
+              end
+            else Error (RP.error_of_transport error)
+        | Ok _ ->
+            if resumable then begin
+              ignore (Provider_gemini.next_request parser);
+              finish_reason := None;
+              attempt (with_token (Option.get !token))
+            end
+            else if !finish_reason = Some "CONTINUATION" then
+              Error
+                (error_of_provider
+                   {
+                     Provider_openai.message =
+                       "Gemini continued the response without a token";
+                     problem = "invalid-output";
+                     status = None;
+                     code = None;
+                   })
+            else
+              let events = Provider_gemini.finish_events parser in
+              if events = [] && not parser.finished then
+                Error (incomplete_stream ())
+              else begin
+                List.iter on_event events;
+                Ok ()
+              end)
+  in
+  attempt transport_request
+
+let stream_gemini ?metadata_key ?route ?include_raw transport_request
+    ~on_event =
+  stream_gemini_with
+    ~send_sse:(fun request ~on_payload ->
+      Provider_transport.send_sse request ~on_payload)
+    ?metadata_key ?route ?include_raw transport_request ~on_event
 
 let stream_bedrock ?include_raw transport_request ~on_event =
   let parser = Provider_bedrock.create_parser ?include_raw () in
@@ -1408,6 +1739,44 @@ let stream ?on_event ?(include_raw = false) config request =
             stream_bedrock ~include_raw transport_request ~on_event:emit
         | Vertex_messages ->
             stream_vertex_messages ~include_raw transport_request
+              ~on_event:emit
+        | Bedrock_mantle_responses ->
+            stream_responses
+              ~metadata_key:Provider_bedrock.mantle_metadata_key ~include_raw
+              transport_request ~on_event:emit
+        | Bedrock_mantle_chat -> (
+            match
+              Provider_transport.stream_openai
+                ~metadata_key:Provider_bedrock.mantle_metadata_key
+                ~include_raw transport_request ~on_event:emit
+            with
+            | Ok _ -> Ok ()
+            | Error error -> Error (RP.error_of_transport error))
+        | Bedrock_mantle_messages -> (
+            match
+              Provider_transport.stream_anthropic
+                ~metadata_key:Provider_bedrock.mantle_metadata_key
+                ~include_raw transport_request ~on_event:emit
+            with
+            | Ok _ -> Ok ()
+            | Error error -> Error (RP.error_of_transport error))
+        | Alibaba_responses ->
+            let parser =
+              Provider_alibaba.create_responses_parser ~include_raw ()
+            in
+            stream_sse_parser transport_request
+              ~step:(Provider_alibaba.responses_step parser)
+              ~finish:(fun () ->
+                if parser.Provider_alibaba.inner.finished then Ok []
+                else
+                  Error
+                    {
+                      Provider_openai.message =
+                        "The stream ended without a finish event.";
+                      problem = "incomplete-stream";
+                      status = None;
+                      code = None;
+                    })
               ~on_event:emit
       in
       (match result with

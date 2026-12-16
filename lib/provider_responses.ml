@@ -74,6 +74,11 @@ type request = {
   reasoning_mode : string option;
   reasoning_context : string option;
   context_management : int option list;
+  (* Hosted tool declarations ({type: web_search|image_generation|...})
+     ride top-level tools beside function tools. *)
+  hosted_tools : Message.json list;
+  (* Provider-executed hosted items replayed verbatim in input. *)
+  hosted_items : Message.json list;
   options : options;
 }
 
@@ -94,6 +99,8 @@ let default_request ~provider ~model messages =
     reasoning_mode = None;
     reasoning_context = None;
     context_management = [];
+    hosted_tools = [];
+    hosted_items = [];
     options = default_options;
   }
 
@@ -378,13 +385,62 @@ let lower_tool_choice = function
   | Provider_openai.Function name ->
       obj [ ("type", str "function"); ("name", str name) ]
 
+(* Hosted tool declaration validation (openai-responses.ts):
+   image_generation options and video_read execution. *)
+let validate_hosted_tool tool =
+  match string_field "type" tool with
+  | Some "image_generation" ->
+      let invalid =
+        let check name values =
+          match field name tool with
+          | None -> false
+          | Some (Message.String value) -> not (List.mem value values)
+          | Some _ -> true
+        in
+        check "action" [ "auto"; "generate"; "edit" ]
+        || check "background" [ "auto"; "opaque"; "transparent" ]
+        || check "input_fidelity" [ "low"; "high" ]
+        || check "output_format" [ "png"; "jpeg"; "webp" ]
+        || check "quality" [ "auto"; "low"; "medium"; "high" ]
+        || (match field "output_compression" tool with
+            | None -> false
+            | Some (Message.Int value) -> value < 0 || value > 100
+            | Some _ -> true)
+        || (match field "partial_images" tool with
+            | None -> false
+            | Some (Message.Int value) -> value < 0
+            | Some _ -> true)
+        || (match field "size" tool with
+            | None -> false
+            | Some (Message.String "auto") -> false
+            | Some (Message.String size) -> (
+                match String.split_on_char 'x' size with
+                | [ width; height ] -> (
+                    match (int_of_string_opt width, int_of_string_opt height) with
+                    | Some width, Some height -> width <= 0 || height <= 0
+                    | _ -> true)
+                | _ -> true)
+            | Some _ -> true)
+      in
+      if invalid then
+        failwith "OpenAI Responses image generation tool options are invalid"
+  | Some "video_read" -> (
+      match field "execution" tool with
+      | None | Some (Message.String "server") -> ()
+      | Some _ ->
+          failwith
+            "OpenAI Responses video_read tool supports only server execution")
+  | _ -> ()
+
 (* lowerGeneration + OpenAI extension fields. Undefined options are
    omitted, matching the original object construction. *)
 let body request =
   let options = request.options in
+  List.iter validate_hosted_tool request.hosted_tools;
   let input =
     lower_system request.system
     @ List.concat_map lower_message request.messages
+    @ request.hosted_items
   in
   let fields =
     [ ("model", str request.model); ("input", Message.Array input) ]
@@ -479,15 +535,19 @@ let body request =
         ]
   in
   let fields =
-    if request.tools = [] then fields
+    if request.tools = [] && request.hosted_tools = [] then fields
     else
       fields
-      @ [ ("tools", Message.Array (List.map lower_tool request.tools)) ]
+      @ [
+          ( "tools",
+            Message.Array
+              (List.map lower_tool request.tools @ request.hosted_tools) );
+        ]
   in
   (* lowerChoice: no tools means no tool_choice; allowed_tools wins
      over the request choice. *)
   let fields =
-    if request.tools = [] then fields
+    if request.tools = [] && request.hosted_tools = [] then fields
     else
       match options.allowed_tools with
       | Some (mode, (_ :: _ as names)) ->
@@ -513,6 +573,12 @@ let body request =
       | _ -> (
           match request.tool_choice with
           | None -> fields
+          | Some (Provider_openai.Function name)
+            when List.exists
+                   (fun tool -> string_field "type" tool = Some name)
+                   request.hosted_tools ->
+              fields
+              @ [ ("tool_choice", obj [ ("type", str name) ]) ]
           | Some choice ->
               fields @ [ ("tool_choice", lower_tool_choice choice) ])
   in
@@ -577,6 +643,7 @@ type tool_state = {
 type parser = {
   metadata_key : string;
   include_raw : bool;
+  hosted : string list;
   mutable message_id : string option;
   mutable message_phase : Message.json option;
   text_open : (string, unit) Hashtbl.t;
@@ -591,10 +658,37 @@ type parser = {
   mutable finished : bool;
 }
 
-let create_parser ?(metadata_key = "openresponses") ?(include_raw = false) () =
+(* Hosted item vocabulary per adapter: the common set everywhere,
+   OpenAI's extra items on the openai metadata key. *)
+let common_hosted =
+  [ "web_search_call"; "file_search_call"; "code_interpreter_call"; "mcp_call" ]
+
+let openai_hosted =
+  common_hosted
+  @ [
+      "web_search_preview_call";
+      "computer_call";
+      "image_generation_call";
+      "video_metadata_call";
+      "video_metadata_call_output";
+      "video_read_call";
+      "video_read_call_output";
+      "reasoning_deadline";
+      "current_time_reminder";
+      "clock_call";
+      "clock_call_output";
+    ]
+
+let create_parser ?(metadata_key = "openresponses") ?(include_raw = false)
+    ?hosted () =
   {
     metadata_key;
     include_raw;
+    hosted =
+      (match hosted with
+       | Some hosted -> hosted
+       | None ->
+           if metadata_key = "openai" then openai_hosted else common_hosted);
     message_id = None;
     message_phase = None;
     text_open = Hashtbl.create 4;
@@ -970,6 +1064,150 @@ let on_output_item_done parser events item output_index =
           :: !events
       end;
       Ok ()
+  | Some kind when List.mem kind parser.hosted -> (
+      (* ResponsesHostedTools.onDone: provider-executed call + result,
+         native itemId; default result is the raw item as JSON, or
+         the item error. *)
+      let name, input =
+        match kind with
+        | "web_search_call" | "web_search_preview_call" ->
+            ( (if kind = "web_search_call" then "web_search"
+               else "web_search_preview"),
+              Option.value (field "action" item) ~default:(obj []) )
+        | "file_search_call" ->
+            ( "file_search",
+              obj
+                [
+                  ( "queries",
+                    Option.value (field "queries" item)
+                      ~default:(Message.Array []) );
+                ] )
+        | "code_interpreter_call" ->
+            ( "code_interpreter",
+              obj
+                (opt_field "container_id" (field "container_id" item)
+                   (opt_field "code" (field "code" item) [])) )
+        | "mcp_call" ->
+            ( "mcp",
+              obj
+                (opt_field "arguments" (field "arguments" item)
+                   (opt_field "name" (field "name" item)
+                      (opt_field "server_label"
+                         (field "server_label" item) []))) )
+        | "computer_call" ->
+            ("computer_use", Option.value (field "action" item) ~default:(obj []))
+        | "image_generation_call" -> ("image_generation", obj [])
+        | "video_metadata_call" | "video_read_call" ->
+            let fields =
+              match item with
+              | Message.Object fields ->
+                  List.filter
+                    (fun (name, _) -> name <> "id" && name <> "type")
+                    fields
+              | _ -> []
+            in
+            ("video_read", obj fields)
+        | "video_metadata_call_output" | "video_read_call_output" ->
+            ( "video_read",
+              obj (opt_field "call_id" (field "call_id" item) []) )
+        | "reasoning_deadline" ->
+            ( "reasoning_deadline",
+              obj
+                (match field "reason" item with
+                 | Some Message.Null | None ->
+                     opt_field "deadline" (field "deadline" item) []
+                 | Some reason ->
+                     ("reason", reason)
+                     :: opt_field "deadline" (field "deadline" item) []) )
+        | "current_time_reminder" ->
+            ( "current_time_reminder",
+              obj (opt_field "current_time" (field "current_time" item) []) )
+        | "clock_call" | "clock_call_output" ->
+            ("clock", obj (opt_field "call_id" (field "call_id" item) []))
+        | "x_search_call" ->
+            ("x_search", Option.value (field "action" item) ~default:(obj []))
+        | "web_extractor_call" ->
+            ( "web_extractor",
+              obj
+                (opt_field "goal" (field "goal" item)
+                   (opt_field "urls" (field "urls" item) [])) )
+        | _ -> (kind, obj [])
+      in
+      let native = native parser [ ("itemId", str id) ] in
+      let result =
+        if kind = "image_generation_call" then
+          match field "result" item with
+          | Some (Message.String result) ->
+              let format =
+                Option.value (string_field "output_format" item)
+                  ~default:"png"
+              in
+              if not (Ai_core.Media.is_base64 result) then
+                Error
+                  (event_error
+                     "OpenAI Responses returned invalid image base64")
+              else
+                Ok
+                  (obj
+                     [
+                       ("type", str "content");
+                       ( "value",
+                         Message.Array
+                           [
+                             obj
+                               [
+                                 ("type", str "file");
+                                 ( "uri",
+                                   str
+                                     ("data:image/" ^ format ^ ";base64,"
+                                    ^ result) );
+                                 ("mime", str ("image/" ^ format));
+                               ];
+                           ] );
+                     ])
+          | Some _ ->
+              Error
+                (event_error
+                   "OpenAI Responses returned a malformed \
+                    image_generation_call item")
+          | None -> (
+              match field "error" item with
+              | Some Message.Null | None ->
+                  Ok (obj [ ("type", str "json"); ("value", item) ])
+              | Some error ->
+                  Ok (obj [ ("type", str "error"); ("value", error) ]))
+        else
+          Ok
+            (match field "error" item with
+             | Some Message.Null | None ->
+                 obj [ ("type", str "json"); ("value", item) ]
+             | Some error ->
+                 obj [ ("type", str "error"); ("value", error) ])
+      in
+      match result with
+      | Error _ as error -> error
+      | Ok result ->
+          events :=
+            Turn.Tool_result
+              {
+                id;
+                name;
+                namespace = None;
+                result;
+                providerExecuted = Some true;
+                native;
+              }
+            :: Turn.Tool_call
+                 {
+                   id;
+                   name;
+                   namespace = None;
+                   input;
+                   providerExecuted = Some true;
+                   native;
+                 }
+            :: !events;
+          Ok ())
   | Some "compaction" -> (
       match string_field "encrypted_content" item with
       | Some encrypted ->

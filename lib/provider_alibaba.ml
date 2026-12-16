@@ -907,7 +907,9 @@ let hosted_item_events item =
         Some
           ( "code_interpreter",
             obj
-              (Provider_openai.opt_field "code" (field "code" item) []) )
+              (Provider_openai.opt_field "container_id"
+                 (field "container_id" item)
+                 (Provider_openai.opt_field "code" (field "code" item) [])) )
     | Some "web_extractor_call" ->
         let input_fields =
           Provider_openai.opt_field "urls" (field "urls" item) []

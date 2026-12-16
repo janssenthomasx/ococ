@@ -24,24 +24,77 @@ type attachment = {
   data : string;
   mime : string;
   source_uri : string option; (* None = inline *)
+  source_inline : bool;
+  (* Hash of a stored [media:<hash>] ref this attachment was decoded
+     from (SessionBlob.noteStored); inline attachments never stored
+     as blobs have none, so they get no saved path. *)
+  stored_hash : string option;
   name : string option;
   description : string option;
   mention_text : string option;
 }
+
+(* AttachmentPaths: stored blob hash -> read-only file path, for
+   attachments decoded from stored refs (SessionBlob.attachmentPaths).
+   The runner builds it from history while media_blob is on. *)
+type attachment_paths = (string * string) list
 
 let string_field name fields =
   match List.assoc_opt name fields with
   | Some (Message.String value) -> Some value
   | _ -> None
 
-let attachment_of_json = function
+let is_hash value =
+  String.length value = 64
+  &&
+  let rec go i =
+    i = 64
+    || ((value.[i] >= '0' && value.[i] <= '9')
+        || (value.[i] >= 'a' && value.[i] <= 'f'))
+       && go (i + 1)
+  in
+  go 0
+
+let stored_hash_of_uri = function
+  | Some uri
+    when String.length uri > 6 && String.sub uri 0 6 = "media:"
+         && is_hash (String.sub uri 6 (String.length uri - 6)) ->
+      Some (String.sub uri 6 (String.length uri - 6))
+  | _ -> None
+
+let read_file_base64 path =
+  try
+    let ic = open_in_bin path in
+    let bytes = really_input_string ic (in_channel_length ic) in
+    close_in ic;
+    Some (Ai_core.Media.base64_encode bytes)
+  with _ -> None
+
+let attachment_of_json ?paths = function
   | Message.Object fields -> (
-      match (string_field "data" fields, string_field "mime" fields) with
+      let stored_hash = stored_hash_of_uri (string_field "uri" fields) in
+      let data =
+        match string_field "data" fields with
+        | Some _ as data -> data
+        | None -> (
+            (* A stored ref hydrates from its blob file; a missing
+               blob reads as the unavailable placeholder, as
+               SessionBlob.hydrate. *)
+            match (stored_hash, paths) with
+            | Some hash, Some paths -> (
+                match List.assoc_opt hash paths with
+                | Some path -> read_file_base64 path
+                | None -> None)
+            | _ -> None)
+      in
+      match (data, string_field "mime" fields) with
       | Some data, Some mime ->
-          let source_uri =
+          let source_uri, source_inline =
             match List.assoc_opt "source" fields with
-            | Some (Message.Object source) -> string_field "uri" source
-            | _ -> None
+            | Some (Message.Object source) ->
+                ( string_field "uri" source,
+                  string_field "type" source = Some "inline" )
+            | _ -> (None, stored_hash <> None)
           in
           let mention_text =
             match List.assoc_opt "mention" fields with
@@ -53,15 +106,52 @@ let attachment_of_json = function
               data;
               mime;
               source_uri;
+              source_inline;
+              stored_hash;
               name = string_field "name" fields;
               description = string_field "description" fields;
               mention_text;
             }
+      | None, Some mime when stored_hash <> None ->
+          let unavailable =
+            Printf.sprintf "[media unavailable: %s]"
+              (match string_field "name" fields with
+               | Some name -> Printf.sprintf "%s (%s)" name mime
+               | None -> mime)
+          in
+          Some
+            {
+              data = Ai_core.Media.base64_encode unavailable;
+              mime = "text/plain";
+              source_uri = None;
+              source_inline = true;
+              stored_hash = None;
+              name = string_field "name" fields;
+              description = string_field "description" fields;
+              mention_text =
+                (match List.assoc_opt "mention" fields with
+                 | Some (Message.Object mention) ->
+                     string_field "text" mention
+                 | _ -> None);
+            }
       | _ -> None)
   | _ -> None
 
-let attachments_of_files files =
-  Option.value files ~default:[] |> List.filter_map attachment_of_json
+let attachments_of_files ?paths files =
+  Option.value files ~default:[] |> List.filter_map (attachment_of_json ?paths)
+
+(* Stored hashes named by user attachments in [messages], in order. *)
+let stored_hashes messages =
+  List.concat_map
+    (function
+      | Message.User { files; _ } ->
+          Option.value files ~default:[]
+          |> List.filter_map (function
+               | Message.Object fields ->
+                   stored_hash_of_uri (string_field "uri" fields)
+               | _ -> None)
+      | _ -> [])
+    messages
 
 (* ---------- to-llm-message attachment content ---------- *)
 
@@ -188,7 +278,7 @@ let get_filename path =
   | None -> path
 
 let media_label file label_all_inline =
-  if file.source_uri <> None then None
+  if not file.source_inline then None
   else
     let mention_name =
       match file.mention_text with
@@ -222,11 +312,84 @@ let media_label file label_all_inline =
               | Some name -> Some ("Attached file: " ^ name)
               | None -> None)
 
-(* AttachmentPaths (stored blob paths) are not fed by the current
-   runner, so the storedFile branch is not reachable here; a type
-   the model cannot take as media contributes nothing, exactly as
-   attachmentContent without a saved path. *)
-let attachment_content ?(label_all_inline = false) file =
+let file_extension file =
+  let from_name =
+    match file.name with
+    | None -> ""
+    | Some name -> (
+        match String.rindex_opt name '.' with
+        | Some i
+          when i > 0
+               && (match String.rindex_opt name '/' with
+                   | Some slash -> i > slash + 1
+                   | None -> true) ->
+            String.sub name i (String.length name - i)
+        | _ -> "")
+  in
+  let valid =
+    String.length from_name >= 2
+    && String.length from_name <= 9
+    &&
+    let rec go i =
+      i = String.length from_name
+      || ((from_name.[i] >= 'A' && from_name.[i] <= 'Z')
+          || (from_name.[i] >= 'a' && from_name.[i] <= 'z')
+          || (from_name.[i] >= '0' && from_name.[i] <= '9'))
+         && go (i + 1)
+    in
+    go 1
+  in
+  if valid then Some from_name
+  else
+    let mime = Mime.essence file.mime in
+    match
+      List.find_opt (fun (_, candidate) -> candidate = mime) Mime.extensions
+    with
+    | Some (extension, _) -> Some ("." ^ extension)
+    | None -> (
+        match List.assoc_opt mime Mime.extension_aliases with
+        | Some extension -> Some ("." ^ extension)
+        | None -> None)
+
+(* storedFile: names the read-only stored file, with the copy hint. *)
+let stored_file file saved_path viewable =
+  let label =
+    String.concat " "
+      (List.filter_map
+         (fun part -> part)
+         [
+           Some (if viewable then "The attached file" else "File");
+           Option.map (fun name -> "\"" ^ name ^ "\"") file.name;
+           Option.map (fun mention -> "(" ^ mention ^ ")") file.mention_text;
+         ])
+  in
+  let copy_hint =
+    match file_extension file with
+    | Some extension -> "copy it to a path ending in " ^ extension
+    | None -> "copy it"
+  in
+  Text
+    (String.concat " "
+       (List.filter_map
+          (fun line -> line)
+          [
+            Some
+              (Printf.sprintf "%s %s saved, read-only, at \"%s\" (%s)." label
+                 (if viewable then "is also" else "is")
+                 saved_path file.mime);
+            (if viewable then None
+             else Some "Read it with your file tools when you need its contents.");
+            Some
+              (Printf.sprintf "To edit or move it, %s and make the copy writable."
+                 copy_hint);
+          ]))
+
+let saved_path paths file =
+  match (paths, file.stored_hash) with
+  | Some paths, Some hash -> List.assoc_opt hash paths
+  | _ -> None
+
+let attachment_content ?(label_all_inline = false) ?paths file =
   if file.mime = "text/plain" then [ text_attachment file ]
   else if file.mime = "application/x-directory" then
     [ directory_attachment file ]
@@ -234,19 +397,27 @@ let attachment_content ?(label_all_inline = false) file =
     match attachment_location file with
     | Some location ->
         [ Text ("Attached file: " ^ location); media_of_attachment file ]
-    | None ->
-        (match media_label file label_all_inline with
-         | Some label -> [ Text label ]
-         | None -> [])
-        @ [ media_of_attachment file ]
-  else []
+    | None -> (
+        match saved_path paths file with
+        | Some saved -> [ stored_file file saved true; media_of_attachment file ]
+        | None ->
+            (match media_label file label_all_inline with
+             | Some label -> [ Text label ]
+             | None -> [])
+            @ [ media_of_attachment file ])
+  else
+    (* A type the model cannot take as media is still a file its
+       tools can open. *)
+    match saved_path paths file with
+    | Some saved -> [ stored_file file saved false ]
+    | None -> []
 
-let user_attachment_content files =
+let user_attachment_content ?paths files =
   let label_all_inline =
     List.exists
       (fun file ->
         is_media_attachment file
-        && file.source_uri = None
+        && file.source_inline
         &&
         match file.mention_text with
         | Some mention -> String.length mention > 0 && mention.[0] = '@'
@@ -257,21 +428,21 @@ let user_attachment_content files =
     List.filter
       (fun file ->
         is_media_attachment file
-        && file.source_uri = None
+        && file.source_inline
         && file.mention_text <> None)
       files
   in
   if List.length eligible < 2 then
-    List.concat_map (attachment_content ~label_all_inline) files
+    List.concat_map (attachment_content ~label_all_inline ?paths) files
   else
     let seen = Hashtbl.create 16 in
     List.concat_map
       (fun file ->
         if
           (not (is_media_attachment file))
-          || file.source_uri <> None
+          || not file.source_inline
           || file.mention_text = None
-        then attachment_content ~label_all_inline file
+        then attachment_content ~label_all_inline ?paths file
         else
           let metadata =
             String.concat "\000"
@@ -293,13 +464,13 @@ let user_attachment_content files =
           if Hashtbl.mem payloads file.data then []
           else begin
             Hashtbl.replace payloads file.data ();
-            attachment_content ~label_all_inline file
+            attachment_content ~label_all_inline ?paths file
           end)
       files
 
 (** userContent: skill texts, then the prompt text, then
     attachments. *)
-let user_content (message : Message.t) =
+let user_content ?paths (message : Message.t) =
   match message with
   | Message.User { text; files; skills; _ } ->
       let skill_parts =
@@ -313,7 +484,7 @@ let user_content (message : Message.t) =
       in
       skill_parts
       @ (if text = "" then [] else [ Text text ])
-      @ user_attachment_content (attachments_of_files files)
+      @ user_attachment_content ?paths (attachments_of_files ?paths files)
   | _ -> []
 
 let has_media parts =

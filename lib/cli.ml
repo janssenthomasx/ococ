@@ -1930,7 +1930,7 @@ let runner_config ?session ?tools ctx =
     ~app_channel ~project_id:(project_id_of (Sys.getcwd ()))
     ?parent_session_id:
       (Option.bind session (fun (session : Session.t) -> session.parentID))
-    ()
+    ~config_entries:ctx.config_entries ()
 
 let agent_info ctx agent_id =
   match Agent.resolve ctx.agents (Some agent_id) with

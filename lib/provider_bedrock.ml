@@ -227,9 +227,8 @@ type auth_plan =
   | Sigv4_auth of credentials
   | Default_chain of { region : string; profile : string option }
 
-let resolve_auth ?api_key ?credentials ?profile ?region ?mode ~env () :
-    (auth_plan, error) result =
-  let name = "Amazon Bedrock" in
+let resolve_auth ?(name = "Amazon Bedrock") ?api_key ?credentials ?profile
+    ?region ?mode ~env () : (auth_plan, error) result =
   match (mode, api_key) with
   | Some Sigv4, Some _ ->
       Error

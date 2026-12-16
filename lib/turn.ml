@@ -485,6 +485,19 @@ let tool_content ~id ~name ~executed ~native ~state =
       time_completed = None;
     }
 
+let json_text value =
+  let rec convert = function
+    | Message.Null -> Json.Null
+    | Message.Bool value -> Json.Bool value
+    | Message.Int value -> Json.Number (string_of_int value)
+    | Message.Float value -> Json.Number (Printf.sprintf "%g" value)
+    | Message.String value -> Json.String value
+    | Message.Array values -> Json.Array (List.map convert values)
+    | Message.Object fields ->
+        Json.Object (List.map (fun (k, v) -> (k, convert v)) fields)
+  in
+  Json.to_string (convert value)
+
 let reduce state event =
   (match event with
    | Raw _ -> ()
@@ -532,43 +545,111 @@ let reduce state event =
               (Message.Running
                  { input = input_record input; metadata = []; data = None }))
    | Tool_result { id; name; result; providerExecuted; native; _ } ->
-       let content, tool_state =
+       (* publish-stream-event.ts: the result replaces the running
+          call's state, keeping its input; a JSON result is stored
+          as JSON text under the $opencodeJsonResult native marker
+          so hosted items replay verbatim. *)
+       let prior_input, prior_native =
+         match Hashtbl.find_opt state.tools id with
+         | Some index -> (
+             match List.nth_opt state.entries index with
+             | Some
+                 (Content
+                    (Message.Tool
+                       { state = Message.Running { input; _ }; native; _ })) ->
+                 (input, native)
+             | _ -> ([], None))
+         | None -> ([], None)
+       in
+       let native =
+         match native with Some _ -> native | None -> prior_native
+       in
+       let error_state message content =
+         Message.Error
+           {
+             input = prior_input;
+             error =
+               {
+                 Message.type_ = "tool.execution";
+                 message;
+                 status = None;
+                 retryAfterMs = None;
+               };
+             content;
+             metadata = None;
+           }
+       in
+       let completed content =
+         Message.Completed
+           { input = prior_input; content; metadata = None }
+       in
+       let native, tool_state =
          match result with
          | Message.Object fields
-           when List.assoc_opt "type" fields = Some (Message.String "error") ->
+           when List.assoc_opt "type" fields
+                = Some (Message.String "error") ->
              let message =
                match List.assoc_opt "value" fields with
                | Some (Message.String s) -> s
-               | _ -> ""
+               | Some value -> json_text value
+               | None -> ""
              in
-             ( None,
-               Message.Error
-                 {
-                   input = [];
-                   error =
-                     {
-                       Message.type_ = "tool.execution";
-                       message;
-                       status = None;
-                       retryAfterMs = None;
-                     };
-                   content = None;
-                   metadata = None;
-                 } )
+             (native, error_state message None)
+         | Message.Object fields
+           when List.assoc_opt "type" fields
+                = Some (Message.String "json") ->
+             let value =
+               Option.value (List.assoc_opt "value" fields)
+                 ~default:Message.Null
+             in
+             let native =
+               Some
+                 (("$opencodeJsonResult", Message.Bool true)
+                 :: Option.value native ~default:[])
+             in
+             ( native,
+               completed
+                 [
+                   Message.ToolText
+                     { text = json_text value };
+                 ] )
+         | Message.Object fields
+           when List.assoc_opt "type" fields
+                = Some (Message.String "content") ->
+             let items =
+               match List.assoc_opt "value" fields with
+               | Some (Message.Array items) -> items
+               | _ -> []
+             in
+             let content =
+               List.filter_map
+                 (function
+                   | Message.Object item -> (
+                       match List.assoc_opt "type" item with
+                       | Some (Message.String "text") -> (
+                           match List.assoc_opt "text" item with
+                           | Some (Message.String text) ->
+                               Some (Message.ToolText { text })
+                           | _ -> None)
+                       | Some (Message.String "file") -> (
+                           match
+                             ( List.assoc_opt "uri" item,
+                               List.assoc_opt "mime" item )
+                           with
+                           | Some (Message.String uri), Some (Message.String mime) ->
+                               Some
+                                 (Message.ToolFile
+                                    { uri; mime; name = None })
+                           | _ -> None)
+                       | _ -> None)
+                   | _ -> None)
+                 items
+             in
+             (native, completed content)
          | Message.String text ->
-             ( Some [ Message.ToolText { text } ],
-               Message.Completed
-                 {
-                   input = [];
-                   content = [ Message.ToolText { text } ];
-                   metadata = None;
-                 } )
-         | _ ->
-             ( None,
-               Message.Completed
-                 { input = []; content = []; metadata = None } )
+             (native, completed [ Message.ToolText { text } ])
+         | _ -> (native, completed [])
        in
-       ignore content;
        upsert_tool state id
          (tool_content ~id ~name ~executed:providerExecuted ~native
             ~state:tool_state)

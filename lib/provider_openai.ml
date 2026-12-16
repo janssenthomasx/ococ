@@ -489,8 +489,9 @@ let max_tokens_field request =
     hit
       [ "deepseek"; "moonshotai"; "togetherai"; "zai"; "zai-coding-plan";
         "zhipuai"; "zhipuai-coding-plan"; "nvidia"; "cerebras"; "chutes";
-        "cloudflare-ai-gateway"; "cloudflare-workers-ai" ]
+        "cloudflare-ai-gateway"; "cloudflare-workers-ai"; "cohere" ]
       [ "deepseek.com"; "api.moonshot.ai"; "api.together."; "api.z.ai";
+        "api.cohere.ai";
         "open.bigmodel.cn"; "integrate.api.nvidia.com"; "cerebras.ai";
         "llm.chutes.ai"; "gateway.ai.cloudflare.com"; "api.cloudflare.com" ]
   then "max_tokens"
@@ -510,10 +511,12 @@ let supports_strict_mode request =
   not
     (List.mem p
        [ "moonshotai"; "moonshotai-cn"; "togetherai"; "together";
-         "cloudflare-ai-gateway"; "nvidia"; "zai"; "zai-coding-plan"; "alibaba" ]
+         "cloudflare-ai-gateway"; "nvidia"; "zai"; "zai-coding-plan"; "alibaba";
+         "cohere" ]
     || List.exists (contains_sub url)
          [ "api.moonshot."; "api.together."; "gateway.ai.cloudflare.com";
-           "integrate.api.nvidia.com"; "api.z.ai"; "maas.aliyuncs.com"; "dashscope.aliyuncs.com" ])
+           "integrate.api.nvidia.com"; "api.z.ai"; "maas.aliyuncs.com"; "dashscope.aliyuncs.com";
+           "api.cohere.ai" ])
 
 module Cache = Ai_core.Cache_policy
 
