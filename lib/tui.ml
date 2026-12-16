@@ -14,6 +14,8 @@ type state = {
   variant : string option;
   directory : string;
   placeholder_index : int;
+  theme : Tui_theme.t;
+  color_enabled : bool;
 }
 
 (* routes/home.tsx placeholders *)
@@ -58,7 +60,8 @@ let metadata_line state =
        | Some variant -> base ^ " · " ^ variant)
 
 let create ?(agent = "build") ?(model = "") ?(provider = "") ?variant
-    ?(directory = "") session =
+    ?(directory = "") ?(theme = Tui_theme.default) ?(color_enabled = true)
+    session =
   {
     session;
     input = "";
@@ -69,7 +72,11 @@ let create ?(agent = "build") ?(model = "") ?(provider = "") ?variant
     variant;
     directory;
     placeholder_index = 0;
+    theme;
+    color_enabled;
   }
+
+let styled ?color state = Tui_theme.style ~enabled:(Option.value color ~default:state.color_enabled)
 
 (* --- pure rendering --- *)
 
@@ -112,68 +119,188 @@ let center width s =
   let left = max 0 ((width - text_width s) / 2) in
   pad width (String.make left ' ' ^ s)
 
-(* logo.ts, rendered as in component/logo.tsx *)
-let logo_lines =
-  [
-    "                   ▄     ";
-    "█▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█";
-    "█  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀";
-    "▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀";
-  ]
+(* logo.ts left/right, rendered as in component/logo.tsx: left half
+   text.muted, right half text.base bold, shadow tint(background.base,
+   fg, 0.25) for the _ ^ ~ glyphs. *)
+let logo_left =
+  [ "                   "; "█▀▀█ █▀▀█ █▀▀█ █▀▀▄"; "█__█ █__█ █^^^ █__█"; "▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀~~▀" ]
+
+let logo_right =
+  [ "             ▄     "; "█▀▀▀ █▀▀█ █▀▀█ █▀▀█"; "█___ █__█ █__█ █^^^"; "▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀" ]
+
+let logo_lines = List.map2 (fun l r -> l ^ " " ^ r) logo_left logo_right
+
+let logo_segment ?color state fg bold segment =
+  let shadow = Tui_theme.tint state.theme.background_base fg 0.25 in
+  let buf = Buffer.create (String.length segment * 2) in
+  let rec go i =
+    if i < String.length segment then begin
+      let c = segment.[i] in
+      if c = '_' then Buffer.add_string buf (styled ?color state ~fg ~bg:shadow ~bold " ")
+      else if c = '^' then Buffer.add_string buf (styled ?color state ~fg ~bg:shadow ~bold "▀")
+      else if c = '~' then Buffer.add_string buf (styled ?color state ~fg:shadow ~bold "▀")
+      else if c = ',' then Buffer.add_string buf (styled ?color state ~fg:shadow ~bold "▄")
+      else begin
+        let step =
+          let code = Char.code c in
+          if code < 0x80 then 1 else if code < 0xE0 then 2 else if code < 0xF0 then 3 else 4
+        in
+        Buffer.add_string buf
+          (styled ?color state ~fg ~bold (String.sub segment i step));
+        go (i + step);
+        raise Exit
+      end;
+      go (i + 1)
+    end
+  in
+  (try go 0 with Exit -> ());
+  Buffer.contents buf
+
+let logo_line ?color ~width state index =
+  let left = List.nth logo_left index and right = List.nth logo_right index in
+  let visible = text_width left + 1 + text_width right in
+  let left_pad = max 0 ((width - visible) / 2) in
+  let rendered =
+    String.make left_pad ' '
+    ^ logo_segment ?color state state.theme.text_muted false left
+    ^ " "
+    ^ logo_segment ?color state state.theme.text_base true right
+  in
+  rendered ^ String.make (max 0 (width - left_pad - visible)) ' '
 
 (* Prompt box: left border, padding 2 (1 under width 44), input line,
    metadata line, bottom-left ╹. See component/prompt/index.tsx. *)
-let prompt_lines ~width state =
+let metadata_segments ?color state =
+  let theme = state.theme in
+  match state.mode with
+  | Shell -> styled ?color state ~fg:theme.text_base "Shell"
+  | Normal ->
+      let agent = styled ?color state ~fg:theme.text_base state.agent in
+      let model_part =
+        if state.model = "" then ""
+        else
+          styled ?color state ~fg:theme.text_muted " · "
+          ^ styled ?color state ~fg:theme.text_base state.model
+          ^ (if state.provider = "" then ""
+             else " " ^ styled ?color state ~fg:theme.text_muted state.provider)
+      in
+      let variant_part =
+        match state.variant with
+        | None -> ""
+        | Some variant ->
+            styled ?color state ~fg:theme.text_muted " · "
+            ^ styled ?color state ~fg:theme.text_feedback_warning.base ~bold:true variant
+      in
+      agent ^ model_part ^ variant_part
+
+let prompt_lines ?color ~width state =
+  let theme = state.theme in
   let padding = if width < 44 then 1 else 2 in
   let inner = max 0 (width - 1 - padding) in
-  let shown =
-    if state.input = "" then placeholder_text state else state.input
+  (* prompt/index.tsx: promptBg = decrease(background.raised.base);
+     border highlight is the agent color, categorical purple in shell
+     mode under new designs, else border.base. *)
+  let bg = Tui_theme.decrease theme theme.background_raised_base 1 in
+  let border_color =
+    match state.mode with
+    | Shell -> Tui_theme.hue_get theme.hue.purple 400
+    | Normal -> theme.border_base
   in
+  let line visible rendered =
+    styled ?color state ~fg:border_color ~bg "┃"
+    ^ styled ?color state ~bg
+        (String.make padding ' ' ^ rendered
+         ^ String.make (max 0 (inner - text_width visible)) ' ')
+  in
+  let shown_visible =
+    truncate inner
+      (if state.input = "" then placeholder_text state else state.input)
+  in
+  let shown =
+    if state.input = "" then
+      styled ?color state ~fg:theme.text_muted ~bg shown_visible
+    else styled ?color state ~fg:theme.text_base ~bg shown_visible
+  in
+  let metadata_visible = truncate inner (metadata_line state) in
   [
-    pad width ("┃" ^ String.make padding ' ' ^ truncate inner shown);
-    pad width ("┃" ^ String.make padding ' ' ^ truncate inner (metadata_line state));
-    pad width "╹";
+    line shown_visible shown;
+    line metadata_visible
+      (if metadata_visible = metadata_line state then metadata_segments ?color state
+       else styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
+    styled ?color state ~fg:bg "╹" ^ String.make (max 0 (width - 1)) ' ';
   ]
 
-let footer_line ~width state =
-  let hints =
+let footer_line ?color ~width state =
+  let theme = state.theme in
+  let hints_visible =
     match state.mode with
     | Normal -> if width >= 44 then footer_hints else ""
     | Shell -> shell_footer_hints width
   in
+  (* footer.tsx: shortcut keys text.base, labels text.muted *)
+  let hints =
+    match state.mode with
+    | Normal ->
+        if width < 44 then ""
+        else
+          styled ?color state ~fg:theme.text_base "shift+tab"
+          ^ " " ^ styled ?color state ~fg:theme.text_muted "agents"
+          ^ "  " ^ styled ?color state ~fg:theme.text_base "ctrl+p"
+          ^ " " ^ styled ?color state ~fg:theme.text_muted "commands"
+    | Shell ->
+        styled ?color state ~fg:theme.text_base "esc"
+        ^ " "
+        ^ styled ?color state ~fg:theme.text_muted
+            (if width < 44 then "shell" else "exit shell mode")
+  in
   let directory = state.directory in
-  if directory = "" then pad width hints
+  if directory = "" then
+    hints ^ String.make (max 0 (width - text_width hints_visible)) ' '
   else begin
-    let gap = width - text_width hints - text_width directory in
-    if gap < 2 then pad width hints
-    else pad width (hints ^ String.make gap ' ' ^ directory)
+    let gap = width - text_width hints_visible - text_width directory in
+    if gap < 2 then
+      hints ^ String.make (max 0 (width - text_width hints_visible)) ' '
+    else
+      hints ^ String.make gap ' '
+      ^ styled ?color state ~fg:theme.text_muted directory
   end
 
-let message_lines ~width state =
+let message_lines ?color ~width state =
   Session.history state.session
   |> List.concat_map (fun m ->
+         let is_user = Message.type_name m = "user" in
+         let prefix_visible = if is_user then "┃ " else "  " in
          let prefix =
-           match Message.type_name m with "user" -> "┃ " | _ -> "  "
+           if is_user then
+             styled ?color state ~fg:state.theme.border_base "┃" ^ " "
+           else prefix_visible
          in
          String.split_on_char '\n' (Message.text_of m)
-         |> List.map (fun line -> pad width (prefix ^ truncate (width - 2) line)))
+         |> List.map (fun line ->
+                let visible = truncate (width - 2) line in
+                prefix
+                ^ styled ?color state ~fg:state.theme.text_base visible
+                ^ String.make
+                    (max 0 (width - 2 - text_width visible))
+                    ' '))
 
-let render_lines ~width ~height state =
+let render_lines ?color ~width ~height state =
   let width = max 1 width and height = max 1 height in
-  let prompt = prompt_lines ~width state in
-  let footer = footer_line ~width state in
+  let prompt = prompt_lines ?color ~width state in
+  let footer = footer_line ?color ~width state in
   let bottom = prompt @ [ footer ] in
   let body_height = max 0 (height - List.length bottom) in
   let body =
     if Session.count state.session = 0 then begin
       (* routes/home.tsx: logo centered, prompt max width 75 centered *)
       let logo =
-        if height < 12 then [] else List.map (center width) logo_lines
+        if height < 12 then []
+        else List.mapi (fun index _ -> logo_line ?color ~width state index) logo_left
       in
       let top = max 0 ((body_height - List.length logo) / 2) in
       List.init top (fun _ -> pad width "") @ logo
     end
-    else message_lines ~width state
+    else message_lines ?color ~width state
   in
   let body =
     let len = List.length body in
@@ -183,8 +310,8 @@ let render_lines ~width ~height state =
   in
   body @ bottom
 
-let render ~width ~height state =
-  String.concat "\r\n" (render_lines ~width ~height state)
+let render ?color ~width ~height state =
+  String.concat "\r\n" (render_lines ?color ~width ~height state)
 
 (* --- key handling (pure step) --- *)
 
@@ -265,11 +392,11 @@ let read_key fd =
           let got = Unix.read fd rest 0 need in
           Char (String.make 1 c ^ Bytes.sub_string rest 0 got))
 
-let run ?agent ?model ?provider ?variant ?directory session =
+let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled session =
   let directory =
     match directory with Some d -> d | None -> Sys.getcwd ()
   in
-  let state = ref (create ?agent ?model ?provider ?variant ~directory session) in
+  let state = ref (create ?agent ?model ?provider ?variant ~directory ?theme ?color_enabled session) in
   if not (Unix.isatty Unix.stdin) then begin
     (* Non-terminal stdin: accept lines as submissions, no screen control. *)
     let rec lines () =

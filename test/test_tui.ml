@@ -16,14 +16,14 @@ let () =
       ~directory:"~/project" session
   in
   (* Home render: logo, placeholder, metadata, footer hints *)
-  let home = Tui.render ~width:80 ~height:24 state in
+  let home = Tui.render ~color:false ~width:80 ~height:24 state in
   assert (contains home "█▀▀█");
   assert (contains home "Ask anything…");
   assert (contains home "build · gpt-5 OpenAI");
   assert (contains home "shift+tab agents");
   assert (contains home "ctrl+p commands");
   assert (contains home "~/project");
-  let lines = Tui.render_lines ~width:80 ~height:24 state in
+  let lines = Tui.render_lines ~color:false ~width:80 ~height:24 state in
   assert (List.length lines = 24);
   (* Typing and submitting enters session history *)
   let state, action = Tui.step state (Tui.Char "h") in
@@ -32,7 +32,7 @@ let () =
   let state, action = Tui.step state Tui.Enter in
   assert (action = Tui.Submit "hi");
   assert (Session.count session = 1);
-  let view = Tui.render ~width:80 ~height:24 state in
+  let view = Tui.render ~color:false ~width:80 ~height:24 state in
   assert (contains view "┃ hi");
   (* Backspace and exit keys *)
   let state, _ = Tui.step state (Tui.Char "x") in
@@ -50,6 +50,6 @@ let () =
   let state, _ = Tui.step state Tui.Escape in
   assert (state.Tui.mode = Tui.Normal);
   (* Narrow terminal drops footer hints *)
-  let narrow = Tui.render ~width:40 ~height:20 state in
+  let narrow = Tui.render ~color:false ~width:40 ~height:20 state in
   assert (not (contains narrow "ctrl+p commands"));
   print_endline "test_tui ok"

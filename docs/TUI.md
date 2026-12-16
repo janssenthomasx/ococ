@@ -65,12 +65,31 @@
 - `test/test_tui.ml` 覆盖纯渲染与键位步进（主 agent 集成时
   注册到 test/dune）。
 
+## 本小节（TUI 主题）已实现
+
+- `lib/tui_theme.ml`：内置 `opencode` 主题 light/dark 已解析
+  token（hue 色阶与 accent/interactive/neutral 别名、categorical、
+  text/background/border/scrollbar、action/formfield 状态、
+  feedback、diff、syntax、markdown、find 默认、dialog surface），
+  色值逐项来自 `theme/assets/v2/opencode.json`，默认值按
+  `packages/theme/src/tui/expand.ts` 与 `resolve.ts` 展开；
+  默认主题 opencode、默认 mode dark（context/theme.tsx）。
+- ANSI truecolor 上色函数与 `tint`、hue 步进
+  increase/decrease；渲染默认上色，`~color:false` 纯文本。
+- `lib/tui.ml` 接入：logo 左 muted/右 base 加粗与 shadow tint、
+  prompt 边框与 decrease(raised) 背景、placeholder muted、
+  metadata agent/model base、provider muted、variant warning
+  加粗、footer 快捷键 base/标签 muted、消息 text.base。
+- `test/test_tui_theme.ml` 覆盖 dark/light 色值、上色与关颜色
+  （主 agent 集成时注册到 test/dune）。
+
 ## 遗留差距与后续 TUI 小节
 
 1. 集成：根命令与 `mini` 接到 `Tui.run`（主 agent 做），
    `--prompt` 预填与自动提交、session 续接。
-2. 颜色主题：按 theme token 上色（muted/base/warning），
-   内置 opencode 主题 light/dark，配置读取。
+2. 主题配置读取：config theme name/mode、自定义主题文件发现
+   与解析、system 主题、主题列表对话框、mode 锁定与持久化；
+   其余内置主题（assets/*.json）与 opencode-classic 未移植。
 3. 消息渲染：user/assistant/tool/reasoning part 的原版样式、
    markdown、diff、spinner、interrupt 提示。
 4. 输入编辑：多行（shift+return/ctrl+j）、光标移动、历史、
