@@ -2510,23 +2510,14 @@ module Webfetch = struct
                       response.status url))
             else Ok response)
 
-  let mime_essence content_type =
-    let base =
-      match split_once content_type ";" with
-      | Some (base, _) -> base
-      | None -> content_type
-    in
-    String.lowercase_ascii (trim base)
+  (* webfetch.ts: Mime.essence(contentType) *)
+  let mime_essence = Mime.essence
 
   let is_image_attachment mime =
     starts_with mime "image/" && mime <> "image/svg+xml"
     && mime <> "image/vnd.fastbidsheet"
 
-  let is_textual mime =
-    mime = "" || starts_with mime "text/" || mime = "application/json"
-    || ends_with mime "+json" || mime = "application/xml"
-    || ends_with mime "+xml" || mime = "application/javascript"
-    || mime = "application/x-javascript"
+  let is_textual = Mime.is_textual
 
   (* [authorize] is the original permission.assert for the requested URL;
      [assert_not_denied] is permission.assertNotDenied for each redirect

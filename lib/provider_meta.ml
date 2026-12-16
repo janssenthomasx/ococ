@@ -432,21 +432,8 @@ let decode_base64 text =
       let bytes = Buffer.contents out in
       Some (String.sub bytes 0 (String.length bytes - padding))
 
-let detect_media_type bytes =
-  let starts prefix =
-    String.length bytes >= String.length prefix
-    && String.sub bytes 0 (String.length prefix) = prefix
-  in
-  if starts "\x89PNG\r\n\x1a\n" then Some "image/png"
-  else if starts "\xff\xd8\xff" then Some "image/jpeg"
-  else if starts "GIF8" then Some "image/gif"
-  else if
-    String.length bytes >= 12
-    && String.sub bytes 0 4 = "RIFF"
-    && String.sub bytes 8 4 = "WEBP"
-  then Some "image/webp"
-  else None
-
+(* meta-responses.ts: detectMediaType(data) *)
+let detect_media_type bytes = Mime.detect_media_type bytes
 let hosted_result item =
   match string_field "type" item with
   | Some "web_search_call" -> (

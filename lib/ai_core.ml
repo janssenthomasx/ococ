@@ -1536,123 +1536,12 @@ module Media = struct
     if String.length bytes >= start + len then Some (String.sub bytes start len)
     else None
 
-  let detect_media_type bytes =
-    let byte i = if String.length bytes > i then Char.code bytes.[i] else -1 in
-    if starts_with bytes "\x89PNG\r\n\x1a\n" then Some "image/png"
-    else if starts_with bytes "\xff\xd8\xff" then Some "image/jpeg"
-    else if starts_with bytes "GIF8" then Some "image/gif"
-    else if ascii bytes 0 4 = Some "RIFF" then
-      match ascii bytes 8 4 with
-      | Some "WEBP" -> Some "image/webp"
-      | Some "WAVE" -> Some "audio/wav"
-      | Some "AVI " -> Some "video/x-msvideo"
-      | _ -> None
-    else if
-      ascii bytes 0 4 = Some "FORM"
-      && (ascii bytes 8 4 = Some "AIFF" || ascii bytes 8 4 = Some "AIFC")
-    then Some "audio/aiff"
-    else if starts_with bytes "%PDF" then Some "application/pdf"
-    else if ascii bytes 4 4 = Some "ftyp" && String.length bytes >= 12 then
-      let brand = Option.value (ascii bytes 8 4) ~default:"" in
-      let box_end =
-        min
-          ((byte 0 lsl 24) lor (byte 1 lsl 16) lor (byte 2 lsl 8) lor byte 3)
-          (String.length bytes)
-      in
-      let compatible =
-        let rec go i acc =
-          if 16 + (i * 4) + 4 <= box_end then
-            go (i + 1)
-              (Option.value (ascii bytes (16 + (i * 4)) 4) ~default:"" :: acc)
-          else acc
-        in
-        go 0 []
-      in
-      let generic = brand = "mif1" || brand = "msf1" in
-      if
-        brand = "avif" || brand = "avis"
-        || (generic && (List.mem "avif" compatible || List.mem "avis" compatible))
-      then Some "image/avif"
-      else if generic || List.mem brand [ "heic"; "heix"; "hevc"; "hevx" ] then
-        Some "image/heic"
-      else if brand = "qt  " then Some "video/quicktime"
-      else if brand = "M4A " then Some "audio/mp4"
-      else Some "video/mp4"
-    else if starts_with bytes "\x1a\x45\xdf\xa3" then
-      let head =
-        String.sub bytes 0 (min 64 (String.length bytes))
-      in
-      let contains needle =
-        let n = String.length needle and h = String.length head in
-        let rec go i = i + n <= h && (String.sub head i n = needle || go (i + 1)) in
-        go 0
-      in
-      Some (if contains "\x42\x82\x88matroska" then "video/x-matroska" else "video/webm")
-    else if starts_with bytes "ID3" && byte 3 >= 2 && byte 3 <= 4 then
-      Some "audio/mpeg"
-    else if String.length bytes >= 3 && byte 0 = 0xff then
-      if byte 1 land 0xf6 = 0xf0 then Some "audio/aac"
-      else
-        let layer = (byte 1 lsr 1) land 0x03 in
-        if
-          byte 1 land 0xe0 = 0xe0
-          && (byte 1 lsr 3) land 0x03 <> 1
-          && (layer = 1 || layer = 2)
-          && byte 2 lsr 4 <> 0x0f
-          && (byte 2 lsr 2) land 0x03 <> 0x03
-        then Some "audio/mpeg"
-        else None
-    else if starts_with bytes "OggS\x00" then
-      Some (if ascii bytes 28 7 = Some "\x80theora" then "video/ogg" else "audio/ogg")
-    else if starts_with bytes "fLaC" then Some "audio/flac"
-    else None
+  (* ai/src/utils/media-type.ts, shared with core Mime. *)
+  let detect_media_type bytes = Mime.detect_media_type bytes
 
-  let extensions =
-    [
-      ("png", "image/png"); ("jpg", "image/jpeg"); ("jpeg", "image/jpeg");
-      ("gif", "image/gif"); ("webp", "image/webp"); ("avif", "image/avif");
-      ("heic", "image/heic"); ("heif", "image/heif");
-      ("pdf", "application/pdf"); ("mp4", "video/mp4");
-      ("mov", "video/quicktime"); ("webm", "video/webm");
-      ("mkv", "video/x-matroska"); ("avi", "video/x-msvideo");
-      ("mp3", "audio/mpeg"); ("m4a", "audio/mp4"); ("wav", "audio/wav");
-      ("ogg", "audio/ogg"); ("flac", "audio/flac"); ("aac", "audio/aac");
-      ("aif", "audio/aiff"); ("aiff", "audio/aiff"); ("txt", "text/plain");
-      ("md", "text/markdown"); ("csv", "text/csv");
-    ]
+  let file_media_type bytes path = Mime.file_media_type bytes path
 
-  let file_media_type bytes path =
-    match detect_media_type bytes with
-    | Some _ as some -> some
-    | None -> (
-        match String.rindex_opt path '.' with
-        | None -> None
-        | Some i ->
-            List.assoc_opt
-              (String.lowercase_ascii
-                 (String.sub path (i + 1) (String.length path - i - 1)))
-              extensions)
-
-  let media_type_extension media_type =
-    let base =
-      match String.index_opt media_type ';' with
-      | Some i -> String.sub media_type 0 i
-      | None -> media_type
-    in
-    let base = String.lowercase_ascii (String.trim base) in
-    match
-      List.assoc_opt base
-        [
-          ("audio/mp3", "mp3"); ("audio/m4a", "m4a"); ("audio/x-m4a", "m4a");
-          ("audio/webm", "webm"); ("audio/wave", "wav");
-          ("audio/x-wav", "wav"); ("audio/x-flac", "flac");
-        ]
-    with
-    | Some _ as some -> some
-    | None ->
-        List.find_map
-          (fun (ext, known) -> if known = base then Some ext else None)
-          extensions
+  let media_type_extension media_type = Mime.media_type_extension media_type
 
   let kind_of media_type =
     let lower = String.lowercase_ascii media_type in

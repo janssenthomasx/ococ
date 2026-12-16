@@ -1338,6 +1338,17 @@ let prepare config (request : Session_runner.request) =
   | Error _ as error -> error
   | Ok resolved ->
       let request = optimize_system config request resolved.model in
+      (* model-request.ts prepare: boundMedia with learned caps. *)
+      let history, _sent =
+        Media_limit_wire.bound_history ~session_id:request.session_id
+          ~route:
+            (Media_limit_wire.route
+               ~provider_id:resolved.model.provider_id
+               ~model_id:resolved.model.model_id
+               ~base_url:resolved.base_url)
+          request.history
+      in
+      let request = { request with history } in
       let settings = resolved.settings in
       let overlay = resolved.body_overlay in
       let max_tokens =
@@ -1516,26 +1527,51 @@ let prepare config (request : Session_runner.request) =
       Ok (resolved, transport_request)
 
 let stream ?on_event config request =
-  match prepare config request with
-  | Error _ as error -> error
-  | Ok (resolved, transport_request) ->
-      let events = ref [] in
-      let emit event =
-        events := event :: !events;
-        config.on_event event;
-        Option.iter (fun callback -> callback event) on_event
-      in
-      let result =
-        match resolved.route with
-        | Openai_chat ->
-            Provider_transport.stream_openai transport_request ~on_event:emit
-        | Anthropic_messages ->
-            Provider_transport.stream_anthropic transport_request
-              ~on_event:emit
-      in
-      (match result with
-       | Ok _ -> Ok (List.rev !events)
-       | Error error -> Error (error_of_transport error))
+  (* runner/{llm,step}.ts recoverMedia: a MediaLimit /
+     PayloadTooLarge failure before any output records the learned
+     cap and retries with trimmed media, at most
+     MAX_MEDIA_RECOVERIES times. *)
+  let rec attempt recoveries =
+    match prepare config request with
+    | Error _ as error -> error
+    | Ok (resolved, transport_request) ->
+        let events = ref [] in
+        let emit event =
+          events := event :: !events;
+          config.on_event event;
+          Option.iter (fun callback -> callback event) on_event
+        in
+        let result =
+          match resolved.route with
+          | Openai_chat ->
+              Provider_transport.stream_openai transport_request
+                ~on_event:emit
+          | Anthropic_messages ->
+              Provider_transport.stream_anthropic transport_request
+                ~on_event:emit
+        in
+        (match result with
+         | Ok _ -> Ok (List.rev !events)
+         | Error error ->
+             let route =
+               Media_limit_wire.route
+                 ~provider_id:resolved.model.provider_id
+                 ~model_id:resolved.model.model_id
+                 ~base_url:resolved.base_url
+             in
+             let _history, sent =
+               Media_limit_wire.bound_history
+                 ~session_id:request.session_id ~route request.history
+             in
+             if
+               recoveries > 0 && !events = []
+               && Media_limit_wire.record_failure
+                    ~session_id:request.session_id ~route
+                    ~problem:error.problem ~message:error.message ~sent
+             then attempt (recoveries - 1)
+             else Error (error_of_transport error))
+  in
+  attempt Media_limit_wire.max_media_recoveries
 
 let provider config request = stream config request
 

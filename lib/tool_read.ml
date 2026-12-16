@@ -139,19 +139,17 @@ let starts_with s prefix =
   String.length s >= String.length prefix
   && String.sub s 0 (String.length prefix) = prefix
 
-let media_mime bytes =
-  if starts_with bytes "\x89PNG\r\n\x1a\n" then Some "image/png"
-  else if starts_with bytes "\xff\xd8\xff" then Some "image/jpeg"
-  else if starts_with bytes "GIF87a" || starts_with bytes "GIF89a" then
-    Some "image/gif"
-  else if
-    String.length bytes >= 12
-    && String.sub bytes 0 4 = "RIFF"
-    && String.sub bytes 8 4 = "WEBP"
-  then Some "image/webp"
-  else if starts_with bytes "%PDF-" then Some "application/pdf"
-  else None
+(* read-filesystem.ts: Mime.detectMedia(first.bytes), kept only
+   for MEDIA_MIMES or Mime.audioVideo. *)
+let media_mimes =
+  [ "image/png"; "image/jpeg"; "image/gif"; "image/webp"; "application/pdf" ]
 
+let media_mime bytes =
+  match Mime.detect_media bytes with
+  | Some mime
+    when List.mem mime media_mimes || List.mem mime Mime.audio_video ->
+      Some mime
+  | _ -> None
 (* First [excerpt_chars] UTF-8 code points, as the original excerpt. *)
 let excerpt text =
   let n = String.length text in

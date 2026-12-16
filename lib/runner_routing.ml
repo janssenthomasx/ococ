@@ -1097,6 +1097,15 @@ let datetime_now () =
 
 let prepare_extended config (request : Session_runner.request) resolved =
   let request = RP.optimize_system config request resolved.model in
+  (* model-request.ts prepare: boundMedia with learned caps. *)
+  let history, _sent =
+    Media_limit_wire.bound_history ~session_id:request.session_id
+      ~route:
+        (Media_limit_wire.route ~provider_id:resolved.model.provider_id
+           ~model_id:resolved.model.model_id ~base_url:resolved.base_url)
+      request.history
+  in
+  let request = { request with history } in
   let body = Provider_openai.json_to_string (body_of config request resolved) in
   let headers =
     RP.merge_header_options
@@ -1314,10 +1323,12 @@ let stream_vertex_messages transport_request ~on_event =
   with Provider_failure e -> Error (error_of_provider e)
 
 let stream ?on_event config request =
-  match prepare config request with
-  | Error _ as error -> error
-  | Ok (Legacy _) -> RP.stream ?on_event config request
-  | Ok (Extended (resolved, transport_request)) ->
+  (* runner/{llm,step}.ts recoverMedia, as in Runner_provider. *)
+  let rec attempt recoveries =
+    match prepare config request with
+    | Error _ as error -> error
+    | Ok (Legacy _) -> RP.stream ?on_event config request
+    | Ok (Extended (resolved, transport_request)) ->
       let events = ref [] in
       let emit event =
         events := event :: !events;
@@ -1341,7 +1352,27 @@ let stream ?on_event config request =
       in
       (match result with
        | Ok () -> Ok (List.rev !events)
-       | Error _ as error -> error)
+       | Error error ->
+           let route =
+             Media_limit_wire.route
+               ~provider_id:resolved.model.provider_id
+               ~model_id:resolved.model.model_id
+               ~base_url:resolved.base_url
+           in
+           let _history, sent =
+             Media_limit_wire.bound_history
+               ~session_id:request.session_id ~route request.history
+           in
+           if
+             recoveries > 0 && !events = []
+             && Media_limit_wire.record_failure
+                  ~session_id:request.session_id ~route
+                  ~problem:error.error.type_ ~message:error.error.message
+                  ~sent
+           then attempt (recoveries - 1)
+           else Error error)
+  in
+  attempt Media_limit_wire.max_media_recoveries
 
 let provider config request = stream config request
 

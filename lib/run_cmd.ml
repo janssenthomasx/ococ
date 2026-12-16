@@ -265,20 +265,11 @@ let base64_encode bytes =
   go 0;
   Buffer.contents buf
 
+(* run.ts prepareFile: FSUtil.mimeType(file) is an extension
+   lookup with an octet-stream fallback. *)
 let mime_of_name name =
-  let lower = String.lowercase_ascii name in
-  let has suffix =
-    let n = String.length suffix and len = String.length lower in
-    len >= n && String.sub lower (len - n) n = suffix
-  in
-  if has ".png" then "image/png"
-  else if has ".jpg" || has ".jpeg" then "image/jpeg"
-  else if has ".gif" then "image/gif"
-  else if has ".webp" then "image/webp"
-  else if has ".svg" then "image/svg+xml"
-  else if has ".pdf" then "application/pdf"
-  else "application/octet-stream"
-
+  Option.value (Mime.extension_media_type name)
+    ~default:"application/octet-stream"
 let is_binary_content bytes =
   let len = String.length bytes in
   if len = 0 then false
