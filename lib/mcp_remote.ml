@@ -1,3 +1,5 @@
+let () = Sys.set_signal Sys.sigpipe Sys.Signal_ignore
+
 (* MCP remote (streamable HTTP) transport and OAuth, mirroring
    opencode:
    - transport: core/src/mcp/client.ts opens a
@@ -53,6 +55,8 @@ type challenge = {
 type error =
   | Needs_auth of { server : string; message : string; challenge : challenge }
   | Session_expired of { server : string }
+  | Request_interrupted of { server : string }
+  | Reply_lost of { server : string }
   | Http of { status : int; message : string }
   | Rpc of string
   | Rpc_code of { code : int; message : string }
@@ -63,7 +67,14 @@ type connect_error = { error : error; refusal : Mcp.connect_refusal option }
 let error_to_string = function
   | Needs_auth { message; _ } -> message
   | Session_expired { server } ->
-      Printf.sprintf "MCP session for %s expired" server
+      Printf.sprintf "MCP server session expired: %s" server
+  | Request_interrupted { server } ->
+      Printf.sprintf
+        "MCP request to %s was interrupted when the connection was replaced"
+        server
+  | Reply_lost { server } ->
+      Printf.sprintf "MCP reply from %s was lost when the response stream ended"
+        server
   | Http { status; message } -> Printf.sprintf "HTTP %d: %s" status message
   | Rpc message -> message
   | Rpc_code { message; _ } -> message
@@ -1197,6 +1208,13 @@ type client = {
   mutable listen_backoff_ms : int;
   mutable listen_generation : int;
   mutable get_stream_started : bool;
+  mutable declare_events : bool;
+  mutable declare_skills : bool;
+  mutable declare_apps : bool;
+  mutable event_types : (string, Mcp.known_event) Hashtbl.t;
+  mutable event_streams : (int, Mcp.event_stream) Hashtbl.t;
+  mutable listed_tools : Mcp.tool list;
+  mutable on_session_expired : (unit -> unit) option;
 }
 
 let terminate_timeout_ms = 1_000
@@ -1254,7 +1272,9 @@ let classify_failure client response =
           && (contains response.body "Bad Request: Server not initialized"
              || contains response.body "No valid session ID provided")))
   then begin
+    let first = not client.session_reported in
     client.session_reported <- true;
+    if first then Option.iter (fun callback -> callback ()) client.on_session_expired;
     Session_expired { server = client.name }
   end
   else
@@ -1367,6 +1387,8 @@ let changed_callback client = function
    elicitation asks on its own thread so the stream keeps
    flowing. List-changed, subscriptions-acknowledged and
    elicitation-complete notifications reach their callbacks. *)
+let events_relist_hook : (client -> unit) ref = ref (fun _ -> ())
+
 let answer_server_request client ~timeout_ms message =
   let post_json value = ignore (post client ~timeout_ms (Json.to_string value)) in
   let reply id result =
@@ -1445,6 +1467,44 @@ let answer_server_request client ~timeout_ms message =
                   handler.complete ~server:client.name ~elicitation_id
               | None -> ())
           | _ -> ())
+      | None, Some (Json.String "notifications/events/list_changed") ->
+          ignore
+            (Thread.create
+               (fun () ->
+                 if client.declare_events && client.modern then
+                   !events_relist_hook client)
+               ())
+      | None, Some (Json.String method_name)
+        when String.length method_name > 21
+             && String.sub method_name 0 21 = "notifications/events/" -> (
+          match
+            Mcp.decode_event_notification method_name
+              (Option.value ~default:(Json.Object [])
+                 (List.assoc_opt "params" fields))
+          with
+          | Some (subscription, `Message (message, heartbeat)) -> (
+              match int_of_string_opt subscription with
+              | Some id -> (
+                  match Hashtbl.find_opt client.event_streams id with
+                  | Some stream ->
+                      (match heartbeat with
+                       | Some heartbeat ->
+                           stream.Mcp.silence_ms <- heartbeat * 3
+                       | None -> ());
+                      Mcp.deliver_event stream message
+                  | None -> ())
+              | None -> ())
+          | Some (subscription, `Terminated error) -> (
+              match int_of_string_opt subscription with
+              | Some id -> (
+                  match Hashtbl.find_opt client.event_streams id with
+                  | Some stream ->
+                      stream.Mcp.terminated <- Some error;
+                      stream.Mcp.last_heard <- Unix.gettimeofday ();
+                      Mcp.poke_event_stream stream
+                  | None -> ())
+              | None -> ())
+          | None -> ())
       | None, Some (Json.String "notifications/subscriptions/acknowledged") ->
           client.listen_backoff_ms <- 1_000
       | None, Some (Json.String "notifications/tools/list_changed") ->
@@ -1469,7 +1529,7 @@ type stream = { pid : int; out : Unix.file_descr }
 (* Spawn curl for a request whose response is read incrementally:
    headers in a config pipe (token never in argv), body on stdin
    for POST. *)
-let spawn_curl client ~method_name ~body =
+let spawn_curl ?(extra_headers = []) client ~method_name ~body =
   let config_r, config_w = Unix.pipe ~cloexec:false () in
   Unix.set_close_on_exec config_w;
   let body_r, body_w = Unix.pipe () in
@@ -1501,7 +1561,7 @@ let spawn_curl client ~method_name ~body =
       Unix.close out_w;
       Unix.close err_fd;
       let config =
-        request_headers client
+        (request_headers client @ extra_headers)
         |> List.map (fun (name, value) ->
                Printf.sprintf "header = \"%s: %s\"\n" name (curl_escape value))
         |> String.concat ""
@@ -1693,7 +1753,10 @@ let rpc_error_of fields =
    notifications in the response are dispatched as they arrive,
    so an elicitation can be answered while the server holds the
    response open. A 401 refreshes once and retries. *)
-let request client ~timeout_ms method_name params =
+let request ?(headers = []) client ~timeout_ms method_name params =
+  if client.session_reported && method_name <> "server/discover" then
+    Error (Request_interrupted { server = client.name })
+  else begin
   let id = client.next_id in
   client.next_id <- id + 1;
   let params =
@@ -1719,7 +1782,7 @@ let request client ~timeout_ms method_name params =
             timeout_ms))
   in
   let rec attempt refreshed =
-    match spawn_curl client ~method_name:"POST" ~body with
+    match spawn_curl ~extra_headers:headers client ~method_name:"POST" ~body with
     | Error _ as error -> error
     | Ok stream ->
         let reader =
@@ -1774,11 +1837,9 @@ let request client ~timeout_ms method_name params =
                      timeout_error ()
                  | Ok None ->
                      kill_stream stream;
-                     Error
-                       (Transport
-                          (Printf.sprintf
-                             "MCP server %s returned no response to %s"
-                             client.name method_name))
+                     if client.session_reported then
+                       Error (Request_interrupted { server = client.name })
+                     else Error (Reply_lost { server = client.name })
                  | Ok (Some data) -> (
                      match Json.parse data with
                      | Ok (Json.Object fields as message) -> (
@@ -1804,6 +1865,7 @@ let request client ~timeout_ms method_name params =
              end)
   in
   attempt false
+  end
 
 (* A modern request that can come back asking for input: answer
    inputRequests and retry with inputResponses + requestState,
@@ -1997,6 +2059,16 @@ let start_listen client =
           [ "tools"; "prompts"; "resources" ]
     | _ -> []
   in
+  let kinds =
+    if
+      client.declare_events && client.modern
+      && (match Mcp.extension_settings client.capabilities Mcp.events_extension with
+          | Some (Json.Object fields) ->
+              List.assoc_opt "listChanged" fields = Some (Json.Bool true)
+          | _ -> false)
+    then kinds @ [ "events" ]
+    else kinds
+  in
   client.listen_kinds <- kinds;
   client.listen_generation <- client.listen_generation + 1;
   if kinds <> [] then
@@ -2137,8 +2209,35 @@ let refusal_of_error = function
   | Rpc_code _ | Rpc _ -> Some Mcp.Refusal_answered
   | _ -> None
 
+(* client.ts retrying(): transient HTTP/network failures get two
+   more attempts, 250ms then 1s, inside the caller's deadline. *)
+let is_transient = function
+  | Http { status; _ } ->
+      status = 408 || status = 429 || (status >= 500 && status <> 501)
+  | Transport _ -> true
+  | _ -> false
+
+let retrying ~timeout_ms operation =
+  let deadline = Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.0) in
+  let rec attempt delays =
+    match operation () with
+    | Error error when is_transient error -> (
+        match delays with
+        | [] -> Error error
+        | delay :: rest ->
+            let wait = float_of_int delay /. 1000.0 in
+            if Unix.gettimeofday () +. wait >= deadline then Error error
+            else begin
+              Unix.sleepf wait;
+              attempt rest
+            end)
+    | result -> result
+  in
+  attempt [ 250; 1000 ]
+
 let connect_remote_ex ?(version = "unknown") ?(provider = anonymous_provider)
     ?elicitation ?on_tools_changed ?on_prompts_changed ?on_resources_changed
+    ?on_session_expired ?(events = true) ?(skills = true) ?(apps = false)
     ?(roots = true) ~directory ~name ~global_timeout (config : Mcp.remote) =
   if config.disabled = Some true then
     Error { error = Transport "disabled"; refusal = None }
@@ -2160,7 +2259,8 @@ let connect_remote_ex ?(version = "unknown") ?(provider = anonymous_provider)
         server_info = None;
         capabilities = None;
         client_capabilities =
-          Mcp.client_capabilities ~elicitation:(elicitation <> None) ~roots;
+          Mcp.client_capabilities ~events ~skills ~apps
+            ~elicitation:(elicitation <> None) ~roots ();
         closed = false;
         session_reported = false;
         elicitation;
@@ -2172,6 +2272,13 @@ let connect_remote_ex ?(version = "unknown") ?(provider = anonymous_provider)
         listen_backoff_ms = 1_000;
         listen_generation = 0;
         get_stream_started = false;
+        declare_events = events;
+        declare_skills = skills;
+        declare_apps = apps;
+        event_types = Hashtbl.create 8;
+        event_streams = Hashtbl.create 4;
+        listed_tools = [];
+        on_session_expired;
       }
     in
     let timeout = Mcp.resolve_timeout global_timeout config.timeout in
@@ -2189,8 +2296,9 @@ let connect_remote_ex ?(version = "unknown") ?(provider = anonymous_provider)
       start_listen client;
       Ok client
     in
-    match protocol with
-    | Mcp.Legacy -> legacy startup
+    let dispatch () =
+      match protocol with
+      | Mcp.Legacy -> legacy startup
     | Mcp.V2026_07_28 -> (
         match discover ~timeout_ms:startup client with
         | Ok () -> modern ()
@@ -2221,15 +2329,36 @@ let connect_remote_ex ?(version = "unknown") ?(provider = anonymous_provider)
               in
               let remaining = startup - elapsed in
               if remaining <= 0 then fail error else legacy remaining)
+    in
+    (* Connect is retrying() in the original: transient failures
+       get two more attempts inside the startup deadline. *)
+    let deadline = Unix.gettimeofday () +. (float_of_int startup /. 1000.0) in
+    let rec attempt delays =
+      match dispatch () with
+      | Error { error; _ } as failure when is_transient error -> (
+          match delays with
+          | [] -> failure
+          | delay :: rest ->
+              let wait = float_of_int delay /. 1000.0 in
+              if Unix.gettimeofday () +. wait >= deadline then failure
+              else begin
+                Unix.sleepf wait;
+                client.session_id <- None;
+                client.session_reported <- false;
+                attempt rest
+              end)
+      | result -> result
+    in
+    attempt [ 250; 1000 ]
 
 let connect_remote ?version ?provider ?elicitation ?on_tools_changed
-    ?on_prompts_changed ?on_resources_changed ?roots ~directory ~name
-    ~global_timeout config =
+    ?on_prompts_changed ?on_resources_changed ?on_session_expired ?events
+    ?skills ?apps ?roots ~directory ~name ~global_timeout config =
   Result.map_error
     (fun (failure : connect_error) -> failure.error)
     (connect_remote_ex ?version ?provider ?elicitation ?on_tools_changed
-       ?on_prompts_changed ?on_resources_changed ?roots ~directory ~name
-       ~global_timeout config)
+       ?on_prompts_changed ?on_resources_changed ?on_session_expired ?events
+       ?skills ?apps ?roots ~directory ~name ~global_timeout config)
 
 let instructions client = client.instructions
 
@@ -2266,10 +2395,14 @@ let tools_list ?(codemode = true) ~timeout_ms client =
           let acc = acc @ tools in
           (match string_field fields "nextCursor" with
            | Some cursor when cursor <> "" -> page (Some cursor) acc
-           | _ -> Ok acc)
-      | Ok _ -> Ok acc
+           | _ ->
+               client.listed_tools <- acc;
+               Ok acc)
+      | Ok _ ->
+          client.listed_tools <- acc;
+          Ok acc
     in
-    page None []
+    retrying ~timeout_ms (fun () -> page None [])
 
 let tools_call ?elicitation ?session_id ~timeout_ms client ~name ~arguments =
   client.progress_counter <- client.progress_counter + 1;
@@ -2290,7 +2423,38 @@ let tools_call ?elicitation ?session_id ~timeout_ms client ~name ~arguments =
               ]) );
       ]
   in
-  match request_input ?elicitation client ~timeout_ms "tools/call" params with
+  let call () =
+    let headers =
+      match
+        List.find_opt
+          (fun (tool : Mcp.tool) -> tool.name = name)
+          client.listed_tools
+      with
+      | Some tool ->
+          (match Mcp.header_params tool.input_schema with
+           | Ok params ->
+               Mcp.param_headers params
+                 (Option.value ~default:(Json.Object []) arguments)
+           | Error _ -> [])
+      | None -> []
+    in
+    (* request_input has no header channel; mirror through a
+       direct request when headers are present and no elicitation
+       round-trip is expected, else the plain path. *)
+    if headers = [] then
+      request_input ?elicitation client ~timeout_ms "tools/call" params
+    else request ~headers client ~timeout_ms "tools/call" params
+  in
+  let outcome =
+    match call () with
+    | Error (Rpc_code { code; _ })
+      when client.modern && code = Mcp.header_mismatch_code -> (
+        match tools_list ~timeout_ms client with
+        | Ok _ -> call ()
+        | Error _ as error -> error)
+    | result -> result
+  in
+  match outcome with
   | Error _ as error -> error
   | Ok (Json.Object fields) ->
       let blocks =
@@ -2368,7 +2532,7 @@ let catalog_list ~capability ~method_name ~key ~decode ~timeout_ms client =
            | _ -> Ok acc)
       | Ok _ -> Ok acc
     in
-    page None []
+    retrying ~timeout_ms (fun () -> page None [])
 
 let prompts_list ~timeout_ms client =
   catalog_list ~capability:"prompts" ~method_name:"prompts/list"
@@ -2423,8 +2587,9 @@ let read_resource ?elicitation ~timeout_ms client ~uri =
   if not (advertised client "resources") then Ok None
   else
     match
-      request_input ?elicitation client ~timeout_ms "resources/read"
-        (Json.Object [ ("uri", Json.String uri) ])
+      retrying ~timeout_ms (fun () ->
+          request_input ?elicitation client ~timeout_ms "resources/read"
+            (Json.Object [ ("uri", Json.String uri) ]))
     with
     | Error _ as error -> error
     | Ok (Json.Object fields) ->
@@ -2440,3 +2605,288 @@ let read_resource ?elicitation ~timeout_ms client ~uri =
                   | _ -> []);
              })
     | Ok _ -> Ok (Some { Mcp.server = client.name; uri; contents = [] })
+
+(* ---------- MCP Events / Skills on a remote connection ---------- *)
+
+let events_offered client =
+  client.declare_events && client.modern
+  && Mcp.extension_offered client.capabilities Mcp.events_extension
+
+let skills_offered client =
+  client.declare_skills && advertised client "resources"
+  && Mcp.extension_offered client.capabilities Mcp.skills_extension
+
+let events_list ~timeout_ms client =
+  if not (events_offered client) then
+    Error (Rpc ("MCP server " ^ client.name ^ " offers no events"))
+  else
+    retrying ~timeout_ms (fun () ->
+        let rec page index cursor acc =
+          if index >= 100 then Ok acc
+          else
+            let params =
+              match cursor with
+              | Some cursor -> Json.Object [ ("cursor", Json.String cursor) ]
+              | None -> Json.Object []
+            in
+            match request client ~timeout_ms "events/list" params with
+            | Error _ as error -> error
+            | Ok (Json.Object fields) ->
+                let items =
+                  match List.assoc_opt "events" fields with
+                  | Some (Json.Array items) -> items
+                  | _ -> []
+                in
+                let acc = acc @ items in
+                (match string_field fields "nextCursor" with
+                 | Some cursor -> page (index + 1) (Some cursor) acc
+                 | None -> Ok acc)
+            | Ok _ -> Ok acc
+        in
+        match page 0 None [] with
+        | Error _ as error -> error
+        | Ok raw ->
+            let known = Hashtbl.create 8 in
+            List.iter
+              (fun entry ->
+                match Mcp.decode_event_type entry with
+                | Some event_type -> (
+                    match Mcp.known_event_of event_type with
+                    | Some known_entry ->
+                        Hashtbl.replace known event_type.Mcp.name known_entry
+                    | None -> ())
+                | None -> ())
+              raw;
+            client.event_types <- known;
+            Ok
+              (Hashtbl.fold
+                 (fun _ entry acc -> entry.Mcp.event_type :: acc)
+                 known []
+              |> List.sort (fun (a : Mcp.event_type) (b : Mcp.event_type) ->
+                     String.compare a.name b.name)))
+
+let () =
+  events_relist_hook :=
+    fun client -> ignore (events_list ~timeout_ms:30_000 client)
+
+let events_check ~timeout_ms client ~name ~arguments =
+  let known =
+    match Hashtbl.find_opt client.event_types name with
+    | Some _ as known -> known
+    | None -> (
+        match events_list ~timeout_ms client with
+        | Ok _ -> Hashtbl.find_opt client.event_types name
+        | Error _ -> None)
+  in
+  match known with
+  | Some known when List.mem "push" known.Mcp.event_type.delivery ->
+      if
+        known.Mcp.arguments_match
+          (Option.value ~default:(Json.Object []) arguments)
+      then Ok ()
+      else
+        Error
+          (Mcp.Event_rejected
+             {
+               code = -32602;
+               message =
+                 Printf.sprintf
+                   "Arguments for %s do not match its inputSchema" name;
+             })
+  | _ ->
+      Error
+        (Mcp.Event_rejected
+           {
+             code = -32023;
+             message =
+               Printf.sprintf "No push event type %s on MCP server %s" name
+                 client.name;
+           })
+
+let events_stream ~timeout_ms client ~name ?arguments ?cursor ?max_age_ms
+    ~on_message () =
+  match events_check ~timeout_ms client ~name ~arguments with
+  | Error _ as error -> error
+  | Ok () ->
+      let params =
+        Json.Object
+          ([ ("name", Json.String name) ]
+          @ (match arguments with
+             | Some arguments -> [ ("arguments", arguments) ]
+             | None -> [])
+          @ (match cursor with
+             | Some (Some cursor) -> [ ("cursor", Json.String cursor) ]
+             | Some None -> [ ("cursor", Json.Null) ]
+             | None -> [])
+          @
+          match (cursor, max_age_ms) with
+          | Some (Some _), None -> [ ("maxAgeMs", Json.Number "3600000") ]
+          | _, Some max_age ->
+              [ ("maxAgeMs", Json.Number (string_of_int max_age)) ]
+          | _ -> [])
+      in
+      let headers =
+        match Hashtbl.find_opt client.event_types name with
+        | Some known ->
+            (match Mcp.header_params known.Mcp.event_type.input_schema with
+             | Ok params ->
+                 Mcp.param_headers params
+                   (Option.value ~default:(Json.Object []) arguments)
+             | Error _ -> [])
+        | None -> []
+      in
+      let rec attempt retried =
+        let id = client.next_id in
+        (* request() allocates its own id; pre-register under the
+           id it will take so notifications route here. *)
+        let stream = Mcp.create_event_stream name in
+        Hashtbl.replace client.event_streams id stream;
+        let outcome = ref None in
+        let worker =
+          Thread.create
+            (fun () ->
+              outcome :=
+                Some
+                  (request ~headers client ~timeout_ms "events/stream" params);
+              Mcp.poke_event_stream stream)
+            ()
+        in
+        let finish result =
+          Hashtbl.remove client.event_streams id;
+          (try Unix.close stream.Mcp.wake_r with _ -> ());
+          (try Unix.close stream.Mcp.wake_w with _ -> ());
+          result
+        in
+        let rec loop () =
+          let messages =
+            Mutex.lock stream.Mcp.queue_mutex;
+            let drained = ref [] in
+            while not (Queue.is_empty stream.Mcp.queue) do
+              drained := Queue.pop stream.Mcp.queue :: !drained
+            done;
+            Mutex.unlock stream.Mcp.queue_mutex;
+            List.rev !drained
+          in
+          List.iter
+            (fun message ->
+              match message with
+              | Mcp.Event_event { name = event_name; data; _ } ->
+                  let known = Hashtbl.find_opt client.event_types name in
+                  if
+                    event_name = name
+                    && Option.fold ~none:false
+                         ~some:(fun known -> known.Mcp.data_match data)
+                         known
+                  then on_message message
+              | _ -> on_message message)
+            messages;
+          match stream.Mcp.terminated with
+          | Some error ->
+              ignore (Thread.join worker);
+              finish (Error (Mcp.Event_terminated error))
+          | None -> (
+              match !outcome with
+              | Some (Ok _) ->
+                  ignore (Thread.join worker);
+                  finish (Ok ())
+              | Some (Error error) -> (
+                  ignore (Thread.join worker);
+                  match error with
+                  | Rpc_code { code; _ }
+                    when (not retried) && code = Mcp.header_mismatch_code -> (
+                      ignore (finish (Ok ()));
+                      match events_list ~timeout_ms client with
+                      | Ok _ -> attempt true
+                      | Error error ->
+                          Error (Mcp.Event_failed (error_to_string error)))
+                  | Rpc_code { code; message }
+                    when List.mem code [ -32601; -32602; -32023; -32024; -32026 ] ->
+                      finish (Error (Mcp.Event_rejected { code; message }))
+                  | error ->
+                      finish
+                        (Error (Mcp.Event_failed (error_to_string error))))
+              | None ->
+                  let silence_deadline =
+                    stream.Mcp.last_heard
+                    +. (float_of_int stream.Mcp.silence_ms /. 1000.0)
+                  in
+                  let remaining = silence_deadline -. Unix.gettimeofday () in
+                  if remaining <= 0.0 then
+                    finish
+                      (Error
+                         (Mcp.Event_failed
+                            (Printf.sprintf
+                               "MCP server %s stopped sending event stream heartbeats"
+                               client.name)))
+                  else begin
+                    (match Unix.select [ stream.Mcp.wake_r ] [] [] remaining with
+                     | [ _ ], _, _ ->
+                         let chunk = Bytes.create 64 in
+                         ignore (Unix.read stream.Mcp.wake_r chunk 0 64)
+                     | _ -> ());
+                    loop ()
+                  end)
+        in
+        loop ()
+      in
+      attempt false
+
+let skills_list ~timeout_ms client =
+  if not (skills_offered client) then
+    Error (Rpc ("MCP server " ^ client.name ^ " does not offer skills"))
+  else
+    retrying ~timeout_ms (fun () ->
+        match request client ~timeout_ms "skills/list" (Json.Object []) with
+        | Error _ as error -> error
+        | Ok (Json.Object fields) ->
+            Ok
+              (match List.assoc_opt "skills" fields with
+               | Some (Json.Array items) -> Mcp.decode_skills items
+               | _ -> [])
+        | Ok _ -> Ok [])
+
+let skills_get ~timeout_ms client ~uri =
+  if not (skills_offered client) then
+    Error (Rpc ("MCP server " ^ client.name ^ " does not offer skills"))
+  else
+    match
+      request client ~timeout_ms "skills/get"
+        (Json.Object [ ("uri", Json.String uri) ])
+    with
+    | Error _ as error -> error
+    | Ok (Json.Object fields as result) -> (
+        let entry =
+          match List.assoc_opt "skill" fields with
+          | Some entry -> entry
+          | None -> result
+        in
+        match Mcp.decode_skill entry with
+        | Some skill -> Ok skill
+        | None -> Error (Rpc ("Invalid MCP skill entry for " ^ uri)))
+    | Ok _ -> Error (Rpc ("Invalid MCP skill entry for " ^ uri))
+
+let skills_read ~timeout_ms client (skill : Mcp.skill) ?ref () =
+  let uri = Mcp.skill_file_uri skill ref in
+  match read_resource ~timeout_ms client ~uri with
+  | Error error -> Error (`Failed (error_to_string error))
+  | Ok None ->
+      Error (`Failed ("MCP server " ^ client.name ^ " offers no resources"))
+  | Ok (Some content) -> (
+      let file =
+        List.find_map
+          (function
+            | Mcp.Resource_text { uri = part_uri; text; _ }
+              when part_uri = uri ->
+                Some { Mcp.uri; text = Some text; blob = None }
+            | Mcp.Resource_blob { uri = part_uri; blob; _ }
+              when part_uri = uri ->
+                Some { Mcp.uri; text = None; blob = Some blob }
+            | _ -> None)
+          content.Mcp.contents
+      in
+      match file with
+      | None -> Error (`Failed ("MCP skill file " ^ uri ^ " was not served"))
+      | Some file -> (
+          match Mcp.verify_skill_file skill ~uri file with
+          | Ok file -> Ok file
+          | Error mismatch -> Error (`Mismatch mismatch)))

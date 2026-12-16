@@ -199,6 +199,7 @@ type server_state = {
   mutable shared : bool;
   mutable pool_key : string option;
   mutable instructions : string option;
+  mutable skills : Mcp.skill list;
 }
 
 (* Where a server's credentials live (index.ts credentialsOf): its
@@ -229,13 +230,14 @@ type t = {
   mutable changed_events : (string * string) list;
   identity_service : Identity.service option;
   identities : (string * Identity.info) list;
+  apps : bool;
   servers : server_state list;
 }
 
 let create ~directory ?(version = "unknown") ~credentials
     ?(refresh_send = fun _ -> Error "no refresh transport")
     ?elicitation_ask ?elicitation_reply ?identity_service
-    ?(identities = []) (config : Mcp.config) =
+    ?(identities = []) ?(apps = true) (config : Mcp.config) =
   {
     directory;
     version;
@@ -249,6 +251,7 @@ let create ~directory ?(version = "unknown") ~credentials
     changed_events = [];
     identity_service;
     identities;
+    apps;
     servers =
       List.map
         (fun (name, server) ->
@@ -267,14 +270,16 @@ let create ~directory ?(version = "unknown") ~credentials
             shared = false;
             pool_key = None;
             instructions = None;
+            skills = [];
           })
         config.servers;
   }
 
 let of_config ~directory ?version ~credentials ?refresh_send ?elicitation_ask
-    ?elicitation_reply ?identity_service ?identities config =
+    ?elicitation_reply ?identity_service ?identities ?apps config =
   create ~directory ?version ~credentials ?refresh_send ?elicitation_ask
-    ?elicitation_reply ?identity_service ?identities (Mcp.of_config config)
+    ?elicitation_reply ?identity_service ?identities ?apps
+    (Mcp.of_config config)
 
 let find registry name =
   List.find_opt (fun server -> server.name = name) registry.servers
@@ -626,6 +631,7 @@ type pool_slot = {
   mutable s_prompts_stale : bool;
   mutable s_title : string option;
   mutable s_instructions : string option;
+  mutable s_skills : Mcp.skill list;
 }
 
 let pool_slots : (string, pool_slot) Hashtbl.t = Hashtbl.create 16
@@ -671,6 +677,7 @@ let disconnect server =
   server.prompts <- [];
   server.prompts_stale <- false;
   server.instructions <- None;
+  server.skills <- [];
   if server.status = Mcp.Connected then server.status <- Mcp.Pending
 
 let close_all registry = List.iter disconnect registry.servers
@@ -781,6 +788,7 @@ and connect_pooled registry server key =
       server.tools <- List.map (rename_tool server.name) slot.s_tools;
       server.prompts <- List.map (rename_prompt server.name) slot.s_prompts;
       server.prompts_stale <- slot.s_prompts_stale;
+      server.skills <- slot.s_skills;
       server.status <- Mcp.Connected;
       List.iter
         (fun kind -> record_changed registry kind server.name)
@@ -844,6 +852,7 @@ and connect_pooled registry server key =
               Mcp.connect_local_ex ~version:registry.version
                 ?elicitation:shared_elicitation ~on_tools_changed
                 ~on_prompts_changed ~on_resources_changed ~roots:false
+                ~events:true ~skills:true ~apps:registry.apps
                 ~directory:registry.directory ~name:server.name
                 ~global_timeout:registry.global_timeout local
             with
@@ -872,6 +881,7 @@ and connect_pooled registry server key =
                 ~provider:(auth_provider registry server)
                 ?elicitation:shared_elicitation ~on_tools_changed
                 ~on_prompts_changed ~on_resources_changed ~roots:false
+                ~events:true ~skills:true ~apps:registry.apps
                 ~directory:registry.directory ~name:server.name
                 ~global_timeout:registry.global_timeout remote
             with
@@ -929,6 +939,7 @@ and connect_pooled registry server key =
                   s_prompts_stale = false;
                   s_title = title;
                   s_instructions = instructions;
+                  s_skills = [];
                 }
               in
               with_pool_lock (fun () -> Hashtbl.replace pool_slots key slot);
@@ -942,6 +953,8 @@ and connect_pooled registry server key =
               load_prompts registry server connection;
               slot.s_prompts <- server.prompts;
               slot.s_prompts_stale <- server.prompts_stale;
+              load_skills registry server connection;
+              slot.s_skills <- server.skills;
               Ok ()))
 
 and load_prompts registry server connection =
@@ -958,6 +971,18 @@ and load_prompts registry server connection =
   server.prompts_stale <- false;
   record_changed registry "mcp.prompts.changed" server.name
 
+and load_skills registry server connection =
+  let timeout = catalog_timeout_of registry server in
+  let result =
+    match connection with
+    | Local_client client -> Mcp.skills_list ~timeout_ms:timeout client
+    | Remote_client client ->
+        Result.map_error Mcp_remote.error_to_string
+          (Mcp_remote.skills_list ~timeout_ms:timeout client)
+  in
+  server.skills <- Result.value ~default:[] result;
+  record_changed registry "mcp.skills.changed" server.name
+
 and connect_private registry server ?force_protocol () =
   let codemode = Mcp.server_codemode server.config in
   let on_tools_changed () = refresh_tools registry server in
@@ -966,7 +991,10 @@ and connect_private registry server ?force_protocol () =
     record_changed registry "mcp.prompts.changed" server.name
   in
   let on_resources_changed () =
-    record_changed registry "mcp.resources.changed" server.name
+    record_changed registry "mcp.resources.changed" server.name;
+    (match server.connection with
+     | Some connection -> load_skills registry server connection
+     | None -> ())
   in
   let elicitation = elicitation_handler registry in
   let finish connection title instructions tools_result =
@@ -978,6 +1006,7 @@ and connect_private registry server ?force_protocol () =
         server.tools <- tools;
         server.status <- Mcp.Connected;
         load_prompts registry server connection;
+        load_skills registry server connection;
         Ok ()
     | Error message ->
         close_connection connection;
@@ -994,6 +1023,7 @@ and connect_private registry server ?force_protocol () =
       match
         Mcp.connect_local ~version:registry.version ?elicitation
           ~on_tools_changed ~on_prompts_changed ~on_resources_changed
+          ~events:true ~skills:true ~apps:registry.apps
           ~directory:registry.directory ~name:server.name
           ~global_timeout:registry.global_timeout local
       with
@@ -1022,6 +1052,7 @@ and connect_private registry server ?force_protocol () =
         Mcp_remote.connect_remote ~version:registry.version
           ~provider:(auth_provider registry server) ?elicitation
           ~on_tools_changed ~on_prompts_changed ~on_resources_changed
+          ~events:true ~skills:true ~apps:registry.apps
           ~directory:registry.directory ~name:server.name
           ~global_timeout:registry.global_timeout remote
       with
@@ -1060,6 +1091,15 @@ let connect_one registry name =
 let all_tools registry =
   List.concat_map (fun server -> server.tools) registry.servers
 
+(* tool/mcp.ts: with MCP Apps enabled, app-only tools (visibility
+   without "model") are hidden from the model. *)
+let model_tools registry =
+  if not registry.apps then all_tools registry
+  else
+    List.filter
+      (fun tool -> List.mem "model" (Mcp.app_view tool).Mcp.visibility)
+      (all_tools registry)
+
 let effective_name (tool : Mcp.tool) = Mcp.tool_name tool.server tool.name
 
 let find_tool registry name =
@@ -1081,7 +1121,7 @@ let definitions registry : Tool_loop.definition list =
         idempotent = false;
         pinned = false;
       })
-    (all_tools registry)
+    (model_tools registry)
 
 let rec message_json_of_json = function
   | Json.Null -> Message.Null
@@ -1119,7 +1159,7 @@ let provider_tools registry : Provider_openai.tool list =
         description = Option.value ~default:"" tool.description;
         input_schema = message_json_of_json tool.input_schema;
       })
-    (all_tools registry)
+    (model_tools registry)
 
 (* ---------- executing one MCP call in the tool loop ---------- *)
 
@@ -1156,6 +1196,10 @@ let error_message_of_result (result : Mcp.call_result) =
    exactly like the built-in tools. *)
 let execute registry context (call : Tool_loop.call) =
   match find_tool registry call.name with
+  | Some tool
+    when registry.apps
+         && not (List.mem "model" (Mcp.app_view tool).Mcp.visibility) ->
+      None
   | None -> None
   | Some tool -> (
       match find registry tool.server with
@@ -1187,12 +1231,14 @@ let execute registry context (call : Tool_loop.call) =
                 in
                 let arguments = Some (json_of_message_json call.input) in
                 let elicitation = elicitation_handler registry in
-                let result =
+                let call_once connection =
                   match connection with
                   | Local_client client ->
-                      Mcp.tools_call ?elicitation
-                        ~session_id:context.session_id ~timeout_ms:timeout
-                        client ~name:tool.name ~arguments
+                      Result.map_error
+                        (fun message -> (message, false))
+                        (Mcp.tools_call ?elicitation
+                           ~session_id:context.session_id ~timeout_ms:timeout
+                           client ~name:tool.name ~arguments)
                   | Remote_client client -> (
                       match
                         Mcp_remote.tools_call ?elicitation
@@ -1206,7 +1252,30 @@ let execute registry context (call : Tool_loop.call) =
                                server.status <-
                                  Mcp_remote.status_of_error error
                            | _ -> ());
-                          Error (Mcp_remote.error_to_string error))
+                          Error
+                            ( Mcp_remote.error_to_string error,
+                              match error with
+                              | Mcp_remote.Session_expired _
+                              | Mcp_remote.Request_interrupted _ -> true
+                              | _ -> false ))
+                in
+                (* connection.ts recovering(): a session-expired or
+                   interrupted call reconnects once and retries on
+                   the replacement connection. *)
+                let result =
+                  match call_once connection with
+                  | Error (_, true) -> (
+                      match connect registry server with
+                      | Ok () -> (
+                          match server.connection with
+                          | Some replacement ->
+                              Result.map_error fst (call_once replacement)
+                          | None ->
+                              Error
+                                "MCP request was interrupted when the connection was replaced")
+                      | Error message -> Error message)
+                  | Error (message, false) -> Error message
+                  | Ok result -> Ok result
                 in
                 match result with
                 | Error message -> Tool_loop.failed call "tool.execution" message
@@ -1220,12 +1289,63 @@ let execute registry context (call : Tool_loop.call) =
                            {
                              content = content_of_result result;
                              metadata =
-                               Option.map
-                                 (fun meta ->
-                                   match message_json_of_json meta with
-                                   | Message.Object fields -> fields
-                                   | _ -> [])
-                                 result.meta;
+                               (let base =
+                                  match result.meta with
+                                  | Some meta -> (
+                                      match message_json_of_json meta with
+                                      | Message.Object fields -> fields
+                                      | _ -> [])
+                                  | None -> []
+                                in
+                                let view = Mcp.app_view tool in
+                                match
+                                  if registry.apps then view.Mcp.resource_uri
+                                  else None
+                                with
+                                | Some resource_uri ->
+                                    Some
+                                      (base
+                                      @ [
+                                          ( "mcpApp",
+                                            message_json_of_json
+                                              (Json.Object
+                                                 ([
+                                                    ( "server",
+                                                      Json.String tool.server );
+                                                    ( "resourceUri",
+                                                      Json.String resource_uri );
+                                                    ( "content",
+                                                      Json.Array
+                                                        (List.filter
+                                                           (fun block ->
+                                                             match block with
+                                                             | Json.Object fields -> (
+                                                                 match
+                                                                   Mcp.string_field
+                                                                     fields "type"
+                                                                 with
+                                                                 | Some
+                                                                     ( "text"
+                                                                     | "resource_link"
+                                                                     | "resource" ) ->
+                                                                     true
+                                                                 | _ -> false)
+                                                             | _ -> false)
+                                                           result.blocks) );
+                                                  ]
+                                                 @ (match result.structured with
+                                                    | Some structured ->
+                                                        [ ( "structuredContent",
+                                                            structured ) ]
+                                                    | None -> [])
+                                                 @
+                                                 match result.meta with
+                                                 | Some meta ->
+                                                     [ ("meta", meta) ]
+                                                 | None -> [])) );
+                                        ])
+                                | None ->
+                                    if base = [] then None else Some base);
                              output =
                                Option.map message_json_of_json result.structured;
                            })
@@ -1810,3 +1930,204 @@ let execute_prompt_command registry (entry : Mcp.prompt) input =
           |> List.map (fun (message : Mcp.prompt_message) ->
                  Mcp.prompt_message_text message.content)
           |> String.concat "\n" |> String.trim)
+
+(* ---------- MCP Apps / Skills / Events (tool/mcp.ts) ---------- *)
+
+type app_authorize =
+  action:string ->
+  resources:string list ->
+  save:string list ->
+  metadata:Json.t ->
+  [ `Allow | `Declined | `Blocked of string ]
+
+(* connection.ts recovering() for typed remote failures: reconnect
+   once on session-expired/interrupted and retry; needs_auth ends
+   the connection in needs_auth. *)
+let recovering registry server operation =
+  match operation server.connection with
+  | Error
+      (Mcp_remote.Session_expired _ | Mcp_remote.Request_interrupted _)
+    as failure -> (
+      match connect registry server with
+      | Ok () -> (
+          match server.connection with
+          | Some _ -> operation server.connection
+          | None -> failure)
+      | Error _ -> failure)
+  | Error (Mcp_remote.Needs_auth _ as error) ->
+      server.status <- Mcp_remote.status_of_error error;
+      Error error
+  | result -> result
+
+let app_call registry ~authorize ~server:server_name ~name ~input =
+  if not registry.apps then Error "MCP Apps are not enabled"
+  else
+    match find registry server_name with
+    | None ->
+        Error
+          (Printf.sprintf "MCP server %S has no tool %S its app can call"
+             server_name name)
+    | Some server -> (
+        let tool =
+          List.find_opt
+            (fun (tool : Mcp.tool) ->
+              tool.name = name
+              && List.mem "app" (Mcp.app_view tool).Mcp.visibility)
+            server.tools
+        in
+        match (tool, server.connection) with
+        | Some tool, Some _ -> (
+            let metadata =
+              Json.Object [ ("input", input); ("app", Json.Bool true) ]
+            in
+            match
+              authorize ~action:(effective_name tool) ~resources:[ "*" ]
+                ~save:[ "*" ] ~metadata
+            with
+            | `Declined -> Error "The user declined the request"
+            | `Blocked message -> Error message
+            | `Allow ->
+                let timeout = execution_timeout registry server in
+                let elicitation = elicitation_handler registry in
+                let operation connection =
+                  match connection with
+                  | Some (Local_client client) ->
+                      Result.map_error
+                        (fun message -> Mcp_remote.Rpc message)
+                        (Mcp.tools_call ?elicitation ~timeout_ms:timeout client
+                           ~name ~arguments:(Some input))
+                  | Some (Remote_client client) ->
+                      Mcp_remote.tools_call ?elicitation ~timeout_ms:timeout
+                        client ~name ~arguments:(Some input)
+                  | None -> Error (Mcp_remote.Rpc "MCP server is not connected")
+                in
+                (match recovering registry server operation with
+                 | Ok result ->
+                     Ok
+                       (Json.Object
+                          ([ ("isError", Json.Bool result.Mcp.is_error);
+                             ("content", Json.Array result.Mcp.blocks) ]
+                          @ (match result.Mcp.structured with
+                             | Some structured ->
+                                 [ ("structuredContent", structured) ]
+                             | None -> [])
+                          @
+                          match result.Mcp.meta with
+                          | Some meta -> [ ("_meta", meta) ]
+                          | None -> []))
+                 | Error error ->
+                     Ok
+                       (Json.Object
+                          [
+                            ("isError", Json.Bool true);
+                            ( "content",
+                              Json.Array
+                                [
+                                  Json.Object
+                                    [
+                                      ("type", Json.String "text");
+                                      ( "text",
+                                        Json.String
+                                          (Mcp_remote.error_to_string error) );
+                                    ];
+                                ] );
+                          ])))
+        | _ ->
+            Error
+              (Printf.sprintf "MCP server %S has no tool %S its app can call"
+                 server_name name))
+
+let app_resource registry ~authorize ~server:server_name ~uri =
+  match find registry server_name with
+  | None -> Error (not_found server_name)
+  | Some _server -> (
+      let allowed =
+        if
+          String.length uri >= 5 && String.sub uri 0 5 = "ui://"
+        then `Allow
+        else
+          authorize ~action:"opencode_read_mcp_resource"
+            ~resources:[ server_name ^ ":" ^ uri ]
+            ~save:[ server_name ^ ":*" ]
+            ~metadata:(Json.Object [ ("server", Json.String server_name); ("uri", Json.String uri) ])
+      in
+      match allowed with
+      | `Declined -> Error "The user declined the request"
+      | `Blocked message -> Error message
+      | `Allow -> (
+          match read_resource registry ~server:server_name ~uri with
+          | Ok (Some content) -> Ok content
+          | Ok None ->
+              Error
+                (Printf.sprintf "MCP server %S offers no resources"
+                   server_name)
+          | Error _ as error -> error))
+
+let skills registry =
+  List.concat_map
+    (fun server ->
+      List.map (fun skill -> (server.name, skill)) server.skills)
+    registry.servers
+
+let get_skill registry ~server:server_name ~uri =
+  match find registry server_name with
+  | None -> Error (not_found server_name)
+  | Some server -> (
+      let timeout = catalog_timeout_of registry server in
+      let operation connection =
+        match connection with
+        | Some (Local_client client) ->
+            Result.map_error
+              (fun message -> Mcp_remote.Rpc message)
+              (Mcp.skills_get ~timeout_ms:timeout client ~uri)
+        | Some (Remote_client client) ->
+            Mcp_remote.skills_get ~timeout_ms:timeout client ~uri
+        | None -> Error (Mcp_remote.Rpc "MCP server is not connected")
+      in
+      Result.map_error Mcp_remote.error_to_string
+        (recovering registry server operation))
+
+let read_skill registry ~server:server_name (skill : Mcp.skill) ?ref () =
+  match find registry server_name with
+  | None -> Error (`Failed (not_found server_name))
+  | Some server -> (
+      let timeout = execution_timeout registry server in
+      match server.connection with
+      | Some (Local_client client) ->
+          Mcp.skills_read ~timeout_ms:timeout client skill ?ref ()
+      | Some (Remote_client client) ->
+          Mcp_remote.skills_read ~timeout_ms:timeout client skill ?ref ()
+      | None -> Error (`Failed "MCP server is not connected"))
+
+let events_list registry ~server:server_name =
+  match find registry server_name with
+  | None -> Error (not_found server_name)
+  | Some server -> (
+      let timeout = catalog_timeout_of registry server in
+      let operation connection =
+        match connection with
+        | Some (Local_client client) ->
+            Result.map_error
+              (fun message -> Mcp_remote.Rpc message)
+              (Mcp.events_list ~timeout_ms:timeout client)
+        | Some (Remote_client client) ->
+            Mcp_remote.events_list ~timeout_ms:timeout client
+        | None -> Error (Mcp_remote.Rpc "MCP server is not connected")
+      in
+      Result.map_error Mcp_remote.error_to_string
+        (recovering registry server operation))
+
+let events_stream registry ~server:server_name ~name ?arguments ?cursor
+    ?max_age_ms ~on_message () =
+  match find registry server_name with
+  | None -> Error (Mcp.Event_failed (not_found server_name))
+  | Some server -> (
+      let timeout = execution_timeout registry server in
+      match server.connection with
+      | Some (Local_client client) ->
+          Mcp.events_stream ~timeout_ms:timeout client ~name ?arguments
+            ?cursor ?max_age_ms ~on_message ()
+      | Some (Remote_client client) ->
+          Mcp_remote.events_stream ~timeout_ms:timeout client ~name
+            ?arguments ?cursor ?max_age_ms ~on_message ()
+      | None -> Error (Mcp.Event_failed "MCP server is not connected"))

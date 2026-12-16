@@ -1,3 +1,5 @@
+let () = Sys.set_signal Sys.sigpipe Sys.Signal_ignore
+
 (* MCP (Model Context Protocol) client, mirroring opencode:
    - config schema: packages/schema/src/mcp.ts (LocalConfig /
      RemoteConfig / TimeoutConfig / Protocol / Status) and
@@ -773,6 +775,7 @@ type tool = {
   input_schema : Json.t;
   output_schema : Json.t option;
   annotations : Json.t option;
+  meta : Json.t option;
   codemode : bool;
 }
 
@@ -1135,6 +1138,94 @@ type pending = {
   wake : Unix.file_descr;
 }
 
+(* ---------- MCP extensions (client.ts) ---------- *)
+
+let events_extension = "io.modelcontextprotocol/events"
+let skills_extension = "io.modelcontextprotocol/skills"
+let app_extension = "io.modelcontextprotocol/ui"
+let app_mime = "text/html;profile=mcp-app"
+let subscription_id_key = "io.modelcontextprotocol/subscriptionId"
+let header_mismatch_code = -32020
+
+type event_type = {
+  name : string;
+  description : string option;
+  delivery : string list;
+  input_schema : Json.t;
+  payload_schema : Json.t;
+}
+
+type event_error = { code : int; message : string; data : Json.t option }
+
+type event_message =
+  | Event_active of { cursor : string option; truncated : bool }
+  | Event_event of {
+      event_id : string;
+      name : string;
+      timestamp : string;
+      data : Json.t;
+      cursor : string option;
+    }
+  | Event_heartbeat of { cursor : string option }
+  | Event_error_message of event_error
+
+type event_stream_error =
+  | Event_rejected of { code : int; message : string }
+  | Event_terminated of event_error
+  | Event_failed of string
+
+let event_stream_error_to_string = function
+  | Event_rejected { message; _ } -> message
+  | Event_terminated { message; _ } -> message
+  | Event_failed message -> message
+
+type header_param = { path : string list; header : string }
+
+type known_event = {
+  event_type : event_type;
+  headers : header_param list;
+  arguments_match : Json.t -> bool;
+  data_match : Json.t -> bool;
+}
+
+(* One open events/stream: notifications routed by subscription id
+   queue here; the blocking reader drains them and watches the
+   heartbeat silence deadline. *)
+type event_stream = {
+  stream_name : string;
+  queue : event_message Queue.t;
+  queue_mutex : Mutex.t;
+  wake_r : Unix.file_descr;
+  wake_w : Unix.file_descr;
+  mutable silence_ms : int;
+  mutable last_heard : float;
+  mutable terminated : event_error option;
+}
+
+let create_event_stream name =
+  let wake_r, wake_w = Unix.pipe () in
+  {
+    stream_name = name;
+    queue = Queue.create ();
+    queue_mutex = Mutex.create ();
+    wake_r;
+    wake_w;
+    silence_ms = 90_000;
+    last_heard = Unix.gettimeofday ();
+    terminated = None;
+  }
+
+let poke_event_stream stream =
+  try ignore (Unix.write stream.wake_w (Bytes.of_string "x") 0 1) with _ -> ()
+
+let deliver_event stream message =
+  Mutex.lock stream.queue_mutex;
+  Queue.add message stream.queue;
+  stream.last_heard <- Unix.gettimeofday ();
+  Mutex.unlock stream.queue_mutex;
+  poke_event_stream stream
+
+
 type client = {
   name : string;
   directory : string;
@@ -1159,6 +1250,12 @@ type client = {
   mutable on_prompts_changed : (unit -> unit) option;
   mutable on_resources_changed : (unit -> unit) option;
   mutable on_close : (string -> unit) option;
+  mutable declare_events : bool;
+  mutable declare_skills : bool;
+  mutable declare_apps : bool;
+  mutable event_types : (string, known_event) Hashtbl.t;
+  event_streams : (int, event_stream) Hashtbl.t;
+  mutable listed_tools : tool list;
   pending : (int, pending) Hashtbl.t;
   mutex : Mutex.t;
   write_mutex : Mutex.t;
@@ -1350,6 +1447,718 @@ and with_envelope client params =
     (List.filter (fun (key, _) -> key <> "_meta") fields
     @ [ ("_meta", Json.Object (envelope @ existing)) ])
 
+(* ---------- x-mcp-header mirroring (SEP-2243, client.ts) ---------- *)
+
+let base64_encode text =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let length = String.length text in
+  let buf = Buffer.create ((length + 2) / 3 * 4) in
+  let rec loop i =
+    if i < length then begin
+      let a = Char.code text.[i] in
+      let b = if i + 1 < length then Char.code text.[i + 1] else 0 in
+      let c = if i + 2 < length then Char.code text.[i + 2] else 0 in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      Buffer.add_char buf
+        (if i + 1 < length then alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+         else '=');
+      Buffer.add_char buf (if i + 2 < length then alphabet.[c land 63] else '=');
+      loop (i + 3)
+    end
+  in
+  loop 0;
+  Buffer.contents buf
+
+let base64_decode text =
+  let value = function
+    | 'A' .. 'Z' as c -> Char.code c - Char.code 'A'
+    | 'a' .. 'z' as c -> Char.code c - Char.code 'a' + 26
+    | '0' .. '9' as c -> Char.code c - Char.code '0' + 52
+    | '+' -> 62
+    | '/' -> 63
+    | _ -> -1
+  in
+  let length = String.length text in
+  if length mod 4 <> 0 then None
+  else
+    let buf = Buffer.create (length / 4 * 3) in
+    let rec loop i =
+      if i >= length then Some (Buffer.contents buf)
+      else
+        let quad = String.sub text i 4 in
+        let padding =
+          if quad.[3] = '=' then if quad.[2] = '=' then 2 else 1 else 0
+        in
+        let values =
+          List.map
+            (fun c -> if c = '=' then 0 else value c)
+            [ quad.[0]; quad.[1]; quad.[2]; quad.[3] ]
+        in
+        if List.exists (fun v -> v < 0) values then None
+        else begin
+          let n =
+            List.fold_left (fun acc v -> (acc lsl 6) lor v) 0 values
+          in
+          Buffer.add_char buf (Char.chr ((n lsr 16) land 255));
+          if padding < 2 then Buffer.add_char buf (Char.chr ((n lsr 8) land 255));
+          if padding < 1 then Buffer.add_char buf (Char.chr (n land 255));
+          loop (i + 4)
+        end
+    in
+    loop 0
+
+let header_token text =
+  text <> ""
+  && String.for_all
+       (fun c ->
+         (c >= 'a' && c <= 'z')
+         || (c >= 'A' && c <= 'Z')
+         || (c >= '0' && c <= '9')
+         || String.contains "!#$%&'*+-.^_`|~" c)
+       text
+
+let unreachable_keys =
+  [
+    "items"; "prefixItems"; "contains"; "additionalProperties";
+    "unevaluatedProperties"; "unevaluatedItems"; "propertyNames";
+    "patternProperties"; "dependentSchemas"; "oneOf"; "anyOf"; "allOf";
+    "not"; "if"; "then"; "else"; "$defs"; "definitions";
+  ]
+
+(* The annotated arguments of an input schema, or why its
+   annotations are invalid (client.ts headerParams). *)
+let header_params schema =
+  let params = ref [] in
+  let seen = Hashtbl.create 8 in
+  let rec visit node path reachable =
+    match node with
+    | Json.Array items ->
+        List.find_map (fun child -> visit child path false) items
+    | Json.Object fields -> (
+        let fault =
+          match List.assoc_opt "x-mcp-header" fields with
+          | None -> None
+          | Some header ->
+              let at =
+                match path with [] -> "<root>" | _ -> String.concat "." path
+              in
+              if (not reachable) || path = [] then
+                Some
+                  (at
+                 ^ ": x-mcp-header is only allowed on a property reached \
+                    through properties")
+              else
+                match header with
+                | Json.String header when header_token header -> (
+                    match List.assoc_opt "type" fields with
+                    | Some (Json.String ("string" | "integer" | "boolean")) ->
+                        if Hashtbl.mem seen (String.lowercase_ascii header)
+                        then
+                          Some
+                            (Printf.sprintf "%s: x-mcp-header %s is declared twice"
+                               at header)
+                        else begin
+                          Hashtbl.replace seen
+                            (String.lowercase_ascii header) ();
+                          params := { path; header } :: !params;
+                          None
+                        end
+                    | _ ->
+                        Some
+                          (at
+                         ^ ": x-mcp-header needs a string, integer or boolean \
+                            type"))
+                | _ -> Some (at ^ ": x-mcp-header is not a valid header name")
+        in
+        match fault with
+        | Some _ as fault -> fault
+        | None -> (
+            let from_properties =
+              match List.assoc_opt "properties" fields with
+              | Some (Json.Object properties) ->
+                  List.find_map
+                    (fun (key, child) -> visit child (path @ [ key ]) reachable)
+                    properties
+              | _ -> None
+            in
+            match from_properties with
+            | Some _ as fault -> fault
+            | None ->
+                List.find_map
+                  (fun (key, child) ->
+                    if not (List.mem key unreachable_keys) then None
+                    else
+                      let child =
+                        match child with
+                        | Json.Object entries
+                          when List.mem key
+                                 [
+                                   "patternProperties"; "dependentSchemas";
+                                   "$defs"; "definitions";
+                                 ] ->
+                            Json.Array (List.map snd entries)
+                        | other -> other
+                      in
+                      visit child path false)
+                  fields))
+    | _ -> None
+  in
+  match visit schema [] true with
+  | Some fault -> Error fault
+  | None -> Ok (List.rev !params)
+
+(* Mcp-Param-* headers for the annotated arguments that hold a
+   primitive value (client.ts paramHeaders). *)
+let param_headers params arguments =
+  List.filter_map
+    (fun param ->
+      let value =
+        List.fold_left
+          (fun node key ->
+            match node with
+            | Some (Json.Object fields) -> List.assoc_opt key fields
+            | _ -> None)
+          (Some arguments) param.path
+      in
+      let text =
+        match value with
+        | Some (Json.String text) -> Some text
+        | Some (Json.Bool flag) -> Some (string_of_bool flag)
+        | Some (Json.Number raw) -> (
+            match float_of_string_opt raw with
+            | Some number
+              when Float.is_finite number
+                   && (not (Float.is_integer number)
+                      || Float.abs number <= 9007199254740991.0) ->
+                Some
+                  (if Float.is_integer number then
+                     Printf.sprintf "%.0f" number
+                   else raw)
+            | _ -> None)
+        | _ -> None
+      in
+      match text with
+      | None -> None
+      | Some text ->
+          let plain =
+            text <> "" && text = String.trim text
+            && String.for_all
+                 (fun c -> c = '\t' || (c >= ' ' && c <= '~'))
+                 text
+            && not
+                 (String.length text >= 11
+                 && String.sub text 0 9 = "=?base64?"
+                 && String.sub text (String.length text - 2) 2 = "?=")
+          in
+          Some
+            ( "Mcp-Param-" ^ param.header,
+              if plain then text
+              else "=?base64?" ^ base64_encode text ^ "?=" ))
+    params
+
+(* Fails closed: a schema that can't be checked gives None.
+   Never coerces or strips fields; excess properties are an
+   error (client.ts matcher over codecFor). *)
+let matcher schema =
+  let uncheckable =
+    let rec scan = function
+      | Json.Object fields ->
+          List.mem_assoc "$ref" fields
+          || List.exists (fun (_, value) -> scan value) fields
+      | Json.Array items -> List.exists scan items
+      | _ -> false
+    in
+    scan schema
+  in
+  if uncheckable then None
+  else
+    let rec check schema value =
+      match schema with
+      | Json.Bool flag -> flag
+      | Json.Object fields -> (
+          let type_ok =
+            match List.assoc_opt "type" fields with
+            | None -> true
+            | Some (Json.String "object") -> (
+                match value with Json.Object _ -> true | _ -> false)
+            | Some (Json.String "array") -> (
+                match value with Json.Array _ -> true | _ -> false)
+            | Some (Json.String "string") -> (
+                match value with Json.String _ -> true | _ -> false)
+            | Some (Json.String "boolean") -> (
+                match value with Json.Bool _ -> true | _ -> false)
+            | Some (Json.String "null") -> value = Json.Null
+            | Some (Json.String "integer") -> (
+                match value with
+                | Json.Number raw -> (
+                    match float_of_string_opt raw with
+                    | Some number -> Float.is_integer number
+                    | None -> false)
+                | _ -> false)
+            | Some (Json.String "number") -> (
+                match value with Json.Number _ -> true | _ -> false)
+            | Some (Json.Array types) ->
+                List.exists
+                  (fun ty ->
+                    check (Json.Object [ ("type", ty) ]) value)
+                  types
+            | Some _ -> false
+          in
+          if not type_ok then false
+          else
+            let enum_ok =
+              match List.assoc_opt "enum" fields with
+              | Some (Json.Array options) -> List.mem value options
+              | _ -> true
+            in
+            let const_ok =
+              match List.assoc_opt "const" fields with
+              | Some expected -> value = expected
+              | None -> true
+            in
+            let combinators_ok =
+              (match List.assoc_opt "allOf" fields with
+               | Some (Json.Array schemas) ->
+                   List.for_all (fun schema -> check schema value) schemas
+               | _ -> true)
+              && (match List.assoc_opt "anyOf" fields with
+                  | Some (Json.Array schemas) ->
+                      List.exists (fun schema -> check schema value) schemas
+                  | _ -> true)
+              && (match List.assoc_opt "oneOf" fields with
+                  | Some (Json.Array schemas) ->
+                      List.length
+                        (List.filter (fun schema -> check schema value) schemas)
+                      = 1
+                  | _ -> true)
+              && (match List.assoc_opt "not" fields with
+                  | Some schema -> not (check schema value)
+                  | None -> true)
+            in
+            let object_ok =
+              match value with
+              | Json.Object entries ->
+                  let properties =
+                    match List.assoc_opt "properties" fields with
+                    | Some (Json.Object properties) -> properties
+                    | _ -> []
+                  in
+                  let required =
+                    match List.assoc_opt "required" fields with
+                    | Some (Json.Array items) ->
+                        List.filter_map
+                          (function Json.String key -> Some key | _ -> None)
+                          items
+                    | _ -> []
+                  in
+                  List.for_all (fun key -> List.mem_assoc key entries) required
+                  && List.for_all
+                       (fun (key, entry) ->
+                         match List.assoc_opt key properties with
+                         | Some property_schema -> check property_schema entry
+                         | None ->
+                             (* Excess properties are an error when the
+                                schema names its properties. *)
+                             properties = []
+                             ||
+                             match List.assoc_opt "additionalProperties" fields with
+                             | Some (Json.Bool true) -> true
+                             | Some (Json.Object _ as extra) -> check extra entry
+                             | _ -> false)
+                       entries
+              | _ -> true
+            in
+            let array_ok =
+              match (value, List.assoc_opt "items" fields) with
+              | Json.Array items, Some item_schema ->
+                  List.for_all (check item_schema) items
+              | _ -> true
+            in
+            enum_ok && const_ok && combinators_ok && object_ok && array_ok)
+      | _ -> true
+    in
+    Some (check schema)
+
+(* ---------- MCP Events decoding (client.ts) ---------- *)
+
+let decode_event_type value =
+  match value with
+  | Json.Object fields -> (
+      match
+        ( string_field fields "name",
+          List.assoc_opt "delivery" fields,
+          List.assoc_opt "inputSchema" fields,
+          List.assoc_opt "payloadSchema" fields )
+      with
+      | Some name, Some (Json.Array delivery), Some (Json.Object _ as input),
+        Some (Json.Object _ as payload)
+        when delivery <> []
+             && List.for_all
+                  (function Json.String _ -> true | _ -> false)
+                  delivery ->
+          Some
+            {
+              name;
+              description = string_field fields "description";
+              delivery =
+                List.filter_map
+                  (function Json.String text -> Some text | _ -> None)
+                  delivery;
+              input_schema = input;
+              payload_schema = payload;
+            }
+      | _ -> None)
+  | _ -> None
+
+let known_event_of event_type =
+  match header_params event_type.input_schema with
+  | Error _ -> None
+  | Ok headers -> (
+      match
+        (matcher event_type.input_schema, matcher event_type.payload_schema)
+      with
+      | Some arguments_match, Some data_match ->
+          Some { event_type; headers; arguments_match; data_match }
+      | _ -> None)
+
+let cursor_of fields =
+  match List.assoc_opt "cursor" fields with
+  | Some (Json.String cursor) -> Some (Some cursor)
+  | Some Json.Null | None -> Some None
+  | Some _ -> None
+
+let subscription_of fields =
+  match List.assoc_opt "_meta" fields with
+  | Some (Json.Object meta) -> (
+      match List.assoc_opt subscription_id_key meta with
+      | Some (Json.String id) -> Some id
+      | Some (Json.Number raw) -> (
+          match Json.as_int (Json.Number raw) with
+          | Some id -> Some (string_of_int id)
+          | None -> None)
+      | _ -> None)
+  | _ -> None
+
+let iso8601 text =
+  let length = String.length text in
+  length >= 20
+  && text.[4] = '-' && text.[7] = '-' && text.[10] = 'T' && text.[13] = ':'
+  &&
+  let digits from count =
+    let rec loop i =
+      i >= from + count
+      || (text.[i] >= '0' && text.[i] <= '9' && loop (i + 1))
+    in
+    from + count <= length && loop from
+  in
+  digits 0 4 && digits 5 2 && digits 8 2 && digits 11 2 && digits 14 2
+  &&
+  let month = int_of_string (String.sub text 5 2) in
+  let day = int_of_string (String.sub text 8 2) in
+  let hour = int_of_string (String.sub text 11 2) in
+  month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23
+
+(* One notifications/events/* message: its subscription id and the
+   decoded message, or a termination. Malformed notifications
+   decode to None and are dropped, as the SDK schema check does. *)
+let decode_event_notification method_name params =
+  match params with
+  | Json.Object fields -> (
+      match subscription_of fields with
+      | None -> None
+      | Some subscription -> (
+          let error_of () =
+            match List.assoc_opt "error" fields with
+            | Some (Json.Object error) -> (
+                match
+                  ( Option.bind (List.assoc_opt "code" error) Json.as_int,
+                    string_field error "message" )
+                with
+                | Some code, Some message ->
+                    Some
+                      {
+                        code;
+                        message;
+                        data = List.assoc_opt "data" error;
+                      }
+                | _ -> None)
+            | _ -> None
+          in
+          match method_name with
+          | "notifications/events/active" -> (
+              match
+                ( cursor_of fields,
+                  Option.bind (List.assoc_opt "heartbeatMs" fields) Json.as_int
+                )
+              with
+              | Some cursor, Some heartbeat when heartbeat > 0 ->
+                  Some
+                    ( subscription,
+                      `Message
+                        ( Event_active
+                            {
+                              cursor;
+                              truncated =
+                                bool_field fields "truncated"
+                                |> Option.value ~default:false;
+                            },
+                          Some heartbeat ) )
+              | _ -> None)
+          | "notifications/events/event" -> (
+              match
+                ( string_field fields "eventId",
+                  string_field fields "name",
+                  string_field fields "timestamp",
+                  List.assoc_opt "data" fields,
+                  cursor_of fields )
+              with
+              | Some event_id, Some name, Some timestamp,
+                Some (Json.Object _ as data), Some cursor
+                when iso8601 timestamp ->
+                  Some
+                    ( subscription,
+                      `Message
+                        ( Event_event
+                            { event_id; name; timestamp; data; cursor },
+                          None ) )
+              | _ -> None)
+          | "notifications/events/heartbeat" -> (
+              match cursor_of fields with
+              | Some cursor ->
+                  Some
+                    ( subscription,
+                      `Message (Event_heartbeat { cursor }, None) )
+              | None -> None)
+          | "notifications/events/error" -> (
+              match error_of () with
+              | Some error ->
+                  Some
+                    (subscription, `Message (Event_error_message error, None))
+              | None -> None)
+          | "notifications/events/terminated" -> (
+              match error_of () with
+              | Some error -> Some (subscription, `Terminated error)
+              | None -> None)
+          | _ -> None))
+  | _ -> None
+
+(* ---------- MCP Apps view (tool/mcp.ts appView) ---------- *)
+
+type app_view = { resource_uri : string option; visibility : string list }
+
+let app_view (tool : tool) =
+  let meta =
+    match tool.meta with Some (Json.Object fields) -> fields | _ -> []
+  in
+  let ui =
+    match List.assoc_opt "ui" meta with
+    | Some (Json.Object fields) -> fields
+    | _ -> []
+  in
+  let uri =
+    match string_field ui "resourceUri" with
+    | Some _ as uri -> uri
+    | None -> string_field meta "ui/resourceUri"
+  in
+  {
+    resource_uri =
+      (match uri with
+       | Some uri
+         when String.length uri >= 5 && String.sub uri 0 5 = "ui://" ->
+           Some uri
+       | _ -> None);
+    visibility =
+      (match List.assoc_opt "visibility" ui with
+       | Some (Json.Array items) ->
+           List.filter_map
+             (function Json.String text -> Some text | _ -> None)
+             items
+       | _ -> [ "model"; "app" ]);
+  }
+
+(* ---------- MCP Skills (SEP-2640, client.ts Skills) ---------- *)
+
+type skill_file_entry = { uri : string; digest : string; size : int }
+
+type skill = {
+  uri : string;
+  frontmatter : Json.t;
+  resources : [ `Dynamic | `Files of skill_file_entry list ];
+  raw : Json.t;
+}
+
+type skill_file = { uri : string; text : string option; blob : string option }
+
+type skill_mismatch = {
+  uri : string;
+  check : [ `Unlisted | `Size | `Digest | `Frontmatter ];
+  message : string;
+}
+
+let decode_skill value =
+  match value with
+  | Json.Object fields -> (
+      match
+        ( string_field fields "uri",
+          List.assoc_opt "frontmatter" fields,
+          List.assoc_opt "resources" fields )
+      with
+      | Some uri, Some (Json.Object frontmatter as frontmatter_json), resources
+        when string_field frontmatter "name" <> None
+             && string_field frontmatter "description" <> None -> (
+          match resources with
+          | Some (Json.String "dynamic") ->
+              Some
+                {
+                  uri;
+                  frontmatter = frontmatter_json;
+                  resources = `Dynamic;
+                  raw = value;
+                }
+          | Some (Json.Array items) ->
+              let files =
+                List.filter_map
+                  (function
+                    | Json.Object file -> (
+                        match
+                          ( string_field file "uri",
+                            string_field file "digest",
+                            Option.bind (List.assoc_opt "size" file) Json.as_int
+                          )
+                        with
+                        | Some uri, Some digest, Some size ->
+                            Some { uri; digest; size }
+                        | _ -> None)
+                    | _ -> None)
+                  items
+              in
+              if List.length files = List.length items then
+                Some
+                  {
+                    uri;
+                    frontmatter = frontmatter_json;
+                    resources = `Files files;
+                    raw = value;
+                  }
+              else None
+          | _ -> None)
+      | _ -> None)
+  | _ -> None
+
+(* Saved entries that still match the skill entry schema. *)
+let decode_skills entries = List.filter_map decode_skill entries
+
+let skill_name (skill : skill) =
+  match skill.frontmatter with
+  | Json.Object fields -> string_field fields "name"
+  | _ -> None
+
+(* The file a read asks for: SKILL.md by default, else the listed
+   file whose path below the skill folder is [ref]. *)
+let skill_file_uri (skill : skill) ref =
+  match ref with
+  | None -> skill.uri
+  | Some ref ->
+      let folder =
+        match String.rindex_opt skill.uri '/' with
+        | Some index -> String.sub skill.uri 0 (index + 1)
+        | None -> skill.uri ^ "/"
+      in
+      folder ^ ref
+
+(* Verify a read file against its entry: listed, size, digest,
+   and for SKILL.md the frontmatter name/description. *)
+let verify_skill_file (skill : skill) ~uri content =
+  let bytes =
+    match content with
+    | { text = Some text; _ } -> text
+    | { blob = Some blob; _ } -> (
+        match base64_decode blob with Some bytes -> bytes | None -> blob)
+    | _ -> ""
+  in
+  match skill.resources with
+  | `Dynamic -> Ok content
+  | `Files files -> (
+      match List.find_opt (fun (file : skill_file_entry) -> file.uri = uri) files with
+      | None ->
+          Error
+            {
+              uri;
+              check = `Unlisted;
+              message =
+                Printf.sprintf "MCP skill file %s is not listed in %s" uri
+                  skill.uri;
+            }
+      | Some entry ->
+          if String.length bytes <> entry.size then
+            Error
+              {
+                uri;
+                check = `Size;
+                message =
+                  Printf.sprintf
+                    "MCP skill file %s is %d bytes, listed as %d" uri
+                    (String.length bytes) entry.size;
+              }
+          else
+            let digest =
+              "sha256:" ^ Provider_bedrock.sha256_hex bytes
+            in
+            if digest <> entry.digest then
+              Error
+                {
+                  uri;
+                  check = `Digest;
+                  message =
+                    Printf.sprintf
+                      "MCP skill file %s digest %s does not match listed %s"
+                      uri digest entry.digest;
+                }
+            else if uri = skill.uri then
+              (* Frontmatter of SKILL.md must match the entry. *)
+              let field key =
+                let prefix = key ^ ":" in
+                bytes |> String.split_on_char '\n'
+                |> List.find_map (fun line ->
+                       let line = String.trim line in
+                       if
+                         String.length line > String.length prefix
+                         && String.sub line 0 (String.length prefix) = prefix
+                       then
+                         Some
+                           (String.trim
+                              (String.sub line (String.length prefix)
+                                 (String.length line - String.length prefix)))
+                       else None)
+              in
+              let listed key =
+                match skill.frontmatter with
+                | Json.Object fields -> string_field fields key
+                | _ -> None
+              in
+              if field "name" = listed "name"
+                 && field "description" = listed "description"
+              then Ok content
+              else
+                Error
+                  {
+                    uri;
+                    check = `Frontmatter;
+                    message =
+                      Printf.sprintf
+                        "MCP skill file %s frontmatter does not match its \
+                         entry"
+                        uri;
+                  }
+            else Ok content)
+
+
+
+let events_relist_hook : (client -> unit) ref = ref (fun _ -> ())
+
 (* Answer server-initiated requests the way client.ts does:
    roots/list returns the workspace directory (a shared
    connection declares no roots and leaves it unanswered),
@@ -1416,7 +2225,48 @@ let handle_server_message client message =
              needs the reader to dispatch the list response. *)
           Option.iter
             (fun callback -> ignore (Thread.create callback ()))
-            client.on_resources_changed
+            client.on_resources_changed;
+          (* MCP Skills announces a changed list as a resource
+             list change; the wiring refreshes skills there. *)
+          ()
+      | None, Some (Json.String "notifications/events/list_changed") ->
+          ignore
+            (Thread.create
+               (fun () ->
+                 if client.declare_events && client.modern then
+                   !events_relist_hook client)
+               ())
+      | None, Some (Json.String method_name)
+        when String.length method_name > 21
+             && String.sub method_name 0 21 = "notifications/events/" -> (
+          match
+            decode_event_notification method_name
+              (Option.value ~default:(Json.Object [])
+                 (List.assoc_opt "params" fields))
+          with
+          | Some (subscription, `Message (message, heartbeat)) -> (
+              match int_of_string_opt subscription with
+              | Some id -> (
+                  match Hashtbl.find_opt client.event_streams id with
+                  | Some stream ->
+                      (match heartbeat with
+                       | Some heartbeat ->
+                           stream.silence_ms <- heartbeat * 3
+                       | None -> ());
+                      deliver_event stream message
+                  | None -> ())
+              | None -> ())
+          | Some (subscription, `Terminated error) -> (
+              match int_of_string_opt subscription with
+              | Some id -> (
+                  match Hashtbl.find_opt client.event_streams id with
+                  | Some stream ->
+                      stream.terminated <- Some error;
+                      stream.last_heard <- Unix.gettimeofday ();
+                      poke_event_stream stream
+                  | None -> ())
+              | None -> ())
+          | None -> ())
       | _ -> ())
   | _ -> ()
 
@@ -1699,6 +2549,77 @@ let request_input ?elicitation client ~timeout_ms method_name params =
   in
   attempt params
 
+let request_input_ex ?elicitation client ~timeout_ms method_name params =
+  let rec attempt params =
+    match request_ex client ~timeout_ms method_name params with
+    | Error _ as error -> error
+    | Ok (Json.Object fields as result) -> (
+        match string_field fields "resultType" with
+        | Some "input_required" ->
+            let requests =
+              match List.assoc_opt "inputRequests" fields with
+              | Some (Json.Object requests) -> requests
+              | _ -> []
+            in
+            let answer (key, request) =
+              match request with
+              | Json.Object request_fields -> (
+                  let request_params =
+                    Option.value ~default:(Json.Object [])
+                      (List.assoc_opt "params" request_fields)
+                  in
+                  match string_field request_fields "method" with
+                  | Some "elicitation/create" -> (
+                      match
+                        match elicitation with
+                        | Some _ as handler -> handler
+                        | None -> client.elicitation
+                      with
+                      | Some handler ->
+                          Ok
+                            ( key,
+                              handle_elicitation ~server:client.name handler
+                                request_params )
+                      | None ->
+                          Error { code = Some (-32601); message = "Method not found: elicitation/create" })
+                  | Some "roots/list" ->
+                      if client.roots then Ok (key, roots_result client)
+                      else Error { code = Some (-32601); message = "Method not found: roots/list" }
+                  | Some other -> Error { code = Some (-32601); message = "Method not found: " ^ other }
+                  | None -> Error { code = Some (-32601); message = "Method not found" })
+              | _ -> Error { code = Some (-32601); message = "Method not found" }
+            in
+            let rec collect acc = function
+              | [] -> Ok (List.rev acc)
+              | request :: rest -> (
+                  match answer request with
+                  | Ok response -> collect (response :: acc) rest
+                  | Error _ as error -> error)
+            in
+            (match collect [] requests with
+             | Error _ as error -> error
+             | Ok responses ->
+                 let base =
+                   match params with Json.Object fields -> fields | _ -> []
+                 in
+                 let retry =
+                   Json.Object
+                     (List.filter
+                        (fun (key, _) ->
+                          key <> "inputResponses" && key <> "requestState")
+                        base
+                     @ [ ("inputResponses", Json.Object responses) ]
+                     @
+                     match List.assoc_opt "requestState" fields with
+                     | Some state -> [ ("requestState", state) ]
+                     | None -> [])
+                 in
+                 attempt retry)
+        | _ -> Ok result)
+    | Ok result -> Ok result
+  in
+  attempt params
+
 let notify client method_name params =
   send_json client
     (Json.Object
@@ -1795,6 +2716,12 @@ let spawn ?(version = "unknown") ?(roots = true) ~directory ~name (local : local
               on_prompts_changed = None;
               on_resources_changed = None;
               on_close = None;
+              declare_events = true;
+              declare_skills = true;
+              declare_apps = false;
+              event_types = Hashtbl.create 8;
+              event_streams = Hashtbl.create 8;
+              listed_tools = [];
               pending = Hashtbl.create 16;
               mutex = Mutex.create ();
               write_mutex = Mutex.create ();
@@ -1820,8 +2747,21 @@ let legacy_protocol_version = "2025-11-25"
 
 (* client.ts capabilities: elicitation form+url when a handler is
    present, roots unless this connection belongs to no directory
-   (a shared pooled one). *)
-let client_capabilities ~elicitation ~roots =
+   (a shared pooled one), and the declared extensions (Events,
+   Skills, Apps) under extensions. *)
+let client_capabilities ?(events = true) ?(skills = true) ?(apps = false)
+    ~elicitation ~roots () =
+  let extensions =
+    (if events then [ (events_extension, Json.Object []) ] else [])
+    @ (if skills then [ (skills_extension, Json.Object []) ] else [])
+    @
+    if apps then
+      [
+        ( app_extension,
+          Json.Object [ ("mimeTypes", Json.Array [ Json.String app_mime ]) ] );
+      ]
+    else []
+  in
   Json.Object
     ((if elicitation then
         [
@@ -1829,7 +2769,27 @@ let client_capabilities ~elicitation ~roots =
             Json.Object [ ("form", Json.Object []); ("url", Json.Object []) ] );
         ]
       else [])
-    @ if roots then [ ("roots", Json.Object []) ] else [])
+    @ (if roots then [ ("roots", Json.Object []) ] else [])
+    @
+    if extensions = [] then []
+    else [ ("extensions", Json.Object extensions) ])
+
+(* Whether the server offers an extension in its capabilities. *)
+let extension_offered capabilities id =
+  match capabilities with
+  | Some (Json.Object fields) -> (
+      match List.assoc_opt "extensions" fields with
+      | Some (Json.Object extensions) -> List.mem_assoc id extensions
+      | _ -> false)
+  | _ -> false
+
+let extension_settings capabilities id =
+  match capabilities with
+  | Some (Json.Object fields) -> (
+      match List.assoc_opt "extensions" fields with
+      | Some (Json.Object extensions) -> List.assoc_opt id extensions
+      | _ -> None)
+  | _ -> None
 
 let trimmed = function
   | Some text ->
@@ -1929,6 +2889,16 @@ let start_listen client =
           [ "tools"; "prompts"; "resources" ]
     | _ -> []
   in
+  let kinds =
+    if
+      client.declare_events && client.modern
+      && (match extension_settings client.capabilities events_extension with
+          | Some (Json.Object fields) ->
+              List.assoc_opt "listChanged" fields = Some (Json.Bool true)
+          | _ -> false)
+    then kinds @ [ "events" ]
+    else kinds
+  in
   client.listen_kinds <- kinds;
   client.listen_generation <- client.listen_generation + 1;
   open_listen client
@@ -1951,7 +2921,8 @@ let contains_exited message =
 (* Connect with the configured protocol (default auto). The
    structured error carries the pool refusal classification. *)
 let connect_local_ex ?version ?elicitation ?on_tools_changed
-    ?on_prompts_changed ?on_resources_changed ?(roots = true) ~directory
+    ?on_prompts_changed ?on_resources_changed ?(roots = true)
+    ?(events = true) ?(skills = true) ?(apps = false) ~directory
     ~name ~global_timeout (local : local) =
   if local.disabled = Some true then
     Error { message = "disabled"; refusal = None }
@@ -1964,8 +2935,12 @@ let connect_local_ex ?version ?elicitation ?on_tools_changed
       client.on_tools_changed <- on_tools_changed;
       client.on_prompts_changed <- on_prompts_changed;
       client.on_resources_changed <- on_resources_changed;
+      client.declare_events <- events;
+      client.declare_skills <- skills;
+      client.declare_apps <- apps;
       client.client_capabilities <-
-        client_capabilities ~elicitation:(elicitation <> None) ~roots;
+        client_capabilities ~events ~skills ~apps
+          ~elicitation:(elicitation <> None) ~roots ();
       client
     in
     let spawn_prepared () =
@@ -2032,12 +3007,13 @@ let connect_local_ex ?version ?elicitation ?on_tools_changed
 
 
 let connect_local ?version ?elicitation ?on_tools_changed ?on_prompts_changed
-    ?on_resources_changed ?roots ~directory ~name ~global_timeout local =
+    ?on_resources_changed ?roots ?events ?skills ?apps ~directory ~name
+    ~global_timeout local =
   Result.map_error
     (fun (error : connect_error) -> error.message)
     (connect_local_ex ?version ?elicitation ?on_tools_changed
-       ?on_prompts_changed ?on_resources_changed ?roots ~directory ~name
-       ~global_timeout local)
+       ?on_prompts_changed ?on_resources_changed ?roots ?events ?skills ?apps
+       ~directory ~name ~global_timeout local)
 
 let close client =
   if not client.closed then begin
@@ -2139,6 +3115,7 @@ let decode_tool ~server ~codemode value =
                           ([ ("type", Json.String "object") ] @ properties @ required @ rest);
                       output_schema = optional_object "outputSchema";
                       annotations = optional_object "annotations";
+                      meta = optional_object "_meta";
                       codemode;
                     }
               | _ -> None)
@@ -2167,8 +3144,12 @@ let tools_list ?(codemode = true) ~timeout_ms client =
           let acc = acc @ tools in
           (match List.assoc_opt "nextCursor" fields with
           | Some (Json.String cursor) when cursor <> "" -> page (Some cursor) acc
-          | _ -> Ok acc)
-      | Ok _ -> Ok acc
+          | _ ->
+              client.listed_tools <- acc;
+              Ok acc)
+      | Ok _ ->
+          client.listed_tools <- acc;
+          Ok acc
     in
     page None []
 
@@ -2240,7 +3221,21 @@ let tools_call ?elicitation ?session_id ~timeout_ms client ~name ~arguments =
               ]) );
       ]
   in
-  match request_input ?elicitation client ~timeout_ms "tools/call" params with
+  let call () =
+    request_input_ex ?elicitation client ~timeout_ms "tools/call" params
+  in
+  let result =
+    match call () with
+    | Error error
+      when client.modern && error.code = Some header_mismatch_code -> (
+        (* Headers mirrored from a stale definition: relist and
+           retry once with the fresh definition. *)
+        match tools_list ~timeout_ms client with
+        | Ok _ -> call ()
+        | Error _ -> Error error)
+    | result -> result
+  in
+  match Result.map_error (fun (error : rpc_error) -> error.message) result with
   | Error _ as error -> error
   | Ok (Json.Object fields) ->
       let blocks =
@@ -2520,3 +3515,295 @@ let prompt_message_text content =
           | _ -> "")
       | _ -> "")
   | _ -> ""
+
+(* ---------- MCP Events / Skills on a local connection ---------- *)
+
+let events_offered client =
+  client.declare_events && client.modern
+  && extension_offered client.capabilities events_extension
+
+let skills_offered client =
+  client.declare_skills && advertised client "resources"
+  && extension_offered client.capabilities skills_extension
+
+let events_list ~timeout_ms client =
+  if not (events_offered client) then
+    Error ("MCP server " ^ client.name ^ " offers no events")
+  else
+    let rec page index cursor acc =
+      if index >= 100 then Ok acc
+      else
+        let params =
+          match cursor with
+          | Some cursor -> Json.Object [ ("cursor", Json.String cursor) ]
+          | None -> Json.Object []
+        in
+        match request client ~timeout_ms "events/list" params with
+        | Error _ as error -> error
+        | Ok (Json.Object fields) ->
+            let items =
+              match List.assoc_opt "events" fields with
+              | Some (Json.Array items) -> items
+              | _ -> []
+            in
+            let acc = acc @ items in
+            (match string_field fields "nextCursor" with
+             | Some cursor -> page (index + 1) (Some cursor) acc
+             | None -> Ok acc)
+        | Ok _ -> Ok acc
+    in
+    match page 0 None [] with
+    | Error _ as error -> error
+    | Ok raw ->
+        let known = Hashtbl.create 8 in
+        List.iter
+          (fun entry ->
+            match decode_event_type entry with
+            | Some event_type -> (
+                match known_event_of event_type with
+                | Some known_entry ->
+                    Hashtbl.replace known event_type.name known_entry
+                | None -> ())
+            | None -> ())
+          raw;
+        client.event_types <- known;
+        Ok
+          (Hashtbl.fold (fun _ entry acc -> entry.event_type :: acc) known []
+          |> List.sort (fun (a : event_type) (b : event_type) -> String.compare a.name b.name))
+
+let events_check ~timeout_ms client ~name ~arguments =
+  let known =
+    match Hashtbl.find_opt client.event_types name with
+    | Some _ as known -> known
+    | None -> (
+        match events_list ~timeout_ms client with
+        | Ok _ -> Hashtbl.find_opt client.event_types name
+        | Error _ -> None)
+  in
+  match known with
+  | Some known when List.mem "push" known.event_type.delivery ->
+      if known.arguments_match (Option.value ~default:(Json.Object []) arguments)
+      then Ok ()
+      else
+        Error
+          (Event_rejected
+             {
+               code = -32602;
+               message =
+                 Printf.sprintf
+                   "Arguments for %s do not match its inputSchema" name;
+             })
+  | _ ->
+      Error
+        (Event_rejected
+           {
+             code = -32023;
+             message =
+               Printf.sprintf "No push event type %s on MCP server %s" name
+                 client.name;
+           })
+
+let events_stream ~timeout_ms client ~name ?arguments ?cursor ?max_age_ms
+    ~on_message () =
+  match events_check ~timeout_ms client ~name ~arguments with
+  | Error _ as error -> error
+  | Ok () ->
+      let params =
+        Json.Object
+          ([ ("name", Json.String name) ]
+          @ (match arguments with
+             | Some arguments -> [ ("arguments", arguments) ]
+             | None -> [])
+          @ (match cursor with
+             | Some (Some cursor) -> [ ("cursor", Json.String cursor) ]
+             | Some None -> [ ("cursor", Json.Null) ]
+             | None -> [])
+          @
+          match (cursor, max_age_ms) with
+          | Some (Some _), None -> [ ("maxAgeMs", Json.Number "3600000") ]
+          | _, Some max_age ->
+              [ ("maxAgeMs", Json.Number (string_of_int max_age)) ]
+          | _ -> [])
+      in
+      let rec attempt retried =
+        let id = client.next_id in
+        client.next_id <- id + 1;
+        let stream = create_event_stream name in
+        Hashtbl.replace client.event_streams id stream;
+        let entry = { outcome = None; wake = stream.wake_w } in
+        Mutex.lock client.mutex;
+        Hashtbl.replace client.pending id entry;
+        Mutex.unlock client.mutex;
+        let sent =
+          send_json client
+            (Json.Object
+               [
+                 ("jsonrpc", Json.String "2.0");
+                 ("id", Json.Number (string_of_int id));
+                 ("method", Json.String "events/stream");
+                 ("params", with_envelope client params);
+               ])
+        in
+        let finish result =
+          Hashtbl.remove client.event_streams id;
+          Mutex.lock client.mutex;
+          Hashtbl.remove client.pending id;
+          Mutex.unlock client.mutex;
+          (try Unix.close stream.wake_r with _ -> ());
+          (try Unix.close stream.wake_w with _ -> ());
+          result
+        in
+        match sent with
+        | Error message -> finish (Error (Event_failed message))
+        | Ok () ->
+            let cancel () =
+              ignore
+                (send_json client
+                   (Json.Object
+                      [
+                        ("jsonrpc", Json.String "2.0");
+                        ("method", Json.String "notifications/cancelled");
+                        ( "params",
+                          Json.Object
+                            [
+                              ("requestId", Json.Number (string_of_int id));
+                              ("reason", Json.String "cancelled");
+                            ] );
+                      ]))
+            in
+            let rec loop () =
+              let messages =
+                Mutex.lock stream.queue_mutex;
+                let drained = ref [] in
+                while not (Queue.is_empty stream.queue) do
+                  drained := Queue.pop stream.queue :: !drained
+                done;
+                Mutex.unlock stream.queue_mutex;
+                List.rev !drained
+              in
+              List.iter
+                (fun message ->
+                  match message with
+                  | Event_event { name = event_name; data; _ } ->
+                      let known = Hashtbl.find_opt client.event_types name in
+                      if
+                        event_name = name
+                        && Option.fold ~none:false
+                             ~some:(fun known -> known.data_match data)
+                             known
+                      then on_message message
+                  | _ -> on_message message)
+                messages;
+              match stream.terminated with
+              | Some error ->
+                  cancel ();
+                  finish (Error (Event_terminated error))
+              | None -> (
+                  match entry.outcome with
+                  | Some (Ok _) -> finish (Ok ())
+                  | Some (Error error) ->
+                      if (not retried) && error.code = Some header_mismatch_code
+                      then begin
+                        ignore (finish (Ok ()));
+                        match events_list ~timeout_ms client with
+                        | Ok _ -> attempt true
+                        | Error message -> Error (Event_failed message)
+                      end
+                      else
+                        finish
+                          (Error
+                             (match error.code with
+                              | Some code
+                                when List.mem code
+                                       [ -32601; -32602; -32023; -32024; -32026 ] ->
+                                  Event_rejected
+                                    { code; message = error.message }
+                              | _ -> Event_failed error.message))
+                  | None ->
+                      let silence_deadline =
+                        stream.last_heard
+                        +. (float_of_int stream.silence_ms /. 1000.0)
+                      in
+                      let remaining = silence_deadline -. Unix.gettimeofday () in
+                      if remaining <= 0.0 then begin
+                        cancel ();
+                        finish
+                          (Error
+                             (Event_failed
+                                (Printf.sprintf
+                                   "MCP server %s stopped sending event stream heartbeats"
+                                   client.name)))
+                      end
+                      else begin
+                        (match Unix.select [ stream.wake_r ] [] [] remaining with
+                         | [ _ ], _, _ ->
+                             let chunk = Bytes.create 64 in
+                             ignore (Unix.read stream.wake_r chunk 0 64)
+                         | _ -> ());
+                        loop ()
+                      end)
+            in
+            loop ()
+      in
+      attempt false
+
+let skills_list ~timeout_ms client =
+  if not (skills_offered client) then
+    Error ("MCP server " ^ client.name ^ " does not offer skills")
+  else
+    match request client ~timeout_ms "skills/list" (Json.Object []) with
+    | Error _ as error -> error
+    | Ok (Json.Object fields) ->
+        Ok
+          (match List.assoc_opt "skills" fields with
+           | Some (Json.Array items) -> decode_skills items
+           | _ -> [])
+    | Ok _ -> Ok []
+
+let skills_get ~timeout_ms client ~uri =
+  if not (skills_offered client) then
+    Error ("MCP server " ^ client.name ^ " does not offer skills")
+  else
+    match
+      request client ~timeout_ms "skills/get"
+        (Json.Object [ ("uri", Json.String uri) ])
+    with
+    | Error _ as error -> error
+    | Ok (Json.Object fields as result) -> (
+        let entry =
+          match List.assoc_opt "skill" fields with
+          | Some entry -> entry
+          | None -> result
+        in
+        match decode_skill entry with
+        | Some skill -> Ok skill
+        | None -> Error ("Invalid MCP skill entry for " ^ uri))
+    | Ok _ -> Error ("Invalid MCP skill entry for " ^ uri)
+
+let skills_read ~timeout_ms client (skill : skill) ?ref () =
+  let uri = skill_file_uri skill ref in
+  match read_resource ~timeout_ms client ~uri with
+  | Error error -> Error (`Failed error)
+  | Ok None ->
+      Error (`Failed ("MCP server " ^ client.name ^ " offers no resources"))
+  | Ok (Some content) -> (
+      let file =
+        List.find_map
+          (function
+            | Resource_text { uri = part_uri; text; _ } when part_uri = uri ->
+                Some { uri; text = Some text; blob = None }
+            | Resource_blob { uri = part_uri; blob; _ } when part_uri = uri ->
+                Some { uri; text = None; blob = Some blob }
+            | _ -> None)
+          content.contents
+      in
+      match file with
+      | None -> Error (`Failed ("MCP skill file " ^ uri ^ " was not served"))
+      | Some file -> (
+          match verify_skill_file skill ~uri file with
+          | Ok file -> Ok file
+          | Error mismatch -> Error (`Mismatch mismatch)))
+
+let () =
+  events_relist_hook :=
+    fun client -> ignore (events_list ~timeout_ms:30_000 client)
