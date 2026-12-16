@@ -1,0 +1,1251 @@
+(* Real provider wiring for the session runner, aligned with
+   opencode's model selection and request preparation:
+   - packages/core/src/session/runner/model.ts (session model, then
+     agent model, then the model the session last ran on, then the
+     configured/available fallback; unavailable and unselected
+     wording)
+   - packages/core/src/model-resolver.ts (variant overlays, active
+     connection before environment before settings.apiKey, keyless
+     enabled providers, unsupported package and unresolved endpoint
+     variable wording)
+   - packages/core/src/integration.ts (saved credentials are the
+     active connection ahead of env connections)
+   - packages/core/src/session/model-request.ts (output limit,
+     session affinity headers, generation options versus native
+     body overlay)
+   - packages/core/src/session/runner/to-llm-message.ts (history
+     lowering for the message subset this replica models)
+   - packages/core/src/session/to-session-error.ts (provider error
+     classification; [provider_error] keeps the transport problem as
+     its type so Session_runner's retry policy can see network and
+     timeout failures, and [session_error_type] gives the durable
+     session-error name)
+
+   Only the two protocol adapters that exist in this replica are
+   routed here: OpenAI Chat Completions (including compatible
+   packages) and Anthropic Messages (including compatible
+   packages). Other catalog packages fail with the original
+   unsupported-package wording instead of being silently sent to
+   the wrong wire protocol. *)
+
+type route = Openai_chat | Anthropic_messages
+
+let route_to_string = function
+  | Openai_chat -> Provider_openai.adapter
+  | Anthropic_messages -> Provider_anthropic.adapter
+
+type auth_source =
+  | Stored_credential of string
+  | Environment of string
+  | Configured_settings
+  | Keyless
+
+type resolved = {
+  snapshot : Models_catalog.snapshot;
+  model : Models_catalog.model_info;
+  variant : Models_catalog.variant option;
+  package : string;
+  route : route;
+  base_url : string;
+  url : string;
+  auth : Provider_transport.auth;
+  auth_source : auth_source;
+  credential_id : string option;
+  settings : Json.t option;
+  headers : (string * string) list;
+  body_overlay : Json.t option;
+  timeouts : Provider_transport.timeouts;
+}
+
+type config = {
+  catalog : Models_catalog.catalog;
+  credentials : Credential.store;
+  getenv : string -> string option;
+  configured_model : Model_ref.t option;
+  recent_model : Model_ref.t option;
+  tools : Provider_openai.tool list;
+  timeouts : Provider_transport.timeouts option;
+  curl_path : string;
+  app_name : string;
+  app_version : string;
+  app_channel : string;
+  project_id : string option;
+  on_event : Turn.event -> unit;
+}
+
+(* ---------- tool definitions ---------- *)
+
+let schema properties required =
+  Message.Object
+    [
+      ("type", Message.String "object");
+      ("properties", Message.Object properties);
+      ( "required",
+        Message.Array (List.map (fun name -> Message.String name) required) );
+      ("additionalProperties", Message.Bool false);
+    ]
+
+let string_schema description =
+  Message.Object
+    [ ("type", Message.String "string"); ("description", Message.String description) ]
+
+let integer_schema description =
+  Message.Object
+    [
+      ("type", Message.String "integer");
+      ("description", Message.String description);
+    ]
+
+let boolean_schema description =
+  Message.Object
+    [
+      ("type", Message.String "boolean");
+      ("description", Message.String description);
+    ]
+
+let tool_schemas =
+  [
+    ( "read",
+      schema
+        [
+          ("path", string_schema "File or directory to read");
+          ("offset", integer_schema "1-based line offset");
+          ("limit", integer_schema "Maximum lines to read");
+        ]
+        [ "path" ] );
+    ( "glob",
+      schema
+        [
+          ("pattern", string_schema "Glob pattern to match files");
+          ("path", string_schema "Directory to search in");
+          ("limit", integer_schema "Maximum results to return");
+        ]
+        [ "pattern" ] );
+    ( "grep",
+      schema
+        [
+          ("pattern", string_schema "Regex pattern to search for");
+          ("path", string_schema "Directory or file to search in");
+          ("include", string_schema "Glob pattern for files to include");
+          ("caseSensitive", boolean_schema "Use case-sensitive matching");
+          ("limit", integer_schema "Maximum matches to return");
+        ]
+        [ "pattern" ] );
+    ( "edit",
+      schema
+        [
+          ("path", string_schema "File to edit");
+          ("oldString", string_schema "Exact text to replace");
+          ("newString", string_schema "Replacement text");
+          ("replaceAll", boolean_schema "Replace every occurrence");
+        ]
+        [ "path"; "oldString"; "newString" ] );
+    ( "write",
+      schema
+        [
+          ("path", string_schema "File to write");
+          ("content", string_schema "File content");
+        ]
+        [ "path"; "content" ] );
+    ( "shell",
+      schema
+        [
+          ("command", string_schema "Shell command to run");
+          ("workdir", string_schema "Working directory");
+          ("timeout", integer_schema "Timeout in milliseconds");
+          ("background", boolean_schema "Run in the background");
+        ]
+        [ "command" ] );
+  ]
+
+let default_tools =
+  List.map
+    (fun (definition : Tool_loop.definition) ->
+      {
+        Provider_openai.name = definition.name;
+        description = definition.description;
+        input_schema =
+          Option.value
+            (List.assoc_opt definition.name tool_schemas)
+            ~default:(schema [] []);
+      })
+    Tool_loop.registry
+
+let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
+    ?configured_model ?recent_model ?(tools = default_tools) ?timeouts
+    ?(curl_path = "curl") ?(app_name = "opencode") ?(app_version = "unknown")
+    ?(app_channel = "unknown") ?project_id ?(on_event = fun _ -> ()) () =
+  {
+    catalog;
+    credentials;
+    getenv;
+    configured_model;
+    recent_model;
+    tools;
+    timeouts;
+    curl_path;
+    app_name;
+    app_version;
+    app_channel;
+    project_id;
+    on_event;
+  }
+
+(* ---------- errors ---------- *)
+
+let make_provider_error ?code ?(retryable = false) ~type_ ~message ?status
+    ?retry_after_ms () =
+  Session_runner.provider_error ?code ~retryable
+    { Message.type_; message; status; retryAfterMs = retry_after_ms }
+
+let no_route message =
+  make_provider_error ~type_:"provider.no-route" ~message ()
+
+let session_error_type problem =
+  match problem with
+  | "rate-limit" -> "provider.rate-limit"
+  | "quota" -> "provider.quota"
+  | "context-overflow" | "payload-too-large" | "media-limit"
+  | "invalid-reasoning" | "invalid-request" ->
+      "provider.invalid-request"
+  | "auth" -> "provider.auth"
+  | "content-policy" | "content-filter" -> "provider.content-filter"
+  | "internal" -> "provider.internal"
+  | "unknown" -> "provider.unknown"
+  | "invalid-output" | "incomplete-stream" -> "provider.invalid-output"
+  | "timeout" | "network" -> "provider.transport"
+  | "unsupported" -> "provider.unsupported-operation"
+  | "provider-configuration" -> "unknown"
+  | other -> "provider." ^ other
+
+let error_of_transport (error : Provider_transport.error) =
+  make_provider_error ?code:error.code ~retryable:error.retryable
+    ~type_:error.problem ~message:error.message ?status:error.status
+    ?retry_after_ms:error.retry_after_ms ()
+
+(* ---------- JSON helpers ---------- *)
+
+let rec message_json_of_json = function
+  | Json.Null -> Message.Null
+  | Json.Bool value -> Message.Bool value
+  | Json.Number text -> (
+      match int_of_string_opt text with
+      | Some value -> Message.Int value
+      | None -> (
+          match float_of_string_opt text with
+          | Some value -> Message.Float value
+          | None -> Message.String text))
+  | Json.String value -> Message.String value
+  | Json.Array values -> Message.Array (List.map message_json_of_json values)
+  | Json.Object fields ->
+      Message.Object
+        (List.map
+           (fun (name, value) -> (name, message_json_of_json value))
+           fields)
+
+let rec json_of_message_json = function
+  | Message.Null -> Json.Null
+  | Message.Bool value -> Json.Bool value
+  | Message.Int value -> Json.Number (string_of_int value)
+  | Message.Float value -> Json.Number (Printf.sprintf "%g" value)
+  | Message.String value -> Json.String value
+  | Message.Array values -> Json.Array (List.map json_of_message_json values)
+  | Message.Object fields ->
+      Json.Object
+        (List.map
+           (fun (name, value) -> (name, json_of_message_json value))
+           fields)
+
+let json_field name = function
+  | Some json -> Json.find name json
+  | None -> None
+
+let json_string_field name json =
+  Option.bind (json_field name json) Json.as_string
+
+let json_float_field name json =
+  Option.bind (json_field name json) Json.as_float
+
+let json_int_field name json = Option.bind (json_field name json) Json.as_int
+
+let json_bool_field name json =
+  Option.bind (json_field name json) Json.as_bool
+
+let first_some values = List.find_map Fun.id values
+
+let merge_json_options values =
+  List.fold_left Models_catalog.merge_overlay None values
+
+let merge_header_options values =
+  Option.value
+    (List.fold_left Models_catalog.merge_headers None values)
+    ~default:[]
+
+(* ---------- catalog selection ---------- *)
+
+let integration_id (snapshot : Models_catalog.snapshot) =
+  Option.value snapshot.provider.integration_id
+    ~default:snapshot.provider.id
+
+let connected_provider_ids config =
+  List.filter_map
+    (fun snapshot ->
+      if Credential.list config.credentials (integration_id snapshot) = []
+      then None
+      else Some snapshot.provider.id)
+    config.catalog
+
+let available_catalog config =
+  Models_catalog.available_catalog ~getenv:config.getenv
+    ~connected_ids:(connected_provider_ids config)
+    config.catalog
+
+let find_snapshot catalog provider_id =
+  List.find_opt
+    (fun snapshot -> snapshot.Models_catalog.provider.id = provider_id)
+    catalog
+
+let find_available catalog provider_id model_id =
+  match find_snapshot catalog provider_id with
+  | None -> None
+  | Some snapshot ->
+      List.find_opt
+        (fun (model : Models_catalog.model_info) ->
+          model.id = model_id && model.enabled && model.type_ = "chat")
+        snapshot.models
+      |> Option.map (fun model -> (snapshot, model))
+
+let model_unavailable provider_id model_id =
+  let message =
+    if provider_id = "azure-cognitive-services" then
+      Printf.sprintf
+        "Model unavailable: %s/%s. This provider has been deprecated; use \
+         azure/%s instead."
+        provider_id model_id model_id
+    else if provider_id = "google-vertex-anthropic" then
+      Printf.sprintf
+        "Model unavailable: %s/%s. This provider has been deprecated; use \
+         google-vertex/%s instead."
+        provider_id model_id model_id
+    else Printf.sprintf "Model unavailable: %s/%s" provider_id model_id
+  in
+  no_route message
+
+let last_history_model history =
+  List.rev history
+  |> List.find_map (function
+       | Message.Assistant message
+         when message.model.providerID <> "" && message.model.id <> "" ->
+           Some
+             {
+               Model_ref.provider_id = message.model.providerID;
+               model_id = message.model.id;
+               variant = message.model.variant;
+             }
+       | _ -> None)
+
+let select_model config (request : Session_runner.request) =
+  let available = available_catalog config in
+  let explicit =
+    if request.model.providerID = "" || request.model.id = "" then None
+    else
+      Some
+        {
+          Model_ref.provider_id = request.model.providerID;
+          model_id = request.model.id;
+          variant = request.model.variant;
+        }
+  in
+  match explicit with
+  | Some ref -> (
+      match find_available available ref.provider_id ref.model_id with
+      | Some (snapshot, model) -> Ok (snapshot, model, ref.variant)
+      | None -> Error (model_unavailable ref.provider_id ref.model_id))
+  | None ->
+      let preferred =
+        [
+          request.agent.model;
+          last_history_model request.history;
+          config.configured_model;
+          config.recent_model;
+        ]
+      in
+      let chosen =
+        List.find_map
+          (fun ref ->
+            Option.bind ref (fun (ref : Model_ref.t) ->
+                find_available available ref.provider_id ref.model_id
+                |> Option.map (fun (snapshot, model) ->
+                       (snapshot, model, ref.variant))))
+          preferred
+      in
+      (match chosen with
+       | Some _ as chosen -> Ok (Option.get chosen)
+       | None -> (
+           match
+             Models_catalog.default_model available ~configured:None
+               ~recent:None
+           with
+           | Some model -> (
+               match find_available available model.provider_id model.id with
+               | Some (snapshot, model) -> Ok (snapshot, model, None)
+               | None ->
+                   Error
+                     (no_route
+                        ("No model is available for session "
+                        ^ request.session_id)))
+           | None ->
+               Error
+                 (no_route
+                    ("No model is available for session "
+                    ^ request.session_id))))
+
+let resolve_variant (model : Models_catalog.model_info) variant_id =
+  match variant_id with
+  | None | Some "default" -> Ok None
+  | Some id -> (
+      match
+        List.find_opt
+          (fun (variant : Models_catalog.variant) -> variant.id = id)
+          model.variants
+      with
+      | Some variant -> Ok (Some variant)
+      | None ->
+          Error
+            (no_route
+               (Printf.sprintf "Variant unavailable for %s/%s: %s"
+                  model.provider_id model.id id)))
+
+(* ---------- package routing ---------- *)
+
+let starts_with prefix value =
+  String.length value >= String.length prefix
+  && String.sub value 0 (String.length prefix) = prefix
+
+let ends_with suffix value =
+  String.length value >= String.length suffix
+  && String.sub value
+       (String.length value - String.length suffix)
+       (String.length suffix)
+     = suffix
+
+let contains needle value = Provider_openai.contains_ci value needle
+
+let normalize_package package =
+  let package = String.trim package in
+  if starts_with "@opencode-ai/ai/" package then
+    "@opencode/ai/"
+    ^ String.sub package
+        (String.length "@opencode-ai/ai/")
+        (String.length package - String.length "@opencode-ai/ai/")
+  else if package = "@opencode/ai/providers/openai-compatible-responses" then
+    "@opencode/ai/providers/openai-compatible/responses"
+  else package
+
+let route_of_package package =
+  let package = normalize_package package in
+  let anthropic_packages =
+    [
+      "@opencode/ai/providers/anthropic";
+      "@opencode/ai/providers/anthropic-compatible";
+      "aisdk:@ai-sdk/anthropic";
+      "@ai-sdk/anthropic";
+    ]
+  in
+  let openai_chat_packages =
+    [
+      "@opencode/ai/providers/openai/chat";
+      "@opencode/ai/providers/openai-compatible";
+      "@opencode/ai/providers/opencode";
+      "@opencode/ai/providers/baseten";
+      "@opencode/ai/providers/cerebras";
+      "@opencode/ai/providers/deepinfra";
+      "@opencode/ai/providers/deepseek";
+      "@opencode/ai/providers/fireworks";
+      "@opencode/ai/providers/groq";
+      "@opencode/ai/providers/mistral";
+      "@opencode/ai/providers/openrouter";
+      "@opencode/ai/providers/togetherai";
+      "@opencode/ai/providers/xai";
+      "@opencode/ai/providers/alibaba/chat";
+      "@opencode/ai/providers/azure/chat";
+      "@opencode/ai/providers/cohere/chat";
+      "@opencode/ai/providers/digitalocean/chat";
+      "@opencode/ai/providers/meta/chat";
+      "@opencode/ai/providers/minimax/chat";
+      "@opencode/ai/providers/moonshot/chat";
+      "aisdk:@ai-sdk/openai-compatible";
+      "@ai-sdk/openai-compatible";
+    ]
+  in
+  if
+    List.mem package anthropic_packages
+    || ends_with "/messages" package
+       && starts_with "@opencode/ai/providers/" package
+       && not (contains "google-vertex" package)
+       && not (contains "amazon-bedrock" package)
+  then Some Anthropic_messages
+  else if List.mem package openai_chat_packages then Some Openai_chat
+  else None
+
+let package_of snapshot (model : Models_catalog.model_info) =
+  match model.package with
+  | Some package when String.trim package <> "" -> Some (normalize_package package)
+  | _ ->
+      let package = String.trim snapshot.Models_catalog.provider.package in
+      if package = "" then None else Some (normalize_package package)
+
+(* ---------- settings, endpoint, auth ---------- *)
+
+let substitute_variables config ~provider_id ~model_id settings base_url =
+  let missing = ref [] in
+  let buf = Buffer.create (String.length base_url) in
+  let rec go index =
+    if index < String.length base_url then
+      if
+        index + 1 < String.length base_url
+        && base_url.[index] = '$'
+        && base_url.[index + 1] = '{'
+      then
+        match String.index_from_opt base_url (index + 2) '}' with
+        | Some close ->
+            let name =
+              String.sub base_url (index + 2) (close - index - 2)
+            in
+            let value =
+              if name = "AWS_REGION" then
+                match json_string_field "region" settings with
+                | Some _ as value -> value
+                | None -> config.getenv name
+              else config.getenv name
+            in
+            (match value with
+             | Some value -> Buffer.add_string buf value
+             | None ->
+                 if not (List.mem name !missing) then
+                   missing := !missing @ [ name ];
+                 Buffer.add_string buf
+                   (String.sub base_url index (close - index + 1)));
+            go (close + 1)
+        | None ->
+            Buffer.add_char buf base_url.[index];
+            go (index + 1)
+      else begin
+        Buffer.add_char buf base_url.[index];
+        go (index + 1)
+      end
+  in
+  go 0;
+  match !missing with
+  | [] -> Ok (Buffer.contents buf)
+  | variables ->
+      Error
+        (no_route
+           (Printf.sprintf
+              "Cannot initialize %s/%s: %s %s required to resolve the \
+               provider endpoint"
+              provider_id model_id
+              (String.concat ", " variables)
+              (if List.length variables = 1 then "is" else "are")))
+
+let trim_trailing_slashes value =
+  let rec go length =
+    if length > 0 && value.[length - 1] = '/' then go (length - 1)
+    else length
+  in
+  String.sub value 0 (go (String.length value))
+
+let join_url route base_url =
+  let base = trim_trailing_slashes (String.trim base_url) in
+  match route with
+  | Openai_chat ->
+      if ends_with Provider_openai.path base then base
+      else base ^ Provider_openai.path
+  | Anthropic_messages ->
+      if ends_with Provider_anthropic.path base then base
+      else if base = "https://api.anthropic.com" then
+        base ^ "/v1" ^ Provider_anthropic.path
+      else base ^ Provider_anthropic.path
+
+let default_base_url route package provider_id =
+  match route with
+  | Anthropic_messages -> Some Provider_anthropic.default_base_url
+  | Openai_chat ->
+      if
+        package = "@opencode/ai/providers/openai/chat"
+        || provider_id = "openai"
+      then Some Provider_openai.default_base_url
+      else if provider_id = "opencode" then Some "https://opencode.ai/zen/v1"
+      else None
+
+let timeout_setting settings name =
+  match json_field name settings with
+  | Some (Json.Bool false) -> Some None
+  | Some value -> (
+      match Json.as_int value with
+      | Some ms when ms >= 0 -> Some (Some ms)
+      | _ -> None)
+  | None -> None
+
+let timeouts_of config settings (model : Models_catalog.model_info) =
+  match config.timeouts with
+  | Some timeouts -> timeouts
+  | None ->
+      let family = Option.value model.family ~default:"" in
+      let long_header =
+        starts_with "gemini" family || starts_with "deepseek" family
+      in
+      {
+        Provider_transport.total_ms =
+          Option.value (timeout_setting settings "timeout") ~default:None;
+        headers_ms =
+          Option.value
+            (timeout_setting settings "headerTimeout")
+            ~default:
+              (Some (if long_header then 600_000 else 300_000));
+        chunk_ms =
+          Option.value
+            (timeout_setting settings "chunkTimeout")
+            ~default:(Some 900_000);
+      }
+
+let auth_for_secret route secret =
+  match route with
+  | Openai_chat -> Provider_transport.openai_auth secret
+  | Anthropic_messages -> Provider_transport.anthropic_auth secret
+
+let resolve_auth config snapshot model route settings =
+  let provider = snapshot.Models_catalog.provider in
+  let credential =
+    Credential.active_entry config.credentials (integration_id snapshot)
+  in
+  let configured_secret =
+    first_some
+      [
+        Option.map
+          (fun secret -> (secret, `Api_key))
+          (match json_string_field "apiKey" settings with
+           | Some secret when secret <> "" -> Some secret
+           | _ -> None);
+        Option.map
+          (fun secret -> (secret, `Bearer))
+          (match json_string_field "authToken" settings with
+           | Some secret when secret <> "" -> Some secret
+           | _ -> None);
+        Option.map
+          (fun secret -> (secret, `Bearer))
+          (match json_string_field "accessToken" settings with
+           | Some secret when secret <> "" -> Some secret
+           | _ -> None);
+        Option.map
+          (fun secret -> (secret, `Api_key))
+          (match json_string_field "gatewayApiKey" settings with
+           | Some secret when secret <> "" -> Some secret
+           | _ -> None);
+      ]
+  in
+  let keyless =
+    provider.activation = Models_catalog.Enabled
+    || (provider.id = "opencode"
+       && not
+            (List.exists
+               (fun (cost : Models_catalog.cost) -> cost.input > 0.)
+               model.Models_catalog.cost))
+  in
+  match credential with
+  | Some entry -> (
+      match entry.value with
+      | Credential.Key { key; _ } when key <> "" ->
+          Ok
+            ( auth_for_secret route key,
+              Stored_credential entry.id,
+              Some entry.id )
+      | Credential.OAuth { access; _ } when access <> "" ->
+          Ok
+            ( Provider_transport.api_key access,
+              Stored_credential entry.id,
+              Some entry.id )
+      | Credential.External _ when keyless ->
+          Ok (Provider_transport.No_auth, Keyless, Some entry.id)
+      | _ ->
+          Error
+            (make_provider_error ~type_:"provider.auth"
+               ~message:"Authorization failed" ()))
+  | None -> (
+      let environment =
+        if snapshot.environment = [] then
+          Provider_env.env_names provider.id
+        else snapshot.environment
+      in
+      match Provider_env.lookup ~getenv:config.getenv environment with
+      | Some (name, secret) ->
+          Ok (auth_for_secret route secret, Environment name, None)
+      | None -> (
+          match configured_secret with
+          | Some (secret, `Api_key) ->
+              Ok (auth_for_secret route secret, Configured_settings, None)
+          | Some (secret, `Bearer) ->
+              Ok
+                ( Provider_transport.api_key secret,
+                  Configured_settings,
+                  None )
+          | None ->
+              if keyless then Ok (Provider_transport.No_auth, Keyless, None)
+              else
+                Error
+                  (model_unavailable provider.id model.id)))
+
+let resolve config (request : Session_runner.request) =
+  match select_model config request with
+  | Error _ as error -> error
+  | Ok (snapshot, model, variant_id) -> (
+      match resolve_variant model variant_id with
+      | Error _ as error -> error
+      | Ok variant -> (
+          let package = package_of snapshot model in
+          match package with
+          | None ->
+              Error
+                (no_route
+                   (Printf.sprintf "Unsupported package for %s/%s: %s"
+                      model.provider_id model.id "unknown"))
+          | Some package -> (
+              match route_of_package package with
+              | None ->
+                  Error
+                    (no_route
+                       (Printf.sprintf "Unsupported package for %s/%s: %s"
+                          model.provider_id model.id package))
+              | Some route ->
+                  let settings =
+                    merge_json_options
+                      [
+                        snapshot.provider.settings;
+                        model.settings;
+                        Option.bind variant (fun v -> v.settings);
+                        Some request.agent.request.settings;
+                      ]
+                  in
+                  let base_url =
+                    first_some
+                      [
+                        json_string_field "baseURL" settings;
+                        default_base_url route package model.provider_id;
+                      ]
+                  in
+                  (match base_url with
+                   | None ->
+                       Error
+                         (no_route
+                            (Printf.sprintf
+                               "Cannot initialize %s/%s: baseURL is required"
+                               model.provider_id model.id))
+                   | Some base_url -> (
+                       match
+                         substitute_variables config
+                           ~provider_id:model.provider_id ~model_id:model.id
+                           settings base_url
+                       with
+                       | Error _ as error -> error
+                       | Ok base_url -> (
+                           match
+                             resolve_auth config snapshot model route settings
+                           with
+                           | Error _ as error -> error
+                           | Ok (auth, auth_source, credential_id) ->
+                               let headers =
+                                 merge_header_options
+                                   [
+                                     snapshot.provider.headers;
+                                     model.headers;
+                                     Option.bind variant (fun v -> v.headers);
+                                     Some request.agent.request.headers;
+                                   ]
+                               in
+                               let body_overlay =
+                                 merge_json_options
+                                   [
+                                     snapshot.provider.body;
+                                     model.body;
+                                     Option.bind variant (fun v -> v.body);
+                                     Some request.agent.request.body;
+                                   ]
+                               in
+                               Ok
+                                 {
+                                   snapshot;
+                                   model;
+                                   variant;
+                                   package;
+                                   route;
+                                   base_url;
+                                   url = join_url route base_url;
+                                   auth;
+                                   auth_source;
+                                   credential_id;
+                                   settings;
+                                   headers;
+                                   body_overlay;
+                                   timeouts =
+                                     timeouts_of config settings model;
+                                 }))))))
+
+(* ---------- history lowering ---------- *)
+
+let text_of_tool_content content =
+  List.filter_map
+    (function
+      | Message.ToolText { text } -> Some text
+      | Message.ToolFile { uri; mime; name } ->
+          Some
+            (Printf.sprintf "[file %s %s %s]"
+               (Option.value name ~default:"")
+               mime uri))
+    content
+  |> String.concat "\n"
+
+let tool_input_of_state = function
+  | Message.Streaming { input } -> (
+      match Json.parse input with
+      | Ok json -> message_json_of_json json
+      | Error _ -> Message.String input)
+  | Message.Running { input; _ }
+  | Message.Completed { input; _ }
+  | Message.Error { input; _ } ->
+      Message.Object input
+
+let tool_result_of_content = function
+  | Message.Tool
+      {
+        id;
+        state = Message.Completed { content; _ };
+        _;
+      } ->
+      Some (id, text_of_tool_content content, false)
+  | Message.Tool
+      {
+        id;
+        state = Message.Error { error; content; _ };
+        _;
+      } ->
+      let text =
+        match content with
+        | Some content when content <> [] -> text_of_tool_content content
+        | _ -> error.message
+      in
+      Some (id, text, true)
+  | _ -> None
+
+let assistant_parts content =
+  let text =
+    List.filter_map
+      (function Message.Text { text; _ } -> Some text | _ -> None)
+      content
+    |> String.concat ""
+  in
+  let reasoning =
+    List.filter_map
+      (function
+        | Message.Reasoning { text; _ } when text <> "" -> Some text
+        | _ -> None)
+      content
+    |> String.concat ""
+  in
+  let signature =
+    List.find_map
+      (function
+        | Message.Reasoning { native = Some native; _ } -> (
+            match List.assoc_opt "signature" native with
+            | Some (Message.String signature) -> Some signature
+            | _ -> None)
+        | _ -> None)
+      content
+  in
+  let calls =
+    List.filter_map
+      (function
+        | Message.Tool { id; name; executed; state; _ }
+          when executed <> Some true ->
+            Some
+              {
+                Provider_openai.id;
+                name;
+                input = tool_input_of_state state;
+              }
+        | _ -> None)
+      content
+  in
+  let results = List.filter_map tool_result_of_content content in
+  (text, (if reasoning = "" then None else Some reasoning), signature, calls, results)
+
+let user_text (message : Message.t) =
+  match message with
+  | Message.User { text; skills; _ } ->
+      let skill_text =
+        Option.value skills ~default:[]
+        |> List.filter_map (function
+             | Message.Object fields -> (
+                 match List.assoc_opt "text" fields with
+                 | Some (Message.String text) -> Some text
+                 | _ -> None)
+             | _ -> None)
+      in
+      String.concat "\n\n" (skill_text @ if text = "" then [] else [ text ])
+  | _ -> ""
+
+let openai_messages (request : Session_runner.request) =
+  let system =
+    List.filter (fun text -> text <> "") request.system
+    |> List.map (fun text -> Provider_openai.System text)
+  in
+  let history =
+    List.concat_map
+      (function
+        | Message.User _ as message ->
+            let text = user_text message in
+            if text = "" then [] else [ Provider_openai.User text ]
+        | Message.Synthetic { text; _ } -> [ Provider_openai.User text ]
+        | Message.System { text; _ } -> [ Provider_openai.System text ]
+        | Message.Assistant { content; _ } ->
+            let text, reasoning, _signature, calls, results =
+              assistant_parts content
+            in
+            let assistant =
+              if text = "" && reasoning = None && calls = [] then []
+              else
+                [
+                  Provider_openai.Assistant
+                    { text; reasoning; tool_calls = calls };
+                ]
+            in
+            assistant
+            @ List.map
+                (fun (id, content, _is_error) ->
+                  Provider_openai.Tool_result { id; content })
+                results
+        | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+            [])
+      request.history
+  in
+  system @ history
+
+let anthropic_messages (request : Session_runner.request) =
+  List.concat_map
+    (function
+      | Message.User _ as message ->
+          let text = user_text message in
+          if text = "" then [] else [ Provider_anthropic.User text ]
+      | Message.Synthetic { text; _ } -> [ Provider_anthropic.User text ]
+      | Message.System _ -> []
+      | Message.Assistant { content; _ } ->
+          let text, thinking, signature, calls, results =
+            assistant_parts content
+          in
+          let assistant =
+            if text = "" && thinking = None && calls = [] then []
+            else
+              [
+                Provider_anthropic.Assistant
+                  { text; thinking; signature; tool_calls = calls };
+              ]
+          in
+          assistant
+          @ List.map
+              (fun (id, content, is_error) ->
+                Provider_anthropic.Tool_result { id; content; is_error })
+              results
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
+          [])
+    request.history
+
+let anthropic_system (request : Session_runner.request) =
+  let from_history =
+    List.filter_map
+      (function Message.System { text; _ } -> Some text | _ -> None)
+      request.history
+  in
+  List.filter (fun text -> text <> "") (request.system @ from_history)
+
+(* ---------- request construction ---------- *)
+
+let output_limit resolved =
+  let requested =
+    if resolved.model.limit_output > 0 then resolved.model.limit_output
+    else 32_000
+  in
+  min requested 256_000
+
+let generation_int names settings body =
+  List.find_map
+    (fun name ->
+      first_some [ json_int_field name body; json_int_field name settings ])
+    names
+
+let generation_float names settings body =
+  List.find_map
+    (fun name ->
+      first_some
+        [ json_float_field name body; json_float_field name settings ])
+    names
+
+let generation_string names settings body =
+  List.find_map
+    (fun name ->
+      first_some
+        [ json_string_field name body; json_string_field name settings ])
+    names
+
+let generation_stop settings body =
+  let from json =
+    match json_field "stop" json with
+    | Some (Json.String value) -> Some [ value ]
+    | Some (Json.Array values) ->
+        let strings =
+          List.filter_map Json.as_string values
+        in
+        if strings = [] then None else Some strings
+    | _ -> (
+        match json_field "stopSequences" json with
+        | Some (Json.Array values) ->
+            let strings = List.filter_map Json.as_string values in
+            if strings = [] then None else Some strings
+        | _ -> None)
+  in
+  first_some [ from body; from settings ]
+
+let apply_body_overlay body overlay =
+  match overlay with
+  | None -> body
+  | Some (Json.Object fields) ->
+      let overlay =
+        Json.Object
+          (List.filter
+             (fun (name, _) ->
+               not
+                 (List.mem name
+                    [
+                      "apiKey";
+                      "authToken";
+                      "accessToken";
+                      "gatewayApiKey";
+                      "baseURL";
+                      "timeout";
+                      "headerTimeout";
+                      "chunkTimeout";
+                      "maxTokens";
+                      "maxOutputTokens";
+                      "topP";
+                      "topK";
+                      "frequencyPenalty";
+                      "presencePenalty";
+                      "reasoningEffort";
+                      "stopSequences";
+                    ]))
+             fields)
+      in
+      let merged =
+        Models_catalog.merge_overlay
+          (Some (json_of_message_json body))
+          (Some overlay)
+      in
+      Option.value
+        (Option.map message_json_of_json merged)
+        ~default:body
+  | Some _ -> body
+
+let force_stream_and_model body model_id =
+  match body with
+  | Message.Object fields ->
+      let fields =
+        List.filter
+          (fun (name, _) -> name <> "stream" && name <> "model")
+          fields
+      in
+      Message.Object
+        (("model", Message.String model_id)
+        :: fields
+        @ [ ("stream", Message.Bool true) ])
+  | body -> body
+
+let session_headers config (request : Session_runner.request) =
+  [
+    ("x-opencode-session-id", request.session_id);
+    ("x-session-affinity", request.session_id);
+    ("X-Session-Id", request.session_id);
+    ("x-opencode-session", request.session_id);
+    ( "User-Agent",
+      Printf.sprintf "opencode/%s/%s/%s" config.app_channel
+        config.app_version config.app_name );
+    ("x-opencode-client", config.app_name);
+  ]
+  @ (match config.project_id with
+     | Some project_id -> [ ("x-opencode-project", project_id) ]
+     | None -> [])
+
+let prepare config (request : Session_runner.request) =
+  match resolve config request with
+  | Error _ as error -> error
+  | Ok resolved ->
+      let settings = resolved.settings in
+      let overlay = resolved.body_overlay in
+      let max_tokens =
+        match
+          generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]
+            settings overlay
+        with
+        | Some value when value > 0 -> Some value
+        | _ -> Some (output_limit resolved)
+      in
+      let temperature =
+        if resolved.model.capabilities.temperature = Some false then None
+        else generation_float [ "temperature" ] settings overlay
+      in
+      let tools =
+        if resolved.model.capabilities.tools then config.tools else []
+      in
+      let body =
+        match resolved.route with
+        | Openai_chat ->
+            let reasoning_effort =
+              match
+                generation_string
+                  [ "reasoningEffort"; "reasoning_effort"; "effort" ]
+                  settings overlay
+              with
+              | Some _ as value -> value
+              | None -> (
+                  match resolved.variant with
+                  | Some variant
+                    when List.mem variant.id
+                           [
+                             "none";
+                             "minimal";
+                             "low";
+                             "medium";
+                             "high";
+                             "xhigh";
+                             "max";
+                           ] ->
+                      Some variant.id
+                  | _ -> None)
+            in
+            let provider_request =
+              {
+                (Provider_openai.default_request
+                   ~provider:resolved.model.provider_id
+                   ~model:resolved.model.model_id
+                   (openai_messages request))
+                with
+                Provider_openai.tools;
+                max_tokens;
+                temperature;
+                top_p = generation_float [ "topP"; "top_p" ] settings overlay;
+                frequency_penalty =
+                  generation_float
+                    [ "frequencyPenalty"; "frequency_penalty" ]
+                    settings overlay;
+                presence_penalty =
+                  generation_float
+                    [ "presencePenalty"; "presence_penalty" ]
+                    settings overlay;
+                seed = generation_int [ "seed" ] settings overlay;
+                stop = generation_stop settings overlay;
+                reasoning_effort;
+                stream_usage =
+                  Option.value
+                    (json_bool_field "streamUsage" settings)
+                    ~default:true;
+              }
+            in
+            Provider_openai.body provider_request
+        | Anthropic_messages ->
+            let thinking =
+              match json_field "thinking" overlay with
+              | Some _ -> None
+              | None -> (
+                  match json_field "thinking" settings with
+                  | Some (Json.Object fields) -> (
+                      match Json.find "type" (Json.Object fields) with
+                      | Some (Json.String "adaptive") ->
+                          Some Provider_anthropic.Adaptive
+                      | Some (Json.String "disabled") ->
+                          Some Provider_anthropic.Disabled
+                      | Some (Json.String "enabled") ->
+                          Some
+                            (Provider_anthropic.Enabled
+                               (Option.value
+                                  (Option.bind
+                                     (Json.find "budget_tokens"
+                                        (Json.Object fields))
+                                     Json.as_int)
+                                  ~default:1024))
+                      | _ -> None)
+                  | Some (Json.Bool true) -> Some Provider_anthropic.Adaptive
+                  | Some (Json.Bool false) -> Some Provider_anthropic.Disabled
+                  | _ -> None)
+            in
+            let provider_request =
+              {
+                (Provider_anthropic.default_request
+                   ~model:resolved.model.model_id
+                   (anthropic_messages request))
+                with
+                Provider_anthropic.system = anthropic_system request;
+                tools;
+                max_tokens;
+                temperature;
+                top_p = generation_float [ "topP"; "top_p" ] settings overlay;
+                top_k = generation_int [ "topK"; "top_k" ] settings overlay;
+                stop_sequences = generation_stop settings overlay;
+                thinking;
+              }
+            in
+            Provider_anthropic.body provider_request
+      in
+      let body =
+        body |> fun body -> apply_body_overlay body overlay
+        |> fun body -> force_stream_and_model body resolved.model.model_id
+      in
+      let headers =
+        merge_header_options
+          [
+            (match resolved.route with
+             | Anthropic_messages -> Some Provider_anthropic.headers
+             | Openai_chat -> None);
+            Some resolved.headers;
+            Some (session_headers config request);
+          ]
+      in
+      let transport_request =
+        Provider_transport.make_request ~url:resolved.url
+          ~body:(Provider_openai.json_to_string body)
+          ~headers ~auth:resolved.auth ~timeouts:resolved.timeouts
+          ~curl_path:config.curl_path ()
+      in
+      Ok (resolved, transport_request)
+
+let stream ?on_event config request =
+  match prepare config request with
+  | Error _ as error -> error
+  | Ok (resolved, transport_request) ->
+      let events = ref [] in
+      let emit event =
+        events := event :: !events;
+        config.on_event event;
+        Option.iter (fun callback -> callback event) on_event
+      in
+      let result =
+        match resolved.route with
+        | Openai_chat ->
+            Provider_transport.stream_openai transport_request ~on_event:emit
+        | Anthropic_messages ->
+            Provider_transport.stream_anthropic transport_request
+              ~on_event:emit
+      in
+      (match result with
+       | Ok _ -> Ok (List.rev !events)
+       | Error error -> Error (error_of_transport error))
+
+let provider config request = stream config request
+
+let make_provider = provider
