@@ -161,6 +161,62 @@ let () =
   assert (Cli.run [| "opencode"; "run"; "hello" |] = 1);
   assert (Cli.run [| "opencode"; "session"; "list"; "--format"; "json" |] = 0);
   assert (Cli.run [| "opencode"; "auth"; "list" |] = 0);
+  (* Conformance help surface: top-level and nested help for
+     upgrade/update/uninstall/api/reload/machine/pair and
+     auth/mcp/plugin/machine subcommands, unknown subcommand with
+     --help printing parent help, upgrade unknown-flag shape. *)
+  assert (contains Cli.upgrade_help "opencode upgrade [flags] [<target>]");
+  assert (contains Cli.machine_help "Manage remote machines");
+  assert (contains Cli.pair_help "one-time links");
+  List.iter
+    (fun argv -> assert (Cli.run argv = 0))
+    [
+      [| "opencode"; "upgrade"; "--help" |];
+      [| "opencode"; "update"; "--help" |];
+      [| "opencode"; "uninstall"; "--help" |];
+      [| "opencode"; "api"; "--help" |];
+      [| "opencode"; "reload"; "--help" |];
+      [| "opencode"; "machine"; "--help" |];
+      [| "opencode"; "pair"; "--help" |];
+      [| "opencode"; "auth"; "login"; "--help" |];
+      [| "opencode"; "auth"; "logout"; "--help" |];
+      [| "opencode"; "auth"; "export"; "--help" |];
+      [| "opencode"; "auth"; "import"; "--help" |];
+      [| "opencode"; "auth"; "switch"; "--help" |];
+      [| "opencode"; "mcp"; "auth"; "--help" |];
+      [| "opencode"; "mcp"; "logout"; "--help" |];
+      [| "opencode"; "plugin"; "add"; "--help" |];
+      [| "opencode"; "plugin"; "check"; "--help" |];
+      [| "opencode"; "plugin"; "update"; "--help" |];
+      [| "opencode"; "plugin"; "remove"; "--help" |];
+      [| "opencode"; "machine"; "add"; "--help" |];
+      [| "opencode"; "machine"; "list"; "--help" |];
+      [| "opencode"; "machine"; "remove"; "--help" |];
+      [| "opencode"; "machine"; "update"; "--help" |];
+      [| "opencode"; "auth"; "definitelynotacommand"; "--help" |];
+      [| "opencode"; "session"; "definitelynotacommand"; "--help" |];
+      [| "opencode"; "debug"; "definitelynotacommand"; "--help" |];
+      [| "opencode"; "mcp"; "definitelynotacommand"; "--help" |];
+      [| "opencode"; "plugin"; "definitelynotacommand"; "--help" |];
+      [| "opencode"; "service"; "definitelynotacommand"; "--help" |];
+      [| "opencode"; "machine"; "definitelynotacommand"; "--help" |];
+    ];
+  List.iter
+    (fun argv -> assert (Cli.run argv = 1))
+    [
+      [| "opencode"; "upgrade"; "--badflag" |];
+      [| "opencode"; "update"; "--badflag" |];
+      [| "opencode"; "api"; "--badflag" |];
+      [| "opencode"; "api" |];
+      [| "opencode"; "machine"; "--badflag" |];
+      [| "opencode"; "machine"; "badcmd" |];
+      [| "opencode"; "machine"; "add" |];
+      [| "opencode"; "auth"; "badcmd" |];
+      [| "opencode"; "session"; "badcmd" |];
+      [| "opencode"; "plugin"; "add" |];
+      [| "opencode"; "plugin"; "remove" |];
+      [| "opencode"; "mcp"; "logout" |];
+    ];
   (* Regression (live run hang): with a message argument, an open,
      silent socket stdin (spawn's default stdio) must not hold the
      run; read_piped_input gives up after the grace period. A pipe

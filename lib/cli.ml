@@ -580,6 +580,366 @@ let plugin_list_help =
       "";
     ]
 
+let upgrade_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Upgrade OpenCode to the latest or a specific version";
+      "";
+      "USAGE";
+      "  opencode upgrade [flags] [<target>]";
+      "";
+      "ARGUMENTS";
+      "  target string    Version to upgrade to (with or without a leading v) (optional)";
+      "";
+      "FLAGS";
+      "  --method, -m choice    Installation method to use (choices: curl, npm, pnpm, bun, yarn, vp, brew, winget)";
+      "";
+      global_flags;
+      "";
+    ]
+
+let uninstall_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Uninstall OpenCode, keeping session data, configuration, and state";
+      "";
+      "USAGE";
+      "  opencode uninstall [flags]";
+      "";
+      "FLAGS";
+      "  --dry-run      Show what would be removed without removing";
+      "  --force, -f    Skip confirmation prompts";
+      "";
+      global_flags;
+      "";
+    ]
+
+let api_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Make a request to the running server";
+      "";
+      "USAGE";
+      "  opencode api [flags] <operation | method path...>";
+      "";
+      "ARGUMENTS";
+      "  operation | method path... string OpenAPI operation ID, or an HTTP method followed by a path";
+      "";
+      "FLAGS";
+      "  --data, -d string      Request body";
+      "  --header, -H string    Request header in name:value form";
+      "  --param key=value      OpenAPI path or query parameter";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let reload_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Reload configuration";
+      "";
+      "USAGE";
+      "  opencode reload [flags]";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let machine_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Manage remote machines";
+      "";
+      "USAGE";
+      "  opencode machine <subcommand> [flags]";
+      "";
+      server_global_flags;
+      "";
+      "SUBCOMMANDS";
+      "  add       Add a machine and print a one-time join string";
+      "  list      List machines";
+      "  remove    Remove a machine";
+      "  update    Update a machine's worker";
+      "";
+    ]
+
+let pair_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Print one-time links to connect a browser or app";
+      "";
+      "USAGE";
+      "  opencode pair [flags]";
+      "";
+      "FLAGS";
+      "  --url string    Use an external HTTP(S) server URL in pairing links";
+      "  --remote        Pair through the OpenTunnel remote address, enabling remote access if needed (exposes the server to the internet)";
+      "  --yes, -y       Accept exposing the server to the internet when --remote enables remote access for the first time (required without an interactive terminal)";
+      "";
+      global_flags;
+      "";
+    ]
+
+let auth_login_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  connect an integration";
+      "";
+      "USAGE";
+      "  opencode auth login [flags] [<target>]";
+      "";
+      "ARGUMENTS";
+      "  target string    Integration ID, name, or well-known provider URL (optional)";
+      "";
+      "FLAGS";
+      "  --method string    Authentication method ID";
+      "  --answer string    Provider form answer (key=value; repeat for multiple fields)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let auth_logout_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  log out of a saved account";
+      "";
+      "USAGE";
+      "  opencode auth logout [flags] [<target>] [<credential>]";
+      "";
+      "ARGUMENTS";
+      "  target string        Integration ID or name (optional)";
+      "  credential string    Credential ID or label (opens an account picker when omitted) (optional)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let auth_export_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  print stored credentials, including secrets, as JSON";
+      "";
+      "USAGE";
+      "  opencode auth export [flags] [<target>]";
+      "";
+      "ARGUMENTS";
+      "  target string    Integration ID or name (exports every integration when omitted) (optional)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let auth_import_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  import credentials exported by auth export";
+      "";
+      "USAGE";
+      "  opencode auth import [flags] [<file>]";
+      "";
+      "ARGUMENTS";
+      "  file string    JSON file to import (reads stdin when omitted) (optional)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let auth_switch_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  switch the active account for an integration";
+      "";
+      "USAGE";
+      "  opencode auth switch [flags] [<target>] [<credential>]";
+      "";
+      "ARGUMENTS";
+      "  target string        Integration ID or name (optional)";
+      "  credential string    Credential ID or label (opens an account picker when omitted) (optional)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let mcp_auth_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Authenticate with an OAuth-capable remote MCP server";
+      "";
+      "USAGE";
+      "  opencode mcp auth [flags] [<name>]";
+      "";
+      "ARGUMENTS";
+      "  name string    Name of the MCP server (optional)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let mcp_logout_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Remove stored OAuth credentials for an MCP server";
+      "";
+      "USAGE";
+      "  opencode mcp logout [flags] <name>";
+      "";
+      "ARGUMENTS";
+      "  name string    Name of the MCP server";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let plugin_add_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Install a plugin and add it to the global configuration";
+      "";
+      "USAGE";
+      "  opencode plugin add [flags] <package>";
+      "";
+      "ARGUMENTS";
+      "  package string    npm registry or Git package specifier";
+      "";
+      global_flags;
+      "";
+    ]
+
+let plugin_check_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Check package plugins for updates";
+      "";
+      "USAGE";
+      "  opencode plugin check [flags] [<target>]";
+      "";
+      "ARGUMENTS";
+      "  target string    Configured package target (optional)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let plugin_update_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Update package plugins";
+      "";
+      "USAGE";
+      "  opencode plugin update [flags] [<target>]";
+      "";
+      "ARGUMENTS";
+      "  target string    Configured package target; omit to update all outdated plugins (optional)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let plugin_remove_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Remove a plugin from global configuration";
+      "";
+      "USAGE";
+      "  opencode plugin remove [flags] <package>";
+      "";
+      "ARGUMENTS";
+      "  package string    configured package specifier";
+      "";
+      global_flags;
+      "";
+    ]
+
+let machine_add_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Add a machine and print a one-time join string";
+      "";
+      "USAGE";
+      "  opencode machine add [flags] <name>";
+      "";
+      "ARGUMENTS";
+      "  name string    Name of the machine";
+      "";
+      "FLAGS";
+      "  --url string    Use an external HTTP(S) server URL in the join string";
+      "  --replace       Replace the key of an already-paired machine";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let machine_list_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  List machines";
+      "";
+      "USAGE";
+      "  opencode machine list [flags]";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let machine_remove_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Remove a machine";
+      "";
+      "USAGE";
+      "  opencode machine remove [flags] <name>";
+      "";
+      "ARGUMENTS";
+      "  name string    Name of the machine";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let machine_update_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Update a machine's worker";
+      "";
+      "USAGE";
+      "  opencode machine update [flags] [<name>]";
+      "";
+      "ARGUMENTS";
+      "  name string    Name of the machine (optional)";
+      "";
+      "FLAGS";
+      "  --all          Update every online machine";
+      "  --to string    Worker version to update to, such as 0.2.0 (default: the one this server recommends)";
+      "  --force        Stop running commands and port forwards instead of waiting for them";
+      "  --wait         Wait until each machine reconnects on the new version";
+      "";
+      server_global_flags;
+      "";
+    ]
+
 let help_text = root_help
 
 let is_directory path =
@@ -663,6 +1023,33 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
 
 let value_of parsed name = List.assoc_opt name parsed.values
 let has_bool parsed name = List.mem name parsed.bools
+
+(* Help/flag surface for commands whose execution is not wired yet:
+   --help and unknown-flag shapes match the original binary; a real
+   invocation reports unavailability instead of inventing behavior. *)
+let stub_command ~help ~command ?(server_flags = true) ~value_flags
+    ~bool_flags ?required args =
+  if has_help args then begin
+    print_string help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match parse_spec ~server_flags ~command ~value_flags ~bool_flags args with
+    | Error message -> error_exit help message
+    | Ok parsed -> (
+        match (required, parsed.positionals) with
+        | Some name, [] ->
+            error_exit help ("Missing required argument: " ^ name)
+        | _ ->
+            prerr_endline (command ^ " is not available in this build");
+            1)
+
+(* Unknown subcommand: --help wins over the error and prints the
+   parent help (verified against the original binary). *)
+let parent_help_wins known = function
+  | arg :: _ when List.mem arg known -> false
+  | args -> has_help args
 
 (* --- runtime context: config + sqlite-backed stores --- *)
 
@@ -1423,7 +1810,17 @@ let auth_list_command args =
                  "Invalid value for flag --format: \"%s\". Expected: \"default\" | \"json\""
                  other))
 
-let auth_command = function
+let auth_command args =
+  if
+    parent_help_wins
+      [ "list"; "login"; "logout"; "export"; "import"; "switch" ]
+      args
+  then begin
+    print_string auth_help;
+    0
+  end
+  else
+    match args with
   | [] ->
       print_string auth_help;
       0
@@ -1432,12 +1829,29 @@ let auth_command = function
       0
   | ("--version" | "-v") :: _ -> print_version ()
   | "list" :: rest -> auth_list_command rest
+  | "login" :: rest ->
+      stub_command ~help:auth_login_help ~command:"opencode auth login"
+        ~value_flags:
+          [ ("--method", "--method"); ("--answer", "--answer") ]
+        ~bool_flags:[] rest
+  | "logout" :: rest ->
+      stub_command ~help:auth_logout_help ~command:"opencode auth logout"
+        ~value_flags:[] ~bool_flags:[] rest
+  | "export" :: rest ->
+      stub_command ~help:auth_export_help ~command:"opencode auth export"
+        ~value_flags:[] ~bool_flags:[] rest
+  | "import" :: rest ->
+      stub_command ~help:auth_import_help ~command:"opencode auth import"
+        ~value_flags:[] ~bool_flags:[] rest
+  | "switch" :: rest ->
+      stub_command ~help:auth_switch_help ~command:"opencode auth switch"
+        ~value_flags:[] ~bool_flags:[] rest
   | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
       error_exit auth_help
         (Printf.sprintf "Unrecognized flag: %s in command opencode auth" arg)
   | arg :: _ ->
       error_exit auth_help
-        (Printf.sprintf "No command named \"%s\" in opencode auth" arg)
+        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode auth\"" arg)
 
 let models_command args =
   if has_help args then begin
@@ -1669,7 +2083,13 @@ let session_import_command args =
                 close_context ctx;
                 (match result with Ok _ -> 0 | Error _ -> 1)))
 
-let session_command = function
+let session_command args =
+  if parent_help_wins [ "list"; "delete"; "export"; "import" ] args then begin
+    print_string session_help;
+    0
+  end
+  else
+    match args with
   | [] ->
       print_string session_help;
       0
@@ -1687,7 +2107,7 @@ let session_command = function
            arg)
   | arg :: _ ->
       error_exit session_help
-        (Printf.sprintf "No command named \"%s\" in opencode session" arg)
+        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode session\"" arg)
 
 (* --- acp --- *)
 
@@ -2187,7 +2607,17 @@ let service_unset_command args =
                 prerr_endline message;
                 1))
 
-let service_command = function
+let service_command args =
+  if
+    parent_help_wins
+      [ "start"; "restart"; "status"; "stop"; "get"; "set"; "unset" ]
+      args
+  then begin
+    print_string service_help;
+    0
+  end
+  else
+    match args with
   | [] ->
       print_string service_help;
       0
@@ -2405,7 +2835,13 @@ let mcp_add_command args =
                     prerr_endline message;
                     1)))
 
-let mcp_command = function
+let mcp_command args =
+  if parent_help_wins [ "list"; "add"; "auth"; "logout" ] args then begin
+    print_string mcp_help;
+    0
+  end
+  else
+    match args with
   | [] ->
       print_string mcp_help;
       0
@@ -2415,6 +2851,12 @@ let mcp_command = function
   | ("--version" | "-v") :: _ -> print_version ()
   | "list" :: rest -> mcp_list_command rest
   | "add" :: rest -> mcp_add_command rest
+  | "auth" :: rest ->
+      stub_command ~help:mcp_auth_help ~command:"opencode mcp auth"
+        ~value_flags:[] ~bool_flags:[] rest
+  | "logout" :: rest ->
+      stub_command ~help:mcp_logout_help ~command:"opencode mcp logout"
+        ~value_flags:[] ~bool_flags:[] ~required:"name" rest
   | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
       error_exit mcp_help
         (Printf.sprintf "Unrecognized flag: %s in command opencode mcp" arg)
@@ -2496,7 +2938,15 @@ let plugin_list_command args =
         close_context ctx;
         0
 
-let plugin_command = function
+let plugin_command args =
+  if
+    parent_help_wins [ "list"; "add"; "check"; "update"; "remove" ] args
+  then begin
+    print_string plugin_help;
+    0
+  end
+  else
+    match args with
   | [] ->
       print_string plugin_help;
       0
@@ -2505,6 +2955,21 @@ let plugin_command = function
       0
   | ("--version" | "-v") :: _ -> print_version ()
   | "list" :: rest -> plugin_list_command rest
+  | "add" :: rest ->
+      stub_command ~help:plugin_add_help ~command:"opencode plugin add"
+        ~server_flags:false ~value_flags:[] ~bool_flags:[]
+        ~required:"package" rest
+  | "check" :: rest ->
+      stub_command ~help:plugin_check_help ~command:"opencode plugin check"
+        ~value_flags:[] ~bool_flags:[] rest
+  | "update" :: rest ->
+      stub_command ~help:plugin_update_help
+        ~command:"opencode plugin update" ~value_flags:[] ~bool_flags:[]
+        rest
+  | "remove" :: rest ->
+      stub_command ~help:plugin_remove_help
+        ~command:"opencode plugin remove" ~server_flags:false
+        ~value_flags:[] ~bool_flags:[] ~required:"package" rest
   | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
       error_exit plugin_help
         (Printf.sprintf "Unrecognized flag: %s in command opencode plugin"
@@ -2676,7 +3141,14 @@ let debug_heap_dump_command args =
             prerr_endline (Stats_debug.heap_dump_unsupported_error url);
             1)
 
-let debug_command = function
+let debug_command args =
+  if parent_help_wins [ "paths"; "agents"; "config"; "heap-dump" ] args
+  then begin
+    print_string debug_help;
+    0
+  end
+  else
+    match args with
   | [] ->
       print_string debug_help;
       0
@@ -2694,6 +3166,77 @@ let debug_command = function
   | arg :: _ ->
       error_exit debug_help
         (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode debug\"" arg)
+
+(* --- upgrade / uninstall / api / reload / machine / pair --- *)
+
+let upgrade_command args =
+  stub_command ~help:upgrade_help ~command:"opencode upgrade"
+    ~server_flags:false
+    ~value_flags:[ ("--method", "--method"); ("-m", "--method") ]
+    ~bool_flags:[] args
+
+let uninstall_command args =
+  stub_command ~help:uninstall_help ~command:"opencode uninstall"
+    ~server_flags:false ~value_flags:[]
+    ~bool_flags:[ "--dry-run"; "--force"; "-f" ] args
+
+let api_command args =
+  stub_command ~help:api_help ~command:"opencode api"
+    ~value_flags:
+      [
+        ("--data", "--data"); ("-d", "--data"); ("--header", "--header");
+        ("-H", "--header"); ("--param", "--param");
+      ]
+    ~bool_flags:[] ~required:"operation | method path" args
+
+let reload_command args =
+  stub_command ~help:reload_help ~command:"opencode reload" ~value_flags:[]
+    ~bool_flags:[] args
+
+let pair_command args =
+  stub_command ~help:pair_help ~command:"opencode pair" ~server_flags:false
+    ~value_flags:[ ("--url", "--url") ]
+    ~bool_flags:[ "--remote"; "--yes"; "-y" ] args
+
+let machine_command args =
+  if parent_help_wins [ "add"; "list"; "remove"; "update" ] args then begin
+    print_string machine_help;
+    0
+  end
+  else
+    match args with
+    | [] ->
+        print_string machine_help;
+        0
+    | ("--help" | "-h") :: _ ->
+        print_string machine_help;
+        0
+    | ("--version" | "-v") :: _ -> print_version ()
+    | "add" :: rest ->
+        stub_command ~help:machine_add_help ~command:"opencode machine add"
+          ~value_flags:[ ("--url", "--url") ] ~bool_flags:[ "--replace" ]
+          ~required:"name" rest
+    | "list" :: rest ->
+        stub_command ~help:machine_list_help
+          ~command:"opencode machine list" ~value_flags:[] ~bool_flags:[]
+          rest
+    | "remove" :: rest ->
+        stub_command ~help:machine_remove_help
+          ~command:"opencode machine remove" ~value_flags:[] ~bool_flags:[]
+          ~required:"name" rest
+    | "update" :: rest ->
+        stub_command ~help:machine_update_help
+          ~command:"opencode machine update"
+          ~value_flags:[ ("--to", "--to") ]
+          ~bool_flags:[ "--all"; "--force"; "--wait" ] rest
+    | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
+        error_exit machine_help
+          (Printf.sprintf
+             "Unrecognized flag: %s in command opencode machine" arg)
+    | arg :: _ ->
+        error_exit machine_help
+          (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode machine\""
+             arg)
 
 (* --- root --- *)
 
@@ -2749,4 +3292,10 @@ let run argv =
   | _ :: "serve" :: rest -> serve_command rest
   | _ :: "mcp" :: rest -> mcp_command rest
   | _ :: "plugin" :: rest -> plugin_command rest
+  | _ :: ("upgrade" | "update") :: rest -> upgrade_command rest
+  | _ :: "uninstall" :: rest -> uninstall_command rest
+  | _ :: "api" :: rest -> api_command rest
+  | _ :: "reload" :: rest -> reload_command rest
+  | _ :: "machine" :: rest -> machine_command rest
+  | _ :: "pair" :: rest -> pair_command rest
   | _ :: rest -> root_command rest
