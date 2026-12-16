@@ -329,19 +329,148 @@ function makeContext(record, options, location, form) {
     update: (id, update) => { const t = record.tools.get(id); if (t) update(t); },
     remove: (id) => { record.tools.delete(id); },
   };
+  // Transform editors (plugin/src/effect/{agent,command,provider,
+  // model}.ts; core/src/{agent,command,provider,model}.ts over
+  // core/src/state.ts): callbacks are synchronous replayable edits.
+  // Registering applies in registration order over the seeded
+  // state; disposing removes that registration and rebuilds by
+  // replaying the survivors over a fresh seed.
+  const seed = () => JSON.parse(JSON.stringify(record.seed || {}));
+  const rebuild = (domain) => {
+    record.state[domain] = seed()[domain] || defaultState(domain);
+    for (const entry of record.transforms[domain]) entry.callback(editors[domain]());
+  };
+  const defaultState = (domain) =>
+    domain === "agent" ? { agents: {}, default: undefined }
+    : domain === "command" ? {}
+    : domain === "provider" ? {}
+    : { models: {}, defaultModel: undefined, providers: {} };
+  const editors = {
+    agent: () => {
+      const state = record.state.agent;
+      return {
+        list: () => Object.values(state.agents),
+        get: (id) => state.agents[id],
+        default: (id) => { state.default = id; },
+        update: (id, update) => {
+          const current = state.agents[id] ?? { id };
+          state.agents[id] = current;
+          update(current);
+          current.id = id;
+        },
+        remove: (id) => { delete state.agents[id]; },
+      };
+    },
+    command: () => ({
+      add: (definition) => { record.state.command[definition.name] = definition; },
+    }),
+    provider: () => {
+      const state = record.state.provider;
+      const entry = (id) => state[id] ?? (state[id] = { provider: { id }, models: {} });
+      const index = (models) => Object.fromEntries((models || []).map((m) => [m.id, JSON.parse(JSON.stringify(m))]));
+      return {
+        list: () => Object.values(state),
+        get: (id) => state[id],
+        add: (definition) => {
+          state[definition.info.id] = {
+            provider: JSON.parse(JSON.stringify(definition.info)),
+            models: index(definition.models),
+            sourceConnection: definition.sourceConnection,
+          };
+        },
+        update: (id, update) => { const r = entry(id); update(r.provider); r.provider.id = id; },
+        remove: (id) => { delete state[id]; },
+        models: {
+          set: (id, models) => { entry(id).models = index(models); },
+          update: (providerID, modelID, update) => {
+            const r = entry(providerID);
+            const model = r.models[modelID] ? JSON.parse(JSON.stringify(r.models[modelID])) : { id: modelID, providerID };
+            update(model);
+            model.id = modelID;
+            r.models[modelID] = model;
+          },
+          remove: (providerID, modelID) => { if (state[providerID]) delete state[providerID].models[modelID]; },
+        },
+      };
+    },
+    model: () => {
+      const state = record.state.model;
+      return {
+        list: (providerID) => {
+          const ids = providerID === undefined ? Object.keys(state.models) : [providerID];
+          return ids.flatMap((id) => Object.values(state.models[id] || {}).map((m) => JSON.parse(JSON.stringify(m))));
+        },
+        get: (providerID, modelID) => {
+          const m = (state.models[providerID] || {})[modelID];
+          return m && JSON.parse(JSON.stringify(m));
+        },
+        update: (providerID, modelID, update) => {
+          // Model edits cannot create/enable a provider.
+          if (!state.models[providerID]) return;
+          const model = state.models[providerID][modelID]
+            ? JSON.parse(JSON.stringify(state.models[providerID][modelID]))
+            : { id: modelID, providerID };
+          update(model);
+          model.id = modelID;
+          model.providerID = providerID;
+          state.models[providerID][modelID] = model;
+        },
+        remove: (providerID, modelID) => { if (state.models[providerID]) delete state.models[providerID][modelID]; },
+        default: {
+          get: () => state.defaultModel,
+          set: (providerID, modelID) => { state.defaultModel = { providerID, modelID }; },
+        },
+        provider: {
+          list: () => Object.values(state.providers || {}),
+          get: (id) => (state.providers || {})[id],
+        },
+      };
+    },
+  };
   const transformDomain = (domain) => ({
     transform: (callback) => {
-      const apply = () => { if (domain === "tool") callback(editor); else callback({ list: () => [], get: () => undefined, add: () => {}, update: () => {}, remove: () => {}, namespace: () => {} }); };
-      apply();
-      const reg = registration(() => {});
+      if (domain === "tool") {
+        callback(editor);
+        const reg = registration(() => {});
+        return isEffect ? Effect.succeed(reg) : reg;
+      }
+      const entry = { callback };
+      record.transforms[domain].push(entry);
+      callback(editors[domain]());
+      const dispose = () => {
+        const i = record.transforms[domain].indexOf(entry);
+        if (i >= 0) { record.transforms[domain].splice(i, 1); rebuild(domain); }
+      };
+      if (isEffect) record.scope.finalizers.push(dispose);
+      const reg = registration(dispose);
       return isEffect ? Effect.succeed(reg) : reg;
     },
-    reload: () => wrap(async () => { await reverse(domain + ".reload", {}).catch(() => {}); }),
-    list: () => wrap(async () => {
-      if (domain === "tool") return editor.list();
-      const result = await reverse(domain + ".list", {}).catch(() => ({ data: [] }));
-      return result && result.data !== undefined ? result : { data: result ?? [] };
+    reload: () => wrap(async () => {
+      await reverse(domain + ".reload", {}).catch(() => {});
+      if (domain !== "tool") rebuild(domain);
     }),
+    list: (input) => wrap(async () => {
+      if (domain === "tool") return editor.list();
+      const result = await reverse(domain + ".list", input || {}).catch(() => null);
+      if (result !== null && result !== undefined)
+        return result.data !== undefined ? result : { data: result };
+      const local = domain === "command"
+        ? Object.values(record.state.command).map((c) => ({ name: c.name, description: c.description }))
+        : editors[domain]().list(input && input.providerID);
+      return { data: local };
+    }),
+    get: (input) => wrap(async () => {
+      const result = await reverse(domain + ".get", input || {});
+      return result && result.data !== undefined ? result : { data: result };
+    }),
+    ...(domain === "model" ? {
+      default: () => wrap(async () => {
+        const result = await reverse("model.default", {}).catch(() => null);
+        if (result !== null && result !== undefined)
+          return result.data !== undefined ? result : { data: result };
+        return { data: record.state.model.defaultModel ?? null };
+      }),
+    } : {}),
   });
   const rpcClient = (definition) => {
     const methods = {};
@@ -383,9 +512,21 @@ function makeContext(record, options, location, form) {
     location: location || {},
     options: options || {},
     aisdk: hookDomain("aisdk"),
-    session: Object.assign(hookDomain("session"), {
-      list: () => wrap(() => reverse("session.list", {}).catch(() => ({ data: [] }))),
-    }),
+    session: Object.assign(hookDomain("session"), (() => {
+      const call = (name) => (input) => wrap(() => reverse("session." + name, input || {}));
+      const api = {};
+      for (const name of ["list", "create", "get", "remove", "switchAgent",
+        "switchModel", "prompt", "generate", "command", "compact",
+        "synthetic", "interrupt", "update", "move", "context", "wait"])
+        api[name] = call(name);
+      api.form = {};
+      for (const name of ["list", "create", "get", "reply", "cancel"])
+        api.form[name] = call("form." + name);
+      api.instructions = { entry: {} };
+      for (const name of ["list", "put", "remove"])
+        api.instructions.entry[name] = call("instructions.entry." + name);
+      return api;
+    })()),
     permission: hookDomain("permission"),
     shell: hookDomain("shell"),
     experimental: { push: hookDomain("push") },
@@ -430,7 +571,15 @@ async function load(params) {
     throw new Error("Plugin must export a default definition with an id and an effect or setup function.");
   }
   const form = typeof def.effect === "function" ? "effect" : "promise";
-  const record = { id: def.id, hooks: [], tools: new Map(), rpcs: [], scope: { finalizers: [] }, cleanup: null, form };
+  const record = { id: def.id, hooks: [], tools: new Map(), rpcs: [], scope: { finalizers: [] }, cleanup: null, form,
+    seed: params.state || {},
+    transforms: { agent: [], command: [], provider: [], model: [] },
+    state: {
+      agent: (params.state && params.state.agent) || { agents: {}, default: undefined },
+      command: (params.state && params.state.command) || {},
+      provider: (params.state && params.state.provider) || {},
+      model: (params.state && params.state.model) || { models: {}, defaultModel: undefined, providers: {} },
+    } };
   const context = makeContext(record, params.options, params.location, form);
   try {
     if (form === "effect") {
@@ -456,6 +605,21 @@ async function load(params) {
       input: t.input && typeof t.input === "object" ? t.input : null,
     })),
     rpcs: [...new Set(record.rpcs)],
+    commands: Object.values(record.state.command).map((c) => ({ name: c.name, description: c.description ?? null })),
+    transforms: JSON.parse(JSON.stringify({
+      agent: { agents: Object.values(record.state.agent.agents), default: record.state.agent.default ?? null },
+      command: Object.values(record.state.command).map((c) => ({ name: c.name, description: c.description ?? null })),
+      provider: Object.values(record.state.provider).map((r) => ({
+        provider: r.provider,
+        models: Object.values(r.models || {}),
+        sourceConnection: r.sourceConnection ?? null,
+      })),
+      model: {
+        models: Object.fromEntries(Object.entries(record.state.model.models)
+          .map(([id, models]) => [id, Object.values(models)])),
+        defaultModel: record.state.model.defaultModel ?? null,
+      },
+    })),
   };
 }
 
@@ -512,6 +676,18 @@ const methods = {
     } catch (failure) {
       return { ok: false, failure };
     }
+  },
+  command_execute: async (params) => {
+    const record = plugins.get(params.pluginID);
+    if (!record) throw new Error("Plugin not loaded: " + params.pluginID);
+    const definition = record.state.command[params.name];
+    if (!definition) throw new Error("Command not found: " + params.name);
+    try {
+      await runEff(definition.execute(params.invocation || {}), record.scope);
+    } catch (e) {
+      throw new Error(errText(e) || "Command execution failed");
+    }
+    return { ok: true };
   },
   emit_event: async (params) => {
     for (const push of [...hostEventSubscribers]) push(params.event);
@@ -823,19 +999,23 @@ type tool_info = {
 
 type form = Effect_form | Promise_form
 
+type command_info = { name : string; description : string option }
+
 type loaded = {
   id : string;
   form : form;
   hooks : hook_registration list;
   tools : tool_info list;
   rpcs : string list;
+  commands : command_info list;
+  transforms : Json.t;
 }
 
 let string_field name json =
   match Json.find name json with Some (Json.String s) -> Some s | _ -> None
 
 let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
-    host ~path =
+    ?(state = Json.Object []) host ~path =
   if not (Sys.file_exists path) then
     Error (Plugin.entrypoint_not_found path)
   else
@@ -845,6 +1025,7 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
           ("path", Json.String path);
           ("options", options);
           ("location", location);
+          ("state", state);
         ]
     in
     match request ?timeout_ms host "load" params with
@@ -908,7 +1089,28 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
                     items
               | _ -> []
             in
-            Ok { id; form; hooks; tools; rpcs })
+            let commands =
+              match Json.find "commands" result with
+              | Some (Json.Array items) ->
+                  List.filter_map
+                    (fun item ->
+                      match string_field "name" item with
+                      | Some name ->
+                          Some
+                            {
+                              name;
+                              description = string_field "description" item;
+                            }
+                      | None -> None)
+                    items
+              | _ -> []
+            in
+            let transforms =
+              match Json.find "transforms" result with
+              | Some value -> value
+              | None -> Json.Object []
+            in
+            Ok { id; form; hooks; tools; rpcs; commands; transforms })
 
 (* Trigger one plugin's callbacks for a hook point over the shared
    mutable event; the mutated event comes back. Only tool
@@ -942,6 +1144,21 @@ let call_tool ?timeout_ms ?(context = Json.Object []) host ~plugin_id ~name
       ]
   in
   request ?timeout_ms host "tool" params
+
+(* Execute a command a plugin registered through command.transform;
+   unknown names fail with the original NotFound wording. *)
+let command_execute ?timeout_ms host ~plugin_id ~name ~invocation =
+  let params =
+    Json.Object
+      [
+        ("pluginID", Json.String plugin_id);
+        ("name", Json.String name);
+        ("invocation", invocation);
+      ]
+  in
+  match request ?timeout_ms host "command_execute" params with
+  | Ok _ -> Ok ()
+  | Error _ as error -> error
 
 let dispose ?timeout_ms host ~plugin_id =
   match
