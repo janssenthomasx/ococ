@@ -1811,9 +1811,28 @@ let drop_session host ~session_id =
 
 type job = {
   id : string;
+  session_id : string;
+  started_at : float;
   mutable status : string; (* running | completed | error *)
   mutable outcome : outcome option;
+  (* Set when the result was already returned inline (the blocked
+     call collected it), so no notice is delivered for it. *)
+  mutable claimed : bool;
 }
+
+type job_info = { id : string; session_id : string; started_at : float }
+
+(* Settled-job notice delivery (job.ts deliver): the session layer
+   registers a handler that admits the synthetic notice and resumes
+   the session. Called once per job that was not claimed inline. *)
+let notice_handler :
+    (session_id:string -> job_id:string -> status:string ->
+     output:string option -> error:string option -> unit)
+    option
+    ref =
+  ref None
+
+let set_notice_handler handler = notice_handler := Some handler
 
 let jobs : (string, job) Hashtbl.t = Hashtbl.create 16
 let jobs_mutex = Mutex.create ()
@@ -1884,7 +1903,16 @@ let still_running_text ~wait ?timeout_ms id =
 
 let start_job host ~session_id ?(mode = Codemode.plain_mode) code =
   let id = "cm_" ^ Message.Identifier.ascending () in
-  let job = { id; status = "running"; outcome = None } in
+  let job =
+    {
+      id;
+      session_id;
+      started_at = Unix.gettimeofday ();
+      status = "running";
+      outcome = None;
+      claimed = false;
+    }
+  in
   Mutex.lock jobs_mutex;
   Hashtbl.replace jobs id job;
   Mutex.unlock jobs_mutex;
@@ -1921,10 +1949,76 @@ let start_job host ~session_id ?(mode = Codemode.plain_mode) code =
         job.outcome <- Some outcome;
         job.status <-
           (match outcome with Success _ -> "completed" | Failure _ -> "error");
-        Mutex.unlock jobs_mutex)
+        let claimed = job.claimed in
+        Mutex.unlock jobs_mutex;
+        if not claimed then
+          match !notice_handler with
+          | None -> ()
+          | Some handler ->
+              let calls tool_calls =
+                List.map
+                  (fun c ->
+                    {
+                      Codemode.tool = c.name;
+                      status = c.status;
+                      input = c.input;
+                    })
+                  tool_calls
+              in
+              let output, error =
+                match outcome with
+                | Success { value; warnings; logs; tool_calls; _ } ->
+                    ( Some
+                        (Codemode.format_result ~ok:true ~value:(Some value)
+                           ~error_message:"" ~error_kind:"" ~suggestions:[]
+                           ~warnings:
+                             (List.map
+                                (fun w -> (w.kind, w.message))
+                                warnings)
+                           ~logs (calls tool_calls)),
+                      None )
+                | Failure { error; logs; tool_calls; _ } ->
+                    ( None,
+                      Some
+                        (Codemode.format_result ~ok:false ~value:None
+                           ~error_message:error.message
+                           ~error_kind:error.kind
+                           ~suggestions:error.suggestions ~warnings:[] ~logs
+                           (calls tool_calls)) )
+              in
+              (try
+                 handler ~session_id ~job_id:id ~status:job.status ~output
+                   ~error
+               with _ -> ()))
       ()
   in
   job
+
+let running_jobs session_id =
+  Mutex.lock jobs_mutex;
+  let running =
+    Hashtbl.fold
+      (fun _ (job : job) acc ->
+        if job.session_id = session_id && job.status = "running" then
+          { id = job.id; session_id; started_at = job.started_at } :: acc
+        else acc)
+      jobs []
+  in
+  Mutex.unlock jobs_mutex;
+  List.sort (fun a b -> compare a.started_at b.started_at) running
+
+(* Claim a job's result inline; false when already claimed. *)
+let claim_job id =
+  Mutex.lock jobs_mutex;
+  let claimed =
+    match Hashtbl.find_opt jobs id with
+    | Some job when not job.claimed ->
+        job.claimed <- true;
+        true
+    | _ -> false
+  in
+  Mutex.unlock jobs_mutex;
+  claimed
 
 let job_status id =
   Mutex.lock jobs_mutex;
@@ -2129,7 +2223,9 @@ let execute_tool host ~session_id ?(mode = Codemode.plain_mode)
              ~timeout_ms:(Option.value timeout_ms ~default:block_timeout_ms)
              job.id
          with
-        | Some outcome -> Ok (format_outcome outcome, None)
+        | Some outcome ->
+            ignore (claim_job job.id);
+            Ok (format_outcome outcome, None)
         | None -> Ok (still_running_text ~wait ?timeout_ms job.id, Some job.id))
   | _ -> Error "execute requires a string code input."
 

@@ -1296,7 +1296,7 @@ let goal_of ctx =
           ctx.goal := Some goal;
           Some goal)
 
-let runner_config ?session ctx =
+let runner_config ?session ?tools ctx =
   let recent =
     Option.map
       (fun (ref : Message.model_ref) ->
@@ -1310,7 +1310,7 @@ let runner_config ?session ctx =
   let state_dir = (Global_paths.current ()).state in
   (try Unix.mkdir state_dir 0o700 with _ -> ());
   Runner_provider.create ~catalog:ctx.catalog ~credentials:ctx.credentials
-    ~getenv:Sys.getenv_opt
+    ~getenv:Sys.getenv_opt ?tools
     ?oauth_env:(Option.map (fun build -> build ctx) !oauth_env_hook)
     ~credential_lock_dir:state_dir
     ~persist_credential:(fun id value ->
@@ -1401,10 +1401,178 @@ let system_parts_for ctx agent =
    Responses/Gemini/Bedrock/Vertex packages routed to their own
    adapters; callers keep their own event rendering/settlement.
    Run, root TUI and ACP all share this turn. *)
+let empty_model_ref : Message.model_ref =
+  { id = ""; providerID = ""; variant = None }
+
+let codemode_hosts : (string, Codemode_exec.host) Hashtbl.t =
+  Hashtbl.create 8
+
 let rec stream_turn ctx ~session ~agent_id ~model ~emit =
   stream_turn_depth ctx ~depth:0 ~session ~agent_id ~model ~emit
 
+(* Code Mode execute host for this session: real agent()/llm() over
+   child sessions (Codemode_agents_wire) and background-job notice
+   delivery into the session, resuming it for another turn. *)
+and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
+  Codemode_exec.set_notice_handler
+    (fun ~session_id ~job_id ~status ~output ~error ->
+      ignore
+        (Codemode_agents_wire.deliver_notice ~store:ctx.store
+           ~persist:(persist_session ctx)
+           ~resume:(fun resumed ->
+             ignore
+               (stream_turn ctx ~session:resumed
+                  ~agent_id:
+                    (Option.value resumed.Session.agent
+                       ~default:Session.default_agent)
+                  ~model:
+                    (Option.value resumed.Session.model
+                       ~default:empty_model_ref)
+                  ~emit:(fun _ -> ())))
+           ~session_id ~job_id ~status ?output ?error ()));
+  if not (Hashtbl.mem codemode_hosts session.id) then (
+    let flags =
+      Server_seed.resolve_flags ~channel:app_channel ctx.config_entries
+    in
+    let flag key =
+      match List.assoc_opt key flags with
+      | Some state -> state.Server_seed.enabled
+      | None -> false
+    in
+    let mode : Codemode.mode =
+      {
+        full = flag "full_codemode";
+        agents = flag "codemode_agents";
+        repl = flag "codemode_repl";
+        subagent = session.parentID <> None;
+      }
+    in
+    let generate ~model ~system ~prompt ~output =
+      let model =
+        match model with
+        | Some model -> model
+        | None ->
+            Option.value (default_model_ref ctx) ~default:empty_model_ref
+      in
+      let prompt =
+        match output with
+        | None -> prompt
+        | Some (output : Codemode_exec.output_schema) ->
+            prompt
+            ^ "\n\nAnswer with only a JSON value matching this schema:\n"
+            ^ Json.to_string
+                (Codemode_agents_wire.json_of_message output.json)
+      in
+      let text = Buffer.create 256 in
+      let request : Session_runner.request =
+        {
+          session_id = session.id;
+          agent = agent_info ctx agent_id;
+          model;
+          step = 1;
+          attempt = 1;
+          last_step = false;
+          system =
+            (match system with Some system -> [ system ] | None -> []);
+          history = [ Message.user prompt ];
+        }
+      in
+      match
+        Runner_routing.stream
+          ~on_event:(function
+            | Turn.Text_delta { text = delta; _ } ->
+                Buffer.add_string text delta
+            | _ -> ())
+          (runner_config ~session ~tools:[] ctx)
+          request
+      with
+      | Error error ->
+          Error
+            (Codemode_exec.call_error
+               ~limit:
+                 (Codemode_agents_wire.is_limit
+                    error.Session_runner.error.type_)
+               error.Session_runner.error.message)
+      | Ok _ ->
+          let text = Buffer.contents text in
+          if output = None then Ok (Message.String text)
+          else
+            match Json.parse text with
+            | Ok parsed ->
+                let rec convert = function
+                  | Json.Null -> Message.Null
+                  | Json.Bool b -> Message.Bool b
+                  | Json.Number raw -> (
+                      match int_of_string_opt raw with
+                      | Some n -> Message.Int n
+                      | None -> Message.Float (float_of_string raw))
+                  | Json.String s -> Message.String s
+                  | Json.Array items ->
+                      Message.Array (List.map convert items)
+                  | Json.Object fields ->
+                      Message.Object
+                        (List.map (fun (k, v) -> (k, convert v)) fields)
+                in
+                Ok (convert parsed)
+            | Error _ -> Ok (Message.String text)
+    in
+    let env : Codemode_agents_wire.env =
+      {
+        store = ctx.store;
+        agents = ctx.agents;
+        catalog = ctx.catalog;
+        parent_id = session.id;
+        depth_limit = Tool_task.Subagent.default_depth_limit;
+        authorize =
+          (fun agent ->
+            let info = agent_info ctx agent_id in
+            (Permission.evaluate
+               (Permission.from_rules [ info.permissions ])
+               "subagent" agent)
+              .effect
+            <> Permission.Deny);
+        run_turn =
+          (fun child ->
+            match
+              stream_turn ctx ~session:child
+                ~agent_id:
+                  (Option.value child.Session.agent ~default:"general")
+                ~model:
+                  (Option.value child.Session.model
+                     ~default:empty_model_ref)
+                ~emit
+            with
+            | Ok () -> Ok ()
+            | Error message ->
+                Error
+                  (Codemode_exec.call_error
+                     ~limit:(Codemode_agents_wire.is_limit message)
+                     message));
+        generate;
+        persist = persist_session ctx;
+        stop = (fun _ -> ());
+      }
+    in
+    let context =
+      Tool_loop.make_context ~cwd:(Sys.getcwd ()) ~session_id:session.id
+        ~formatter:ctx.formatter ()
+    in
+    let handler =
+      Codemode_exec.registry_handler
+        ?agents:
+          (if mode.agents then Some (Codemode_agents_wire.handler env)
+           else None)
+        context
+    in
+    let host =
+      Codemode_exec.spawn ~entries:(Codemode_exec.registry_entries ())
+        ~handler ()
+    in
+    Hashtbl.replace codemode_hosts session.id host;
+    Codemode_exec.register ~session_id:session.id ~mode host)
+
 and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
+  ensure_codemode ctx session ~agent_id ~model ~emit;
   let agent = agent_info ctx agent_id in
   let history =
     match goal_of ctx with
@@ -1524,9 +1692,6 @@ let build_goal ctx =
       | None -> ())
 
 let () = goal_hook := Some build_goal
-
-let empty_model_ref : Message.model_ref =
-  { id = ""; providerID = ""; variant = None }
 
 (* Configured providers from config, plus every provider with a
    stored credential or a present known env var. No default
