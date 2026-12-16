@@ -27,7 +27,7 @@ let entries =
 let handler =
   {
     Codemode_exec.call_tool =
-      (fun path input ->
+      (fun path _input ->
         match path with
         | "read" -> Ok (Message.String "file-content")
         | "github.get_issue" ->
