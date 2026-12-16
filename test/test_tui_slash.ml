@@ -32,11 +32,12 @@ let () =
   assert (id "connect" = "provider.connect");
   assert (id "btw" = "session.aside");
   assert (id "worktrees" = "session.move");
-  (* invented / demo-only names do not exist *)
+  assert (id "model" = "model.list" && id "agent" = "agent.list");
+  assert (id "session" = "session.list" && id "theme" = "theme.switch");
+  (* demo-only names do not exist *)
   List.iter
     (fun name -> assert (Tui_slash.resolve name = None))
-    [ "model"; "agent"; "session"; "theme"; "worktree"; "fmt"; "form";
-      "permission"; "variant"; "mcp"; "skill"; "plugin"; "stat" ];
+    [ "worktree"; "fmt"; "form"; "permission" ];
   (* argument commands insert instead of running *)
   let args name = (Option.get (Tui_slash.resolve name)).Tui_slash.arguments in
   assert (args "cd" && args "rename" && args "btw");

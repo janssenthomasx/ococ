@@ -46,14 +46,14 @@ let cmd ?description ?(aliases = []) ?(arguments = false)
 let registry =
   [
     (* app.tsx *)
-    cmd ~context:App ~aliases:[ "resume"; "continue" ] "session.list"
+    cmd ~context:App ~aliases:[ "resume"; "continue"; "session" ] "session.list"
       "Switch session" "Session" "sessions";
     cmd ~context:App "session.new" "New session" "Session" "new";
     cmd ~context:App "session.clear" "Clear session" "Session" "clear";
     cmd ~context:App ~aliases:[ "projects"; "project" ] "open.menu"
       "Open session or project" "Session" "open";
-    cmd ~context:App "model.list" "Switch model" "Agent" "models";
-    cmd ~context:App "agent.list" "Switch agent" "Agent" "agents";
+    cmd ~context:App ~aliases:[ "model" ] "model.list" "Switch model" "Agent" "models";
+    cmd ~context:App ~aliases:[ "agent" ] "agent.list" "Switch agent" "Agent" "agents";
     cmd ~context:App "usage.show" "View usage" "Agent" "usage";
     cmd ~context:App "mcp.list" "MCP servers" "Agent" "mcps";
     cmd ~context:App ~aliases:[ "thinking"; "effort" ] "variant.list"
@@ -74,7 +74,7 @@ let registry =
     cmd ~context:App "location.reload" "Reload configuration" "System"
       "reload";
     cmd ~context:App "opencode.debug" "View debug info" "System" "debug";
-    cmd ~context:App "theme.switch" "Switch theme" "System" "themes";
+    cmd ~context:App ~aliases:[ "theme" ] "theme.switch" "Switch theme" "System" "themes";
     cmd ~context:App "help.show" "Help" "System" "help";
     cmd ~context:App ~aliases:[ "quit"; "q" ] "app.exit" "Exit the app"
       "System" "exit";
