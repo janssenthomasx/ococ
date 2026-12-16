@@ -25,12 +25,12 @@
 type dialog_kind =
   | Palette | Models | Agents | Sessions | Themes | Connect
   | Variants | Mcps | Skills | Settings
-  | Open | Workspaces | Experiments | Stash
+  | Open | Workspaces | Experiments | Stash | Usage_select
 
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
   | Highlights | Pair | Update | Image_preview | Shell_output
-  | Error_details
+  | Error_details | Usage_model
 
 type state = {
   live : Tui_live.state;
@@ -46,6 +46,8 @@ type state = {
   skills : Tui_dialogs.skill_load;
   settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
   usage_lines : string list;
+  usage_view : Tui_dialogs.usage_view;
+  usage_model : Tui_dialogs.usage_model_detail option;
   debug_entries : Tui_dialogs.debug_entry list;
   candidates : Tui_input.candidates;
   commands : Tui_dialog.command list;
@@ -62,6 +64,9 @@ type state = {
   debug_copied : bool;
   mcp_loading : string list;
   rename_text : string;
+  rename_cursor : int; (* byte offset in rename_text *)
+  footer_hover : int option;
+  toast_hovered : bool;
   toast : string option;
   screens : Tui_screens.data;
   toast_queue : Tui_screens.toast_queue;
@@ -226,7 +231,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(commands = Tui_dialog.default_commands) ?(models = []) ?(agents = [])
     ?(sessions = []) ?(integrations = []) ?(variants = []) ?variant_current
     ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
-    ?(settings_stored = fun _ -> None) ?(usage_lines = [])
+    ?(settings_stored = fun _ -> None) ?(usage_lines = []) ?usage_view
     ?(debug_entries = []) ?(screens = Tui_screens.default_data)
     ?(themes = Tui_themes.empty_registry)
     ?(theme_name = "opencode") ?(theme_mode = Tui_theme.Dark) tui =
@@ -276,6 +281,10 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       skills;
       settings_stored;
       usage_lines;
+      usage_view =
+        Option.value usage_view
+          ~default:(Tui_dialogs.Usage_lines_view usage_lines);
+      usage_model = None;
       debug_entries;
       candidates;
       commands;
@@ -292,6 +301,9 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       debug_copied = false;
       mcp_loading = [];
       rename_text = "";
+      rename_cursor = 0;
+      footer_hover = None;
+      toast_hovered = false;
       toast = None;
       screens;
       toast_queue = Tui_screens.toast_empty;
@@ -327,7 +339,11 @@ let set_variants state variants variant_current =
 let set_mcp_servers state mcp_servers = { state with mcp_servers }
 let set_skills state skills = { state with skills }
 let set_settings_stored state settings_stored = { state with settings_stored }
-let set_usage_lines state usage_lines = { state with usage_lines }
+let set_usage_lines state usage_lines =
+  { state with usage_lines; usage_view = Tui_dialogs.Usage_lines_view usage_lines }
+
+let set_usage_view state usage_view = { state with usage_view }
+let set_usage_model state usage_model = { state with usage_model }
 let set_screens state screens = { state with screens }
 let show_toast ?now state toast =
   let now = Option.value now ~default:(Unix.gettimeofday () *. 1000.0) in
@@ -386,6 +402,7 @@ let switch_session state session =
       queued = [];
       debug_copied = false;
       rename_text = "";
+      rename_cursor = 0;
     }
   in
   let state =
@@ -466,11 +483,21 @@ let open_dialog state kind =
         in
         Tui_dialog.create ~theme ~color_enabled ~current:state.theme_name
           ~kind:Tui_dialog.Commands ~title:Tui_themes.theme_list_title
-          ~title_placeholder:Tui_themes.theme_list_placeholder options
+          ~title_placeholder:Tui_themes.theme_list_placeholder
+          ~search_in_title:true options
+    | Usage_select -> (
+        match state.usage_view with
+        | Tui_dialogs.Usage_limits_view { description; rows } ->
+            Tui_dialogs.usage_dialog ~theme ~color_enabled ~description
+              rows
+        | _ ->
+            Tui_dialogs.usage_dialog ~theme ~color_enabled
+              ~description:"" [])
   in
-  { state with dialog = Some (kind, dialog) }
+  { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
 
-let close_dialog state = { state with dialog = None; panel = None }
+let close_dialog state =
+  { state with dialog = None; panel = None; footer_hover = None }
 
 let open_panel state kind =
   let tui = tui state in
@@ -483,6 +510,8 @@ let open_panel state kind =
         Tui_dialogs.debug_panel ~theme ~color_enabled ~new_designs:true
           ~copied:state.debug_copied state.debug_entries
     | Usage -> Tui_dialogs.usage_panel ~theme ~color_enabled state.usage_lines
+    | Usage_model ->
+        Tui_dialogs.make_panel ~theme ~color_enabled ~title:"Usage" []
     | Rename ->
         Tui_dialogs.make_panel ~theme ~color_enabled
           ~title:Tui_dialogs.rename_title
@@ -533,6 +562,13 @@ let open_panel state kind =
             Tui_dialogs.make_panel ~theme ~color_enabled ~title:"Error" [])
   in
   { state with panel = Some (kind, panel); dialog = None }
+
+(* DialogUsage: structured limits open the DialogSelect; loading /
+   signed-out / session lines keep the info panel. *)
+let open_usage state =
+  match state.usage_view with
+  | Tui_dialogs.Usage_limits_view _ -> open_dialog state Usage_select
+  | _ -> open_panel state Usage
 
 (* agent.cycle (shift+tab): next selectable agent in list order. *)
 let cycle_agent state =
@@ -587,13 +623,16 @@ let rec dispatch_command state command =
   | "help.show" -> (open_panel state Help, Continue)
   | "opencode.status" -> (open_panel state Status, Continue)
   | "opencode.debug" -> (open_panel state Debug, Continue)
-  | "usage.show" -> (open_panel state Usage, Continue)
+  | "usage.show" -> (open_usage state, Continue)
   | "session.rename" ->
       let state =
         {
           state with
           rename_text =
             Option.value (tui state).Tui.session.title ~default:"";
+          rename_cursor =
+            String.length
+              (Option.value (tui state).Tui.session.title ~default:"");
         }
       in
       (open_panel state Rename, Continue)
@@ -773,6 +812,26 @@ let select_dialog state kind value =
           | Tui_screens.Experiment_saving ->
               (open_dialog state Experiments, Continue)))
   | Stash -> (state, Stash_selected value)
+  | Usage_select ->
+      if String.length value >= 3 && String.sub value 0 3 = "go:" then
+        (* Go rows have no onSelect; the dialog stays *)
+        (open_dialog state Usage_select, Continue)
+      else
+        let detail =
+          match state.usage_model with
+          | Some detail -> detail
+          | None ->
+              {
+                Tui_dialogs.model_name = value;
+                left = None;
+                resets = None;
+                short = false;
+                reached = false;
+                limits = [];
+              }
+        in
+        ( open_panel { state with usage_model = Some detail } Usage_model,
+          Continue )
   | Settings -> (
       (* Enter = change(1), or open the picker for theme.name;
          dialog stays open with selection preserved. state here
@@ -985,7 +1044,7 @@ let step_input state key =
 
 (* --- main step --- *)
 
-let step_term_event ?(now = Unix.gettimeofday ()) state
+let rec step_term_event ?(now = Unix.gettimeofday ()) state
     (event : Tui_notty.term_event) =
   match event with
   | `Resize (width, height) ->
@@ -1007,12 +1066,159 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
         },
         Continue )
   | `End -> (state, Exit)
-  | `Mouse (_, pos, _) ->
+  | `Mouse (kind, (x, y), _) ->
+      (* Mouse layer (dialog-select onMouseMove/Down/Up, dialog.tsx
+         backdrop/esc/footer hover+click, toast hover/activate).
+         notty reports Press/Drag/Release; Drag is the hover-move. *)
       let app = state.live.app in
-      ( { state with
-          live = { state.live with app = { app with mouse = Some pos } };
-        },
-        Continue )
+      let state =
+        {
+          state with
+          live = { state.live with app = { app with mouse = Some (x, y) } };
+        }
+      in
+      let w = width state and h = height state in
+      let theme = (tui state).Tui.theme in
+      (match (state.panel, state.dialog) with
+       | Some (Rename, _), _ -> (
+           let lay = Tui_pixel.prompt_layout ~width:w ~height:h () in
+           match kind with
+           | `Release ->
+               if
+                 y = lay.prompt_button_y
+                 && x >= lay.prompt_button_x
+                 && x < lay.prompt_button_x + lay.prompt_button_width
+               then
+                 match Tui_effects.rename_submit state.rename_text with
+                 | Tui_effects.Rename_noop -> (state, Continue)
+                 | Rename_submit title ->
+                     ( close_dialog state,
+                       Rename_submit
+                         (Session.id (tui state).Tui.session, title) )
+               else if
+                 x < lay.prompt_box_x
+                 || x >= lay.prompt_box_x + lay.prompt_box_width
+                 || y < lay.prompt_box_y
+                 || (y = lay.prompt_box_y + 1
+                     && x
+                        >= lay.prompt_box_x + lay.prompt_box_width
+                           - Tui_dialog.dialog_inset - 3
+                     && x
+                        < lay.prompt_box_x + lay.prompt_box_width
+                          - Tui_dialog.dialog_inset)
+               then (close_dialog state, Continue)
+               else (state, Continue)
+           | _ -> (state, Continue))
+       | Some (_, panel), _ -> (
+           (* backdrop / esc label closes the panel dialog *)
+           let bw = Tui_pixel.box_width ~width:w panel.size in
+           let box_x = max 0 ((w - bw) / 2) in
+           let box_y =
+             int_of_float (Float.ceil (float_of_int h /. 4.0))
+           in
+           match kind with
+           | `Release
+             when x < box_x || x >= box_x + bw || y < box_y
+                  || (y = box_y + 1
+                      && x >= box_x + bw - Tui_dialog.dialog_inset - 3
+                      && x < box_x + bw - Tui_dialog.dialog_inset) ->
+               (close_dialog state, Continue)
+           | _ -> (state, Continue))
+       | None, Some (dialog_kind, dialog) -> (
+           let mouse_kind =
+             match kind with
+             | `Drag -> Some Tui_dialog.Mouse_move
+             | `Press `Left -> Some Tui_dialog.Mouse_down
+             | `Release -> Some Tui_dialog.Mouse_up
+             | `Press (`Scroll `Down) -> None
+             | `Press (`Scroll `Up) -> None
+             | `Press _ -> None
+           in
+           (* footer hover highlight follows the pointer *)
+           let footer_hover =
+             Tui_dialog.footer_action_at ~width:w ~height:h dialog ~x ~y
+           in
+           let state = { state with footer_hover } in
+           match (kind, mouse_kind) with
+           | `Press (`Scroll direction), _ ->
+               (* scrollbox wheel: move the selection into view *)
+               let delta = match direction with `Down -> 3 | `Up -> -3 in
+               let dialog = Tui_dialog.move dialog delta in
+               ( { state with dialog = Some (dialog_kind, dialog) },
+                 Continue )
+           | _, None -> (state, Continue)
+           | _, Some mouse_kind -> (
+               let dialog, action =
+                 Tui_dialog.mouse_step ~width:w ~height:h dialog
+                   mouse_kind ~x ~y
+               in
+               match action with
+               | Tui_dialog.Mouse_continue ->
+                   ( { state with dialog = Some (dialog_kind, dialog) },
+                     Continue )
+               | Tui_dialog.Mouse_close -> (close_dialog state, Continue)
+               | Tui_dialog.Mouse_select value ->
+                   select_dialog
+                     { state with dialog = Some (dialog_kind, dialog) }
+                     dialog_kind value
+               | Tui_dialog.Mouse_footer index -> (
+                   let state =
+                     { state with dialog = Some (dialog_kind, dialog) }
+                   in
+                   match List.nth_opt dialog.footer_actions index with
+                   | Some (_, key) ->
+                       let event =
+                         if
+                           String.length key > 5
+                           && String.sub key 0 5 = "ctrl+"
+                         then
+                           Some
+                             (`Key (`ASCII key.[5], [ `Ctrl ])
+                              : Tui_notty.term_event)
+                         else if key = "enter" then
+                           Some (`Key (`Enter, []) : Tui_notty.term_event)
+                         else None
+                       in
+                       (match event with
+                        | Some event -> step_term_event ~now state event
+                        | None -> (state, Continue))
+                   | None -> (state, Continue))))
+       | None, None -> (
+           (* toast hover pauses, click activates (ui/toast.tsx) *)
+           match Tui_pixel.toast_box ~theme ~width:w state.toast_queue with
+           | Some (tx, ty, tw, th)
+             when x >= tx && x < tx + tw && y >= ty && y < ty + th -> (
+               let state =
+                 {
+                   state with
+                   toast_hovered = true;
+                   toast_queue =
+                     Tui_screens.toast_pause
+                       ~now_ms:(now *. 1000.0) state.toast_queue;
+                 }
+               in
+               match kind with
+               | `Release ->
+                   let queue, action =
+                     Tui_screens.toast_activate
+                       ~now_ms:(now *. 1000.0) state.toast_queue
+                   in
+                   let state =
+                     { state with toast_queue = queue; toast_hovered = false }
+                   in
+                   (match action with
+                    | Some label -> (state, Toast_action label)
+                    | None -> (state, Continue))
+               | _ -> (state, Continue))
+           | _ ->
+               ( {
+                   state with
+                   toast_hovered = false;
+                   toast_queue =
+                     Tui_screens.toast_resume
+                       ~now_ms:(now *. 1000.0) state.toast_queue;
+                 },
+                 Continue )))
   | `Paste `Start ->
       let app = state.live.app in
       ( { state with
@@ -1037,7 +1243,7 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
              let dialog, _ =
                Tui_dialog.step dialog (Tui_dialog.Char text)
              in
-             ({ state with dialog = Some (kind, dialog) }, Continue)
+             ({ state with dialog = Some (kind, dialog); panel = None; footer_hover = None }, Continue)
          | None -> step_input state (Tui_input.Paste text))
   | `Key _ as event ->
       if state.live.app.pasting then
@@ -1099,16 +1305,82 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
                         ( close_dialog state,
                           Rename_submit (session_id, title) ))
                 | Tui_dialog.Backspace ->
-                    let text = Tui_dialog.drop_last_char state.rename_text in
-                    ( open_panel { state with rename_text = text } Rename,
+                    let cursor =
+                      max 0 (min state.rename_cursor
+                               (String.length state.rename_text))
+                    in
+                    let before =
+                      Tui_dialog.drop_last_char
+                        (String.sub state.rename_text 0 cursor)
+                    in
+                    let text =
+                      before
+                      ^ String.sub state.rename_text cursor
+                          (String.length state.rename_text - cursor)
+                    in
+                    ( open_panel
+                        {
+                          state with
+                          rename_text = text;
+                          rename_cursor = String.length before;
+                        }
+                        Rename,
+                      Continue )
+                | Tui_dialog.Left ->
+                    let before =
+                      Tui_dialog.drop_last_char
+                        (String.sub state.rename_text 0
+                           (max 0
+                              (min state.rename_cursor
+                                 (String.length state.rename_text))))
+                    in
+                    ( { state with rename_cursor = String.length before },
+                      Continue )
+                | Tui_dialog.Right ->
+                    let cursor =
+                      max 0 (min state.rename_cursor
+                               (String.length state.rename_text))
+                    in
+                    let rest =
+                      String.sub state.rename_text cursor
+                        (String.length state.rename_text - cursor)
+                    in
+                    let step =
+                      if rest = "" then 0
+                      else
+                        let head = Tui.truncate 1 rest in
+                        if head = "" then 1 else String.length head
+                    in
+                    ( { state with rename_cursor = cursor + step },
+                      Continue )
+                | Tui_dialog.Home ->
+                    ({ state with rename_cursor = 0 }, Continue)
+                | Tui_dialog.End ->
+                    ( {
+                        state with
+                        rename_cursor = String.length state.rename_text;
+                      },
                       Continue )
                 | Tui_dialog.Char text ->
+                    let cursor =
+                      max 0 (min state.rename_cursor
+                               (String.length state.rename_text))
+                    in
+                    let text' =
+                      String.sub state.rename_text 0 cursor ^ text
+                      ^ String.sub state.rename_text cursor
+                          (String.length state.rename_text - cursor)
+                    in
                     ( open_panel
-                        { state with rename_text = state.rename_text ^ text }
+                        {
+                          state with
+                          rename_text = text';
+                          rename_cursor = cursor + String.length text;
+                        }
                         Rename,
                       Continue )
                 | _ -> (state, Continue))
-            | Status | Usage | Mcp_detail | Pair -> (
+            | Status | Usage | Usage_model | Mcp_detail | Pair -> (
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
                     (close_dialog state, Continue)
@@ -1404,7 +1676,7 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
             in
             match action with
             | Tui_dialog.Continue ->
-                ({ state with dialog = Some (kind, dialog) }, Continue)
+                ({ state with dialog = Some (kind, dialog); panel = None; footer_hover = None }, Continue)
             | Tui_dialog.Close -> (close_dialog state, Continue)
             | Tui_dialog.Select value -> select_dialog state kind value)
         | None ->
@@ -1661,10 +1933,11 @@ let render_lines ?color ~width ~height state =
         ~color_enabled:(tui state).Tui.color_enabled ~width
         state.toast_queue lines)
 
-(* Cell-exact notty image: every panel renders through Tui_pixel
-   (dialog columns, button row, toast box, halfblock image,
-   help/status/debug/usage/highlights/shell/error panels) over
-   the line-rendered base; select dialogs stay on the line model. *)
+(* Cell-exact notty image: every panel and select dialog renders
+   through Tui_pixel (dialog columns, button row, toast box,
+   halfblock image, help/status/debug/usage/highlights/shell/error
+   panels, DialogSelect list, DialogPrompt rename) over the
+   line-rendered base. *)
 let image_of_state state =
   let width = width state and height = height state in
   let theme = (tui state).Tui.theme in
@@ -1695,8 +1968,15 @@ let image_of_state state =
       Tui_pixel.debug_image ~base:(base ()) ~theme ~width ~height
         ~copied:state.debug_copied state.debug_entries
   | Some (Usage, _) ->
-      Tui_pixel.usage_image ~base:(base ()) ~theme ~width ~height
-        state.usage_lines
+      Tui_pixel.usage_view_image ~base:(base ()) ~theme ~width ~height
+        state.usage_view
+  | Some (Usage_model, _) -> (
+      match state.usage_model with
+      | Some detail ->
+          Tui_pixel.usage_model_image ~base:(base ()) ~theme ~width
+            ~height detail
+      | None ->
+          Tui_pixel.usage_image ~base:(base ()) ~theme ~width ~height [])
   | Some (Highlights, _) ->
       Tui_pixel.highlights_image ~base:(base ()) ~theme ~width ~height
         ~offset:state.screen_scroll
@@ -1719,22 +1999,59 @@ let image_of_state state =
       | None ->
           Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height
             (Tui_dialogs.make_panel ~theme ~title:"Error" []))
-  | Some ((Rename | Mcp_detail), panel) ->
+  | Some (Rename, _) ->
+      Tui_pixel.prompt_image ~base:(base ()) ~theme ~width ~height
+        ~title:Tui_dialogs.rename_title
+        ~placeholder:Tui_dialogs.rename_placeholder
+        ~value:state.rename_text ~cursor:state.rename_cursor ()
+  | Some (Mcp_detail, panel) ->
       Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height panel
-  | None ->
-      let base =
-        base_lines { state with toast_queue = Tui_screens.toast_empty }
-      in
-      if dialog_open state then base
-      else
-        Tui_pixel.overlay_toast_image ~theme ~width ~height
-          state.toast_queue base
+  | None -> (
+      match state.dialog with
+      | Some (_, dialog) ->
+          Tui_pixel.select_image
+            ~base:
+              (base_lines
+                 {
+                   state with
+                   dialog = None;
+                   toast_queue = Tui_screens.toast_empty;
+                 })
+            ~theme ~width ~height ?footer_hovered:state.footer_hover
+            dialog
+      | None ->
+          let base =
+            base_lines { state with toast_queue = Tui_screens.toast_empty }
+          in
+          Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered
+            ~theme ~width ~height state.toast_queue base)
 
 (* Cursor cell (0-based): prompt textarea position inside the
    content column. Hidden under a dialog or permission footer. *)
 let cursor_of_state state =
-  if dialog_open state || Tui_live.awaiting_permission state.live then
-    None
+  if Tui_live.awaiting_permission state.live then None
+  else if match state.panel with Some (Rename, _) -> true | _ -> false then
+    Some
+      (Tui_pixel.prompt_cursor ~width:(width state)
+         ~height:(height state) ~value:state.rename_text
+         ~cursor:state.rename_cursor)
+  else if dialog_open state then
+    match state.dialog with
+    | Some (_, dialog) ->
+        (* search input cursor at the end of the filter *)
+        let lay =
+          Tui_dialog.layout ~width:(width state) ~height:(height state)
+            dialog
+        in
+        let y =
+          if dialog.search_in_title then lay.header_y
+          else lay.header_y + lay.header_height - 1
+        in
+        Some
+          ( lay.box_x + Tui_dialog.dialog_list_inset
+            + Tui.text_width dialog.filter,
+            y )
+    | None -> None
   else
     let layout = layout state in
     let content = layout.content_width in

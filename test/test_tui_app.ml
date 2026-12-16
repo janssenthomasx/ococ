@@ -318,14 +318,17 @@ let () =
    | _ -> assert false);
   assert (not (Tui_live.awaiting_permission state.live));
 
-  (* cursor inside the content column; hidden under a dialog *)
+  (* cursor inside the content column; in the dialog search
+     input while a select dialog is open *)
   (match Tui_app.cursor_of_state state with
    | Some (x, y) ->
        assert (x >= 42 && x < 160);
        assert (y >= 0 && y < 30)
    | None -> assert false);
   let state, _ = Tui_app.dispatch_command state "model.list" in
-  assert (Tui_app.cursor_of_state state = None);
+  (match Tui_app.cursor_of_state state with
+   | Some (x, y) -> assert (x > 0 && x < 160 && y >= 0 && y < 30)
+   | None -> assert false);
   let state, _ = Tui_app.step_term_event state esc in
 
   (* ctrl+c on an empty prompt exits *)

@@ -459,6 +459,113 @@ let usage_lines_of ~signed_in ~fetch_limits ~tokens ~cost ~model_name =
         Tui_effects.usage_lines_of_session ~tokens ~cost ~model_name
     | Some json -> Tui_effects.usage_lines (usage_state_of_json json)
 
+
+(* Structured DialogUsage view from the same limits JSON: Go
+   windows (limited -> error footer) then model rows sorted by
+   name (footer "$X left" selected-only, error at out/reached). *)
+let usage_view_of_json = function
+  | Json.Null -> Tui_dialogs.Usage_signed_out_view
+  | Json.Object _ as json ->
+      let workspace =
+        match Json.find "workspace" json with
+        | Some workspace -> (
+            match Json.find "name" workspace with
+            | Some (Json.String name) -> Some name
+            | _ -> None)
+        | None -> None
+      in
+      let go =
+        match Json.find "go" json with
+        | Some (Json.Object windows) ->
+            [ ("fiveHour", "5-hour"); ("weekly", "Weekly"); ("monthly", "Monthly") ]
+            |> List.filter_map (fun (window, title) ->
+                   match Json.find window (Json.Object windows) with
+                   | Some meter -> (
+                       match Json.find "percent" meter with
+                       | Some (Json.Number percent) ->
+                           let description =
+                             match Json.find "resetsAt" meter with
+                             | Some (Json.Number raw) -> Some ("resets " ^ raw)
+                             | Some (Json.String raw) -> Some ("resets " ^ raw)
+                             | _ -> None
+                           in
+                           let danger =
+                             Json.find "limited" meter = Some (Json.Bool true)
+                           in
+                           Some
+                             (Tui_dialogs.usage_row
+                                ~value:("go:" ^ window) ~title
+                                ~category:"OpenCode Go" ?description
+                                ~footer:
+                                  (Printf.sprintf "%d%% used"
+                                     (int_of_float
+                                        (Float.round
+                                           (float_of_string percent))))
+                                ~footer_danger:danger ())
+                       | _ -> None)
+                   | None -> None)
+        | _ -> []
+      in
+      let rows =
+        match Json.find "limits" json with
+        | Some (Json.Array entries) ->
+            entries
+            |> List.filter_map (fun entry ->
+                   match Json.find "name" entry with
+                   | Some (Json.String name) ->
+                       let value =
+                         match
+                           ( Json.find "providerID" entry,
+                             Json.find "id" entry )
+                         with
+                         | Some (Json.String provider), Some (Json.String id) ->
+                             provider ^ "/" ^ id
+                         | _ -> name
+                       in
+                       let footer =
+                         match Json.find "left" entry with
+                         | Some (Json.Number raw) ->
+                             Some
+                               (Printf.sprintf "$%.2f left"
+                                  (float_of_string raw))
+                         | _ -> None
+                       in
+                       let danger =
+                         match Json.find "level" entry with
+                         | Some (Json.String ("out" | "reached")) -> true
+                         | _ ->
+                             Json.find "reached" entry
+                             = Some (Json.Bool true)
+                       in
+                       Some
+                         (Tui_dialogs.usage_row ~value ~title:name
+                            ?category:
+                              (if go <> [] then Some "Console limits"
+                               else None)
+                            ?footer ~footer_danger:danger
+                            ~footer_selected_only:true ())
+                   | _ -> None)
+            |> List.sort (fun a b ->
+                   String.compare a.Tui_dialogs.usage_title
+                     b.Tui_dialogs.usage_title)
+        | _ -> []
+      in
+      let description =
+        [ Option.map (fun name -> "Workspace: " ^ name) workspace ]
+        |> List.filter_map Fun.id |> String.concat " \u{00b7} "
+      in
+      Tui_dialogs.Usage_limits_view { description; rows = go @ rows }
+  | _ -> Tui_dialogs.Usage_loading_view
+
+let usage_view_of ~signed_in ~fetch_limits ~tokens ~cost ~model_name =
+  if not signed_in then Tui_dialogs.Usage_signed_out_view
+  else
+    match fetch_limits () with
+    | None ->
+        Tui_dialogs.Usage_lines_view
+          (Tui_effects.usage_lines_of_session ~tokens ~cost ~model_name)
+    | Some json -> usage_view_of_json json
+
 (* ---------- assembled screens snapshot ---------- *)
 
 type env = {
@@ -513,6 +620,10 @@ let screens_of_env env =
 
 let usage_lines_of_env env =
   usage_lines_of ~signed_in:env.signed_in ~fetch_limits:env.fetch_limits
+    ~tokens:env.tokens ~cost:env.cost ~model_name:env.model_name
+
+let usage_view_of_env env =
+  usage_view_of ~signed_in:env.signed_in ~fetch_limits:env.fetch_limits
     ~tokens:env.tokens ~cost:env.cost ~model_name:env.model_name
 
 let settings_stored_of_env env =

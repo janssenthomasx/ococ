@@ -25,6 +25,7 @@ type data = {
   theme_mode : Tui_theme.mode;
   screens : Tui_screens.data;
   usage_lines : string list;
+  usage_view : Tui_dialogs.usage_view;
   settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
   integrations : Connect.integration list;
   mcp_servers : Tui_dialogs.mcp_server list;
@@ -44,6 +45,7 @@ let empty_data =
     theme_mode = Tui_theme.Dark;
     screens = Tui_screens.default_data;
     usage_lines = [];
+    usage_view = Tui_dialogs.Usage_lines_view [];
     settings_stored = (fun _ -> None);
     integrations = [];
     mcp_servers = [];
@@ -206,7 +208,7 @@ let sidebar_of ~directory ~theme ~color_enabled session =
 
 let data_of ?(commands = Tui_dialog.default_commands)
     ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
-    ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = [])
+    ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
     ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
     ?(debug_entries = []) ~directory ~catalog ~agents ~store () =
@@ -222,6 +224,9 @@ let data_of ?(commands = Tui_dialog.default_commands)
     theme_mode;
     screens = Option.value screens ~default:Tui_screens.default_data;
     usage_lines;
+    usage_view =
+      Option.value usage_view
+        ~default:(Tui_dialogs.Usage_lines_view usage_lines);
     settings_stored;
     integrations;
     mcp_servers;
@@ -250,6 +255,7 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
     ~sessions:data.sessions ~integrations:data.integrations
     ~mcp_servers:data.mcp_servers ~skills:data.skills
     ~settings_stored:data.settings_stored ~usage_lines:data.usage_lines
+    ~usage_view:data.usage_view
     ~debug_entries:data.debug_entries ~screens:data.screens
     ~themes:data.themes
     ~theme_name:data.theme_name ~theme_mode:data.theme_mode tui
@@ -265,7 +271,7 @@ let refresh_data state data =
   |> fun s -> Tui_app.set_commands s data.commands
   |> fun s -> Tui_app.set_themes s data.themes
   |> fun s -> Tui_app.set_screens s data.screens
-  |> fun s -> Tui_app.set_usage_lines s data.usage_lines
+  |> fun s -> Tui_app.set_usage_view s data.usage_view
   |> fun s -> Tui_app.set_settings_stored s data.settings_stored
   |> fun s -> Tui_app.set_integrations s data.integrations
   |> fun s -> Tui_app.set_mcp_servers s data.mcp_servers

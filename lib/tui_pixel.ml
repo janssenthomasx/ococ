@@ -103,22 +103,30 @@ let box_width ~width size =
    and the close label, close label right, space-between with
    [gap] minimum. A new-designs description renders muted below. *)
 let header_image ?(new_designs = true) ?(close_label = "esc") ?description
-    ?extra ?(gap = 1) ?title_bold ~theme ~width title =
+    ?extra ?(gap = 1) ?title_bold ?title_prefix ~theme ~width title =
   let bg = theme.Tui_theme.dialog_background_base in
   let close_w = Tui.text_width close_label in
   let extra_w =
     match extra with Some (label, _) -> Tui.text_width label + gap | None -> 0
   in
-  let shown =
-    Tui.truncate (max 0 (width - close_w - extra_w - gap)) title
+  let prefix_w =
+    match title_prefix with Some p -> Tui.text_width p | None -> 0
   in
-  let title_w = Tui.text_width shown in
+  let shown =
+    Tui.truncate (max 0 (width - close_w - extra_w - gap - prefix_w)) title
+  in
+  let title_w = prefix_w + Tui.text_width shown in
   let fill_w = max gap (width - title_w - extra_w - close_w) in
   let bold = Option.value title_bold ~default:(not new_designs) in
   let row_img =
     I.hcat
-      ([
-         text ~fg:theme.text_base ~bg ~bold ~width:title_w shown;
+      ((match title_prefix with
+        | Some prefix ->
+            [ text ~fg:theme.text_muted ~bg ~width:prefix_w prefix ]
+        | None -> [])
+      @ [
+         text ~fg:theme.text_base ~bg ~bold ~width:(Tui.text_width shown)
+           shown;
          fill ~width:fill_w ~height:1 bg;
        ]
       @ (match extra with
@@ -203,9 +211,16 @@ let footer_action ?color title key =
   { action_title = title; action_key = key; action_color = color }
 
 let footer_band_actions_image ~theme ~box_width ?children ?(secondary = [])
-    ?(primary = []) () =
+    ?(primary = []) ?hovered ?(band_inset = inset - 1) () =
   let band = theme.Tui_theme.dialog_background_raised_high in
+  let item_index = ref (-1) in
   let item action =
+    incr item_index;
+    let band =
+      if hovered = Some !item_index then
+        theme.Tui_theme.dialog_action_hovered
+      else band
+    in
     let title = action.action_title and key = action.action_key in
     let title_fg = Option.value action.action_color ~default:theme.text_base in
     let key_fg = Option.value action.action_color ~default:theme.text_muted in
@@ -237,15 +252,15 @@ let footer_band_actions_image ~theme ~box_width ?children ?(secondary = [])
   let right = group 1 primary in
   (* bandInset = DIALOG_INSET + 0 - 1: the hover padding cell is
      given back so labels keep the body column *)
-  let inner = max 0 (box_width - (2 * (inset - 1))) in
+  let inner = max 0 (box_width - (2 * band_inset)) in
   let gap = max 0 (inner - I.width left - I.width right) in
   let content =
     I.hcat
       [
-        fill ~width:(inset - 1) ~height:1 band;
+        fill ~width:band_inset ~height:1 band;
         exact ~bg:band ~width:inner ~height:1
           (I.hcat [ left; fill ~width:gap ~height:1 band; right ]);
-        fill ~width:(inset - 1) ~height:1 band;
+        fill ~width:band_inset ~height:1 band;
       ]
   in
   I.vcat
@@ -256,8 +271,8 @@ let footer_band_actions_image ~theme ~box_width ?children ?(secondary = [])
     ]
 
 let footer_band_image ~theme ~box_width ?children ?(secondary = [])
-    ?(primary = []) () =
-  footer_band_actions_image ~theme ~box_width ?children
+    ?(primary = []) ?hovered ?band_inset () =
+  footer_band_actions_image ~theme ~box_width ?children ?hovered ?band_inset
     ~secondary:(List.map (fun (t, k) -> footer_action t k) secondary)
     ~primary:(List.map (fun (t, k) -> footer_action t k) primary)
     ()
@@ -271,7 +286,7 @@ let footer_band_image ~theme ~box_width ?children ?(secondary = [])
    in the original; notty cells have no alpha, so outside cells
    keep the base undimmed). *)
 let dialog_image ?base ?(new_designs = true) ?close_label ?description
-    ?header_extra ?header_gap ?title_bold ?(bleed_body = false)
+    ?header_extra ?header_gap ?title_bold ?title_prefix ?(bleed_body = false)
     ?(footer_gap = 1) ~theme ~width ~height ~size ~centered ~title ~body
     ?footer ?buttons () =
   let bg = theme.Tui_theme.dialog_background_base in
@@ -310,8 +325,8 @@ let dialog_image ?base ?(new_designs = true) ?close_label ?description
          fill ~width:bw ~height:1 bg;
          inset_row
            (header_image ~new_designs ?close_label ?description
-              ?extra:header_extra ?gap:header_gap ?title_bold ~theme
-              ~width:inner title);
+              ?extra:header_extra ?gap:header_gap ?title_bold ?title_prefix
+              ~theme ~width:inner title);
          fill ~width:bw ~height:1 bg;
          (if bleed_body then body_img
           else
@@ -1309,3 +1324,429 @@ let panel_image ?base ~theme ~width ~height (panel : Tui_dialogs.panel) =
   in
   dialog_image ?base ~theme ~width ~height ~size:panel.size ~centered:false
     ~title:panel.title ~close_label:panel.close_label ~body ?footer ()
+
+(* ---------- ui/dialog-select.tsx ---------- *)
+
+(* Cell-exact DialogSelect: header/search at DIALOG_LIST_INSET,
+   DialogBleed list (bar gutter col 0, titles col 4, footers ending
+   at box-4), category headers bold muted with paddingTop 1 unless
+   first, scrollbox maxHeight floor(h/2)-6 with the selected row
+   kept visible, reserved detail area, footer band (bandInset 3 so
+   labels keep the list column) or one blank bottom row. Geometry
+   comes from Tui_dialog.layout, shared with mouse hit-testing. *)
+let select_image ?base ~theme ~width ~height ?footer_hovered
+    (state : Tui_dialog.state) =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let lay = Tui_dialog.layout ~width ~height state in
+  let bw = lay.box_width in
+  let list_inset = Tui_dialog.dialog_list_inset in
+  let inner = max 0 (bw - (2 * list_inset)) in
+  let inset_row img =
+    exact ~bg ~width:bw ~height:(I.height img)
+      (I.hcat
+         [
+           fill ~width:list_inset ~height:(I.height img) bg;
+           exact ~bg ~width:inner ~height:(I.height img) img;
+           fill ~width:list_inset ~height:(I.height img) bg;
+         ])
+  in
+  let search_row placeholder =
+    let shown_text =
+      if state.filter = "" then placeholder else state.filter
+    in
+    let fg =
+      if state.filter = "" then theme.text_muted
+      else theme.text_formfield.base
+    in
+    let input_bg = theme.background_formfield.focused in
+    let input_w = max 0 (inner - 3 - 2) in
+    let shown = Tui.truncate input_w shown_text in
+    I.hcat
+      [
+        exact ~bg:input_bg ~width:input_w ~height:1
+          (text ~fg ~bg:input_bg ~width:input_w shown);
+        fill ~width:2 ~height:1 bg;
+        text ~fg:theme.text_muted ~bg ~width:3 "esc";
+      ]
+  in
+  let header =
+    if state.search_in_title then
+      inset_row (search_row state.title_placeholder)
+    else
+      let title_row =
+        header_image ~theme ~width:inner state.title
+      in
+      let description =
+        match state.description with
+        | Some text ->
+            [ paragraph ~fg:theme.text_muted ~bg ~width:inner text ]
+        | None -> []
+      in
+      inset_row
+        (I.vcat
+           ([ title_row ] @ description
+           @ (if not state.render_filter then []
+              else
+                [
+                  fill ~width:inner ~height:1 bg;
+               (* search input below the title, esc stays in header *)
+               (let input_bg = theme.background_formfield.focused in
+                let shown_text =
+                  if state.filter = "" then state.title_placeholder
+                  else state.filter
+                in
+                let fg =
+                  if state.filter = "" then theme.text_muted
+                  else theme.text_formfield.base
+                in
+                  exact ~bg:input_bg ~width:inner ~height:1
+                    (text ~fg ~bg:input_bg ~width:inner shown_text));
+                ])))
+  in
+  let row_image index (item : Tui_dialog.item) =
+    let active = index = state.selected in
+    let current =
+      item.current
+      || (match state.current with
+          | Some value -> value = item.value
+          | None -> false)
+    in
+    let row_bg =
+      if active then theme.background_action_primary.focused else bg
+    in
+    let title_fg =
+      if active then theme.text_action_primary.focused else theme.text_base
+    in
+    let secondary_fg =
+      if active then theme.text_action_secondary.focused
+      else theme.text_muted
+    in
+    let footer =
+      if Tui_dialog.footer_visible ~active item then
+        Tui_dialog.option_footer state item
+      else None
+    in
+    let footer_text = Option.value footer ~default:"" in
+    let footer_fg =
+      if item.footer_danger && not active then
+        theme.text_feedback_error.base
+      else secondary_fg
+    in
+    let description = Tui_dialog.option_description state item in
+    let title_shown = Tui.truncate 61 item.title in
+    let budget =
+      bw - list_inset - list_inset
+      - (if footer_text = "" then 0 else Tui.text_width footer_text + 1)
+    in
+    let title_shown = Tui.truncate (max 0 budget) title_shown in
+    let description_shown =
+      match description with
+      | None -> ""
+      | Some text ->
+          let rest = budget - Tui.text_width title_shown - 1 in
+          if rest <= 0 then "" else " " ^ Tui.truncate rest text
+    in
+    let used =
+      list_inset + Tui.text_width title_shown
+      + Tui.text_width description_shown
+    in
+    let gap =
+      max 0 (bw - list_inset - Tui.text_width footer_text - used)
+    in
+    exact ~bg:row_bg ~width:bw ~height:1
+      (I.hcat
+         [
+           text ~fg:theme.text_formfield.focused ~bg:row_bg ~width:1
+             (if active then "┃" else " ");
+           fill ~width:1 ~height:1 row_bg;
+           text ~fg:theme.text_formfield.selected ~bg:row_bg ~width:1
+             (if current then "▪" else " ");
+           fill ~width:1 ~height:1 row_bg;
+           text ~fg:title_fg ~bg:row_bg
+             ~width:(Tui.text_width title_shown) title_shown;
+           text ~fg:secondary_fg ~bg:row_bg
+             ~width:(Tui.text_width description_shown) description_shown;
+           fill ~width:gap ~height:1 row_bg;
+           text ~fg:footer_fg ~bg:row_bg
+             ~width:(Tui.text_width footer_text) footer_text;
+         ])
+  in
+  let entry_images =
+    Tui_dialog.entries state
+    |> List.concat_map (function
+         | Tui_dialog.Category (title, first) ->
+             (if first then [] else [ fill ~width:bw ~height:1 bg ])
+             @ [
+                 exact ~bg ~width:bw ~height:1
+                   (I.hcat
+                      [
+                        fill ~width:list_inset ~height:1 bg;
+                        text ~fg:theme.text_muted ~bg ~bold:true
+                          ~width:(max 0 (bw - list_inset)) title;
+                      ]);
+               ]
+         | Tui_dialog.Option_row (index, item) -> [ row_image index item ]
+         | Tui_dialog.Detail_line detail ->
+             [
+               exact ~bg ~width:bw ~height:1
+                 (I.hcat
+                    [
+                      fill ~width:list_inset ~height:1 bg;
+                      text ~fg:theme.text_muted ~bg ~width:inner detail;
+                    ]);
+             ])
+  in
+  let list =
+    if entry_images = [] then
+      let message =
+        if state.filter <> "" then "No results found"
+        else
+          Option.value state.empty_view ~default:"No items available"
+      in
+      inset_row (paragraph ~fg:theme.text_muted ~bg ~width:inner message)
+    else
+      let window =
+        entry_images
+        |> List.filteri (fun i _ ->
+               i >= lay.scroll_offset
+               && i < lay.scroll_offset + lay.list_height)
+      in
+      exact ~bg ~width:bw ~height:lay.list_height (I.vcat window)
+  in
+  let detail =
+    if lay.detail_height = 0 then []
+    else
+      let text =
+        Option.value (Tui_dialog.detail_text state) ~default:" "
+      in
+      [
+        fill ~width:bw ~height:1 bg;
+        inset_row
+          (paragraph ~fg:theme.dialog_footer_text_muted ~bg ~width:inner
+             text);
+      ]
+  in
+  let tail =
+    match state.footer_actions with
+    | [] -> [ fill ~width:bw ~height:1 bg ]
+    | actions ->
+        [
+          fill ~width:bw ~height:1 bg;
+          footer_band_image ~theme ~box_width:bw ~primary:actions
+            ?hovered:footer_hovered ~band_inset:inset ();
+        ]
+  in
+  let box =
+    I.vcat
+      ([ fill ~width:bw ~height:1 bg; header; fill ~width:bw ~height:1 bg; list ]
+      @ detail @ tail)
+  in
+  let base =
+    match base with
+    | Some base -> exact ~width ~height base
+    | None -> blank ~width ~height
+  in
+  overlay ~x:lay.box_x ~y:lay.box_y box base
+
+(* ---------- ui/dialog-prompt.tsx (rename) ---------- *)
+
+type prompt_layout = {
+  prompt_box_x : int;
+  prompt_box_y : int;
+  prompt_box_width : int;
+  prompt_input_y : int;
+  prompt_button_y : int;
+  prompt_button_x : int; (* Submit button left edge *)
+  prompt_button_width : int;
+}
+
+let prompt_layout ~width ~height ?(busy = false) () =
+  let bw = box_width ~width Tui_dialog.Medium in
+  let box_x = max 0 ((width - bw) / 2) in
+  let box_y = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
+  let body_height = if busy then 3 else 1 in
+  {
+    prompt_box_x = box_x;
+    prompt_box_y = box_y;
+    prompt_box_width = bw;
+    prompt_input_y = box_y + 3;
+    prompt_button_y = box_y + 3 + body_height + 1;
+    prompt_button_x = box_x + bw - inset - 8;
+    prompt_button_width = 8;
+  }
+
+(* DialogPrompt new-designs: header, textarea height 1 wrapMode
+   none (placeholder muted, value formfield.base, busy disabled +
+   spinner line), DialogButtons [Submit] active right-aligned.
+   Long values scroll horizontally to keep the cursor visible. *)
+let prompt_image ?base ~theme ~width ~height ?(busy = false)
+    ?(busy_text = "Working…") ~title ~placeholder ~value ~cursor () =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let input =
+    if value = "" then
+      row ~bg ~width:inner
+        (text ~fg:theme.text_muted ~bg ~width:inner placeholder)
+    else
+      let cursor = max 0 (min cursor (String.length value)) in
+      let before = String.sub value 0 cursor in
+      let offset =
+        max 0 (Tui.text_width before - max 0 (inner - 1))
+      in
+      let shown =
+        (* drop [offset] cells from the front *)
+        let rec drop s cells =
+          if cells <= 0 || s = "" then s
+          else
+            let head = Tui.truncate 1 s in
+            let head = if head = "" then String.sub s 0 1 else head in
+            drop
+              (String.sub s (String.length head)
+                 (String.length s - String.length head))
+              (cells - max 1 (Tui.text_width head))
+        in
+        Tui.truncate inner (drop value offset)
+      in
+      row ~bg ~width:inner
+        (text
+           ~fg:
+             (if busy then theme.text_formfield.disabled
+              else theme.text_formfield.base)
+           ~bg ~width:inner shown)
+  in
+  let body =
+    if busy then
+      I.vcat
+        [
+          input;
+          fill ~width:inner ~height:1 bg;
+          row ~bg ~width:inner
+            (text ~fg:theme.text_muted ~bg ~width:inner busy_text);
+        ]
+    else input
+  in
+  let buttons =
+    buttons_image ~theme ~width:inner ~active:0 [ "Submit" ]
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
+    ~centered:false ~title ~body ~buttons ()
+
+let prompt_cursor ~width ~height ~value ~cursor =
+  let lay = prompt_layout ~width ~height () in
+  let bw = lay.prompt_box_width in
+  let inner = max 0 (bw - (2 * inset)) in
+  let cursor = max 0 (min cursor (String.length value)) in
+  let before = String.sub value 0 cursor in
+  let col = min (Tui.text_width before) (max 0 (inner - 1)) in
+  (lay.prompt_box_x + inset + col, lay.prompt_input_y)
+
+(* ---------- component/usage.tsx structured ---------- *)
+
+let usage_view_image ?base ~theme ~width ~height ?footer_hovered view =
+  match view with
+  | Tui_dialogs.Usage_limits_view { description; rows } ->
+      select_image ?base ~theme ~width ~height ?footer_hovered
+        (Tui_dialogs.usage_dialog ~theme ~description rows)
+  | Tui_dialogs.Usage_loading_view ->
+      usage_image ?base ~theme ~width ~height [ Tui_dialogs.usage_loading ]
+  | Tui_dialogs.Usage_signed_out_view ->
+      usage_image ?base ~theme ~width ~height
+        [ Tui_dialogs.usage_signed_out_text ]
+  | Tui_dialogs.Usage_lines_view lines ->
+      usage_image ?base ~theme ~width ~height lines
+
+(* DialogUsageModel: "Usage › name" header, bold remaining (error
+   when short), resets muted, Limits list with the binding limit
+   marked • in warning/error, scope muted paddingLeft 2. *)
+let usage_model_image ?base ~theme ~width ~height
+    (detail : Tui_dialogs.usage_model_detail) =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let body =
+    match detail.left with
+    | None ->
+        paragraph ~fg:theme.text_muted ~bg ~width:inner
+          (Tui_dialogs.usage_no_limits detail.model_name)
+    | Some left ->
+        let head =
+          I.vcat
+            ([
+               row ~bg ~width:inner
+                 (text
+                    ~fg:
+                      (if detail.short then
+                         theme.text_feedback_error.base
+                       else theme.text_base)
+                    ~bg ~bold:true ~width:inner (left ^ " remaining"));
+             ]
+            @ (match detail.resets with
+               | Some resets ->
+                   [
+                     row ~bg ~width:inner
+                       (text ~fg:theme.text_muted ~bg ~width:inner
+                          ("Resets " ^ resets));
+                   ]
+               | None -> []))
+        in
+        let limits =
+          detail.limits
+          |> List.mapi (fun index (spent, budget, scope) ->
+                 let marker_fg =
+                   if index > 0 then theme.text_muted
+                   else if detail.reached then
+                     theme.text_feedback_error.base
+                   else theme.text_feedback_warning.base
+                 in
+                 I.vcat
+                   [
+                     exact ~bg ~width:inner ~height:1
+                       (I.hcat
+                          [
+                            text ~fg:marker_fg ~bg ~width:2
+                              ((if index = 0 then "•" else "-") ^ " ");
+                            text ~fg:theme.text_base ~bg
+                              ~width:(max 0 (inner - 2))
+                              (spent ^ " used of " ^ budget);
+                          ]);
+                     exact ~bg ~width:inner
+                       ~height:
+                         (I.height
+                            (paragraph ~fg:theme.text_muted ~bg
+                               ~width:(max 1 (inner - 2)) scope))
+                       (I.hcat
+                          [
+                            fill ~width:2
+                              ~height:
+                                (I.height
+                                   (paragraph ~fg:theme.text_muted ~bg
+                                      ~width:(max 1 (inner - 2)) scope))
+                              bg;
+                            paragraph ~fg:theme.text_muted ~bg
+                              ~width:(max 1 (inner - 2)) scope;
+                          ]);
+                   ])
+          |> I.vcat
+        in
+        gap_rows ~bg ~width:inner
+          [
+            head;
+            I.vcat
+              [
+                row ~bg ~width:inner
+                  (text ~fg:theme.text_muted ~bg ~width:inner "Limits");
+                limits;
+              ];
+          ]
+  in
+  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
+    ~centered:false ~title:detail.model_name ~title_prefix:"Usage › "
+    ~body ()
+
+(* Toast box geometry for mouse hover/click (top=1 right=2). *)
+let toast_box ~theme ~width state =
+  match toast_image ~theme ~width state with
+  | None -> None
+  | Some img ->
+      Some (max 0 (width - 2 - I.width img), 1, I.width img, I.height img)

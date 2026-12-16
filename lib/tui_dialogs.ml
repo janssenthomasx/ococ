@@ -113,7 +113,8 @@ let variant_dialog ?theme ?color_enabled ?current variants =
   Tui_dialog.create ?theme ?color_enabled
     ~current:(Option.value current ~default:"default")
     ~kind:Tui_dialog.Commands ~title:"Select variant"
-    ~title_placeholder:"Search variants" ~flat:true options
+    ~title_placeholder:"Search variants" ~flat:true
+    ~render_filter:false options
 
 (* variant.set(undefined) for default *)
 let variant_value = function "default" -> None | variant -> Some variant
@@ -161,7 +162,8 @@ let skill_dialog ?theme ?color_enabled load =
                      if text = "" then None else Some text
                  | None -> None
                in
-               Tui_dialog.make_item ~value:skill.id ~title ?description ())
+               Tui_dialog.make_item ~value:skill.id ~title ?description
+                 ?detail:description ())
     | Loading | Failed _ -> []
   in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
@@ -212,7 +214,7 @@ let mcp_dialog ?theme ?color_enabled ?initial ?(loading = []) (servers : mcp_ser
   in
   Tui_dialog.create ?theme ?color_enabled ?current:initial
     ~kind:Tui_dialog.Commands ~title:"MCP servers"
-    ~title_placeholder:"Search MCP servers" options
+    ~title_placeholder:"Search MCP servers" ~search_in_title:true options
 
 type mcp_select =
   | Mcp_sign_in of string (* integrationID *)
@@ -575,7 +577,8 @@ let config_dialog ?theme ?color_enabled ?current ~stored () =
   in
   Tui_dialog.create ?theme ?color_enabled ?current:current_index
     ~kind:Tui_dialog.Commands ~title:"Settings"
-    ~title_placeholder:"Search settings" ~filter_threshold:0.7 options
+    ~title_placeholder:"Search settings" ~filter_threshold:0.7
+    ~search_in_title:true options
 
 (* --- DialogSessionRename (ui/dialog-prompt) --- *)
 
@@ -594,6 +597,75 @@ let usage_title = "Usage"
 let usage_loading = "Loading…"
 
 let usage_no_limits model_name = "No limits apply to " ^ model_name ^ "."
+
+
+(* Structured DialogUsage rows (component/usage.tsx): Go windows
+   first under "OpenCode Go" (description resets..., footer percent
+   used, error-colored when limited), then model rows under
+   "Console limits" when Go exists; a model row's "$X left" footer
+   shows only while selected and is error-colored at out/reached.
+   Selecting a model row opens DialogUsageModel. *)
+type usage_row = {
+  usage_value : string; (* go:<window> or provider/model *)
+  usage_title : string;
+  usage_category : string option;
+  usage_description : string option;
+  usage_footer : string option;
+  usage_footer_danger : bool;
+  usage_footer_selected_only : bool;
+}
+
+let usage_row ?category ?description ?footer ?(footer_danger = false)
+    ?(footer_selected_only = false) ~value ~title () =
+  {
+    usage_value = value;
+    usage_title = title;
+    usage_category = category;
+    usage_description = description;
+    usage_footer = footer;
+    usage_footer_danger = footer_danger;
+    usage_footer_selected_only = footer_selected_only;
+  }
+
+type usage_view =
+  | Usage_loading_view
+  | Usage_signed_out_view
+  | Usage_limits_view of { description : string; rows : usage_row list }
+  | Usage_lines_view of string list
+
+let usage_signed_out_text =
+  "Sign in to OpenCode Console with /connect to see your workspace's \
+   usage limits."
+
+let usage_empty_text =
+  "No limits apply to your models. Paid models stop only if the \
+   workspace runs out of credits."
+
+let usage_dialog ?theme ?color_enabled ~description rows =
+  let options =
+    rows
+    |> List.map (fun row ->
+           Tui_dialog.make_item ~value:row.usage_value
+             ~title:row.usage_title ?category:row.usage_category
+             ?description:row.usage_description ?footer:row.usage_footer
+             ~footer_danger:row.usage_footer_danger
+             ~footer_selected_only:row.usage_footer_selected_only ())
+  in
+  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
+    ~title:usage_title ~title_placeholder:"Search models"
+    ?description:(if description = "" then None else Some description)
+    ~empty_view:usage_empty_text options
+
+(* DialogUsageModel: every limit on one model, the binding one
+   marked. [limits] are (spent, budget, scope) preformatted. *)
+type usage_model_detail = {
+  model_name : string;
+  left : string option; (* "$X" *)
+  resets : string option;
+  short : bool; (* out / reached: remaining in error color *)
+  reached : bool;
+  limits : (string * string * string) list;
+}
 
 (* --- info panel rendering (ui/dialog.tsx DialogLayout) --- *)
 

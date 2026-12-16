@@ -25,11 +25,16 @@ type item = {
   current : bool;
   disabled : bool;
   suggested : bool;
+  footer_danger : bool; (* footerColor = feedback error (usage limits) *)
+  footer_selected_only : bool; (* usage model rows: footer on selected only *)
+  details : string list; (* muted lines under the row *)
+  detail : string option; (* reserved detail area below the list *)
 }
 
 let make_item ?description ?search_description ?footer ?search_footer ?category
     ?(search_text = "") ?(current = false) ?(disabled = false)
-    ?(suggested = false) ~value ~title () =
+    ?(suggested = false) ?(footer_danger = false)
+    ?(footer_selected_only = false) ?(details = []) ?detail ~value ~title () =
   {
     value;
     title;
@@ -42,6 +47,10 @@ let make_item ?description ?search_description ?footer ?search_footer ?category
     current;
     disabled;
     suggested;
+    footer_danger;
+    footer_selected_only;
+    details;
+    detail;
   }
 
 type size = Medium | Large | Xlarge
@@ -64,12 +73,17 @@ type state = {
   filter_threshold : float;
   size : size;
   footer_actions : (string * string) list; (* title, key label *)
+  description : string option; (* muted line under the title *)
+  search_in_title : bool;
+  render_filter : bool;
+  empty_view : string option; (* replaces "No items available" *)
   theme : Tui_theme.t;
   color_enabled : bool;
 }
 
 let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
-    ?(footer_actions = []) ?(theme = Tui_theme.default)
+    ?(footer_actions = []) ?description ?(search_in_title = false) ?(render_filter = true)
+    ?empty_view ?(theme = Tui_theme.default)
     ?(color_enabled = true) ~kind ~title ~title_placeholder options =
   let selected =
     match current with
@@ -95,6 +109,10 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     filter_threshold;
     size;
     footer_actions;
+    description;
+    search_in_title;
+    render_filter;
+    empty_view;
     theme;
     color_enabled;
   }
@@ -206,6 +224,7 @@ let command_palette ?theme ?color_enabled ?(commands = default_commands) () =
   in
   create ?theme ?color_enabled ~kind:Commands ~title:"Commands"
     ~title_placeholder:"Search commands" ~flat:true ~filter_threshold:0.7
+    ~search_in_title:true
     options
 
 type model_entry = {
@@ -238,7 +257,7 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
              ())
   in
   create ?theme ?color_enabled ?current ~kind:Model ~title:"Select model"
-    ~title_placeholder:"Search models" ~flat:true
+    ~title_placeholder:"Search models" ~flat:true ~search_in_title:true
     ~footer_actions:
       [
         ( (if connected then "connect integration"
@@ -257,7 +276,7 @@ let agent_dialog ?theme ?color_enabled ?current agents =
            make_item ~value:id ~title:id ?description ())
   in
   create ?theme ?color_enabled ?current ~kind:Agent ~title:"Select agent"
-    ~title_placeholder:"Search agents" options
+    ~title_placeholder:"Search agents" ~search_in_title:true options
 
 type session_entry = {
   id : string;
@@ -282,7 +301,7 @@ let session_dialog ?theme ?color_enabled ?current ?(project = None) sessions =
       (match project with
        | Some name -> "Search sessions in " ^ name
        | None -> "Search sessions")
-    ~size:Large
+    ~size:Large ~search_in_title:true
     ~footer_actions:
       [
         ("pin/unpin", "ctrl+f");
@@ -434,6 +453,279 @@ let grouped (state : state) =
     go [] options
   end
 
+
+(* dialog-select.tsx optionDescription / optionFooter *)
+let flatten (state : state) = state.flat && state.filter <> ""
+
+let option_description (state : state) (item : item) =
+  if flatten state then
+    match item.search_description with
+    | Some _ as value -> value
+    | None -> item.description
+  else
+    match item.description with
+    | Some text when Some text <> item.category -> Some text
+    | _ -> None
+
+let option_footer (state : state) (item : item) =
+  if flatten state then
+    match item.search_footer with
+    | Some _ as value -> value
+    | None -> (
+        match item.category with
+        | Some _ as value -> value
+        | None -> item.footer)
+  else item.footer
+
+let footer_visible ~active (item : item) =
+  (not item.footer_selected_only) || active
+
+(* Listed entries in render order: category headers (paddingTop 1
+   unless first), option rows, detail lines under their row. *)
+type entry =
+  | Category of string * bool (* title, first *)
+  | Option_row of int * item (* flat index *)
+  | Detail_line of string
+
+let entries (state : state) =
+  let index = ref 0 in
+  let first = ref true in
+  grouped state
+  |> List.concat_map (fun (category, items) ->
+         let header =
+           if category = "" then []
+           else [ Category (category, !first) ]
+         in
+         first := false;
+         let rows =
+           items
+           |> List.concat_map (fun item ->
+                  let row = Option_row (!index, item) in
+                  incr index;
+                  row :: List.map (fun d -> Detail_line d) item.details)
+         in
+         header @ rows)
+
+let entry_height = function Category (_, first) -> if first then 1 else 2 | _ -> 1
+
+(* --- geometry (ui/dialog.tsx + dialog-select.tsx) ---
+   Box width dialogWidth capped at terminal-2, top gap height/4,
+   paddingTop 1, header (search-in-title 1 row; otherwise title +
+   optional description + blank + search input), gap 1, list
+   scrollbox maxHeight floor(height/2)-6, reserved detail area,
+   footerGap 1 + footer band 3 when actions exist, else one blank
+   row at the bottom. Shared by the pixel renderer and mouse
+   hit-testing so they cannot drift. *)
+type layout = {
+  box_x : int;
+  box_y : int;
+  box_width : int;
+  header_y : int;
+  header_height : int;
+  list_y : int;
+  list_height : int;
+  scroll_offset : int; (* first visible entry row, in entry rows *)
+  detail_y : int option;
+  detail_height : int;
+  footer_y : int option; (* band content row *)
+  box_height : int;
+}
+
+
+(* word-wrap line count (wrapMode="word"), for header/detail sizing *)
+let wrap_line_count width text =
+  if width <= 0 then 1
+  else
+    text |> String.split_on_char '\n'
+    |> List.fold_left
+         (fun total line ->
+           let words =
+             String.split_on_char ' ' line |> List.filter (fun w -> w <> "")
+           in
+           let lines, _ =
+             List.fold_left
+               (fun (lines, col) word ->
+                 let w = text_width word in
+                 if col = 0 then (lines, w)
+                 else if col + 1 + w <= width then (lines, col + 1 + w)
+                 else (lines + 1, w))
+               (1, 0) words
+           in
+           total + lines)
+         0
+
+let header_height ~width (state : state) =
+  if state.search_in_title then 1
+  else
+    1
+    + (match state.description with
+       | Some text ->
+           let inner = max 1 (min (dialog_width state.size) (max 1 (width - 2)) - (2 * dialog_list_inset)) in
+           max 1 (wrap_line_count inner text)
+       | None -> 0)
+    + (if state.render_filter then 2 else 0)
+
+let detail_text (state : state) =
+  match selected_option state with
+  | Some item -> item.detail
+  | None -> None
+
+let has_detail (state : state) =
+  List.exists (fun item -> item.detail <> None) (visible_options state)
+
+let layout ~width ~height (state : state) =
+  let width = max 1 width and height = max 1 height in
+  let bw = min (dialog_width state.size) (max 1 (width - 2)) in
+  let box_x = max 0 ((width - bw) / 2) in
+  let box_y = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
+  let header_h = header_height ~width state in
+  let list_y = box_y + 1 + header_h + 1 in
+  let listed = entries state in
+  let total_rows =
+    List.fold_left (fun acc e -> acc + entry_height e) 0 listed
+  in
+  let limit = max 0 (height / 2 - 6) in
+  let list_height =
+    if listed = [] then 1 else min total_rows limit
+  in
+  (* scroll so the selected row is visible (scrollToSelection) *)
+  let selected_row =
+    let rec go row = function
+      | [] -> 0
+      | Option_row (index, _) :: _ when index = state.selected -> row
+      | entry :: rest -> go (row + entry_height entry) rest
+    in
+    go 0 listed
+  in
+  let scroll_offset =
+    if list_height <= 0 then 0
+    else
+      max 0
+        (min (max 0 (total_rows - list_height))
+           (if selected_row >= list_height then selected_row - list_height + 1
+            else 0))
+  in
+  let detail_height =
+    if has_detail state then
+      1
+      + (match detail_text state with
+         | Some text ->
+             let inner = max 1 (bw - (2 * dialog_list_inset)) in
+             max 1 (wrap_line_count inner text)
+         | None -> 1)
+    else 0
+  in
+  let after_list = list_y + list_height + detail_height in
+  let footer_y, box_height =
+    match state.footer_actions with
+    | [] -> (None, after_list - box_y + 1)
+    | _ -> (Some (after_list + 2), after_list + 4 - box_y)
+  in
+  {
+    box_x;
+    box_y;
+    box_width = bw;
+    header_y = box_y + 1;
+    header_height = header_h;
+    list_y;
+    list_height;
+    scroll_offset;
+    detail_y = (if detail_height > 0 then Some (list_y + list_height) else None);
+    detail_height;
+    footer_y;
+    box_height;
+  }
+
+(* Entry at a terminal cell, if it is an option row. *)
+let option_at ~width ~height (state : state) ~x ~y =
+  let lay = layout ~width ~height state in
+  if x < lay.box_x || x >= lay.box_x + lay.box_width then None
+  else if y < lay.list_y || y >= lay.list_y + lay.list_height then None
+  else
+    let target = lay.scroll_offset + (y - lay.list_y) in
+    let rec go row = function
+      | [] -> None
+      | entry :: rest ->
+          let h = entry_height entry in
+          if target >= row && target < row + h then
+            match entry with
+            | Option_row (index, item) -> Some (index, item)
+            | _ -> None
+          else go (row + h) rest
+    in
+    go 0 (entries state)
+
+let inside_box ~width ~height (state : state) ~x ~y =
+  let lay = layout ~width ~height state in
+  x >= lay.box_x && x < lay.box_x + lay.box_width && y >= lay.box_y
+  && y < lay.box_y + lay.box_height
+
+(* esc close label cell span in the header row *)
+let close_at ~width ~height (state : state) ~x ~y =
+  let lay = layout ~width ~height state in
+  y = lay.header_y
+  && x >= lay.box_x + lay.box_width - dialog_list_inset - 3
+  && x < lay.box_x + lay.box_width - dialog_list_inset
+
+(* Footer action index at a cell (band content row, primary group
+   right-aligned like the pixel footer band). *)
+let footer_action_at ~width ~height (state : state) ~x ~y =
+  let lay = layout ~width ~height state in
+  match lay.footer_y with
+  | Some fy when y = fy ->
+      let widths =
+        List.map
+          (fun (title, key) -> text_width title + text_width key + 3)
+          state.footer_actions
+      in
+      let total =
+        List.fold_left ( + ) 0 widths
+        + max 0 (List.length widths - 1)
+      in
+      let start =
+        lay.box_x + lay.box_width - dialog_inset - total
+      in
+      let rec go index cursor = function
+        | [] -> None
+        | w :: rest ->
+            if x >= cursor && x < cursor + w then Some index
+            else go (index + 1) (cursor + w + 1) rest
+      in
+      go 0 start widths
+  | _ -> None
+
+(* --- mouse (dialog-select.tsx onMouseMove/Down/Up, dialog.tsx
+   backdrop + esc label) --- *)
+
+type mouse_kind = Mouse_move | Mouse_down | Mouse_up
+
+type mouse_action =
+  | Mouse_continue
+  | Mouse_close
+  | Mouse_select of string
+  | Mouse_footer of int
+
+let mouse_step ~width ~height (state : state) kind ~x ~y =
+  match kind with
+  | Mouse_move | Mouse_down -> (
+      match option_at ~width ~height state ~x ~y with
+      | Some (index, _) -> ({ state with selected = index }, Mouse_continue)
+      | None -> (state, Mouse_continue))
+  | Mouse_up -> (
+      match option_at ~width ~height state ~x ~y with
+      | Some (index, item) ->
+          ( { state with selected = index },
+            Mouse_select (strip_suggested item.value) )
+      | None ->
+          if close_at ~width ~height state ~x ~y then (state, Mouse_close)
+          else
+            match footer_action_at ~width ~height state ~x ~y with
+            | Some index -> (state, Mouse_footer index)
+            | None ->
+                if inside_box ~width ~height state ~x ~y then
+                  (state, Mouse_continue)
+                else (state, Mouse_close))
+
 let render_lines ?color ~width ~height (state : state) =
   let theme = state.theme in
   let width = max 1 width and height = max 1 height in
@@ -477,32 +769,15 @@ let render_lines ?color ~width ~height (state : state) =
         (3, styled ?color state ~fg:theme.text_muted ~bg "esc");
       ]
   in
-  let flatten = state.flat && state.filter <> "" in
   let row index (item : item) =
     let active = index = state.selected in
     let current =
       item.current
       || (match state.current with Some value -> value = item.value | None -> false)
     in
-    let description =
-      if flatten then
-        match item.search_description with
-        | Some _ as value -> value
-        | None -> item.description
-      else
-        match item.description with
-        | Some text when Some text <> item.category -> Some text
-        | _ -> None
-    in
+    let description = option_description state item in
     let footer =
-      if flatten then
-        match item.search_footer with
-        | Some _ as value -> value
-        | None -> (
-            match item.category with
-            | Some _ as value -> value
-            | None -> item.footer)
-      else item.footer
+      if footer_visible ~active item then option_footer state item else None
     in
     let row_bg =
       if active then theme.background_action_primary.focused else bg
@@ -512,6 +787,11 @@ let render_lines ?color ~width ~height (state : state) =
     in
     let secondary_fg =
       if active then theme.text_action_secondary.focused else theme.text_muted
+    in
+    let footer_fg =
+      if item.footer_danger && not active then
+        theme.text_feedback_error.base
+      else secondary_fg
     in
     let bar = if active then "┃" else " " in
     let marker = if current then "▪" else " " in
@@ -546,7 +826,7 @@ let render_lines ?color ~width ~height (state : state) =
         ( text_width description_visible,
           styled ?color state ~fg:secondary_fg ~bg:row_bg description_visible );
         (gap, styled ?color state ~bg:row_bg (String.make gap ' '));
-        (text_width footer_text, styled ?color state ~fg:secondary_fg ~bg:row_bg footer_text);
+        (text_width footer_text, styled ?color state ~fg:footer_fg ~bg:row_bg footer_text);
       ]
   in
   let list_lines =
@@ -555,7 +835,7 @@ let render_lines ?color ~width ~height (state : state) =
       [
         inset_line
           (if state.filter <> "" then "No results found"
-           else "No items available")
+           else Option.value state.empty_view ~default:"No items available")
           theme.text_muted false;
       ]
     else begin
