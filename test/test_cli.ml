@@ -240,4 +240,26 @@ let () =
   assert (
     Cli.read_piped_input ~grace:0.2 ~has_message:true pipe_r = Some "piped");
   Unix.close pipe_r;
+  (* Final wiring: --completions is global (wins over the command,
+     --help wins over it, --version over a valid value); missing,
+     invalid, empty and repeated values exit 1. *)
+  List.iter
+    (fun argv -> assert (Cli.run argv = 0))
+    [
+      [| "opencode"; "--completions"; "bash" |];
+      [| "opencode"; "--completions=zsh" |];
+      [| "opencode"; "run"; "--completions"; "fish" |];
+      [| "opencode"; "--completions"; "bash"; "--help" |];
+      [| "opencode"; "--version"; "--completions"; "bash" |];
+    ];
+  List.iter
+    (fun argv -> assert (Cli.run argv = 1))
+    [
+      [| "opencode"; "--completions" |];
+      [| "opencode"; "--completions"; "tcsh" |];
+      [| "opencode"; "--completions=" |];
+      [| "opencode"; "--completions"; "--help" |];
+      [| "opencode"; "run"; "--completions" |];
+      [| "opencode"; "--completions"; "bash"; "--completions"; "zsh" |];
+    ];
   print_endline "test_cli ok"

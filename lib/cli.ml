@@ -1773,7 +1773,17 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
       ~emit
   in
   let code =
-    Tui_live.run ?model ?provider ?variant ~directory ~transport session
+    Tui_wiring.run ?model ?provider ?variant ~directory
+      ~data:
+        (Tui_wiring.data_of ~directory ~catalog:ctx.catalog
+           ~agents:ctx.agents ~store:ctx.store ())
+      ~hooks:
+        {
+          Tui_wiring.default_hooks with
+          on_activate_session =
+            (fun id -> Session_store.get ctx.store id);
+        }
+      ~transport session
   in
   persist_session ctx session;
   close_context ctx;
@@ -2669,6 +2679,92 @@ let service_command args =
         (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode service\""
            arg)
 
+(* Serve lifecycle identical to Service.run_serve (registration,
+   password, listening line), but the accept loop is
+   Server_events.serve_fd so event.subscribe streams stay open and
+   observe mutations published by the wrapped handlers. The
+   background service reaches this through [serve --service]. *)
+let serve_with_events paths options server_ctx =
+  match Service.resolve_serve paths options with
+  | Error _ as error -> error
+  | Ok resolved -> (
+      let file = Service.registration_file paths () in
+      let incumbent_found =
+        if resolved.Service.mode = Service.Service_mode then
+          match resolved.port with
+          | Some port ->
+              Service.incumbent ~file
+                ~url:(Service.service_url resolved.hostname port) ()
+              <> None
+          | None -> false
+        else false
+      in
+      if incumbent_found then Ok ()
+      else
+        try
+          let fd = Service.listen_serve resolved in
+          let bound_port = Http_server.port_of_socket fd in
+          let url = Service.service_url resolved.hostname bound_port in
+          let info =
+            {
+              Service.id = Some (Service.random_uuid ());
+              version = Some version;
+              url;
+              pid = Unix.getpid ();
+              password = Some resolved.password;
+            }
+          in
+          if resolved.mode = Service.Service_mode then begin
+            (match Service.read_config paths () with
+             | Ok config when config.password = None ->
+                 ignore
+                   (Service.config_password paths
+                      ~value:resolved.password ())
+             | _ -> ());
+            Service.write_info file info
+          end;
+          (match resolved.mode with
+           | Service.Stdio_mode ->
+               print_endline
+                 (Json.to_string
+                    (Json.Object [ ("url", Json.String url) ]));
+               flush stdout
+           | Service.Default | Service.Service_mode ->
+               print_endline ("server listening on " ^ url);
+               if
+                 resolved.mode = Service.Default
+                 && not resolved.environment_password
+               then print_endline ("server password " ^ resolved.password);
+               flush stdout);
+          let producer =
+            Server_events.of_context server_ctx (Server_sse.create_bus ())
+          in
+          let last_check = ref (Unix.gettimeofday ()) in
+          let replaced = ref false in
+          let should_stop () =
+            if resolved.mode = Service.Service_mode && not !replaced then begin
+              let now = Unix.gettimeofday () in
+              if now -. !last_check >= 5.0 then begin
+                last_check := now;
+                match Service.read_info file with
+                | Some registered when Service.owns_info registered info -> ()
+                | _ -> replaced := true
+              end
+            end;
+            !replaced
+          in
+          Server_events.serve_fd ~password:resolved.password ~should_stop
+            ~ctx:server_ctx producer fd;
+          Unix.close fd;
+          if resolved.mode = Service.Service_mode then
+            (match Service.read_info file with
+             | Some registered when Service.owns_info registered info ->
+                 (try Sys.remove file with Sys_error _ -> ())
+             | _ -> ());
+          Ok ()
+        with Unix.Unix_error (error, _, _) ->
+          Error (Unix.error_message error))
+
 let serve_command args =
   if has_help args then begin
     print_string serve_help;
@@ -2727,8 +2823,7 @@ let serve_command args =
                      ~tmp:paths.tmp ctx.store
                  in
                  let result =
-                   Service.run_serve ~version paths options
-                     (Server_handlers.handler server_ctx)
+                   serve_with_events paths options server_ctx
                  in
                  close_context ctx;
                  (match result with
@@ -3248,6 +3343,135 @@ let machine_command args =
 
 (* --- root --- *)
 
+(* --completions is a global flag: it wins over the command (even an
+   unknown one), but --help wins over it and --version wins over a
+   valid value. A missing/invalid value reports the invoked
+   command's help + ERROR block, exit 1 (verified against the
+   original binary). *)
+let completions_help_for = function
+  | "run" :: _ -> run_help
+  | "mini" :: _ -> mini_help
+  | "auth" :: "list" :: _ -> auth_list_help
+  | "auth" :: "login" :: _ -> auth_login_help
+  | "auth" :: "logout" :: _ -> auth_logout_help
+  | "auth" :: "export" :: _ -> auth_export_help
+  | "auth" :: "import" :: _ -> auth_import_help
+  | "auth" :: "switch" :: _ -> auth_switch_help
+  | "auth" :: _ -> auth_help
+  | "models" :: _ -> models_help
+  | "session" :: "list" :: _ -> session_list_help
+  | "session" :: "delete" :: _ -> session_delete_help
+  | "session" :: "export" :: _ -> session_export_help
+  | "session" :: "import" :: _ -> session_import_help
+  | "session" :: _ -> session_help
+  | "debug" :: "paths" :: _ -> debug_paths_help
+  | "debug" :: "agents" :: _ -> debug_agents_help
+  | "debug" :: "config" :: _ -> debug_config_help
+  | "debug" :: "heap-dump" :: _ -> debug_heap_dump_help
+  | "debug" :: _ -> debug_help
+  | "acp" :: _ -> acp_help
+  | "stats" :: _ -> stats_help
+  | "service" :: "get" :: _ -> service_get_help
+  | "service" :: "set" :: _ -> service_set_help
+  | "service" :: "unset" :: _ -> service_unset_help
+  | "service" :: _ -> service_help
+  | "serve" :: _ -> serve_help
+  | "mcp" :: "list" :: _ -> mcp_list_help
+  | "mcp" :: "add" :: _ -> mcp_add_help
+  | "mcp" :: "auth" :: _ -> mcp_auth_help
+  | "mcp" :: "logout" :: _ -> mcp_logout_help
+  | "mcp" :: _ -> mcp_help
+  | "plugin" :: "list" :: _ -> plugin_list_help
+  | "plugin" :: "add" :: _ -> plugin_add_help
+  | "plugin" :: "check" :: _ -> plugin_check_help
+  | "plugin" :: "update" :: _ -> plugin_update_help
+  | "plugin" :: "remove" :: _ -> plugin_remove_help
+  | "plugin" :: _ -> plugin_help
+  | ("upgrade" | "update") :: _ -> upgrade_help
+  | "uninstall" :: _ -> uninstall_help
+  | "api" :: _ -> api_help
+  | "reload" :: _ -> reload_help
+  | "machine" :: "add" :: _ -> machine_add_help
+  | "machine" :: "list" :: _ -> machine_list_help
+  | "machine" :: "remove" :: _ -> machine_remove_help
+  | "machine" :: "update" :: _ -> machine_update_help
+  | "machine" :: _ -> machine_help
+  | "pair" :: _ -> pair_help
+  | _ -> root_help
+
+(* Returns [Some exit_code] when --completions decides the
+   invocation, [None] to dispatch normally. *)
+let completions_command args =
+  let rec scan occurrences = function
+    | [] | "--" :: _ -> List.rev occurrences
+    | "--completions" :: rest ->
+        let value, rest =
+          match rest with
+          | value :: rest'
+            when value = "-" || value = ""
+                 || not (String.length value > 1 && value.[0] = '-') ->
+              (Some value, rest')
+          | _ -> (None, rest)
+        in
+        scan (value :: occurrences) rest
+    | arg :: rest ->
+        let prefix = "--completions=" in
+        if
+          String.length arg >= String.length prefix
+          && String.sub arg 0 (String.length prefix) = prefix
+        then
+          let value =
+            String.sub arg (String.length prefix)
+              (String.length arg - String.length prefix)
+          in
+          scan (Some value :: occurrences) rest
+        else scan occurrences rest
+  in
+  match scan [] args with
+  | [] -> None
+  | occurrences ->
+      (* --help wins, unless it is the token right after a bare
+         --completions (then the value is simply missing). *)
+      let help_is_value_slot =
+        let rec go = function
+          | "--completions" :: ("--help" | "-h") :: _ -> true
+          | _ :: rest -> go rest
+          | [] -> false
+        in
+        go args
+      in
+      if has_help args && not help_is_value_slot then None
+      else
+        let help = completions_help_for args in
+        (match occurrences with
+         | _ :: _ :: _ ->
+             Some
+               (error_exit help
+                  (Printf.sprintf
+                     "Invalid value for flag --completions: \"%d \
+                      occurrences\". Expected: at most 1 value"
+                     (List.length occurrences)))
+         | [ None ] -> Some (error_exit help Completions.missing_message)
+         | [ Some "" ] ->
+             Some
+               (error_exit help
+                  "Missing value for flag --completions. Expected: \
+                   \"bash\" | \"zsh\" | \"fish\" | \"powershell\" | \"sh\" | \
+                   \"pwsh\"")
+         | [ Some value ] -> (
+             match Completions.script value with
+             | Some script ->
+                 if has_version args then None
+                 else begin
+                   print_string script;
+                   flush stdout;
+                   Some 0
+                 end
+             | None ->
+                 Some
+                   (error_exit help (Completions.invalid_message value)))
+         | [] -> None)
+
 let root_command args =
   if has_help args then begin
     print_string root_help;
@@ -3284,26 +3508,32 @@ let root_command args =
             error_exit root_help
               (Printf.sprintf "No directory or command named \"%s\"" arg))
 
-let run argv =
+let rec run argv =
   match Array.to_list argv with
   | [] -> 1
   | [ _ ] -> root_command []
-  | _ :: "run" :: rest -> run_command rest
-  | _ :: "mini" :: rest -> mini_command rest
-  | _ :: "auth" :: rest -> auth_command rest
-  | _ :: "models" :: rest -> models_command rest
-  | _ :: "session" :: rest -> session_command rest
-  | _ :: "debug" :: rest -> debug_command rest
-  | _ :: "acp" :: rest -> acp_command rest
-  | _ :: "stats" :: rest -> stats_command rest
-  | _ :: "service" :: rest -> service_command rest
-  | _ :: "serve" :: rest -> serve_command rest
-  | _ :: "mcp" :: rest -> mcp_command rest
-  | _ :: "plugin" :: rest -> plugin_command rest
-  | _ :: ("upgrade" | "update") :: rest -> upgrade_command rest
-  | _ :: "uninstall" :: rest -> uninstall_command rest
-  | _ :: "api" :: rest -> api_command rest
-  | _ :: "reload" :: rest -> reload_command rest
-  | _ :: "machine" :: rest -> machine_command rest
-  | _ :: "pair" :: rest -> pair_command rest
-  | _ :: rest -> root_command rest
+  | _ :: args -> (
+      match completions_command args with
+      | Some code -> code
+      | None -> dispatch args)
+
+and dispatch = function
+  | "run" :: rest -> run_command rest
+  | "mini" :: rest -> mini_command rest
+  | "auth" :: rest -> auth_command rest
+  | "models" :: rest -> models_command rest
+  | "session" :: rest -> session_command rest
+  | "debug" :: rest -> debug_command rest
+  | "acp" :: rest -> acp_command rest
+  | "stats" :: rest -> stats_command rest
+  | "service" :: rest -> service_command rest
+  | "serve" :: rest -> serve_command rest
+  | "mcp" :: rest -> mcp_command rest
+  | "plugin" :: rest -> plugin_command rest
+  | ("upgrade" | "update") :: rest -> upgrade_command rest
+  | "uninstall" :: rest -> uninstall_command rest
+  | "api" :: rest -> api_command rest
+  | "reload" :: rest -> reload_command rest
+  | "machine" :: rest -> machine_command rest
+  | "pair" :: rest -> pair_command rest
+  | rest -> root_command rest
