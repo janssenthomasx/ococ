@@ -8,7 +8,7 @@ let contains haystack needle = System_prompt.contains haystack needle
 
 let () =
   let tools = Tool_loop.names in
-  assert (tools = [ "read"; "glob"; "grep"; "edit"; "write"; "shell" ]);
+  assert (tools = [ "read"; "glob"; "grep"; "edit"; "write"; "shell"; "execute" ]);
   let baseline = System_prompt.make tools in
   (* Baseline prompt verbatim head/tail, placeholder substituted. *)
   assert (
