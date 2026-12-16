@@ -323,6 +323,31 @@ let first_some values = List.find_map Fun.id values
 
 (* SessionAffinity + promptCacheKey: ses_<64 hex> strips prefix, then
    clamp to 64 chars (model-request.ts, shared.ts). *)
+(* model.cache.ttl (session/model-request.ts) and compatibility
+   cacheFormat (model-resolver.ts) from model settings. *)
+let cache_policy_of_settings settings =
+  match json_field "cache" settings with
+  | Some cache -> (
+      match json_string_field "ttl" (Some cache) with
+      | Some ttl ->
+          Some
+            (Ai_core.Cache_policy.Object
+               { tools = None; system = None; messages = None; ttl = Some ttl })
+      | None -> None)
+  | None -> None
+
+let cache_explicit_of_settings settings =
+  match json_string_field "cacheFormat" settings with
+  | Some "alibaba" -> Some Ai_core.Cache_policy.qwen
+  | Some "anthropic" ->
+      Some
+        (Ai_core.Cache_policy.Explicit_targets
+           {
+             targets = [ "tools"; "system"; "messages" ];
+             max_breakpoints = None;
+           })
+  | _ -> None
+
 let prompt_cache_key session_id =
   let affinity =
     if
@@ -1405,6 +1430,8 @@ let prepare config (request : Session_runner.request) =
                 verbosity =
                   generation_string [ "textVerbosity"; "verbosity" ] settings
                     overlay;
+                cache = cache_policy_of_settings settings;
+                cache_explicit = cache_explicit_of_settings settings;
               }
             in
             Provider_openai.body provider_request
@@ -1460,6 +1487,8 @@ let prepare config (request : Session_runner.request) =
                   generation_string
                     [ "reasoningEffort"; "reasoning_effort"; "effort" ]
                     settings overlay;
+                cache = cache_policy_of_settings settings;
+                cache_explicit = cache_explicit_of_settings settings;
               }
             in
             Provider_anthropic.body provider_request

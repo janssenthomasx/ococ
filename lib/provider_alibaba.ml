@@ -242,6 +242,9 @@ type chat_request = {
   top_p : float option;
   top_k : int option;
   native : Message.json;
+  cache : Ai_core.Cache_policy.policy option;
+  cache_explicit : Ai_core.Cache_policy.explicit option;
+  cache_manual : Ai_core.Cache_policy.manual;
 }
 
 let default_chat_request ~model messages =
@@ -256,6 +259,9 @@ let default_chat_request ~model messages =
     top_p = None;
     top_k = None;
     native = Message.Object [];
+    cache = None;
+    cache_explicit = None;
+    cache_manual = Ai_core.Cache_policy.empty_manual;
   }
 
 let audio_format media_type =
@@ -292,6 +298,17 @@ let lower_chat_message = function
   | Chat_tool_result { id; content } ->
       Provider_openai.lower_message (Tool_result { id; content })
 
+let lower_chat_message_cached marker = function
+  | Chat_system text ->
+      Provider_openai.lower_message_cached marker (System text)
+  | Chat_user text -> Provider_openai.lower_message_cached marker (User text)
+  | Chat_user_audio _ as message -> lower_chat_message message
+  | Chat_assistant { text; reasoning; tool_calls } ->
+      Provider_openai.lower_message_cached marker
+        (Assistant { text; reasoning; tool_calls })
+  | Chat_tool_result { id; content } ->
+      Provider_openai.lower_message_cached marker (Tool_result { id; content })
+
 let chat_body request =
   let native = request.native in
   let* reasoning_effort = opt_string native "reasoningEffort" in
@@ -314,24 +331,51 @@ let chat_body request =
   let* response_format = opt_object native "responseFormat" in
   let* enable_search = opt_bool native "enableSearch" in
   let* search_options = opt_object native "searchOptions" in
-  let base =
-    Provider_openai.body
-      {
-        (Provider_openai.default_request ~provider:provider_id
-           ~model:request.model [])
-        with
-        tools = request.tools;
-        tool_choice = request.tool_choice;
-        max_tokens = request.max_tokens;
-        temperature = request.temperature;
-        top_p = request.top_p;
-        reasoning_effort;
-      }
+  (* AlibabaChat always passes cacheControl(); Qwen models place
+     system+messages breakpoints, manual hints lower on any model. *)
+  let placeholder = function
+    | Chat_system text -> Provider_openai.System text
+    | Chat_user text -> Provider_openai.User text
+    | Chat_user_audio _ ->
+        Provider_openai.Assistant
+          { text = ""; reasoning = Some ""; tool_calls = [] }
+    | Chat_assistant { text; reasoning; tool_calls } ->
+        Provider_openai.Assistant { text; reasoning; tool_calls }
+    | Chat_tool_result { id; content } ->
+        Provider_openai.Tool_result { id; content }
+  in
+  let openai_request =
+    {
+      (Provider_openai.default_request ~provider:provider_id
+         ~model:request.model (List.map placeholder request.messages))
+      with
+      tools = request.tools;
+      tool_choice = request.tool_choice;
+      max_tokens = request.max_tokens;
+      temperature = request.temperature;
+      top_p = request.top_p;
+      reasoning_effort;
+      cache = request.cache;
+      cache_explicit = request.cache_explicit;
+      cache_manual = request.cache_manual;
+      cache_marker_writer = Some true;
+    }
+  in
+  let base = Provider_openai.body openai_request in
+  let message_markers, _tool_markers =
+    Provider_openai.cache_markers openai_request
   in
   let fields = body_fields base in
   let fields =
     set_field "messages"
-      (Some (Message.Array (List.map lower_chat_message request.messages)))
+      (Some
+         (Message.Array
+            (List.mapi
+               (fun index message ->
+                 lower_chat_message_cached
+                   (Option.join (List.assoc_opt index message_markers))
+                   message)
+               request.messages)))
       fields
   in
   let bool_field name value fields =
@@ -395,6 +439,9 @@ type messages_request = {
   top_p : float option;
   top_k : int option;
   native : Message.json;
+  cache : Ai_core.Cache_policy.policy option;
+  cache_explicit : Ai_core.Cache_policy.explicit option;
+  cache_manual : Ai_core.Cache_policy.manual;
 }
 
 let default_messages_request ~model messages =
@@ -409,9 +456,12 @@ let default_messages_request ~model messages =
     top_p = None;
     top_k = None;
     native = Message.Object [];
+    cache = None;
+    cache_explicit = None;
+    cache_manual = Ai_core.Cache_policy.empty_manual;
   }
 
-let lower_messages_message = function
+let _lower_messages_message = function
   | Messages_user text -> Provider_anthropic.lower_message (User text)
   | Messages_assistant { text; reasoning; tool_calls } ->
       (* requireSignature: false — unsigned thinking serializes with
@@ -466,19 +516,105 @@ let messages_body request =
         in
         Ok (type_, budget)
   in
-  let base =
-    Provider_anthropic.body
-      {
-        (Provider_anthropic.default_request ~model:request.model [])
-        with
-        system = request.system;
-        tools = request.tools;
-        tool_choice = request.tool_choice;
-        max_tokens = request.max_tokens;
-        temperature = request.temperature;
-        top_p = request.top_p;
-        top_k = request.top_k;
-      }
+  let placeholder = function
+    | Messages_user text -> Provider_anthropic.User text
+    | Messages_assistant { text; reasoning; tool_calls } ->
+        Provider_anthropic.Assistant
+          {
+            text;
+            thinking =
+              (match reasoning with
+               | part :: _ -> Some part.text
+               | [] -> None);
+            signature =
+              (match reasoning with
+               | part :: _ -> part.signature
+               | [] -> None);
+            tool_calls;
+          }
+    | Messages_tool_result { id; content; is_error } ->
+        Provider_anthropic.Tool_result { id; content; is_error }
+  in
+  let anthropic_request =
+    {
+      (Provider_anthropic.default_request ~model:request.model
+         (List.map placeholder request.messages))
+      with
+      system = request.system;
+      tools = request.tools;
+      tool_choice = request.tool_choice;
+      max_tokens = request.max_tokens;
+      temperature = request.temperature;
+      top_p = request.top_p;
+      top_k = request.top_k;
+      cache = request.cache;
+      cache_explicit = request.cache_explicit;
+      cache_manual = request.cache_manual;
+    }
+  in
+  let base = Provider_anthropic.body anthropic_request in
+  let _tool_markers, _system_markers, message_markers =
+    Provider_anthropic.cache_markers anthropic_request
+  in
+  let marker_of index part =
+    match List.nth_opt message_markers index with
+    | Some markers -> Option.join (List.nth_opt markers part)
+    | None -> None
+  in
+  let lower_cached index = function
+    | Messages_assistant { text; reasoning; tool_calls } ->
+        let blocks =
+          List.map
+            (fun part ->
+              obj
+                [
+                  ("type", str "thinking");
+                  ("thinking", str part.text);
+                  ("signature", str (Option.value part.signature ~default:""));
+                ])
+            reasoning
+        in
+        let text_part = if reasoning = [] then 0 else 1 in
+        let blocks =
+          if text = "" then blocks
+          else
+            let block = Provider_anthropic.text_block text in
+            let block =
+              match marker_of index text_part with
+              | Some marker -> (
+                  match block with
+                  | Message.Object fields ->
+                      Message.Object (fields @ [ ("cache_control", marker) ])
+                  | other -> other)
+              | None -> block
+            in
+            blocks @ [ block ]
+        in
+        let call_start = text_part + if text = "" then 0 else 1 in
+        let blocks =
+          blocks
+          @ List.mapi
+              (fun call_index (call : Provider_openai.tool_call) ->
+                let fields =
+                  [
+                    ("type", str "tool_use");
+                    ("id", str call.id);
+                    ("name", str call.name);
+                    ("input", call.input);
+                  ]
+                in
+                let fields =
+                  match marker_of index (call_start + call_index) with
+                  | Some marker -> fields @ [ ("cache_control", marker) ]
+                  | None -> fields
+                in
+                obj fields)
+              tool_calls
+        in
+        obj [ ("role", str "assistant"); ("content", Message.Array blocks) ]
+    | message ->
+        Provider_anthropic.lower_message_cached (marker_of index)
+          (placeholder message)
   in
   let max_tokens =
     Option.value request.max_tokens
@@ -487,7 +623,8 @@ let messages_body request =
   let fields = body_fields base in
   let fields =
     set_field "messages"
-      (Some (Message.Array (List.map lower_messages_message request.messages)))
+      (Some
+         (Message.Array (List.mapi lower_cached request.messages)))
       fields
   in
   (* Model Studio accepts enabled thinking without Anthropic's

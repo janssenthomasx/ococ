@@ -2179,6 +2179,147 @@ module Cache_policy = struct
         | None -> request.messages
       in
       { request with tools; system; messages }
+
+  (* Manual CacheHint placements, addressed by tool / system-part /
+     (message, part) index in the provider's simplified request.
+     [apply] preserves them and counts them against the cap; the
+     per-protocol lowering then spends its own 4-breakpoint budget
+     in protocol order (utils/cache.ts). *)
+  type manual = {
+    tool_hints : (int * hint) list;
+    system_hints : (int * hint) list;
+    message_hints : ((int * int) * hint) list;
+  }
+
+  let empty_manual = { tool_hints = []; system_hints = []; message_hints = [] }
+
+  let with_manual (request : request) manual =
+    let hint_at index hints = List.assoc_opt index hints in
+    let rec mark_tools index = function
+      | [] -> []
+      | Tool t :: rest ->
+          Tool
+            {
+              t with
+              cache =
+                (match hint_at index manual.tool_hints with
+                 | Some _ as hint -> hint
+                 | None -> t.cache);
+            }
+          :: mark_tools (index + 1) rest
+      | Namespace ns :: rest ->
+          Namespace { ns with tools = mark_tools index ns.tools }
+          :: mark_tools (index + List.length ns.tools) rest
+    in
+    {
+      request with
+      tools = mark_tools 0 request.tools;
+      system =
+        List.mapi
+          (fun index (part : part) ->
+            match hint_at index manual.system_hints with
+            | Some hint -> { part with cache = Some hint }
+            | None -> part)
+          request.system;
+      messages =
+        List.mapi
+          (fun message_index (message : message) ->
+            {
+              message with
+              content =
+                List.mapi
+                  (fun part_index (part : part) ->
+                    match
+                      List.assoc_opt (message_index, part_index)
+                        manual.message_hints
+                    with
+                    | Some hint -> { part with cache = Some hint }
+                    | None -> part)
+                  message.content;
+            })
+          request.messages;
+    }
+
+  let manual_of_applied (request : request) : manual =
+    let rec tool_hints index = function
+      | [] -> []
+      | Tool t :: rest ->
+          (match t.cache with
+           | Some hint -> [ (index, hint) ]
+           | None -> [])
+          @ tool_hints (index + 1) rest
+      | Namespace ns :: rest ->
+          tool_hints index ns.tools
+          @ tool_hints (index + List.length ns.tools) rest
+    in
+    {
+      tool_hints = tool_hints 0 request.tools;
+      system_hints =
+        List.filter_map
+          (fun (index, (part : part)) ->
+            Option.map (fun hint -> (index, hint)) part.cache)
+          (List.mapi (fun index part -> (index, part)) request.system);
+      message_hints =
+        List.concat_map
+          (fun (message_index, (message : message)) ->
+            List.filter_map
+              (fun (part_index, (part : part)) ->
+                Option.map
+                  (fun hint -> ((message_index, part_index), hint))
+                  part.cache)
+              (List.mapi (fun index part -> (index, part)) message.content))
+          (List.mapi (fun index message -> (index, message)) request.messages);
+    }
+
+  (* utils/cache.ts Breakpoints: shared counter, dropped past cap. *)
+  type breakpoints = { mutable remaining : int; mutable dropped : int }
+
+  let max_breakpoints = 4
+  let new_breakpoints ?(cap = max_breakpoints) () = { remaining = cap; dropped = 0 }
+
+  let take breakpoints =
+    if breakpoints.remaining <= 0 then begin
+      breakpoints.dropped <- breakpoints.dropped + 1;
+      false
+    end
+    else begin
+      breakpoints.remaining <- breakpoints.remaining - 1;
+      true
+    end
+
+  (* cacheControl(): {type:"ephemeral", ttl?} once a breakpoint is
+     spent; undefined for no hint or an exhausted budget. *)
+  let cache_control breakpoints = function
+    | None -> None
+    | Some hint ->
+        if not (take breakpoints) then None
+        else
+          Some
+            (Message.Object
+               ([ ("type", Message.String "ephemeral") ]
+               @
+               match hint.ttl with
+               | Some ttl -> [ ("ttl", Message.String ttl) ]
+               | None -> []))
+
+  let places_markers_for explicit policy =
+    let placed = select_policy explicit policy in
+    placed.r_tools || placed.r_system || placed.r_messages <> None
+
+  (* openAIRequestTTL: request-level lifetime for routes that place
+     no inline markers (openai-chat lowerOptions). *)
+  let openai_ttl_fields explicit policy =
+    if places_markers_for explicit policy then []
+    else
+      match policy with
+      | Some (Object { ttl = Some "24h"; _ }) ->
+          [ ("prompt_cache_retention", Message.String "24h") ]
+      | Some (Object { ttl = Some ttl; _ }) ->
+          [
+            ( "prompt_cache_options",
+              Message.Object [ ("ttl", Message.String ttl) ] );
+          ]
+      | _ -> []
 end
 
 (* --- AIError.partial (schema/finish.ts PartialResponse,

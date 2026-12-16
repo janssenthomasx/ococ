@@ -1042,6 +1042,8 @@ let body_of config (request : Session_runner.request) resolved =
                (bedrock_messages request))
             with
             Provider_bedrock.system = RP.anthropic_system request;
+            cache = RP.cache_policy_of_settings settings;
+            cache_explicit = RP.cache_explicit_of_settings settings;
             tools;
             max_tokens;
             temperature;
@@ -1065,6 +1067,8 @@ let body_of config (request : Session_runner.request) resolved =
                (RP.anthropic_messages request))
             with
             Provider_anthropic.system = RP.anthropic_system request;
+            cache = RP.cache_policy_of_settings settings;
+            cache_explicit = RP.cache_explicit_of_settings settings;
             tools;
             max_tokens;
             temperature;

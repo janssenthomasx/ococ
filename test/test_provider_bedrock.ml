@@ -128,7 +128,9 @@ let () =
         | Some (Message.Object [ ("path", Message.String "a.txt") ]) -> ()
         | _ -> assert false);
        (match field "content" tool_result with
-        | Some (Message.Array [ block ]) -> (
+        | Some (Message.Array [ block; cache_point ]) -> (
+            (* auto cache policy: tail breakpoint cachePoint *)
+            assert (field "cachePoint" cache_point <> None);
             match field "toolResult" block with
             | Some result ->
                 assert (string_field "status" result = Some "success")

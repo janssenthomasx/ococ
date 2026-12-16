@@ -51,6 +51,16 @@ type request = {
   metadata : (string * string) list option;
   safety_identifier : string option;
   verbosity : string option;
+  (* LLMRequest.cache + model capabilities.cache.explicit +
+     manual CacheHints (cache-policy.ts). [cache_explicit = None]
+     derives the route default: DigitalOcean explicit, OpenRouter
+     gatewayCache(model), Alibaba Qwen targets, otherwise none.
+     [cache_marker_writer] forces the inline marker writer on
+     (Alibaba chat always passes cacheControl()) or off. *)
+  cache : Ai_core.Cache_policy.policy option;
+  cache_explicit : Ai_core.Cache_policy.explicit option;
+  cache_manual : Ai_core.Cache_policy.manual;
+  cache_marker_writer : bool option;
 }
 
 let default_request ~provider ~model messages =
@@ -77,6 +87,10 @@ let default_request ~provider ~model messages =
     metadata = None;
     safety_identifier = None;
     verbosity = None;
+    cache = None;
+    cache_explicit = None;
+    cache_manual = Ai_core.Cache_policy.empty_manual;
+    cache_marker_writer = None;
   }
 
 (* --- JSON helpers over Message.json --- *)
@@ -173,6 +187,67 @@ let lower_message = function
           ("content", str content);
         ]
 
+(* Chat cache breakpoints belong on text content parts: a marked
+   message's content becomes [{type:"text", text, cache_control}]. *)
+let text_content text marker =
+  match marker with
+  | None -> str text
+  | Some cache_control ->
+      Message.Array
+        [
+          obj
+            [
+              ("type", str "text");
+              ("text", str text);
+              ("cache_control", cache_control);
+            ];
+        ]
+
+let lower_message_cached marker = function
+  | System text -> obj [ ("role", str "system"); ("content", text_content text marker) ]
+  | User text -> obj [ ("role", str "user"); ("content", text_content text marker) ]
+  | Assistant { text; reasoning; tool_calls } ->
+      let fields =
+        [
+          ("role", str "assistant");
+          ( "content",
+            if text = "" && tool_calls <> [] && marker = None then Message.Null
+            else text_content text marker );
+        ]
+      in
+      let fields = opt_field "reasoning_content" (Option.map str reasoning) fields in
+      let fields =
+        if tool_calls = [] then fields
+        else
+          fields
+          @ [
+              ( "tool_calls",
+                Message.Array
+                  (List.map
+                     (fun call ->
+                       obj
+                         [
+                           ("id", str call.id);
+                           ("type", str "function");
+                           ( "function",
+                             obj
+                               [
+                                 ("name", str call.name);
+                                 ("arguments", str (json_to_string call.input));
+                               ] );
+                         ])
+                     tool_calls) );
+            ]
+      in
+      obj fields
+  | Tool_result { id; content } ->
+      obj
+        [
+          ("role", str "tool");
+          ("tool_call_id", str id);
+          ("content", text_content content marker);
+        ]
+
 let has_tool_history messages =
   List.exists
     (function
@@ -224,11 +299,151 @@ let supports_strict_mode request =
          [ "api.moonshot."; "api.together."; "gateway.ai.cloudflare.com";
            "integrate.api.nvidia.com"; "api.z.ai"; "maas.aliyuncs.com"; "dashscope.aliyuncs.com" ])
 
+module Cache = Ai_core.Cache_policy
+
+let explicit_of_request request =
+  match request.cache_explicit with
+  | Some explicit -> explicit
+  | None ->
+      let provider = String.lowercase_ascii request.provider in
+      let url = String.lowercase_ascii request.base_url in
+      if provider = "digitalocean" || contains_sub url "inference.do-ai.run"
+      then Cache.Explicit_all
+      else if provider = "openrouter" || contains_sub url "openrouter.ai"
+      then Cache.gateway_cache request.model
+      else if
+        provider = "alibaba"
+        && String.length request.model >= 4
+        && String.lowercase_ascii (String.sub request.model 0 4) = "qwen"
+      then Cache.qwen
+      else Cache.No_explicit
+
+(* Leading System messages are the request system parts; the rest
+   are conversation messages (later System = wrapped update). *)
+let split_system messages =
+  let rec go index system = function
+    | System text :: rest -> go (index + 1) (text :: system) rest
+    | rest -> (List.rev system, index, rest)
+  in
+  go 0 [] messages
+
+let abstract_part kind : Cache.part = { kind; cache = None }
+
+let abstract_message = function
+  | System _ -> { Cache.role = "system"; content = [ abstract_part "text" ]; marker = false }
+  | User _ -> { Cache.role = "user"; content = [ abstract_part "text" ]; marker = false }
+  | Assistant { text; reasoning; tool_calls } ->
+      {
+        Cache.role = "assistant";
+        content =
+          (match reasoning with
+           | Some _ -> [ abstract_part "reasoning" ]
+           | None -> [])
+          @ (if text <> "" then [ abstract_part "text" ] else [])
+          @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
+        marker = false;
+      }
+  | Tool_result _ ->
+      { Cache.role = "tool"; content = [ abstract_part "tool-result" ]; marker = false }
+
+(* applyCachePolicy over the simplified request; returned manual
+   hints are addressed by original message index. *)
+let cache_placement request : Cache.manual =
+  let system, offset, rest = split_system request.messages in
+  let manual =
+    {
+      request.cache_manual with
+      message_hints =
+        List.filter_map
+          (fun ((index, part), hint) ->
+            if index >= offset then Some ((index - offset, part), hint)
+            else None)
+          request.cache_manual.message_hints;
+    }
+  in
+  let applied =
+    Cache.apply
+      (Cache.with_manual
+         {
+           Cache.tools =
+             List.map
+               (fun (tool : tool) -> Cache.Tool { name = tool.name; cache = None })
+               request.tools;
+           system = List.map (fun _ -> abstract_part "text") system;
+           messages = List.map abstract_message rest;
+           cache = request.cache;
+           explicit = explicit_of_request request;
+         }
+         manual)
+  in
+  let placed = Cache.manual_of_applied applied in
+  {
+    placed with
+    message_hints =
+      List.map
+        (fun ((index, part), hint) -> ((index + offset, part), hint))
+        placed.message_hints;
+  }
+
+(* Marker decisions in lowering order: system + messages first
+   (lowerMessages), then tools (fromRequest object order), sharing
+   one 4-breakpoint budget. Returns (message markers by original
+   index, tool markers). A marker is only spent on parts the
+   lowering writes cache_control for (text / tool-result). *)
+let cache_markers request =
+  let explicit = explicit_of_request request in
+  let writer =
+    match request.cache_marker_writer with
+    | Some writer -> writer
+    | None -> explicit <> Cache.No_explicit
+  in
+  if not writer then ([], List.map (fun _ -> None) request.tools)
+  else
+    let placed = cache_placement request in
+    let breakpoints = Cache.new_breakpoints () in
+    let system, offset, _ = split_system request.messages in
+    let message_markers =
+      List.mapi
+        (fun index message ->
+          let hint =
+            if index < offset then List.assoc_opt index placed.system_hints
+            else
+              (* text part index within the abstract message *)
+              let part_index =
+                match message with
+                | Assistant { text; reasoning; _ } ->
+                    if text = "" then None
+                    else Some (if reasoning = None then 0 else 1)
+                | System _ | User _ | Tool_result _ -> Some 0
+              in
+              Option.bind part_index (fun part ->
+                  List.assoc_opt (index, part) placed.message_hints)
+          in
+          ignore system;
+          (index, Cache.cache_control breakpoints hint))
+        request.messages
+    in
+    let tool_markers =
+      List.mapi
+        (fun index _ ->
+          Cache.cache_control breakpoints (List.assoc_opt index placed.tool_hints))
+        request.tools
+    in
+    (message_markers, tool_markers)
+
 let body request =
+  let message_markers, tool_markers = cache_markers request in
   let fields =
     [
       ("model", str request.model);
-      ("messages", Message.Array (List.map lower_message request.messages));
+      ( "messages",
+        Message.Array
+          (List.mapi
+             (fun index message ->
+               lower_message_cached
+                 (Option.join (List.assoc_opt index message_markers))
+                 message)
+             request.messages) );
     ]
   in
   let fields =
@@ -241,11 +456,11 @@ let body request =
       @ [
           ( "tools",
             Message.Array
-              (List.map
-                 (fun (tool : tool) ->
+              (List.mapi
+                 (fun index (tool : tool) ->
                    obj
-                     [
-                       ("type", str "function");
+                     ([
+                        ("type", str "function");
                        ( "function",
                          obj
                            ([
@@ -257,7 +472,11 @@ let body request =
                            if supports_strict_mode request then
                              [ ("strict", Message.Bool false) ]
                            else []) );
-                     ])
+                      ]
+                     @
+                     match List.nth_opt tool_markers index with
+                     | Some (Some marker) -> [ ("cache_control", marker) ]
+                     | _ -> []))
                  request.tools) );
         ]
   in
@@ -321,6 +540,10 @@ let body request =
   in
   let fields =
     opt_field "prompt_cache_key" (Option.map str request.prompt_cache_key) fields
+  in
+  let fields =
+    fields
+    @ Cache.openai_ttl_fields (explicit_of_request request) request.cache
   in
   let fields =
     opt_field "verbosity" (Option.map str request.verbosity) fields

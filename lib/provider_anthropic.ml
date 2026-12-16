@@ -51,6 +51,12 @@ type request = {
   service_tier : string option;
   output_effort : string option;
   cache_auto : bool;
+  (* LLMRequest.cache / explicit / manual CacheHints; explicit
+     defaults to the protocol capability (explicit: true), so
+     gateway routes pass gatewayCache(model) here. *)
+  cache : Ai_core.Cache_policy.policy option;
+  cache_explicit : Ai_core.Cache_policy.explicit option;
+  cache_manual : Ai_core.Cache_policy.manual;
 }
 
 let default_request ~model messages =
@@ -70,6 +76,9 @@ let default_request ~model messages =
     service_tier = None;
     output_effort = None;
     cache_auto = true;
+    cache = None;
+    cache_explicit = None;
+    cache_manual = Ai_core.Cache_policy.empty_manual;
   }
 
 let obj = Provider_openai.obj
@@ -137,27 +146,198 @@ let lower_message = function
           ("content", Message.Array [ obj block ]);
         ]
 
+(* Marker lookup by abstract part index: reasoning parts never
+   carry cache_control in the lowering, text/tool-call/tool-result
+   do (anthropic-messages.ts lowerMessages). *)
+let lower_message_cached marker_of = function
+  | User text ->
+      let block = text_block text in
+      let block =
+        match marker_of 0 with
+        | Some marker ->
+            (match block with
+             | Message.Object fields ->
+                 Message.Object (fields @ [ ("cache_control", marker) ])
+             | other -> other)
+        | None -> block
+      in
+      obj [ ("role", str "user"); ("content", Message.Array [ block ]) ]
+  | Assistant { text; thinking; signature; tool_calls } ->
+      let blocks = ref [] in
+      let part = ref 0 in
+      (match thinking with
+       | Some thinking_text ->
+           blocks :=
+             obj
+               [
+                 ("type", str "thinking");
+                 ("thinking", str thinking_text);
+                 ("signature", str (Option.value signature ~default:""));
+               ]
+             :: !blocks;
+           incr part
+       | None -> ());
+      if text <> "" then begin
+        let block = text_block text in
+        let block =
+          match marker_of !part with
+          | Some marker ->
+              (match block with
+               | Message.Object fields ->
+                   Message.Object (fields @ [ ("cache_control", marker) ])
+               | other -> other)
+          | None -> block
+        in
+        blocks := block :: !blocks;
+        incr part
+      end;
+      List.iter
+        (fun (call : Provider_openai.tool_call) ->
+          let fields =
+            [
+              ("type", str "tool_use");
+              ("id", str call.id);
+              ("name", str call.name);
+              ("input", call.input);
+            ]
+          in
+          let fields =
+            match marker_of !part with
+            | Some marker -> fields @ [ ("cache_control", marker) ]
+            | None -> fields
+          in
+          blocks := obj fields :: !blocks;
+          incr part)
+        tool_calls;
+      obj
+        [
+          ("role", str "assistant");
+          ("content", Message.Array (List.rev !blocks));
+        ]
+  | Tool_result { id; content; is_error } ->
+      let block =
+        [
+          ("type", str "tool_result");
+          ("tool_use_id", str id);
+          ("content", str content);
+        ]
+      in
+      let block =
+        if is_error then block @ [ ("is_error", Message.Bool true) ] else block
+      in
+      let block =
+        match marker_of 0 with
+        | Some marker -> block @ [ ("cache_control", marker) ]
+        | None -> block
+      in
+      obj
+        [
+          ("role", str "user");
+          ("content", Message.Array [ obj block ]);
+        ]
+
 let fit_thinking_budget budget max_tokens =
   (* fitThinking: explicit budget below max_tokens, at or above the
      Anthropic minimum. *)
   max min_thinking_budget (min budget (max min_thinking_budget (max_tokens - 1)))
 
-let cache_marker = ("cache_control", obj [ ("type", str "ephemeral") ])
+module Cache = Ai_core.Cache_policy
 
-let with_cache_marker = function
-  | Message.Object fields -> Message.Object (fields @ [ cache_marker ])
-  | other -> other
+let explicit_of_request request =
+  Option.value request.cache_explicit ~default:Cache.Explicit_all
 
-(* Cache policy "auto" (cache-policy.ts): breakpoints at last tool,
-   first and last distinct system parts, conversation tail; cap 4. *)
+let policy_of_request request =
+  match request.cache with
+  | Some _ as policy -> policy
+  | None -> if request.cache_auto then None else Some Cache.None_policy
+
+let abstract_part kind : Cache.part = { kind; cache = None }
+
+let abstract_message = function
+  | User _ ->
+      { Cache.role = "user"; content = [ abstract_part "text" ]; marker = false }
+  | Assistant { text; thinking; tool_calls; _ } ->
+      {
+        Cache.role = "assistant";
+        content =
+          (match thinking with
+           | Some _ -> [ abstract_part "reasoning" ]
+           | None -> [])
+          @ (if text <> "" then [ abstract_part "text" ] else [])
+          @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
+        marker = false;
+      }
+  | Tool_result _ ->
+      {
+        Cache.role = "tool";
+        content = [ abstract_part "tool-result" ];
+        marker = false;
+      }
+
+(* applyCachePolicy; system indices address the non-empty system
+   parts, message indices the request messages. *)
+let cache_placement request : Cache.manual =
+  let system_parts = List.filter (fun s -> s <> "") request.system in
+  Cache.manual_of_applied
+    (Cache.apply
+       (Cache.with_manual
+          {
+            Cache.tools =
+              List.map
+                (fun (tool : tool) ->
+                  Cache.Tool { name = tool.name; cache = None })
+                request.tools;
+            system = List.map (fun _ -> abstract_part "text") system_parts;
+            messages = List.map abstract_message request.messages;
+            cache = policy_of_request request;
+            explicit = explicit_of_request request;
+          }
+          request.cache_manual))
+
+(* Spend the 4-breakpoint budget in invalidation order
+   tools -> system -> messages (fromRequest). *)
+let cache_markers request =
+  let placed = cache_placement request in
+  let breakpoints = Cache.new_breakpoints () in
+  let tool_markers =
+    List.mapi
+      (fun index _ ->
+        Cache.cache_control breakpoints (List.assoc_opt index placed.tool_hints))
+      request.tools
+  in
+  let system_parts = List.filter (fun s -> s <> "") request.system in
+  let system_markers =
+    List.mapi
+      (fun index _ ->
+        Cache.cache_control breakpoints (List.assoc_opt index placed.system_hints))
+      system_parts
+  in
+  let message_markers =
+    List.mapi
+      (fun message_index message ->
+        let kinds =
+          (abstract_message message).Cache.content
+          |> List.map (fun (part : Cache.part) -> part.kind)
+        in
+        List.mapi
+          (fun part_index kind ->
+            if kind = "reasoning" then None
+            else
+              Cache.cache_control breakpoints
+                (List.assoc_opt (message_index, part_index) placed.message_hints))
+          kinds)
+      request.messages
+  in
+  (tool_markers, system_markers, message_markers)
+
 let body request =
   let max_tokens = Option.value request.max_tokens ~default:default_max_tokens in
+  let tool_markers, system_markers, message_markers = cache_markers request in
   let fields = [ ("model", str request.model) ] in
   let system_parts = List.filter (fun s -> s <> "") request.system in
   let fields =
     if system_parts = [] then fields
     else
-      let n = List.length system_parts in
       fields
       @ [
           ( "system",
@@ -165,40 +345,27 @@ let body request =
               (List.mapi
                  (fun i text ->
                    let block = text_block text in
-                   if request.cache_auto && (i = 0 || i = n - 1) then
-                     with_cache_marker block
-                   else block)
+                   match List.nth_opt system_markers i with
+                   | Some (Some marker) -> (
+                       match block with
+                       | Message.Object fields ->
+                           Message.Object
+                             (fields @ [ ("cache_control", marker) ])
+                       | other -> other)
+                   | _ -> block)
                  system_parts) );
         ]
   in
-  let messages = List.map lower_message request.messages in
   let messages =
-    if not request.cache_auto then messages
-    else
-      match List.rev messages with
-      | [] -> messages
-      | last :: rest ->
-          let last =
-            match last with
-            | Message.Object fields -> (
-                match List.assoc_opt "content" fields with
-                | Some (Message.Array blocks) ->
-                    let blocks =
-                      match List.rev blocks with
-                      | [] -> blocks
-                      | tail :: head ->
-                          List.rev (with_cache_marker tail :: head)
-                    in
-                    Message.Object
-                      (List.map
-                         (fun (k, v) ->
-                           if k = "content" then (k, Message.Array blocks)
-                           else (k, v))
-                         fields)
-                | _ -> last)
-            | other -> other
-          in
-          List.rev (last :: rest)
+    List.mapi
+      (fun index message ->
+        lower_message_cached
+          (fun part ->
+            match List.nth_opt message_markers index with
+            | Some markers -> Option.join (List.nth_opt markers part)
+            | None -> None)
+          message)
+      request.messages
   in
   let fields = fields @ [ ("messages", Message.Array messages) ] in
   let fields =
@@ -208,20 +375,22 @@ let body request =
       @ [
           ( "tools",
             Message.Array
-              (let n = List.length request.tools in
-               List.mapi
+              (List.mapi
                  (fun i (tool : tool) ->
-                   let tool_obj =
-                     obj
-                       [
-                         ("name", str tool.name);
-                         ("description", str tool.description);
-                         ("input_schema", tool.input_schema);
-                       ]
+                   let fields =
+                     [
+                       ("name", str tool.name);
+                       ("description", str tool.description);
+                       ("input_schema", tool.input_schema);
+                     ]
                    in
-                   if request.cache_auto && i = n - 1 then
-                     with_cache_marker tool_obj
-                   else tool_obj)
+                   let fields =
+                     match List.nth_opt tool_markers i with
+                     | Some (Some marker) ->
+                         fields @ [ ("cache_control", marker) ]
+                     | _ -> fields
+                   in
+                   obj fields)
                  request.tools) );
         ]
   in

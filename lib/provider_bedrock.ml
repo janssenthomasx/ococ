@@ -443,6 +443,9 @@ type request = {
   top_k : int option;
   stop_sequences : string list option;
   options : options;
+  cache : Ai_core.Cache_policy.policy option;
+  cache_explicit : Ai_core.Cache_policy.explicit option;
+  cache_manual : Ai_core.Cache_policy.manual;
 }
 
 let default_request ~model messages =
@@ -458,6 +461,9 @@ let default_request ~model messages =
     top_k = None;
     stop_sequences = None;
     options = default_options;
+    cache = None;
+    cache_explicit = None;
+    cache_manual = Ai_core.Cache_policy.empty_manual;
   }
 
 let contains = Provider_openai.contains_ci
@@ -567,6 +573,263 @@ let lower_message = function
                  ] );
            ])
 
+module Cache = Ai_core.Cache_policy
+
+(* bedrock-cache.ts: positional cachePoint blocks, Claude support
+   gate, five-minute-only legacy releases. *)
+let legacy_claude =
+  [
+    "anthropic.claude-instant";
+    "anthropic.claude-v1";
+    "anthropic.claude-v2";
+    "anthropic.claude-3-";
+  ]
+
+let claude_5m =
+  [
+    "anthropic.claude-3-5-sonnet-20241022-v2:0";
+    "anthropic.claude-3-5-haiku-20241022-v1:0";
+    "anthropic.claude-3-7-sonnet-20250219-v1:0";
+    "anthropic.claude-sonnet-4-20250514-v1:0";
+    "anthropic.claude-opus-4-20250514-v1:0";
+    "anthropic.claude-opus-4-1-20250805-v1:0";
+  ]
+
+let explicit_of_request request =
+  Option.value request.cache_explicit ~default:Cache.Explicit_all
+
+let cache_supported request =
+  let declared_tools =
+    match request.cache_explicit with
+    | Some (Cache.Explicit_targets { targets; _ }) -> List.mem "tools" targets
+    | _ -> false
+  in
+  let short = List.exists (contains request.model) claude_5m in
+  declared_tools
+  || (contains request.model "anthropic.claude-"
+      && (short || not (List.exists (contains request.model) legacy_claude)))
+
+let cache_ttl_1h request =
+  not (List.exists (contains request.model) claude_5m)
+
+let cache_point_block request breakpoints hint =
+  match hint with
+  | None -> None
+  | Some hint ->
+      if not (cache_supported request) then None
+      else if not (Cache.take breakpoints) then None
+      else
+        let ttl =
+          if hint.Cache.ttl = Some "1h" && not (cache_ttl_1h request) then None
+          else hint.Cache.ttl
+        in
+        Some
+          (obj
+             [
+               ( "cachePoint",
+                 obj
+                   ([ ("type", str "default") ]
+                   @
+                   match ttl with
+                   | Some ttl -> [ ("ttl", str ttl) ]
+                   | None -> []) );
+             ])
+
+let abstract_part kind : Cache.part = { kind; cache = None }
+
+let abstract_message = function
+  | System _ ->
+      { Cache.role = "system"; content = [ abstract_part "text" ]; marker = false }
+  | User _ ->
+      { Cache.role = "user"; content = [ abstract_part "text" ]; marker = false }
+  | Assistant { text; reasoning; signature; redacted; tool_calls } ->
+      {
+        Cache.role = "assistant";
+        content =
+          (if reasoning <> None || signature <> None || redacted <> None then
+             [ abstract_part "reasoning" ]
+           else [])
+          @ (if String.trim text <> "" then [ abstract_part "text" ] else [])
+          @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
+        marker = false;
+      }
+  | Tool_result _ ->
+      {
+        Cache.role = "tool";
+        content = [ abstract_part "tool-result" ];
+        marker = false;
+      }
+
+let cache_placement request : Cache.manual =
+  let system =
+    List.filter (fun s -> String.trim s <> "") request.system
+  in
+  Cache.manual_of_applied
+    (Cache.apply
+       (Cache.with_manual
+          {
+            Cache.tools =
+              List.map
+                (fun (tool : tool) ->
+                  Cache.Tool { name = tool.name; cache = None })
+                request.tools;
+            system = List.map (fun _ -> abstract_part "text") system;
+            messages = List.map abstract_message request.messages;
+            cache = request.cache;
+            explicit = explicit_of_request request;
+          }
+          request.cache_manual))
+
+(* Budget order tools -> system -> messages; reasoning parts never
+   emit a cachePoint. *)
+let cache_markers request =
+  let placed = cache_placement request in
+  let breakpoints = Cache.new_breakpoints () in
+  let tool_markers =
+    List.mapi
+      (fun index _ ->
+        cache_point_block request breakpoints
+          (List.assoc_opt index placed.tool_hints))
+      request.tools
+  in
+  let system =
+    List.filter (fun s -> String.trim s <> "") request.system
+  in
+  let system_markers =
+    List.mapi
+      (fun index _ ->
+        cache_point_block request breakpoints
+          (List.assoc_opt index placed.system_hints))
+      system
+  in
+  let message_markers =
+    List.mapi
+      (fun message_index message ->
+        (abstract_message message).Cache.content
+        |> List.mapi (fun part_index (part : Cache.part) ->
+               if part.kind = "reasoning" then None
+               else
+                 cache_point_block request breakpoints
+                   (List.assoc_opt (message_index, part_index) placed.message_hints)))
+      request.messages
+  in
+  (tool_markers, system_markers, message_markers)
+
+let with_cache_point marker blocks =
+  match marker with Some block -> blocks @ [ block ] | None -> blocks
+
+let lower_message_cached marker_of = function
+  | System text ->
+      if String.trim text = "" then None
+      else
+        Some
+          (obj
+             [
+               ("role", str "user");
+               ( "content",
+                 Message.Array (with_cache_point (marker_of 0) [ text_block text ]) );
+             ])
+  | User text ->
+      if String.trim text = "" then None
+      else
+        Some
+          (obj
+             [
+               ("role", str "user");
+               ( "content",
+                 Message.Array (with_cache_point (marker_of 0) [ text_block text ]) );
+             ])
+  | Assistant { text; reasoning; signature; redacted; tool_calls } ->
+      let blocks = ref [] in
+      let part = ref 0 in
+      let has_reasoning =
+        reasoning <> None || signature <> None || redacted <> None
+      in
+      (match (signature, redacted) with
+       | None, Some data ->
+           blocks :=
+             obj
+               [ ("reasoningContent", obj [ ("redactedContent", str data) ]) ]
+             :: !blocks
+       | Some sig_, _ when String.trim sig_ <> "" ->
+           blocks :=
+             obj
+               [
+                 ( "reasoningContent",
+                   obj
+                     [
+                       ( "reasoningText",
+                         obj
+                           [
+                             ("text", str (Option.value reasoning ~default:""));
+                             ("signature", str sig_);
+                           ] );
+                     ] );
+               ]
+             :: !blocks
+       | _ -> ());
+      if has_reasoning then incr part;
+      if String.trim text <> "" then begin
+        blocks := text_block text :: !blocks;
+        (match marker_of !part with
+         | Some marker -> blocks := marker :: !blocks
+         | None -> ());
+        incr part
+      end;
+      List.iter
+        (fun (call : Provider_openai.tool_call) ->
+          blocks :=
+            obj
+              [
+                ( "toolUse",
+                  obj
+                    [
+                      ("toolUseId", str call.id);
+                      ("name", str (truncate_name call.name));
+                      ("input", remove_empty_tool_input_keys call.input);
+                    ] );
+              ]
+            :: !blocks;
+          (match marker_of !part with
+           | Some marker -> blocks := marker :: !blocks
+           | None -> ());
+          incr part)
+        tool_calls;
+      if !blocks = [] then None
+      else
+        Some
+          (obj
+             [
+               ("role", str "assistant");
+               ("content", Message.Array (List.rev !blocks));
+             ])
+  | Tool_result { id; content; json; is_error } ->
+      let items =
+        match json with
+        | Some value -> [ obj [ ("json", value) ] ]
+        | None -> [ text_block content ]
+      in
+      let block =
+        obj
+          [
+            ( "toolResult",
+              obj
+                [
+                  ("toolUseId", str id);
+                  ("content", Message.Array items);
+                  ( "status",
+                    str (if is_error then "error" else "success") );
+                ] );
+          ]
+      in
+      Some
+        (obj
+           [
+             ("role", str "user");
+             ( "content",
+               Message.Array (with_cache_point (marker_of 0) [ block ]) );
+           ])
+
 (* Consecutive user turns merge, as in lowerMessages. *)
 let lower_messages messages =
   let role_of = function
@@ -600,6 +863,46 @@ let lower_messages messages =
               :: rest
           | _ -> lowered :: acc))
     [] messages
+  |> List.rev
+
+let lower_messages_cached message_markers messages =
+  let role_of = function
+    | Message.Object fields -> (
+        match List.assoc_opt "role" fields with
+        | Some (Message.String r) -> r
+        | _ -> "")
+    | _ -> ""
+  in
+  let content_of = function
+    | Message.Object fields -> (
+        match List.assoc_opt "content" fields with
+        | Some (Message.Array items) -> items
+        | _ -> [])
+    | _ -> []
+  in
+  List.fold_left
+    (fun acc (index, message) ->
+      let marker_of part =
+        match List.nth_opt message_markers index with
+        | Some markers -> Option.join (List.nth_opt markers part)
+        | None -> None
+      in
+      match lower_message_cached marker_of message with
+      | None -> acc
+      | Some lowered -> (
+          match acc with
+          | previous :: rest
+            when role_of previous = "user" && role_of lowered = "user" ->
+              obj
+                [
+                  ("role", str "user");
+                  ( "content",
+                    Message.Array (content_of previous @ content_of lowered) );
+                ]
+              :: rest
+          | _ -> lowered :: acc))
+    []
+    (List.mapi (fun index message -> (index, message)) messages)
   |> List.rev
 
 let lower_tool_spec (tool : tool) =
@@ -735,6 +1038,7 @@ let body (request : request) =
                    (fun ss -> Message.Array (List.map str ss))
                    request.stop_sequences)))
   in
+  let tool_markers, system_markers, message_markers = cache_markers request in
   let tool_config =
     match request.tools with
     | [] -> None
@@ -742,18 +1046,34 @@ let body (request : request) =
         Some
           (obj
              ([ ( "tools",
-                  Message.Array (List.map lower_tool_spec tools) ) ]
+                  Message.Array
+                    (List.concat_map
+                       (fun (index, tool) ->
+                         lower_tool_spec tool
+                         ::
+                         (match List.nth_opt tool_markers index with
+                          | Some (Some marker) -> [ marker ]
+                          | _ -> []))
+                       (List.mapi (fun index tool -> (index, tool)) tools)) ) ]
              |> opt_field "toolChoice"
                   (Option.bind request.tool_choice lower_tool_choice)))
   in
   let system =
     request.system
     |> List.filter (fun s -> String.trim s <> "")
-    |> List.map text_block
+    |> List.mapi (fun index text ->
+           text_block text
+           ::
+           (match List.nth_opt system_markers index with
+            | Some (Some marker) -> [ marker ]
+            | _ -> []))
+    |> List.concat
   in
   obj
     ([ ("modelId", str request.model);
-       ("messages", Message.Array (lower_messages request.messages)) ]
+       ( "messages",
+         Message.Array
+           (lower_messages_cached message_markers request.messages) ) ]
     |> opt_field "system"
          (if system = [] then None else Some (Message.Array system))
     |> opt_field "inferenceConfig" inference
