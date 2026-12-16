@@ -41,6 +41,13 @@ type state = {
   tickets : Pty.Ticket.t;
   mutable migration_status : (unit -> Json.t) option;
   mutable db : Sqlite_store.t option;
+  (* experimental.machine_relays from the base config (handlers/
+     machine.ts machineRelays), fed to Iroh.listen / configureRelays
+     when the registry is made. *)
+  mutable machine_relays : Machine_iroh.relays;
+  (* OPENCODE_PTY_HANDOFF inherited from the replaced server
+     (cli/server-process.ts), fed to Persistent.make. *)
+  mutable pty_handoff : Json.t option;
 }
 
 let record_event state type_ data =
@@ -71,7 +78,7 @@ let persistent_registry state =
           ~root:
             (Filename.concat (Global_paths.current ()).Global_paths.state
                "pty")
-          ()
+          ?handoff:state.pty_handoff ()
       in
       state.persistent_pty <- Some registry;
       registry
@@ -125,6 +132,8 @@ let make_state ?(password = None) ?(machines_enabled = false)
     tickets = Pty.Ticket.make ();
     migration_status = None;
     db = None;
+    machine_relays = None;
+    pty_handoff = None;
   }
 
 let default_state = make_state ()
@@ -140,7 +149,7 @@ let attach_db state db =
   | None -> ()
 
 let configure ?password ?machines_enabled ?pair_denied ?directory
-    ?project_id ?db () =
+    ?project_id ?db ?machine_relays ?pty_handoff () =
   (match password with
    | Some password ->
        default_state.auth <-
@@ -157,6 +166,18 @@ let configure ?password ?machines_enabled ?pair_denied ?directory
    | None -> ());
   (match project_id with
    | Some project_id -> default_state.project_id <- project_id
+   | None -> ());
+  (match machine_relays with
+   | Some relays ->
+       default_state.machine_relays <- relays;
+       (match default_state.registry with
+        | Some registry ->
+            Machine_link.configure_relays registry
+              (Machine_iroh.relay_mode_of ~offline:false relays)
+        | None -> ())
+   | None -> ());
+  (match pty_handoff with
+   | Some handoff -> default_state.pty_handoff <- handoff
    | None -> ());
   match db with Some db -> attach_db default_state db | None -> ()
 
@@ -275,6 +296,14 @@ let registry_of state =
       (match state.db with
        | Some db -> Machine_link.attach_db registry db
        | None -> ());
+      (* handlers/machine.ts: Iroh.listen(enabled, {relays}) records
+         the relay mode on the registry; without a binding the home
+         logs once and links keep coming over WebSockets only. *)
+      Machine_link.configure_relays registry
+        (Machine_iroh.relay_mode_of ~offline:false state.machine_relays);
+      ignore
+        (Machine_iroh.listen registry ~admit:(fun _ -> true)
+           ~relays:state.machine_relays ());
       state.registry <- Some registry;
       registry
 
@@ -1170,8 +1199,13 @@ let persistent_handler state request operation params =
       Pty.Persistent.shutdown registry;
       Some no_content
   | "experimental.persistentPty.handoff" -> (
-      (* Prepare the daemon's ticket for the next server; {handoff:
-         null} when no daemon is running. *)
+      (* persistent-pty-handoff.ts: mark a Code Mode handoff in
+         flight whether or not a daemon exists, so running scripts
+         suspend for the next server instead of being interrupted;
+         a failed preparation clears the signal. Prepare the
+         daemon's ticket for the next server; {handoff: null} when
+         no daemon is running. *)
+      ignore (Codemode_exec.begin_handoff ());
       match
         try Ok (Pty.Persistent.handoff registry)
         with Pty.Persistent.Daemon_error error -> Error error
@@ -1179,7 +1213,9 @@ let persistent_handler state request operation params =
       | Ok (Some handoff) ->
           Some (json (Json.Object [ ("handoff", handoff) ]))
       | Ok None -> Some (json (Json.Object [ ("handoff", Json.Null) ]))
-      | Error error -> Some (unavailable "opencode-pty" error.message))
+      | Error error ->
+          Codemode_exec.clear_handoff ();
+          Some (unavailable "opencode-pty" error.message))
   | "experimental.persistentPty.get" -> (
       match Pty.Persistent.get registry pty_id with
       | Some info -> Some (data info)

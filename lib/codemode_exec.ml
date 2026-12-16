@@ -3357,6 +3357,173 @@ let drop_session host ~session_id =
     (request host ~timeout_ms:30_000 "drop"
        (Message.Object [ ("sessionID", Message.String session_id) ]))
 
+(* ---------- handoff signal + snapshot store ----------
+
+   codemode/handoff-signal.ts + snapshot-file.ts: while a server
+   handoff is in flight no new full script starts (REFUSED), and
+   running full programs suspend once, their state written under
+   <cache>/codemode/<runID>.snapshot (MAGIC + version + header
+   length + header JSON + state bytes) for the next server's wait
+   to resume. *)
+
+let handoff_signal = Handoff_signal.make ()
+let handoff_active () = Handoff_signal.active handoff_signal
+let clear_handoff () = Handoff_signal.clear handoff_signal
+
+let snapshot_magic = "OPENCODE_CODEMODE_SNAPSHOT"
+let snapshot_version = 1
+
+let snapshot_directory () =
+  Filename.concat (Global_paths.current ()).Global_paths.cache "codemode"
+
+let safe_run_id run_id =
+  run_id <> "" && run_id <> "." && run_id <> ".."
+  && String.for_all
+       (fun c ->
+         (c >= 'a' && c <= 'z')
+         || (c >= 'A' && c <= 'Z')
+         || (c >= '0' && c <= '9')
+         || c = '-' || c = '_' || c = '.')
+       run_id
+
+let snapshot_file run_id =
+  Filename.concat (snapshot_directory ()) (run_id ^ ".snapshot")
+
+let write_snapshot (state : suspended_state) =
+  if not (safe_run_id state.run_id) then
+    Error
+      (Printf.sprintf "Could not save Code Mode snapshot %S" state.run_id)
+  else
+    let bytes = state_to_bytes state in
+    let header =
+      Json.to_string
+        (Json.Object
+           [
+             ("fingerprint", Json.String run_state_format);
+             ("runID", Json.String state.run_id);
+             ("sessionID", Json.String state.session_id);
+             ("state", Json.Object []);
+           ])
+    in
+    let size =
+      String.length snapshot_magic + 1 + 4 + String.length header
+      + String.length bytes
+    in
+    if size > snapshot_max_bytes then
+      Error
+        (Printf.sprintf
+           "Code mode snapshot is %d bytes, over the %d byte limit" size
+           snapshot_max_bytes)
+    else
+      try
+        let directory = snapshot_directory () in
+        (try Unix.mkdir (Filename.dirname directory) 0o700
+         with Unix.Unix_error _ -> ());
+        (try Unix.mkdir directory 0o700 with Unix.Unix_error _ -> ());
+        (try Unix.chmod directory 0o700 with Unix.Unix_error _ -> ());
+        let temporary =
+          Filename.concat directory
+            (Printf.sprintf "%s.%d.tmp" state.run_id (Unix.getpid ()))
+        in
+        let oc = open_out_bin temporary in
+        output_string oc snapshot_magic;
+        output_char oc (Char.chr snapshot_version);
+        let length = String.length header in
+        List.iter
+          (fun shift ->
+            output_char oc (Char.chr ((length lsr shift) land 0xff)))
+          [ 0; 8; 16; 24 ];
+        output_string oc header;
+        output_string oc bytes;
+        close_out oc;
+        Unix.rename temporary (snapshot_file state.run_id);
+        Ok ()
+      with exn ->
+        Error
+          (Printf.sprintf "Could not save Code Mode snapshot %S: %s"
+             state.run_id (Printexc.to_string exn))
+
+let read_snapshot run_id =
+  if not (safe_run_id run_id) then None
+  else
+    let file = snapshot_file run_id in
+    try
+      let ic = open_in_bin file in
+      let contents = really_input_string ic (in_channel_length ic) in
+      close_in ic;
+      let magic_length = String.length snapshot_magic in
+      if
+        String.length contents < magic_length + 5
+        || String.sub contents 0 magic_length <> snapshot_magic
+        || Char.code contents.[magic_length] <> snapshot_version
+      then (
+        (try Sys.remove file with Sys_error _ -> ());
+        None)
+      else
+        let header_length =
+          List.fold_left
+            (fun acc shift ->
+              acc
+              lor (Char.code contents.[magic_length + 1 + shift / 8]
+                   lsl shift))
+            0 [ 0; 8; 16; 24 ]
+        in
+        let header_start = magic_length + 5 in
+        if header_start + header_length > String.length contents then (
+          (try Sys.remove file with Sys_error _ -> ());
+          None)
+        else
+          let bytes =
+            String.sub contents (header_start + header_length)
+              (String.length contents - header_start - header_length)
+          in
+          match state_of_bytes bytes with
+          | Ok state when state.run_id = run_id -> Some state
+          | _ ->
+              (try Sys.remove file with Sys_error _ -> ());
+              None
+    with _ -> None
+
+let remove_snapshot run_id =
+  if safe_run_id run_id then
+    try Sys.remove (snapshot_file run_id) with Sys_error _ -> ()
+
+(* Running full-mode programs by job id, so a handoff can suspend
+   each once (tool.ts save pass). *)
+let running_programs : (string, program) Hashtbl.t = Hashtbl.create 8
+let running_programs_mutex = Mutex.create ()
+
+let register_running_program id program =
+  Mutex.lock running_programs_mutex;
+  Hashtbl.replace running_programs id program;
+  Mutex.unlock running_programs_mutex
+
+let unregister_running_program id =
+  Mutex.lock running_programs_mutex;
+  Hashtbl.remove running_programs id;
+  Mutex.unlock running_programs_mutex
+
+(* persistent-pty-handoff.ts begin: signal first, then one suspend
+   attempt per running full program; a suspended run's snapshot is
+   written for the next server. Returns how many runs were saved. *)
+let begin_handoff () =
+  Handoff_signal.begin_ handoff_signal;
+  Mutex.lock running_programs_mutex;
+  let programs =
+    Hashtbl.fold (fun id program acc -> (id, program) :: acc)
+      running_programs []
+  in
+  Mutex.unlock running_programs_mutex;
+  List.fold_left
+    (fun saved (_id, program) ->
+      match suspend_program program with
+      | Ok (Suspended state) -> (
+          match write_snapshot state with
+          | Ok () -> saved + 1
+          | Error _ -> saved)
+      | Ok (Completed _ | Interrupted) | Error _ -> saved)
+    0 programs
+
 (* ---------- jobs (job.ts) ----------
 
    A background script runs on its own host subprocess in a thread,
@@ -3455,7 +3622,7 @@ let still_running_text ~wait ?timeout_ms id =
        "Script %s is still running after %s and moved to the background." id
        (waited_text timeout_ms))
 
-let start_job host ~session_id ?(mode = Codemode.plain_mode) code =
+let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) code =
   let id = "cm_" ^ Message.Identifier.ascending () in
   let job =
     {
@@ -3479,32 +3646,72 @@ let start_job host ~session_id ?(mode = Codemode.plain_mode) code =
       (fun () ->
         let outcome =
           try
-            let clone =
-              spawn ~runtime:host.runtime ~entries:host.entries
-                ~handler:host.handler ~limits:host.limits ?api:host.api ()
-            in
-            (match bindings with
-            | Some snap -> restore clone ~mode snap
-            | None -> ());
-            let outcome = execute clone ~session_id ~mode code in
-            shutdown clone;
-            outcome
+            if mode.repl then (
+              let clone =
+                spawn ~runtime:host.runtime ~entries:host.entries
+                  ~handler:host.handler ~limits:host.limits ?api:host.api ()
+              in
+              (match bindings with
+              | Some snap -> restore clone ~mode snap
+              | None -> ());
+              let outcome = execute clone ~session_id ~mode code in
+              shutdown clone;
+              Some outcome)
+            else
+              (* tool.ts: the execute call is a suspendable Program;
+                 its run ID is the job ID, so a handoff snapshot is
+                 found again by the wait that resumes it. *)
+              let program =
+                make_program ~entries:host.entries ~handler:host.handler
+                  ?api:host.api ~mode ~session_id ~run_id:id
+                  ~limits:host.limits code
+              in
+              if mode.full then register_running_program id program;
+              let result = run_program program in
+              unregister_running_program id;
+              (match result with
+              | Ok (Completed outcome) -> Some outcome
+              | Ok (Suspended state) ->
+                  ignore (write_snapshot state);
+                  Mutex.lock jobs_mutex;
+                  job.status <- "suspended";
+                  Mutex.unlock jobs_mutex;
+                  None
+              | Ok Interrupted -> None
+              | Error error ->
+                  Some
+                    (Failure
+                       {
+                         error = diagnostic "SnapshotError" error.message;
+                         logs = [];
+                         truncated = false;
+                         tool_calls = [];
+                       }))
           with exn ->
-            Failure
-              {
-                error =
-                  diagnostic "ExecutionFailure" (Printexc.to_string exn);
-                logs = [];
-                truncated = false;
-                tool_calls = [];
-              }
+            Some
+              (Failure
+                 {
+                   error =
+                     diagnostic "ExecutionFailure" (Printexc.to_string exn);
+                   logs = [];
+                   truncated = false;
+                   tool_calls = [];
+                 })
         in
         Mutex.lock jobs_mutex;
-        job.outcome <- Some outcome;
-        job.status <-
-          (match outcome with Success _ -> "completed" | Failure _ -> "error");
+        (match outcome with
+        | Some outcome ->
+            job.outcome <- Some outcome;
+            job.status <-
+              (match outcome with
+              | Success _ -> "completed"
+              | Failure _ -> "error")
+        | None -> ());
         let claimed = job.claimed in
         Mutex.unlock jobs_mutex;
+        match outcome with
+        | None -> ()
+        | Some outcome ->
         if not claimed then
           match !notice_handler with
           | None -> ()
@@ -3761,15 +3968,27 @@ let format_outcome outcome =
    full mode, mirroring FullInput and job.ts: background starts at
    once, otherwise the call blocks up to timeout (default 2
    minutes) before the script moves to the background. *)
-let execute_tool host ~session_id ?(mode = Codemode.plain_mode)
+let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
     ?(wait = false) input =
   let field name =
     match input with Message.Object fields -> List.assoc_opt name fields | _ -> None
   in
   match field "code" with
   | Some (Message.String code) ->
-      if not mode.full then
-        Ok (format_outcome (execute host ~session_id ~mode code), None)
+      if mode.full && handoff_active () then
+        Error Handoff_signal.refused
+      else if not mode.full then
+        let program =
+          make_program ~entries:host.entries ~handler:host.handler
+            ?api:host.api ~mode ~session_id ~limits:host.limits code
+        in
+        (match run_program program with
+        | Ok (Completed outcome) -> Ok (format_outcome outcome, None)
+        | Ok (Suspended state) ->
+            ignore (write_snapshot state);
+            Error Handoff_signal.refused
+        | Ok Interrupted -> Error Handoff_signal.refused
+        | Error error -> Error error.message)
       else if field "background" = Some (Message.Bool true) then
         let job = start_job host ~session_id ~mode code in
         Ok (started_text ~wait job.id, Some job.id)
@@ -3822,3 +4041,52 @@ let dispatch context (call : Tool_loop.call) =
       | Error message -> Tool_loop.failed call "tool.execution" message)
 
 let () = Tool_loop.execute_hook := Some dispatch
+
+(* job.ts resume: a suspended execute call resumes after a restart
+   as the job that was running it, keeping its ID; the snapshot is
+   removed once resumed. [None] when no snapshot is saved for it. *)
+let resume_job (host : host) ~session_id ~job_id =
+  match read_snapshot job_id with
+  | None -> None
+  | Some state ->
+      remove_snapshot job_id;
+      let job =
+        {
+          id = job_id;
+          session_id;
+          started_at = Unix.gettimeofday ();
+          status = "running";
+          outcome = None;
+          claimed = false;
+        }
+      in
+      Mutex.lock jobs_mutex;
+      Hashtbl.replace jobs job_id job;
+      Mutex.unlock jobs_mutex;
+      let _thread =
+        Thread.create
+          (fun () ->
+            let program =
+              resume_program ~entries:host.entries ~handler:host.handler
+                ?api:host.api state
+            in
+            if state.mode.full then register_running_program job_id program;
+            let result = run_program program in
+            unregister_running_program job_id;
+            Mutex.lock jobs_mutex;
+            (match result with
+            | Ok (Completed outcome) ->
+                job.outcome <- Some outcome;
+                job.status <-
+                  (match outcome with
+                  | Success _ -> "completed"
+                  | Failure _ -> "error")
+            | Ok (Suspended suspended) ->
+                ignore (write_snapshot suspended);
+                job.status <- "suspended"
+            | Ok Interrupted -> job.status <- "error"
+            | Error _ -> job.status <- "error");
+            Mutex.unlock jobs_mutex)
+          ()
+      in
+      Some job

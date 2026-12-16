@@ -2,7 +2,14 @@
    Help text and flag names follow the original CLI; do not invent
    commands, flags, or output formats here. *)
 
-let version = "2.5.1"
+(* version.ts: the build embeds OPENCODE_VERSION / OPENCODE_CHANNEL
+   (script/index.ts); unset, this is the aligned release build. *)
+let app_channel, version =
+  Cli_wire.release_identity
+    ?env_channel:(Sys.getenv_opt "OPENCODE_CHANNEL")
+    ?env_version:(Sys.getenv_opt "OPENCODE_VERSION")
+    ?run_number:(Sys.getenv_opt "GITHUB_RUN_NUMBER")
+    ?run_attempt:(Sys.getenv_opt "GITHUB_RUN_ATTEMPT") ()
 
 let global_flags =
   String.concat "\n"
@@ -1666,8 +1673,6 @@ type context = {
    the User-Agent is opencode/latest/<version>/cli and
    x-opencode-client is "cli" unless OPENCODE_CLIENT overrides it
    (server-process.ts: process.env.OPENCODE_CLIENT ?? artifact). *)
-let app_channel = "latest"
-
 let app_name () =
   match Sys.getenv_opt "OPENCODE_CLIENT" with
   | Some name -> name
@@ -2223,6 +2228,17 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
   let policy = Permission.from_rules [ agent.Agent.permissions ] in
   let tools =
     Runner_provider.model_tools ~mode ~wait
+      ?model:
+        (if model.Message.id = "" then None
+         else
+           (* model-policy.ts usesPatch reads the catalog model's id
+              and modelID; fall back to the selected ref's id. *)
+           match
+             Models_catalog.find_model ctx.catalog model.providerID
+               model.id
+           with
+           | Some info -> Some (info.id, info.model_id)
+           | None -> Some (model.id, model.id))
       ~todo_enabled:(flag "todo")
       ~delegate:
         (not (Permission.is_action_denied policy "subagent")
@@ -5339,6 +5355,27 @@ let serve_command args =
                  Cli_wire.attach_serve_db ~deep:ctx.deep
                    ~db:(Option.map Store_wiring.db ctx.wired)
                    ~directory ~project_id:(project_id_of directory);
+                 (* handlers/machine.ts machineRelays +
+                    cli/server-process.ts OPENCODE_PTY_HANDOFF: the
+                    inherited handoff is consumed once (deleted from
+                    the environment tools inherit), an invalid one
+                    warns and terminals start fresh. *)
+                 let pty_handoff =
+                   match Sys.getenv_opt "OPENCODE_PTY_HANDOFF" with
+                   | None -> None
+                   | Some inherited ->
+                       Unix.putenv "OPENCODE_PTY_HANDOFF" "";
+                       (match Cli_wire.pty_handoff_of_string inherited with
+                        | Some _ as handoff -> handoff
+                        | None ->
+                            prerr_endline Cli_wire.pty_handoff_warning;
+                            None)
+                 in
+                 Server_gap.configure
+                   ~machine_relays:
+                     (Cli_wire.machine_relays_of_entries
+                        ctx.config_entries)
+                   ~pty_handoff ();
                  (* V1Migration.layer fork + goal plugin load
                     (startup sweep) beside the server. *)
                  Cli_wire.start_v1_migration ~db_path:paths.db
@@ -8861,11 +8898,25 @@ let dispatch_with_precheck dispatch args =
             else dispatch effective
 
 let rec run argv =
+  Printexc.record_backtrace true;
+  (* cli/index.ts: an uncaught handler failure prints Cause.pretty
+     (message + stack) to stderr and exits 1; interrupts only are
+     quiet. Parse errors keep their ERROR block shape above. *)
+  let guard f =
+    try f ()
+    with
+    | Cli_exit code -> code
+    | Sys.Break -> 130
+    | exn ->
+        prerr_endline
+          (Cli_wire.handler_error_pretty exn
+             (Printexc.get_backtrace ()));
+        1
+  in
   match Array.to_list argv with
   | [] -> 1
-  | [ _ ] -> (try root_command [] with Cli_exit code -> code)
-  | _ :: args -> (
-      try dispatch_with_precheck dispatch args with Cli_exit code -> code)
+  | [ _ ] -> guard (fun () -> root_command [])
+  | _ :: args -> guard (fun () -> dispatch_with_precheck dispatch args)
 
 and dispatch = function
   | "run" :: rest -> run_command rest

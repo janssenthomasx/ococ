@@ -742,3 +742,206 @@ let v1_status_json ~db_path =
         in
         Sqlite_store.close db;
         V1_migration.status_to_json status
+
+(* ---------- experimental.machine_relays (handlers/machine.ts) ---------- *)
+
+(* schema/machine.ts isRelayUrl: http(s) URL, no controls/backslash,
+   authority without userinfo, valid host labels / IPv4 / bracketed
+   IPv6, port 1..65535. *)
+let relay_url_valid value =
+  let len = String.length value in
+  let bad_char =
+    let rec go i =
+      i < len
+      && (let c = value.[i] in
+          c <= ' ' || c = '\x7f' || c = '\\' || go (i + 1))
+    in
+    go 0
+  in
+  let rest =
+    if len > 8 && String.sub value 0 8 = "https://" then
+      Some (String.sub value 8 (len - 8))
+    else if len > 7 && String.sub value 0 7 = "http://" then
+      Some (String.sub value 7 (len - 7))
+    else None
+  in
+  match rest with
+  | None -> false
+  | Some _ when len = 0 || bad_char -> false
+  | Some rest ->
+      let authority =
+        let rec find i =
+          if i >= String.length rest then rest
+          else if rest.[i] = '/' || rest.[i] = '?' || rest.[i] = '#' then
+            String.sub rest 0 i
+          else find (i + 1)
+        in
+        find 0
+      in
+      let port_valid port =
+        port <> ""
+        && String.for_all (fun c -> c >= '0' && c <= '9') port
+        &&
+        match int_of_string_opt port with
+        | Some n -> n >= 1 && n <= 65535
+        | None -> false
+      in
+      let label_valid label =
+        let n = String.length label in
+        n >= 1 && n <= 63
+        && label.[0] <> '-'
+        && label.[n - 1] <> '-'
+        && String.for_all
+             (fun c ->
+               (c >= 'a' && c <= 'z')
+               || (c >= 'A' && c <= 'Z')
+               || (c >= '0' && c <= '9')
+               || c = '-')
+             label
+      in
+      let host_valid host =
+        if host = "" then false
+        else
+          let domain =
+            if host.[String.length host - 1] = '.' then
+              String.sub host 0 (String.length host - 1)
+            else host
+          in
+          if domain = "" || String.length domain > 253 then false
+          else
+            let labels = String.split_on_char '.' domain in
+            List.for_all label_valid labels
+            &&
+            (* numeric TLD is not a domain (RELAY_NUMERIC_TLD) *)
+            match List.rev labels with
+            | tld :: _ ->
+                not
+                  (String.for_all (fun c -> c >= '0' && c <= '9') tld)
+                || List.length labels = 4
+                   && List.for_all
+                        (fun part ->
+                          match int_of_string_opt part with
+                          | Some n -> n >= 0 && n <= 255
+                          | None -> false)
+                        labels
+            | [] -> false
+      in
+      if authority = "" || String.contains authority '@' then false
+      else if authority.[0] = '[' then
+        match String.index_opt authority ']' with
+        | None -> false
+        | Some close ->
+            let tail =
+              String.sub authority (close + 1)
+                (String.length authority - close - 1)
+            in
+            tail = ""
+            || (String.length tail > 1 && tail.[0] = ':'
+                && port_valid (String.sub tail 1 (String.length tail - 1)))
+      else
+        match String.rindex_opt authority ':' with
+        | None -> host_valid authority
+        | Some colon ->
+            host_valid (String.sub authority 0 colon)
+            && port_valid
+                 (String.sub authority (colon + 1)
+                    (String.length authority - colon - 1))
+
+(* baseConfigMachineRelays: the last document entry whose
+   experimental.machine_relays is set wins; [false] and [] disable
+   relays, a list gives custom relay URLs, absent means n0 public
+   relays. An invalid value falls back to the defaults, as the
+   original's failed read does. *)
+let machine_relays_of_entries (entries : Config_load.entry list) :
+    Machine_iroh.relays =
+  let rec last = function
+    | [] -> None
+    | Config_load.Document { info; _ } :: rest -> (
+        match List.assoc_opt "experimental" info.Config.extra with
+        | Some (Json.Object experimental) -> (
+            match List.assoc_opt "machine_relays" experimental with
+            | Some value -> (
+                match last rest with
+                | Some _ as later -> later
+                | None -> Some value)
+            | None -> last rest)
+        | _ -> last rest)
+    | Config_load.Directory _ :: rest -> last rest
+  in
+  match last entries with
+  | None -> None
+  | Some (Json.Bool false) -> Some []
+  | Some (Json.Array items) ->
+      let urls = List.filter_map Json.as_string items in
+      if
+        List.length urls = List.length items
+        && List.for_all relay_url_valid urls
+      then Some urls
+      else None
+  | Some _ -> None
+
+(* ---------- OPENCODE_PTY_HANDOFF (cli/server-process.ts) ---------- *)
+
+(* PersistentPty.Handoff schema decode of the inherited env value;
+   [None] on any mismatch (the caller logs the original warning and
+   persistent terminals start fresh). *)
+let pty_handoff_of_string text =
+  match Json.parse text with
+  | Ok (Json.Object _ as value) -> (
+      match
+        ( Json.find "directory" value,
+          Json.find "instanceID" value,
+          Json.find "ticket" value,
+          Json.find "expiresAt" value )
+      with
+      | Some (Json.String _), Some (Json.String _), Some (Json.String _),
+        Some (Json.Number _) ->
+          Some value
+      | _ -> None)
+  | _ -> None
+
+let pty_handoff_warning =
+  "Ignoring invalid PTY restart handoff; persistent terminals will \
+   start fresh"
+
+(* ---------- release channel / version (cli/version.ts) ---------- *)
+
+(* The embedded build identity: a release build carries channel
+   "latest" and its version; OPENCODE_CHANNEL / OPENCODE_VERSION in
+   the build environment are what script/index.ts embeds, so the
+   same values here select the same identity (preview channel from
+   the branch name, preview version 0.0.0-<channel>-<build>).
+   Defaults are the aligned release: latest / 2.5.1. *)
+let release_identity ?env_channel ?env_version ?(branch = "latest")
+    ?run_number ?run_attempt ?(now_iso = "") () =
+  let channel =
+    Release.channel_of ~env_channel ~env_version ~branch
+  in
+  let build_number =
+    Release.preview_build_number ~run_number ~run_attempt ~now_iso
+  in
+  let version =
+    match Release.version_of ~env_version ~channel ~build_number with
+    | Ok version -> version
+    | Error _ -> "2.5.1"
+  in
+  (channel, version)
+
+(* ---------- handler error stack (cli/index.ts Cause.pretty) ---------- *)
+
+(* An uncaught handler failure prints the pretty cause to stderr:
+   "Error: <message>" followed by indented stack frames. Frames are
+   the OCaml backtrace slots, rendered in the same shape. *)
+let handler_error_pretty exn backtrace =
+  let message =
+    match exn with
+    | Failure message -> message
+    | Invalid_argument message -> message
+    | _ -> Printexc.to_string exn
+  in
+  let frames =
+    String.split_on_char '\n' backtrace
+    |> List.filter (fun line -> String.trim line <> "")
+    |> List.map (fun line -> "    at " ^ String.trim line)
+  in
+  String.concat "\n" (("Error: " ^ message) :: frames)

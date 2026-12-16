@@ -276,7 +276,7 @@ let serve_stream ?persist ?budgets registry ~admit ~carrier ~flush =
    that arrives on it until the scope closes. Fails when the binding
    is missing or cannot bind; links then keep coming over WebSockets
    only. *)
-let listen _registry ~admit:_ ?(offline = false) ?relays () =
+let listen _registry ~admit:_ ?(offline = false) ?(relays : relays = None) () =
   ignore (builder_plan ~offline relays);
   match load_binding () with
   | None -> Error no_binding_error
