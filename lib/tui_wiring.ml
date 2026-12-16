@@ -393,6 +393,27 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                     Tui_app.set_toast !state
                       (Some (Tui_dialogs.rename_error message)));
              loop ()
+         | Open_selected _ | Workspace_selected _ | Workspace_new
+         | Workspace_delete _ | Workspace_refresh | Workspace_move _
+         | Experiment_changed _ | Stash_selected _ | Stash_delete _
+         | Update_action _ | Error_back | Toast_action _ ->
+             (* caller-owned effects; state already reflects the screen *)
+             loop ()
+         | Shell_copy (_, text) | Error_copy text ->
+             ignore (Tui_effects.copy_to_clipboard text);
+             loop ()
+         | Error_investigate prompt ->
+             state :=
+               {
+                 !state with
+                 input =
+                   {
+                     (Tui_input.create ~width:!state.input.width ()) with
+                     text = prompt;
+                     cursor = String.length prompt;
+                   };
+               };
+             loop ()
          | Open_editor text ->
              let result =
                Tui_input.open_editor ~cwd:directory

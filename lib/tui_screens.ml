@@ -1,0 +1,1196 @@
+(* Remaining TUI screens, 1:1 opencode (pure state/step/render;
+   effects return as actions for the caller, as in Tui_dialogs):
+   component/dialog-open.tsx, dialog-workspaces.tsx (semantics in
+   Worktree, rendering here), dialog-highlights.tsx, dialog-pair.tsx,
+   dialog-update.tsx, dialog-experiments.tsx, dialog-stash.tsx,
+   dialog-image-preview.tsx, dialog-shell-output.tsx,
+   dialog-error-details.tsx, ui/toast.tsx. *)
+
+(* ---------- shared text helpers ---------- *)
+
+let basename path =
+  let path =
+    if String.length path > 1 && path.[String.length path - 1] = '/' then
+      String.sub path 0 (String.length path - 1)
+    else path
+  in
+  match String.rindex_opt path '/' with
+  | Some index -> String.sub path (index + 1) (String.length path - index - 1)
+  | None -> path
+
+(* Locale.truncate: ellipsis counts inside the budget *)
+let truncate_locale max_length text =
+  if Tui.text_width text <= max_length then text
+  else if max_length <= 0 then ""
+  else Tui.truncate (max_length - 1) text ^ "…"
+
+(* ui/file-path.tsx truncateFilePath (left truncation) *)
+let truncate_file_path max_length text =
+  if Tui.text_width text <= max_length then text
+  else if max_length <= 1 then Tui.truncate max_length text
+  else
+    let keep = max_length - 1 in
+    let rec drop s =
+      if Tui.text_width s <= keep then s else drop (String.sub s 1 (String.length s - 1))
+    in
+    "…" ^ drop text
+
+let wrap_words width text =
+  if width <= 0 then [ text ]
+  else
+    text |> String.split_on_char '\n'
+    |> List.concat_map (fun paragraph ->
+           let words =
+             String.split_on_char ' ' paragraph |> List.filter (( <> ) "")
+           in
+           match words with
+           | [] -> [ "" ]
+           | _ ->
+               let lines, current =
+                 List.fold_left
+                   (fun (lines, current) word ->
+                     let word =
+                       if Tui.text_width word > width then
+                         Tui.truncate width word
+                       else word
+                     in
+                     if current = "" then (lines, word)
+                     else if Tui.text_width current + 1 + Tui.text_width word <= width
+                     then (lines, current ^ " " ^ word)
+                     else (lines @ [ current ], word))
+                   ([], "") words
+               in
+               lines @ [ current ])
+
+let scroll_window ~max_height ~offset lines =
+  let total = List.length lines in
+  let max_offset = max 0 (total - max_height) in
+  let offset = max 0 (min offset max_offset) in
+  ( offset,
+    lines |> List.filteri (fun i _ -> i >= offset && i < offset + max_height) )
+
+(* scroll keys shared by highlights/shell-output/error-details:
+   up/k down/j pageup/pagedown home/end (error-details: no j/k,
+   page step 20) *)
+let scroll_step ~page ~vim_keys offset total max_height = function
+  | Tui_dialog.Up -> Some (offset - 1)
+  | Tui_dialog.Down -> Some (offset + 1)
+  | Tui_dialog.Char "k" when vim_keys -> Some (offset - 1)
+  | Tui_dialog.Char "j" when vim_keys -> Some (offset + 1)
+  | Tui_dialog.Page_up -> Some (offset - page)
+  | Tui_dialog.Page_down -> Some (offset + page)
+  | Tui_dialog.Home -> Some 0
+  | Tui_dialog.End -> Some total
+  | _ -> None
+  |> Option.map (fun next -> max 0 (min next (max 0 (total - max_height))))
+
+(* ---------- DialogOpen ---------- *)
+
+type open_session = {
+  session_id : string;
+  title : string;
+  directory : string;
+  project_name : string option;
+  project_canonical : string option;
+  updated_ms : float;
+  attention : bool;
+  running : bool;
+  in_tab : bool;
+  parent_id : string option;
+  archived : bool;
+}
+
+type open_project = {
+  project_id : string option;
+  canonical : string;
+  name : string option;
+  vcs_git : bool;
+}
+
+type open_target =
+  | Open_session of string
+  | Open_project of { directory : string; project_id : string option }
+
+let open_recent_limit = 8
+let open_title = "Open"
+let open_placeholder = "Search sessions and projects…"
+let open_worktrees_placeholder = "Search worktrees…"
+let open_empty = "No recent sessions or projects"
+let open_loading_worktrees = "Loading worktrees…"
+let open_refreshing = "Refreshing sessions and projects…"
+let open_searching = "Searching sessions and projects…"
+let open_no_matching_worktrees = "No matching worktrees"
+let open_new_worktree_placeholder = "Worktree name (optional)"
+let open_new_worktree_description = "Leave blank for a random name."
+let open_creating_worktree = "Creating worktree…"
+let open_loading_worktrees_failed_title = "Loading worktrees failed"
+let open_creating_worktree_failed_title = "Creating worktree failed"
+
+let open_refresh_failed ~sessions_failed ~projects_failed =
+  "Could not refresh "
+  ^ (if sessions_failed then
+       if projects_failed then "sessions and projects" else "sessions"
+     else "projects")
+  ^ "."
+
+let open_no_matches ~session_list_shortcut =
+  match session_list_shortcut with
+  | Some shortcut -> "No matches · search all sessions with " ^ shortcut
+  | None -> "No matches"
+
+(* dialog-open.tsx timeAgo *)
+let open_time_ago ~now_ms timestamp_ms =
+  let minutes = int_of_float ((now_ms -. timestamp_ms) /. 60_000.0) in
+  if minutes < 1 then "now"
+  else if minutes < 60 then string_of_int minutes ^ "m"
+  else
+    let hours = minutes / 60 in
+    if hours < 24 then string_of_int hours ^ "h"
+    else
+      let days = hours / 24 in
+      if days < 30 then string_of_int days ^ "d"
+      else
+        let months = days / 30 in
+        if months < 12 then string_of_int months ^ "mo"
+        else string_of_int (days / 365) ^ "y"
+
+let open_encode_target = function
+  | Open_session id -> "session:" ^ id
+  | Open_project { directory; project_id } ->
+      "project:" ^ Option.value project_id ~default:"" ^ "\n" ^ directory
+
+let open_decode_target value =
+  let starts prefix =
+    String.length value >= String.length prefix
+    && String.sub value 0 (String.length prefix) = prefix
+  in
+  if starts "session:" then
+    Some (Open_session (String.sub value 8 (String.length value - 8)))
+  else if starts "project:" then
+    let rest = String.sub value 8 (String.length value - 8) in
+    match String.index_opt rest '\n' with
+    | Some index ->
+        let project_id = String.sub rest 0 index in
+        Some
+          (Open_project
+             {
+               directory =
+                 String.sub rest (index + 1) (String.length rest - index - 1);
+               project_id = (if project_id = "" then None else Some project_id);
+             })
+    | None -> None
+  else None
+
+(* sessions(): dedupe, drop child/archived (matched id exempt),
+   attention first then updated desc. Empty filter: recents exclude
+   open tabs unless attention, capped max(8, attentionCount);
+   typing widens to every session. *)
+let open_visible_sessions ~filter ~matched_id sessions =
+  let seen = ref [] in
+  let list =
+    sessions
+    |> List.filter (fun session ->
+           if List.mem session.session_id !seen then false
+           else if
+             session.parent_id <> None && Some session.session_id <> matched_id
+           then false
+           else if session.archived && Some session.session_id <> matched_id
+           then false
+           else begin
+             seen := session.session_id :: !seen;
+             true
+           end)
+    |> List.stable_sort (fun a b ->
+           if a.attention <> b.attention then if a.attention then -1 else 1
+           else compare b.updated_ms a.updated_ms)
+  in
+  if String.trim filter <> "" then list
+  else
+    let candidates =
+      List.filter (fun session -> (not session.in_tab) || session.attention) list
+    in
+    let attention_count =
+      List.length (List.filter (fun session -> session.attention) candidates)
+    in
+    let limit = max open_recent_limit attention_count in
+    List.filteri (fun i _ -> i < limit) candidates
+
+let open_session_label session =
+  let base = basename session.directory in
+  match session.project_name with
+  | Some name
+    when Some session.directory <> session.project_canonical
+         && String.lowercase_ascii name <> String.lowercase_ascii base ->
+      name ^ " · " ^ base
+  | Some name -> name
+  | None -> base
+
+let open_dialog ?theme ?color_enabled ~now_ms ~home ~current_directory
+    ~current_session_id ~filter ~matched_id sessions projects =
+  let session_items =
+    open_visible_sessions ~filter ~matched_id sessions
+    |> List.map (fun session ->
+           let label = open_session_label session in
+           let footer =
+             (if label = "" then "" else truncate_locale 30 label ^ " · ")
+             ^ open_time_ago ~now_ms session.updated_ms
+           in
+           Tui_dialog.make_item
+             ~value:(open_encode_target (Open_session session.session_id))
+             ~title:session.title ~category:"Sessions" ~footer
+             ~search_text:(session.session_id ^ " " ^ session.directory)
+             ~current:(Some session.session_id = current_session_id)
+             ())
+  in
+  let seen = ref [] in
+  let project_items =
+    projects
+    |> List.filter (fun project ->
+           project.canonical <> "/"
+           && not (List.mem project.canonical !seen)
+           &&
+           (seen := project.canonical :: !seen;
+            true))
+    |> List.map (fun project ->
+           let title =
+             Option.value project.name ~default:(basename project.canonical)
+           in
+           let footer =
+             Worktree.abbreviate_home ~home project.canonical
+           in
+           Tui_dialog.make_item
+             ~value:
+               (open_encode_target
+                  (Open_project
+                     {
+                       directory = project.canonical;
+                       project_id =
+                         (if project.vcs_git then project.project_id else None);
+                     }))
+             ~title ~category:"Projects"
+             ~footer:(footer ^ if project.vcs_git then " →" else "")
+             ~search_text:
+               (footer ^ " " ^ Option.value project.name ~default:"")
+             ~current:(project.canonical = current_directory)
+             ())
+  in
+  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
+    ~size:Tui_dialog.Large ~title:open_title
+    ~title_placeholder:open_placeholder (session_items @ project_items)
+
+(* worktreeOptions(): canonical first, then current, deduped *)
+let open_worktrees_dialog ?theme ?color_enabled ~home ~project_name ~canonical
+    ~current_directory directories =
+  let directories =
+    canonical :: directories
+    |> List.fold_left
+         (fun acc directory ->
+           if List.mem directory acc then acc else acc @ [ directory ])
+         []
+    |> List.stable_sort (fun a b ->
+           if a = canonical then -1
+           else if b = canonical then 1
+           else if a = current_directory then -1
+           else if b = current_directory then 1
+           else 0)
+  in
+  let items =
+    directories
+    |> List.map (fun directory ->
+           let title =
+             if directory = canonical then
+               Option.value project_name ~default:(basename directory)
+             else basename directory
+           in
+           Tui_dialog.make_item
+             ~value:
+               (open_encode_target
+                  (Open_project { directory; project_id = None }))
+             ~title
+             ~footer:(Worktree.abbreviate_home ~home directory)
+             ~current:(directory = current_directory) ())
+  in
+  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
+    ~size:Tui_dialog.Large
+    ~title:(Option.value project_name ~default:"Project" ^ " / Worktrees")
+    ~title_placeholder:open_worktrees_placeholder items
+
+let open_new_worktree_title project_name =
+  Option.value project_name ~default:"Project" ^ " / New worktree"
+
+(* ---------- DialogWorkspaces rendering ---------- *)
+
+type workspace_load =
+  | Workspaces_loading
+  | Workspaces_failed of string
+  | Workspaces_loaded
+
+let workspaces_empty_lines = function
+  | Workspaces_failed message ->
+      [
+        Worktree.dialog_error_title;
+        message;
+        Worktree.dialog_error_hint;
+      ]
+  | Workspaces_loading -> [ Worktree.dialog_empty_loading ]
+  | Workspaces_loaded -> [ Worktree.dialog_empty_none ]
+
+let workspaces_dialog ?theme ?color_enabled ~roots ~current_directory ~sessions
+    ~project_id ~home ~to_delete ~removing () =
+  let options =
+    Worktree.dialog_options ~roots ~current_directory ~sessions ~project_id
+      ~home ~to_delete ~removing ~delete_shortcut:"ctrl+d"
+  in
+  let items =
+    options
+    |> List.map (fun (option : Worktree.dialog_option) ->
+           let directory, subdirectory =
+             match option.value with
+             | Worktree.Directory { directory; subdirectory } ->
+                 (directory, subdirectory)
+             | Worktree.New _ -> (option.title, false)
+           in
+           Tui_dialog.make_item
+             ~value:
+               (directory ^ if subdirectory then "\nsub" else "\nroot")
+             ~title:(Option.value option.title_view ~default:option.title)
+             ~category:option.category
+             ~current:(Some directory = current_directory)
+             ())
+  in
+  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
+    ~size:Tui_dialog.Xlarge ~flat:true ~title:Worktree.dialog_title
+    ~title_placeholder:"Search worktrees…" items
+
+let workspace_decode value =
+  match String.rindex_opt value '\n' with
+  | Some index ->
+      let directory = String.sub value 0 index in
+      let kind =
+        String.sub value (index + 1) (String.length value - index - 1)
+      in
+      Some
+        (Worktree.Directory { directory; subdirectory = kind = "sub" })
+  | None -> None
+
+(* ---------- DialogHighlights ---------- *)
+
+type highlight = { highlight_title : string; body : string }
+
+let highlights_title version = "What's new in " ^ version
+let highlights_max_height ~terminal_height =
+  max 6 (terminal_height * 60 / 100 - 2)
+
+(* backtick code spans lose the backticks in rendering *)
+let highlight_body_lines ~width body =
+  let stripped =
+    body |> String.split_on_char '`' |> String.concat ""
+  in
+  wrap_words width stripped
+
+let highlights_lines ~width items =
+  items
+  |> List.concat_map (fun item ->
+         item.highlight_title :: highlight_body_lines ~width item.body @ [ "" ])
+  |> (fun lines ->
+       match List.rev lines with "" :: rest -> List.rev rest | _ -> lines)
+
+let highlights_panel ?theme ?color_enabled ~version ~width ~max_height ~offset
+    items =
+  let lines = highlights_lines ~width:(max 1 (width - 8)) items in
+  let _, shown = scroll_window ~max_height ~offset lines in
+  Tui_dialogs.make_panel ?theme ?color_enabled
+    ~title:(highlights_title version)
+    ~footer_actions:[ ("ok", "enter") ] shown
+
+(* ---------- DialogPair ---------- *)
+
+type pair_info = {
+  links : string list;
+  localhost : string option;
+  minutes : int;
+  loopback : bool;
+}
+
+type pair_load =
+  | Pair_loading
+  | Pair_failed of string
+  | Pair_loaded of pair_info
+
+let pair_title = "Pair"
+let pair_loading = "Loading server information…"
+let pair_error_title = "Could not load server information"
+let pair_error_hint = "Close and reopen Pair to try again."
+let pair_loopback_hint =
+  "Run `opencode service set hostname 0.0.0.0` to access the service remotely."
+
+let pair_link ~code url =
+  let base =
+    if String.length url > 0 && url.[String.length url - 1] = '/' then
+      String.sub url 0 (String.length url - 1)
+    else url
+  in
+  base ^ "/auth/connect/" ^ code
+
+let url_hostname url =
+  match String.index_opt url '/' with
+  | None -> url
+  | Some _ -> (
+      let after_scheme =
+        match
+          let rec find i =
+            if i + 2 < String.length url && String.sub url i 3 = "://" then
+              Some (i + 3)
+            else if i + 2 < String.length url then find (i + 1)
+            else None
+          in
+          find 0
+        with
+        | Some index -> String.sub url index (String.length url - index)
+        | None -> url
+      in
+      let hostport =
+        match String.index_opt after_scheme '/' with
+        | Some index -> String.sub after_scheme 0 index
+        | None -> after_scheme
+      in
+      if String.length hostport > 0 && hostport.[0] = '[' then
+        match String.index_opt hostport ']' with
+        | Some index -> String.sub hostport 0 (index + 1)
+        | None -> hostport
+      else
+        match String.index_opt hostport ':' with
+        | Some index -> String.sub hostport 0 index
+        | None -> hostport)
+
+let pair_info_of ~urls ~code ~expires_in =
+  let links = List.map (pair_link ~code) urls in
+  let localhost =
+    match urls with
+    | [] -> None
+    | first :: _ ->
+        let hostname = url_hostname first in
+        let replaced =
+          let rec find i =
+            if i + String.length hostname <= String.length first
+               && String.sub first i (String.length hostname) = hostname
+            then i
+            else find (i + 1)
+          in
+          let index = find 0 in
+          String.sub first 0 index ^ "localhost"
+          ^ String.sub first (index + String.length hostname)
+              (String.length first - index - String.length hostname)
+        in
+        Some (pair_link ~code replaced)
+  in
+  {
+    links;
+    localhost;
+    minutes = int_of_float (Float.round (float_of_int expires_in /. 60.0));
+    loopback =
+      List.exists
+        (fun url ->
+          List.mem (url_hostname url) [ "localhost"; "127.0.0.1"; "[::1]" ])
+        urls;
+  }
+
+let pair_lines ~width = function
+  | Pair_loading -> [ pair_loading ]
+  | Pair_failed message -> [ pair_error_title; message; pair_error_hint ]
+  | Pair_loaded info ->
+      let intro =
+        wrap_words width
+          (Printf.sprintf
+             "Open a link to connect. Links work once and expire in %d minutes."
+             info.minutes)
+      in
+      let device =
+        match info.localhost with
+        | Some url -> [ ""; "This device"; url ]
+        | None -> []
+      in
+      let links = "" :: "Links" :: info.links in
+      let hint =
+        if info.loopback then "" :: wrap_words width pair_loopback_hint else []
+      in
+      let qr =
+        match info.links with
+        | [] -> []
+        | first :: _ ->
+            "" :: String.split_on_char '\n'
+                    (Qr.render_unicode_compact ~border:1 first)
+      in
+      intro @ device @ links @ hint @ qr
+
+let pair_panel ?theme ?color_enabled ~width load =
+  Tui_dialogs.make_panel ?theme ?color_enabled ~title:pair_title
+    ~size:Tui_dialog.Large (pair_lines ~width:(max 1 (width - 8)) load)
+
+(* ---------- DialogUpdate ---------- *)
+
+type update_state =
+  | Update_checking
+  | Update_available
+  | Update_installing of string (* version *)
+  | Update_installed
+  | Update_current
+  | Update_unavailable of string
+  | Update_failed of string
+  | Update_check_failed of string
+
+let update_title = function
+  | Update_installing _ -> "Updating OpenCode"
+  | Update_available | Update_failed _ -> "Update available"
+  | _ -> "Update"
+
+let update_lines = function
+  | Update_checking -> [ "Checking for updates…" ]
+  | Update_available ->
+      [
+        "An update is available. After installing, you'll be prompted to restart OpenCode.";
+      ]
+  | Update_installing version -> [ "Installing OpenCode " ^ version ^ "…" ]
+  | Update_installed ->
+      [
+        "Update successful! Restart closes OpenCode, then run opencode to use the new version.";
+      ]
+  | Update_current -> [ "OpenCode is already up to date." ]
+  | Update_unavailable message -> [ message ]
+  | Update_failed message | Update_check_failed message -> [ message ]
+
+(* buttons(): installing none; Skip always, then Update/Restart *)
+let update_buttons = function
+  | Update_installing _ -> []
+  | Update_available -> [ "Skip"; "Update" ]
+  | Update_installed -> [ "Skip"; "Restart" ]
+  | _ -> [ "Skip" ]
+
+type update_action = Update_skip | Update_install | Update_restart | Update_none
+
+let update_confirm state active =
+  match (state, List.nth_opt (update_buttons state) active) with
+  | _, Some "Skip" -> Update_skip
+  | Update_available, Some "Update" -> Update_install
+  | Update_installed, Some "Restart" -> Update_restart
+  | _ -> Update_none
+
+let update_move state active step =
+  let count = List.length (update_buttons state) in
+  if count = 0 then active else (active + step + count) mod count
+
+let update_panel ?theme ?color_enabled ~active state =
+  let buttons =
+    update_buttons state
+    |> List.mapi (fun i label ->
+           if i = active then "[" ^ label ^ "]" else label)
+  in
+  Tui_dialogs.make_panel ?theme ?color_enabled ~title:(update_title state)
+    (update_lines state
+    @ (if buttons = [] then [] else [ ""; String.concat "  " buttons ]))
+
+(* ---------- DialogExperiments ---------- *)
+
+type experiment = {
+  experiment_id : string;
+  experiment_title : string;
+  experiment_description : string;
+  experiment_default : bool;
+  experiment_flag : string option;
+}
+
+(* dialog-experiments.tsx registry, verbatim order *)
+let experiments =
+  [
+    {
+      experiment_id = "new-designs";
+      experiment_title = "New designs";
+      experiment_description = "Preview the new TUI designs";
+      experiment_default = true;
+      experiment_flag = None;
+    };
+    {
+      experiment_id = "client-mcp";
+      experiment_title = "TUI tools";
+      experiment_description =
+        "Let the agent open terminals in this TUI (requires server support)";
+      experiment_default = false;
+      experiment_flag = None;
+    };
+    {
+      experiment_id = "session-find";
+      experiment_title = "Find in session";
+      experiment_description =
+        "Search the open session's messages with /find or <leader>f";
+      experiment_default = false;
+      experiment_flag = None;
+    };
+    {
+      experiment_id = "compaction_fold";
+      experiment_title = "Fold compactions";
+      experiment_description =
+        "Show a finished compaction as one line that opens its summary";
+      experiment_default = false;
+      experiment_flag = None;
+    };
+    {
+      experiment_id = "terminal-results";
+      experiment_title = "Terminal result badges";
+      experiment_description =
+        "Report unread completions and errors to terminals that support OSC 7501";
+      experiment_default = false;
+      experiment_flag = None;
+    };
+    {
+      experiment_id = "rich_media";
+      experiment_title = "Rich media";
+      experiment_description =
+        "Inline video, a fullscreen media viewer and picture-in-picture";
+      experiment_default = false;
+      experiment_flag = Some "rich_media";
+    };
+  ]
+
+let experiments_title = "Experiments"
+let experiments_empty = "No experiments available"
+
+let experiment_enabled ~config ~flag_enabled experiment =
+  match experiment.experiment_flag with
+  | Some flag -> flag_enabled flag
+  | None -> (
+      match List.assoc_opt experiment.experiment_id config with
+      | Some value -> value
+      | None -> experiment.experiment_default)
+
+let experiment_env_locked_message experiment =
+  "OPENCODE_FLAGS sets " ^ experiment.experiment_title
+  ^ ", so this setting cannot change it"
+
+type experiment_change =
+  | Experiment_toggle of string * bool (* id, next *)
+  | Experiment_env_locked of string (* toast message *)
+  | Experiment_saving
+
+let experiment_change ~config ~flag_enabled ~flag_source_env ~saving experiment =
+  if saving then Experiment_saving
+  else if
+    experiment.experiment_flag <> None
+    && flag_source_env (Option.get experiment.experiment_flag)
+  then Experiment_env_locked (experiment_env_locked_message experiment)
+  else
+    Experiment_toggle
+      ( experiment.experiment_id,
+        not (experiment_enabled ~config ~flag_enabled experiment) )
+
+let experiments_dialog ?theme ?color_enabled ~config ~flag_enabled () =
+  let items =
+    experiments
+    |> List.map (fun experiment ->
+           Tui_dialog.make_item ~value:experiment.experiment_id
+             ~title:experiment.experiment_title
+             ~search_text:experiment.experiment_description
+             ~footer:
+               (if experiment_enabled ~config ~flag_enabled experiment then "on"
+                else "off")
+             ())
+  in
+  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
+    ~title:experiments_title ~title_placeholder:"Search experiments" items
+
+(* ---------- DialogStash ---------- *)
+
+type stash_entry = { stash_id : string; text : string; timestamp_ms : float }
+
+let stash_title = "Stash"
+let stash_delete_shortcut = "ctrl+d"
+
+(* getRelativeTime; >= 7d falls back to Locale.datetime (caller text) *)
+let stash_relative_time ~now_ms ~datetime timestamp_ms =
+  let diff = now_ms -. timestamp_ms in
+  let seconds = int_of_float (diff /. 1000.0) in
+  let minutes = seconds / 60 in
+  let hours = minutes / 60 in
+  let days = hours / 24 in
+  if seconds < 60 then "just now"
+  else if minutes < 60 then string_of_int minutes ^ "m ago"
+  else if hours < 24 then string_of_int hours ^ "h ago"
+  else if days < 7 then string_of_int days ^ "d ago"
+  else datetime timestamp_ms
+
+let stash_preview ?(max_length = 50) text =
+  let first_line =
+    match String.index_opt text '\n' with
+    | Some index -> String.sub text 0 index
+    | None -> text
+  in
+  truncate_locale max_length (String.trim first_line)
+
+let stash_line_count text =
+  List.length (String.split_on_char '\n' text)
+
+(* most recent first; deleting row asks for the second press *)
+let stash_dialog ?theme ?color_enabled ~now_ms ~datetime ~to_delete entries =
+  let items =
+    entries |> List.rev
+    |> List.map (fun entry ->
+           let deleting = to_delete = Some entry.stash_id in
+           let lines = stash_line_count entry.text in
+           Tui_dialog.make_item ~value:entry.stash_id
+             ~title:
+               (if deleting then
+                  "Press " ^ stash_delete_shortcut ^ " again to confirm"
+                else stash_preview entry.text)
+             ~description:
+               (stash_relative_time ~now_ms ~datetime entry.timestamp_ms)
+             ?footer:
+               (if lines > 1 then Some ("~" ^ string_of_int lines ^ " lines")
+                else None)
+             ())
+  in
+  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
+    ~title:stash_title ~title_placeholder:"Search stash" items
+
+type stash_delete_step = Stash_arm of string | Stash_delete_now of string
+
+let stash_delete_step ~to_delete entry_id =
+  if to_delete = Some entry_id then Stash_delete_now entry_id
+  else Stash_arm entry_id
+
+(* ---------- DialogImagePreview ---------- *)
+
+type image_item = { uri : string; mention : string option }
+
+let image_title ~index ~count =
+  Printf.sprintf "Image %d of %d" (index + 1) count
+
+let image_height ~terminal_height = max 3 (terminal_height - 8)
+
+let image_clamp_index ~count initial =
+  max 0 (min (count - 1) initial)
+
+let image_move ~count index direction =
+  if count < 2 then index else (index + direction + count) mod count
+
+let image_footer_label ~failed ~index item =
+  if failed then "No preview"
+  else Option.value item.mention ~default:("Image " ^ string_of_int (index + 1))
+
+let image_panel ?theme ?color_enabled ~failed ~index images =
+  let count = List.length images in
+  let index = image_clamp_index ~count index in
+  let item = List.nth_opt images index in
+  let label =
+    match item with
+    | Some item -> image_footer_label ~failed ~index item
+    | None -> "No preview"
+  in
+  let footer =
+    if count > 1 then [ ("previous", "←"); ("next", "→") ] else []
+  in
+  Tui_dialogs.make_panel ?theme ?color_enabled
+    ~title:(image_title ~index ~count) ~size:Tui_dialog.Xlarge
+    ~footer_actions:footer
+    [ (match item with Some item -> item.uri | None -> ""); label ]
+
+(* ---------- DialogShellOutput ---------- *)
+
+type shell_status =
+  | Shell_running
+  | Shell_timeout
+  | Shell_killed
+  | Shell_exited of int option
+
+let shell_page_bytes = 64 * 1024
+let shell_poll_interval_ms = 1000
+let shell_title = "Shell output"
+let shell_omitted = "Earlier output omitted · showing recent output"
+let shell_loading = "Loading output…"
+let shell_no_output =
+  "No captured output. Output redirected to files is not shown here."
+let shell_missing = "Shell output is no longer available."
+let shell_retrying = "Unable to read shell output. Retrying…"
+let shell_height ~terminal_height =
+  max 3 (terminal_height * 60 / 100 - 6)
+
+let shell_status_label = function
+  | Shell_running -> "Running"
+  | Shell_timeout -> "Timed out"
+  | Shell_killed -> "Killed"
+  | Shell_exited None -> "Exited"
+  | Shell_exited (Some code) -> "Exited · code " ^ string_of_int code
+
+(* stripAnsi + CRLF normalization (text memo) *)
+let shell_text output =
+  let buffer = Buffer.create (String.length output) in
+  let rec go i =
+    if i < String.length output then
+      if output.[i] = '\027' && i + 1 < String.length output && output.[i + 1] = '['
+      then begin
+        let rec skip j =
+          if j >= String.length output then j
+          else
+            let c = output.[j] in
+            if c >= '@' && c <= '~' then j + 1 else skip (j + 1)
+        in
+        go (skip (i + 2))
+      end
+      else if output.[i] = '\r' then begin
+        Buffer.add_char buffer '\n';
+        go (if i + 1 < String.length output && output.[i + 1] = '\n' then i + 2 else i + 1)
+      end
+      else begin
+        Buffer.add_char buffer output.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents buffer
+
+(* tail page: keep last PAGE_BYTES, omitted when head was skipped *)
+let shell_tail output =
+  if String.length output <= shell_page_bytes then (output, false)
+  else
+    ( String.sub output (String.length output - shell_page_bytes)
+        shell_page_bytes,
+      true )
+
+type shell_copy = Shell_copy_command | Shell_copy_output
+
+let shell_copy_action ~copied kind =
+  let name = match kind with Shell_copy_command -> "command" | Shell_copy_output -> "output" in
+  if copied = Some kind then ("✓ copied", "")
+  else ("copy " ^ name, match kind with Shell_copy_command -> "c" | Shell_copy_output -> "o")
+
+let shell_panel ?theme ?color_enabled ~command ~status ~output ~omitted ~error
+    ~copied ~width ~max_height ~offset () =
+  let body =
+    match output with
+    | None -> [ shell_loading ]
+    | Some raw ->
+        let text = shell_text raw in
+        if text = "" then [ shell_no_output ]
+        else
+          text |> String.split_on_char '\n'
+          |> List.concat_map (wrap_words (max 1 (width - 8)))
+  in
+  let _, shown = scroll_window ~max_height ~offset body in
+  let lines =
+    wrap_words (max 1 (width - 8)) command
+    @ (if omitted then [ shell_omitted ] else [])
+    @ shown
+    @ (match error with Some message -> [ message ] | None -> [])
+  in
+  Tui_dialogs.make_panel ?theme ?color_enabled
+    ~title:(shell_title ^ "  " ^ shell_status_label status)
+    ~size:Tui_dialog.Xlarge
+    ~footer_actions:
+      [
+        ("follow", "end");
+        shell_copy_action ~copied Shell_copy_command;
+        shell_copy_action ~copied Shell_copy_output;
+      ]
+    lines
+
+(* ---------- DialogErrorDetails ---------- *)
+
+type error_details = {
+  error_title : string;
+  source : string option;
+  error : string;
+  context : string option;
+  diagnostic_ref : string option;
+}
+
+(* util/error-details.ts *)
+let error_details_text details =
+  [ details.error_title ]
+  @ (match details.context with Some context -> [ context ] | None -> [])
+  @ [ "Error: " ^ details.error ]
+  @ (match details.diagnostic_ref with
+     | Some ref_ -> [ "Reference: " ^ ref_ ]
+     | None -> [])
+  |> String.concat "\n"
+
+let error_details_prompt details =
+  [
+    "Investigate why this OpenCode component failed in the current project.";
+    error_details_text details;
+  ]
+  @ (match details.diagnostic_ref with
+     | Some ref_ ->
+         [
+           "Find the server log entry matching reference " ^ ref_
+           ^ " and inspect its original cause. If the server logs are not accessible from this session, say so and ask for the matching log entry; do not infer the cause from the reference alone.";
+         ]
+     | None -> [])
+  @ [
+      "Inspect the relevant project and global OpenCode configuration, startup or loading behavior, required environment variables or credentials, dependencies, and logs. Identify the root cause and recommend a fix. Do not expose credentials.";
+    ]
+  |> String.concat "\n\n"
+
+let error_max_height = 20
+
+let error_panel ?theme ?color_enabled ~copied ~width ~offset details =
+  let body =
+    details.error |> String.split_on_char '\n'
+    |> List.concat_map (wrap_words (max 1 (width - 8)))
+  in
+  let _, shown = scroll_window ~max_height:error_max_height ~offset body in
+  let lines =
+    (match details.source with Some source -> [ source ] | None -> [])
+    @ shown
+    @ (match details.diagnostic_ref with
+       | Some ref_ -> [ "Reference: " ^ ref_ ]
+       | None -> [])
+  in
+  Tui_dialogs.make_panel ?theme ?color_enabled ~title:details.error_title
+    ~footer_actions:
+      [
+        ("investigate", "i");
+        (if copied then ("✓ copied", "") else ("copy details", "c"));
+      ]
+    lines
+
+(* ---------- Toast (ui/toast.tsx) ---------- *)
+
+type toast_variant = Toast_info | Toast_success | Toast_warning | Toast_error
+
+type toast = {
+  toast_title : string option;
+  message : string;
+  variant : toast_variant;
+  duration_ms : int;
+  action_label : string option;
+}
+
+let toast_make ?title ?(duration_ms = 5000) ?action_label ~variant message =
+  { toast_title = title; message; variant; duration_ms; action_label }
+
+let toast_error message = toast_make ~variant:Toast_error message
+
+type toast_queue = {
+  current : toast option;
+  queue : toast list;
+  paused : bool;
+  remaining_ms : int;
+  started_at_ms : float;
+}
+
+let toast_empty =
+  { current = None; queue = []; paused = false; remaining_ms = 0; started_at_ms = 0.0 }
+
+(* show(): replace current unless paused or a queue already formed *)
+let toast_show ~now_ms state toast =
+  match state.current with
+  | Some _ when state.paused || state.queue <> [] ->
+      { state with queue = state.queue @ [ toast ] }
+  | _ ->
+      {
+        current = Some toast;
+        queue = state.queue;
+        paused = state.paused;
+        remaining_ms = toast.duration_ms;
+        started_at_ms = now_ms;
+      }
+
+let toast_dismiss ~now_ms state =
+  match state.queue with
+  | [] -> { toast_empty with paused = false }
+  | next :: rest ->
+      {
+        current = Some next;
+        queue = rest;
+        paused = state.paused;
+        remaining_ms = next.duration_ms;
+        started_at_ms = now_ms;
+      }
+
+(* activate(): dismiss first, then run the action *)
+let toast_activate ~now_ms state =
+  let action =
+    Option.bind state.current (fun toast -> toast.action_label)
+  in
+  (toast_dismiss ~now_ms state, action)
+
+let toast_pause ~now_ms state =
+  match state.current with
+  | None -> state
+  | Some _ when state.paused -> state
+  | Some _ ->
+      {
+        state with
+        paused = true;
+        remaining_ms =
+          max 0 (state.remaining_ms - int_of_float (now_ms -. state.started_at_ms));
+      }
+
+let toast_resume ~now_ms state =
+  match state.current with
+  | None -> state
+  | Some _ when not state.paused -> state
+  | Some _ -> { state with paused = false; started_at_ms = now_ms }
+
+(* timer expiry check for the caller's loop *)
+let toast_expired ~now_ms state =
+  match state.current with
+  | None -> false
+  | Some _ ->
+      (not state.paused)
+      && now_ms -. state.started_at_ms >= float_of_int state.remaining_ms
+
+let toast_pending state = List.length state.queue
+
+let toast_variant_color theme = function
+  | Toast_info -> theme.Tui_theme.text_feedback_info.base
+  | Toast_success -> theme.Tui_theme.text_feedback_success.base
+  | Toast_warning -> theme.Tui_theme.text_feedback_warning.base
+  | Toast_error -> theme.Tui_theme.text_feedback_error.base
+
+(* ToastSurface: absolute top=1 right=2, maxWidth min(60, width-6),
+   SplitBorder ┃ both sides in the variant color, padding 2/1 on
+   background.raised.high, affordance › label or x, +N more.
+   Returns (row, col, lines) to overlay, or None. *)
+let toast_overlay ?(theme = Tui_theme.default) ?(color_enabled = true) ~width
+    state =
+  match state.current with
+  | None -> None
+  | Some toast ->
+      let max_width = min 60 (width - 6) in
+      if max_width < 8 then None
+      else
+        let inner = max_width - 2 (* borders *) - 4 (* padding *) in
+        let affordance =
+          match toast.action_label with
+          | Some label -> "› " ^ label
+          | None -> "x"
+        in
+        let styled = Tui_theme.style ~enabled:color_enabled in
+        let bg = theme.background_raised_high in
+        let border =
+          styled ~fg:(toast_variant_color theme toast.variant) ~bg "┃"
+        in
+        let row text fg bold =
+          let visible = Tui.truncate inner text in
+          border
+          ^ styled ~bg "  "
+          ^ styled ~fg ~bg ~bold visible
+          ^ styled ~bg
+              (String.make (max 0 (inner - Tui.text_width visible)) ' ')
+          ^ styled ~bg "  " ^ border
+        in
+        let blank = row "" theme.text_base false in
+        let body =
+          match toast.toast_title with
+          | Some title ->
+              let gap =
+                max 1
+                  (inner - Tui.text_width title
+                   - Tui.text_width affordance - 2)
+              in
+              let title_line =
+                Tui.truncate (inner - Tui.text_width affordance - 2) title
+                ^ String.make gap ' ' ^ "  " ^ affordance
+              in
+              row title_line theme.text_base true
+              :: (wrap_words inner toast.message
+                  |> List.map (fun line -> row line theme.text_base false))
+          | None ->
+              let text_width = max 1 (inner - Tui.text_width affordance - 2) in
+              (match wrap_words text_width toast.message with
+               | [] -> [ row affordance theme.text_muted false ]
+               | first :: rest ->
+                   let gap =
+                     max 2
+                       (inner - Tui.text_width first
+                        - Tui.text_width affordance)
+                   in
+                   row (first ^ String.make gap ' ' ^ affordance)
+                     theme.text_base false
+                   :: List.map (fun line -> row line theme.text_base false) rest)
+        in
+        let pending =
+          let count = toast_pending state in
+          if count > 0 then
+            [ row ("+" ^ string_of_int count ^ " more") theme.text_muted false ]
+          else []
+        in
+        let lines = blank :: body @ pending @ [ blank ] in
+        let box_width = max_width in
+        Some (1, max 0 (width - 2 - box_width), lines)
+
+(* overlay toast lines onto rendered screen lines (z 2600: above
+   content, below dialogs — caller skips it while a dialog is open) *)
+let overlay_toast ?theme ?color_enabled ~width state lines =
+  match toast_overlay ?theme ?color_enabled ~width state with
+  | None -> lines
+  | Some (row, col, toast_lines) ->
+      lines
+      |> List.mapi (fun i line ->
+             let index = i - row in
+             if index < 0 || index >= List.length toast_lines then line
+             else
+               let toast_line = List.nth toast_lines index in
+               (* plain-text splice; ANSI in the base line is dropped
+                  only inside the toast box span *)
+               let plain = Tui.truncate col line in
+               let plain =
+                 plain ^ String.make (max 0 (col - Tui.text_width plain)) ' '
+               in
+               plain ^ toast_line)
+
+(* ---------- caller-fed screen data (one snapshot record) ---------- *)
+
+type shell_view = {
+  shell_command : string;
+  shell_status : shell_status;
+  shell_output : string option;
+  shell_omitted : bool;
+  shell_error : string option;
+}
+
+type data = {
+  home : string;
+  open_sessions : open_session list;
+  open_projects : open_project list;
+  open_matched_id : string option;
+  workspace_roots : Worktree.directory_entry list;
+  workspace_sessions : Worktree.session_binding list;
+  workspace_project_id : string;
+  workspace_current_directory : string option;
+  workspace_load : workspace_load;
+  highlights_version : string;
+  highlights_items : highlight list;
+  pair_load : pair_load;
+  update_state : update_state;
+  experiments_config : (string * bool) list;
+  experiments_flag_enabled : string -> bool;
+  experiments_flag_source_env : string -> bool;
+  stash_entries : stash_entry list;
+  images : image_item list;
+  shell_view : shell_view option;
+  error_details : error_details option;
+}
+
+let default_data =
+  {
+    home = "";
+    open_sessions = [];
+    open_projects = [];
+    open_matched_id = None;
+    workspace_roots = [];
+    workspace_sessions = [];
+    workspace_project_id = "";
+    workspace_current_directory = None;
+    workspace_load = Workspaces_loaded;
+    highlights_version = "";
+    highlights_items = [];
+    pair_load = Pair_loading;
+    update_state = Update_checking;
+    experiments_config = [];
+    experiments_flag_enabled = (fun _ -> false);
+    experiments_flag_source_env = (fun _ -> false);
+    stash_entries = [];
+    images = [];
+    shell_view = None;
+    error_details = None;
+  }

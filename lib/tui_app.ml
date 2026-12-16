@@ -25,8 +25,12 @@
 type dialog_kind =
   | Palette | Models | Agents | Sessions | Themes | Connect
   | Variants | Mcps | Skills | Settings
+  | Open | Workspaces | Experiments | Stash
 
-type panel_kind = Help | Status | Debug | Usage | Rename | Mcp_detail
+type panel_kind =
+  | Help | Status | Debug | Usage | Rename | Mcp_detail
+  | Highlights | Pair | Update | Image_preview | Shell_output
+  | Error_details
 
 type state = {
   live : Tui_live.state;
@@ -59,6 +63,18 @@ type state = {
   mcp_loading : string list;
   rename_text : string;
   toast : string option;
+  screens : Tui_screens.data;
+  toast_queue : Tui_screens.toast_queue;
+  screen_scroll : int;
+  update_active : int;
+  image_index : int;
+  image_failed : bool;
+  shell_copied : Tui_screens.shell_copy option;
+  error_copied : bool;
+  stash_to_delete : string option;
+  workspace_to_delete : string option;
+  workspace_removing : string option;
+  experiments_saving : bool;
 }
 
 type action =
@@ -86,6 +102,21 @@ type action =
   | Mcp_sign_in of string
   | Debug_copy of string
   | Rename_submit of string * string (* session id, title *)
+  | Open_selected of Tui_screens.open_target
+  | Workspace_selected of Worktree.selection
+  | Workspace_new
+  | Workspace_delete of string
+  | Workspace_refresh
+  | Workspace_move of string
+  | Experiment_changed of string * bool
+  | Stash_selected of string
+  | Stash_delete of string
+  | Update_action of Tui_screens.update_action
+  | Shell_copy of Tui_screens.shell_copy * string
+  | Error_copy of string
+  | Error_investigate of string
+  | Error_back
+  | Toast_action of string
 
 let tui state = state.live.app.tui
 let width state = state.live.app.width
@@ -196,7 +227,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(sessions = []) ?(integrations = []) ?(variants = []) ?variant_current
     ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
     ?(settings_stored = fun _ -> None) ?(usage_lines = [])
-    ?(debug_entries = [])
+    ?(debug_entries = []) ?(screens = Tui_screens.default_data)
     ?(themes = Tui_themes.empty_registry)
     ?(theme_name = "opencode") ?(theme_mode = Tui_theme.Dark) tui =
   let session_id = Session.id tui.Tui.session in
@@ -262,6 +293,18 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       mcp_loading = [];
       rename_text = "";
       toast = None;
+      screens;
+      toast_queue = Tui_screens.toast_empty;
+      screen_scroll = 0;
+      update_active = 0;
+      image_index = 0;
+      image_failed = false;
+      shell_copied = None;
+      error_copied = false;
+      stash_to_delete = None;
+      workspace_to_delete = None;
+      workspace_removing = None;
+      experiments_saving = false;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -285,7 +328,28 @@ let set_mcp_servers state mcp_servers = { state with mcp_servers }
 let set_skills state skills = { state with skills }
 let set_settings_stored state settings_stored = { state with settings_stored }
 let set_usage_lines state usage_lines = { state with usage_lines }
-let set_toast state toast = { state with toast }
+let set_screens state screens = { state with screens }
+let show_toast ?now state toast =
+  let now = Option.value now ~default:(Unix.gettimeofday () *. 1000.0) in
+  {
+    state with
+    toast_queue = Tui_screens.toast_show ~now_ms:now state.toast_queue toast;
+    toast = Some toast.Tui_screens.message;
+  }
+
+let set_toast state toast =
+  match toast with
+  | None ->
+      {
+        state with
+        toast = None;
+        toast_queue =
+          Tui_screens.toast_dismiss
+            ~now_ms:(Unix.gettimeofday () *. 1000.0) state.toast_queue;
+      }
+  | Some message ->
+      show_toast state
+        (Tui_screens.toast_make ~variant:Tui_screens.Toast_info message)
 let mcp_settled state name =
   { state with mcp_loading = Tui_effects.mcp_settle state.mcp_loading name }
 let set_debug_entries state debug_entries = { state with debug_entries }
@@ -369,6 +433,30 @@ let open_dialog state kind =
     | Settings ->
         Tui_dialogs.config_dialog ~theme ~color_enabled
           ~stored:state.settings_stored ()
+    | Open ->
+        Tui_screens.open_dialog ~theme ~color_enabled
+          ~now_ms:(Unix.gettimeofday () *. 1000.0) ~home:state.screens.home
+          ~current_directory:tui.Tui.directory
+          ~current_session_id:(Some (Session.id tui.Tui.session))
+          ~filter:"" ~matched_id:state.screens.open_matched_id
+          state.screens.open_sessions state.screens.open_projects
+    | Workspaces ->
+        Tui_screens.workspaces_dialog ~theme ~color_enabled
+          ~roots:state.screens.workspace_roots
+          ~current_directory:state.screens.workspace_current_directory
+          ~sessions:state.screens.workspace_sessions
+          ~project_id:state.screens.workspace_project_id
+          ~home:state.screens.home ~to_delete:state.workspace_to_delete
+          ~removing:state.workspace_removing ()
+    | Experiments ->
+        Tui_screens.experiments_dialog ~theme ~color_enabled
+          ~config:state.screens.experiments_config
+          ~flag_enabled:state.screens.experiments_flag_enabled ()
+    | Stash ->
+        Tui_screens.stash_dialog ~theme ~color_enabled
+          ~now_ms:(Unix.gettimeofday () *. 1000.0)
+          ~datetime:(fun _ -> "") ~to_delete:state.stash_to_delete
+          state.screens.stash_entries
     | Themes ->
         let options =
           Tui_themes.theme_list state.themes
@@ -402,6 +490,47 @@ let open_panel state kind =
           [ state.rename_text ]
     | Mcp_detail ->
         Tui_dialogs.make_panel ~theme ~color_enabled ~title:"MCP server" []
+    | Highlights ->
+        Tui_screens.highlights_panel ~theme ~color_enabled
+          ~version:state.screens.highlights_version ~width:(width state)
+          ~max_height:
+            (Tui_screens.highlights_max_height
+               ~terminal_height:(height state))
+          ~offset:state.screen_scroll state.screens.highlights_items
+    | Pair ->
+        Tui_screens.pair_panel ~theme ~color_enabled ~width:(width state)
+          state.screens.pair_load
+    | Update ->
+        Tui_screens.update_panel ~theme ~color_enabled
+          ~active:state.update_active state.screens.update_state
+    | Image_preview ->
+        Tui_screens.image_panel ~theme ~color_enabled
+          ~failed:state.image_failed ~index:state.image_index
+          state.screens.images
+    | Shell_output -> (
+        match state.screens.shell_view with
+        | Some view ->
+            Tui_screens.shell_panel ~theme ~color_enabled
+              ~command:view.Tui_screens.shell_command
+              ~status:view.Tui_screens.shell_status
+              ~output:view.Tui_screens.shell_output
+              ~omitted:view.Tui_screens.shell_omitted
+              ~error:view.Tui_screens.shell_error ~copied:state.shell_copied
+              ~width:(width state)
+              ~max_height:
+                (Tui_screens.shell_height ~terminal_height:(height state))
+              ~offset:state.screen_scroll ()
+        | None ->
+            Tui_dialogs.make_panel ~theme ~color_enabled
+              ~title:Tui_screens.shell_title [ Tui_screens.shell_loading ])
+    | Error_details -> (
+        match state.screens.error_details with
+        | Some details ->
+            Tui_screens.error_panel ~theme ~color_enabled
+              ~copied:state.error_copied ~width:(width state)
+              ~offset:state.screen_scroll details
+        | None ->
+            Tui_dialogs.make_panel ~theme ~color_enabled ~title:"Error" [])
   in
   { state with panel = Some (kind, panel); dialog = None }
 
@@ -442,6 +571,19 @@ let rec dispatch_command state command =
   | "mcp.list" -> (open_dialog state Mcps, Continue)
   | "prompt.skills" -> (open_dialog state Skills, Continue)
   | "opencode.settings" -> (open_dialog state Settings, Continue)
+  | "open.menu" -> (open_dialog state Open, Continue)
+  | "session.move" -> (open_dialog state Workspaces, Continue)
+  | "opencode.highlights" ->
+      (open_panel { state with screen_scroll = 0 } Highlights, Continue)
+  | "opencode.update" ->
+      let active =
+        max 0
+          (List.length
+             (Tui_screens.update_buttons state.screens.update_state)
+           - 1)
+      in
+      (open_panel { state with update_active = active } Update, Continue)
+  | "server.pair" -> (open_panel state Pair, Continue)
   | "help.show" -> (open_panel state Help, Continue)
   | "opencode.status" -> (open_panel state Status, Continue)
   | "opencode.debug" -> (open_panel state Debug, Continue)
@@ -583,6 +725,54 @@ let select_dialog state kind value =
       | Tui_dialogs.Mcp_nothing ->
           (open_dialog state Mcps, Continue))
   | Skills -> (state, Skill_selected value)
+  | Open -> (
+      match Tui_screens.open_decode_target value with
+      | Some target -> (state, Open_selected target)
+      | None -> (state, Continue))
+  | Workspaces -> (
+      match Tui_screens.workspace_decode value with
+      | Some selection -> (state, Workspace_selected selection)
+      | None -> (state, Continue))
+  | Experiments -> (
+      (* Enter/left/right all toggle (dialog-experiments change) *)
+      match
+        List.find_opt
+          (fun experiment ->
+            experiment.Tui_screens.experiment_id = value)
+          Tui_screens.experiments
+      with
+      | None -> (state, Continue)
+      | Some experiment -> (
+          match
+            Tui_screens.experiment_change
+              ~config:state.screens.experiments_config
+              ~flag_enabled:state.screens.experiments_flag_enabled
+              ~flag_source_env:state.screens.experiments_flag_source_env
+              ~saving:state.experiments_saving experiment
+          with
+          | Tui_screens.Experiment_toggle (id, next) ->
+              let config =
+                (id, next)
+                :: List.remove_assoc id state.screens.experiments_config
+              in
+              let state =
+                {
+                  state with
+                  screens =
+                    { state.screens with experiments_config = config };
+                }
+              in
+              (open_dialog state Experiments, Experiment_changed (id, next))
+          | Tui_screens.Experiment_env_locked message ->
+              ( open_dialog
+                  (show_toast state
+                     (Tui_screens.toast_make
+                        ~variant:Tui_screens.Toast_warning message))
+                  Experiments,
+                Continue )
+          | Tui_screens.Experiment_saving ->
+              (open_dialog state Experiments, Continue)))
+  | Stash -> (state, Stash_selected value)
   | Settings -> (
       (* Enter = change(1), or open the picker for theme.name;
          dialog stays open with selection preserved. state here
@@ -885,11 +1075,11 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
                 | `Close -> (close_dialog state, Continue)
                 | `Copy _ ->
                     let state =
-                      {
-                        state with
-                        debug_copied = true;
-                        toast = Some Tui_dialogs.debug_copied_toast;
-                      }
+                      show_toast
+                        { state with debug_copied = true }
+                        (Tui_screens.toast_make
+                           ~variant:Tui_screens.Toast_info
+                           Tui_dialogs.debug_copied_toast)
                     in
                     ( open_panel state Debug,
                       Debug_copy
@@ -918,11 +1108,187 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
                         Rename,
                       Continue )
                 | _ -> (state, Continue))
-            | Status | Usage | Mcp_detail -> (
+            | Status | Usage | Mcp_detail | Pair -> (
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
                     (close_dialog state, Continue)
-                | _ -> (state, Continue)))
+                | _ -> (state, Continue))
+            | Highlights -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
+                    (close_dialog state, Continue)
+                | _ ->
+                    let total =
+                      List.length
+                        (Tui_screens.highlights_lines
+                           ~width:(max 1 (width state - 8))
+                           state.screens.highlights_items)
+                    in
+                    let max_height =
+                      Tui_screens.highlights_max_height
+                        ~terminal_height:(height state)
+                    in
+                    (match
+                       Tui_screens.scroll_step ~page:max_height
+                         ~vim_keys:true state.screen_scroll total max_height
+                         key
+                     with
+                     | Some offset ->
+                         ( open_panel
+                             { state with screen_scroll = offset } Highlights,
+                           Continue )
+                     | None -> (state, Continue)))
+            | Update -> (
+                let update_state = state.screens.update_state in
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Enter -> (
+                    match
+                      Tui_screens.update_confirm update_state
+                        state.update_active
+                    with
+                    | Tui_screens.Update_none -> (state, Continue)
+                    | Tui_screens.Update_skip as action ->
+                        (close_dialog state, Update_action action)
+                    | action -> (state, Update_action action))
+                | Tui_dialog.Left ->
+                    ( open_panel
+                        {
+                          state with
+                          update_active =
+                            Tui_screens.update_move update_state
+                              state.update_active (-1);
+                        }
+                        Update,
+                      Continue )
+                | Tui_dialog.Right ->
+                    ( open_panel
+                        {
+                          state with
+                          update_active =
+                            Tui_screens.update_move update_state
+                              state.update_active 1;
+                        }
+                        Update,
+                      Continue )
+                | _ -> (state, Continue))
+            | Image_preview -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Left ->
+                    ( open_panel
+                        {
+                          state with
+                          image_index =
+                            Tui_screens.image_move
+                              ~count:(List.length state.screens.images)
+                              state.image_index (-1);
+                        }
+                        Image_preview,
+                      Continue )
+                | Tui_dialog.Right ->
+                    ( open_panel
+                        {
+                          state with
+                          image_index =
+                            Tui_screens.image_move
+                              ~count:(List.length state.screens.images)
+                              state.image_index 1;
+                        }
+                        Image_preview,
+                      Continue )
+                | _ -> (state, Continue))
+            | Shell_output -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Char "c" | Tui_dialog.Char "o" -> (
+                    match state.screens.shell_view with
+                    | None -> (state, Continue)
+                    | Some view ->
+                        let kind, value =
+                          if key = Tui_dialog.Char "c" then
+                            ( Tui_screens.Shell_copy_command,
+                              view.Tui_screens.shell_command )
+                          else
+                            ( Tui_screens.Shell_copy_output,
+                              Tui_screens.shell_text
+                                (Option.value view.Tui_screens.shell_output
+                                   ~default:"") )
+                        in
+                        if value = "" then (state, Continue)
+                        else
+                          ( open_panel
+                              { state with shell_copied = Some kind }
+                              Shell_output,
+                            Shell_copy (kind, value) ))
+                | _ ->
+                    let total =
+                      match state.screens.shell_view with
+                      | Some view ->
+                          List.length
+                            (String.split_on_char '\n'
+                               (Tui_screens.shell_text
+                                  (Option.value view.Tui_screens.shell_output
+                                     ~default:"")))
+                      | None -> 0
+                    in
+                    let max_height =
+                      Tui_screens.shell_height
+                        ~terminal_height:(height state)
+                    in
+                    (match
+                       Tui_screens.scroll_step ~page:max_height
+                         ~vim_keys:false state.screen_scroll total max_height
+                         key
+                     with
+                     | Some offset ->
+                         ( open_panel
+                             { state with screen_scroll = offset }
+                             Shell_output,
+                           Continue )
+                     | None -> (state, Continue)))
+            | Error_details -> (
+                match key with
+                | Tui_dialog.Escape ->
+                    (close_dialog state, Error_back)
+                | Tui_dialog.Ctrl_c -> (close_dialog state, Continue)
+                | Tui_dialog.Char "c" -> (
+                    match state.screens.error_details with
+                    | None -> (state, Continue)
+                    | Some details ->
+                        ( open_panel
+                             { state with error_copied = true } Error_details,
+                          Error_copy
+                            (Tui_screens.error_details_text details) ))
+                | Tui_dialog.Char "i" -> (
+                    match state.screens.error_details with
+                    | None -> (state, Continue)
+                    | Some details ->
+                        ( close_dialog state,
+                          Error_investigate
+                            (Tui_screens.error_details_prompt details) ))
+                | _ ->
+                    let total =
+                      match state.screens.error_details with
+                      | Some details ->
+                          List.length
+                            (String.split_on_char '\n' details.error)
+                      | None -> 0
+                    in
+                    (match
+                       Tui_screens.scroll_step ~page:20 ~vim_keys:false
+                         state.screen_scroll total
+                         Tui_screens.error_max_height key
+                     with
+                     | Some offset ->
+                         ( open_panel
+                             { state with screen_scroll = offset }
+                             Error_details,
+                           Continue )
+                     | None -> (state, Continue))))
         | None -> (
         match state.dialog with
         | Some (Settings, dialog)
@@ -953,6 +1319,85 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
                         }
                       in
                       (open_dialog state Mcps, Mcp_toggle name)))
+        | Some (Stash, dialog) when Tui_notty.is_ctrl 'd' event -> (
+            match Tui_dialog.selected_option dialog with
+            | None -> (state, Continue)
+            | Some item -> (
+                match
+                  Tui_screens.stash_delete_step
+                    ~to_delete:state.stash_to_delete item.Tui_dialog.value
+                with
+                | Tui_screens.Stash_arm id ->
+                    ( open_dialog { state with stash_to_delete = Some id }
+                        Stash,
+                      Continue )
+                | Tui_screens.Stash_delete_now id ->
+                    let entries =
+                      List.filter
+                        (fun entry -> entry.Tui_screens.stash_id <> id)
+                        state.screens.stash_entries
+                    in
+                    ( open_dialog
+                        {
+                          state with
+                          stash_to_delete = None;
+                          screens =
+                            { state.screens with stash_entries = entries };
+                        }
+                        Stash,
+                      Stash_delete id )))
+        | Some (Workspaces, dialog) when Tui_notty.is_ctrl 'd' event -> (
+            match Tui_dialog.selected_option dialog with
+            | None -> (state, Continue)
+            | Some item -> (
+                match Tui_screens.workspace_decode item.Tui_dialog.value with
+                | None -> (state, Continue)
+                | Some selection -> (
+                    match
+                      Worktree.dialog_remove_step
+                        ~roots:state.screens.workspace_roots
+                        ~to_delete:state.workspace_to_delete
+                        ~removing:state.workspace_removing selection
+                    with
+                    | Worktree.Arm_confirmation directory ->
+                        ( open_dialog
+                            {
+                              state with
+                              workspace_to_delete = Some directory;
+                            }
+                            Workspaces,
+                          Continue )
+                    | Worktree.Remove_now { directory; force = _ } ->
+                        ( open_dialog
+                            {
+                              state with
+                              workspace_to_delete = None;
+                              workspace_removing = Some directory;
+                            }
+                            Workspaces,
+                          Workspace_delete directory )
+                    | Worktree.Ignore -> (state, Continue))))
+        | Some (Workspaces, _) when Tui_notty.is_ctrl 'a' event ->
+            (state, Workspace_new)
+        | Some (Workspaces, _) when Tui_notty.is_ctrl 'r' event ->
+            (state, Workspace_refresh)
+        | Some (Workspaces, dialog)
+          when event = `Key (`ASCII 'm', [ `Ctrl ]) -> (
+            match Tui_dialog.selected_option dialog with
+            | Some item -> (
+                match Tui_screens.workspace_decode item.Tui_dialog.value with
+                | Some
+                    (Worktree.Directory { directory; subdirectory = _ }) ->
+                    (close_dialog state, Workspace_move directory)
+                | _ -> (state, Continue))
+            | None -> (state, Continue))
+        | Some (Experiments, dialog)
+          when Tui_notty.dialog_key_of_event event = Tui_dialog.Left
+               || Tui_notty.dialog_key_of_event event = Tui_dialog.Right
+          -> (
+            match Tui_dialog.selected_option dialog with
+            | Some item -> select_dialog state Experiments item.Tui_dialog.value
+            | None -> (state, Continue))
         | Some (kind, dialog) -> (
             let dialog, action =
               Tui_dialog.step dialog (Tui_notty.dialog_key_of_event event)
@@ -1207,9 +1652,14 @@ let render_lines ?color ~width ~height state =
           Tui_sidebar.render_sidebar ?color ~width:layout.sidebar_width
             ~height state.sidebar
       in
-      List.init height (fun i ->
-          List.nth tabs_lines i ^ List.nth content i
-          ^ List.nth sidebar_lines i))
+      let lines =
+        List.init height (fun i ->
+            List.nth tabs_lines i ^ List.nth content i
+            ^ List.nth sidebar_lines i)
+      in
+      Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
+        ~color_enabled:(tui state).Tui.color_enabled ~width
+        state.toast_queue lines)
 
 let image_of_state state =
   Tui_notty.image_of_lines
