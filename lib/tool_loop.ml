@@ -119,13 +119,16 @@ type context = {
   ask : Permission.request -> Permission.reply * string option;
   last_step : bool;
   ends_turn_tool : string option;
+  (* Formatter service for this location; [None] is the original's
+     unconfigured registry (no formatters run). *)
+  formatter : Formatter.t option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?(saved = ref []) ?unattended
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
-    ?(last_step = false) ?ends_turn_tool () =
+    ?(last_step = false) ?ends_turn_tool ?formatter () =
   {
     cwd;
     session_id;
@@ -136,7 +139,13 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ask;
     last_step;
     ends_turn_tool;
+    formatter;
   }
+
+let format_file context path =
+  match context.formatter with
+  | Some formatter -> Formatter.file formatter path
+  | None -> false
 
 (* ---------- calls and settlement ---------- *)
 
@@ -699,7 +708,7 @@ let execute_edit context call input =
            in
            match
              Tool_edit.Edit.execute ~cwd:context.cwd ~authorize ~allows_read
-               tool_input
+               ~format_file:(format_file context) tool_input
            with
            | Error message -> failed call "tool.execution" message
            | Ok result ->
@@ -732,7 +741,10 @@ let execute_write context call input =
              authorize context call ~action:request.action
                ~resources:request.resources ~save:(Some request.save)
            in
-           match Tool_edit.Write.execute ~cwd:context.cwd ~authorize tool_input with
+           match
+             Tool_edit.Write.execute ~cwd:context.cwd ~authorize
+               ~format_file:(format_file context) tool_input
+           with
            | Error message -> failed call "tool.execution" message
            | Ok result ->
                settle call
@@ -763,7 +775,10 @@ let execute_patch context call input =
              authorize context call ~action:request.action
                ~resources:request.resources ~save:(Some request.save)
            in
-           match Tool_patch.execute ~cwd:context.cwd ~authorize tool_input with
+           match
+             Tool_patch.execute ~cwd:context.cwd ~authorize
+               ~format_file:(format_file context) tool_input
+           with
            | Error message -> failed call "tool.execution" message
            | Ok result ->
                settle call

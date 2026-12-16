@@ -53,6 +53,18 @@ type provider = {
   compatibility : Json.t option;
 }
 
+(* schema/config/formatter.ts *)
+type formatter_entry = {
+  disabled : bool option;
+  command : string list option;
+  environment : (string * string) list option;
+  extensions : string list option;
+}
+
+type formatter_config =
+  | Formatter_bool of bool
+  | Formatter_entries of (string * formatter_entry) list
+
 type t = {
   schema : string option;
   shell : string option;
@@ -74,8 +86,9 @@ type t = {
   plugins : Json.t list option;
   providers : (string * provider) list option;
   identities : (string * Json.t) list option;
+  formatter : formatter_config option;
   (* Known top-level fields whose nested schema is owned by later
-     sections (watcher, formatter, lsp, media, tool_output, mcp,
+     sections (watcher, lsp, media, tool_output, mcp,
      compaction, references, websearch, worktree, warming,
      experimental) are preserved verbatim. *)
   extra : (string * Json.t) list;
@@ -103,6 +116,7 @@ let empty =
     plugins = None;
     providers = None;
     identities = None;
+    formatter = None;
     extra = [];
   }
 
@@ -291,6 +305,56 @@ let decode_provider path = function
       if List.length !diagnostics > before then None else Some provider
   | _ -> invalid path
 
+let decode_formatter_entry path = function
+  | Json.Object _ as value ->
+      let before = List.length !diagnostics in
+      let field name decode =
+        match Json.find name value with
+        | None -> None
+        | Some raw -> decode (path @ [ name ]) raw
+      in
+      let entry =
+        {
+          disabled = field "disabled" decode_bool;
+          command = field "command" decode_string_list;
+          environment =
+            (match Json.find "environment" value with
+             | None -> None
+             | Some (Json.Object fields)
+               when List.for_all
+                      (function _, Json.String _ -> true | _ -> false)
+                      fields ->
+                 Some
+                   (List.filter_map
+                      (fun (key, raw) ->
+                        match raw with
+                        | Json.String item -> Some (key, item)
+                        | _ -> None)
+                      fields)
+             | Some _ -> invalid (path @ [ "environment" ]));
+          extensions = field "extensions" decode_string_list;
+        }
+      in
+      if List.length !diagnostics > before then None else Some entry
+  | _ -> invalid path
+
+let decode_formatter path = function
+  | Json.Bool value -> Some (Formatter_bool value)
+  | Json.Object fields ->
+      let entries =
+        List.filter_map
+          (fun (name, raw) ->
+            match decode_formatter_entry (path @ [ name ]) raw with
+            | Some entry -> Some (name, entry)
+            | None -> None)
+          fields
+      in
+      (* normalizeSelection: an all-invalid non-empty map is omitted;
+         an explicit empty map is kept. *)
+      if fields <> [] && entries = [] then None
+      else Some (Formatter_entries entries)
+  | _ -> invalid path
+
 let decode_map path decode = function
   | Json.Object fields ->
       Some
@@ -361,6 +425,7 @@ let decode value =
                  Some entries
              | Some _ -> invalid [ "identities" ]
              | None -> None);
+          formatter = field "formatter" decode_formatter;
           extra =
             List.filter (fun (name, _) -> List.mem name extra_fields) fields;
         }
@@ -516,6 +581,59 @@ let merge_provider (older : provider) (newer : provider) =
     compatibility = prefer newer.compatibility older.compatibility;
   }
 
+let merge_formatter_entry (older : formatter_entry)
+    (newer : formatter_entry) =
+  {
+    disabled = prefer newer.disabled older.disabled;
+    command = prefer newer.command older.command;
+    environment =
+      (match (older.environment, newer.environment) with
+       | None, value | value, None -> value
+       | Some older, Some newer ->
+           Some
+             (List.fold_left
+                (fun acc (key, value) ->
+                  if List.mem_assoc key acc then
+                    List.map
+                      (fun (name, item) ->
+                        if name = key then (name, value) else (name, item))
+                      acc
+                  else acc @ [ (key, value) ])
+                older newer));
+    extensions = prefer newer.extensions older.extensions;
+  }
+
+(* config/plugin/formatter.ts resolve: documents apply lowest to
+   highest; a boolean resets everything before it, an object merges
+   each named formatter's supplied fields over earlier objects. *)
+let resolve_formatter entries =
+  List.fold_left
+    (fun result entry ->
+      match entry.formatter with
+      | None -> result
+      | Some (Formatter_bool _ as value) -> Some value
+      | Some (Formatter_entries configured) ->
+          let base =
+            match result with
+            | Some (Formatter_entries entries) -> entries
+            | _ -> []
+          in
+          Some
+            (Formatter_entries
+               (List.fold_left
+                  (fun acc (name, item) ->
+                    match List.assoc_opt name acc with
+                    | Some existing ->
+                        List.map
+                          (fun (key, value) ->
+                            if key = name then
+                              (key, merge_formatter_entry existing item)
+                            else (key, value))
+                          acc
+                    | None -> acc @ [ (name, item) ])
+                  base configured)))
+    None entries
+
 let merge entries =
   let instructions =
     match concat (fun c -> c.instructions) entries with
@@ -551,6 +669,7 @@ let merge entries =
     (* Identity.configured: later document replaces same ID. *)
     identities =
       overlay_map (fun _ newer -> newer) entries (fun c -> c.identities);
+    formatter = resolve_formatter entries;
     extra =
       List.fold_left
         (fun acc entry ->

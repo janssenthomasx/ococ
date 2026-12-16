@@ -72,8 +72,8 @@
 - 未接 session/run 工具调用链与 Permission 服务；authorize 为回调
   接口，拒绝文案 `Permission denied: <action>` 与原版
   BlockedError 一致，但 required/feedback 等未建模。
-- formatter 未实现：原版写入后跑 formatter 并以格式化后文本算
-  diff，本小节 diff 以写入文本为准。
+- formatter 已实现（见 docs/FORMATTER.md）：写入后跑 formatter，
+  edit/write/patch diff 以格式化后文本为准；cli 喂入接线未做。
 - patch 工具只有身份与输入形状，未实现 Patch.parse/derive 的
   add/delete/update/move 应用与多文件 permission 汇总。
 - external_directory 的 save 未做项目根上溯（原版 save 为项目根

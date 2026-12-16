@@ -417,6 +417,18 @@ let commit_text target content =
   write_whole target.absolute (join_bom next_text bom);
   (existed, bom)
 
+(* FileWrite.commit: write, run the formatter, then sync the BOM
+   back to the written file's BOM (FileMutation.syncTextBom).
+   Returns (existed, formatted text when a formatter succeeded). *)
+let commit_formatted target content format_file =
+  let existed, bom = commit_text target content in
+  if not (format_file target.absolute) then (existed, None)
+  else
+    let current_bom, text = split_bom (read_whole target.absolute) in
+    if current_bom <> bom then
+      write_whole target.absolute (join_bom text bom);
+    (existed, Some text)
+
 (* ---------- edit matching (edit.ts) ---------- *)
 
 type match_ = { start : int; end_ : int }
@@ -869,7 +881,8 @@ module Edit = struct
      directory, then edit with the diff preview) and returns whether it
      is allowed, mirroring FileWrite.target/authorize. [allows_read]
      gates the miss hint, which discloses file contents. *)
-  let execute ~cwd ~authorize ?(allows_read = false) (input : input) =
+  let execute ~cwd ~authorize ?(allows_read = false)
+      ?(format_file = fun _ -> false) (input : input) =
     if input.old_string = input.new_string then
       Error "No changes to apply: oldString and newString are identical."
     else if input.old_string = "" then
@@ -972,16 +985,28 @@ module Edit = struct
                        input.path)
               else
                 match
-                  (try Ok (commit_text target replaced)
+                  (try
+                     let _existed, formatted =
+                       commit_formatted target replaced format_file
+                     in
+                     (* edit.ts rereads disk bytes when no formatter
+                        succeeded: a formatter may have modified the
+                        file and still returned false. *)
+                     let final =
+                       match formatted with
+                       | Some text -> text
+                       | None -> snd (split_bom (read_whole target.absolute))
+                     in
+                     Ok final
                    with Unix.Unix_error _ | Sys_error _ ->
                      Error ("Unable to edit " ^ input.path))
                 with
                 | Error message -> Error message
-                | Ok _ ->
+                | Ok final ->
                     let diff =
                       match preview with
-                      | Some diff -> diff
-                      | None -> file_diff target.resource source replaced
+                      | Some diff when final = replaced -> diff
+                      | _ -> file_diff target.resource source final
                     in
                     Ok
                       {
@@ -1021,7 +1046,8 @@ module Write = struct
   let permission_requests ~cwd (input : input) =
     permission_requests ~cwd input.path None
 
-  let execute ~cwd ~authorize (input : input) =
+  let execute ~cwd ~authorize ?(format_file = fun _ -> false)
+      (input : input) =
     let target = resolve_target ~cwd input.path in
     let external_ok =
       match external_request target with
@@ -1058,12 +1084,25 @@ module Write = struct
             if not (authorize request) then denied request
             else
               match
-                (try Ok (commit_text target input.content)
+                (try Ok (commit_formatted target input.content format_file)
                  with Unix.Unix_error _ | Sys_error _ ->
                    Error ("Unable to write " ^ input.path))
               with
               | Error message -> Error message
-              | Ok (existed, _bom) ->
+              | Ok (existed, formatted) ->
+                  let diff =
+                    match formatted with
+                    | Some text when text <> next_text ->
+                        file_diff
+                          ~status:
+                            (match current with
+                             | Some _ -> Modified
+                             | None -> Added)
+                          target.resource
+                          (Option.value current ~default:"")
+                          text
+                    | _ -> diff
+                  in
                   Ok
                     {
                       output =

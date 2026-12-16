@@ -5,8 +5,8 @@
    packages/core/src/file-mutation.ts in the original tree.
    The original runs under a per-file mutation lock; this port is
    single-threaded and sequential, so calls cannot interleave.
-   Formatter execution is injected by the caller ([format_file]);
-   no formatter is wired by default yet. *)
+   Formatter execution is injected by the caller ([format_file],
+   wired from Formatter by Tool_loop). *)
 
 let name = "patch"
 let id = "opencode.tool.patch"

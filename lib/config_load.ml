@@ -1296,39 +1296,83 @@ let normalize_legacy value =
            in
            if result = [] then remove "mcp" else set "mcp" (Json.Object result)
        | _ -> ());
-      (* --- formatter / lsp selection maps --- *)
-      List.iter
-        (fun name ->
-          match get name with
-          | Some (Json.Object entries) when entries <> [] ->
-              let valid_entry value =
-                match value with
-                | Json.Object fields -> (
-                    match List.assoc_opt "command" fields with
-                    | Some (Json.Array items) ->
-                        List.for_all
-                          (function Json.String _ -> true | _ -> false)
-                          items
-                    | Some _ -> false
-                    | None -> true)
-                | Json.Bool _ -> true
-                | _ -> false
-              in
-              let kept =
-                List.filter
-                  (fun (entry, value) ->
-                    if valid_entry value then true
-                    else begin
-                      diagnose Invalid [ name; entry ]
-                        "skipped malformed recognized value";
-                      false
-                    end)
-                  entries
-              in
-              if kept = [] then remove name
-              else set name (Json.Object kept)
-          | _ -> ())
-        [ "formatter"; "lsp" ];
+      (* --- formatter / lsp selection maps (normalizeSelection) --- *)
+      (match get "formatter" with
+       | Some (Json.Bool _) -> ()
+       | Some (Json.Object entries) ->
+           let string_list = function
+             | Json.Array items ->
+                 List.for_all
+                   (function Json.String _ -> true | _ -> false)
+                   items
+             | _ -> false
+           in
+           let valid_entry = function
+             | Json.Object fields ->
+                 List.for_all
+                   (fun (key, value) ->
+                     match key with
+                     | "disabled" -> (
+                         match value with Json.Bool _ -> true | _ -> false)
+                     | "command" | "extensions" -> string_list value
+                     | "environment" -> (
+                         match value with
+                         | Json.Object environment ->
+                             List.for_all
+                               (function
+                                 | _, Json.String _ -> true | _ -> false)
+                               environment
+                         | _ -> false)
+                     | _ -> true)
+                   fields
+             | _ -> false
+           in
+           let kept =
+             List.filter
+               (fun (entry, value) ->
+                 if valid_entry value then true
+                 else begin
+                   diagnose Invalid [ "formatter"; entry ]
+                     "skipped malformed recognized value";
+                   false
+                 end)
+               entries
+           in
+           if entries <> [] && kept = [] then remove "formatter"
+           else set "formatter" (Json.Object kept)
+       | Some _ ->
+           diagnose Invalid [ "formatter" ]
+             "skipped malformed recognized value";
+           remove "formatter"
+       | None -> ());
+      (match get "lsp" with
+       | Some (Json.Object entries) when entries <> [] ->
+           let valid_entry value =
+             match value with
+             | Json.Object fields -> (
+                 match List.assoc_opt "command" fields with
+                 | Some (Json.Array items) ->
+                     List.for_all
+                       (function Json.String _ -> true | _ -> false)
+                       items
+                 | Some _ -> false
+                 | None -> true)
+             | Json.Bool _ -> true
+             | _ -> false
+           in
+           let kept =
+             List.filter
+               (fun (entry, value) ->
+                 if valid_entry value then true
+                 else begin
+                   diagnose Invalid [ "lsp"; entry ]
+                     "skipped malformed recognized value";
+                   false
+                 end)
+               entries
+           in
+           if kept = [] then remove "lsp" else set "lsp" (Json.Object kept)
+       | _ -> ());
       (Json.Object !fields, List.rev !diagnostics)
   | _ -> (value, [])
 

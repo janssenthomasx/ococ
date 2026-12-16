@@ -95,6 +95,7 @@ type t = {
   sleep_ms : int -> unit;
   on_event : event -> unit;
   ask : Permission.request -> Permission.reply * string option;
+  formatter : Formatter.t option;
   inbox : inbox_item list ref;
   active : (string, bool ref) Hashtbl.t;
   mutable next_seq : int;
@@ -105,7 +106,7 @@ let create ~store ~agents ~cwd ~provider ?title_provider
     ?(on_event = fun _ -> ())
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
-    () =
+    ?formatter () =
   {
     store;
     agents;
@@ -115,6 +116,7 @@ let create ~store ~agents ~cwd ~provider ?title_provider
     sleep_ms;
     on_event;
     ask;
+    formatter;
     inbox = ref [];
     active = Hashtbl.create 8;
     next_seq = 1;
@@ -592,7 +594,8 @@ let drain runner ~session_id ?(reach_queue = true) () =
                             ~session_id
                             ~policy:
                               (Permission.from_rules [ agent.permissions ])
-                            ~saved ~ask:runner.ask ~last_step ()
+                            ~saved ~ask:runner.ask ~last_step
+                            ?formatter:runner.formatter ()
                         in
                         let result = Tool_loop.settle_turn context turn in
                         let message =
