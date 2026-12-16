@@ -878,14 +878,39 @@ let configured_models ctx =
 
 (* --- run --- *)
 
-let read_stdin_all () =
+let read_fd_all fd =
   let buf = Buffer.create 1024 in
-  (try
-     while true do
-       Buffer.add_channel buf stdin 4096
-     done
-   with End_of_file -> ());
-  Buffer.contents buf
+  let chunk = Bytes.create 4096 in
+  let rec go () =
+    match Unix.read fd chunk 0 (Bytes.length chunk) with
+    | 0 -> Buffer.contents buf
+    | n ->
+        Buffer.add_subbytes buf chunk 0 n;
+        go ()
+    | exception Unix.Unix_error (Unix.EINTR, _, _) -> go ()
+  in
+  go ()
+
+(* run.ts + util/io.ts readStdinIfReady: with a message argument,
+   stdin is extra context, read only if it has data or ends within
+   the 1000ms grace, otherwise left unread so the open, silent
+   stdin that spawn's default stdio gives a child cannot hold the
+   run. The original reads a FIFO/file in full however slow its
+   producer, but a spawn pipe is indistinguishable from a shell
+   pipe here, so the grace applies to pipes too; once data starts
+   within the grace the input is still read in full, and a
+   redirected file is always immediately readable. Without a
+   message argument stdin is the message and is read in full. *)
+let piped_input_grace_seconds = 1.0
+
+let read_piped_input ?(grace = piped_input_grace_seconds) ~has_message fd =
+  let some_of text = match text with "" -> None | text -> Some text in
+  if not has_message then some_of (read_fd_all fd)
+  else
+    match Unix.select [ fd ] [] [] grace with
+    | [], _, _ -> None
+    | _ -> some_of (read_fd_all fd)
+    | exception Unix.Unix_error (Unix.EINTR, _, _) -> None
 
 (* Run turn: Runner_provider over the session history run_cmd just
    admitted; explicit -m wins, otherwise selection falls through
@@ -936,7 +961,10 @@ let run_command args =
         let piped =
           if Unix.isatty Unix.stdin then None
           else
-            match read_stdin_all () with "" -> None | text -> Some text
+            read_piped_input
+              ~has_message:
+                (String.concat " " options.Run_cmd.message <> "")
+              Unix.stdin
         in
         let sink : Run_cmd.sink =
           {

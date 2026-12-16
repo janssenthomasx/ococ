@@ -146,4 +146,27 @@ let () =
   assert (Cli.run [| "opencode"; "run"; "hello" |] = 1);
   assert (Cli.run [| "opencode"; "session"; "list"; "--format"; "json" |] = 0);
   assert (Cli.run [| "opencode"; "auth"; "list" |] = 0);
+  (* Regression (live run hang): with a message argument, an open,
+     silent socket stdin (spawn's default stdio) must not hold the
+     run; read_piped_input gives up after the grace period. A pipe
+     or a socket that delivers data is still read in full. *)
+  let sock_a, sock_b = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let started = Unix.gettimeofday () in
+  assert (Cli.read_piped_input ~grace:0.2 ~has_message:true sock_a = None);
+  assert (Unix.gettimeofday () -. started < 2.0);
+  ignore (Unix.write_substring sock_b "extra context" 0 13);
+  Unix.close sock_b;
+  assert (
+    Cli.read_piped_input ~grace:0.2 ~has_message:true sock_a
+    = Some "extra context");
+  Unix.close sock_a;
+  let pipe_r, pipe_w = Unix.pipe () in
+  let started = Unix.gettimeofday () in
+  assert (Cli.read_piped_input ~grace:0.2 ~has_message:true pipe_r = None);
+  assert (Unix.gettimeofday () -. started < 2.0);
+  ignore (Unix.write_substring pipe_w "piped" 0 5);
+  Unix.close pipe_w;
+  assert (
+    Cli.read_piped_input ~grace:0.2 ~has_message:true pipe_r = Some "piped");
+  Unix.close pipe_r;
   print_endline "test_cli ok"
