@@ -307,7 +307,7 @@ let () =
    with
    | Error e ->
        assert (e.Provider_openai.status = Some 429);
-       assert (e.Provider_openai.problem = "rate-limit")
+       assert (e.Provider_openai.problem = "quota")
    | Ok _ -> assert false);
   (match
      Provider_gemini.parse_sse

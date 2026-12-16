@@ -822,7 +822,8 @@ let body request =
   in
   obj fields
 
-(* --- error classification (provider-error.ts, core cases) --- *)
+(* --- error classification (provider-error.ts, full port in
+   Provider_error; this keeps the flat error shape) --- *)
 
 type error = {
   message : string;
@@ -843,54 +844,18 @@ let contains_ci haystack needle =
   ln = 0 || go 0
 
 let classify ~message ?status ?code () =
-  let code_l = Option.map String.lowercase_ascii code in
-  let has_code names =
-    match code_l with Some c -> List.mem c names | None -> false
+  let data =
+    Option.map (fun c -> Json.Object [ ("code", Json.String c) ]) code
   in
-  let problem =
-    if
-      has_code [ "context_length_exceeded"; "model_context_window_exceeded" ]
-      || contains_ci message "context length"
-      || contains_ci message "prompt is too long"
-    then "context-overflow"
-    else if status = Some 413 || contains_ci message "payload too large" then
-      "payload-too-large"
-    else if
-      status = Some 402
-      || has_code [ "insufficient_quota"; "billing_error" ]
-    then "quota"
-    else if
-      status = Some 401 || status = Some 403
-      || has_code
-           [ "authentication_error"; "permission_error"; "api_key_invalid" ]
-      || contains_ci message "incorrect api key"
-    then "auth"
-    else if
-      status = Some 429
-      || contains_ci message "rate limit"
-      || contains_ci message "too many requests"
-      || (match code_l with
-          | Some c -> contains_ci c "rate_limit"
-          | None -> false)
-    then "rate-limit"
-    else if
-      has_code [ "content_filter"; "moderation_blocked"; "refusal" ]
-      || contains_ci message "content policy"
-    then "content-policy"
-    else if
-      (match status with Some s -> s >= 500 || s = 408 || s = 409 | None -> false)
-      || has_code [ "overloaded_error"; "api_error"; "internal_error" ]
-      || contains_ci message "overloaded"
-      || contains_ci message "try again"
-    then "internal"
-    else if
-      has_code
-        [ "invalid_request"; "invalid_request_error"; "model_not_found" ]
-      || (match status with Some s -> s >= 400 && s < 500 | None -> false)
-    then "invalid-request"
-    else "unknown"
+  let reason =
+    Provider_error.classify_provider_failure ~message ?status ?data ()
   in
-  { message; problem; status; code }
+  {
+    message;
+    problem = Provider_error.problem_of_reason reason;
+    status;
+    code = (match code with Some _ -> code | None -> reason.code);
+  }
 
 (* --- stream parser --- *)
 
