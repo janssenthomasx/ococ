@@ -1,0 +1,495 @@
+(* The [shell] tool (the model-facing name; "bash" is the legacy
+   permission alias renamed to "shell"), mirroring opencode's built-in
+   shell tool. Source evidence: packages/core/src/tool/plugin/shell.ts,
+   packages/core/src/shell/{result,permissions,select,capture}.ts and
+   packages/core/src/tool-output.ts in the original tree.
+   See docs/TOOL-BASH.md for the alignment record and remaining gaps. *)
+
+let name = "shell"
+
+let id = "opencode.tool.shell"
+
+let default_timeout_ms = 2 * 60 * 1_000
+
+let max_timeout_ms = 10 * 60 * 1_000
+
+let max_lines = 2_000
+
+let max_bytes = 50 * 1024
+
+let os_name =
+  match Sys.os_type with
+  | "Unix" -> "Linux"
+  | "Win32" -> "Windows"
+  | other -> other
+
+let description ?shell () =
+  String.concat " "
+    ([
+       "Execute a shell command and return its output.";
+     ]
+    @ (match shell with
+       | Some shell ->
+           [ Printf.sprintf "Commands run on %s using %s." os_name shell ]
+       | None -> [])
+    @ [
+        "Quote file paths containing spaces or special characters.";
+        "Prefer dedicated tools over shell commands when possible.";
+        "When output is large, the full result is saved to a file and a truncated preview is returned.";
+        "Rely on automatic truncation unless filtering the output is more useful.";
+        "Commands still running after their timeout move to the background.";
+        "Background commands return immediately, and you will be notified when they complete.";
+        "The current session ID is available in the OPENCODE_SESSION_ID environment variable.";
+      ])
+
+let background_parameter =
+  "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion."
+
+let background_instruction =
+  "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
+
+type input = {
+  command : string;
+  workdir : string option;
+  timeout : int option;
+  background : bool option;
+}
+
+type status = Completed | Running
+
+type output = {
+  status : status;
+  exit_code : int option;
+  signal : string option;
+  truncated : bool;
+  full_output_path : string option;
+  shell_id : string option;
+  pid : int option;
+  wall_time_seconds : float;
+  output : string;
+  timeout : bool;
+}
+
+type permission_request = {
+  action : string;
+  resources : string list;
+  save : string list option;
+}
+
+(* ---------- paths ---------- *)
+
+let is_absolute path = String.length path > 0 && path.[0] = '/'
+
+let normalize path =
+  let absolute = is_absolute path in
+  let rec go acc = function
+    | [] -> List.rev acc
+    | ("" | ".") :: rest -> go acc rest
+    | ".." :: rest -> (
+        match acc with _ :: tail -> go tail rest | [] -> go [] rest)
+    | part :: rest -> go (part :: acc) rest
+  in
+  let joined = String.concat "/" (go [] (String.split_on_char '/' path)) in
+  if absolute then "/" ^ joined else if joined = "" then "." else joined
+
+let resolve ~cwd path =
+  if is_absolute path then normalize path else normalize (cwd ^ "/" ^ path)
+
+let contains ~root path =
+  root = path
+  || (String.length path > String.length root
+      && String.sub path 0 (String.length root) = root
+      && path.[String.length root] = '/')
+
+let dirname path =
+  match String.rindex_opt path '/' with
+  | Some 0 -> "/"
+  | Some i -> String.sub path 0 i
+  | None -> "."
+
+(* ---------- permission requests ---------- *)
+
+(* Split a command into subcommands on top-level ; && || | and newlines,
+   respecting single/double quotes. The original uses a full portable
+   shell scanner (shell/scan.ts); this covers the common shapes and the
+   resource/save derivation of shell/parse.ts for simple commands. *)
+let split_commands command =
+  let n = String.length command in
+  let parts = ref [] in
+  let start = ref 0 in
+  let quote = ref None in
+  let i = ref 0 in
+  let push upto =
+    let part = String.trim (String.sub command !start (upto - !start)) in
+    if part <> "" then parts := part :: !parts
+  in
+  while !i < n do
+    let c = command.[!i] in
+    match !quote with
+    | Some q ->
+        if c = q then quote := None;
+        incr i
+    | None -> (
+        match c with
+        | '\'' | '"' ->
+            quote := Some c;
+            incr i
+        | ';' | '\n' ->
+            push !i;
+            incr i;
+            start := !i
+        | '&' when !i + 1 < n && command.[!i + 1] = '&' ->
+            push !i;
+            i := !i + 2;
+            start := !i
+        | '|' ->
+            push !i;
+            i := !i + if !i + 1 < n && command.[!i + 1] = '|' then 2 else 1;
+            start := !i
+        | _ -> incr i)
+  done;
+  push n;
+  List.rev !parts
+
+let save_pattern resource =
+  let first =
+    match String.index_opt resource ' ' with
+    | Some i -> String.sub resource 0 i
+    | None -> resource
+  in
+  first ^ " *"
+
+let permission_requests ~cwd (input : input) =
+  let workdir = resolve ~cwd (Option.value input.workdir ~default:cwd) in
+  let external_req =
+    if contains ~root:(normalize cwd) workdir then []
+    else
+      [
+        {
+          action = "external_directory";
+          resources = [ dirname workdir ^ "/*" ];
+          save = Some [ "*" ];
+        };
+      ]
+  in
+  let commands = split_commands input.command in
+  let resources = if commands = [] then [ input.command ] else commands in
+  external_req
+  @ [
+      {
+        action = "shell";
+        resources;
+        save = Some (List.map save_pattern resources);
+      };
+    ]
+
+(* ---------- shell selection (shell/select.ts, Linux) ---------- *)
+
+let shell_name path = Filename.basename path |> String.lowercase_ascii
+
+let select_shell () =
+  let acceptable path =
+    List.mem (shell_name path)
+      [ "bash"; "dash"; "ksh"; "sh"; "zsh"; "powershell"; "pwsh" ]
+    && Sys.file_exists path
+  in
+  match Sys.getenv_opt "SHELL" with
+  | Some shell when acceptable shell -> shell
+  | _ ->
+      if Sys.file_exists "/bin/bash" then "/bin/bash"
+      else if Sys.file_exists "/bin/zsh" then "/bin/zsh"
+      else "/bin/sh"
+
+let shell_args shell command =
+  match shell_name shell with
+  | "zsh" -> [| shell; "+o"; "nomatch"; "-c"; command |]
+  | "powershell" | "pwsh" ->
+      [| shell; "-NoLogo"; "-NoProfile"; "-NonInteractive"; "-Command"; command |]
+  | _ -> [| shell; "-c"; command |]
+
+(* ---------- output truncation (tool-output limits, keepEnds) ---------- *)
+
+let count_newlines s =
+  let count = ref 0 in
+  String.iter (fun c -> if c = '\n' then incr count) s;
+  !count
+
+let line_count s =
+  if s = "" then 0
+  else count_newlines s + if s.[String.length s - 1] = '\n' then 0 else 1
+
+let format_size bytes =
+  let kb = float_of_int bytes /. 1024. in
+  if kb < 1. then if bytes = 1 then "1 byte" else Printf.sprintf "%d bytes" bytes
+  else if kb > 1024. then Printf.sprintf "%.1f MB" (kb /. 1024.)
+  else Printf.sprintf "%d KB" (int_of_float (Float.round kb))
+
+(* Keep the start and end, each up to half of both limits, with the
+   original cut note between them. *)
+let truncate_output ~full_output_path text =
+  let size = String.length text in
+  let total = line_count text in
+  if size <= max_bytes && total <= max_lines then (text, false)
+  else
+    let head_budget = (max_bytes + 1) / 2 in
+    let tail_budget = max_bytes / 2 in
+    let head_lines = (max_lines + 1) / 2 in
+    let tail_lines = max_lines / 2 in
+    let head_end =
+      let rec go pos lines =
+        if lines >= head_lines || pos >= min size head_budget then pos
+        else
+          match String.index_from_opt text pos '\n' with
+          | Some i when i < head_budget -> go (i + 1) (lines + 1)
+          | _ -> min size head_budget
+      in
+      go 0 0
+    in
+    let tail_start =
+      let floor = max head_end (size - tail_budget) in
+      let rec go pos lines =
+        if lines >= tail_lines || pos <= floor then max pos floor
+        else
+          match String.rindex_from_opt text (pos - 1) '\n' with
+          | Some i when i >= floor -> go i (lines + 1)
+          | _ -> floor
+      in
+      let start = go size 0 in
+      if start > floor && start < size && text.[start - 1] = '\n' then start
+      else if start = floor then floor
+      else min size (start + 1)
+    in
+    let head = String.sub text 0 head_end in
+    let tail = String.sub text tail_start (size - tail_start) in
+    let cut = size - head_end - (size - tail_start) in
+    let first = count_newlines head + 1 in
+    let end_lines = line_count tail in
+    let end_cuts = tail <> "" && tail_start > 0 && text.[tail_start - 1] <> '\n' in
+    let last = total - end_lines + if end_cuts then 1 else 0 in
+    let partly =
+      (head <> "" && head.[String.length head - 1] <> '\n') || end_cuts
+    in
+    let range =
+      if first = last then Printf.sprintf "line %d" first
+      else Printf.sprintf "lines %d-%d" first last
+    in
+    let note =
+      Printf.sprintf "[%s%s of %d cut (%s); full output saved to %s]"
+        (if partly then "part of " else "")
+        range total (format_size cut) full_output_path
+    in
+    let joiner s = if s = "" || s.[String.length s - 1] = '\n' then "" else "\n" in
+    (head ^ joiner head ^ note ^ "\n" ^ tail, true)
+
+(* ---------- execution ---------- *)
+
+let signal_name = function
+  | 1 -> "SIGHUP"
+  | 2 -> "SIGINT"
+  | 3 -> "SIGQUIT"
+  | 6 -> "SIGABRT"
+  | 9 -> "SIGKILL"
+  | 11 -> "SIGSEGV"
+  | 13 -> "SIGPIPE"
+  | 15 -> "SIGTERM"
+  | n -> Printf.sprintf "SIG%d" n
+
+let no_output exit_code =
+  if exit_code = Some 0 then "(no output, exit code 0)" else "(no output)"
+
+let notice (output : output) timeout_ms =
+  if output.timeout then
+    Some
+      (Printf.sprintf
+         "Command timed out after %d seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\nExit code: %s"
+         (timeout_ms / 1000)
+         (match (output.exit_code, output.signal) with
+          | Some code, _ -> string_of_int code
+          | None, Some signal -> signal
+          | None, None -> "unknown"))
+  else
+    match (output.exit_code, output.signal) with
+    | Some 0, None -> None
+    | Some code, _ -> Some (Printf.sprintf "Exit code: %d" code)
+    | None, Some signal ->
+        let number =
+          match signal with
+          | "SIGKILL" -> 9
+          | "SIGTERM" -> 15
+          | "SIGINT" -> 2
+          | _ -> 0
+        in
+        Some
+          (if number > 0 then
+             Printf.sprintf "Exit code: %d (%s)" (128 + number) signal
+           else Printf.sprintf "Exit code: unknown (%s)" signal)
+    | None, None -> None
+
+let to_model_content (output : output) timeout_ms =
+  match output.status with
+  | Running -> [ output.output; background_instruction ]
+  | Completed ->
+      let text =
+        if output.output = "" then no_output output.exit_code else output.output
+      in
+      text :: (match notice output timeout_ms with Some n -> [ n ] | None -> [])
+
+let read_file path =
+  try
+    let ic = open_in_bin path in
+    let buf = Buffer.create 8192 in
+    (try
+       while true do
+         Buffer.add_channel buf ic 8192
+       done
+     with End_of_file -> ());
+    close_in ic;
+    Buffer.contents buf
+  with Sys_error _ -> ""
+
+let shell_id_of_pid pid =
+  Printf.sprintf "sh_%012x" (pid land 0xffffffffffff)
+
+let execute ~authorize ~cwd ?session_id (input : input) =
+  let workdir = resolve ~cwd (Option.value input.workdir ~default:cwd) in
+  let rec authorize_all = function
+    | [] -> Ok ()
+    | request :: rest -> (
+        match authorize request with
+        | Ok () -> authorize_all rest
+        | Error _ as error -> error)
+  in
+  match authorize_all (permission_requests ~cwd input) with
+  | Error _ as error -> error
+  | Ok () ->
+      if not (Sys.file_exists workdir) then
+        Error (Printf.sprintf "Working directory does not exist: %s" workdir)
+      else if not (Sys.is_directory workdir) then
+        Error (Printf.sprintf "Working directory is not a directory: %s" workdir)
+      else
+        let background = Option.value input.background ~default:false in
+        let timeout_ms =
+          if background then Option.value input.timeout ~default:0
+          else
+            min
+              (match input.timeout with
+               | Some t when t > 0 -> t
+               | _ -> default_timeout_ms)
+              max_timeout_ms
+        in
+        let shell = select_shell () in
+        let output_path =
+          Filename.temp_file "sh_" ".out"
+        in
+        let started = Unix.gettimeofday () in
+        let env =
+          let base = Unix.environment () |> Array.to_list in
+          let set key value env =
+            (key ^ "=" ^ value)
+            :: List.filter
+                 (fun entry ->
+                   not
+                     (String.length entry > String.length key
+                      && String.sub entry 0 (String.length key + 1) = key ^ "="))
+                 env
+          in
+          base |> set "AGENT" "1" |> set "OPENCODE" "1"
+          |> (fun env ->
+               if Sys.getenv_opt "AI_AGENT" = None then set "AI_AGENT" "opencode" env
+               else env)
+          |> (fun env ->
+               match session_id with
+               | Some id -> set "OPENCODE_SESSION_ID" id env
+               | None -> env)
+          |> Array.of_list
+        in
+        let fd =
+          Unix.openfile output_path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600
+        in
+        let devnull = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
+        let pid =
+          let previous = Sys.getcwd () in
+          Sys.chdir workdir;
+          let pid =
+            Unix.create_process_env shell (shell_args shell input.command) env
+              devnull fd fd
+          in
+          Sys.chdir previous;
+          pid
+        in
+        Unix.close fd;
+        Unix.close devnull;
+        let shell_id = shell_id_of_pid pid in
+        let background_result timed_out =
+          let wall = Unix.gettimeofday () -. started in
+          let text =
+            String.concat "\n"
+              ([
+                 Printf.sprintf "Command moved to the background (shell ID: %s)."
+                   shell_id;
+                 Printf.sprintf "PID: %d" pid;
+                 Printf.sprintf "Output is streaming to: %s" output_path;
+               ]
+              @
+              if timed_out then
+                [
+                  "";
+                  Printf.sprintf
+                    "The command did not finish within its timeout of %d seconds and was moved to the background. Do not start another copy while it is running."
+                    (timeout_ms / 1000);
+                ]
+              else [])
+          in
+          Ok
+            {
+              status = Running;
+              exit_code = None;
+              signal = None;
+              truncated = false;
+              full_output_path = Some output_path;
+              shell_id = Some shell_id;
+              pid = Some pid;
+              wall_time_seconds = wall;
+              output = text;
+              timeout = false;
+            }
+        in
+        if background then background_result false
+        else
+          let deadline = started +. (float_of_int timeout_ms /. 1000.) in
+          let rec wait () =
+            match Unix.waitpid [ Unix.WNOHANG ] pid with
+            | 0, _ ->
+                if Unix.gettimeofday () >= deadline then `Timeout
+                else begin
+                  Unix.sleepf 0.02;
+                  wait ()
+                end
+            | _, Unix.WEXITED code -> `Exited (Some code, None)
+            | _, Unix.WSIGNALED signal ->
+                `Exited (None, Some (signal_name signal))
+            | _, Unix.WSTOPPED _ -> wait ()
+          in
+          match wait () with
+          | `Timeout -> background_result true
+          | `Exited (exit_code, signal) ->
+              let wall = Unix.gettimeofday () -. started in
+              let raw = read_file output_path in
+              let text, truncated =
+                truncate_output ~full_output_path:output_path raw
+              in
+              if not truncated then Sys.remove output_path;
+              Ok
+                {
+                  status = Completed;
+                  exit_code;
+                  signal;
+                  truncated;
+                  full_output_path =
+                    (if truncated then Some output_path else None);
+                  shell_id = None;
+                  pid = None;
+                  wall_time_seconds = wall;
+                  output = text;
+                  timeout = false;
+                }
