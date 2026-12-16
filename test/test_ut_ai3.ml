@@ -32,7 +32,8 @@ let content_texts state =
        | Ai_core.Fold_text t -> ("text", t.text)
        | Ai_core.Fold_reasoning r -> ("reasoning", r.text)
        | Ai_core.Fold_tool_call c -> ("tool-call", c.name)
-       | Ai_core.Fold_tool_result r -> ("tool-result", r.name))
+       | Ai_core.Fold_tool_result r -> ("tool-result", r.name)
+       | Ai_core.Fold_compaction c -> ("compaction", c.provider))
 
 let () =
   (* interleaved reasoning and text with end metadata *)

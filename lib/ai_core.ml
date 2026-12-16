@@ -1125,6 +1125,11 @@ type fold_content =
   | Fold_reasoning of { text : string; native : Turn.native }
   | Fold_tool_call of fold_tool_call
   | Fold_tool_result of fold_tool_result
+  | Fold_compaction of {
+      provider : string;
+      id : string option;
+      representation : Turn.compaction_representation;
+    }
 
 type fold_slot = {
   kind : [ `Text | `Reasoning ];
@@ -1262,6 +1267,10 @@ let fold_reduce state event =
    | Turn.Finish { finish; usage; _ } ->
        if usage <> None then state.usage <- usage;
        state.finish <- Some finish
+   | Turn.Compaction { provider; id; representation } ->
+       state.entries <-
+         state.entries
+         @ [ Fold_content (Fold_compaction { provider; id; representation }) ]
    | Turn.Step_start _ | Turn.Tool_input_start _ | Turn.Tool_input_delta _
    | Turn.Tool_input_end _ | Turn.Raw _ ->
        ());
@@ -2527,4 +2536,231 @@ module Extraction = struct
       Json.Object [ (provider, Json.Object entries) ]
     in
     Ok { answers; usage; usage_native = usage_json; native }
+end
+
+(* --- Compaction (schema/messages.ts CompactionPart,
+   schema/events.ts CompactionResponse, route/client.ts canCompact) --- *)
+
+module Compaction = struct
+  type part = {
+    provider : string;
+    id : string option;
+    representation : Turn.compaction_representation;
+  }
+
+  let make ~provider ?id representation = { provider; id; representation }
+
+  let part_to_json part =
+    let fields =
+      [
+        ("type", Message.String "compaction");
+        ("provider", Message.String part.provider);
+      ]
+      @ (match part.id with
+         | Some id -> [ ("id", Message.String id) ]
+         | None -> [])
+    in
+    Message.Object
+      (fields
+      @
+      match part.representation with
+      | Turn.Encrypted encrypted -> [ ("encrypted", Message.String encrypted) ]
+      | Turn.Summary text ->
+          [
+            ( "text",
+              match text with
+              | Some text -> Message.String text
+              | None -> Message.Null );
+          ])
+
+  (* Exactly one typed representation: encrypted xor text. *)
+  let part_of_json = function
+    | Message.Object fields -> (
+        let field name = List.assoc_opt name fields in
+        match field "provider" with
+        | Some (Message.String provider) -> (
+            let id =
+              match field "id" with
+              | Some (Message.String id) -> Some id
+              | _ -> None
+            in
+            match (field "encrypted", field "text") with
+            | Some (Message.String encrypted), None ->
+                Some { provider; id; representation = Turn.Encrypted encrypted }
+            | None, Some (Message.String text) ->
+                Some
+                  { provider; id; representation = Turn.Summary (Some text) }
+            | None, Some Message.Null ->
+                Some { provider; id; representation = Turn.Summary None }
+            | _ -> None)
+        | _ -> None)
+    | _ -> None
+
+  let is_compaction json =
+    match json with
+    | Message.Object fields ->
+        List.assoc_opt "type" fields = Some (Message.String "compaction")
+        && part_of_json json <> None
+    | _ -> false
+
+  (* CompactionResponse: a replacement window, no messages alias. *)
+  let response_to_json ~replacement ?usage () =
+    Message.Object
+      (("replacement", Message.Array replacement)
+       ::
+       (match usage with
+        | Some usage -> [ ("usage", usage) ]
+        | None -> []))
+
+  let response_of_json = function
+    | Message.Object fields -> (
+        match List.assoc_opt "replacement" fields with
+        | Some (Message.Array replacement) ->
+            Some (replacement, List.assoc_opt "usage" fields)
+        | _ -> None)
+    | _ -> None
+
+  (* canCompact: endpoint mechanism is the default; trigger needs
+     the in-band trigger. Capability lives on the api object, not
+     the route name (openai and xai both name theirs "responses"). *)
+  type api_compact = { endpoint : bool; trigger : bool }
+
+  let responses_api = { endpoint = true; trigger = true }
+  let xai_responses_api = { endpoint = true; trigger = false }
+  let no_compact_api = { endpoint = false; trigger = false }
+
+  let can_compact ?mechanism api =
+    match mechanism with
+    | None | Some "endpoint" -> api.endpoint
+    | Some "trigger" -> api.trigger
+    | Some _ -> false
+
+  type unsupported = {
+    tag : string;
+    operation : string;
+    provider : string;
+    route : string;
+    message : string;
+  }
+
+  let unsupported_compaction ~provider ~route ?mechanism () =
+    match mechanism with
+    | Some mechanism when mechanism <> "endpoint" && mechanism <> "trigger" ->
+        Error (Printf.sprintf "Unknown compaction mechanism: %s" mechanism)
+    | _ ->
+        let trigger = mechanism = Some "trigger" in
+        Ok
+          {
+            tag = "Unsupported";
+            operation = (if trigger then "compact.trigger" else "compact");
+            provider;
+            route;
+            message =
+              Printf.sprintf "%s/%s does not support %s compaction" provider
+                route
+                (if trigger then "trigger" else "explicit");
+          }
+end
+
+(* --- RequestEncoding (schema/options.ts, protocols/shared.ts
+   compressBodyAsync/buildJsonPost) --- *)
+
+module Request_encoding = struct
+  type t = Zstd | Gzip | None_encoding
+
+  let of_string = function
+    | "zstd" -> Some Zstd
+    | "gzip" -> Some Gzip
+    | "none" -> Some None_encoding
+    | _ -> None
+
+  let to_string = function
+    | Zstd -> "zstd"
+    | Gzip -> "gzip"
+    | None_encoding -> "none"
+
+  let fast_gzip_threshold = 2 * 1024 * 1024
+
+  let run_capture program args input =
+    try
+      let in_r, in_w = Unix.pipe () in
+      let out_r, out_w = Unix.pipe () in
+      (* Parent ends must not leak into the child: a leaked stdin
+         write end keeps the compressor from ever seeing EOF. *)
+      Unix.set_close_on_exec in_w;
+      Unix.set_close_on_exec out_r;
+      let pid =
+        Unix.create_process program (Array.of_list (program :: args)) in_r
+          out_w Unix.stderr
+      in
+      Unix.close in_r;
+      Unix.close out_w;
+      let writer =
+        Thread.create
+          (fun () ->
+            (try
+               let rec loop offset =
+                 if offset < String.length input then
+                   let n =
+                     Unix.write_substring in_w input offset
+                       (String.length input - offset)
+                   in
+                   loop (offset + n)
+               in
+               loop 0
+             with Unix.Unix_error _ -> ());
+            try Unix.close in_w with Unix.Unix_error _ -> ())
+          ()
+      in
+      let buf = Buffer.create 4096 in
+      let chunk = Bytes.create 8192 in
+      let rec read_loop () =
+        let n = Unix.read out_r chunk 0 (Bytes.length chunk) in
+        if n > 0 then begin
+          Buffer.add_subbytes buf chunk 0 n;
+          read_loop ()
+        end
+      in
+      read_loop ();
+      Unix.close out_r;
+      Thread.join writer;
+      match Unix.waitpid [] pid with
+      | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
+      | _ -> None
+    with Unix.Unix_error _ -> None
+
+  (* compressBodyAsync: unset/none sends plain JSON; a missing
+     compressor or a compression failure also falls back to plain
+     JSON instead of failing the request. *)
+  let compress text = function
+    | None | Some None_encoding -> None
+    | Some Gzip ->
+        let level =
+          if String.length text > fast_gzip_threshold then [ "-1" ] else []
+        in
+        Option.map
+          (fun body -> (Gzip, body))
+          (run_capture "gzip" (level @ [ "-cn" ]) text)
+    | Some Zstd ->
+        Option.map
+          (fun body -> (Zstd, body))
+          (run_capture "zstd" [ "-q"; "-c" ] text)
+
+  let decompress encoding body =
+    match encoding with
+    | Gzip -> run_capture "gzip" [ "-dc" ] body
+    | Zstd -> run_capture "zstd" [ "-q"; "-dc" ] body
+    | None_encoding -> Some body
+
+  (* buildJsonPost header decision: content-type always JSON;
+     content-encoding only when compression happened. *)
+  let headers ?encoding body =
+    match compress body encoding with
+    | None -> ([ ("content-type", "application/json") ], body)
+    | Some (encoding, compressed) ->
+        ( [
+            ("content-type", "application/json");
+            ("content-encoding", to_string encoding);
+          ],
+          compressed )
 end

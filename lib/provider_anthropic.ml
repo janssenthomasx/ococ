@@ -688,7 +688,12 @@ let merge_usage (left : Turn.usage option) (right : Turn.usage option) =
 
 (* --- stream parser --- *)
 
-type block_kind = Text_block | Thinking_block | Tool_block | Other_block
+type block_kind =
+  | Text_block
+  | Thinking_block
+  | Tool_block
+  | Compaction_block
+  | Other_block
 
 type tool_state = {
   id : string;
@@ -699,6 +704,8 @@ type tool_state = {
 
 type parser = {
   metadata_key : string;
+  include_raw : bool;
+  compactions : (int, string option) Hashtbl.t;
   blocks : (int, block_kind) Hashtbl.t;
   tools : (int, tool_state) Hashtbl.t;
   signatures : (int, string * bool) Hashtbl.t;
@@ -707,9 +714,11 @@ type parser = {
   mutable finished : bool;
 }
 
-let create_parser ?(metadata_key = "anthropic") () =
+let create_parser ?(metadata_key = "anthropic") ?(include_raw = false) () =
   {
     metadata_key;
+    include_raw;
+    compactions = Hashtbl.create 4;
     blocks = Hashtbl.create 4;
     tools = Hashtbl.create 4;
     signatures = Hashtbl.create 4;
@@ -790,7 +799,7 @@ let sse_events =
     "error";
   ]
 
-let step parser payload =
+let step_inner parser payload =
   match Stream.Json.parse_opt payload with
   | None ->
       Error
@@ -914,6 +923,15 @@ let step parser payload =
                   else events
                 in
                 Ok events
+            | Some "compaction" ->
+                Hashtbl.replace parser.blocks index Compaction_block;
+                let content =
+                  match field "content" block with
+                  | Some (Message.String text) -> Some text
+                  | _ -> None
+                in
+                Hashtbl.replace parser.compactions index content;
+                Ok []
             | Some "redacted_thinking" ->
                 Hashtbl.replace parser.blocks index Thinking_block;
                 let data =
@@ -983,6 +1001,17 @@ let step parser payload =
                 ~default:(Message.Object [])
             in
             match string_field "type" delta with
+            | Some "compaction_delta" -> (
+                match field "content" delta with
+                | Some (Message.String content)
+                  when Hashtbl.mem parser.compactions index ->
+                    Hashtbl.replace parser.compactions index (Some content);
+                    Ok []
+                | Some Message.Null
+                  when Hashtbl.mem parser.compactions index ->
+                    Hashtbl.replace parser.compactions index None;
+                    Ok []
+                | _ -> Ok [])
             | Some "text_delta" -> (
                 match string_field "text" delta with
                 | Some text when text <> "" ->
@@ -1052,6 +1081,23 @@ let step parser payload =
                 Ok (finish_tool_events tool)
             | None -> (
                 match Hashtbl.find_opt parser.blocks index with
+                | Some Compaction_block ->
+                    Hashtbl.remove parser.blocks index;
+                    let content =
+                      Option.value
+                        (Hashtbl.find_opt parser.compactions index)
+                        ~default:None
+                    in
+                    Hashtbl.remove parser.compactions index;
+                    Ok
+                      [
+                        Turn.Compaction
+                          {
+                            provider = parser.metadata_key;
+                            id = None;
+                            representation = Turn.Summary content;
+                          };
+                      ]
                 | Some Text_block ->
                     Hashtbl.remove parser.blocks index;
                     Ok
@@ -1155,11 +1201,26 @@ let step parser payload =
             Ok !events
         | _ -> Ok [])
 
+(* includeRaw: every frame is emitted as a raw event before the
+   events it produces, including frames the protocol ignores. *)
+let step parser payload =
+  match step_inner parser payload with
+  | Ok events ->
+      if parser.include_raw then
+        match Stream.Json.parse_opt payload with
+        | Some json -> Ok (Turn.Raw json :: events)
+        | None -> Ok events
+      else Ok events
+  | Error e -> Error e
+
 (* Parse a whole SSE body. Anthropic framing is sseEvents with the
    named event set above; payloads carry their own type field. *)
-let parse_sse ?metadata_key body =
-  let parser = create_parser ?metadata_key () in
-  let payloads = Stream.parse_all ~events:sse_events body in
+let parse_sse ?metadata_key ?include_raw body =
+  let parser = create_parser ?metadata_key ?include_raw () in
+  let payloads =
+    if Option.value include_raw ~default:false then Stream.parse_all body
+    else Stream.parse_all ~events:sse_events body
+  in
   let rec go acc = function
     | [] -> Ok (List.rev acc)
     | payload :: rest -> (

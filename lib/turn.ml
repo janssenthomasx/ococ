@@ -65,6 +65,13 @@ let empty_usage =
 
 type native = (string * Message.json) list option
 
+(* CompactionPart (ai schema/messages.ts): exactly one typed
+   representation — encrypted checkpoint or summary text (null
+   summary means the provider failed to produce one). *)
+type compaction_representation =
+  | Encrypted of string
+  | Summary of string option
+
 type event =
   | Step_start of { index : int }
   | Text_start of { id : string; native : native }
@@ -125,6 +132,11 @@ type event =
       usage : usage option;
       native : native;
     }
+  | Compaction of {
+      provider : string;
+      id : string option;
+      representation : compaction_representation;
+    }
   | Raw of Message.json
 
 let event_type = function
@@ -143,6 +155,7 @@ let event_type = function
   | Tool_result _ -> "tool-result"
   | Step_finish _ -> "step-finish"
   | Finish _ -> "finish"
+  | Compaction _ -> "compaction"
   | Raw _ -> "raw"
 
 (* --- decode one JSON payload into an event --- *)
@@ -300,6 +313,29 @@ let decode json =
              usage = Option.map usage_of_json (field "usage" json);
              native = native_field json;
            })
+  | Some "compaction" -> (
+      match string_field "provider" json with
+      | None -> None
+      | Some provider -> (
+          let id = string_field "id" json in
+          match (field "encrypted" json, field "text" json) with
+          | Some (Message.String encrypted), None ->
+              Some
+                (Compaction
+                   { provider; id; representation = Encrypted encrypted })
+          | None, Some (Message.String text) ->
+              Some
+                (Compaction
+                   {
+                     provider;
+                     id;
+                     representation = Summary (Some text);
+                   })
+          | None, Some Message.Null ->
+              Some
+                (Compaction
+                   { provider; id; representation = Summary None })
+          | _ -> None))
   | Some "raw" ->
       Some (Raw (Option.value (field "data" json) ~default:Message.Null))
   | _ -> None
@@ -524,6 +560,7 @@ let reduce state event =
        upsert_tool state id
          (tool_content ~id ~name ~executed:providerExecuted ~native
             ~state:tool_state)
+   | Compaction _ -> ()
    | Step_finish { finish; usage; _ } ->
        if usage <> None then state.usage <- usage;
        state.terminal <- Some finish

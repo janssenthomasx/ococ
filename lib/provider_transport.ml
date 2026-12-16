@@ -69,12 +69,24 @@ type request = {
      bodies (multipart form, SDP). Defaults keep the chat shape. *)
   method_ : string;
   content_type : string;
+  (* http.encoding: JSON body compression (request-encoding). *)
+  encoding : Ai_core.Request_encoding.t option;
 }
 
 let make_request ~url ~body ?(headers = []) ?(auth = No_auth)
     ?(timeouts = default_timeouts) ?(curl_path = "curl")
-    ?(method_ = "POST") ?(content_type = "application/json") () =
-  { url; body; headers; auth; timeouts; curl_path; method_; content_type }
+    ?(method_ = "POST") ?(content_type = "application/json") ?encoding () =
+  {
+    url;
+    body;
+    headers;
+    auth;
+    timeouts;
+    curl_path;
+    method_;
+    content_type;
+    encoding;
+  }
 
 type error = {
   message : string;
@@ -421,6 +433,22 @@ type phase =
    chunks to [on_chunk] as they arrive. A >=400 body is collected
    and returned as a classified error, matching statusError. *)
 let send_stream (request : request) ~on_chunk =
+  (* compressBodyAsync + buildJsonPost: only JSON bodies compress;
+     failure or a missing compressor falls back to plain JSON. *)
+  let request =
+    if request.content_type = "application/json" then
+      match Ai_core.Request_encoding.compress request.body request.encoding with
+      | Some (encoding, body) ->
+          {
+            request with
+            body;
+            headers =
+              set_header request.headers
+                ("content-encoding", Ai_core.Request_encoding.to_string encoding);
+          }
+      | None -> request
+    else request
+  in
   match validate_timeouts request.timeouts with
   | Error e -> Error e
   | Ok () -> (

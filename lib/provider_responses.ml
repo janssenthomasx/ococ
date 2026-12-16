@@ -534,6 +534,7 @@ type parser = {
   tools : (string, tool_state) Hashtbl.t;
   mutable tool_order : string list;
   output_items : (int, string) Hashtbl.t;
+  completed_compactions : (string, unit) Hashtbl.t;
   mutable has_function_call : bool;
   mutable refused : bool;
   mutable finished : bool;
@@ -550,6 +551,7 @@ let create_parser ?(metadata_key = "openresponses") () =
     tools = Hashtbl.create 4;
     tool_order = [];
     output_items = Hashtbl.create 4;
+    completed_compactions = Hashtbl.create 4;
     has_function_call = false;
     refused = false;
     finished = false;
@@ -918,7 +920,20 @@ let on_output_item_done parser events item output_index =
       Ok ()
   | Some "compaction" -> (
       match string_field "encrypted_content" item with
-      | Some _ -> Ok ()
+      | Some encrypted ->
+          if Hashtbl.mem parser.completed_compactions id then Ok ()
+          else begin
+            Hashtbl.replace parser.completed_compactions id ();
+            events :=
+              Turn.Compaction
+                {
+                  provider = parser.metadata_key;
+                  id = Some id;
+                  representation = Turn.Encrypted encrypted;
+                }
+              :: !events;
+            Ok ()
+          end
       | None ->
           Error
             (event_error
