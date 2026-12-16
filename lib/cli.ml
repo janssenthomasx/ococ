@@ -213,7 +213,52 @@ let mini_command args =
     | Error help ->
         print_string help;
         1
-    | Ok _ -> Repl.run ()
+    | Ok _ ->
+        let options = ref Mini.default_options in
+        let rec loop = function
+          | [] -> ()
+          | ("--continue" | "-c") :: rest ->
+              options := { !options with Mini.continue_ = true };
+              loop rest
+          | "--fork" :: rest ->
+              options := { !options with Mini.fork = true };
+              loop rest
+          | "--replay" :: rest ->
+              options := { !options with Mini.replay = true };
+              loop rest
+          | "--no-replay" :: rest ->
+              options := { !options with Mini.replay = false };
+              loop rest
+          | ("--session" | "-s") :: value :: rest ->
+              options := { !options with Mini.session_id = Some value };
+              loop rest
+          | "--replay-limit" :: value :: rest ->
+              options :=
+                {
+                  !options with
+                  Mini.replay_limit = int_of_string_opt value;
+                };
+              loop rest
+          | ("--model" | "-m") :: value :: rest ->
+              options := { !options with Mini.model = Some value };
+              loop rest
+          | "--agent" :: value :: rest ->
+              options := { !options with Mini.agent = Some value };
+              loop rest
+          | ("--prompt" | "-p") :: value :: rest ->
+              options := { !options with Mini.prompt = Some value };
+              loop rest
+          | _ :: rest -> loop rest
+        in
+        loop args;
+        let options =
+          {
+            !options with
+            Mini.directory = Sys.getcwd ();
+            Mini.version = version;
+          }
+        in
+        Mini.run ~options (Session.create_new ())
 
 let debug_paths_command args =
   if has_help args then begin
