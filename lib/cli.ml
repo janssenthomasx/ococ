@@ -1024,27 +1024,6 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
 let value_of parsed name = List.assoc_opt name parsed.values
 let has_bool parsed name = List.mem name parsed.bools
 
-(* Help/flag surface for commands whose execution is not wired yet:
-   --help and unknown-flag shapes match the original binary; a real
-   invocation reports unavailability instead of inventing behavior. *)
-let stub_command ~help ~command ?(server_flags = true) ~value_flags
-    ~bool_flags ?required args =
-  if has_help args then begin
-    print_string help;
-    0
-  end
-  else if has_version args then print_version ()
-  else
-    match parse_spec ~server_flags ~command ~value_flags ~bool_flags args with
-    | Error message -> error_exit help message
-    | Ok parsed -> (
-        match (required, parsed.positionals) with
-        | Some name, [] ->
-            error_exit help ("Missing required argument: " ^ name)
-        | _ ->
-            prerr_endline (command ^ " is not available in this build");
-            1)
-
 (* Unknown subcommand: --help wins over the error and prints the
    parent help (verified against the original binary). *)
 let parent_help_wins known = function
@@ -3087,11 +3066,19 @@ let session_import_command args =
                 && (String.sub file 0 7 = "http://"
                    || String.sub file 0 8 = "https://")
               then
-                Error
-                  "Importing a session from a URL is not available in this build"
+                match Credential_chain.http ~meth:"GET" file with
+                | Ok (status, body) when status >= 200 && status < 300 ->
+                    Ok body
+                | Ok (status, _) ->
+                    Error
+                      (Printf.sprintf "Failed to fetch session data: %d"
+                         status)
+                | Error message ->
+                    Error ("Failed to read session data: " ^ message)
               else
                 try Ok (read_file file)
-                with Sys_error message -> Error message
+                with Sys_error message ->
+                  Error ("Failed to read session data: " ^ message)
             in
             match text with
             | Error message ->
@@ -3160,11 +3147,7 @@ let acp_command args =
           error_exit acp_help
             (Printf.sprintf "Unexpected argument: %s"
                (List.hd parsed.positionals))
-        else if has_bool parsed "--login" then begin
-          (* auth login flow is not wired yet. *)
-          prerr_endline "auth login is not available in this build";
-          1
-        end
+        else if has_bool parsed "--login" then auth_login_command []
         else begin
           let ctx = load_context () in
           (* The ACP server owns its session store; the turn closure
@@ -5298,14 +5281,73 @@ let debug_heap_dump_command args =
     with
     | Error message -> error_exit debug_heap_dump_help message
     | Ok parsed -> (
-        match value_of parsed "--server" with
+        match
+          (match value_of parsed "--server" with
+           | Some url -> Some { Service.url; password = None }
+           | None -> Service.discover ())
+        with
         | None ->
             prerr_endline Stats_debug.heap_dump_no_server_error;
             1
-        | Some url ->
-            (* The heap-dump endpoint is not wired on the server yet. *)
-            prerr_endline (Stats_debug.heap_dump_unsupported_error url);
-            1)
+        | Some endpoint ->
+            let directory =
+              Stats_debug.heap_dump_directory ~cwd:(Sys.getcwd ())
+                (value_of parsed "--directory")
+            in
+            let base =
+              let url = endpoint.Service.url in
+              if String.length url > 0 && url.[String.length url - 1] = '/'
+              then String.sub url 0 (String.length url - 1)
+              else url
+            in
+            let url =
+              base ^ "/api/debug/heap-dump"
+              ^ (match directory with
+                 | Some dir ->
+                     "?directory=" ^ Credential_chain.url_encode dir
+                 | None -> "")
+            in
+            (match
+               Credential_chain.http ~meth:"POST"
+                 ~headers:(Service.auth_headers endpoint) url
+             with
+             | Ok (404, _) ->
+                 prerr_endline
+                   (Stats_debug.heap_dump_unsupported_error endpoint.url);
+                 1
+             | Ok (status, body) when status >= 200 && status < 300 -> (
+                 match Json.parse body with
+                 | Ok json -> (
+                     match Json.find "path" json with
+                     | Some (Json.String path) ->
+                         if
+                           Stats_debug.heap_dump_directory_ignored ~directory
+                             ~snapshot_path:path
+                         then
+                           prerr_endline
+                             Stats_debug.heap_dump_ignored_directory_warning;
+                         print_endline path;
+                         0
+                     | _ ->
+                         prerr_endline body;
+                         1)
+                 | Error _ ->
+                     prerr_endline body;
+                     1)
+             | Ok (_, body) ->
+                 let message =
+                   match Json.parse body with
+                   | Ok json -> (
+                       match Json.find "message" json with
+                       | Some (Json.String message) -> message
+                       | _ -> body)
+                   | Error _ -> body
+                 in
+                 prerr_endline message;
+                 1
+             | Error message ->
+                 prerr_endline message;
+                 1))
 
 let debug_command args =
   if parent_help_wins [ "paths"; "agents"; "config"; "heap-dump" ] args

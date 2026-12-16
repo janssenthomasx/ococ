@@ -13,9 +13,9 @@
    x-goog-api-key, Bedrock bearer-or-SigV4 (settings/env/shared
    credentials file), Vertex express api key or OAuth bearer.
    Application-default-credentials token minting and the AWS default
-   chain beyond env/shared-credentials are not implemented; those
-   paths fail as provider.auth instead of sending unauthenticated
-   requests. *)
+   chain resolve through Credential_chain at prepare time (fresh on
+   every request, like the original SDK chains); only a chain that
+   produces nothing fails as provider.auth. *)
 
 module RP = Runner_provider
 module Vertex = Provider_bedrock.Vertex
@@ -1125,21 +1125,57 @@ let prepare config (request : Session_runner.request) =
     | Ok resolved ->
         (* Credential-chain plans that cannot produce auth fail here
            instead of sending an unauthenticated request. *)
-        (match (resolved.bedrock_auth, resolved.vertex_auth) with
-         | Some (Provider_bedrock.Default_chain _), _ ->
-             Error
-               (auth_error
-                  "Amazon Bedrock credentials could not be resolved from \
-                   the default credential chain")
-         | _, Some Vertex.Application_default_credentials ->
-             Error
-               (auth_error
-                  "Google Vertex application default credentials are not \
-                   available; configure accessToken or apiKey")
-         | _ -> let resolved, transport_request =
-             prepare_extended config request resolved
-           in
-           Ok (Extended (resolved, transport_request)))
+        let resolved =
+          match resolved.bedrock_auth with
+          | Some (Provider_bedrock.Default_chain { region; profile }) -> (
+              match
+                Credential_chain.aws_default_chain ~getenv:config.RP.getenv
+                  ~region ?profile ()
+              with
+              | Some credentials ->
+                  Ok
+                    {
+                      resolved with
+                      bedrock_auth =
+                        Some (Provider_bedrock.Sigv4_auth credentials);
+                    }
+              | None ->
+                  Error
+                    (auth_error
+                       "AWS default credential chain failed: could not \
+                        load credentials from any providers"))
+          | _ -> Ok resolved
+        in
+        match resolved with
+        | Error _ as error -> error
+        | Ok resolved -> (
+            match resolved.vertex_auth with
+            | Some Vertex.Application_default_credentials -> (
+                match
+                  Credential_chain.google_adc_token
+                    ~getenv:config.RP.getenv ()
+                with
+                | Some token ->
+                    let resolved =
+                      {
+                        resolved with
+                        vertex_auth = Some (Vertex.OAuth_bearer token);
+                      }
+                    in
+                    let resolved, transport_request =
+                      prepare_extended config request resolved
+                    in
+                    Ok (Extended (resolved, transport_request))
+                | None ->
+                    Error
+                      (auth_error
+                         "Google Vertex application default credentials are \
+                          not available; configure accessToken or apiKey"))
+            | _ ->
+                let resolved, transport_request =
+                  prepare_extended config request resolved
+                in
+                Ok (Extended (resolved, transport_request)))
 
 (* ---------- transport wrappers ---------- *)
 

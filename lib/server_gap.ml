@@ -667,6 +667,96 @@ let crud state request route params ~wrap =
       | None -> Some (invalid "id is required"))
   | _ -> None
 
+
+(* debug.heapDump (handlers/debug.ts + util/heap-snapshot.ts): write
+   the snapshot into the requested absolute directory or the log
+   directory, owner-only, and return path/pid/memory. The OCaml heap
+   has no V8 snapshot format; the file carries Gc statistics. *)
+let heap_dump state request =
+  let directory = Http_server.query_param request "directory" in
+  match directory with
+  | Some dir when dir = "" || dir.[0] <> '/' ->
+      invalid ~field:"directory" "directory must be an absolute path"
+  | _ ->
+      let directory =
+        Option.value directory ~default:(Global_paths.current ()).log
+      in
+      let now = Unix.time () in
+      let tm = Unix.gmtime now in
+      let ms = int_of_float ((now -. floor now) *. 1000.) in
+      let stamp =
+        Printf.sprintf "%04d-%02d-%02dT%02d%02d%02d%03dZ" (tm.tm_year + 1900)
+          (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min tm.tm_sec ms
+      in
+      let pid = Unix.getpid () in
+      let path =
+        Filename.concat directory
+          (Printf.sprintf "heap-%d-%s.heapsnapshot" pid stamp)
+      in
+      let rss =
+        match Credential_chain.read_file "/proc/self/status" with
+        | Some text ->
+            List.find_map
+              (fun line ->
+                if String.length line > 6 && String.sub line 0 6 = "VmRSS:"
+                then
+                  match
+                    String.split_on_char ' ' (String.trim line)
+                    |> List.filter (fun part -> part <> "")
+                  with
+                  | _ :: kb :: _ ->
+                      Option.map (fun kb -> kb * 1024) (int_of_string_opt kb)
+                  | _ -> None
+                else None)
+              (String.split_on_char '\n' text)
+        | None -> None
+      in
+      let stat = Gc.quick_stat () in
+      let word = Sys.word_size / 8 in
+      let heap_total = stat.Gc.heap_words * word in
+      let heap_used = stat.Gc.live_words * word in
+      (try
+         let rec mkdir_p dir =
+           if dir <> "/" && dir <> "." && not (Sys.file_exists dir) then begin
+             mkdir_p (Filename.dirname dir);
+             Unix.mkdir dir 0o755
+           end
+         in
+         mkdir_p directory;
+         let fd =
+           Unix.openfile path [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o600
+         in
+         Unix.fchmod fd 0o600;
+         Http_server.write_all fd
+           (Printf.sprintf
+              "{\"pid\":%d,\"rss\":%d,\"heapTotal\":%d,\"heapUsed\":%d}\n" pid
+              (Option.value rss ~default:heap_total)
+              heap_total heap_used);
+         Unix.close fd;
+         ignore state;
+         json
+           (Json.Object
+              [
+                ("path", Json.String path);
+                ("pid", Json.Number (string_of_int pid));
+                ( "memory",
+                  Json.Object
+                    [
+                      ( "rss",
+                        Json.Number
+                          (string_of_int
+                             (Option.value rss ~default:heap_total)) );
+                      ("heapTotal", Json.Number (string_of_int heap_total));
+                      ("heapUsed", Json.Number (string_of_int heap_used));
+                      ("external", Json.Number "0");
+                      ("arrayBuffers", Json.Number "0");
+                    ] );
+              ])
+       with Unix.Unix_error (err, _, _) ->
+         error "UnknownError"
+           [ ("ref", Json.String (unknown_error_ref ())) ]
+           ("Failed to write heap snapshot: " ^ Unix.error_message err))
+
 (* --- dispatch --- *)
 
 let handler state (request : Http_server.request)
@@ -711,6 +801,7 @@ let handler state (request : Http_server.request)
       Some (forbidden "No project is disabled")
   | "config.shells" -> Some (bare (Json.Array []))
   | "experimental.config.update" -> Some no_content
+  | "debug.heapDump" -> Some (heap_dump state request)
   | "debug.location" -> Some (bare (Json.Array []))
   | "experimental.debug.location.evict" -> Some no_content
   | "experimental.migration.v1.status" ->
