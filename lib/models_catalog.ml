@@ -1,0 +1,1572 @@
+(* Models catalog, mirroring opencode:
+   - source shape and normalization: packages/core/src/models-dev.ts
+     (SourceProvider/SourceModel, TYPES, route choice, cost/limit/
+     modality handling, openai-codex/openai-chatgpt never become
+     providers, cache entry shape and cache key)
+   - v1 catalogs: packages/core/src/models-dev/v1.ts (a provider with
+     an [npm] field is v1 and is converted before decoding)
+   - plugin preparation: packages/core/src/plugin/models-dev.ts
+     (deprecated aliases/models and Bedrock profile-only models are
+     filtered, chat models must support text)
+   - config overlay: packages/core/src/config/plugin/provider.ts
+     (canonical copy, activation enabled, provider/model overlays,
+     configured default model) with schema in
+     packages/schema/src/config/provider.ts
+   - availability: packages/core/src/provider.ts (activation plus
+     integration connections; env names count when non-empty) and
+     packages/core/src/plugin/provider/configured.ts
+     (settings.apiKey non-empty)
+   - default/small/resolve: packages/core/src/model.ts
+   No network access here: fetching models.dev is the caller's job. *)
+
+type activation = Auto | Enabled | Disabled
+
+type cost = {
+  tier_size : int option;
+  input : float;
+  output : float;
+  cache_read : float;
+  cache_write : float;
+}
+
+type capabilities = {
+  tools : bool;
+  input : string list;
+  output : string list;
+  temperature : bool option;
+}
+
+type variant = {
+  id : string;
+  settings : Json.t option;
+  headers : (string * string) list option;
+  body : Json.t option;
+}
+
+type model_info = {
+  id : string;
+  model_id : string;
+  provider_id : string;
+  canonical : string option;
+  type_ : string;
+  family : string option;
+  name : string;
+  package : string option;
+  settings : Json.t option;
+  headers : (string * string) list option;
+  body : Json.t option;
+  capabilities : capabilities;
+  variants : variant list;
+  released : float;
+  cost : cost list;
+  status : string;
+  enabled : bool;
+  limit_context : int;
+  limit_input : int option;
+  limit_output : int;
+}
+
+type provider_info = {
+  id : string;
+  canonical : string option;
+  integration_id : string option;
+  name : string;
+  activation : activation;
+  package : string;
+  settings : Json.t option;
+  headers : (string * string) list option;
+  body : Json.t option;
+  identity : string option;
+}
+
+type snapshot = {
+  provider : provider_info;
+  models : model_info list;
+  environment : string list;
+}
+
+type catalog = snapshot list
+
+let default_source = "https://models.opencode.ai"
+
+let model_types =
+  [
+    "chat";
+    "decision";
+    "image";
+    "video";
+    "realtime";
+    "embedding";
+    "transcription";
+    "speech";
+  ]
+
+let catalog_path =
+  "/experimental/v2.0/api.json?type=" ^ String.concat "," model_types
+  ^ "&include=openai-codex,openai-chatgpt"
+
+let cache_ttl_ms = 5 * 60 * 1000
+
+(* models-dev.ts cacheKey: the default source has a fixed key; other
+   sources append Hash.fast(source), which is not reproduced here. *)
+let cache_key source =
+  if source = default_source then "models-dev:v8:catalog"
+  else "models-dev:v8:catalog:" ^ Digest.to_hex (Digest.string source)
+
+let cache_meta_key source = cache_key source ^ ":meta"
+
+let empty_provider id =
+  {
+    id;
+    canonical = None;
+    integration_id = None;
+    name = id;
+    activation = Auto;
+    package = "";
+    settings = None;
+    headers = None;
+    body = None;
+    identity = None;
+  }
+
+(* Model.Info.default in packages/schema/src/model.ts. *)
+let default_model provider_id id =
+  {
+    id;
+    model_id = id;
+    provider_id;
+    canonical = None;
+    type_ = "chat";
+    family = None;
+    name = id;
+    package = None;
+    settings = None;
+    headers = None;
+    body = None;
+    capabilities =
+      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None };
+    variants = [];
+    released = 0.;
+    cost = [];
+    status = "active";
+    enabled = true;
+    limit_context = 200_000;
+    limit_input = None;
+    limit_output = 32_000;
+  }
+
+let supports_text (model : model_info) =
+  let has_text items =
+    items = []
+    || List.exists
+         (fun item ->
+           String.length item >= 4 && String.sub item 0 4 = "text")
+         items
+  in
+  has_text model.capabilities.input && has_text model.capabilities.output
+
+(* --- JSON helpers --- *)
+
+let field name value = Json.find name value
+let field_string name value = Option.bind (field name value) Json.as_string
+let field_bool name value = Option.bind (field name value) Json.as_bool
+let field_float name value = Option.bind (field name value) Json.as_float
+let field_int name value = Option.bind (field name value) Json.as_int
+
+let field_string_list name value =
+  match field name value with
+  | Some (Json.Array items) ->
+      let strings = List.filter_map Json.as_string items in
+      if List.length strings = List.length items then Some strings else None
+  | _ -> None
+
+let headers_of_json = function
+  | Json.Object fields ->
+      Some
+        (List.filter_map
+           (fun (key, value) ->
+             Option.map (fun text -> (key, text)) (Json.as_string value))
+           fields)
+  | _ -> None
+
+let json_number value =
+  if Float.is_integer value && abs_float value < 9.007199254740992e15 then
+    Json.Number (string_of_int (int_of_float value))
+  else Json.Number (Printf.sprintf "%.15g" value)
+
+let opt_field name encode = function
+  | None -> []
+  | Some value -> [ (name, encode value) ]
+
+(* Provider.mergeOverlay: records merge recursively, overlay wins. *)
+let rec merge_json base overlay =
+  match (base, overlay) with
+  | Json.Object left, Json.Object right ->
+      let merged =
+        List.fold_left
+          (fun acc (key, value) ->
+            match List.assoc_opt key acc with
+            | Some existing ->
+                (key, merge_json existing value) :: List.remove_assoc key acc
+            | None -> acc @ [ (key, value) ])
+          left right
+      in
+      Json.Object merged
+  | _, value -> value
+
+let merge_overlay base overlay =
+  match (base, overlay) with
+  | None, value | value, None -> value
+  | Some left, Some right -> Some (merge_json left right)
+
+(* Provider.mergeHeaders: case-insensitive keys, overlay wins. *)
+let merge_headers base overlay =
+  match (base, overlay) with
+  | None, value | value, None -> value
+  | Some left, Some right ->
+      Some
+        (List.fold_left
+           (fun acc (key, value) ->
+             let lower = String.lowercase_ascii key in
+             List.filter
+               (fun (other, _) -> String.lowercase_ascii other <> lower)
+               acc
+             @ [ (key, value) ])
+           left right)
+
+(* --- models.dev source decoding --- *)
+
+let modality value =
+  if value = "application/pdf" then "pdf"
+  else
+    match String.index_opt value '/' with
+    | Some index ->
+        let kind = String.sub value 0 index in
+        if List.mem kind [ "text"; "image"; "audio"; "video" ] then kind
+        else value
+    | None -> value
+
+let modalities values =
+  List.fold_left
+    (fun acc value ->
+      let kind = modality value in
+      if List.mem kind acc then acc else acc @ [ kind ])
+    [] values
+
+(* Date.parse of a YYYY-MM-DD release date, as epoch milliseconds. *)
+let released_ms date =
+  let parts = String.split_on_char '-' date in
+  match parts with
+  | [ year; month; day ] -> (
+      match
+        ( int_of_string_opt year,
+          int_of_string_opt month,
+          int_of_string_opt day )
+      with
+      | Some y, Some m, Some d ->
+          (* Howard Hinnant's days_from_civil. *)
+          let y = if m <= 2 then y - 1 else y in
+          let era = (if y >= 0 then y else y - 399) / 400 in
+          let yoe = y - era * 400 in
+          let mp = if m > 2 then m - 3 else m + 9 in
+          let doy = ((153 * mp + 2) / 5) + d - 1 in
+          let doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy in
+          let days = (era * 146097) + doe - 719468 in
+          float_of_int days *. 86_400_000.
+      | _ -> 0.)
+  | _ -> 0.
+
+let zero_cost =
+  { tier_size = None; input = 0.; output = 0.; cache_read = 0.; cache_write = 0. }
+
+let cache_write_price cache =
+  let first = function
+    | Some (Json.Number _ as value) -> Json.as_float value
+    | Some (Json.Object ((_, value) :: _)) -> Json.as_float value
+    | _ -> None
+  in
+  match first (field "write" cache) with
+  | Some _ as value -> value
+  | None ->
+      Option.bind (field "explicit" cache) (fun explicit ->
+          first (field "write" explicit))
+
+(* Only per-token text prices are kept; anything else prices as free. *)
+let decode_cost value =
+  let text = Option.bind value (field "text") in
+  let input = Option.bind text (field "input") in
+  let output = Option.bind text (field "output") in
+  let per_token entry =
+    match field_string "unit" entry with
+    | None | Some "token" -> true
+    | Some _ -> false
+  in
+  match (input, output) with
+  | Some input, Some output
+    when per_token input && per_token output
+         && field_float "price" input <> None
+         && field_float "price" output <> None ->
+      let cache = field "cache" input in
+      [
+        {
+          tier_size = None;
+          input = Option.value (field_float "price" input) ~default:0.;
+          output = Option.value (field_float "price" output) ~default:0.;
+          cache_read =
+            Option.value
+              (Option.bind cache (field_float "read"))
+              ~default:0.;
+          cache_write =
+            Option.value
+              (Option.bind cache cache_write_price)
+              ~default:0.;
+        };
+      ]
+  | _ -> [ zero_cost ]
+
+type route = { package : string option; base_url : string option }
+
+let ends_with suffix value =
+  let len = String.length value and slen = String.length suffix in
+  len >= slen && String.sub value (len - slen) slen = suffix
+
+(* route() in models-dev.ts, without the bundled-entrypoint check:
+   an unknown @opencode/ai entrypoint is kept here instead of being
+   treated as no package (see gaps in the section report). *)
+let decode_route ~provider_id ~type_ ~recommended model =
+  match field "api" model with
+  | Some (Json.Object apis) ->
+      let entries =
+        List.filter_map
+          (fun (protocol, entry) ->
+            match entry with
+            | Json.Object _ -> Some (protocol, entry)
+            | _ -> None)
+          apis
+      in
+      let sdk entry name =
+        Option.bind (field "sdk" entry) (field_string name)
+      in
+      let package_of entry =
+        match sdk entry "opencodeai" with
+        | Some _ as value -> value
+        | None ->
+            Option.map
+              (fun name ->
+                if String.length name >= 7 && String.sub name 0 7 = "aisdk:"
+                then name
+                else "aisdk:" ^ name)
+              (sdk entry "aisdk")
+      in
+      let base_url entry =
+        match field_string "base_url" entry with
+        | Some "" | None -> None
+        | Some _ as value -> value
+      in
+      if type_ = "realtime" then
+        match entries with
+        | (_, entry) :: _ ->
+            Some { package = None; base_url = base_url entry }
+        | [] -> None
+      else
+        let suffix = if type_ = "speech" then "/speech" else "/" ^ type_ ^ "s" in
+        let eligible (_, entry) =
+          if type_ = "chat" then package_of entry <> None
+          else
+            match sdk entry "opencodeai" with
+            | Some name -> ends_with suffix name
+            | None -> false
+        in
+        let preferred =
+          if provider_id = "google-vertex" then None
+          else
+            match recommended with
+            | Some protocol ->
+                List.find_opt
+                  (fun entry -> fst entry = protocol && eligible entry)
+                  entries
+            | None -> None
+        in
+        let chosen =
+          match preferred with
+          | Some _ as value -> value
+          | None -> List.find_opt eligible entries
+        in
+        Option.map
+          (fun (_, entry) ->
+            { package = package_of entry; base_url = base_url entry })
+          chosen
+  | _ -> None
+
+let decode_source_model ~provider_id value =
+  match
+    ( field_string "id" value,
+      field_string "type" value,
+      field_string "name" value,
+      field_string "release_date" value,
+      field "modalities" value,
+      field "capabilities" value,
+      field "api" value )
+  with
+  | Some id, Some type_, Some name, Some release_date, Some modalities_json,
+    Some capabilities_json, Some (Json.Object _) ->
+      if not (List.mem type_ model_types) then None
+      else
+        let input = field_string_list "input" modalities_json in
+        let output = field_string_list "output" modalities_json in
+        let tools =
+          Option.bind (field "tools" capabilities_json) (field_bool "supported")
+        in
+        let reasoning = field "reasoning" capabilities_json in
+        (match (input, output, tools, reasoning) with
+         | Some input, Some output, Some tools, Some reasoning ->
+             let recommended =
+               match field "recommended_api" value with
+               | Some (Json.String protocol) -> Some protocol
+               | _ -> None
+             in
+             Option.map
+               (fun route ->
+                 let variants =
+                   match field_bool "supported" reasoning with
+                   | Some true ->
+                       Option.value (field_string_list "effort" reasoning)
+                         ~default:[]
+                       |> List.map (fun id ->
+                              ({ id; settings = None; headers = None; body = None } : variant))
+                   | _ -> []
+                 in
+                 let limit = field "limit" value in
+                 let status =
+                   match field_string "status" value with
+                   | Some ("alpha" | "beta" | "deprecated" as status) -> status
+                   | _ -> "active"
+                 in
+                 ( route,
+                   {
+                     id;
+                     model_id = id;
+                     provider_id;
+                     canonical = None;
+                     type_;
+                     family = field_string "family" value;
+                     name;
+                     package = route.package;
+                     settings =
+                       Option.map
+                         (fun url ->
+                           Json.Object [ ("baseURL", Json.String url) ])
+                         route.base_url;
+                     headers = None;
+                     body = None;
+                     capabilities =
+                       {
+                         tools;
+                         input = modalities input;
+                         output = modalities output;
+                         temperature =
+                           field_bool "temperature" capabilities_json;
+                       };
+                     variants;
+                     released = released_ms release_date;
+                     cost = decode_cost (field "cost" value);
+                     status;
+                     enabled = true;
+                     limit_context =
+                       Option.value
+                         (Option.bind limit (field_int "context"))
+                         ~default:0;
+                     limit_input = Option.bind limit (field_int "input");
+                     limit_output =
+                       Option.value
+                         (Option.bind limit (field_int "output"))
+                         ~default:0;
+                   } ))
+               (decode_route ~provider_id ~type_ ~recommended value)
+         | _ -> None)
+  | _ -> None
+
+let most_common values =
+  let counts =
+    List.fold_left
+      (fun acc value ->
+        match List.assoc_opt value acc with
+        | Some count -> (value, count + 1) :: List.remove_assoc value acc
+        | None -> (value, 1) :: acc)
+      [] values
+  in
+  match
+    List.fold_left
+      (fun best (value, count) ->
+        match best with
+        | Some (_, best_count) when best_count >= count -> best
+        | _ -> Some (value, count))
+      None counts
+  with
+  | Some (value, _) -> Some value
+  | None -> None
+
+let decode_source_provider value =
+  match
+    ( field_string "id" value,
+      field_string "name" value,
+      field_string_list "env" value,
+      field "models" value )
+  with
+  | Some id, Some name, Some environment, Some (Json.Object models) ->
+      if id = "openai-codex" || id = "openai-chatgpt" then None
+      else
+        let sources =
+          List.filter_map
+            (fun (_, model) -> decode_source_model ~provider_id:id model)
+            models
+        in
+        if sources = [] then None
+        else
+          let packaged =
+            List.filter_map (fun (route, _) -> route.package) sources
+          in
+          (match most_common packaged with
+           | None -> None
+           | Some package ->
+               let urls =
+                 List.filter_map
+                   (fun (route, _) ->
+                     Option.map (fun _ -> route.base_url) route.package)
+                   sources
+               in
+               let base_url =
+                 if List.for_all (fun url -> url <> None) urls then
+                   most_common (List.filter_map Fun.id urls)
+                 else None
+               in
+               let models =
+                 List.map
+                   (fun (route, (model : model_info)) ->
+                     let settings =
+                       match (route.base_url, base_url) with
+                       | Some url, Some provider_url when url = provider_url ->
+                           None
+                       | Some url, _ ->
+                           Some
+                             (Json.Object [ ("baseURL", Json.String url) ])
+                       | None, _ -> None
+                     in
+                     {
+                       model with
+                       package =
+                         (if route.package = Some package then None
+                          else route.package);
+                       settings;
+                     })
+                   sources
+               in
+               Some
+                 {
+                   provider =
+                     {
+                       (empty_provider id) with
+                       name;
+                       activation = Auto;
+                       package;
+                       settings =
+                         Option.map
+                           (fun url ->
+                             Json.Object [ ("baseURL", Json.String url) ])
+                           base_url;
+                     };
+                   models;
+                   environment;
+                 })
+  | _ -> None
+
+(* --- v1 conversion (models-dev/v1.ts, simplified) --- *)
+
+let is_v1_provider value = field_string "npm" value <> None
+
+let convert_v1_provider value =
+  match
+    ( field_string "id" value,
+      field_string "name" value,
+      field_string_list "env" value,
+      field_string "npm" value,
+      field "models" value )
+  with
+  | Some id, Some name, Some environment, Some npm, Some (Json.Object models) ->
+      let provider_api = field_string "api" value in
+      let convert (key, model) =
+        match
+          ( field_string "id" model,
+            field_string "name" model,
+            field_string "release_date" model )
+        with
+        | Some model_id, Some model_name, Some release_date ->
+            let model_provider = field "provider" model in
+            let package =
+              Option.value
+                (Option.bind model_provider (field_string "npm"))
+                ~default:npm
+            in
+            let api_url =
+              match Option.bind model_provider (field_string "api") with
+              | Some _ as url -> url
+              | None -> provider_api
+            in
+            let modalities_json = field "modalities" model in
+            let input =
+              Option.value
+                (Option.bind modalities_json (field_string_list "input"))
+                ~default:[ "text" ]
+            in
+            let output =
+              Option.value
+                (Option.bind modalities_json (field_string_list "output"))
+                ~default:[ "text" ]
+            in
+            let cost =
+              match field "cost" model with
+              | Some cost ->
+                  let cache =
+                    Json.Object
+                      (opt_field "read" json_number
+                         (field_float "cache_read" cost)
+                       @ opt_field "write" json_number
+                           (field_float "cache_write" cost))
+                  in
+                  let input =
+                    Json.Object
+                      (opt_field "price" json_number
+                         (field_float "input" cost)
+                       @ [ ("cache", cache) ])
+                  in
+                  let output =
+                    Json.Object
+                      (opt_field "price" json_number
+                         (field_float "output" cost))
+                  in
+                  Json.Object
+                    [
+                      ( "text",
+                        Json.Object [ ("input", input); ("output", output) ]
+                      );
+                    ]
+              | None -> Json.Null
+            in
+            let converted =
+              Json.Object
+                ([
+                   ("id", Json.String model_id);
+                   ( "type",
+                     Json.String
+                       (Option.value (field_string "type" model)
+                          ~default:"chat") );
+                   ("name", Json.String model_name);
+                   ("release_date", Json.String release_date);
+                   ( "modalities",
+                     Json.Object
+                       [
+                         ( "input",
+                           Json.Array (List.map (fun s -> Json.String s) input)
+                         );
+                         ( "output",
+                           Json.Array
+                             (List.map (fun s -> Json.String s) output) );
+                       ] );
+                   ( "capabilities",
+                     Json.Object
+                       ([
+                         ( "tools",
+                           Json.Object
+                             [
+                               ( "supported",
+                                 Json.Bool
+                                   (Option.value
+                                      (field_bool "tool_call" model)
+                                      ~default:true) );
+                             ] );
+                         ( "reasoning",
+                           Json.Object
+                             [
+                               ( "supported",
+                                 Json.Bool
+                                   (Option.value
+                                      (field_bool "reasoning" model)
+                                      ~default:false) );
+                             ] );
+                        ]
+                        @ opt_field "temperature"
+                            (fun value -> Json.Bool value)
+                            (field_bool "temperature" model)) );
+                   ( "api",
+                     Json.Object
+                       [
+                         ( "chat-completions",
+                           Json.Object
+                             (opt_field "base_url"
+                                (fun url -> Json.String url)
+                                api_url
+                              @ [
+                                  ( "sdk",
+                                    Json.Object
+                                      [ ("aisdk", Json.String package) ] );
+                                ]) );
+                       ] );
+                 ]
+                 @ opt_field "family" (fun s -> Json.String s)
+                     (field_string "family" model)
+                 @ opt_field "status" (fun s -> Json.String s)
+                     (field_string "status" model)
+                 @ opt_field "limit" Fun.id (field "limit" model)
+                 @ (if cost = Json.Null then [] else [ ("cost", cost) ]))
+            in
+            Some (key, converted)
+        | _ -> None
+      in
+      Some
+        (Json.Object
+           [
+             ("id", Json.String id);
+             ("name", Json.String name);
+             ( "env",
+               Json.Array (List.map (fun s -> Json.String s) environment) );
+             ("models", Json.Object (List.filter_map convert models));
+           ])
+  | _ -> None
+
+(* decodeSnapshot: a catalog object keyed by provider id. Providers or
+   models that do not decode are skipped, never failing the catalog. *)
+let decode_catalog = function
+  | Json.Object providers ->
+      List.filter_map
+        (fun (_, value) ->
+          let value =
+            if is_v1_provider value then
+              Option.value (convert_v1_provider value) ~default:Json.Null
+            else value
+          in
+          decode_source_provider value)
+        providers
+  | _ -> []
+
+let decode_catalog_text text =
+  match Json.parse text with
+  | Ok value -> Ok (decode_catalog value)
+  | Error error -> Error error
+
+(* plugin/models-dev.ts snapshots(): deprecated aliases and models,
+   non-text chat models, and Bedrock profile-only models are dropped. *)
+let bedrock_profile_only_ids =
+  [
+    "amazon.nova-2-lite-v1:0";
+    "anthropic.claude-fable-5";
+    "anthropic.claude-fable-5-1";
+    "anthropic.claude-haiku-4-5-20251001-v1:0";
+    "anthropic.claude-haiku-5-5";
+    "anthropic.claude-opus-4-1-20250805-v1:0";
+    "anthropic.claude-opus-4-5-20251101-v1:0";
+    "anthropic.claude-opus-4-7";
+    "anthropic.claude-opus-4-8";
+    "anthropic.claude-opus-5";
+    "anthropic.claude-sonnet-4-5-20250929-v1:0";
+    "anthropic.claude-sonnet-5";
+    "anthropic.claude-sonnet-5-5";
+    "deepseek.r1-v1:0";
+    "meta.llama4-maverick-17b-instruct-v1:0";
+    "meta.llama4-scout-17b-instruct-v1:0";
+    "mistral.pixtral-large-2502-v1:0";
+    "writer.palmyra-x4-v1:0";
+    "writer.palmyra-x5-v1:0";
+  ]
+
+let prepare catalog =
+  catalog
+  |> List.filter (fun snapshot ->
+         snapshot.provider.id <> "azure-cognitive-services"
+         && snapshot.provider.id <> "google-vertex-anthropic")
+  |> List.map (fun snapshot ->
+         {
+           snapshot with
+           models =
+             List.filter
+               (fun (model : model_info) ->
+                 model.status <> "deprecated"
+                 && (model.type_ <> "chat" || supports_text model)
+                 && not
+                      (snapshot.provider.id = "amazon-bedrock"
+                      && List.mem model.model_id bedrock_profile_only_ids))
+               snapshot.models;
+         })
+
+(* --- config overlay --- *)
+
+let overlay_cost value =
+  let one entry =
+    match (field_float "input" entry, field_float "output" entry) with
+    | Some input, Some output ->
+        let cache = field "cache" entry in
+        Some
+          {
+            tier_size =
+              Option.bind (field "tier" entry) (field_int "size");
+            input;
+            output;
+            cache_read =
+              Option.value (Option.bind cache (field_float "read")) ~default:0.;
+            cache_write =
+              Option.value
+                (Option.bind cache (field_float "write"))
+                ~default:0.;
+          }
+    | _ -> None
+  in
+  match value with
+  | Json.Array entries -> List.filter_map one entries
+  | entry -> Option.to_list (one entry)
+
+let overlay_model provider_id id base (config : Json.t) =
+  let model = Option.value base ~default:(default_model provider_id id) in
+  let capabilities =
+    match field "capabilities" config with
+    | Some caps ->
+        {
+          tools =
+            Option.value (field_bool "tools" caps)
+              ~default:model.capabilities.tools;
+          input =
+            Option.value (field_string_list "input" caps)
+              ~default:model.capabilities.input;
+          output =
+            Option.value (field_string_list "output" caps)
+              ~default:model.capabilities.output;
+          temperature =
+            (match field_bool "temperature" caps with
+             | Some _ as value -> value
+             | None -> model.capabilities.temperature);
+        }
+    | None -> model.capabilities
+  in
+  let variants : variant list =
+    match field "variants" config with
+    | Some (Json.Array entries) ->
+        List.fold_left
+          (fun (acc : variant list) entry ->
+            match field_string "id" entry with
+            | None -> acc
+            | Some variant_id ->
+                let existing =
+                  List.find_opt (fun (variant : variant) -> variant.id = variant_id) acc
+                in
+                let base_variant =
+                  Option.value existing
+                    ~default:
+                      ({ id = variant_id; settings = None; headers = None; body = None } : variant)
+                in
+                let updated =
+                  {
+                    base_variant with
+                    settings =
+                      merge_overlay base_variant.settings
+                        (field "settings" entry);
+                    headers =
+                      merge_headers base_variant.headers
+                        (Option.bind (field "headers" entry) headers_of_json);
+                    body =
+                      merge_overlay base_variant.body (field "body" entry);
+                  }
+                in
+                List.filter (fun (variant : variant) -> variant.id <> variant_id) acc
+                @ [ updated ])
+          model.variants entries
+    | _ -> model.variants
+  in
+  let limit = field "limit" config in
+  {
+    model with
+    id;
+    provider_id;
+    model_id =
+      Option.value (field_string "modelID" config) ~default:model.model_id;
+    type_ = Option.value (field_string "type" config) ~default:model.type_;
+    family =
+      (match field_string "family" config with
+       | Some _ as value -> value
+       | None -> model.family);
+    name =
+      (match field_string "name" config with
+       | Some name when name <> "" -> name
+       | _ -> model.name);
+    package =
+      (match field_string "package" config with
+       | Some _ as value -> value
+       | None -> model.package);
+    settings = merge_overlay model.settings (field "settings" config);
+    headers =
+      merge_headers model.headers
+        (Option.bind (field "headers" config) headers_of_json);
+    body = merge_overlay model.body (field "body" config);
+    capabilities;
+    variants;
+    released =
+      (match field_string "releaseDate" config with
+       | Some date -> released_ms (if String.length date = 7 then date ^ "-01" else date)
+       | None -> model.released);
+    cost =
+      (match field "cost" config with
+       | Some value -> overlay_cost value
+       | None -> model.cost);
+    enabled =
+      (match field_bool "disabled" config with
+       | Some disabled -> not disabled
+       | None -> model.enabled);
+    limit_context =
+      Option.value
+        (Option.bind limit (field_int "context"))
+        ~default:model.limit_context;
+    limit_input =
+      (match Option.bind limit (field_int "input") with
+       | Some _ as value -> value
+       | None -> model.limit_input);
+    limit_output =
+      Option.value
+        (Option.bind limit (field_int "output"))
+        ~default:model.limit_output;
+  }
+
+let remove_base_url settings =
+  match settings with
+  | Some (Json.Object fields) ->
+      let fields = List.remove_assoc "baseURL" fields in
+      if fields = [] then None else Some (Json.Object fields)
+  | value -> value
+
+(* Applies Config providers/models onto the catalog and returns the
+   configured default model reference, if any. A configured provider
+   is activation enabled; canonical copies the source provider and
+   its models before overlaying. *)
+let apply_config catalog (config : Config.t) =
+  let configured = Option.value config.providers ~default:[] in
+  let find_snapshot id =
+    List.find_opt (fun snapshot -> snapshot.provider.id = id) catalog
+  in
+  let result =
+    List.fold_left
+      (fun acc (provider_id, (item : Config.provider)) ->
+        let current =
+          List.find_opt (fun snapshot -> snapshot.provider.id = provider_id) acc
+        in
+        let source_id =
+          Option.value item.canonical
+            ~default:
+              (match current with
+               | Some snapshot ->
+                   Option.value snapshot.provider.canonical
+                     ~default:provider_id
+               | None -> provider_id)
+        in
+        let source = find_snapshot source_id in
+        let changed =
+          match (item.canonical, current) with
+          | Some canonical, Some snapshot ->
+              Some canonical <> snapshot.provider.canonical
+          | Some _, None -> true
+          | None, _ -> false
+        in
+        let base_provider, base_models, environment =
+          match (changed, source, current) with
+          | true, Some source, _ ->
+              ( { source.provider with id = provider_id },
+                source.models,
+                source.environment )
+          | _, _, Some current ->
+              (current.provider, current.models, current.environment)
+          | _, Some source, None when source_id = provider_id ->
+              (source.provider, source.models, source.environment)
+          | _ -> (empty_provider provider_id, [], [])
+        in
+        let provider =
+          {
+            base_provider with
+            id = provider_id;
+            activation = Enabled;
+            canonical =
+              (match item.canonical with
+               | Some _ as value -> value
+               | None -> base_provider.canonical);
+            name =
+              (match item.name with
+               | Some name when name <> "" -> name
+               | _ -> base_provider.name);
+            package = Option.value item.package ~default:base_provider.package;
+            settings = merge_overlay base_provider.settings item.settings;
+            headers = merge_headers base_provider.headers item.headers;
+            body = merge_overlay base_provider.body item.body;
+            identity =
+              (match item.identity with
+               | Some _ as value -> value
+               | None -> base_provider.identity);
+          }
+        in
+        let environment =
+          match item.env with Some env -> env | None -> environment
+        in
+        let provider_base_url =
+          Option.bind item.settings (field_string "baseURL")
+        in
+        let models =
+          List.map
+            (fun (model : model_info) ->
+              let model = { model with provider_id } in
+              if provider_base_url <> None then
+                { model with settings = remove_base_url model.settings }
+              else model)
+            base_models
+        in
+        let models =
+          List.fold_left
+            (fun acc (model_id, model_config) ->
+              let base =
+                let wanted =
+                  Option.value (field_string "modelID" model_config)
+                    ~default:model_id
+                in
+                match
+                  List.find_opt (fun (model : model_info) -> model.id = wanted) acc
+                with
+                | Some _ as found -> found
+                | None ->
+                    (match source with
+                     | Some source ->
+                         List.find_opt
+                           (fun (model : model_info) -> model.id = wanted || model.id = model_id)
+                           source.models
+                     | None -> None)
+              in
+              let updated =
+                overlay_model provider_id model_id base model_config
+              in
+              List.filter (fun (model : model_info) -> model.id <> model_id) acc @ [ updated ])
+            models
+            (Option.value item.models ~default:[])
+        in
+        let snapshot = { provider; models; environment } in
+        if List.exists (fun s -> s.provider.id = provider_id) acc then
+          List.map
+            (fun s -> if s.provider.id = provider_id then snapshot else s)
+            acc
+        else acc @ [ snapshot ])
+      catalog configured
+  in
+  (result, config.model)
+
+(* --- availability --- *)
+
+let configured_api_key (provider : provider_info) =
+  match Option.bind provider.settings (field_string "apiKey") with
+  | Some key when key <> "" -> Some key
+  | _ -> None
+
+(* Provider.snapshot availability: disabled never, enabled always,
+   auto needs a connection. A connection is a stored credential
+   (connected_ids), a non-empty env value, or settings.apiKey. *)
+let provider_available ~getenv ~connected_ids (snapshot : snapshot) =
+  match snapshot.provider.activation with
+  | Disabled -> false
+  | Enabled -> true
+  | Auto ->
+      List.mem snapshot.provider.id connected_ids
+      || configured_api_key snapshot.provider <> None
+      || Provider_env.lookup ~getenv snapshot.environment <> None
+
+let available_catalog ~getenv ~connected_ids catalog =
+  List.filter (provider_available ~getenv ~connected_ids) catalog
+
+let all_models catalog =
+  List.concat_map (fun snapshot -> snapshot.models) catalog
+
+let find_model catalog provider_id model_id =
+  List.find_opt
+    (fun (model : model_info) -> model.provider_id = provider_id && model.id = model_id)
+    (all_models catalog)
+
+let preferred_free =
+  [ "big-pickle"; "deepseek-v4.1-flash-free"; "muse-spark-1.3-contributor-free" ]
+
+let prefer_free models =
+  let free_only =
+    models <> []
+    && List.for_all
+         (fun (model : model_info) ->
+           model.provider_id = "opencode"
+           && not (List.exists (fun (cost : cost) -> cost.input > 0.) model.cost))
+         models
+  in
+  if not free_only then models
+  else
+    let picks =
+      List.filter_map
+        (fun id -> List.find_opt (fun (model : model_info) -> model.id = id) models)
+        preferred_free
+    in
+    picks
+    @ List.filter (fun (model : model_info) -> not (List.mem model picks)) models
+
+(* Model.available: enabled chat models, newest release first. *)
+let available_models catalog =
+  all_models catalog
+  |> List.filter (fun (model : model_info) -> model.enabled && model.type_ = "chat")
+  |> List.sort (fun (left : model_info) (right : model_info) -> compare right.released left.released)
+  |> prefer_free
+
+let available_of_types catalog types =
+  if types = [] then available_models catalog
+  else
+    List.concat_map
+      (fun type_ ->
+        if type_ = "chat" then available_models catalog
+        else
+          all_models catalog
+          |> List.filter (fun (model : model_info) -> model.enabled && model.type_ = type_)
+          |> List.sort (fun (left : model_info) (right : model_info) -> compare right.released left.released))
+      types
+
+(* Model.default: configured default, then the most recent session's
+   model, then the first available text model. Only enabled models
+   count for the first two. *)
+let default_model catalog ~configured ~recent =
+  let enabled provider_id model_id =
+    match find_model catalog provider_id model_id with
+    | Some model when model.enabled && model.type_ = "chat" -> Some model
+    | _ -> None
+  in
+  let from_configured =
+    Option.bind configured (fun (ref : Model_ref.t) ->
+        enabled ref.provider_id ref.model_id)
+  in
+  let from_recent =
+    Option.bind recent (fun (provider_id, model_id) ->
+        enabled provider_id model_id)
+  in
+  match from_configured with
+  | Some _ as model -> model
+  | None -> (
+      match from_recent with
+      | Some _ as model -> model
+      | None -> List.find_opt supports_text (available_models catalog))
+
+(* Model.small: first active text model of the preferred families. *)
+let small_model catalog provider_id =
+  let models =
+    List.filter
+      (fun (model : model_info) ->
+        model.provider_id = provider_id && model.status = "active"
+        && List.exists
+             (fun item ->
+               String.length item >= 4 && String.sub item 0 4 = "text")
+             model.capabilities.input
+        && List.exists
+             (fun item ->
+               String.length item >= 4 && String.sub item 0 4 = "text")
+             model.capabilities.output)
+      (available_models catalog)
+  in
+  List.find_map
+    (fun family ->
+      List.find_opt (fun (model : model_info) -> model.family = Some family) models)
+    [ "gpt-luna"; "gemini-flash-lite"; "gemini-flash"; "claude-haiku" ]
+
+(* Model.resolveRef error wording. *)
+let resolve_ref catalog input =
+  match Model_ref.parse input with
+  | Error _ ->
+      Error
+        (Printf.sprintf
+           "Invalid model %S. Use \"providerID/modelID\" or \
+            \"providerID/modelID#variant\"."
+           input)
+  | Ok ref -> (
+      let model =
+        List.find_opt
+          (fun (model : model_info) ->
+            model.provider_id = ref.provider_id && model.id = ref.model_id)
+          (available_models catalog)
+      in
+      match model with
+      | None ->
+          let other =
+            List.find_opt
+              (fun (model : model_info) ->
+                model.provider_id = ref.provider_id
+                && model.id = ref.model_id)
+              (available_of_types catalog [ "image"; "video"; "decision" ])
+          in
+          Error
+            (match other with
+             | Some other ->
+                 Printf.sprintf
+                   "Model \"%s/%s\" is %s model; subagents need a chat \
+                    model. Use the models tool to find one."
+                   ref.provider_id ref.model_id
+                   (if other.type_ = "image" then "an image"
+                    else if other.type_ = "video" then "a video"
+                    else "a decision")
+             | None ->
+                 Printf.sprintf
+                   "Model \"%s/%s\" is not available. Use the models tool \
+                    to see what is available."
+                   ref.provider_id ref.model_id)
+      | Some model -> (
+          match ref.variant with
+          | None -> Ok ref
+          | Some variant ->
+              if List.exists (fun (v : variant) -> v.id = variant) model.variants then
+                Ok ref
+              else if model.variants = [] then
+                Error
+                  (Printf.sprintf
+                     "Model \"%s/%s\" has no variants. Omit the variant."
+                     ref.provider_id ref.model_id)
+              else
+                Error
+                  (Printf.sprintf
+                     "Variant \"%s\" is not available for \"%s/%s\". \
+                      Available: %s."
+                     variant ref.provider_id ref.model_id
+                     (String.concat ", "
+                        (List.map (fun (v : variant) -> v.id) model.variants)))))
+
+(* --- snapshot / cache JSON shape --- *)
+
+let activation_to_string = function
+  | Auto -> "auto"
+  | Enabled -> "enabled"
+  | Disabled -> "disabled"
+
+let activation_of_string = function
+  | "enabled" -> Enabled
+  | "disabled" -> Disabled
+  | _ -> Auto
+
+let headers_to_json headers =
+  Json.Object (List.map (fun (key, value) -> (key, Json.String value)) headers)
+
+let cost_to_json cost =
+  Json.Object
+    (opt_field "tier"
+       (fun size ->
+         Json.Object
+           [ ("type", Json.String "context"); ("size", json_number (float_of_int size)) ])
+       cost.tier_size
+     @ [
+         ("input", json_number cost.input);
+         ("output", json_number cost.output);
+         ( "cache",
+           Json.Object
+             [
+               ("read", json_number cost.cache_read);
+               ("write", json_number cost.cache_write);
+             ] );
+       ])
+
+let variant_to_json (variant : variant) =
+  Json.Object
+    ([ ("id", Json.String variant.id) ]
+     @ opt_field "settings" Fun.id variant.settings
+     @ opt_field "headers" headers_to_json variant.headers
+     @ opt_field "body" Fun.id variant.body)
+
+let model_to_json (model : model_info) =
+  Json.Object
+    ([
+       ("id", Json.String model.id);
+       ("modelID", Json.String model.model_id);
+       ("providerID", Json.String model.provider_id);
+       ("type", Json.String model.type_);
+       ("name", Json.String model.name);
+       ( "capabilities",
+         Json.Object
+           ([
+              ("tools", Json.Bool model.capabilities.tools);
+              ( "input",
+                Json.Array
+                  (List.map (fun s -> Json.String s) model.capabilities.input)
+              );
+              ( "output",
+                Json.Array
+                  (List.map (fun s -> Json.String s) model.capabilities.output)
+              );
+            ]
+            @ opt_field "temperature"
+                (fun value -> Json.Bool value)
+                model.capabilities.temperature) );
+       ("variants", Json.Array (List.map variant_to_json model.variants));
+       ("time", Json.Object [ ("released", json_number model.released) ]);
+       ("cost", Json.Array (List.map cost_to_json model.cost));
+       ("status", Json.String model.status);
+       ("enabled", Json.Bool model.enabled);
+       ( "limit",
+         Json.Object
+           ([ ("context", json_number (float_of_int model.limit_context)) ]
+            @ opt_field "input"
+                (fun value -> json_number (float_of_int value))
+                model.limit_input
+            @ [ ("output", json_number (float_of_int model.limit_output)) ]) );
+     ]
+     @ opt_field "canonical" (fun s -> Json.String s) model.canonical
+     @ opt_field "family" (fun s -> Json.String s) model.family
+     @ opt_field "package" (fun s -> Json.String s) model.package
+     @ opt_field "settings" Fun.id model.settings
+     @ opt_field "headers" headers_to_json model.headers
+     @ opt_field "body" Fun.id model.body)
+
+let provider_to_json (provider : provider_info) =
+  Json.Object
+    ([
+       ("id", Json.String provider.id);
+       ("name", Json.String provider.name);
+       ("activation", Json.String (activation_to_string provider.activation));
+       ("package", Json.String provider.package);
+     ]
+     @ opt_field "canonical" (fun s -> Json.String s) provider.canonical
+     @ opt_field "integrationID" (fun s -> Json.String s)
+         provider.integration_id
+     @ opt_field "settings" Fun.id provider.settings
+     @ opt_field "headers" headers_to_json provider.headers
+     @ opt_field "body" Fun.id provider.body
+     @ opt_field "identity" (fun s -> Json.String s) provider.identity)
+
+let snapshot_to_json (snapshot : snapshot) =
+  Json.Object
+    [
+      ("info", provider_to_json snapshot.provider);
+      ("models", Json.Array (List.map model_to_json snapshot.models));
+      ( "environment",
+        Json.Array (List.map (fun s -> Json.String s) snapshot.environment) );
+    ]
+
+let catalog_to_json catalog = Json.Array (List.map snapshot_to_json catalog)
+
+let cost_of_json value =
+  match (field_float "input" value, field_float "output" value) with
+  | Some input, Some output ->
+      let cache = field "cache" value in
+      Some
+        {
+          tier_size = Option.bind (field "tier" value) (field_int "size");
+          input;
+          output;
+          cache_read =
+            Option.value (Option.bind cache (field_float "read")) ~default:0.;
+          cache_write =
+            Option.value (Option.bind cache (field_float "write")) ~default:0.;
+        }
+  | _ -> None
+
+let variant_of_json value =
+  Option.map
+    (fun id ->
+      ({
+         id;
+         settings = field "settings" value;
+         headers = Option.bind (field "headers" value) headers_of_json;
+         body = field "body" value;
+       }
+        : variant))
+    (field_string "id" value)
+
+let model_of_json value =
+  match
+    ( field_string "id" value,
+      field_string "providerID" value,
+      field_string "name" value )
+  with
+  | Some id, Some provider_id, Some name ->
+      let capabilities = field "capabilities" value in
+      let limit = field "limit" value in
+      Some
+        {
+          id;
+          model_id =
+            Option.value (field_string "modelID" value) ~default:id;
+          provider_id;
+          canonical = field_string "canonical" value;
+          type_ = Option.value (field_string "type" value) ~default:"chat";
+          family = field_string "family" value;
+          name;
+          package = field_string "package" value;
+          settings = field "settings" value;
+          headers = Option.bind (field "headers" value) headers_of_json;
+          body = field "body" value;
+          capabilities =
+            {
+              tools =
+                Option.value
+                  (Option.bind capabilities (field_bool "tools"))
+                  ~default:true;
+              input =
+                Option.value
+                  (Option.bind capabilities (field_string_list "input"))
+                  ~default:[ "text"; "image" ];
+              output =
+                Option.value
+                  (Option.bind capabilities (field_string_list "output"))
+                  ~default:[ "text" ];
+              temperature =
+                Option.bind capabilities (field_bool "temperature");
+            };
+          variants =
+            (match field "variants" value with
+             | Some (Json.Array entries) -> List.filter_map variant_of_json entries
+             | _ -> []);
+          released =
+            Option.value
+              (Option.bind (field "time" value) (field_float "released"))
+              ~default:0.;
+          cost =
+            (match field "cost" value with
+             | Some (Json.Array entries) -> List.filter_map cost_of_json entries
+             | _ -> []);
+          status =
+            Option.value (field_string "status" value) ~default:"active";
+          enabled = Option.value (field_bool "enabled" value) ~default:true;
+          limit_context =
+            Option.value (Option.bind limit (field_int "context")) ~default:0;
+          limit_input = Option.bind limit (field_int "input");
+          limit_output =
+            Option.value (Option.bind limit (field_int "output")) ~default:0;
+        }
+  | _ -> None
+
+let provider_of_json value =
+  match (field_string "id" value, field_string "name" value) with
+  | Some id, Some name ->
+      Some
+        {
+          id;
+          canonical = field_string "canonical" value;
+          integration_id = field_string "integrationID" value;
+          name;
+          activation =
+            activation_of_string
+              (Option.value (field_string "activation" value) ~default:"auto");
+          package = Option.value (field_string "package" value) ~default:"";
+          settings = field "settings" value;
+          headers = Option.bind (field "headers" value) headers_of_json;
+          body = field "body" value;
+          identity = field_string "identity" value;
+        }
+  | _ -> None
+
+let snapshot_of_json value =
+  match
+    ( Option.bind (field "info" value) provider_of_json,
+      field "models" value )
+  with
+  | Some provider, Some (Json.Array models) ->
+      Some
+        {
+          provider;
+          models = List.filter_map model_of_json models;
+          environment =
+            Option.value (field_string_list "environment" value) ~default:[];
+        }
+  | _ -> None
+
+let catalog_of_json = function
+  | Json.Array snapshots -> List.filter_map snapshot_of_json snapshots
+  | _ -> []
+
+(* Cache entry shape from models-dev.ts: CacheMeta plus the compiled
+   snapshot. [base] is base64 gzipped JSON in the original KV store;
+   here it is the plain JSON text of the snapshot array, and
+   [date_costs] is kept verbatim. *)
+type cache_meta = {
+  updated_at : float;
+  digest : string option;
+  etag : string option;
+  version : string option;
+}
+
+type cache_entry = {
+  meta : cache_meta;
+  version : string;
+  base : string;
+  date_costs : Json.t;
+}
+
+let cache_meta_to_json meta =
+  Json.Object
+    ([ ("updatedAt", json_number meta.updated_at) ]
+     @ opt_field "digest" (fun s -> Json.String s) meta.digest
+     @ opt_field "etag" (fun s -> Json.String s) meta.etag
+     @ opt_field "version" (fun s -> Json.String s) meta.version)
+
+let cache_meta_of_json value =
+  Option.map
+    (fun updated_at ->
+      {
+        updated_at;
+        digest = field_string "digest" value;
+        etag = field_string "etag" value;
+        version = field_string "version" value;
+      })
+    (field_float "updatedAt" value)
+
+let cache_entry_to_json entry =
+  Json.Object
+    ([
+       ("updatedAt", json_number entry.meta.updated_at);
+       ("version", Json.String entry.version);
+       ("base", Json.String entry.base);
+       ("dateCosts", entry.date_costs);
+     ]
+     @ opt_field "digest" (fun s -> Json.String s) entry.meta.digest
+     @ opt_field "etag" (fun s -> Json.String s) entry.meta.etag)
+
+let cache_entry_of_json value =
+  match
+    ( cache_meta_of_json value,
+      field_string "version" value,
+      field_string "base" value,
+      field "dateCosts" value )
+  with
+  | Some meta, Some version, Some base, Some (Json.Array _ as date_costs) ->
+      Some { meta = { meta with version = Some version }; version; base; date_costs }
+  | _ -> None
+
+let make_cache_entry ~updated_at ~version ~digest ~etag catalog =
+  {
+    meta = { updated_at; digest; etag; version = Some version };
+    version;
+    base = Json.to_string (catalog_to_json catalog);
+    date_costs = Json.Array [];
+  }
+
+let catalog_of_cache_entry entry =
+  match Json.parse entry.base with
+  | Ok value -> Some (catalog_of_json value)
+  | Error _ -> None
+
+(* A cache entry for another app version is evicted, never read. *)
+let cache_usable ~app_version entry = entry.version = app_version
+
+let cache_fresh ~now_ms meta =
+  now_ms -. meta.updated_at < float_of_int cache_ttl_ms
+
+let write_cache_file path entry =
+  let channel = open_out_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_out_noerr channel)
+    (fun () ->
+      output_string channel (Json.to_string (cache_entry_to_json entry)))
+
+let read_cache_file path =
+  try
+    let channel = open_in_bin path in
+    Fun.protect
+      ~finally:(fun () -> close_in_noerr channel)
+      (fun () ->
+        let text = really_input_string channel (in_channel_length channel) in
+        match Json.parse text with
+        | Ok value -> cache_entry_of_json value
+        | Error _ -> None)
+  with Sys_error _ -> None
