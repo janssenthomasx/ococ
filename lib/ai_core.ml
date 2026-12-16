@@ -1320,3 +1320,891 @@ let fold_complete (state : fold_state) =
         }
 
 let fold_partial state = fold_text state
+
+(* --- Secret (secret.ts) + Auth (route/auth.ts) ---
+   A credential that never prints itself; header composition with
+   credential fallback. Env lookup is injected (ConfigProvider in
+   the original); headers are (name, value) pairs, names compared
+   case-insensitively like effect Headers. *)
+
+module Secret = struct
+  type t = string
+
+  let make value = value
+  let value secret = secret
+  let to_string _ = "<redacted>"
+  let to_json _ = Json.String "<redacted>"
+  let is_placeholder secret = secret = "<redacted>"
+end
+
+module Auth = struct
+  type missing = { source : string; message : string }
+
+  type credential = { load : unit -> (Secret.t, missing) result }
+
+  type definition = {
+    apply :
+      (string * string) list -> ((string * string) list, missing) result;
+    with_key : (credential -> definition) option;
+  }
+
+  let missing source = { source; message = "Missing auth credential: " ^ source }
+
+  let set_header headers name value =
+    let lower = String.lowercase_ascii name in
+    List.filter (fun (k, _) -> String.lowercase_ascii k <> lower) headers
+    @ [ (lower, value) ]
+
+  let remove_header headers name =
+    let lower = String.lowercase_ascii name in
+    List.filter (fun (k, _) -> String.lowercase_ascii k <> lower) headers
+
+  let get_header headers name =
+    List.assoc_opt (String.lowercase_ascii name)
+      (List.map (fun (k, v) -> (String.lowercase_ascii k, v)) headers)
+
+  let rec make_definition apply with_key =
+    {
+      apply;
+      with_key;
+    }
+
+  and from_credential source render =
+    make_definition
+      (fun headers ->
+        match source.load () with
+        | Error e -> Error e
+        | Ok secret ->
+            Ok
+              (List.fold_left
+                 (fun hs (name, value) -> set_header hs name value)
+                 headers (render (Secret.value secret))))
+      None
+
+  let credential_bearer cred =
+    from_credential cred (fun secret -> [ ("authorization", "Bearer " ^ secret) ])
+
+  let credential_header cred name =
+    from_credential cred (fun secret -> [ (name, secret) ])
+
+  let credential_or_else cred that =
+    {
+      load =
+        (fun () ->
+          match cred.load () with
+          | Ok _ as ok -> ok
+          | Error _ -> that.load ());
+    }
+
+  let secret_result key source =
+    if Secret.value key = "" then Error (missing source)
+    else if Secret.is_placeholder key then
+      Error
+        {
+          source;
+          message =
+            "The API key is the \"<redacted>\" placeholder a printed key \
+             leaves";
+        }
+    else Ok key
+
+  let optional ?(source = "optional value") key =
+    {
+      load =
+        (fun () ->
+          match key with
+          | None -> Error (missing source)
+          | Some key -> secret_result key source);
+    }
+
+  let config ~env name =
+    {
+      load =
+        (fun () ->
+          match env name with
+          | Some value when value <> "" -> Ok (Secret.make value)
+          | _ -> Error { source = name; message = name ^ " is not set" });
+    }
+
+  let none = make_definition (fun headers -> Ok headers) None
+
+  let remove name =
+    make_definition (fun headers -> Ok (remove_header headers name)) None
+
+  let custom apply = make_definition apply None
+
+  let with_key definition override =
+    make_definition definition.apply (Some override)
+
+  let rec and_then definition that =
+    let override =
+      match that.with_key with
+      | Some right_key ->
+          Some (fun cred -> and_then (make_definition definition.apply None) (right_key cred))
+      | None -> (
+          match definition.with_key with
+          | Some override -> Some (fun cred -> and_then (override cred) that)
+          | None -> None)
+    in
+    make_definition
+      (fun headers ->
+        match definition.apply headers with
+        | Error e -> Error e
+        | Ok headers -> that.apply headers)
+      override
+
+  let or_else definition that =
+    make_definition
+      (fun headers ->
+        match definition.apply headers with
+        | Ok _ as ok -> ok
+        | Error _ -> that.apply headers)
+      (match definition.with_key with
+       | Some _ as some -> some
+       | None -> that.with_key)
+
+  let bearer_of_credential = credential_bearer
+  let bearer key = credential_bearer (optional ~source:"value" (Some key))
+  let header name key = credential_header (optional ~source:"value" (Some key)) name
+
+  type api_key = {
+    env : string list;
+    header : string;
+    prefix : string;
+    auth_token : bool option;
+  }
+
+  let api_key ?header ?prefix ?auth_token env =
+    let header = Option.value header ~default:"authorization" in
+    {
+      env;
+      header;
+      prefix =
+        (match prefix with
+         | Some prefix -> prefix
+         | None ->
+             if String.lowercase_ascii header = "authorization" then "Bearer "
+             else "");
+      auth_token;
+    }
+
+  let api_key_credential ~env key names =
+    List.fold_left
+      (fun loaded name -> credential_or_else loaded (config ~env name))
+      (optional ~source:"apiKey" key)
+      names
+
+  let from_api_key format cred =
+    from_credential cred (fun secret ->
+        [ (format.header, format.prefix ^ secret) ])
+
+  (* key: None = caller gave no key, Some None = apiKey:false,
+     Some (Some k) = explicit key. *)
+  let from_authentication ~env format key =
+    let render cred = from_api_key format cred in
+    match key with
+    | Some None -> with_key none render
+    | Some (Some k) ->
+        with_key (render (api_key_credential ~env (Some k) format.env)) render
+    | None ->
+        with_key (render (api_key_credential ~env None format.env)) render
+
+  (* toAIError: Authentication reason carrying the message. *)
+  let to_ai_error (e : missing) = ("Authentication", e.message)
+end
+
+(* --- Media (media.ts + utils/media-type.ts) --- *)
+
+module Media = struct
+  type source =
+    | Bytes of { data : string; media_type : string }
+    | Base64 of { data : string; media_type : string }
+    | Url of { url : string; media_type : string option; expires_at : float option }
+    | Ref of { provider : string; id : string; media_type : string option }
+
+  type asset = { source : source; media_type : string }
+
+  exception Invalid of string
+
+  let invalid message = raise (Invalid message)
+
+  let starts_with bytes prefix =
+    let n = String.length prefix in
+    String.length bytes >= n && String.sub bytes 0 n = prefix
+
+  let ascii bytes start len =
+    if String.length bytes >= start + len then Some (String.sub bytes start len)
+    else None
+
+  let detect_media_type bytes =
+    let byte i = if String.length bytes > i then Char.code bytes.[i] else -1 in
+    if starts_with bytes "\x89PNG\r\n\x1a\n" then Some "image/png"
+    else if starts_with bytes "\xff\xd8\xff" then Some "image/jpeg"
+    else if starts_with bytes "GIF8" then Some "image/gif"
+    else if ascii bytes 0 4 = Some "RIFF" then
+      match ascii bytes 8 4 with
+      | Some "WEBP" -> Some "image/webp"
+      | Some "WAVE" -> Some "audio/wav"
+      | Some "AVI " -> Some "video/x-msvideo"
+      | _ -> None
+    else if
+      ascii bytes 0 4 = Some "FORM"
+      && (ascii bytes 8 4 = Some "AIFF" || ascii bytes 8 4 = Some "AIFC")
+    then Some "audio/aiff"
+    else if starts_with bytes "%PDF" then Some "application/pdf"
+    else if ascii bytes 4 4 = Some "ftyp" && String.length bytes >= 12 then
+      let brand = Option.value (ascii bytes 8 4) ~default:"" in
+      let box_end =
+        min
+          ((byte 0 lsl 24) lor (byte 1 lsl 16) lor (byte 2 lsl 8) lor byte 3)
+          (String.length bytes)
+      in
+      let compatible =
+        let rec go i acc =
+          if 16 + (i * 4) + 4 <= box_end then
+            go (i + 1)
+              (Option.value (ascii bytes (16 + (i * 4)) 4) ~default:"" :: acc)
+          else acc
+        in
+        go 0 []
+      in
+      let generic = brand = "mif1" || brand = "msf1" in
+      if
+        brand = "avif" || brand = "avis"
+        || (generic && (List.mem "avif" compatible || List.mem "avis" compatible))
+      then Some "image/avif"
+      else if generic || List.mem brand [ "heic"; "heix"; "hevc"; "hevx" ] then
+        Some "image/heic"
+      else if brand = "qt  " then Some "video/quicktime"
+      else if brand = "M4A " then Some "audio/mp4"
+      else Some "video/mp4"
+    else if starts_with bytes "\x1a\x45\xdf\xa3" then
+      let head =
+        String.sub bytes 0 (min 64 (String.length bytes))
+      in
+      let contains needle =
+        let n = String.length needle and h = String.length head in
+        let rec go i = i + n <= h && (String.sub head i n = needle || go (i + 1)) in
+        go 0
+      in
+      Some (if contains "\x42\x82\x88matroska" then "video/x-matroska" else "video/webm")
+    else if starts_with bytes "ID3" && byte 3 >= 2 && byte 3 <= 4 then
+      Some "audio/mpeg"
+    else if String.length bytes >= 3 && byte 0 = 0xff then
+      if byte 1 land 0xf6 = 0xf0 then Some "audio/aac"
+      else
+        let layer = (byte 1 lsr 1) land 0x03 in
+        if
+          byte 1 land 0xe0 = 0xe0
+          && (byte 1 lsr 3) land 0x03 <> 1
+          && (layer = 1 || layer = 2)
+          && byte 2 lsr 4 <> 0x0f
+          && (byte 2 lsr 2) land 0x03 <> 0x03
+        then Some "audio/mpeg"
+        else None
+    else if starts_with bytes "OggS\x00" then
+      Some (if ascii bytes 28 7 = Some "\x80theora" then "video/ogg" else "audio/ogg")
+    else if starts_with bytes "fLaC" then Some "audio/flac"
+    else None
+
+  let extensions =
+    [
+      ("png", "image/png"); ("jpg", "image/jpeg"); ("jpeg", "image/jpeg");
+      ("gif", "image/gif"); ("webp", "image/webp"); ("avif", "image/avif");
+      ("heic", "image/heic"); ("heif", "image/heif");
+      ("pdf", "application/pdf"); ("mp4", "video/mp4");
+      ("mov", "video/quicktime"); ("webm", "video/webm");
+      ("mkv", "video/x-matroska"); ("avi", "video/x-msvideo");
+      ("mp3", "audio/mpeg"); ("m4a", "audio/mp4"); ("wav", "audio/wav");
+      ("ogg", "audio/ogg"); ("flac", "audio/flac"); ("aac", "audio/aac");
+      ("aif", "audio/aiff"); ("aiff", "audio/aiff"); ("txt", "text/plain");
+      ("md", "text/markdown"); ("csv", "text/csv");
+    ]
+
+  let file_media_type bytes path =
+    match detect_media_type bytes with
+    | Some _ as some -> some
+    | None -> (
+        match String.rindex_opt path '.' with
+        | None -> None
+        | Some i ->
+            List.assoc_opt
+              (String.lowercase_ascii
+                 (String.sub path (i + 1) (String.length path - i - 1)))
+              extensions)
+
+  let media_type_extension media_type =
+    let base =
+      match String.index_opt media_type ';' with
+      | Some i -> String.sub media_type 0 i
+      | None -> media_type
+    in
+    let base = String.lowercase_ascii (String.trim base) in
+    match
+      List.assoc_opt base
+        [
+          ("audio/mp3", "mp3"); ("audio/m4a", "m4a"); ("audio/x-m4a", "m4a");
+          ("audio/webm", "webm"); ("audio/wave", "wav");
+          ("audio/x-wav", "wav"); ("audio/x-flac", "flac");
+        ]
+    with
+    | Some _ as some -> some
+    | None ->
+        List.find_map
+          (fun (ext, known) -> if known = base then Some ext else None)
+          extensions
+
+  let kind_of media_type =
+    let lower = String.lowercase_ascii media_type in
+    let has prefix = starts_with lower prefix in
+    if has "image/" then "image"
+    else if has "video/" then "video"
+    else if has "audio/" then "audio"
+    else if lower = "application/pdf" || has "text/" then "document"
+    else "other"
+
+  let octet_stream = "application/octet-stream"
+
+  let of_source source =
+    let declared =
+      match source with
+      | Bytes r -> Some r.media_type
+      | Base64 r -> Some r.media_type
+      | Url r -> r.media_type
+      | Ref r -> r.media_type
+    in
+    let media_type =
+      match declared with
+      | Some t -> t
+      | None -> (
+          match source with
+          | Bytes r ->
+              Option.value (detect_media_type r.data) ~default:octet_stream
+          | _ -> octet_stream)
+    in
+    { source; media_type }
+
+  let bytes ?media_type data =
+    of_source
+      (Bytes
+         {
+           data;
+           media_type =
+             (match media_type with
+              | Some t -> t
+              | None ->
+                  Option.value (detect_media_type data) ~default:octet_stream);
+         })
+
+  let base64 data media_type = of_source (Base64 { data; media_type })
+
+  let url ?media_type ?expires_at value =
+    of_source (Url { url = value; media_type; expires_at })
+
+  let ref_ ?media_type provider id =
+    of_source (Ref { provider; id; media_type })
+
+  (* data:<mime>(;params)*;base64,<data>, scheme case-insensitive *)
+  let parse_data_url value =
+    let n = String.length value in
+    if n < 5 || String.lowercase_ascii (String.sub value 0 5) <> "data:" then
+      None
+    else
+      match String.index_opt value ',' with
+      | None -> None
+      | Some comma ->
+          let header = String.sub value 5 (comma - 5) in
+          let parts = String.split_on_char ';' header in
+          (match parts with
+           | mime :: params
+             when mime <> ""
+                  && List.exists
+                       (fun p -> String.lowercase_ascii p = "base64")
+                       params
+                  && List.for_all (fun p -> p <> "") (mime :: params) ->
+               Some
+                 (base64
+                    (String.sub value (comma + 1) (n - comma - 1))
+                    mime)
+           | _ -> None)
+
+  let from_data_url value =
+    match parse_data_url value with
+    | Some asset -> asset
+    | None -> invalid "Media data URLs must contain a MIME type and base64 data"
+
+  let from_tool_file ~uri ~mime =
+    match parse_data_url uri with
+    | Some asset -> (
+        match asset.source with
+        | Base64 r -> base64 r.data mime
+        | _ -> asset)
+    | None ->
+        let contains_scheme =
+          let rec go i =
+            i + 3 <= String.length uri
+            && (String.sub uri i 3 = "://" || go (i + 1))
+          in
+          go 0
+        in
+        if contains_scheme then url ~media_type:mime uri else base64 uri mime
+
+  let is_base64 value =
+    let n = String.length value in
+    let rec go i padding =
+      if i >= n then true
+      else
+        let c = value.[i] in
+        if c = '=' then padding < 2 && go (i + 1) (padding + 1)
+        else if padding > 0 then
+          (* only whitespace may follow padding *)
+          (c = ' ' || c = '\t' || c = '\n' || c = '\r') && go (i + 1) padding
+        else if
+          (c >= 'A' && c <= 'Z')
+          || (c >= 'a' && c <= 'z')
+          || (c >= '0' && c <= '9')
+          || c = '+' || c = '/' || c = '-' || c = '_'
+          || c = ' ' || c = '\t' || c = '\n' || c = '\r'
+        then go (i + 1) padding
+        else false
+    in
+    go 0 0
+
+  let base64_decode_head value =
+    (* decode at most the first 64 chars, like sniffBase64 *)
+    let head = String.sub value 0 (min 64 (String.length value)) in
+    let value_of c =
+      if c >= 'A' && c <= 'Z' then Char.code c - Char.code 'A'
+      else if c >= 'a' && c <= 'z' then Char.code c - Char.code 'a' + 26
+      else if c >= '0' && c <= '9' then Char.code c - Char.code '0' + 52
+      else if c = '+' || c = '-' then 62
+      else if c = '/' || c = '_' then 63
+      else -1
+    in
+    let chars =
+      List.filter_map
+        (fun c ->
+          if c = '=' || c = ' ' || c = '\t' || c = '\n' || c = '\r' then None
+          else
+            let v = value_of c in
+            if v < 0 then None else Some v)
+        (List.init (String.length head) (String.get head))
+    in
+    let buf = Buffer.create 48 in
+    let rec go = function
+      | a :: b :: c :: d :: rest ->
+          let n = (a lsl 18) lor (b lsl 12) lor (c lsl 6) lor d in
+          Buffer.add_char buf (Char.chr ((n lsr 16) land 0xff));
+          Buffer.add_char buf (Char.chr ((n lsr 8) land 0xff));
+          Buffer.add_char buf (Char.chr (n land 0xff));
+          go rest
+      | [ a; b; c ] ->
+          let n = (a lsl 18) lor (b lsl 12) lor (c lsl 6) in
+          Buffer.add_char buf (Char.chr ((n lsr 16) land 0xff));
+          Buffer.add_char buf (Char.chr ((n lsr 8) land 0xff))
+      | [ a; b ] ->
+          let n = (a lsl 18) lor (b lsl 12) in
+          Buffer.add_char buf (Char.chr ((n lsr 16) land 0xff))
+      | _ -> ()
+    in
+    go chars;
+    Buffer.contents buf
+
+  let require_media_type detected =
+    match detected with
+    | Some t -> t
+    | None ->
+        invalid "Media data needs a mediaType because its type cannot be detected"
+
+  type input = Asset of asset | Bytes_input of string | Url_input of string | String_input of string
+
+  let make ?media_type input =
+    match input with
+    | Asset asset -> asset
+    | Bytes_input data ->
+        bytes
+          ~media_type:
+            (match media_type with
+             | Some t -> t
+             | None -> require_media_type (detect_media_type data))
+          data
+    | Url_input value -> (
+        if String.length value >= 5
+           && String.lowercase_ascii (String.sub value 0 5) = "data:"
+        then
+          match parse_data_url value with
+          | Some asset -> (
+              match (asset.source, media_type) with
+              | Base64 r, Some t -> base64 r.data t
+              | _ -> asset)
+          | None ->
+              invalid "Media data URLs must contain a MIME type and base64 data"
+        else url ?media_type value)
+    | String_input value ->
+        if String.length value >= 5
+           && String.lowercase_ascii (String.sub value 0 5) = "data:"
+        then
+          match parse_data_url value with
+          | Some asset -> (
+              match (asset.source, media_type) with
+              | Base64 r, Some t -> base64 r.data t
+              | _ -> asset)
+          | None ->
+              invalid "Media data URLs must contain a MIME type and base64 data"
+        else if
+          let lower = String.lowercase_ascii value in
+          starts_with lower "http://" || starts_with lower "https://"
+        then url ?media_type value
+        else if not (is_base64 value) then
+          invalid
+            "Media strings must be base64, a data URL or an http(s) URL; \
+             read files with ai.file"
+        else
+          base64 value
+            (match media_type with
+             | Some t -> t
+             | None ->
+                 require_media_type
+                   (detect_media_type (base64_decode_head value)))
+
+  let is_image_asset asset =
+    kind_of asset.media_type = "image"
+    ||
+    match asset.source with
+    | Url r -> r.media_type = None
+    | Ref r -> r.media_type = None
+    | _ -> false
+
+  let image ?media_type input =
+    let asset = make ?media_type input in
+    if not (is_image_asset asset) then
+      invalid (Printf.sprintf "expected an image, got %s" asset.media_type);
+    asset
+
+  let base64_encode data =
+    let alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    in
+    let n = String.length data in
+    let buf = Buffer.create ((n + 2) / 3 * 4) in
+    let rec go i =
+      if i < n then begin
+        let a = Char.code data.[i] in
+        let b = if i + 1 < n then Char.code data.[i + 1] else 0 in
+        let c = if i + 2 < n then Char.code data.[i + 2] else 0 in
+        Buffer.add_char buf alphabet.[a lsr 2];
+        Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+        Buffer.add_char buf
+          (if i + 1 < n then alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+           else '=');
+        Buffer.add_char buf (if i + 2 < n then alphabet.[c land 63] else '=');
+        go (i + 3)
+      end
+    in
+    go 0;
+    Buffer.contents buf
+
+  let inline asset =
+    match asset.source with
+    | Bytes r ->
+        let media_type = String.lowercase_ascii asset.media_type in
+        let encoded = base64_encode r.data in
+        Some
+          ( media_type,
+            encoded,
+            Printf.sprintf "data:%s;base64,%s" media_type encoded )
+    | Base64 r ->
+        let media_type = String.lowercase_ascii asset.media_type in
+        Some
+          ( media_type,
+            r.data,
+            Printf.sprintf "data:%s;base64,%s" media_type r.data )
+    | Url _ | Ref _ -> None
+end
+
+(* --- Cache policy (cache-policy.ts) ---
+   Pure placement over a provider-neutral request shape: tools
+   (with namespaces), system parts, messages of typed parts.
+   Manual hints are preserved and count against the breakpoint
+   budget (cap 4 unless the model declares otherwise). *)
+
+module Cache_policy = struct
+  type hint = { ttl : string option }
+
+  type messages_strategy =
+    | Latest_user_message
+    | Latest_assistant
+    | Tail of int
+
+  type policy =
+    | Auto
+    | None_policy
+    | Object of {
+        tools : bool option;
+        system : bool option;
+        messages : messages_strategy option option;
+        ttl : string option;
+      }
+
+  type explicit =
+    | No_explicit
+    | Explicit_all
+    | Explicit_targets of {
+        targets : string list;
+        max_breakpoints : int option;
+      }
+
+  type part = { kind : string; cache : hint option }
+  type message = { role : string; content : part list; marker : bool }
+
+  type tool_entry =
+    | Tool of { name : string; cache : hint option }
+    | Namespace of { name : string; tools : tool_entry list }
+
+  type request = {
+    tools : tool_entry list;
+    system : part list;
+    messages : message list;
+    cache : policy option;
+    explicit : explicit;
+  }
+
+  let qwen = Explicit_targets { targets = [ "system"; "messages" ]; max_breakpoints = None }
+
+  let gateway_cache model_id =
+    let id =
+      if String.length model_id > 0 && model_id.[0] = '~' then
+        String.sub model_id 1 (String.length model_id - 1)
+      else model_id
+    in
+    let has prefix =
+      String.length id >= String.length prefix
+      && String.sub id 0 (String.length prefix) = prefix
+    in
+    if has "anthropic/" then Explicit_all
+    else if has "qwen/" || has "alibaba/qwen" then qwen
+    else No_explicit
+
+  let request_ttl (request : request) =
+    match request.cache with
+    | Some (Object o) -> o.ttl
+    | _ -> None
+
+  type resolved = {
+    r_tools : bool;
+    r_system : bool;
+    r_messages : messages_strategy option;
+  }
+
+  let auto = { r_tools = true; r_system = true; r_messages = Some (Tail 1) }
+  let none_resolved = { r_tools = false; r_system = false; r_messages = None }
+
+  let resolve policy =
+    match policy with
+    | Some None_policy -> none_resolved
+    | Some (Object o) ->
+        {
+          r_tools = Option.value o.tools ~default:auto.r_tools;
+          r_system = Option.value o.system ~default:auto.r_system;
+          r_messages =
+            (match o.messages with
+             | Some m -> m
+             | None -> auto.r_messages);
+        }
+    | Some Auto | None -> auto
+
+  let select_policy explicit policy =
+    match explicit with
+    | No_explicit -> none_resolved
+    | Explicit_all -> resolve policy
+    | Explicit_targets { targets; _ } ->
+        let placed = resolve policy in
+        {
+          r_tools = List.mem "tools" targets && placed.r_tools;
+          r_system = List.mem "system" targets && placed.r_system;
+          r_messages =
+            (if List.mem "messages" targets then placed.r_messages else None);
+        }
+
+  let places_markers (request : request) =
+    let policy = select_policy request.explicit request.cache in
+    policy.r_tools || policy.r_system || policy.r_messages <> None
+
+  let is_cacheable part = part.kind <> "compaction" && part.kind <> "effort"
+
+  let rec count_tool_hints tools =
+    List.fold_left
+      (fun count -> function
+        | Tool t -> count + if t.cache = None then 0 else 1
+        | Namespace ns -> count + count_tool_hints ns.tools)
+      0 tools
+
+  let count_hints (request : request) =
+    count_tool_hints request.tools
+    + List.fold_left
+        (fun c (p : part) -> c + if p.cache = None then 0 else 1)
+        0 request.system
+    + List.fold_left
+        (fun c m ->
+          c
+          + List.fold_left
+              (fun c (p : part) ->
+                c + if is_cacheable p && p.cache <> None then 1 else 0)
+              0 m.content)
+        0 request.messages
+
+  let rec mark_last_tool tools hint budget =
+    match List.rev tools with
+    | [] -> tools
+    | Namespace ns :: rest ->
+        let nested = mark_last_tool ns.tools hint budget in
+        if nested = ns.tools then tools
+        else List.rev (Namespace { ns with tools = nested } :: rest)
+    | Tool t :: rest ->
+        if t.cache <> None || !budget = 0 then tools
+        else begin
+          budget := !budget - 1;
+          List.rev (Tool { t with cache = Some hint } :: rest)
+        end
+
+  let mark_system (system : part list) hint budget =
+    let n = List.length system in
+    List.mapi
+      (fun i (part : part) ->
+        if (i <> 0 && i <> n - 1) || part.cache <> None || !budget = 0 then part
+        else begin
+          budget := !budget - 1;
+          { part with cache = Some hint }
+        end)
+      system
+
+  let mark_message_at (messages : message list) index hint budget =
+    if index < 0 || index >= List.length messages then messages
+    else
+      let target = List.nth messages index in
+      if target.content = [] then messages
+      else
+        let last_index_where pred =
+          List.fold_left
+            (fun acc (i, p) -> if pred p then i else acc)
+            (-1)
+            (List.mapi (fun i p -> (i, p)) target.content)
+        in
+        let last_text = last_index_where (fun p -> p.kind = "text") in
+        let mark_at =
+          if last_text >= 0 then last_text else last_index_where is_cacheable
+        in
+        if mark_at < 0 then messages
+        else
+          let existing = List.nth target.content mark_at in
+          if
+            (not (is_cacheable existing)) || existing.cache <> None
+            || !budget = 0
+          then messages
+          else begin
+            budget := !budget - 1;
+            List.mapi
+              (fun i (m : message) ->
+                if i <> index then m
+                else
+                  {
+                    m with
+                    content =
+                      List.mapi
+                        (fun j (p : part) ->
+                          if j = mark_at then { p with cache = Some hint }
+                          else p)
+                        m.content;
+                  })
+              messages
+          end
+
+  let last_index_of_role (messages : message list) role =
+    List.fold_left
+      (fun acc (i, m) -> if m.role = role then i else acc)
+      (-1)
+      (List.mapi (fun i m -> (i, m)) messages)
+
+  let mark_messages (messages : message list) strategy hint budget =
+    if messages = [] then messages
+    else
+      match strategy with
+      | Latest_user_message ->
+          mark_message_at messages (last_index_of_role messages "user") hint
+            budget
+      | Latest_assistant ->
+          mark_message_at messages
+            (last_index_of_role messages "assistant")
+            hint budget
+      | Tail tail ->
+          let n = List.length messages in
+          let start = ref n and remaining = ref tail in
+          while !remaining > 0 && !start > 0 do
+            start := !start - 1;
+            if not (List.nth messages !start).marker then
+              remaining := !remaining - 1
+          done;
+          List.fold_left
+            (fun msgs (i, m) ->
+              if i >= !start && not m.marker then
+                mark_message_at msgs i hint budget
+              else msgs)
+            messages
+            (List.mapi (fun i m -> (i, m)) messages)
+
+  let apply (request : request) =
+    let policy = select_policy request.explicit request.cache in
+    if (not policy.r_tools) && (not policy.r_system)
+       && policy.r_messages = None
+    then request
+    else
+      let hint = { ttl = request_ttl request } in
+      let cap =
+        match request.explicit with
+        | Explicit_targets { max_breakpoints = Some cap; _ } -> cap
+        | _ -> 4
+      in
+      let budget = ref (max 0 (cap - count_hints request)) in
+      let tools =
+        if policy.r_tools then mark_last_tool request.tools hint budget
+        else request.tools
+      in
+      let system =
+        if policy.r_system then mark_system request.system hint budget
+        else request.system
+      in
+      let messages =
+        match policy.r_messages with
+        | Some strategy -> mark_messages request.messages strategy hint budget
+        | None -> request.messages
+      in
+      { request with tools; system; messages }
+end
+
+(* --- AIError.partial (schema/finish.ts PartialResponse,
+   schema/errors.ts withPartial; error-partial.test.ts) --- *)
+
+type partial_response = { text : string }
+
+type ai_error = { reason_tag : string; message : string; partial : partial_response option }
+
+let with_partial error partial =
+  match partial with
+  | None -> error
+  | Some partial -> { error with partial = Some partial }
+
+(* What arrived before a mid-stream failure: the folded text, or
+   nothing when no output arrived (error stays identical). *)
+let partial_of_fold state =
+  let text = fold_text state in
+  if text = "" then None else Some { text }
+
+let partial_to_json partial =
+  Json.Object [ ("text", Json.String partial.text) ]
+
+let partial_of_json = function
+  | Json.Object fields -> (
+      match List.assoc_opt "text" fields with
+      | Some (Json.String text) -> Some { text }
+      | _ -> None)
+  | _ -> None
