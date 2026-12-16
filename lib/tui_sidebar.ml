@@ -1,0 +1,1012 @@
+(* TUI sidebar, session tabs and composer mirroring opencode.
+   Evidence (original source, read as plain text):
+   - routes/session/sidebar.tsx: width SESSION_SIDEBAR_WIDTH (42,
+     ui/layout.ts), background.raised.base, padding 1/1/2/2, bold
+     session title, scrollable sidebar.content slot (gap 1), then
+     sidebar.footer slot. Builtin slot order (plugin/builtins.ts):
+     Context, Limit, MCP, Todo; footer is onboarding + directory.
+   - feature-plugins/sidebar/context.tsx: "Context" bold, then
+     "<tokens> tokens", "<percent>% used", "$<cost> spent" muted;
+     shown only with usage or cost > 0.
+   - feature-plugins/sidebar/limit.tsx: "Limit" bold,
+     "<dollars> remaining" muted, error color when out/reached.
+   - feature-plugins/sidebar/mcp.tsx: "MCP" bold with ▼/▶ when more
+     than 2 servers, collapsed " (N active[, M error[s]])", rows
+     "• name  Connected|Connecting|Error|Disabled|Sign in".
+   - feature-plugins/sidebar/todo.tsx + component/todo-item.tsx +
+     util/todo.ts: "Todo" bold, ▼/▶ when more than 2, collapsed
+     " (N remaining)", markers [✓]/[•]/[-]/[ ], in_progress warning,
+     cancelled faint + strikethrough, others muted.
+   - feature-plugins/sidebar/footer.tsx: Getting started card
+     (height >= 22, no connected provider, not dismissed) and the
+     directory[:branch] path, muted, max width 38.
+   - component/session-tabs.tsx + context/session-tabs-model.ts:
+     vertical tab rail, number prefix, title + project detail rows,
+     compact rail under width 12 with ⌕ search control, unread
+     markers, open/close/reopen/move/cycle/history semantics.
+   - routes/session/composer/: tab order subagents/shell/scripts/
+     terminals, labels Subagents/Shell/Scripts/Terminals, header
+     with esc, footer hints + "tabs ←/→", left/right switch,
+     escape/ctrl+c close (composer mode keymap layer).
+   - config/keybind.ts: session.sidebar.toggle <leader>b,
+     session.tab.next ctrl+tab/alt+down, previous
+     ctrl+shift+tab/alt+up, next_unread alt+shift+down,
+     previous_unread alt+shift+up, close <leader>w,
+     reopen ctrl+shift+t, select <leader>1..9,0 / ctrl+1..0,
+     history.forward ctrl+i. Sidebar overlay closes on
+     escape/ctrl+c when width - tabs <= 120 (routes/session).
+   Rendering is pure; the caller owns data fetching and effects. *)
+
+(* ui/layout.ts *)
+let sidebar_width = 42
+let tabs_compact_width = 5
+let tabs_compact_breakpoint = 12
+let sidebar_max_width = 72
+let content_min_width = 44
+let content_preferred_width = 64
+let panel_split_min_width = content_preferred_width + content_min_width
+
+let tabs_fit_vertically ?(width = sidebar_width) total =
+  total >= width + content_preferred_width
+
+let clamp_tabs_width width total =
+  max tabs_compact_width
+    (min width (min sidebar_max_width (total - content_min_width)))
+
+let clamp_pane_width width total =
+  let half = max 1 (total / 2) in
+  max (min 24 half) (min width (max half (total - content_min_width)))
+
+(* --- text helpers (code-point width, as in tui.ml) --- *)
+
+let text_width = Tui.text_width
+let truncate = Tui.truncate
+let pad = Tui.pad
+
+let wrap width s =
+  if width <= 0 then []
+  else
+    String.split_on_char '\n' s
+    |> List.concat_map (fun line ->
+           if line = "" then [ "" ]
+           else
+             let words = String.split_on_char ' ' line in
+             let rec go acc cur = function
+               | [] -> List.rev (if cur = "" then acc else cur :: acc)
+               | word :: rest ->
+                   let candidate =
+                     if cur = "" then word else cur ^ " " ^ word
+                   in
+                   if text_width candidate <= width then go acc candidate rest
+                   else if text_width word > width then
+                     (* hard-split an overlong word *)
+                     let head = truncate width word in
+                     let tail =
+                       String.sub word (String.length head)
+                         (String.length word - String.length head)
+                     in
+                     go (head :: (if cur = "" then acc else cur :: acc)) ""
+                       (tail :: rest)
+                   else go (cur :: acc) word rest
+             in
+             go [] "" words)
+
+let find_index predicate list =
+  let rec go index = function
+    | [] -> None
+    | item :: rest -> if predicate item then Some index else go (index + 1) rest
+  in
+  go 0 list
+
+let group_thousands n =
+  let s = string_of_int (abs n) in
+  let len = String.length s in
+  let buf = Buffer.create (len + len / 3) in
+  if n < 0 then Buffer.add_char buf '-';
+  String.iteri
+    (fun i c ->
+      if i > 0 && (len - i) mod 3 = 0 then Buffer.add_char buf ',';
+      Buffer.add_char buf c)
+    s;
+  Buffer.contents buf
+
+(* Intl.NumberFormat en-US USD: $1,234.56 *)
+let money amount =
+  let cents = int_of_float (Float.round (abs_float amount *. 100.)) in
+  Printf.sprintf "%s$%s.%02d"
+    (if amount < 0. then "-" else "")
+    (group_thousands (cents / 100))
+    (cents mod 100)
+
+(* --- sidebar --- *)
+
+type todo_status = Pending | In_progress | Completed | Cancelled
+
+type todo = { content : string; status : todo_status }
+
+let todo_marker = function
+  | Completed -> "[✓]"
+  | In_progress -> "[•]"
+  | Cancelled -> "[-]"
+  | Pending -> "[ ]"
+
+type mcp_status = Connected | Pending_mcp | Failed | Disabled | Needs_auth
+
+type mcp_server = { name : string; status : mcp_status }
+
+let mcp_status_label = function
+  | Connected -> "Connected"
+  | Pending_mcp -> "Connecting"
+  | Failed -> "Error"
+  | Disabled -> "Disabled"
+  | Needs_auth -> "Sign in"
+
+type sidebar = {
+  visible : bool;
+  title : string;
+  title_pending : bool;
+  tokens : int option;
+  percent : int option;
+  cost : float;
+  limit_left : float option;
+  limit_danger : bool;
+  mcp : mcp_server list;
+  mcp_open : bool;
+  todos : todo list;
+  todo_open : bool;
+  onboarding : bool;
+  directory : string option; (* already formatted, may carry :branch *)
+  theme : Tui_theme.t;
+  color_enabled : bool;
+}
+
+let create_sidebar ?(visible = true) ?(title = "Untitled session")
+    ?(title_pending = false) ?tokens ?percent ?(cost = 0.) ?limit_left
+    ?(limit_danger = false) ?(mcp = []) ?(mcp_open = true) ?(todos = [])
+    ?(todo_open = true) ?(onboarding = false) ?directory
+    ?(theme = Tui_theme.default) ?(color_enabled = true) () =
+  {
+    visible;
+    title;
+    title_pending;
+    tokens;
+    percent;
+    cost;
+    limit_left;
+    limit_danger;
+    mcp;
+    mcp_open;
+    todos;
+    todo_open;
+    onboarding;
+    directory;
+    theme;
+    color_enabled;
+  }
+
+let styled ?color (s : sidebar) =
+  Tui_theme.style
+    ~enabled:(Option.value color ~default:s.color_enabled)
+
+(* One sidebar line: paddingLeft 2, content, right padding to width,
+   all on background.raised.base. [visible] is the plain text. *)
+let sidebar_line ?color ~width s fg bold visible =
+  let bg = s.theme.background_raised_base in
+  let inner = max 0 (width - 2) in
+  let visible = truncate inner visible in
+  styled ?color s ~bg (String.make (min 2 width) ' ')
+  ^ styled ?color s ~fg ~bg ~bold visible
+  ^ styled ?color s ~bg
+      (String.make (max 0 (inner - text_width visible)) ' ')
+
+let sidebar_blank ?color ~width s =
+  sidebar_line ?color ~width s s.theme.text_base false ""
+
+let context_section ?color ~width s =
+  if s.tokens = None && s.cost <= 0. then []
+  else
+    let muted = s.theme.text_muted in
+    [ sidebar_line ?color ~width s s.theme.text_base true "Context" ]
+    @ (match s.tokens with
+       | None -> []
+       | Some tokens ->
+           [ sidebar_line ?color ~width s muted false
+               (group_thousands tokens ^ " tokens") ]
+           @ (match s.percent with
+              | None -> []
+              | Some percent ->
+                  [ sidebar_line ?color ~width s muted false
+                      (string_of_int percent ^ "% used") ]))
+    @ (if s.cost > 0. then
+         [ sidebar_line ?color ~width s muted false (money s.cost ^ " spent") ]
+       else [])
+
+let limit_section ?color ~width s =
+  match s.limit_left with
+  | None -> []
+  | Some left ->
+      let fg =
+        if s.limit_danger then s.theme.text_feedback_error.base
+        else s.theme.text_muted
+      in
+      [
+        sidebar_line ?color ~width s s.theme.text_base true "Limit";
+        sidebar_line ?color ~width s fg false (money left ^ " remaining");
+      ]
+
+let mcp_section ?color ~width s =
+  let list = s.mcp in
+  if list = [] then []
+  else
+    let many = List.length list > 2 in
+    let on =
+      List.length (List.filter (fun m -> m.status = Connected) list)
+    in
+    let bad =
+      List.length
+        (List.filter
+           (fun m -> m.status = Failed || m.status = Needs_auth)
+           list)
+    in
+    let header =
+      (if many then (if s.mcp_open then "▼ " else "▶ ") else "")
+      ^ "MCP"
+      ^ (if many && not s.mcp_open then
+           Printf.sprintf " (%d active%s)" on
+             (if bad > 0 then
+                Printf.sprintf ", %d error%s" bad
+                  (if bad > 1 then "s" else "")
+              else "")
+         else "")
+    in
+    let rows =
+      if many && not s.mcp_open then []
+      else
+        List.map
+          (fun m ->
+            let dot =
+              match m.status with
+              | Connected -> s.theme.text_feedback_success.base
+              | Failed -> s.theme.text_feedback_error.base
+              | Needs_auth -> s.theme.text_feedback_warning.base
+              | Disabled | Pending_mcp -> s.theme.text_muted
+            in
+            let label = mcp_status_label m.status in
+            let inner = max 0 (width - 2) in
+            let name_width = max 0 (inner - 2 - 1 - text_width label) in
+            let name = truncate name_width m.name in
+            let gap = max 1 (inner - 2 - text_width name - text_width label) in
+            let bg = s.theme.background_raised_base in
+            styled ?color s ~bg "  "
+            ^ styled ?color s ~fg:dot ~bg "•"
+            ^ styled ?color s ~bg " "
+            ^ styled ?color s ~fg:s.theme.text_base ~bg ~bold:true name
+            ^ styled ?color s ~bg (String.make gap ' ')
+            ^ styled ?color s
+                ~fg:
+                  (if m.status = Failed then
+                     s.theme.text_feedback_error.base
+                   else s.theme.text_muted)
+                ~bg label)
+          list
+    in
+    sidebar_line ?color ~width s s.theme.text_base true header :: rows
+
+let todo_section ?color ~width s =
+  let list = s.todos in
+  if list = [] then []
+  else
+    let many = List.length list > 2 in
+    let remaining =
+      List.length
+        (List.filter
+           (fun (t : todo) -> t.status = Pending || t.status = In_progress)
+           list)
+    in
+    let header =
+      (if many then (if s.todo_open then "▼ " else "▶ ") else "")
+      ^ "Todo"
+      ^ (if many && not s.todo_open then
+           Printf.sprintf " (%d remaining)" remaining
+         else "")
+    in
+    let rows =
+      if many && not s.todo_open then []
+      else
+        List.concat_map
+          (fun (t : todo) ->
+            let fg =
+              match t.status with
+              | In_progress -> s.theme.text_feedback_warning.base
+              | Cancelled -> s.theme.text_faint
+              | Pending | Completed -> s.theme.text_muted
+            in
+            let inner = max 0 (width - 2 - 4) in
+            wrap inner t.content
+            |> List.mapi (fun i line ->
+                   sidebar_line ?color ~width s fg false
+                     ((if i = 0 then todo_marker t.status ^ " "
+                       else "    ")
+                      ^ line)))
+          list
+    in
+    sidebar_line ?color ~width s s.theme.text_base true header :: rows
+
+let onboarding_lines ?color ~width ~height s =
+  if (not s.onboarding) || height < 22 then []
+  else
+    let inner = max 0 (width - 2 - 2 - 2) in
+    let card_line fg bold visible =
+      let bg = s.theme.background_raised_high in
+      let visible = truncate inner visible in
+      styled ?color s ~bg:s.theme.background_raised_base "  "
+      ^ styled ?color s ~bg "  "
+      ^ styled ?color s ~fg ~bg ~bold visible
+      ^ styled ?color s ~bg
+          (String.make (max 0 (inner - text_width visible)) ' ')
+      ^ styled ?color s ~bg "  "
+    in
+    let muted = s.theme.text_muted in
+    [ card_line s.theme.text_base false "" ]
+    @ [ card_line s.theme.text_base true "⬖ Getting started" ]
+    @ List.map (card_line muted false)
+        (wrap inner "OpenCode includes free models so you can start immediately.")
+    @ List.map (card_line muted false)
+        (wrap inner
+           "Connect from 75+ providers to use other models, including Claude, GPT, Gemini etc")
+    @ [
+        card_line s.theme.text_base false
+          (pad (max 0 (inner - 8)) "Connect provider" ^ "/connect");
+        card_line s.theme.text_base false "";
+      ]
+
+let render_sidebar ?color ?(width = sidebar_width) ~height s =
+  let width = max 1 width and height = max 1 height in
+  if not s.visible then List.init height (fun _ -> pad width "")
+  else
+    let sections =
+      List.filter (fun section -> section <> [])
+        [
+          context_section ?color ~width s;
+          limit_section ?color ~width s;
+          mcp_section ?color ~width s;
+          todo_section ?color ~width s;
+        ]
+    in
+    let content =
+      List.concat
+        (List.mapi
+           (fun i section ->
+             if i = 0 then section
+             else sidebar_blank ?color ~width s :: section)
+           sections)
+    in
+    let footer =
+      onboarding_lines ?color ~width ~height s
+      @ (match s.directory with
+         | None -> []
+         | Some directory ->
+             [
+               sidebar_line ?color ~width s s.theme.text_muted false
+                 (truncate 38 directory);
+             ])
+    in
+    let title =
+      sidebar_line ?color ~width s s.theme.text_base
+        (not s.title_pending) s.title
+    in
+    (* paddingTop 1, title, paddingBottom 1, content, footer pinned
+       to the bottom with paddingTop 1 and paddingBottom 1 *)
+    let head =
+      [ sidebar_blank ?color ~width s; title; sidebar_blank ?color ~width s ]
+    in
+    let tail =
+      if footer = [] then [ sidebar_blank ?color ~width s ]
+      else
+        sidebar_blank ?color ~width s :: footer
+        @ [ sidebar_blank ?color ~width s ]
+    in
+    let body_height = max 0 (height - List.length head - List.length tail) in
+    let body =
+      if List.length content > body_height then
+        List.filteri (fun i _ -> i < body_height) content
+      else
+        content
+        @ List.init (body_height - List.length content) (fun _ ->
+              sidebar_blank ?color ~width s)
+    in
+    head @ body @ tail
+
+(* --- session tabs (context/session-tabs-model.ts) --- *)
+
+type unread = Activity | Error_unread
+
+type tab = {
+  session_id : string;
+  title : string option;
+  detail : string; (* project [⎇ branch], sessionTabDetail *)
+  unread : unread option;
+  busy : bool;
+}
+
+let new_session_tab_title = "New session"
+
+let make_tab ?title ?(detail = "") ?unread ?(busy = false) session_id =
+  { session_id; title; detail; unread; busy }
+
+let tab_title tab = Option.value tab.title ~default:"Untitled session"
+
+let tab_detail ~project ~current ~default_branch ~worktree =
+  let branch =
+    if worktree && current <> default_branch then current else None
+  in
+  match (branch, project) with
+  | Some branch, project when project <> "" -> project ^ " ⎇ " ^ branch
+  | Some branch, _ -> branch
+  | None, project -> project
+
+let open_tab tabs tab =
+  if List.exists (fun t -> t.session_id = tab.session_id) tabs then
+    List.map
+      (fun t ->
+        if t.session_id = tab.session_id && tab.title <> None then
+          { t with title = tab.title }
+        else t)
+      tabs
+  else tabs @ [ tab ]
+
+let close_tab tabs session_id =
+  let rec go index = function
+    | [] -> ([], None)
+    | t :: rest ->
+        if t.session_id = session_id then
+          let next =
+            match rest with
+            | next :: _ -> Some next.session_id
+            | [] ->
+                if index = 0 then None
+                else Some (List.nth tabs (index - 1)).session_id
+          in
+          (rest, next)
+        else
+          let kept, next = go (index + 1) rest in
+          (t :: kept, next)
+  in
+  go 0 tabs
+
+type closed_tab = { tab : tab; index : int }
+
+let closed_tab_limit = 25
+
+let record_closed stack tab index =
+  let kept =
+    List.filter (fun entry -> entry.tab.session_id <> tab.session_id) stack
+    @ [ { tab; index } ]
+  in
+  let excess = List.length kept - closed_tab_limit in
+  if excess <= 0 then kept
+  else List.filteri (fun i _ -> i >= excess) kept
+
+let reopen_tab stack tabs =
+  let rec go = function
+    | [] -> (stack, None, None)
+    | entry :: rest ->
+        if List.exists (fun t -> t.session_id = entry.tab.session_id) tabs
+        then go rest
+        else
+          let at = min entry.index (List.length tabs) in
+          let next =
+            List.filteri (fun i _ -> i < at) tabs
+            @ [ entry.tab ]
+            @ List.filteri (fun i _ -> i >= at) tabs
+          in
+          (List.rev rest, Some next, Some entry.tab.session_id)
+  in
+  go (List.rev stack)
+
+let move_tab tabs session_id index =
+  let from =
+    find_index (fun t -> t.session_id = session_id) tabs
+  in
+  match from with
+  | None -> tabs
+  | Some from ->
+      let to_ = max 0 (min (List.length tabs - 1) index) in
+      if from = to_ then tabs
+      else
+        let tab = List.nth tabs from in
+        let rest = List.filteri (fun i _ -> i <> from) tabs in
+        List.filteri (fun i _ -> i < to_) rest
+        @ [ tab ]
+        @ List.filteri (fun i _ -> i >= to_) rest
+
+let cycle_tab ?(matches = fun _ -> true) tabs active direction =
+  let len = List.length tabs in
+  if len = 0 then None
+  else
+    let index =
+      find_index (fun t -> t.session_id = active) tabs
+    in
+    let start =
+      match index with
+      | Some i -> i
+      | None -> if direction > 0 then -1 else 0
+    in
+    let rec go offset =
+      if offset > len then None
+      else
+        let tab =
+          List.nth tabs (((start + (direction * offset)) mod len + len) mod len)
+        in
+        if matches tab then Some tab else go (offset + 1)
+    in
+    go 1
+
+type tab_history = { entries : string list; index : int }
+
+let empty_history = { entries = []; index = -1 }
+
+let record_history history session_id =
+  if
+    history.index >= 0
+    && List.nth_opt history.entries history.index = Some session_id
+  then history
+  else
+    let entries =
+      List.filteri (fun i _ -> i <= history.index) history.entries
+      @ [ session_id ]
+    in
+    let excess = List.length entries - 100 in
+    let entries =
+      if excess <= 0 then entries
+      else List.filteri (fun i _ -> i >= excess) entries
+    in
+    { entries; index = List.length entries - 1 }
+
+let move_history history tabs direction =
+  let candidates =
+    history.entries
+    |> List.mapi (fun index session_id -> (index, session_id))
+    |> List.filter (fun (index, _) ->
+           if direction < 0 then index < history.index
+           else index > history.index)
+  in
+  let candidates =
+    if direction < 0 then List.rev candidates else candidates
+  in
+  match
+    List.find_opt
+      (fun (_, session_id) ->
+        List.exists (fun t -> t.session_id = session_id) tabs)
+      candidates
+  with
+  | None -> (history, None)
+  | Some (index, session_id) -> ({ history with index }, Some session_id)
+
+type tabs_state = {
+  tabs : tab list;
+  active : string;
+  closed : closed_tab list;
+  history : tab_history;
+  theme : Tui_theme.t;
+  color_enabled : bool;
+}
+
+let create_tabs ?(theme = Tui_theme.default) ?(color_enabled = true) tabs
+    active =
+  { tabs; active; closed = []; history = empty_history; theme; color_enabled }
+
+type tab_action =
+  | Activate of string
+  | Closed of string
+  | Reopened of string
+  | No_tab_action
+
+let activate state session_id =
+  if List.exists (fun t -> t.session_id = session_id) state.tabs then
+    ( {
+        state with
+        active = session_id;
+        history = record_history state.history session_id;
+      },
+      Activate session_id )
+  else (state, No_tab_action)
+
+type key =
+  | Leader_b
+  | Leader_w
+  | Leader_digit of int (* 1..10, leader 0 selects tab 10 *)
+  | Ctrl_tab
+  | Ctrl_shift_tab
+  | Alt_down
+  | Alt_up
+  | Alt_shift_down
+  | Alt_shift_up
+  | Ctrl_shift_t
+  | Ctrl_i
+  | Escape
+  | Ctrl_c
+  | Other_key
+
+let step_tabs state = function
+  | Ctrl_tab | Alt_down -> (
+      match cycle_tab state.tabs state.active 1 with
+      | Some tab -> activate state tab.session_id
+      | None -> (state, No_tab_action))
+  | Ctrl_shift_tab | Alt_up -> (
+      match cycle_tab state.tabs state.active (-1) with
+      | Some tab -> activate state tab.session_id
+      | None -> (state, No_tab_action))
+  | Alt_shift_down -> (
+      match
+        cycle_tab
+          ~matches:(fun t -> t.unread <> None)
+          state.tabs state.active 1
+      with
+      | Some tab -> activate state tab.session_id
+      | None -> (state, No_tab_action))
+  | Alt_shift_up -> (
+      match
+        cycle_tab
+          ~matches:(fun t -> t.unread <> None)
+          state.tabs state.active (-1)
+      with
+      | Some tab -> activate state tab.session_id
+      | None -> (state, No_tab_action))
+  | Leader_digit n -> (
+      match List.nth_opt state.tabs (n - 1) with
+      | Some tab -> activate state tab.session_id
+      | None -> (state, No_tab_action))
+  | Leader_w -> (
+      match
+        find_index (fun t -> t.session_id = state.active) state.tabs
+      with
+      | None -> (state, No_tab_action)
+      | Some index ->
+          let tab = List.nth state.tabs index in
+          let tabs, next = close_tab state.tabs state.active in
+          let state =
+            {
+              state with
+              tabs;
+              closed = record_closed state.closed tab index;
+              active = Option.value next ~default:"";
+            }
+          in
+          (state, Closed tab.session_id))
+  | Ctrl_shift_t -> (
+      match reopen_tab state.closed state.tabs with
+      | closed, Some tabs, Some session_id ->
+          let state, _ = activate { state with tabs; closed } session_id in
+          (state, Reopened session_id)
+      | closed, _, _ -> ({ state with closed }, No_tab_action))
+  | Ctrl_i -> (
+      match move_history state.history state.tabs 1 with
+      | history, Some session_id ->
+          ({ state with history; active = session_id }, Activate session_id)
+      | history, None -> ({ state with history }, No_tab_action))
+  | Leader_b | Escape | Ctrl_c | Other_key -> (state, No_tab_action)
+
+(* Vertical rail: paddingTop 1, gap 1 between tabs; each tab is a
+   number+title row and a detail row (compact: one row, ⌕ control). *)
+let render_tabs ?color ?(width = sidebar_width) ~height state =
+  let width = max 1 width and height = max 1 height in
+  let theme = state.theme in
+  let bg = theme.background_raised_base in
+  let enabled = Option.value color ~default:state.color_enabled in
+  let line bg fg bold visible =
+    let visible = truncate width visible in
+    Tui_theme.style ~enabled ~fg ~bg ~bold visible
+    ^ Tui_theme.style ~enabled ~bg
+        (String.make (max 0 (width - text_width visible)) ' ')
+  in
+  let compact = width < tabs_compact_breakpoint in
+  let number_width =
+    max 2 (String.length (string_of_int (List.length state.tabs)))
+  in
+  let tab_rows =
+    List.mapi
+         (fun index tab ->
+           let selected = tab.session_id = state.active in
+           let tab_bg =
+             if selected then theme.background_raised_high else bg
+           in
+           let fg = if selected then theme.text_base else theme.text_muted in
+           let marker =
+             match tab.unread with
+             | Some Error_unread -> "●"
+             | Some Activity -> "▪"
+             | None -> if tab.busy then "●" else " "
+           in
+           if compact then
+             [
+               line tab_bg fg selected
+                 (Printf.sprintf "%s %d" marker (index + 1));
+             ]
+           else
+             let prefix =
+               Printf.sprintf "%-*d " number_width (index + 1)
+             in
+             let title_width = max 1 (width - text_width prefix - 1) in
+             [
+               line tab_bg fg selected
+                 (prefix ^ truncate title_width (tab_title tab));
+               line tab_bg theme.text_muted false
+                 (String.make (text_width prefix) ' '
+                  ^ truncate title_width tab.detail);
+             ])
+         state.tabs
+  in
+  let rows =
+    List.concat
+      (List.mapi
+         (fun i group ->
+           if i = 0 then group
+           else line bg theme.text_base false "" :: group)
+         tab_rows)
+  in
+  let head =
+    if compact then
+      [
+        line bg theme.text_base false "";
+        line bg theme.text_base false
+          (String.make (max 0 ((width - 1) / 2)) ' ' ^ "⌕");
+        line bg theme.text_base false "";
+      ]
+    else [ line bg theme.text_base false "" ]
+  in
+  let all = head @ rows in
+  if List.length all > height then
+    List.filteri (fun i _ -> i < height) all
+  else
+    all
+    @ List.init (height - List.length all) (fun _ ->
+          line bg theme.text_base false "")
+
+(* Sidebar visibility: <leader>b toggles; escape/ctrl+c close the
+   overlay form when the content column is at most 120 wide. *)
+let step_sidebar ~total_width ~tabs_width sidebar = function
+  | Leader_b -> { sidebar with visible = not sidebar.visible }
+  | Escape | Ctrl_c ->
+      if sidebar.visible && total_width - tabs_width <= 120 then
+        { sidebar with visible = false }
+      else sidebar
+  | _ -> sidebar
+
+(* --- composer (routes/session/composer) --- *)
+
+type composer_tab_id = Subagents | Shell | Scripts | Terminals
+
+let composer_tab_label = function
+  | Subagents -> "Subagents"
+  | Shell -> "Shell"
+  | Scripts -> "Scripts"
+  | Terminals -> "Terminals"
+
+let composer_tab_order = [ Subagents; Shell; Scripts; Terminals ]
+
+(* tabs.ts busyTab *)
+let busy_tab ~scripts ~subagents ~shells =
+  if subagents > 0 then Subagents
+  else if scripts > 0 then Scripts
+  else if shells > 0 then Shell
+  else Subagents
+
+type composer = {
+  open_ : bool;
+  registered : composer_tab_id list;
+  active_tab : composer_tab_id;
+  chosen : bool;
+  entries : (composer_tab_id * string list) list;
+  selected : int;
+  theme : Tui_theme.t;
+  color_enabled : bool;
+}
+
+let create_composer ?(open_ = false) ?(registered = [ Subagents; Shell ])
+    ?default_tab ?(entries = []) ?(theme = Tui_theme.default)
+    ?(color_enabled = true) () =
+  let registered =
+    List.filter (fun id -> List.mem id registered) composer_tab_order
+  in
+  let active_tab =
+    match default_tab with
+    | Some id when List.mem id registered -> id
+    | _ -> (
+        match registered with [] -> Subagents | first :: _ -> first)
+  in
+  {
+    open_;
+    registered;
+    active_tab;
+    chosen = false;
+    entries;
+    selected = 0;
+    theme;
+    color_enabled;
+  }
+
+let composer_entries composer =
+  Option.value (List.assoc_opt composer.active_tab composer.entries)
+    ~default:[]
+
+let composer_empty_text = function
+  | Subagents -> " No active subagents"
+  | Shell -> " No shell commands"
+  | Scripts -> " No scripts"
+  | Terminals -> " No terminals"
+
+(* Per-tab footer hints (label, shortcut) from the tab components. *)
+let composer_hints composer =
+  let has_entries = composer_entries composer <> [] in
+  match composer.active_tab with
+  | Subagents ->
+      (if has_entries then [ ("interrupt", "ctrl+d") ] else [])
+      @ [ ("show inactive", "tab") ]
+  | Shell ->
+      if has_entries then [ ("output", "return"); ("kill", "ctrl+d") ]
+      else []
+  | Scripts -> if has_entries then [ ("cancel", "ctrl+d") ] else []
+  | Terminals -> []
+
+type composer_key =
+  | Left
+  | Right
+  | Up
+  | Down
+  | Return
+  | Ctrl_d
+  | Composer_escape
+  | Composer_ctrl_c
+  | Other_composer_key
+
+type composer_action =
+  | Composer_continue
+  | Close_composer
+  | Select_entry of composer_tab_id * int
+  | Interrupt_entry of composer_tab_id * int
+
+let step_composer composer key =
+  if not composer.open_ then (composer, Composer_continue)
+  else
+    let switch direction =
+      let list = composer.registered in
+      if List.length list <= 1 then composer
+      else
+        let index =
+          Option.value
+            (find_index (fun id -> id = composer.active_tab) list)
+            ~default:0
+        in
+        let next =
+          List.nth list
+            ((index + direction + List.length list) mod List.length list)
+        in
+        { composer with active_tab = next; chosen = true; selected = 0 }
+    in
+    match key with
+    | Left -> (switch (-1), Composer_continue)
+    | Right -> (switch 1, Composer_continue)
+    | Composer_escape | Composer_ctrl_c ->
+        ({ composer with open_ = false }, Close_composer)
+    | Up ->
+        ( {
+            composer with
+            selected = max 0 (composer.selected - 1);
+          },
+          Composer_continue )
+    | Down ->
+        let last = max 0 (List.length (composer_entries composer) - 1) in
+        ( {
+            composer with
+            selected = min last (composer.selected + 1);
+          },
+          Composer_continue )
+    | Return ->
+        if composer_entries composer = [] then (composer, Composer_continue)
+        else
+          (composer, Select_entry (composer.active_tab, composer.selected))
+    | Ctrl_d ->
+        if composer_entries composer = [] then (composer, Composer_continue)
+        else
+          ( composer,
+            Interrupt_entry (composer.active_tab, composer.selected) )
+    | Other_composer_key -> (composer, Composer_continue)
+
+(* Composer box: SplitBorder left ┃, raised background, padding
+   1/1/1/2; header labels gap 2 with esc right; entries; footer
+   hints gap 2 plus "tabs ←/→" when more than one tab. *)
+let render_composer ?color ~width composer =
+  if not composer.open_ then []
+  else
+    let width = max 1 width in
+    let theme = composer.theme in
+    let bg = theme.background_raised_base in
+    let enabled = Option.value color ~default:composer.color_enabled in
+    let inner = max 0 (width - 1 - 1 - 2) in
+    let line segments visible =
+      Tui_theme.style ~enabled ~fg:theme.border_base ~bg "┃"
+      ^ Tui_theme.style ~enabled ~bg " "
+      ^ segments
+      ^ Tui_theme.style ~enabled ~bg
+          (String.make (max 0 (inner - text_width visible)) ' ')
+      ^ Tui_theme.style ~enabled ~bg "  "
+    in
+    let plain fg bold visible =
+      line
+        (Tui_theme.style ~enabled ~fg ~bg ~bold
+           (truncate inner visible))
+        (truncate inner visible)
+    in
+    let header_visible =
+      let labels =
+        List.map composer_tab_label composer.registered
+        |> String.concat "  "
+      in
+      let gap = max 1 (inner - 1 - text_width labels - 3) in
+      " " ^ labels ^ String.make gap ' ' ^ "esc"
+    in
+    let header =
+      let labels =
+        composer.registered
+        |> List.map (fun id ->
+               let active = id = composer.active_tab in
+               Tui_theme.style ~enabled
+                 ~fg:(if active then theme.text_base else theme.text_muted)
+                 ~bg ~bold:active (composer_tab_label id))
+        |> String.concat
+             (Tui_theme.style ~enabled ~bg "  ")
+      in
+      let labels_visible =
+        List.map composer_tab_label composer.registered
+        |> String.concat "  "
+      in
+      let gap = max 1 (inner - 1 - text_width labels_visible - 3) in
+      line
+        (Tui_theme.style ~enabled ~bg " " ^ labels
+         ^ Tui_theme.style ~enabled ~bg (String.make gap ' ')
+         ^ Tui_theme.style ~enabled ~fg:theme.text_muted ~bg "esc")
+        header_visible
+    in
+    let entries = composer_entries composer in
+    let entry_lines =
+      if entries = [] then
+        [ plain theme.text_muted false (composer_empty_text composer.active_tab) ]
+      else
+        List.mapi
+          (fun i entry ->
+            let selected = i = composer.selected in
+            plain
+              (if selected then theme.text_base else theme.text_muted)
+              selected
+              ((if selected then "┃ " else "  ") ^ entry))
+          entries
+    in
+    let hints =
+      composer_hints composer
+      @ (if List.length composer.registered > 1 then
+           [ ("tabs", "←/→") ]
+         else [])
+    in
+    let footer_visible =
+      " "
+      ^ (hints
+         |> List.map (fun (label, shortcut) -> label ^ " " ^ shortcut)
+         |> String.concat "  ")
+    in
+    let footer =
+      line
+        (Tui_theme.style ~enabled ~bg " "
+         ^ (hints
+            |> List.map (fun (label, shortcut) ->
+                   Tui_theme.style ~enabled ~fg:theme.text_base ~bg
+                     ~bold:true label
+                   ^ Tui_theme.style ~enabled ~bg " "
+                   ^ Tui_theme.style ~enabled ~fg:theme.text_muted ~bg
+                       shortcut)
+            |> String.concat (Tui_theme.style ~enabled ~bg "  ")))
+        footer_visible
+    in
+    [ plain theme.text_base false ""; header; plain theme.text_base false "" ]
+    @ entry_lines
+    @ [ plain theme.text_base false ""; footer; plain theme.text_base false "" ]
