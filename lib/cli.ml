@@ -3779,6 +3779,92 @@ let serve_with_events paths options server_ctx =
         with Unix.Unix_error (error, _, _) ->
           Error (Unix.error_message error))
 
+(* Seed the location list endpoints with real data (command /
+   reference / skill / form / mcp / plugin / shell / pty /
+   worktree / permission / integration, config policies and
+   experimental flags) as the core services would hold them. *)
+let seed_server_lists ctx paths directory =
+  let skills =
+    let sources =
+      Instructions.resolve_sources
+        ~config_directories:
+          [ paths.Global_paths.config;
+            Filename.concat directory ".opencode" ]
+        ~configured:(Option.value ctx.config.Config.skills ~default:[])
+        ~home:paths.home ~location:directory
+    in
+    Instructions.load_skills sources
+  in
+  let mcp_registry =
+    Mcp_wiring.of_config ~directory ~version
+      ~credentials:ctx.credentials ctx.config
+  in
+  let mcp_statuses =
+    List.map
+      (fun (server : Mcp_wiring.server_state) ->
+        ( {
+            Mcp.name = server.name;
+            status = server.status;
+            title = server.title;
+          },
+          server.integration_id ))
+      mcp_registry.servers
+  in
+  let plugin_infos =
+    let entries, _diagnostics = Plugin.entries_of_config ctx.config in
+    let operations =
+      List.filter_map
+        (fun entry ->
+          match Plugin.operation_of_entry entry with
+          | Ok (Plugin.Add { target; _ })
+            when not (Plugin.is_skipped_target target) ->
+              Some target
+          | _ -> None)
+        entries
+    in
+    let info_of_target target =
+      let resolved =
+        Plugin.resolve_target ~config_directory:paths.config target
+      in
+      let source =
+        if is_directory resolved || Sys.file_exists resolved then
+          Plugin.Local resolved
+        else
+          Plugin.Package
+            { target; version = None; outdated = false; updating = false }
+      in
+      { Plugin.id = None; source; features = Plugin.no_features;
+        state = Plugin.Active }
+    in
+    List.map info_of_target operations
+    @ List.map
+        (fun path ->
+          { Plugin.id = None; source = Plugin.Local path;
+            features = Plugin.no_features; state = Plugin.Active })
+        (Plugin.discover_in paths.config
+        @ Plugin.discover_in (Filename.concat directory ".opencode"))
+  in
+  Server_seed.seed Server_gap.default_state
+    {
+      Server_seed.config = ctx.config;
+      entries = ctx.config_entries;
+      directory;
+      home = paths.home;
+      repos = paths.repos;
+      project_id = project_id_of directory;
+      channel = app_channel;
+      skills;
+      mcp_statuses;
+      plugin_infos;
+      integrations = auth_integrations ctx;
+      permission_saved = [];
+      permission_requests = [];
+      forms = [];
+      shells = [];
+      ptys = [];
+    };
+  Server_gap.configure ~directory ()
+
 let serve_command args =
   if has_help args then begin
     print_string serve_help;
@@ -3831,13 +3917,17 @@ let serve_command args =
                  let ctx = load_context () in
                  let paths = Global_paths.current () in
                  let directory = Sys.getcwd () in
+                 seed_server_lists ctx paths directory;
                  let worktree, _project =
                    worktree_wiring ctx ~directory
                  in
                  let server_ctx =
                    Server_handlers.make_context ~directory
                      ~project_id:(project_id_of directory) ~version
-                     ~tmp:paths.tmp ~worktree ctx.store
+                     ~tmp:paths.tmp ~worktree
+                     ~config_entries:
+                       (Server_seed.entries_json ctx.config_entries)
+                     ctx.store
                  in
                  let result =
                    serve_with_events paths options server_ctx
@@ -5157,8 +5247,12 @@ let config_entry_json = function
                       ]
                   | None -> [])
                @
-               match info.plugins with
-               | Some plugins -> [ ("plugins", Json.Array plugins) ]
+               (match info.plugins with
+                | Some plugins -> [ ("plugins", Json.Array plugins) ]
+                | None -> [])
+               @
+               match info.policies with
+               | Some policies -> [ ("policies", Json.Array policies) ]
                | None -> []) );
          ]
         @

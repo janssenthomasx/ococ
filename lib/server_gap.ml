@@ -24,6 +24,8 @@ type state = {
   machines : (string, machine) Hashtbl.t;
   collections : (string, Json.t list ref) Hashtbl.t;
   mutable counter : int;
+  mutable policies : Json.t list;
+  mutable flags : Json.t;
 }
 
 let make_state ?(password = None) ?(machines_enabled = false)
@@ -37,6 +39,8 @@ let make_state ?(password = None) ?(machines_enabled = false)
     machines = Hashtbl.create 16;
     collections = Hashtbl.create 32;
     counter = 0;
+    policies = [];
+    flags = Json.Object [];
   }
 
 let default_state = make_state ()
@@ -470,6 +474,9 @@ let collection state name =
 
 let seed state name items = (collection state name) := items
 
+let set_policies state policies = state.policies <- policies
+let set_flags state flags = state.flags <- flags
+
 let item_id item =
   match Json.find "id" item with
   | Some (Json.String id) -> Some id
@@ -572,9 +579,14 @@ let not_found operation id =
 
 let collection_name operation =
   let operation = strip_experimental operation in
-  match String.index_opt operation '.' with
-  | Some i -> String.sub operation 0 i
-  | None -> operation
+  match operation with
+  | "permission.saved.list" | "permission.saved.remove" ->
+      "permission_saved"
+  | "permission.request.list" | "permission.request.get" -> "permission"
+  | _ -> (
+      match String.index_opt operation '.' with
+      | Some i -> String.sub operation 0 i
+      | None -> operation)
 
 let id_param params =
   List.find_map
@@ -688,7 +700,7 @@ let handler state (request : Http_server.request)
   | "pty.list" | "worktree.list" | "permission.request.list"
   | "permission.saved.list" | "integration.list" ->
       crud state request route params ~wrap:loc
-  | "experimental.flag.get" -> Some (loc (Json.Object []))
+  | "experimental.flag.get" -> Some (loc state.flags)
   | "usage.limits" -> Some (loc Json.Null)
   | "location.get" ->
       Some
