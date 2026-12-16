@@ -857,9 +857,11 @@ let of_provider_error (e : Provider_openai.error) =
          ~message:e.message ~code:e.code)
     ()
 
-let stream_openai ?metadata_key ?require_finish_reason request ~on_event =
+let stream_openai ?metadata_key ?require_finish_reason ?include_raw request
+    ~on_event =
   let parser =
-    Provider_openai.create_parser ?metadata_key ?require_finish_reason ()
+    Provider_openai.create_parser ?metadata_key ?require_finish_reason
+      ?include_raw ()
   in
   let step payload =
     match Provider_openai.step parser payload with
@@ -879,15 +881,20 @@ let stream_openai ?metadata_key ?require_finish_reason request ~on_event =
            | Error e -> Error (of_provider_error e))
   with Provider_error e -> Error (of_provider_error e)
 
-let stream_anthropic ?metadata_key request ~on_event =
-  let parser = Provider_anthropic.create_parser ?metadata_key () in
+let stream_anthropic ?metadata_key ?include_raw request ~on_event =
+  let parser =
+    Provider_anthropic.create_parser ?metadata_key ?include_raw ()
+  in
   let step payload =
     match Provider_anthropic.step parser payload with
     | Ok events -> List.iter on_event events
     | Error e -> raise (Provider_error e)
   in
   try
-    send_sse ~events:Provider_anthropic.sse_events request ~on_payload:step
+    (* includeRaw sees frames outside the named event set too. *)
+    if Option.value include_raw ~default:false then
+      send_sse request ~on_payload:step
+    else send_sse ~events:Provider_anthropic.sse_events request ~on_payload:step
   with Provider_error e -> Error (of_provider_error e)
 
 (* Whole-body collect for media / realtime negotiation: status,

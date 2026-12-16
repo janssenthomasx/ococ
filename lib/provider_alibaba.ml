@@ -224,12 +224,20 @@ type chat_message =
   | Chat_system of string
   | Chat_user of string
   | Chat_user_audio of { media_type : string; data : string }
+  (* Canonical parts: Alibaba Chat extends OpenAI Chat lowering
+     (audioData data-url), media included. *)
+  | Chat_user_content of Ai_core.Content_part.t list
   | Chat_assistant of {
       text : string;
       reasoning : string option;
       tool_calls : Provider_openai.tool_call list;
     }
+  | Chat_assistant_content of Ai_core.Content_part.t list
   | Chat_tool_result of { id : string; content : string }
+  | Chat_tool_result_content of {
+      id : string;
+      content : Ai_core.Content_part.t list;
+    }
 
 type chat_request = {
   model : string;
@@ -293,21 +301,41 @@ let lower_chat_message = function
                   ];
               ] );
         ]
+  | Chat_user_content parts ->
+      Provider_openai.lower_message (User_content parts)
   | Chat_assistant { text; reasoning; tool_calls } ->
       Provider_openai.lower_message (Assistant { text; reasoning; tool_calls })
+  | Chat_assistant_content parts ->
+      Provider_openai.lower_message (Assistant_content parts)
   | Chat_tool_result { id; content } ->
       Provider_openai.lower_message (Tool_result { id; content })
+  | Chat_tool_result_content { id; content } ->
+      Provider_openai.lower_message (Tool_result_content { id; content })
 
 let lower_chat_message_cached marker = function
   | Chat_system text ->
       Provider_openai.lower_message_cached marker (System text)
   | Chat_user text -> Provider_openai.lower_message_cached marker (User text)
   | Chat_user_audio _ as message -> lower_chat_message message
+  | Chat_user_content parts ->
+      Provider_openai.lower_message_cached marker (User_content parts)
   | Chat_assistant { text; reasoning; tool_calls } ->
       Provider_openai.lower_message_cached marker
         (Assistant { text; reasoning; tool_calls })
+  | Chat_assistant_content parts ->
+      Provider_openai.lower_message_cached marker (Assistant_content parts)
   | Chat_tool_result { id; content } ->
       Provider_openai.lower_message_cached marker (Tool_result { id; content })
+  | Chat_tool_result_content { id; content } ->
+      Provider_openai.lower_message_cached marker
+        (Tool_result_content { id; content })
+
+(* Tool media hoists into a following user message, as OpenAI Chat. *)
+let lower_chat_messages_cached marker = function
+  | Chat_tool_result_content { id; content } ->
+      Provider_openai.lower_messages_cached marker
+        (Tool_result_content { id; content })
+  | message -> [ lower_chat_message_cached marker message ]
 
 let chat_body request =
   let native = request.native in
@@ -339,10 +367,14 @@ let chat_body request =
     | Chat_user_audio _ ->
         Provider_openai.Assistant
           { text = ""; reasoning = Some ""; tool_calls = [] }
+    | Chat_user_content parts -> Provider_openai.User_content parts
     | Chat_assistant { text; reasoning; tool_calls } ->
         Provider_openai.Assistant { text; reasoning; tool_calls }
+    | Chat_assistant_content parts -> Provider_openai.Assistant_content parts
     | Chat_tool_result { id; content } ->
         Provider_openai.Tool_result { id; content }
+    | Chat_tool_result_content { id; content } ->
+        Provider_openai.Tool_result_content { id; content }
   in
   let openai_request =
     {
@@ -370,12 +402,13 @@ let chat_body request =
     set_field "messages"
       (Some
          (Message.Array
-            (List.mapi
-               (fun index message ->
-                 lower_chat_message_cached
-                   (Option.join (List.assoc_opt index message_markers))
-                   message)
-               request.messages)))
+            (List.concat
+               (List.mapi
+                  (fun index message ->
+                    lower_chat_messages_cached
+                      (Option.join (List.assoc_opt index message_markers))
+                      message)
+                  request.messages))))
       fields
   in
   let bool_field name value fields =
@@ -421,12 +454,19 @@ type reasoning_part = { text : string; signature : string option }
 
 type messages_message =
   | Messages_user of string
+  | Messages_user_content of Ai_core.Content_part.t list
   | Messages_assistant of {
       text : string;
       reasoning : reasoning_part list;
       tool_calls : Provider_openai.tool_call list;
     }
+  | Messages_assistant_content of Ai_core.Content_part.t list
   | Messages_tool_result of { id : string; content : string; is_error : bool }
+  | Messages_tool_result_content of {
+      id : string;
+      content : Ai_core.Content_part.t list;
+      is_error : bool;
+    }
 
 type messages_request = {
   model : string;
@@ -463,6 +503,13 @@ let default_messages_request ~model messages =
 
 let _lower_messages_message = function
   | Messages_user text -> Provider_anthropic.lower_message (User text)
+  | Messages_user_content parts ->
+      Provider_anthropic.lower_message (User_content parts)
+  | Messages_assistant_content parts ->
+      Provider_anthropic.lower_message (Assistant_content parts)
+  | Messages_tool_result_content { id; content; is_error } ->
+      Provider_anthropic.lower_message
+        (Tool_result_content { id; content; is_error })
   | Messages_assistant { text; reasoning; tool_calls } ->
       (* requireSignature: false — unsigned thinking serializes with
          an empty signature, signed keeps its opaque signature. *)
@@ -518,6 +565,11 @@ let messages_body request =
   in
   let placeholder = function
     | Messages_user text -> Provider_anthropic.User text
+    | Messages_user_content parts -> Provider_anthropic.User_content parts
+    | Messages_assistant_content parts ->
+        Provider_anthropic.Assistant_content parts
+    | Messages_tool_result_content { id; content; is_error } ->
+        Provider_anthropic.Tool_result_content { id; content; is_error }
     | Messages_assistant { text; reasoning; tool_calls } ->
         Provider_anthropic.Assistant
           {
@@ -761,9 +813,9 @@ let responses_body request =
 
 (* Chat framing stops at [DONE]; the shared parser handles the
    reasoning_content dialect. *)
-let parse_chat_sse body =
+let parse_chat_sse ?include_raw body =
   let parser =
-    Provider_openai.create_parser ~metadata_key:"alibaba" ()
+    Provider_openai.create_parser ~metadata_key:"alibaba" ?include_raw ()
   in
   let payloads = Stream.parse_all ~include_done:true body in
   let rec go acc = function
@@ -773,7 +825,11 @@ let parse_chat_sse body =
           (match Provider_openai.finish_events parser with
           | Ok events -> Ok (List.rev acc @ events)
           | Error e -> Error e)
-    | "[DONE]" :: _ -> go acc []
+    | "[DONE]" :: _ ->
+        (* includeRaw: the [DONE] sentinel is a provider frame. *)
+        if parser.include_raw then
+          go (Turn.raw_of_payload "[DONE]" :: acc) []
+        else go acc []
     | payload :: rest -> (
         match Provider_openai.step parser payload with
         | Ok events -> go (List.rev_append events acc) rest
@@ -818,8 +874,10 @@ let parse_sse_frames body =
   flush ();
   List.rev !frames
 
-let parse_messages_sse body =
-  let parser = Provider_anthropic.create_parser ~metadata_key:"alibaba" () in
+let parse_messages_sse ?include_raw body =
+  let parser =
+    Provider_anthropic.create_parser ~metadata_key:"alibaba" ?include_raw ()
+  in
   let frames = parse_sse_frames body in
   let rec go acc = function
     | [] -> Ok (List.rev acc)
@@ -892,12 +950,18 @@ let hosted_item_events item =
             };
         ]
 
-type responses_parser = { inner : Provider_responses.parser }
+type responses_parser = {
+  inner : Provider_responses.parser;
+  include_raw : bool;
+}
 
-let create_responses_parser () =
-  { inner = Provider_responses.create_parser ~metadata_key:"alibaba" () }
+let create_responses_parser ?(include_raw = false) () =
+  {
+    inner = Provider_responses.create_parser ~metadata_key:"alibaba" ();
+    include_raw;
+  }
 
-let responses_step parser payload =
+let responses_step_inner parser payload =
   match Stream.Json.parse_opt payload with
   | Some json
     when Provider_openai.string_field "type" json
@@ -910,8 +974,12 @@ let responses_step parser payload =
       | None -> Provider_responses.step parser.inner payload)
   | _ -> Provider_responses.step parser.inner payload
 
-let parse_responses_sse body =
-  let parser = create_responses_parser () in
+let responses_step parser payload =
+  Turn.with_raw parser.include_raw payload
+    (responses_step_inner parser payload)
+
+let parse_responses_sse ?include_raw body =
+  let parser = create_responses_parser ?include_raw () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] -> Ok (List.rev acc)

@@ -126,10 +126,24 @@ type error = Provider_openai.error
 let invalid_request message =
   { Provider_openai.message; problem = "invalid-request"; status = None; code = None }
 
+(* ProviderShared.unsupportedContent wording. *)
 let unsupported_content role allowed =
+  let format = function
+    | [] -> ""
+    | [ only ] -> only
+    | [ first; second ] -> first ^ " and " ^ second
+    | many ->
+        let rec go = function
+          | [ last ] -> "and " ^ last
+          | item :: rest -> item ^ ", " ^ go rest
+          | [] -> ""
+        in
+        go many
+  in
   invalid_request
-    (Printf.sprintf "Cohere Chat does not support %s content other than %s"
-       role (String.concat ", " allowed))
+    (Printf.sprintf
+       "Cohere Chat %s messages only support %s content for now" role
+       (format allowed))
 
 (* ProviderShared.fitThinkingBudget with the default minimum of 1:
    Cohere rejects budgets above max_tokens, and fitting also leaves
@@ -196,6 +210,30 @@ let media_of_tool_file ~mime ~uri =
       url = None;
       data_url = Some ("data:" ^ mime ^ ";base64," ^ uri);
     }
+
+(* Canonical Content_part -> Cohere parts: a remote URL wins,
+   inline assets become data URLs, refs stay unmaterialized and
+   lower_media reports them with the original wording. *)
+let media_of_asset (asset : Ai_core.Media.asset) =
+  match asset.source with
+  | Ai_core.Media.Url { url; _ } ->
+      { media_type = asset.media_type; url = Some url; data_url = None }
+  | Ai_core.Media.Ref _ ->
+      { media_type = asset.media_type; url = None; data_url = None }
+  | Ai_core.Media.Bytes _ | Ai_core.Media.Base64 _ -> (
+      match Ai_core.Media.inline asset with
+      | Some (_, _, data_url) ->
+          { media_type = asset.media_type; url = None; data_url = Some data_url }
+      | None ->
+          { media_type = asset.media_type; url = None; data_url = None })
+
+let part_of_canonical = function
+  | Ai_core.Content_part.Text text -> Text text
+  | Ai_core.Content_part.Media { asset; _ } -> Media (media_of_asset asset)
+
+let user_of_canonical parts = User (List.map part_of_canonical parts)
+
+let assistant_of_canonical parts = Assistant (List.map part_of_canonical parts)
 
 let lower_tool_content = function
   | Tool_text text -> Ok (obj [ ("type", str "text"); ("text", str text) ])
@@ -593,6 +631,7 @@ let map_usage usage_json =
 type tool_state = { id : string; name : string; input : Buffer.t }
 
 type parser = {
+  include_raw : bool;
   mutable started : bool;
   mutable text_open : string list;
   mutable reasoning_open : string list;
@@ -601,8 +640,9 @@ type parser = {
   mutable finished : bool;
 }
 
-let create_parser () =
+let create_parser ?(include_raw = false) () =
   {
+    include_raw;
     started = false;
     text_open = [];
     reasoning_open = [];
@@ -684,7 +724,7 @@ let delta_message json =
   | Some delta -> field "message" delta
   | None -> None
 
-let step parser payload =
+let step_inner parser payload =
   match Stream.Json.parse_opt payload with
   | None -> Error (invalid_output "Invalid cohere-chat stream event")
   | Some json -> (
@@ -878,8 +918,11 @@ let finish_events parser =
         code = None;
       }
 
-let parse_sse body =
-  let parser = create_parser () in
+let step parser payload =
+  Turn.with_raw parser.include_raw payload (step_inner parser payload)
+
+let parse_sse ?include_raw body =
+  let parser = create_parser ?include_raw () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] -> (

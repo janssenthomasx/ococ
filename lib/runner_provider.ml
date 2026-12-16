@@ -908,6 +908,51 @@ let timeouts_of config settings (model : Models_catalog.model_info) =
             ~default:(Some 900_000);
       }
 
+(* model-resolver.ts defaultEncoding + provider.ts encoding():
+   an explicit settings.encoding wins (invalid values dropped);
+   otherwise opencode/opencode-go on an https opencode.ai host
+   defaults to gzip unless OPENCODE_DISABLE_GZIP is 1/true. *)
+let is_opencode_host base_url =
+  let lower = String.lowercase_ascii (String.trim base_url) in
+  let prefix = "https://" in
+  if not (starts_with prefix lower) then false
+  else
+    let rest =
+      String.sub lower (String.length prefix)
+        (String.length lower - String.length prefix)
+    in
+    let host =
+      match String.index_opt rest '/' with
+      | Some i -> String.sub rest 0 i
+      | None -> rest
+    in
+    let host =
+      match String.index_opt host ':' with
+      | Some i -> String.sub host 0 i
+      | None -> host
+    in
+    host = "opencode.ai" || ends_with ".opencode.ai" host
+
+let encoding_of config settings ~provider_id ~base_url =
+  match
+    Option.bind (json_string_field "encoding" settings)
+      Ai_core.Request_encoding.of_string
+  with
+  | Some _ as explicit -> explicit
+  | None -> (
+      match config.getenv "OPENCODE_DISABLE_GZIP" with
+      | Some value
+        when List.mem
+               (String.lowercase_ascii value)
+               [ "1"; "true" ] ->
+          None
+      | _ ->
+          if
+            List.mem provider_id [ "opencode"; "opencode-go" ]
+            && is_opencode_host base_url
+          then Some Ai_core.Request_encoding.Gzip
+          else None)
+
 let auth_for_secret route secret =
   match route with
   | Openai_chat -> Provider_transport.openai_auth secret
@@ -1766,6 +1811,10 @@ let prepare_inner config (request : Session_runner.request) =
         Provider_transport.make_request ~url:resolved.url
           ~body:(Provider_openai.json_to_string body)
           ~headers ~auth:resolved.auth ~timeouts:resolved.timeouts
+          ?encoding:
+            (encoding_of config resolved.settings
+               ~provider_id:resolved.model.provider_id
+               ~base_url:resolved.base_url)
           ~curl_path:config.curl_path ()
       in
       Ok (resolved, transport_request)
@@ -1778,7 +1827,7 @@ let prepare config request =
     Error
       (make_provider_error ~type_:"provider.invalid-request" ~message ())
 
-let stream ?on_event config request =
+let stream ?on_event ?(include_raw = false) config request =
   (* runner/{llm,step}.ts recoverMedia: a MediaLimit /
      PayloadTooLarge failure before any output records the learned
      cap and retries with trimmed media, at most
@@ -1796,11 +1845,11 @@ let stream ?on_event config request =
         let result =
           match resolved.route with
           | Openai_chat ->
-              Provider_transport.stream_openai transport_request
+              Provider_transport.stream_openai ~include_raw transport_request
                 ~on_event:emit
           | Anthropic_messages ->
-              Provider_transport.stream_anthropic transport_request
-                ~on_event:emit
+              Provider_transport.stream_anthropic ~include_raw
+                transport_request ~on_event:emit
         in
         (match result with
          | Ok _ -> Ok (List.rev !events)

@@ -153,6 +153,47 @@ type message =
   | Assistant of part list
   | Tool of part list
 
+(* Canonical Content_part -> Interactions content/parts. Assistant
+   media replays in place (google-interactions.ts allows media in
+   assistant content). *)
+let media_of_asset ?filename (asset : Ai_core.Media.asset) =
+  let kind = Ai_core.Media.kind_of asset.media_type in
+  match asset.source with
+  | Ai_core.Media.Url { url; _ } ->
+      { kind; media_type = asset.media_type; data = None; uri = Some url; filename }
+  | Ai_core.Media.Ref _ ->
+      { kind; media_type = asset.media_type; data = None; uri = None; filename }
+  | Ai_core.Media.Bytes _ | Ai_core.Media.Base64 _ -> (
+      match Ai_core.Media.inline asset with
+      | Some (_, base64, _) ->
+          {
+            kind;
+            media_type = asset.media_type;
+            data = Some base64;
+            uri = None;
+            filename;
+          }
+      | None ->
+          { kind; media_type = asset.media_type; data = None; uri = None; filename })
+
+let user_of_canonical parts =
+  User
+    (List.map
+       (function
+         | Ai_core.Content_part.Text text -> Text_content text
+         | Ai_core.Content_part.Media { asset; filename } ->
+             Media_content (media_of_asset ?filename asset))
+       parts)
+
+let assistant_of_canonical parts =
+  Assistant
+    (List.map
+       (function
+         | Ai_core.Content_part.Text text -> Text_part text
+         | Ai_core.Content_part.Media { asset; filename } ->
+             Media_part (media_of_asset ?filename asset))
+       parts)
+
 let user_text text = User [ Text_content text ]
 let assistant_text text = Assistant [ Text_part text ]
 let system_text text = System { text = Some text; add_tools = []; remove_tools = [] }
@@ -737,6 +778,7 @@ let google_body request =
 type google_parser = {
   route : string;
   metadata_key : string;
+  include_raw : bool;
   mutable hop : int;
   mutable has_tool_calls : bool;
   mutable usage : Message.json option;
@@ -747,10 +789,11 @@ type google_parser = {
 }
 
 let create_google_parser ?(metadata_key = "google")
-    ?(route = "google/interactions") () =
+    ?(route = "google/interactions") ?(include_raw = false) () =
   {
     route;
     metadata_key;
+    include_raw;
     hop = 0;
     has_tool_calls = false;
     usage = None;
@@ -954,7 +997,7 @@ let google_next_request parser =
   parser.usage <- None;
   !events
 
-let google_step parser payload =
+let google_step_inner parser payload =
   match Stream.Json.parse_opt payload with
   | None ->
       Error
@@ -1283,8 +1326,12 @@ let google_step parser payload =
 
 (* Whole SSE body; premature EOF before a terminal completed event is
    an incomplete stream (route check in the original). *)
-let google_parse_sse ?metadata_key ?route body =
-  let parser = create_google_parser ?metadata_key ?route () in
+let google_step parser payload =
+  Turn.with_raw parser.include_raw payload
+    (google_step_inner parser payload)
+
+let google_parse_sse ?metadata_key ?route ?include_raw body =
+  let parser = create_google_parser ?metadata_key ?route ?include_raw () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] ->
@@ -1678,16 +1725,18 @@ let xai_hosted_tool item =
 
 type xai_parser = {
   inner : Provider_responses.parser;
+  include_raw : bool;
   output_items : (int, string) Hashtbl.t;
 }
 
-let create_xai_parser () =
+let create_xai_parser ?(include_raw = false) () =
   {
     inner = Provider_responses.create_parser ~metadata_key:xai_metadata_key ();
+    include_raw;
     output_items = Hashtbl.create 4;
   }
 
-let xai_step parser payload =
+let xai_step_inner parser payload =
   match Stream.Json.parse_opt payload with
   | Some json
     when string_field "type" json = None && field "error" json <> None ->
@@ -1777,8 +1826,11 @@ let xai_step parser payload =
             (make_error ~tag:"Provider" ~message:e.message ~problem:e.problem
                ?status:e.status ?code:e.code ()))
 
-let xai_parse_sse body =
-  let parser = create_xai_parser () in
+let xai_step parser payload =
+  Turn.with_raw parser.include_raw payload (xai_step_inner parser payload)
+
+let xai_parse_sse ?include_raw body =
+  let parser = create_xai_parser ?include_raw () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] -> Ok (List.rev acc)

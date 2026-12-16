@@ -29,6 +29,9 @@ type message =
     }
   | Tool_result of { id : string; content : string }
   | Tool_result_content of { id : string; content : part list }
+  (* Canonical assistant parts (text/media): Chat rejects media
+     (unsupportedContent), Responses replays it as user input. *)
+  | Assistant_content of part list
 
 type tool_choice = Auto | None_choice | Required | Function of string
 
@@ -312,6 +315,28 @@ let lower_message = function
       obj fields
   | User_content parts ->
       obj [ ("role", str "user"); ("content", lower_user_content None parts) ]
+  | Assistant_content parts ->
+      if
+        List.exists
+          (function Ai_core.Content_part.Media _ -> true | _ -> false)
+          parts
+      then
+        failwith
+          "OpenAI Chat assistant messages only support text, reasoning, \
+           and tool-call content for now"
+      else
+        obj
+          [
+            ("role", str "assistant");
+            ( "content",
+              str
+                (String.concat ""
+                   (List.filter_map
+                      (function
+                        | Ai_core.Content_part.Text text -> Some text
+                        | _ -> None)
+                      parts)) );
+          ]
   | Tool_result { id; content } ->
       obj
         [
@@ -392,6 +417,7 @@ let lower_message_cached marker = function
   | User_content parts ->
       obj
         [ ("role", str "user"); ("content", lower_user_content marker parts) ]
+  | Assistant_content _ as message -> lower_message message
   | Tool_result { id; content } ->
       obj
         [
@@ -544,6 +570,17 @@ let abstract_message = function
           @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
         marker = false;
       }
+  | Assistant_content parts ->
+      {
+        Cache.role = "assistant";
+        content =
+          List.map
+            (function
+              | Ai_core.Content_part.Text _ -> abstract_part "text"
+              | Ai_core.Content_part.Media _ -> abstract_part "media")
+            parts;
+        marker = false;
+      }
   | Tool_result _ | Tool_result_content _ ->
       { Cache.role = "tool"; content = [ abstract_part "tool-result" ]; marker = false }
 
@@ -618,7 +655,7 @@ let cache_markers request =
                 | System _ | User _ | Tool_result _
                 | Tool_result_content _ ->
                     Some 0
-                | User_content parts ->
+                | Assistant_content parts | User_content parts ->
                     let rec first_text index = function
                       | [] -> None
                       | Ai_core.Content_part.Text _ :: _ -> Some index
@@ -864,6 +901,7 @@ type tool_state = {
 type parser = {
   metadata_key : string;
   require_finish_reason : bool;
+  include_raw : bool;
   mutable text_open : bool;
   mutable reasoning_open : bool;
   mutable refused : bool;
@@ -875,10 +913,12 @@ type parser = {
   mutable finished : bool;
 }
 
-let create_parser ?(metadata_key = "openai") ?(require_finish_reason = true) () =
+let create_parser ?(metadata_key = "openai") ?(require_finish_reason = true)
+    ?(include_raw = false) () =
   {
     metadata_key;
     require_finish_reason;
+    include_raw;
     text_open = false;
     reasoning_open = false;
     refused = false;
@@ -1089,7 +1129,7 @@ let finish_events parser =
     Ok (List.rev !events)
   end
 
-let step parser payload =
+let step_inner parser payload =
   if payload = "[DONE]" then finish_events parser
   else
     match Stream.Json.parse_opt payload with
@@ -1281,8 +1321,13 @@ let step parser payload =
                 Ok (List.rev !events)))
 
 (* Parse a whole SSE body (framing.sseWithDone) into neutral events. *)
-let parse_sse ?metadata_key ?require_finish_reason body =
-  let parser = create_parser ?metadata_key ?require_finish_reason () in
+let step parser payload =
+  Turn.with_raw parser.include_raw payload (step_inner parser payload)
+
+let parse_sse ?metadata_key ?require_finish_reason ?include_raw body =
+  let parser =
+    create_parser ?metadata_key ?require_finish_reason ?include_raw ()
+  in
   let payloads = Stream.parse_all ~include_done:true body in
   let rec go acc = function
     | [] ->

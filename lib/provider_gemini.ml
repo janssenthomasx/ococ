@@ -98,6 +98,8 @@ type message =
     }
   | Tool_result of { id : string; name : string; content : string }
   | Tool_result_content of { id : string; name : string; content : part list }
+  (* Generated media replays as model-role inline data. *)
+  | Assistant_content of part list
 
 type tool_choice = Auto | None_choice | Required | Function of string
 
@@ -303,7 +305,8 @@ let lower_contents request =
   in
   List.iter
     (function
-      | (System _ | User _ | User_content _ | Assistant _) as message ->
+      | (System _ | User _ | User_content _ | Assistant _ | Assistant_content _)
+        as message ->
           flush_media ();
           (match message with
            | System text -> (
@@ -316,6 +319,8 @@ let lower_contents request =
            | User text -> push "user" [ text_part text ]
            | User_content parts ->
                push "user" (List.map lower_content_part parts)
+           | Assistant_content parts ->
+               push "model" (List.map lower_content_part parts)
            | Assistant { text; text_signature; reasoning; reasoning_signature; tool_calls } ->
           let parts = ref [] in
           (match reasoning with
@@ -658,6 +663,7 @@ let map_continued_usage usages =
 type parser = {
   route : string;
   metadata_key : string;
+  include_raw : bool;
   mutable finish_reason : string option;
   mutable has_tool_calls : bool;
   mutable prompt_feedback : Message.json option;
@@ -675,10 +681,11 @@ type parser = {
 }
 
 let create_parser ?(metadata_key = "google") ?(route = "google/generate-content")
-    () =
+    ?(include_raw = false) () =
   {
     route;
     metadata_key;
+    include_raw;
     finish_reason = None;
     has_tool_calls = false;
     prompt_feedback = None;
@@ -793,7 +800,7 @@ let finish_events parser =
       ]
   end
 
-let step parser payload =
+let step_inner parser payload =
   match Stream.Json.parse_opt payload with
   | None ->
       Error
@@ -1063,8 +1070,11 @@ let step parser payload =
 
 (* Parse a whole SSE body; finish events flush at halt, as the
    original onHalt does. *)
-let parse_sse ?metadata_key ?route body =
-  let parser = create_parser ?metadata_key ?route () in
+let step parser payload =
+  Turn.with_raw parser.include_raw payload (step_inner parser payload)
+
+let parse_sse ?metadata_key ?route ?include_raw body =
+  let parser = create_parser ?metadata_key ?route ?include_raw () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] -> Ok (List.rev acc @ finish_events parser)

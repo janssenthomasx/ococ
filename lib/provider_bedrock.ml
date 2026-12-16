@@ -411,6 +411,7 @@ type message =
       content : part list;
       is_error : bool;
     }
+  | Assistant_content of part list
 
 type tool_choice = Auto | None_choice | Required | Tool of string
 
@@ -788,6 +789,33 @@ let lower_message_with state = function
         Some
           (obj
              [ ("role", str "user"); ("content", Message.Array blocks) ])
+  | Assistant_content parts ->
+      if
+        List.exists
+          (function Ai_core.Content_part.Media _ -> true | _ -> false)
+          parts
+      then
+        failwith
+          "Bedrock Converse assistant messages only support text, \
+           reasoning, and tool-call content for now"
+      else
+        let blocks =
+          List.filter_map
+            (function
+              | Ai_core.Content_part.Text text
+                when String.trim text <> "" ->
+                  Some (text_block text)
+              | _ -> None)
+            parts
+        in
+        if blocks = [] then None
+        else
+          Some
+            (obj
+               [
+                 ("role", str "assistant");
+                 ("content", Message.Array blocks);
+               ])
   | Assistant { text; reasoning; signature; redacted; tool_calls } ->
       let blocks = ref [] in
       (match (signature, redacted) with
@@ -1017,6 +1045,17 @@ let abstract_message = function
           @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
         marker = false;
       }
+  | Assistant_content parts ->
+      {
+        Cache.role = "assistant";
+        content =
+          List.map
+            (function
+              | Ai_core.Content_part.Text _ -> abstract_part "text"
+              | Ai_core.Content_part.Media _ -> abstract_part "media")
+            parts;
+        marker = false;
+      }
   | Tool_result _ | Tool_result_content _ ->
       {
         Cache.role = "tool";
@@ -1124,6 +1163,7 @@ let lower_message_cached state marker_of = function
         Some
           (obj
              [ ("role", str "user"); ("content", Message.Array blocks) ])
+  | Assistant_content _ as message -> lower_message_with state message
   | Assistant { text; reasoning; signature; redacted; tool_calls } ->
       let blocks = ref [] in
       let part = ref 0 in
@@ -1926,6 +1966,7 @@ type tool_state = { id : string; name : string; input : Buffer.t }
 
 type parser = {
   metadata_key : string;
+  include_raw : bool;
   tools : (int, tool_state) Hashtbl.t;
   open_text : (int, unit) Hashtbl.t;
   open_reasoning : (int, unit) Hashtbl.t;
@@ -1937,9 +1978,10 @@ type parser = {
   mutable finished : bool;
 }
 
-let create_parser ?(metadata_key = metadata_key) () =
+let create_parser ?(metadata_key = metadata_key) ?(include_raw = false) () =
   {
     metadata_key;
+    include_raw;
     tools = Hashtbl.create 8;
     open_text = Hashtbl.create 8;
     open_reasoning = Hashtbl.create 8;
@@ -1983,7 +2025,7 @@ let finish_tool_events parser index tool =
     call;
   ]
 
-let step parser json =
+let step_inner parser json =
   let sub name = field name json in
   match sub "exception" with
   | Some exception_ ->
@@ -2254,8 +2296,15 @@ let finish_events parser =
         ]
       end
 
-let parse_event_stream ?metadata_key bytes =
-  let parser = create_parser ?metadata_key () in
+(* Bedrock frames arrive as decoded event-stream JSON objects;
+   includeRaw emits that object before its events. *)
+let step parser json =
+  match step_inner parser json with
+  | Ok events when parser.include_raw -> Ok (Turn.Raw json :: events)
+  | result -> result
+
+let parse_event_stream ?metadata_key ?include_raw bytes =
+  let parser = create_parser ?metadata_key ?include_raw () in
   let decoder = create_frame_decoder () in
   match feed_frames decoder bytes with
   | Error e -> Error e

@@ -277,6 +277,56 @@ let lower_message = function
           tool_calls
       in
       reasoning_items @ text_items @ call_items
+  | Provider_openai.Assistant_content parts ->
+      (* open-responses.ts: Responses has no assistant-authored image
+         item; generated media replays as user input, text flushes
+         as assistant output_text around it. *)
+      let rec go text_acc acc = function
+        | [] ->
+            let acc =
+              if text_acc = [] then acc
+              else
+                acc
+                @ [
+                    obj
+                      [
+                        ("type", str "message");
+                        ("role", str "assistant");
+                        ("status", str "completed");
+                        ( "content",
+                          Message.Array
+                            [
+                              obj
+                                [
+                                  ("type", str "output_text");
+                                  ( "text",
+                                    str
+                                      (String.concat ""
+                                         (List.rev text_acc)) );
+                                ];
+                            ] );
+                      ];
+                  ]
+            in
+            acc
+        | Ai_core.Content_part.Text text :: rest ->
+            go (text :: text_acc) acc rest
+        | (Ai_core.Content_part.Media _ as part) :: rest ->
+            let acc = go text_acc acc [] in
+            go []
+              (acc
+              @ [
+                  obj
+                    [
+                      ("type", str "message");
+                      ("role", str "user");
+                      ( "content",
+                        Message.Array [ lower_content_part part ] );
+                    ];
+                ])
+              rest
+      in
+      go [] [] parts
   | Provider_openai.User_content parts ->
       if parts = [] then []
       else
@@ -526,6 +576,7 @@ type tool_state = {
 
 type parser = {
   metadata_key : string;
+  include_raw : bool;
   mutable message_id : string option;
   mutable message_phase : Message.json option;
   text_open : (string, unit) Hashtbl.t;
@@ -540,9 +591,10 @@ type parser = {
   mutable finished : bool;
 }
 
-let create_parser ?(metadata_key = "openresponses") () =
+let create_parser ?(metadata_key = "openresponses") ?(include_raw = false) () =
   {
     metadata_key;
+    include_raw;
     message_id = None;
     message_phase = None;
     text_open = Hashtbl.create 4;
@@ -1140,7 +1192,7 @@ let provider_failure json fallback =
 let missing_item_id event_type =
   Error (event_error (event_type ^ " is missing item_id"))
 
-let step parser payload =
+let step_inner parser payload =
   match Stream.Json.parse_opt payload with
   | None -> Error (event_error "Invalid openai-responses stream event")
   | Some json -> (
@@ -1253,8 +1305,11 @@ let terminal_types =
 
 (* Parse a whole SSE body into neutral events. Unknown event types
    are tolerated and ignored (forward compatibility). *)
-let parse_sse ?metadata_key body =
-  let parser = create_parser ?metadata_key () in
+let step parser payload =
+  Turn.with_raw parser.include_raw payload (step_inner parser payload)
+
+let parse_sse ?metadata_key ?include_raw body =
+  let parser = create_parser ?metadata_key ?include_raw () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] -> Ok (List.rev acc)

@@ -139,6 +139,18 @@ type event =
     }
   | Raw of Message.json
 
+(* route/client.ts rawFrame: JSON text frames are parsed; non-JSON
+   sentinels such as [DONE] stay strings. includeRaw emits the raw
+   frame before the events parsed from it. *)
+let raw_of_payload payload =
+  match Stream.Json.parse_opt payload with
+  | Some json -> Raw json
+  | None -> Raw (Message.String payload)
+
+let with_raw include_raw payload = function
+  | Ok events when include_raw -> Ok (raw_of_payload payload :: events)
+  | result -> result
+
 let event_type = function
   | Step_start _ -> "step-start"
   | Text_start _ -> "text-start"

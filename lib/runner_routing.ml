@@ -1164,9 +1164,19 @@ let prepare_extended config (request : Session_runner.request) resolved =
           Provider_transport.No_auth )
     | _ -> (headers, resolved.auth)
   in
+  (* SigV4 signs the plain body here; compressing after signing
+     would invalidate it, so that route sends uncompressed. *)
+  let encoding =
+    match (resolved.route, resolved.bedrock_auth) with
+    | Bedrock_converse, Some (Provider_bedrock.Sigv4_auth _) -> None
+    | _ ->
+        RP.encoding_of config resolved.settings
+          ~provider_id:resolved.model.provider_id
+          ~base_url:resolved.base_url
+  in
   let transport_request =
     Provider_transport.make_request ~url:resolved.url ~body ~headers ~auth
-      ~timeouts:resolved.timeouts ~curl_path:config.RP.curl_path ()
+      ~timeouts:resolved.timeouts ?encoding ~curl_path:config.RP.curl_path ()
   in
   (resolved, transport_request)
 
@@ -1263,9 +1273,11 @@ let stream_sse_parser transport_request ~step ~finish ~on_event =
         | Error e -> Error (error_of_provider e))
   with Provider_failure e -> Error (error_of_provider e)
 
-let stream_responses ?(metadata_key = "openresponses") transport_request
-    ~on_event =
-  let parser = Provider_responses.create_parser ~metadata_key () in
+let stream_responses ?(metadata_key = "openresponses") ?include_raw
+    transport_request ~on_event =
+  let parser =
+    Provider_responses.create_parser ~metadata_key ?include_raw ()
+  in
   stream_sse_parser transport_request
     ~step:(Provider_responses.step parser)
     ~finish:(fun () ->
@@ -1281,8 +1293,11 @@ let stream_responses ?(metadata_key = "openresponses") transport_request
           })
     ~on_event
 
-let stream_gemini ?(metadata_key = "google") ?route transport_request ~on_event =
-  let parser = Provider_gemini.create_parser ~metadata_key ?route () in
+let stream_gemini ?(metadata_key = "google") ?route ?include_raw
+    transport_request ~on_event =
+  let parser =
+    Provider_gemini.create_parser ~metadata_key ?route ?include_raw ()
+  in
   stream_sse_parser transport_request
     ~step:(Provider_gemini.step parser)
     ~finish:(fun () ->
@@ -1299,8 +1314,8 @@ let stream_gemini ?(metadata_key = "google") ?route transport_request ~on_event 
       else Ok events)
     ~on_event
 
-let stream_bedrock transport_request ~on_event =
-  let parser = Provider_bedrock.create_parser () in
+let stream_bedrock ?include_raw transport_request ~on_event =
+  let parser = Provider_bedrock.create_parser ?include_raw () in
   let decoder = Provider_bedrock.create_frame_decoder () in
   let failure = ref None in
   let feed chunk =
@@ -1335,14 +1350,18 @@ let stream_bedrock transport_request ~on_event =
                 Ok ()
               end))
 
-let stream_vertex_messages transport_request ~on_event =
+let stream_vertex_messages ?include_raw transport_request ~on_event =
   let parser =
-    Provider_anthropic.create_parser ~metadata_key:Vertex.metadata_key ()
+    Provider_anthropic.create_parser ~metadata_key:Vertex.metadata_key
+      ?include_raw ()
   in
   try
     match
-      Provider_transport.send_sse ~events:Provider_anthropic.sse_events
-        transport_request
+      (if Option.value include_raw ~default:false then
+         Provider_transport.send_sse transport_request
+       else
+         Provider_transport.send_sse ~events:Provider_anthropic.sse_events
+           transport_request)
         ~on_payload:(fun payload ->
           match Provider_anthropic.step parser payload with
           | Ok events -> List.iter on_event events
@@ -1360,12 +1379,12 @@ let prepare config request =
     Error
       (RP.make_provider_error ~type_:"provider.invalid-request" ~message ())
 
-let stream ?on_event config request =
+let stream ?on_event ?(include_raw = false) config request =
   (* runner/{llm,step}.ts recoverMedia, as in Runner_provider. *)
   let rec attempt recoveries =
     match prepare config request with
     | Error _ as error -> error
-    | Ok (Legacy _) -> RP.stream ?on_event config request
+    | Ok (Legacy _) -> RP.stream ?on_event ~include_raw config request
     | Ok (Extended (resolved, transport_request)) ->
       let events = ref [] in
       let emit event =
@@ -1376,17 +1395,20 @@ let stream ?on_event config request =
       let result =
         match resolved.route with
         | Openai_responses ->
-            stream_responses transport_request ~on_event:emit
+            stream_responses ~include_raw transport_request ~on_event:emit
         | Vertex_responses ->
-            stream_responses ~metadata_key:Vertex.metadata_key
+            stream_responses ~metadata_key:Vertex.metadata_key ~include_raw
               transport_request ~on_event:emit
-        | Gemini -> stream_gemini transport_request ~on_event:emit
+        | Gemini ->
+            stream_gemini ~include_raw transport_request ~on_event:emit
         | Vertex_gemini ->
-            stream_gemini ~metadata_key:Vertex.metadata_key
+            stream_gemini ~metadata_key:Vertex.metadata_key ~include_raw
               ~route:"google-vertex/gemini" transport_request ~on_event:emit
-        | Bedrock_converse -> stream_bedrock transport_request ~on_event:emit
+        | Bedrock_converse ->
+            stream_bedrock ~include_raw transport_request ~on_event:emit
         | Vertex_messages ->
-            stream_vertex_messages transport_request ~on_event:emit
+            stream_vertex_messages ~include_raw transport_request
+              ~on_event:emit
       in
       (match result with
        | Ok () -> Ok (List.rev !events)

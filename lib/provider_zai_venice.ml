@@ -686,6 +686,7 @@ let encrypted_marker = "__ENCRYPTED_REASONING__"
 
 type venice_parser = {
   shared : Provider_openai.parser;
+  include_raw : bool;
   mutable pending : string;
   mutable reasoning_raw : string;
   mutable encrypted : bool;
@@ -699,9 +700,10 @@ type venice_parser = {
   mutable usage_native : Message.json option;
 }
 
-let create_venice_parser () =
+let create_venice_parser ?(include_raw = false) () =
   {
     shared = Provider_openai.create_parser ~metadata_key:"venice" ();
+    include_raw;
     pending = "";
     reasoning_raw = "";
     encrypted = false;
@@ -879,7 +881,7 @@ let capture_details parser delta =
         items
   | _ -> ()
 
-let venice_step parser payload =
+let venice_step_inner parser payload =
   if payload = "[DONE]" then venice_finish_events parser
   else
     match Stream.Json.parse_opt payload with
@@ -1050,8 +1052,12 @@ let venice_step parser payload =
                  parser.encrypted <- parser.encrypted || marker <> None;
                  Ok events))
 
-let venice_parse_sse body =
-  let parser = create_venice_parser () in
+let venice_step parser payload =
+  Turn.with_raw parser.include_raw payload
+    (venice_step_inner parser payload)
+
+let venice_parse_sse ?include_raw body =
+  let parser = create_venice_parser ?include_raw () in
   let payloads = Stream.parse_all ~include_done:true body in
   let rec go acc = function
     | [] ->
@@ -1068,8 +1074,8 @@ let venice_parse_sse body =
   go [] payloads
 
 (* ZAI streams reuse the base parsers with the zai metadata key. *)
-let zai_chat_parse_sse body =
-  Provider_openai.parse_sse ~metadata_key:zai_metadata_key body
+let zai_chat_parse_sse ?include_raw body =
+  Provider_openai.parse_sse ~metadata_key:zai_metadata_key ?include_raw body
 
-let zai_messages_parse_sse body =
-  Provider_anthropic.parse_sse ~metadata_key:zai_metadata_key body
+let zai_messages_parse_sse ?include_raw body =
+  Provider_anthropic.parse_sse ~metadata_key:zai_metadata_key ?include_raw body

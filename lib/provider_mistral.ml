@@ -40,6 +40,7 @@ type assistant_part =
   | AText of string
   | AReasoning of { text : string; native_thinking : Message.json option }
   | ATool_call of tool_call
+  | AMedia of media
 
 type tool_content_item =
   | CText of string
@@ -260,6 +261,35 @@ let media_of_tool_file ~mime ~uri =
     { media_type = mime; source = Url uri }
   else { media_type = mime; source = Base64 uri }
 
+(* Canonical Content_part -> Mistral parts. *)
+let media_of_asset (asset : Ai_core.Media.asset) =
+  match asset.source with
+  | Ai_core.Media.Url { url; _ } ->
+      { media_type = asset.media_type; source = Url url }
+  | Ai_core.Media.Ref _ ->
+      (* Unmaterialized: lowering reports the inline requirement. *)
+      { media_type = asset.media_type; source = Url "" }
+  | Ai_core.Media.Bytes _ | Ai_core.Media.Base64 _ -> (
+      match Ai_core.Media.inline asset with
+      | Some (_, base64, _) ->
+          { media_type = asset.media_type; source = Base64 base64 }
+      | None -> { media_type = asset.media_type; source = Url "" })
+
+let user_part_of_canonical = function
+  | Ai_core.Content_part.Text text -> Text text
+  | Ai_core.Content_part.Media { asset; _ } -> Media (media_of_asset asset)
+
+let user_of_canonical parts = User (List.map user_part_of_canonical parts)
+
+let assistant_of_canonical parts =
+  Assistant
+    (List.map
+       (function
+         | Ai_core.Content_part.Text text -> AText text
+         | Ai_core.Content_part.Media { asset; _ } ->
+             AMedia (media_of_asset asset))
+       parts)
+
 let rec map_result f = function
   | [] -> Ok []
   | x :: rest -> (
@@ -333,6 +363,12 @@ let lower_tool_call normalize (call : tool_call) =
     ]
 
 let lower_assistant normalize parts =
+  if List.exists (function AMedia _ -> true | _ -> false) parts then
+    Error
+      (invalid_request
+         "Mistral Chat assistant messages only support text, reasoning, \
+          and tool-call content for now")
+  else
   let structured =
     List.exists
       (function
@@ -352,7 +388,8 @@ let lower_assistant normalize parts =
       | AReasoning { native_thinking; _ } ->
           if structured && is_thinking_content native_thinking then
             content := Option.get native_thinking :: !content
-      | ATool_call call -> tool_calls := lower_tool_call normalize call :: !tool_calls)
+      | ATool_call call -> tool_calls := lower_tool_call normalize call :: !tool_calls
+      | AMedia _ -> ())
     parts;
   let fields =
     [
@@ -366,7 +403,7 @@ let lower_assistant normalize parts =
     if !tool_calls = [] then fields
     else fields @ [ ("tool_calls", Message.Array (List.rev !tool_calls)) ]
   in
-  obj fields
+  Ok (obj fields)
 
 let lower_tool_results normalize results =
   map_result
@@ -465,10 +502,15 @@ let lower_messages request =
           String.concat ""
             (List.filter_map (function AText t -> Some t | _ -> None) parts)
         in
-        if (not has_tool_calls) && (not has_native_thinking)
-           && String.trim text = ""
+        if
+          (not has_tool_calls) && (not has_native_thinking)
+          && String.trim text = ""
+          && not (List.exists (function AMedia _ -> true | _ -> false) parts)
         then go acc rest
-        else go (lower_assistant normalize parts :: acc) rest
+        else
+          (match lower_assistant normalize parts with
+           | Ok message -> go (message :: acc) rest
+           | Error e -> Error e)
     | Tool_results results :: rest -> (
         match lower_tool_results normalize results with
         | Error e -> Error e
@@ -683,6 +725,7 @@ type active_content = {
 }
 
 type parser = {
+  include_raw : bool;
   mutable tools : (tool_key * pending_tool) list;
   mutable pending_tools : (tool_key * pending_tool) list;
   tool_ids : (string, string) Hashtbl.t;
@@ -697,8 +740,9 @@ type parser = {
   mutable finished : bool;
 }
 
-let create_parser () =
+let create_parser ?(include_raw = false) () =
   {
+    include_raw;
     tools = [];
     pending_tools = [];
     tool_ids = Hashtbl.create 4;
@@ -1071,7 +1115,7 @@ let event_error message json : error =
   }
   |> fun e -> ignore json; e
 
-let step parser payload =
+let step_inner parser payload =
   if payload = "[DONE]" then Ok []
   else
     match Stream.Json.parse_opt payload with
@@ -1214,8 +1258,11 @@ let finish_events parser =
               };
           ])
 
-let parse_sse body =
-  let parser = create_parser () in
+let step parser payload =
+  Turn.with_raw parser.include_raw payload (step_inner parser payload)
+
+let parse_sse ?include_raw body =
+  let parser = create_parser ?include_raw () in
   let payloads =
     String.split_on_char '\n' body
     |> List.filter_map (fun line ->

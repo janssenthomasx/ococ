@@ -35,6 +35,7 @@ type message =
       content : part list;
       is_error : bool;
     }
+  | Assistant_content of part list
 
 type tool_choice = Auto | Any | None_choice | Tool of string
 
@@ -209,6 +210,29 @@ let lower_message = function
           ("role", str "user");
           ("content", Message.Array (List.map lower_content_block parts));
         ]
+  | Assistant_content parts ->
+      if
+        List.exists
+          (function Ai_core.Content_part.Media _ -> true | _ -> false)
+          parts
+      then
+        failwith
+          "Anthropic Messages assistant messages only support text, \
+           reasoning, and tool-call content for now"
+      else
+        obj
+          [
+            ("role", str "assistant");
+            ( "content",
+              Message.Array
+                (List.filter_map
+                   (function
+                     | Ai_core.Content_part.Text text
+                       when String.trim text <> "" ->
+                         Some (text_block text)
+                     | _ -> None)
+                   parts) );
+          ]
   | Tool_result { id; content; is_error } ->
       let block =
         [
@@ -272,6 +296,7 @@ let lower_message_cached marker_of = function
                    with_marker (marker_of index) (lower_content_block part))
                  parts) );
         ]
+  | Assistant_content _ as message -> lower_message message
   | Assistant { text; thinking; signature; tool_calls } ->
       let blocks = ref [] in
       let part = ref 0 in
@@ -409,6 +434,17 @@ let abstract_message = function
            | None -> [])
           @ (if text <> "" then [ abstract_part "text" ] else [])
           @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
+        marker = false;
+      }
+  | Assistant_content parts ->
+      {
+        Cache.role = "assistant";
+        content =
+          List.map
+            (function
+              | Ai_core.Content_part.Text _ -> abstract_part "text"
+              | Ai_core.Content_part.Media _ -> abstract_part "media")
+            parts;
         marker = false;
       }
   | Tool_result _ | Tool_result_content _ ->
@@ -1206,10 +1242,7 @@ let step_inner parser payload =
 let step parser payload =
   match step_inner parser payload with
   | Ok events ->
-      if parser.include_raw then
-        match Stream.Json.parse_opt payload with
-        | Some json -> Ok (Turn.Raw json :: events)
-        | None -> Ok events
+      if parser.include_raw then Ok (Turn.raw_of_payload payload :: events)
       else Ok events
   | Error e -> Error e
 

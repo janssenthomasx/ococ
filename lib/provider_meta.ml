@@ -376,13 +376,15 @@ let chat_body (request : Provider_openai.request) =
 
 type parser = {
   inner : Provider_responses.parser;
+  include_raw : bool;
   completed : (string, unit) Hashtbl.t;
   output_items : (int, string) Hashtbl.t;
 }
 
-let create_parser () =
+let create_parser ?(include_raw = false) () =
   {
     inner = Provider_responses.create_parser ~metadata_key ();
+    include_raw;
     completed = Hashtbl.create 16;
     output_items = Hashtbl.create 16;
   }
@@ -645,12 +647,13 @@ let rec step_json parser json =
           Ok events)
 
 let step parser payload =
-  match Stream.Json.parse_opt payload with
-  | None -> Error (event_error "Invalid meta-responses stream event")
-  | Some json -> step_json parser json
+  Turn.with_raw parser.include_raw payload
+    (match Stream.Json.parse_opt payload with
+     | None -> Error (event_error "Invalid meta-responses stream event")
+     | Some json -> step_json parser json)
 
-let parse_sse body =
-  let parser = create_parser () in
+let parse_sse ?include_raw body =
+  let parser = create_parser ?include_raw () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] -> Ok (List.rev acc)
