@@ -216,11 +216,14 @@ let dialog ?integration_id ?theme ?color_enabled list =
       (fun row ->
         Tui_dialog.make_item ?description:row.description ?footer:row.footer
           ~category:row.category ~search_text:row.search_text
-          ~disabled:row.disabled ~value:row.value ~title:row.title ())
+          ~disabled:row.disabled ~footer_warning:row.footer_warning
+          ?gutter:(if row.gutter_check then Some "\xe2\x9c\x93" else None)
+          ~value:row.value ~title:row.title ())
       (rows ?integration_id list)
   in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
-    ~title:dialog_title ~title_placeholder:dialog_title options
+    ~title:dialog_title ~title_placeholder:dialog_title
+    ~empty_view:empty_text options
 
 (* autoConnect: existing credentials open account management,
    otherwise straight to method selection. *)
@@ -353,6 +356,89 @@ let method_value = function
 
 let select_method_title integration_name =
   Printf.sprintf "Connect %s" integration_name
+
+(* manageConnections DialogSelect: optional "Add account" first
+   (no category), accounts sorted under "Connected accounts",
+   active marker, sign-in footer, delete-confirm row in the
+   destructive colors; rename/delete footer actions hide per the
+   selected row. focusCurrent=false, preserveSelection. *)
+let accounts_dialog ?theme ?color_enabled ~new_designs ?deleting
+    ?selected members choices =
+  let integration = List.hd members in
+  let adding = adding_account members choices in
+  let selected =
+    Option.value selected
+      ~default:
+        (if adding then "add"
+         else
+           match sorted_accounts members with
+           | account :: _ -> account.credential_id
+           | [] -> "add")
+  in
+  let identity =
+    match
+      List.find_opt
+        (fun account -> account.credential_id = selected)
+        (accounts members)
+    with
+    | Some account -> account.identity
+    | None -> None
+  in
+  let options =
+    (if adding then
+       [
+         Tui_dialog.make_item ~value:"add" ~title:add_account_title ();
+       ]
+     else [])
+    @ List.map
+        (fun account ->
+          let confirming = deleting = Some account.credential_id in
+          let title =
+            if confirming then
+              confirm_delete_title ~delete_shortcut:delete_key account
+            else account.label
+          in
+          let row_bg, row_fg =
+            if confirming then
+              match theme with
+              | Some theme ->
+                  ( Some theme.Tui_theme.background_action_destructive.focused,
+                    Some theme.Tui_theme.text_action_destructive.focused )
+              | None -> (None, None)
+            else (None, None)
+          in
+          Tui_dialog.make_item ~category:connected_accounts_category
+            ~current:account.active
+            ?footer:
+              (if account.status <> None then Some sign_in_required
+               else None)
+            ~footer_warning:(account.status <> None)
+            ?row_bg ?row_fg ~value:account.credential_id ~title ())
+        (sorted_accounts members)
+  in
+  let footer_actions =
+    (if rename_hidden ~selected ~identity then []
+     else [ (rename_action_title, rename_key) ])
+    @
+    if delete_hidden ~selected then []
+    else [ (delete_action_title ~new_designs, delete_key) ]
+  in
+  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
+    ~title:integration.name ~title_placeholder:integration.name
+    ~current:selected ~footer_actions options
+
+(* selectMethod DialogSelect: filter only in the legacy design. *)
+let method_dialog ?theme ?color_enabled ~new_designs integration choices =
+  let title = select_method_title integration.name in
+  let options =
+    List.map
+      (fun choice ->
+        Tui_dialog.make_item ~value:(method_value choice.method_)
+          ~title:(method_title choice.method_) ())
+      choices
+  in
+  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands ~title
+    ~title_placeholder:title ~render_filter:(not new_designs) options
 
 type open_action =
   | Open_key of choice

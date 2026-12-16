@@ -32,6 +32,67 @@ type panel_kind =
   | Highlights | Pair | Update | Image_preview | Shell_output
   | Error_details | Usage_model
 
+(* dialog-integration.tsx subviews: account management, method
+   selection, key/OAuth/command/external flows and form fields.
+   The executor (wiring/cli) performs the effects the actions
+   below request and feeds attempts/output/errors back through
+   the set_connect_* setters. *)
+type connect_prompt = {
+  cp_integration : string;
+  cp_title : string;
+  cp_error : string option;
+  cp_text : string;
+  cp_cursor : int;
+}
+
+type connect_form = {
+  cf_integration : string;
+  cf_method : string;
+  cf_title : string;
+  cf_fields : Auth_login.form_field list;
+  cf_answers : (string * Json.t) list;
+  cf_selected : int;
+  cf_editing : bool;
+  cf_text : string;
+  cf_cursor : int;
+  cf_error : string option;
+  cf_opened : bool;
+  cf_multi : string list;
+}
+
+type connect_view =
+  | Connect_accounts of {
+      integration_id : string;
+      dialog : Tui_dialog.state;
+      deleting : string option;
+    }
+  | Connect_methods of {
+      integration_id : string;
+      dialog : Tui_dialog.state;
+    }
+  | Connect_key of connect_prompt
+  | Connect_oauth of {
+      integration_id : string;
+      title : string;
+      attempt : Connect.attempt option;
+      message : string;
+    }
+  | Connect_oauth_code of connect_prompt * Connect.attempt
+  | Connect_oauth_paste of connect_prompt * Connect.attempt
+  | Connect_command of {
+      integration_id : string;
+      title : string;
+      output : string;
+      message : string;
+    }
+  | Connect_rename_account of {
+      integration_id : string;
+      credential_id : string;
+      text : string;
+      cursor : int;
+    }
+  | Connect_form of connect_form
+
 type state = {
   live : Tui_live.state;
   input : Tui_input.state;
@@ -80,6 +141,7 @@ type state = {
   workspace_to_delete : string option;
   workspace_removing : string option;
   experiments_saving : bool;
+  connect_view : connect_view option;
 }
 
 type action =
@@ -98,6 +160,15 @@ type action =
   | Composer_interrupt of Tui_sidebar.composer_tab_id * int
   | Open_editor of string
   | Connect_selected of string
+  | Connect_method_selected of string * string
+  | Connect_key_submit of string * string
+  | Connect_account_activate of string
+  | Connect_account_rename of string * string
+  | Connect_account_delete of string
+  | Connect_oauth_open of string
+  | Connect_oauth_copy of string
+  | Connect_oauth_complete of string * string
+  | Connect_form_answer of string * (string * Json.t) list
   | Variant_selected of string option
   | Mcp_selected of string
   | Skill_selected of string
@@ -127,7 +198,14 @@ let tui state = state.live.app.tui
 let width state = state.live.app.width
 let height state = state.live.app.height
 let is_running state = Tui_live.is_running state.live
-let dialog_open state = state.dialog <> None || state.panel <> None
+let dialog_open state =
+  state.dialog <> None || state.panel <> None
+  || state.connect_view <> None
+
+(* config/index.tsx useNewDesigns: on unless turned off *)
+let new_designs state =
+  List.assoc_opt "new-designs" state.screens.experiments_config
+  <> Some false
 
 (* --- layout (ui/layout.ts via Tui_sidebar constants) --- *)
 
@@ -317,6 +395,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       workspace_to_delete = None;
       workspace_removing = None;
       experiments_saving = false;
+      connect_view = None;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -497,7 +576,13 @@ let open_dialog state kind =
   { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
 
 let close_dialog state =
-  { state with dialog = None; panel = None; footer_hover = None }
+  {
+    state with
+    dialog = None;
+    panel = None;
+    footer_hover = None;
+    connect_view = None;
+  }
 
 let open_panel state kind =
   let tui = tui state in
@@ -507,7 +592,7 @@ let open_panel state kind =
     | Help -> Tui_dialogs.help_panel ~theme ~color_enabled "ctrl+p"
     | Status -> Tui_dialogs.status_panel ~theme ~color_enabled state.mcp_servers
     | Debug ->
-        Tui_dialogs.debug_panel ~theme ~color_enabled ~new_designs:true
+        Tui_dialogs.debug_panel ~theme ~color_enabled ~new_designs:(new_designs state)
           ~copied:state.debug_copied state.debug_entries
     | Usage -> Tui_dialogs.usage_panel ~theme ~color_enabled state.usage_lines
     | Usage_model ->
@@ -714,6 +799,202 @@ let change_setting state dialog direction =
                    Setting_changed (Tui_dialogs.setting_id setting, next) ))
       | _ -> (state, Continue))
 
+(* --- connect subviews (dialog-integration.tsx) --- *)
+
+let connect_integration state id =
+  List.find_opt (fun item -> item.Connect.id = id) state.integrations
+
+let close_connect state = { state with connect_view = None }
+
+let set_connect_view state view = { state with connect_view = view }
+
+(* Executor feeds: OAuth attempt arrived (auto/code/paste),
+   command output, key/code error. *)
+let set_connect_attempt state attempt =
+  match state.connect_view with
+  | Some (Connect_oauth { integration_id; title; _ }) ->
+      let prompt =
+        {
+          cp_integration = integration_id;
+          cp_title = title;
+          cp_error = None;
+          cp_text = "";
+          cp_cursor = 0;
+        }
+      in
+      if attempt.Connect.mode = `Code then
+        set_connect_view state (Some (Connect_oauth_code (prompt, attempt)))
+      else if attempt.paste then
+        set_connect_view state
+          (Some (Connect_oauth_paste (prompt, attempt)))
+      else
+        set_connect_view state
+          (Some
+             (Connect_oauth
+                {
+                  integration_id;
+                  title;
+                  attempt = Some attempt;
+                  message = Connect.waiting_authorization;
+                }))
+  | _ -> state
+
+let set_connect_command_output state ~output ~message =
+  match state.connect_view with
+  | Some (Connect_command view) ->
+      set_connect_view state
+        (Some (Connect_command { view with output; message }))
+  | _ -> state
+
+let set_connect_error state error =
+  match state.connect_view with
+  | Some (Connect_key prompt) ->
+      set_connect_view state
+        (Some (Connect_key { prompt with cp_error = Some error }))
+  | Some (Connect_oauth_code (prompt, attempt)) ->
+      set_connect_view state
+        (Some
+           (Connect_oauth_code
+              ({ prompt with cp_error = Some error }, attempt)))
+  | Some (Connect_oauth_paste (prompt, attempt)) ->
+      set_connect_view state
+        (Some
+           (Connect_oauth_paste
+              ({ prompt with cp_error = Some error }, attempt)))
+  | _ -> state
+
+let rec open_connect_method state (choice : Connect.choice) =
+  let integration = choice.integration in
+  let method_ = choice.method_ in
+  let form =
+    match method_ with
+    | Auth_login.Key_method { form; _ }
+    | Auth_login.OAuth_method { form; _ }
+    | Auth_login.External_method { form; _ } ->
+        form
+    | _ -> None
+  in
+  match form with
+  | Some fields when fields <> [] ->
+      let title =
+        match method_ with
+        | Auth_login.Key_method _ ->
+            Connect.key_title integration method_
+        | _ -> Connect.method_title method_
+      in
+      ( set_connect_view state
+          (Some
+             (Connect_form
+                {
+                  cf_integration = integration.id;
+                  cf_method = Connect.method_value method_;
+                  cf_title = title;
+                  cf_fields = fields;
+                  cf_answers = [];
+                  cf_selected = 0;
+                  cf_editing = false;
+                  cf_text = "";
+                  cf_cursor = 0;
+                  cf_error = None;
+                  cf_opened = false;
+                  cf_multi = [];
+                })),
+        Continue )
+  | _ -> open_connect_method_direct state choice
+
+and open_connect_method_direct state (choice : Connect.choice) =
+  let integration = choice.integration in
+  let title = Connect.method_title choice.method_ in
+  let view, message =
+    match choice.method_ with
+    | Auth_login.Key_method _ ->
+        ( Connect_key
+            {
+              cp_integration = integration.id;
+              cp_title = Connect.key_title integration choice.method_;
+              cp_error = None;
+              cp_text = "";
+              cp_cursor = 0;
+            },
+          None )
+    | Auth_login.Command_method _ ->
+        ( Connect_command
+            {
+              integration_id = integration.id;
+              title;
+              output = "";
+              message = Connect.starting_command;
+            },
+          Some (Connect.method_value choice.method_) )
+    | Auth_login.External_method _ ->
+        ( Connect_oauth
+            {
+              integration_id = integration.id;
+              title;
+              attempt = None;
+              message = Connect.connecting_external;
+            },
+          Some (Connect.method_value choice.method_) )
+    | _ ->
+        ( Connect_oauth
+            {
+              integration_id = integration.id;
+              title;
+              attempt = None;
+              message = Connect.starting_authorization;
+            },
+          Some (Connect.method_value choice.method_) )
+  in
+  let state = set_connect_view state (Some view) in
+  match message with
+  | Some method_value ->
+      (state, Connect_method_selected (integration.id, method_value))
+  | None -> (state, Continue)
+
+let open_connect_accounts state integration =
+  let members = Connect.members integration state.integrations in
+  let choices = Connect.choices members in
+  let tui = tui state in
+  let dialog =
+    Connect.accounts_dialog ~theme:tui.Tui.theme
+      ~color_enabled:tui.Tui.color_enabled
+      ~new_designs:(new_designs state) members choices
+  in
+  set_connect_view state
+    (Some
+       (Connect_accounts
+          { integration_id = integration.id; dialog; deleting = None }))
+
+let open_connect_methods state integration =
+  let members = Connect.members integration state.integrations in
+  let choices = Connect.choices members in
+  match choices with
+  | [ choice ] -> open_connect_method state choice
+  | _ ->
+      let tui = tui state in
+      let dialog =
+        Connect.method_dialog ~theme:tui.Tui.theme
+          ~color_enabled:tui.Tui.color_enabled
+          ~new_designs:(new_designs state) integration choices
+      in
+      ( set_connect_view state
+          (Some
+             (Connect_methods { integration_id = integration.id; dialog })),
+        Continue )
+
+(* DialogIntegration onSelect: credentials manage, else method. *)
+let open_connect_integration state integration_id =
+  match connect_integration state integration_id with
+  | None -> (state, Connect_selected integration_id)
+  | Some integration ->
+      let members = Connect.members integration state.integrations in
+      let credentials =
+        List.concat_map Connect.credential_connections members
+      in
+      if credentials <> [] then
+        (open_connect_accounts state integration, Continue)
+      else open_connect_methods state integration
+
 let select_dialog state kind value =
   let state = close_dialog state in
   match kind with
@@ -740,7 +1021,7 @@ let select_dialog state kind value =
       let tabs, _ = Tui_sidebar.activate state.tabs value in
       ({ state with tabs }, Activate_session value)
   | Themes -> set_theme state value
-  | Connect -> (state, Connect_selected value)
+  | Connect -> open_connect_integration state value
   | Variants ->
       ( { state with variant_current = Tui_dialogs.variant_value value },
         Variant_selected (Tui_dialogs.variant_value value) )
@@ -1042,6 +1323,608 @@ let step_input state key =
       | Tui_input.Shell -> (state, Shell_command text)
       | Tui_input.Normal -> submit_prompt state text)
 
+(* --- connect subview key handling --- *)
+
+let connect_prompt_edit prompt key =
+  let text = prompt.cp_text and cursor = prompt.cp_cursor in
+  let cursor = max 0 (min cursor (String.length text)) in
+  match key with
+  | Tui_dialog.Backspace ->
+      let before =
+        Tui_dialog.drop_last_char (String.sub text 0 cursor)
+      in
+      Some
+        {
+          prompt with
+          cp_text =
+            before ^ String.sub text cursor (String.length text - cursor);
+          cp_cursor = String.length before;
+        }
+  | Tui_dialog.Left ->
+      let before =
+        Tui_dialog.drop_last_char (String.sub text 0 cursor)
+      in
+      Some { prompt with cp_cursor = String.length before }
+  | Tui_dialog.Right ->
+      let rest = String.sub text cursor (String.length text - cursor) in
+      let step =
+        if rest = "" then 0
+        else
+          let head = Tui.truncate 1 rest in
+          if head = "" then 1 else String.length head
+      in
+      Some { prompt with cp_cursor = cursor + step }
+  | Tui_dialog.Home -> Some { prompt with cp_cursor = 0 }
+  | Tui_dialog.End -> Some { prompt with cp_cursor = String.length text }
+  | Tui_dialog.Char chars ->
+      Some
+        {
+          prompt with
+          cp_text =
+            String.sub text 0 cursor ^ chars
+            ^ String.sub text cursor (String.length text - cursor);
+          cp_cursor = cursor + String.length chars;
+        }
+  | _ -> None
+
+let connect_form_current form =
+  Connect.form_plan form.cf_fields form.cf_answers
+  |> List.find_map (function `Ask field -> Some field | `Default _ -> None)
+
+let connect_form_finish state form =
+  let answers =
+    Connect.form_plan form.cf_fields form.cf_answers
+    |> List.fold_left
+         (fun answers -> function
+           | `Default field -> (
+               match field.Auth_login.default with
+               | Some value -> (field.key, value) :: answers
+               | None -> answers)
+           | `Ask _ -> answers)
+         form.cf_answers
+  in
+  match connect_integration state form.cf_integration with
+  | None -> (close_connect state, Continue)
+  | Some integration -> (
+      let members = Connect.members integration state.integrations in
+      let choices = Connect.choices members in
+      match
+        List.find_opt
+          (fun choice ->
+            Connect.method_value choice.Connect.method_ = form.cf_method)
+          choices
+      with
+      | None -> (close_connect state, Continue)
+      | Some choice ->
+          let state, action = open_connect_method_direct state choice in
+          (match action with
+           | Continue ->
+               (state, Connect_form_answer (form.cf_integration, answers))
+           | _ -> (state, action)))
+
+let connect_form_answer state form value =
+  match connect_form_current form with
+  | None -> connect_form_finish state form
+  | Some field ->
+      let answers =
+        match value with
+        | Some value -> (field.key, value) :: form.cf_answers
+        | None -> form.cf_answers
+      in
+      let form =
+        {
+          form with
+          cf_answers = answers;
+          cf_selected = 0;
+          cf_editing = false;
+          cf_text = "";
+          cf_cursor = 0;
+          cf_error = None;
+          cf_opened = false;
+          cf_multi = [];
+        }
+      in
+      if connect_form_current form = None then
+        connect_form_finish state form
+      else (set_connect_view state (Some (Connect_form form)), Continue)
+
+let step_connect_form state form key =
+  match connect_form_current form with
+  | None -> connect_form_finish state form
+  | Some field -> (
+      let label =
+        Option.value field.title ~default:form.cf_title
+      in
+      ignore label;
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          if form.cf_editing then
+            ( set_connect_view state
+                (Some (Connect_form { form with cf_editing = false })),
+              Continue )
+          else (close_connect state, Continue)
+      | _ -> (
+          match field.field_type with
+          | "boolean" | "string" when field.options <> [] || field.field_type = "boolean" ->
+              let options =
+                if field.field_type = "boolean" then
+                  Connect.boolean_options ~default:field.default
+                  |> List.map (fun (title, value) ->
+                         (title, Json.Bool value))
+                else
+                  List.map
+                    (fun (value, title) -> (title, Json.String value))
+                    field.options
+              in
+              let count =
+                List.length options
+                + (if field.custom then 1 else 0)
+                + if field.required then 0 else 1
+              in
+              if form.cf_editing then
+                let prompt =
+                  {
+                    cp_integration = form.cf_integration;
+                    cp_title = form.cf_title;
+                    cp_error = form.cf_error;
+                    cp_text = form.cf_text;
+                    cp_cursor = form.cf_cursor;
+                  }
+                in
+                match key with
+                | Tui_dialog.Enter ->
+                    let value = String.trim form.cf_text in
+                    connect_form_answer state form
+                      (if value = "" then None else Some (Json.String value))
+                | _ -> (
+                    match connect_prompt_edit prompt key with
+                    | Some prompt ->
+                        ( set_connect_view state
+                            (Some
+                               (Connect_form
+                                  {
+                                    form with
+                                    cf_text = prompt.cp_text;
+                                    cf_cursor = prompt.cp_cursor;
+                                  })),
+                          Continue )
+                    | None -> (state, Continue))
+              else
+                (match key with
+                 | Tui_dialog.Up | Tui_dialog.Ctrl_p ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               {
+                                 form with
+                                 cf_selected =
+                                   (form.cf_selected + count - 1) mod count;
+                               })),
+                       Continue )
+                 | Tui_dialog.Down | Tui_dialog.Ctrl_n ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               {
+                                 form with
+                                 cf_selected =
+                                   (form.cf_selected + 1) mod count;
+                               })),
+                       Continue )
+                 | Tui_dialog.Enter ->
+                     if form.cf_selected < List.length options then
+                       connect_form_answer state form
+                         (Some (snd (List.nth options form.cf_selected)))
+                     else if field.custom
+                             && form.cf_selected = List.length options
+                     then
+                       ( set_connect_view state
+                           (Some
+                              (Connect_form { form with cf_editing = true })),
+                         Continue )
+                     else connect_form_answer state form None
+                 | _ -> (state, Continue))
+          | "multiselect" ->
+              let options = field.options in
+              let count =
+                List.length options + (if field.custom then 1 else 0) + 1
+              in
+              if form.cf_editing then
+                let prompt =
+                  {
+                    cp_integration = form.cf_integration;
+                    cp_title = form.cf_title;
+                    cp_error = form.cf_error;
+                    cp_text = form.cf_text;
+                    cp_cursor = form.cf_cursor;
+                  }
+                in
+                match key with
+                | Tui_dialog.Enter ->
+                    let value = String.trim form.cf_text in
+                    let multi =
+                      if value = "" || List.mem value form.cf_multi then
+                        form.cf_multi
+                      else form.cf_multi @ [ value ]
+                    in
+                    ( set_connect_view state
+                        (Some
+                           (Connect_form
+                              {
+                                form with
+                                cf_multi = multi;
+                                cf_editing = false;
+                                cf_text = "";
+                                cf_cursor = 0;
+                              })),
+                      Continue )
+                | _ -> (
+                    match connect_prompt_edit prompt key with
+                    | Some prompt ->
+                        ( set_connect_view state
+                            (Some
+                               (Connect_form
+                                  {
+                                    form with
+                                    cf_text = prompt.cp_text;
+                                    cf_cursor = prompt.cp_cursor;
+                                  })),
+                          Continue )
+                    | None -> (state, Continue))
+              else
+                (match key with
+                 | Tui_dialog.Up | Tui_dialog.Ctrl_p ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               {
+                                 form with
+                                 cf_selected =
+                                   (form.cf_selected + count - 1) mod count;
+                               })),
+                       Continue )
+                 | Tui_dialog.Down | Tui_dialog.Ctrl_n ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               {
+                                 form with
+                                 cf_selected =
+                                   (form.cf_selected + 1) mod count;
+                               })),
+                       Continue )
+                 | Tui_dialog.Enter ->
+                     if form.cf_selected < List.length options then
+                       let value = fst (List.nth options form.cf_selected) in
+                       let multi =
+                         if List.mem value form.cf_multi then
+                           List.filter (( <> ) value) form.cf_multi
+                         else form.cf_multi @ [ value ]
+                       in
+                       ( set_connect_view state
+                           (Some (Connect_form { form with cf_multi = multi })),
+                         Continue )
+                     else if field.custom
+                             && form.cf_selected = List.length options
+                     then
+                       ( set_connect_view state
+                           (Some
+                              (Connect_form { form with cf_editing = true })),
+                         Continue )
+                     else
+                       connect_form_answer state form
+                         (Some
+                            (Json.Array
+                               (List.map
+                                  (fun value -> Json.String value)
+                                  form.cf_multi)))
+                 | _ -> (state, Continue))
+          | "external" -> (
+              match key with
+              | Tui_dialog.Up | Tui_dialog.Ctrl_p | Tui_dialog.Down
+              | Tui_dialog.Ctrl_n ->
+                  ( set_connect_view state
+                      (Some
+                         (Connect_form
+                            {
+                              form with
+                              cf_selected = 1 - form.cf_selected;
+                            })),
+                    Continue )
+              | Tui_dialog.Enter ->
+                  if form.cf_selected = 0 then
+                    ( set_connect_view state
+                        (Some (Connect_form { form with cf_opened = true })),
+                      Connect_oauth_open
+                        (Option.value field.url ~default:"") )
+                  else if form.cf_opened then
+                    connect_form_answer state form (Some (Json.Bool true))
+                  else (state, Continue)
+              | _ -> (state, Continue))
+          | _ ->
+              (* text / number / integer prompt *)
+              let prompt =
+                {
+                  cp_integration = form.cf_integration;
+                  cp_title = form.cf_title;
+                  cp_error = form.cf_error;
+                  cp_text = form.cf_text;
+                  cp_cursor = form.cf_cursor;
+                }
+              in
+              (match key with
+               | Tui_dialog.Enter ->
+                   let text = String.trim form.cf_text in
+                   if text = "" && not field.required then
+                     connect_form_answer state form None
+                   else
+                     let value =
+                       match field.field_type with
+                       | "number" | "integer" -> (
+                           match float_of_string_opt text with
+                           | Some _ -> Json.Number text
+                           | None -> Json.String text)
+                       | _ -> Json.String text
+                     in
+                     connect_form_answer state form (Some value)
+               | _ -> (
+                   match connect_prompt_edit prompt key with
+                   | Some prompt ->
+                       ( set_connect_view state
+                           (Some
+                              (Connect_form
+                                 {
+                                   form with
+                                   cf_text = prompt.cp_text;
+                                   cf_cursor = prompt.cp_cursor;
+                                 })),
+                         Continue )
+                   | None -> (state, Continue)))))
+
+let step_connect_view state view key =
+  match view with
+  | Connect_accounts { integration_id; dialog; deleting } -> (
+      let refresh deleting selected =
+        match connect_integration state integration_id with
+        | None -> close_connect state
+        | Some integration ->
+            let members = Connect.members integration state.integrations in
+            let choices = Connect.choices members in
+            let tui = tui state in
+            let dialog =
+              Connect.accounts_dialog ~theme:tui.Tui.theme
+                ~color_enabled:tui.Tui.color_enabled
+                ~new_designs:(new_designs state) ?deleting ~selected
+                members choices
+            in
+            set_connect_view state
+              (Some (Connect_accounts { integration_id; dialog; deleting }))
+      in
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          (close_connect state, Continue)
+      | Tui_dialog.Char "r" when false -> (state, Continue)
+      | _ -> (
+          let selected =
+            match Tui_dialog.selected_option dialog with
+            | Some item -> item.Tui_dialog.value
+            | None -> "add"
+          in
+          (* ctrl+r rename / ctrl+d delete arrive as Char with the
+             control byte through dialog_key_of_event *)
+          match key with
+          | Tui_dialog.Ctrl_r ->
+              if selected = "add" then (state, Continue)
+              else
+                let label =
+                  match connect_integration state integration_id with
+                  | Some integration ->
+                      let members =
+                        Connect.members integration state.integrations
+                      in
+                      Connect.accounts members
+                      |> List.find_opt (fun account ->
+                             account.Connect.credential_id = selected)
+                      |> Option.map (fun account -> account.Connect.label)
+                      |> Option.value ~default:""
+                  | None -> ""
+                in
+                ( set_connect_view state
+                    (Some
+                       (Connect_rename_account
+                          {
+                            integration_id;
+                            credential_id = selected;
+                            text = label;
+                            cursor = String.length label;
+                          })),
+                  Continue )
+          | Tui_dialog.Ctrl_d ->
+              if selected = "add" then (state, Continue)
+              else if deleting <> Some selected then
+                (refresh (Some selected) selected, Continue)
+              else
+                ( refresh None "add",
+                  Connect_account_delete selected )
+          | _ -> (
+              let dialog, action = Tui_dialog.step dialog key in
+              match action with
+              | Tui_dialog.Close -> (close_connect state, Continue)
+              | Tui_dialog.Select value ->
+                  if value = "add" then
+                    match connect_integration state integration_id with
+                    | Some integration ->
+                        open_connect_methods state integration
+                    | None -> (close_connect state, Continue)
+                  else
+                    let account =
+                      match connect_integration state integration_id with
+                      | Some integration ->
+                          let members =
+                            Connect.members integration state.integrations
+                          in
+                          Connect.accounts members
+                          |> List.find_opt (fun account ->
+                                 account.Connect.credential_id = value)
+                      | None -> None
+                    in
+                    (match account with
+                     | None -> (state, Continue)
+                     | Some account -> (
+                         match Connect.account_select account with
+                         | Connect.Open_status_url url ->
+                             (state, Connect_oauth_open url)
+                         | Connect.Reconnect member_id -> (
+                             match connect_integration state member_id with
+                             | Some integration ->
+                                 open_connect_methods state integration
+                             | None -> (state, Continue))
+                         | Connect.Activate credential_id ->
+                             (state, Connect_account_activate credential_id)
+                         | Connect.Already_active -> (state, Continue)))
+              | Tui_dialog.Continue ->
+                  let selected =
+                    match Tui_dialog.selected_option dialog with
+                    | Some item -> item.Tui_dialog.value
+                    | None -> selected
+                  in
+                  (refresh None selected, Continue))))
+  | Connect_methods { integration_id; dialog } -> (
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          (close_connect state, Continue)
+      | _ -> (
+          let dialog, action = Tui_dialog.step dialog key in
+          match action with
+          | Tui_dialog.Close -> (close_connect state, Continue)
+          | Tui_dialog.Select value -> (
+              match connect_integration state integration_id with
+              | None -> (close_connect state, Continue)
+              | Some integration ->
+                  let members =
+                    Connect.members integration state.integrations
+                  in
+                  let choices = Connect.choices members in
+                  (match
+                     List.find_opt
+                       (fun choice ->
+                         Connect.method_value choice.Connect.method_
+                         = value)
+                       choices
+                   with
+                   | Some choice -> open_connect_method state choice
+                   | None -> (state, Continue)))
+          | Tui_dialog.Continue ->
+              ( set_connect_view state
+                  (Some (Connect_methods { integration_id; dialog })),
+                Continue )))
+  | Connect_key prompt -> (
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          (close_connect state, Continue)
+      | Tui_dialog.Enter -> (
+          match Connect.key_submit prompt.cp_text with
+          | Some key_value ->
+              (state, Connect_key_submit (prompt.cp_integration, key_value))
+          | None -> (state, Continue))
+      | _ -> (
+          match connect_prompt_edit prompt key with
+          | Some prompt ->
+              (set_connect_view state (Some (Connect_key prompt)), Continue)
+          | None -> (state, Continue)))
+  | Connect_oauth { attempt; _ } -> (
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          (close_connect state, Continue)
+      | Tui_dialog.Enter when new_designs state -> (
+          match attempt with
+          | Some attempt -> (state, Connect_oauth_open attempt.url)
+          | None -> (state, Continue))
+      | Tui_dialog.Char "o" when not (new_designs state) -> (
+          match attempt with
+          | Some attempt -> (state, Connect_oauth_open attempt.url)
+          | None -> (state, Continue))
+      | Tui_dialog.Char "c" -> (
+          match attempt with
+          | Some attempt ->
+              (state, Connect_oauth_copy (Connect.copy_value attempt))
+          | None -> (state, Continue))
+      | _ -> (state, Continue))
+  | Connect_oauth_code (prompt, attempt) -> (
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          (close_connect state, Continue)
+      | Tui_dialog.Enter -> (
+          match Connect.code_submit prompt.cp_text with
+          | Some code ->
+              ( state,
+                Connect_oauth_complete (prompt.cp_integration, code) )
+          | None -> (state, Continue))
+      | _ -> (
+          match connect_prompt_edit prompt key with
+          | Some prompt ->
+              ( set_connect_view state
+                  (Some (Connect_oauth_code (prompt, attempt))),
+                Continue )
+          | None -> (state, Continue)))
+  | Connect_oauth_paste (prompt, attempt) -> (
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          (close_connect state, Continue)
+      | Tui_dialog.Tab ->
+          (state, Connect_oauth_copy attempt.url)
+      | Tui_dialog.Enter -> (
+          match Connect.paste_submit prompt.cp_text with
+          | `Open -> (state, Connect_oauth_open attempt.url)
+          | `Complete code ->
+              ( state,
+                Connect_oauth_complete (prompt.cp_integration, code) ))
+      | _ -> (
+          match connect_prompt_edit prompt key with
+          | Some prompt ->
+              ( set_connect_view state
+                  (Some (Connect_oauth_paste (prompt, attempt))),
+                Continue )
+          | None -> (state, Continue)))
+  | Connect_command _ -> (
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          (close_connect state, Continue)
+      | _ -> (state, Continue))
+  | Connect_rename_account rename -> (
+      let prompt =
+        {
+          cp_integration = rename.integration_id;
+          cp_title = Connect.rename_title;
+          cp_error = None;
+          cp_text = rename.text;
+          cp_cursor = rename.cursor;
+        }
+      in
+      match key with
+      | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+          (close_connect state, Continue)
+      | Tui_dialog.Enter -> (
+          match Connect.rename_label rename.text with
+          | Some label ->
+              ( close_connect state,
+                Connect_account_rename (rename.credential_id, label) )
+          | None -> (state, Continue))
+      | _ -> (
+          match connect_prompt_edit prompt key with
+          | Some prompt ->
+              ( set_connect_view state
+                  (Some
+                     (Connect_rename_account
+                        {
+                          rename with
+                          text = prompt.cp_text;
+                          cursor = prompt.cp_cursor;
+                        })),
+                Continue )
+          | None -> (state, Continue)))
+  | Connect_form form -> step_connect_form state form key
+
 (* --- main step --- *)
 
 let rec step_term_event ?(now = Unix.gettimeofday ()) state
@@ -1264,6 +2147,12 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
          | Tui_live.Permission_reply reply -> (state, Permission_reply reply)
          | Tui_live.Exit -> (state, Exit)
          | _ -> (state, Continue))
+      else if state.connect_view <> None then
+        match state.connect_view with
+        | Some view ->
+            step_connect_view state view
+              (Tui_notty.dialog_key_of_event event)
+        | None -> (state, Continue)
       else
         match state.panel with
         | Some (kind, _) -> (
@@ -1275,7 +2164,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                 | `Continue -> (state, Continue))
             | Debug -> (
                 match
-                  Tui_dialogs.debug_step ~new_designs:true
+                  Tui_dialogs.debug_step ~new_designs:(new_designs state)
                     state.debug_copied key
                 with
                 | `Close -> (close_dialog state, Continue)
@@ -1938,6 +2827,190 @@ let render_lines ?color ~width ~height state =
    halfblock image, help/status/debug/usage/highlights/shell/error
    panels, DialogSelect list, DialogPrompt rename) over the
    line-rendered base. *)
+(* Connect subview image (dialog-integration.tsx). *)
+let connect_view_image state view =
+  let width = width state and height = height state in
+  let theme = (tui state).Tui.theme in
+  let new_designs = new_designs state in
+  let base =
+    Tui_notty.image_of_lines
+      (render_lines ~width ~height
+         {
+           state with
+           dialog = None;
+           panel = None;
+           connect_view = None;
+           toast_queue = Tui_screens.toast_empty;
+         })
+  in
+  match view with
+  | Connect_accounts { dialog; _ } | Connect_methods { dialog; _ } ->
+      Tui_pixel.select_image ~base ~new_designs ~theme ~width ~height
+        ?footer_hovered:state.footer_hover dialog
+  | Connect_key prompt ->
+      Tui_pixel.connect_key_image ~base ~new_designs ~theme ~width
+        ~height ~title:prompt.cp_title ?error:prompt.cp_error
+        ~value:prompt.cp_text ~cursor:prompt.cp_cursor ()
+  | Connect_oauth { title; attempt; message; _ } -> (
+      match attempt with
+      | None ->
+          Tui_pixel.connect_oauth_view_image ~base ~new_designs ~theme
+            ~width ~height ~title ~message ()
+      | Some attempt ->
+          Tui_pixel.connect_oauth_view_image ~base ~new_designs ~theme
+            ~width ~height ~title ~url:attempt.url
+            ~instructions:attempt.instructions ?notice:attempt.notice
+            ~message ~copy_title:(Connect.copy_action_title attempt)
+            ~can_copy:true ~can_open:true
+            ?footer_hovered:state.footer_hover ())
+  | Connect_oauth_code (prompt, attempt) ->
+      Tui_pixel.connect_oauth_code_image ~base ~new_designs ~theme
+        ~width ~height ~title:prompt.cp_title ~attempt
+        ?error:prompt.cp_error ~value:prompt.cp_text
+        ~cursor:prompt.cp_cursor ()
+  | Connect_oauth_paste (prompt, attempt) ->
+      Tui_pixel.connect_oauth_paste_image ~base ~new_designs ~theme
+        ~width ~height ~title:prompt.cp_title ~attempt
+        ?error:prompt.cp_error ~value:prompt.cp_text
+        ~cursor:prompt.cp_cursor ()
+  | Connect_command { title; output; message; _ } ->
+      Tui_pixel.connect_command_view_image ~base ~new_designs ~theme
+        ~width ~height ~title ~output ~message ()
+  | Connect_rename_account { text; cursor; _ } ->
+      Tui_pixel.connect_rename_image ~base ~new_designs ~theme ~width
+        ~height ~value:text ~cursor ()
+  | Connect_form form -> (
+      match connect_form_current form with
+      | None ->
+          Tui_pixel.connect_oauth_view_image ~base ~new_designs ~theme
+            ~width ~height ~title:form.cf_title
+            ~message:Connect.connecting_external ()
+      | Some field ->
+          let title = Option.value field.title ~default:form.cf_title in
+          (match field.field_type with
+           | "boolean" | "string" when field.options <> [] || field.field_type = "boolean" ->
+               if field.custom && field.field_type = "string" then
+                 let rows =
+                   List.map (fun (_, label) -> (label, None)) field.options
+                 in
+                 Tui_pixel.connect_string_choice_image ~base ~new_designs
+                   ~theme ~width ~height ~title
+                   ?description:field.description ~rows
+                   ~selected:form.cf_selected ~editing:form.cf_editing
+                   ~value:form.cf_text ~required:field.required
+                   ?error:form.cf_error ()
+               else
+                 let options =
+                   if field.field_type = "boolean" then
+                     Connect.boolean_options ~default:field.default
+                     |> List.map (fun (label, value) ->
+                            Tui_dialog.make_item
+                              ~value:(string_of_bool value) ~title:label ())
+                   else
+                     List.map
+                       (fun (value, label) ->
+                         Tui_dialog.make_item ~value ~title:label ())
+                       field.options
+                 in
+                 let options =
+                   options
+                   @
+                   if field.required then []
+                   else
+                     [
+                       Tui_dialog.make_item ~value:"" ~title:Connect.skip_title
+                         ();
+                     ]
+                 in
+                 let dialog =
+                   Tui_dialog.create ~theme
+                     ~color_enabled:(tui state).Tui.color_enabled
+                     ~kind:Tui_dialog.Commands ~title
+                     ~title_placeholder:title options
+                 in
+                 let dialog =
+                   { dialog with Tui_dialog.selected = form.cf_selected }
+                 in
+                 Tui_pixel.connect_form_select_image ~base ~new_designs
+                   ~theme ~width ~height dialog
+           | "multiselect" ->
+               let options =
+                 List.map
+                   (fun (value, label) ->
+                     Tui_dialog.make_item ~value
+                       ~title:
+                         (Printf.sprintf "[%s] %s"
+                            (if List.mem value form.cf_multi then "x"
+                             else " ")
+                            label)
+                       ~disabled:
+                         (not (List.mem value form.cf_multi)
+                         && (match field.max_items with
+                             | Some max ->
+                                 List.length form.cf_multi >= max
+                             | None -> false))
+                       ())
+                   field.options
+                 @ (if field.custom then
+                      [
+                        Tui_dialog.make_item ~value:"\000custom"
+                          ~title:Connect.type_your_own_title ();
+                      ]
+                    else [])
+                 @ [
+                     Tui_dialog.make_item ~value:"\000continue"
+                       ~title:Connect.continue_title ();
+                   ]
+               in
+               if form.cf_editing then
+                 Tui_pixel.connect_form_text_image ~base ~new_designs
+                   ~theme ~width ~height ~title:form.cf_title
+                   ~placeholder:Connect.type_your_own_title
+                   ~value:form.cf_text ~cursor:form.cf_cursor ()
+               else
+                 let dialog =
+                   Tui_dialog.create ~theme
+                     ~color_enabled:(tui state).Tui.color_enabled
+                     ~kind:Tui_dialog.Commands ~title
+                     ~title_placeholder:title options
+                 in
+                 let dialog =
+                   { dialog with Tui_dialog.selected = form.cf_selected }
+                 in
+                 Tui_pixel.connect_form_select_image ~base ~new_designs
+                   ~theme ~width ~height dialog
+           | "external" ->
+               let options =
+                 [
+                   Tui_dialog.make_item ~value:"open"
+                     ~title:
+                       (Connect.open_link_title ~opened:form.cf_opened)
+                     ?description:field.url ();
+                   Tui_dialog.make_item ~value:"finished"
+                     ~title:Connect.i_finished_title
+                     ?description:field.description
+                     ~disabled:(not form.cf_opened) ();
+                 ]
+               in
+               let dialog =
+                 Tui_dialog.create ~theme
+                   ~color_enabled:(tui state).Tui.color_enabled
+                   ~kind:Tui_dialog.Commands ~title
+                   ~title_placeholder:title options
+               in
+               let dialog =
+                 { dialog with Tui_dialog.selected = form.cf_selected }
+               in
+               Tui_pixel.connect_form_select_image ~base ~new_designs
+                 ~theme ~width ~height dialog
+           | _ ->
+               Tui_pixel.connect_form_text_image ~base ~new_designs ~theme
+                 ~width ~height ~title
+                 ?placeholder:
+                   (if field.field_type = "string" then None else None)
+                 ?description:field.description ?error:form.cf_error
+                 ~value:form.cf_text ~cursor:form.cf_cursor ()))
+
 let image_of_state state =
   let width = width state and height = height state in
   let theme = (tui state).Tui.theme in
@@ -1948,6 +3021,9 @@ let image_of_state state =
     base_lines
       { state with panel = None; toast_queue = Tui_screens.toast_empty }
   in
+  match state.connect_view with
+  | Some view -> connect_view_image state view
+  | None -> (
   match state.panel with
   | Some (Pair, _) ->
       Tui_pixel.pair_image ~base:(base ()) ~theme ~width ~height
@@ -2000,7 +3076,8 @@ let image_of_state state =
           Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height
             (Tui_dialogs.make_panel ~theme ~title:"Error" []))
   | Some (Rename, _) ->
-      Tui_pixel.prompt_image ~base:(base ()) ~theme ~width ~height
+      Tui_pixel.prompt_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
         ~title:Tui_dialogs.rename_title
         ~placeholder:Tui_dialogs.rename_placeholder
         ~value:state.rename_text ~cursor:state.rename_cursor ()
@@ -2009,7 +3086,7 @@ let image_of_state state =
   | None -> (
       match state.dialog with
       | Some (_, dialog) ->
-          Tui_pixel.select_image
+          Tui_pixel.select_image ~new_designs:(new_designs state)
             ~base:
               (base_lines
                  {
@@ -2024,7 +3101,7 @@ let image_of_state state =
             base_lines { state with toast_queue = Tui_screens.toast_empty }
           in
           Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered
-            ~theme ~width ~height state.toast_queue base)
+            ~theme ~width ~height state.toast_queue base))
 
 (* Cursor cell (0-based): prompt textarea position inside the
    content column. Hidden under a dialog or permission footer. *)

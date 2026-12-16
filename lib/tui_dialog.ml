@@ -29,12 +29,17 @@ type item = {
   footer_selected_only : bool; (* usage model rows: footer on selected only *)
   details : string list; (* muted lines under the row *)
   detail : string option; (* reserved detail area below the list *)
+  gutter : string option; (* marker cell glyph (connect check) *)
+  footer_warning : bool; (* footerColor = feedback warning *)
+  row_bg : Tui_theme.color option; (* activeBackground override *)
+  row_fg : Tui_theme.color option; (* activeColor override *)
 }
 
 let make_item ?description ?search_description ?footer ?search_footer ?category
     ?(search_text = "") ?(current = false) ?(disabled = false)
     ?(suggested = false) ?(footer_danger = false)
-    ?(footer_selected_only = false) ?(details = []) ?detail ~value ~title () =
+    ?(footer_selected_only = false) ?(details = []) ?detail ?gutter
+    ?(footer_warning = false) ?row_bg ?row_fg ~value ~title () =
   {
     value;
     title;
@@ -51,6 +56,10 @@ let make_item ?description ?search_description ?footer ?search_footer ?category
     footer_selected_only;
     details;
     detail;
+    gutter;
+    footer_warning;
+    row_bg;
+    row_fg;
   }
 
 type size = Medium | Large | Xlarge
@@ -329,6 +338,9 @@ type key =
   | End
   | Backspace
   | Ctrl_c
+  | Ctrl_r
+  | Ctrl_d
+  | Tab
   | Other
 
 type action = Continue | Close | Select of string
@@ -380,7 +392,7 @@ let step (state : state) key =
       ({ state with filter = drop_last_char state.filter; selected = 0 }, Continue)
   | Char text ->
       ({ state with filter = state.filter ^ text; selected = 0 }, Continue)
-  | Left | Right | Other -> (state, Continue)
+  | Left | Right | Ctrl_r | Ctrl_d | Tab | Other -> (state, Continue)
 
 (* Outside a dialog: ctrl+p opens the palette; leader ctrl+x then a
    key runs the bound command (config/keybind.ts). *)

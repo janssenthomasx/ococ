@@ -288,6 +288,7 @@ type hooks = {
   on_theme_selected : string -> unit;
   on_shell : string -> (unit, string) result;
   on_connect_selected : string -> unit;
+  on_connect_action : Tui_app.action -> unit;
   on_setting_changed : string -> Tui_dialogs.setting_value -> unit;
   on_mcp_toggle : string -> unit;
   on_mcp_sign_in : string -> unit;
@@ -311,6 +312,7 @@ let default_hooks =
     on_theme_selected = (fun _ -> ());
     on_shell = (fun _ -> Ok ());
     on_connect_selected = (fun _ -> ());
+    on_connect_action = (fun _ -> ());
     on_setting_changed = (fun _ _ -> ());
     on_mcp_toggle = (fun _ -> ());
     on_mcp_sign_in = (fun _ -> ());
@@ -466,6 +468,13 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              loop ()
          | Connect_selected value ->
              hooks.on_connect_selected value;
+             loop ()
+         | ( Connect_method_selected _ | Connect_key_submit _
+           | Connect_account_activate _ | Connect_account_rename _
+           | Connect_account_delete _ | Connect_oauth_open _
+           | Connect_oauth_copy _ | Connect_oauth_complete _
+           | Connect_form_answer _ ) as action ->
+             hooks.on_connect_action action;
              loop ()
          | Composer_select _ | Composer_interrupt _ -> loop ()
          | Variant_selected _ | Mcp_selected _ | Skill_selected _

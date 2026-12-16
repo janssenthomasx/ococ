@@ -149,8 +149,11 @@ let dialog_key_of_event (event : Notty.Unescape.event) : Tui_dialog.key =
   else if is_ctrl 'p' event then Tui_dialog.Ctrl_p
   else if is_ctrl 'n' event then Tui_dialog.Ctrl_n
   else if is_ctrl 'c' event then Tui_dialog.Ctrl_c
+  else if is_ctrl 'r' event then Tui_dialog.Ctrl_r
+  else if is_ctrl 'd' event then Tui_dialog.Ctrl_d
   else
     match event with
+    | `Key (`Tab, _) -> Tui_dialog.Tab
     | `Key (`Escape, _) -> Tui_dialog.Escape
     | `Key (`Arrow `Up, _) -> Tui_dialog.Up
     | `Key (`Arrow `Down, _) -> Tui_dialog.Down

@@ -4555,7 +4555,7 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
         (Tui_wiring.data_of ~directory ~catalog:ctx.catalog
            ~agents:ctx.agents ~store:ctx.store
            ~screens:(Tui_data.screens_of_env env)
-           ~usage_lines:(Tui_data.usage_lines_of_env env)
+           ~usage_view:(Tui_data.usage_view_of_env env)
            ~settings_stored:(Tui_data.settings_stored_of_env env)
            ())
       ~hooks:
