@@ -196,6 +196,9 @@ type server_state = {
   mutable prompts_stale : bool;
   mutable connection : connection option;
   mutable credential_id : string option;
+  mutable shared : bool;
+  mutable pool_key : string option;
+  mutable instructions : string option;
 }
 
 (* Where a server's credentials live (index.ts credentialsOf): its
@@ -261,6 +264,9 @@ let create ~directory ?(version = "unknown") ~credentials
             prompts_stale = false;
             connection = None;
             credential_id = None;
+            shared = false;
+            pool_key = None;
+            instructions = None;
           })
         config.servers;
   }
@@ -284,6 +290,13 @@ let statuses registry =
     registry.servers
 
 let render_list registry = Mcp.render_list (statuses registry)
+
+(* Server instructions from the handshake, per connected server. *)
+let instructions registry =
+  List.filter_map
+    (fun server ->
+      Option.map (fun text -> (server.name, text)) server.instructions)
+    registry.servers
 
 (* The credential a start connects with: the integration's latest
    row (credentials.list order, last wins). *)
@@ -455,122 +468,581 @@ let elicitation_handler registry =
 let record_changed registry kind server =
   registry.changed_events <- registry.changed_events @ [ (kind, server) ]
 
+let catalog_timeout_of registry server =
+  let server_timeout =
+    match server.config with
+    | Mcp.Local local -> local.timeout
+    | Mcp.Remote remote -> remote.timeout
+  in
+  Option.value ~default:Mcp.default_catalog_timeout
+    (Mcp.resolve_timeout registry.global_timeout server_timeout).catalog
+(* ---------- pool (pool.ts) ---------- *)
+
+(* Canonical JSON: object keys sorted recursively. *)
+let rec canonical_json = function
+  | Json.Array items ->
+      "[" ^ String.concat "," (List.map canonical_json items) ^ "]"
+  | Json.Object fields ->
+      let fields =
+        List.sort (fun (a, _) (b, _) -> String.compare a b) fields
+      in
+      "{"
+      ^ String.concat ","
+          (List.map
+             (fun (key, value) ->
+               Json.to_string (Json.String key) ^ ":" ^ canonical_json value)
+             fields)
+      ^ "}"
+  | value -> Json.to_string value
+
+let fingerprint = function
+  | None -> Json.Null
+  | Some [] -> Json.Null
+  | Some pairs ->
+      Json.String
+        (Shared_cache.fingerprint
+           (canonical_json
+              (Json.Object
+                 (List.map (fun (k, v) -> (k, Json.String v)) pairs))))
+
+let fingerprint_string = function
+  | None -> Json.Null
+  | Some secret -> Json.String (Shared_cache.fingerprint secret)
+
+let opt_string = function Some text -> Json.String text | None -> Json.Null
+let opt_int = function
+  | Some value -> Json.Number (string_of_int value)
+  | None -> Json.Null
+
+(* Everything that could make two connections behave differently,
+   so only identical ones are shared (pool.ts key). The server's
+   name is left out; secrets appear only as fingerprints;
+   disabled and pool decide whether a connection opens, not how
+   it behaves. *)
+let pool_key_of ~version ?credential_id ?cwd (config : Mcp.server_config) =
+  let timeout_json (timeout : Mcp.timeout option) =
+    let field get =
+      match timeout with Some timeout -> opt_int (get timeout) | None -> Json.Null
+    in
+    Json.Object
+      [
+        ("startup", field (fun t -> t.Mcp.startup));
+        ("catalog", field (fun t -> t.Mcp.catalog));
+        ("execution", field (fun t -> t.Mcp.execution));
+      ]
+  in
+  let spec =
+    [
+      ( "clientInfo",
+        Json.Object
+          [
+            ("name", Json.String "opencode");
+            ("version", Json.String version);
+          ] );
+      ("skills", Json.Bool false);
+      ("apps", Json.Bool false);
+    ]
+  in
+  let common protocol timeout =
+    [
+      ("timeout", timeout_json timeout);
+      ( "protocol",
+        Json.String
+          (Mcp.protocol_to_string (Option.value ~default:Mcp.Auto protocol)) );
+      ("disabled", Json.Null);
+      ("pool", Json.Null);
+    ]
+  in
+  match config with
+  | Mcp.Remote remote ->
+      let oauth =
+        match remote.oauth with
+        | Mcp.Oauth_disabled -> Json.Bool false
+        | Mcp.Oauth_default ->
+            Json.Object
+              [
+                ("client_id", Json.Null);
+                ("client_secret", Json.Null);
+                ("scope", Json.Null);
+                ("callback_port", Json.Null);
+                ("redirect_uri", Json.Null);
+                ("auth_server_metadata_url", Json.Null);
+              ]
+        | Mcp.Oauth_config oauth ->
+            Json.Object
+              [
+                ("client_id", opt_string oauth.client_id);
+                ("client_secret", fingerprint_string oauth.client_secret);
+                ("scope", opt_string oauth.scope);
+                ("callback_port", opt_int oauth.callback_port);
+                ("redirect_uri", opt_string oauth.redirect_uri);
+                ( "auth_server_metadata_url",
+                  opt_string oauth.auth_server_metadata_url );
+              ]
+      in
+      canonical_json
+        (Json.Object
+           (spec
+           @ [ ("type", Json.String "remote") ]
+           @ common remote.protocol remote.timeout
+           @ [
+               ("credential", opt_string credential_id);
+               ("url", Json.String remote.url);
+               ("headers", fingerprint remote.headers);
+               ("oauth", oauth);
+               ("codemode", Json.Bool (remote.codemode <> Some false));
+             ]))
+  | Mcp.Local local ->
+      canonical_json
+        (Json.Object
+           (spec
+           @ [ ("type", Json.String "local") ]
+           @ common local.protocol local.timeout
+           @ [
+               ("plane", Json.String "host");
+               ( "command",
+                 Json.Array (List.map (fun part -> Json.String part) local.command) );
+               ("cwd", opt_string cwd);
+               ("environment", fingerprint local.environment);
+               ("codemode", Json.Null);
+             ]))
+
+(* Remote servers share unless they opt out; local servers only
+   when they opt in. A server that uses an identity is never
+   shared, and neither is a legacy-pinned one (index.ts). *)
+let pooled_eligible = function
+  | Mcp.Remote remote ->
+      remote.identity = None && remote.protocol <> Some Mcp.Legacy
+      && remote.pool <> Some false
+  | Mcp.Local local ->
+      local.protocol <> Some Mcp.Legacy && local.pool = Some true
+
+type pool_slot = {
+  s_key : string;
+  s_connection : connection;
+  mutable s_holders : (t * server_state) list;
+  mutable s_tools : Mcp.tool list;
+  mutable s_prompts : Mcp.prompt list;
+  mutable s_prompts_stale : bool;
+  mutable s_title : string option;
+  mutable s_instructions : string option;
+}
+
+let pool_slots : (string, pool_slot) Hashtbl.t = Hashtbl.create 16
+let pool_unpoolable : (string, [ `Refused | `Legacy ]) Hashtbl.t =
+  Hashtbl.create 16
+
+let pool_unfixed : (string, unit) Hashtbl.t = Hashtbl.create 16
+let pool_mutex = Mutex.create ()
+
+let with_pool_lock f =
+  Mutex.lock pool_mutex;
+  let result = try Ok (f ()) with exn -> Error exn in
+  Mutex.unlock pool_mutex;
+  match result with Ok value -> value | Error exn -> raise exn
+
+(* Catalog entries carry the opener's server name on a shared
+   connection; each holder sees its own. *)
+let rename_tool name (tool : Mcp.tool) = { tool with Mcp.server = name }
+let rename_prompt name (prompt : Mcp.prompt) = { prompt with Mcp.server = name }
+
+
 let disconnect server =
-  (match server.connection with
-   | Some connection -> close_connection connection
-   | None -> ());
+  (match (server.shared, server.pool_key) with
+   | true, Some key ->
+       with_pool_lock (fun () ->
+           match Hashtbl.find_opt pool_slots key with
+           | Some slot ->
+               slot.s_holders <-
+                 List.filter (fun (_, holder) -> holder != server) slot.s_holders;
+               if slot.s_holders = [] then begin
+                 Hashtbl.remove pool_slots key;
+                 close_connection slot.s_connection
+               end
+           | None -> ())
+   | _ -> (
+       match server.connection with
+       | Some connection -> close_connection connection
+       | None -> ()));
   server.connection <- None;
+  server.shared <- false;
+  server.pool_key <- None;
   server.tools <- [];
   server.prompts <- [];
   server.prompts_stale <- false;
+  server.instructions <- None;
   if server.status = Mcp.Connected then server.status <- Mcp.Pending
 
 let close_all registry = List.iter disconnect registry.servers
 
-(* One server: disabled stays disabled; local spawns stdio,
-   remote connects with the credential provider; tools/list is
-   part of becoming connected, its failure fails the server. *)
-let connect registry server =
+(* Relist tools after a list-changed notification and announce;
+   a failed relist keeps the last list (connection.ts). *)
+let refresh_tools registry (server : server_state) =
+  match server.connection with
+  | None -> ()
+  | Some connection ->
+      let timeout = catalog_timeout_of registry server in
+      let codemode = Mcp.server_codemode server.config in
+      let result =
+        match connection with
+        | Local_client client ->
+            Mcp.tools_list ~codemode ~timeout_ms:timeout client
+        | Remote_client client ->
+            Result.map_error Mcp_remote.error_to_string
+              (Mcp_remote.tools_list ~codemode ~timeout_ms:timeout client)
+      in
+      (match result with
+       | Ok tools ->
+           server.tools <- List.map (rename_tool server.name) tools;
+           (match (server.shared, server.pool_key) with
+            | true, Some key ->
+                with_pool_lock (fun () ->
+                    match Hashtbl.find_opt pool_slots key with
+                    | Some slot ->
+                        slot.s_tools <- tools;
+                        List.iter
+                          (fun (_, holder) ->
+                            if holder != server then
+                              holder.tools <-
+                                List.map (rename_tool holder.name) tools)
+                          slot.s_holders
+                    | None -> ())
+            | _ -> ())
+       | Error _ -> ());
+      record_changed registry "mcp.tools.changed" server.name
+
+(* One server: disabled stays disabled; a pooled server joins
+   the shared connection for its key or opens it (roots
+   undeclared, elicitations bound per request); a server that
+   negotiates legacy or refuses the pooled handshake is never
+   shared and connects on its own. Tools/list is part of
+   becoming connected; its failure fails the server. *)
+let rec connect registry server =
   disconnect server;
   if Mcp.server_disabled server.config then begin
     server.status <- Mcp.Disabled;
     Ok ()
   end
   else
-    let codemode = Mcp.server_codemode server.config in
-    let catalog_timeout timeout =
-      Option.value ~default:Mcp.default_catalog_timeout
-        (Mcp.resolve_timeout registry.global_timeout timeout).catalog
+    let key =
+      if pooled_eligible server.config then
+        let credential_id =
+          match server.config with
+          | Mcp.Remote _ -> (
+              match credentials_integration server with
+              | Some integration_id ->
+                  Option.map
+                    (fun entry -> entry.Credential.id)
+                    (latest_credential registry integration_id)
+              | None -> None)
+          | Mcp.Local _ -> None
+        in
+        let cwd =
+          match server.config with
+          | Mcp.Local local ->
+              if local.cwd = None then
+                Hashtbl.replace pool_unfixed server.name ();
+              Some (Mcp.resolve_cwd registry.directory local.cwd)
+          | Mcp.Remote _ -> None
+        in
+        Some
+          (pool_key_of ~version:registry.version ?credential_id ?cwd
+             server.config)
+      else None
     in
-    let on_prompts_changed () =
-      server.prompts_stale <- true;
-      record_changed registry "mcp.prompts.changed" server.name
-    in
-    let on_resources_changed () =
-      record_changed registry "mcp.resources.changed" server.name
-    in
-    let elicitation = elicitation_handler registry in
-    (* connection.ts refreshPrompts after connected: a failed list
-       keeps the empty list, never fails the connection. *)
-    let load_prompts connection =
-      let timeout =
-        catalog_timeout
-          (match server.config with
-           | Mcp.Local local -> local.timeout
-           | Mcp.Remote remote -> remote.timeout)
+    match key with
+    | Some key when not (Hashtbl.mem pool_unpoolable key) ->
+        connect_pooled registry server key
+    | Some key -> (
+        (* Remembered unpoolable: legacy ones skip the probe. *)
+        match Hashtbl.find_opt pool_unpoolable key with
+        | Some `Legacy ->
+            connect_private registry server ~force_protocol:Mcp.Legacy ()
+        | _ -> connect_private registry server ())
+    | None -> connect_private registry server ()
+
+and connect_pooled registry server key =
+  (* Join an open slot. *)
+  let joined =
+    with_pool_lock (fun () ->
+        match Hashtbl.find_opt pool_slots key with
+        | Some slot ->
+            slot.s_holders <- slot.s_holders @ [ (registry, server) ];
+            Some slot
+        | None -> None)
+  in
+  match joined with
+  | Some slot ->
+      server.connection <- Some slot.s_connection;
+      server.shared <- true;
+      server.pool_key <- Some key;
+      server.title <- slot.s_title;
+      server.instructions <- slot.s_instructions;
+      server.tools <- List.map (rename_tool server.name) slot.s_tools;
+      server.prompts <- List.map (rename_prompt server.name) slot.s_prompts;
+      server.prompts_stale <- slot.s_prompts_stale;
+      server.status <- Mcp.Connected;
+      List.iter
+        (fun kind -> record_changed registry kind server.name)
+        [
+          "mcp.tools.changed";
+          "mcp.resources.changed";
+          "mcp.prompts.changed";
+          "mcp.skills.changed";
+        ];
+      Ok ()
+  | None -> (
+      (* Open the shared connection: no roots, elicitation goes
+         to the first holder (per-request binding reaches the
+         calling holder), changes broadcast to every holder. *)
+      let holders () =
+        with_pool_lock (fun () ->
+            match Hashtbl.find_opt pool_slots key with
+            | Some slot -> slot.s_holders
+            | None -> [ (registry, server) ])
       in
-      let result =
-        match connection with
-        | Local_client client -> Mcp.prompts_list ~timeout_ms:timeout client
-        | Remote_client client ->
-            Result.map_error Mcp_remote.error_to_string
-              (Mcp_remote.prompts_list ~timeout_ms:timeout client)
+      let shared_elicitation =
+        Option.map
+          (fun _ ->
+            {
+              Mcp.ask =
+                (fun request ->
+                  match holders () with
+                  | (holder_registry, _) :: _ -> (
+                      match elicitation_handler holder_registry with
+                      | Some handler -> handler.ask request
+                      | None -> Mcp.Not_answered)
+                  | [] -> Mcp.Not_answered);
+              complete = (fun ~server:_ ~elicitation_id:_ -> ());
+              new_form_id =
+                (fun () ->
+                  registry.form_counter <- registry.form_counter + 1;
+                  "frm_mcp" ^ string_of_int registry.form_counter);
+            })
+          registry.elicitation_ask
       in
-      server.prompts <- Result.value ~default:[] result;
-      server.prompts_stale <- false;
-      record_changed registry "mcp.prompts.changed" server.name
-    in
-    let finish connection title tools_result =
-      match tools_result with
-      | Ok tools ->
-          server.connection <- Some connection;
-          server.title <- title;
-          server.tools <- tools;
-          server.status <- Mcp.Connected;
-          load_prompts connection;
-          Ok ()
+      let broadcast kind =
+        List.iter
+          (fun (holder_registry, holder) ->
+            if kind = "tools" then refresh_tools holder_registry holder
+            else begin
+              if kind = "prompts" then holder.prompts_stale <- true;
+              record_changed holder_registry
+                ("mcp." ^ kind ^ ".changed") holder.name
+            end)
+          (holders ())
+      in
+      let on_tools_changed () = broadcast "tools" in
+      let on_prompts_changed () = broadcast "prompts" in
+      let on_resources_changed () = broadcast "resources" in
+      let codemode = Mcp.server_codemode server.config in
+      let timeout = catalog_timeout_of registry server in
+      let opened =
+        match server.config with
+        | Mcp.Local local -> (
+            match
+              Mcp.connect_local_ex ~version:registry.version
+                ?elicitation:shared_elicitation ~on_tools_changed
+                ~on_prompts_changed ~on_resources_changed ~roots:false
+                ~directory:registry.directory ~name:server.name
+                ~global_timeout:registry.global_timeout local
+            with
+            | Error failure -> Error (`Failed failure)
+            | Ok client ->
+                if not client.modern then begin
+                  Mcp.close client;
+                  Error `Legacy
+                end
+                else
+                  Ok
+                    ( Local_client client,
+                      Mcp.server_title client,
+                      Mcp.instructions client,
+                      Mcp.tools_list ~codemode ~timeout_ms:timeout client ))
+        | Mcp.Remote remote -> (
+            server.credential_id <-
+              (match credentials_integration server with
+               | Some integration_id ->
+                   Option.map
+                     (fun entry -> entry.Credential.id)
+                     (latest_credential registry integration_id)
+               | None -> None);
+            match
+              Mcp_remote.connect_remote_ex ~version:registry.version
+                ~provider:(auth_provider registry server)
+                ?elicitation:shared_elicitation ~on_tools_changed
+                ~on_prompts_changed ~on_resources_changed ~roots:false
+                ~directory:registry.directory ~name:server.name
+                ~global_timeout:registry.global_timeout remote
+            with
+            | Error failure -> Error (`Remote_failed failure)
+            | Ok client ->
+                if not client.modern then begin
+                  Mcp_remote.close client;
+                  Error `Legacy
+                end
+                else
+                  Ok
+                    ( Remote_client client,
+                      Mcp_remote.server_title client,
+                      Mcp_remote.instructions client,
+                      Result.map_error Mcp_remote.error_to_string
+                        (Mcp_remote.tools_list ~codemode ~timeout_ms:timeout
+                           client) ))
+      in
+      match opened with
+      | Error `Legacy ->
+          Hashtbl.replace pool_unpoolable key `Legacy;
+          connect_private registry server ~force_protocol:Mcp.Legacy ()
+      | Error (`Failed failure) ->
+          if failure.Mcp.refusal = Some Mcp.Refusal_answered then begin
+            Hashtbl.replace pool_unpoolable key `Refused;
+            connect_private registry server ()
+          end
+          else begin
+            server.status <- Mcp.Failed failure.Mcp.message;
+            Error failure.Mcp.message
+          end
+      | Error (`Remote_failed failure) ->
+          if failure.Mcp_remote.refusal = Some Mcp.Refusal_answered then begin
+            Hashtbl.replace pool_unpoolable key `Refused;
+            connect_private registry server ()
+          end
+          else begin
+            server.status <- Mcp_remote.status_of_error failure.Mcp_remote.error;
+            Error (Mcp_remote.error_to_string failure.Mcp_remote.error)
+          end
+      | Ok (connection, title, instructions, tools_result) -> (
+          match tools_result with
+          | Error message ->
+              close_connection connection;
+              server.status <- Mcp.Failed message;
+              Error message
+          | Ok tools ->
+              let slot =
+                {
+                  s_key = key;
+                  s_connection = connection;
+                  s_holders = [ (registry, server) ];
+                  s_tools = tools;
+                  s_prompts = [];
+                  s_prompts_stale = false;
+                  s_title = title;
+                  s_instructions = instructions;
+                }
+              in
+              with_pool_lock (fun () -> Hashtbl.replace pool_slots key slot);
+              server.connection <- Some connection;
+              server.shared <- true;
+              server.pool_key <- Some key;
+              server.title <- title;
+              server.instructions <- instructions;
+              server.tools <- List.map (rename_tool server.name) tools;
+              server.status <- Mcp.Connected;
+              load_prompts registry server connection;
+              slot.s_prompts <- server.prompts;
+              slot.s_prompts_stale <- server.prompts_stale;
+              Ok ()))
+
+and load_prompts registry server connection =
+  let timeout = catalog_timeout_of registry server in
+  let result =
+    match connection with
+    | Local_client client -> Mcp.prompts_list ~timeout_ms:timeout client
+    | Remote_client client ->
+        Result.map_error Mcp_remote.error_to_string
+          (Mcp_remote.prompts_list ~timeout_ms:timeout client)
+  in
+  server.prompts <-
+    List.map (rename_prompt server.name) (Result.value ~default:[] result);
+  server.prompts_stale <- false;
+  record_changed registry "mcp.prompts.changed" server.name
+
+and connect_private registry server ?force_protocol () =
+  let codemode = Mcp.server_codemode server.config in
+  let on_tools_changed () = refresh_tools registry server in
+  let on_prompts_changed () =
+    server.prompts_stale <- true;
+    record_changed registry "mcp.prompts.changed" server.name
+  in
+  let on_resources_changed () =
+    record_changed registry "mcp.resources.changed" server.name
+  in
+  let elicitation = elicitation_handler registry in
+  let finish connection title instructions tools_result =
+    match tools_result with
+    | Ok tools ->
+        server.connection <- Some connection;
+        server.title <- title;
+        server.instructions <- instructions;
+        server.tools <- tools;
+        server.status <- Mcp.Connected;
+        load_prompts registry server connection;
+        Ok ()
+    | Error message ->
+        close_connection connection;
+        server.status <- Mcp.Failed message;
+        Error message
+  in
+  match server.config with
+  | Mcp.Local local -> (
+      let local =
+        match force_protocol with
+        | Some protocol -> { local with Mcp.protocol = Some protocol }
+        | None -> local
+      in
+      match
+        Mcp.connect_local ~version:registry.version ?elicitation
+          ~on_tools_changed ~on_prompts_changed ~on_resources_changed
+          ~directory:registry.directory ~name:server.name
+          ~global_timeout:registry.global_timeout local
+      with
       | Error message ->
-          close_connection connection;
           server.status <- Mcp.Failed message;
           Error message
-    in
-    match server.config with
-    | Mcp.Local local -> (
-        match
-          Mcp.connect_local ~version:registry.version ?elicitation
-            ~on_prompts_changed ~on_resources_changed
-            ~directory:registry.directory ~name:server.name
-            ~global_timeout:registry.global_timeout local
-        with
-        | Error message ->
-            server.status <- Mcp.Failed message;
-            Error message
-        | Ok client ->
-            finish (Local_client client) (Mcp.server_title client)
-              (Mcp.tools_list ~codemode
-                 ~timeout_ms:(catalog_timeout local.timeout) client))
-    | Mcp.Remote remote -> (
-        server.credential_id <-
-          (match credentials_integration server with
-           | Some integration_id ->
-               Option.map
-                 (fun entry -> entry.Credential.id)
-                 (latest_credential registry integration_id)
-           | None -> None);
-        match
-          Mcp_remote.connect_remote ~version:registry.version
-            ~provider:(auth_provider registry server) ?elicitation
-            ~on_prompts_changed ~on_resources_changed
-            ~directory:registry.directory ~name:server.name
-            ~global_timeout:registry.global_timeout remote
-        with
-        | Error error ->
-            server.status <- Mcp_remote.status_of_error error;
-            Error (Mcp_remote.error_to_string error)
-        | Ok client -> (
-            match
-              Mcp_remote.tools_list ~codemode
-                ~timeout_ms:(catalog_timeout remote.timeout) client
-            with
-            | Ok tools ->
-                finish (Remote_client client)
-                  (Mcp_remote.server_title client) (Ok tools)
-            | Error error ->
-                finish (Remote_client client) None
-                  (Error (Mcp_remote.error_to_string error))
-                |> Result.map_error (fun message ->
-                       server.status <- Mcp_remote.status_of_error error;
-                       message)))
+      | Ok client ->
+          finish (Local_client client) (Mcp.server_title client)
+            (Mcp.instructions client)
+            (Mcp.tools_list ~codemode
+               ~timeout_ms:(catalog_timeout_of registry server) client))
+  | Mcp.Remote remote -> (
+      let remote =
+        match force_protocol with
+        | Some protocol -> { remote with Mcp.protocol = Some protocol }
+        | None -> remote
+      in
+      server.credential_id <-
+        (match credentials_integration server with
+         | Some integration_id ->
+             Option.map
+               (fun entry -> entry.Credential.id)
+               (latest_credential registry integration_id)
+         | None -> None);
+      match
+        Mcp_remote.connect_remote ~version:registry.version
+          ~provider:(auth_provider registry server) ?elicitation
+          ~on_tools_changed ~on_prompts_changed ~on_resources_changed
+          ~directory:registry.directory ~name:server.name
+          ~global_timeout:registry.global_timeout remote
+      with
+      | Error error ->
+          server.status <- Mcp_remote.status_of_error error;
+          Error (Mcp_remote.error_to_string error)
+      | Ok client -> (
+          match
+            Mcp_remote.tools_list ~codemode
+              ~timeout_ms:(catalog_timeout_of registry server) client
+          with
+          | Ok tools ->
+              finish (Remote_client client) (Mcp_remote.server_title client)
+                (Mcp_remote.instructions client) (Ok tools)
+          | Error error ->
+              finish (Remote_client client) None None
+                (Error (Mcp_remote.error_to_string error))
+              |> Result.map_error (fun message ->
+                     server.status <- Mcp_remote.status_of_error error;
+                     message)))
+
 
 (* Every configured server, in config order; one failure is a
    status, not a stop. Returns the statuses for mcp list. *)
@@ -714,15 +1186,18 @@ let execute registry context (call : Tool_loop.call) =
                       .execution
                 in
                 let arguments = Some (json_of_message_json call.input) in
+                let elicitation = elicitation_handler registry in
                 let result =
                   match connection with
                   | Local_client client ->
-                      Mcp.tools_call ~session_id:context.session_id
-                        ~timeout_ms:timeout client ~name:tool.name ~arguments
+                      Mcp.tools_call ?elicitation
+                        ~session_id:context.session_id ~timeout_ms:timeout
+                        client ~name:tool.name ~arguments
                   | Remote_client client -> (
                       match
-                        Mcp_remote.tools_call ~session_id:context.session_id
-                          ~timeout_ms:timeout client ~name:tool.name ~arguments
+                        Mcp_remote.tools_call ?elicitation
+                          ~session_id:context.session_id ~timeout_ms:timeout
+                          client ~name:tool.name ~arguments
                       with
                       | Ok result -> Ok result
                       | Error error ->
@@ -939,7 +1414,7 @@ let execution_timeout registry server =
   Option.value ~default:Mcp.default_execution_timeout
     (timeouts registry server).execution
 
-let refresh_prompts registry server =
+let refresh_prompts registry (server : server_state) =
   match server.connection with
   | None -> ()
   | Some connection ->
@@ -952,7 +1427,26 @@ let refresh_prompts registry server =
               (Mcp_remote.prompts_list ~timeout_ms:timeout client)
       in
       (match result with
-       | Ok prompts -> server.prompts <- prompts
+       | Ok prompts ->
+           server.prompts <-
+             List.map (rename_prompt server.name) prompts;
+           (match (server.shared, server.pool_key) with
+            | true, Some key ->
+                with_pool_lock (fun () ->
+                    match Hashtbl.find_opt pool_slots key with
+                    | Some slot ->
+                        slot.s_prompts <- prompts;
+                        slot.s_prompts_stale <- false;
+                        List.iter
+                          (fun (_, holder) ->
+                            if holder != server then begin
+                              holder.prompts <-
+                                List.map (rename_prompt holder.name) prompts;
+                              holder.prompts_stale <- false
+                            end)
+                          slot.s_holders
+                    | None -> ())
+            | _ -> ())
        | Error _ -> ());
       server.prompts_stale <- false
 
@@ -978,13 +1472,16 @@ let prompt registry ~server ~name ~args =
       | None -> Ok None
       | Some connection ->
           let timeout = execution_timeout registry entry in
+          let elicitation = elicitation_handler registry in
           let result =
             match connection with
             | Local_client client ->
-                Mcp.prompt_get ~timeout_ms:timeout client ~name ~args
+                Mcp.prompt_get ?elicitation ~timeout_ms:timeout client ~name
+                  ~args
             | Remote_client client ->
                 Result.map_error Mcp_remote.error_to_string
-                  (Mcp_remote.prompt_get ~timeout_ms:timeout client ~name ~args)
+                  (Mcp_remote.prompt_get ?elicitation ~timeout_ms:timeout
+                     client ~name ~args)
           in
           Result.map Option.some result)
 
@@ -1036,7 +1533,22 @@ let catalog_of registry entry connection =
           Result.value ~default:[]
             (Mcp_remote.resource_templates_list ~timeout_ms:timeout client) )
   in
-  Result.map (fun resources -> sort_catalog { resources; templates }) resources
+  Result.map
+    (fun resources ->
+      sort_catalog
+        {
+          resources =
+            List.map
+              (fun (resource : Mcp.resource) ->
+                { resource with Mcp.server = entry.name })
+              resources;
+          templates =
+            List.map
+              (fun (template : Mcp.resource_template) ->
+                { template with Mcp.server = entry.name })
+              templates;
+        })
+    resources
 
 (* MCP.resources: unknown server is NotFound, unconnected is the
    empty catalog. *)
@@ -1078,11 +1590,17 @@ let read_resource registry ~server ~uri =
       | None -> Ok None
       | Some connection ->
           let timeout = execution_timeout registry entry in
+          let elicitation = elicitation_handler registry in
           (match connection with
-           | Local_client client -> Mcp.read_resource ~timeout_ms:timeout client ~uri
+           | Local_client client ->
+               Mcp.read_resource ?elicitation ~timeout_ms:timeout client ~uri
            | Remote_client client ->
                Result.map_error Mcp_remote.error_to_string
-                 (Mcp_remote.read_resource ~timeout_ms:timeout client ~uri)))
+                 (Mcp_remote.read_resource ?elicitation ~timeout_ms:timeout
+                    client ~uri))
+          |> Result.map
+               (Option.map (fun (content : Mcp.resource_content) ->
+                    { content with Mcp.server = entry.name })))
 
 (* schema/mcp.ts Resource / ResourceTemplate / ResourceContent. *)
 let resource_json (resource : Mcp.resource) =

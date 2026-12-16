@@ -25,6 +25,18 @@
      keeps serverUrl/tokenType/scope/issuer/discovery/client.
    - CLI text: cli/src/commands/handlers/mcp/auth.ts and logout.ts.
 
+   The 2026-07-28 revision mirrors client.ts: auto probes
+   server/discover (5s capped by startup; an unanswered probe, a
+   5xx or a method-not-found answer falls back to legacy
+   initialize with what is left of the startup timeout), modern
+   requests carry the protocol envelope and no session id, input
+   arrives as input_required results answered and retried, and
+   list changes arrive on a subscriptions/listen stream that
+   reopens with backoff and relists. Legacy notifications arrive
+   on the standalone GET stream. Requests stream through curl so
+   server-initiated elicitation is answered while the response is
+   still open.
+
    HTTP goes through the system curl subprocess like
    provider_transport: headers (including the bearer token) travel
    in a curl config pipe, never argv. The OAuth flow is a state
@@ -43,7 +55,10 @@ type error =
   | Session_expired of { server : string }
   | Http of { status : int; message : string }
   | Rpc of string
+  | Rpc_code of { code : int; message : string }
   | Transport of string
+
+type connect_error = { error : error; refusal : Mcp.connect_refusal option }
 
 let error_to_string = function
   | Needs_auth { message; _ } -> message
@@ -51,6 +66,7 @@ let error_to_string = function
       Printf.sprintf "MCP session for %s expired" server
   | Http { status; message } -> Printf.sprintf "HTTP %d: %s" status message
   | Rpc message -> message
+  | Rpc_code { message; _ } -> message
   | Transport message -> message
 
 let status_of_error = function
@@ -1157,18 +1173,30 @@ let http_request ?(curl_path = "curl") ~method_name ~url ~headers ~body
 type client = {
   name : string;
   directory : string;
+  version : string;
+  roots : bool;
   config : Mcp.remote;
   provider : auth_provider;
   mutable session_id : string option;
   mutable next_id : int;
+  mutable progress_counter : int;
   mutable protocol_version : string option;
+  mutable modern : bool;
+  mutable instructions : string option;
   mutable server_info : Json.t option;
   mutable capabilities : Json.t option;
+  mutable client_capabilities : Json.t;
   mutable closed : bool;
   mutable session_reported : bool;
   mutable elicitation : Mcp.elicitation_handler option;
+  mutable on_tools_changed : (unit -> unit) option;
   mutable on_prompts_changed : (unit -> unit) option;
   mutable on_resources_changed : (unit -> unit) option;
+  mutable stream_pids : int list;
+  mutable listen_kinds : string list;
+  mutable listen_backoff_ms : int;
+  mutable listen_generation : int;
+  mutable get_stream_started : bool;
 }
 
 let terminate_timeout_ms = 1_000
@@ -1180,8 +1208,8 @@ let request_headers client =
       ("content-type", "application/json");
     ]
     @ (match client.session_id with
-       | Some id -> [ ("mcp-session-id", id) ]
-       | None -> [])
+       | Some id when not client.modern -> [ ("mcp-session-id", id) ]
+       | _ -> [])
     @ (match client.protocol_version with
        | Some version -> [ ("mcp-protocol-version", version) ]
        | None -> [])
@@ -1282,9 +1310,10 @@ let post client ~timeout_ms body =
       else Ok response
 
 let capture_session client response =
-  match List.assoc_opt "mcp-session-id" response.headers with
-  | Some id when id <> "" -> client.session_id <- Some id
-  | _ -> ()
+  if not client.modern then
+    match List.assoc_opt "mcp-session-id" response.headers with
+    | Some id when id <> "" -> client.session_id <- Some id
+    | _ -> ()
 
 let notify client ~timeout_ms method_name params =
   let body =
@@ -1302,108 +1331,112 @@ let notify client ~timeout_ms method_name params =
       Ok ()
   | Error _ as error -> error
 
-(* Answer server-initiated requests that arrive in a response stream
-   (ping, roots/list, elicitation/create), mirroring the stdio
-   client's handlers; list-changed and elicitation-complete
-   notifications reach their callbacks. *)
+(* The 2026-07-28 protocol envelope, as in Mcp.with_envelope. *)
+let with_envelope client params =
+  let fields = match params with Json.Object fields -> fields | _ -> [] in
+  let existing =
+    match List.assoc_opt "_meta" fields with
+    | Some (Json.Object meta) -> meta
+    | _ -> []
+  in
+  let envelope =
+    [
+      ( "io.modelcontextprotocol/protocolVersion",
+        Json.String Mcp.modern_protocol_version );
+      ( "io.modelcontextprotocol/clientInfo",
+        Json.Object
+          [
+            ("name", Json.String "opencode");
+            ("version", Json.String client.version);
+          ] );
+      ("io.modelcontextprotocol/clientCapabilities", client.client_capabilities);
+    ]
+  in
+  Json.Object
+    (List.filter (fun (key, _) -> key <> "_meta") fields
+    @ [ ("_meta", Json.Object (envelope @ existing)) ])
+
+let changed_callback client = function
+  | "tools" -> client.on_tools_changed
+  | "prompts" -> client.on_prompts_changed
+  | "resources" -> client.on_resources_changed
+  | _ -> None
+
+(* Answer server-initiated requests that arrive in a response or
+   notification stream (ping, roots/list, elicitation/create);
+   elicitation asks on its own thread so the stream keeps
+   flowing. List-changed, subscriptions-acknowledged and
+   elicitation-complete notifications reach their callbacks. *)
 let answer_server_request client ~timeout_ms message =
+  let post_json value = ignore (post client ~timeout_ms (Json.to_string value)) in
+  let reply id result =
+    post_json
+      (Json.Object
+         [ ("jsonrpc", Json.String "2.0"); ("id", id); ("result", result) ])
+  in
+  let reply_error id message =
+    post_json
+      (Json.Object
+         [
+           ("jsonrpc", Json.String "2.0");
+           ("id", id);
+           ( "error",
+             Json.Object
+               [
+                 ("code", Json.Number "-32601");
+                 ("message", Json.String message);
+               ] );
+         ])
+  in
   match message with
   | Json.Object fields -> (
       match (List.assoc_opt "id" fields, List.assoc_opt "method" fields) with
-      | Some id, Some (Json.String "ping") ->
-          let body =
-            Json.to_string
-              (Json.Object
-                 [
-                   ("jsonrpc", Json.String "2.0");
-                   ("id", id);
-                   ("result", Json.Object []);
-                 ])
-          in
-          ignore (post client ~timeout_ms body)
+      | Some id, Some (Json.String "ping") -> reply id (Json.Object [])
       | Some id, Some (Json.String "roots/list") ->
-          let body =
-            Json.to_string
+          if client.roots then
+            reply id
               (Json.Object
                  [
-                   ("jsonrpc", Json.String "2.0");
-                   ("id", id);
-                   ( "result",
-                     Json.Object
+                   ( "roots",
+                     Json.Array
                        [
-                         ( "roots",
-                           Json.Array
-                             [
-                               Json.Object
-                                 [
-                                   ( "uri",
-                                     Json.String (Mcp.file_uri client.directory) );
-                                   ("name", Json.String client.directory);
-                                 ];
-                             ] );
-                       ] );
-                 ])
-          in
-          ignore (post client ~timeout_ms body)
-      | Some id, Some (Json.String "elicitation/create") -> (
-          let reply =
-            match client.elicitation with
-            | Some handler ->
-                let params =
-                  Option.value ~default:(Json.Object [])
-                    (List.assoc_opt "params" fields)
-                in
-                (try
-                   Json.Object
-                     [
-                       ("jsonrpc", Json.String "2.0");
-                       ("id", id);
-                       ( "result",
-                         Mcp.handle_elicitation ~server:client.name handler
-                           params );
-                     ]
-                 with exn ->
-                   Json.Object
-                     [
-                       ("jsonrpc", Json.String "2.0");
-                       ("id", id);
-                       ( "error",
                          Json.Object
-                           [
-                             ("code", Json.Number "-32603");
-                             ("message", Json.String (Printexc.to_string exn));
-                           ] );
-                     ])
-            | None ->
-                Json.Object
-                  [
-                    ("jsonrpc", Json.String "2.0");
-                    ("id", id);
-                    ( "error",
-                      Json.Object
-                        [
-                          ("code", Json.Number "-32601");
-                          ("message", Json.String "Method not found");
-                        ] );
-                  ]
-          in
-          ignore (post client ~timeout_ms (Json.to_string reply)))
-      | Some id, Some (Json.String _) ->
-          let body =
-            Json.to_string
-              (Json.Object
-                 [
-                   ("jsonrpc", Json.String "2.0");
-                   ("id", id);
-                   ( "error",
-                     Json.Object
-                       [
-                         ("code", Json.Number "-32601");
-                         ("message", Json.String "Method not found");
+                           [ ("uri", Json.String (Mcp.file_uri client.directory)) ];
                        ] );
                  ])
-          in
-          ignore (post client ~timeout_ms body)
+          else reply_error id "Method not found: roots/list"
+      | Some id, Some (Json.String "elicitation/create") -> (
+          match client.elicitation with
+          | Some handler ->
+              let params =
+                Option.value ~default:(Json.Object [])
+                  (List.assoc_opt "params" fields)
+              in
+              ignore
+                (Thread.create
+                   (fun () ->
+                     try
+                       reply id
+                         (Mcp.handle_elicitation ~server:client.name handler
+                            params)
+                     with exn ->
+                       post_json
+                         (Json.Object
+                            [
+                              ("jsonrpc", Json.String "2.0");
+                              ("id", id);
+                              ( "error",
+                                Json.Object
+                                  [
+                                    ("code", Json.Number "-32603");
+                                    ( "message",
+                                      Json.String (Printexc.to_string exn) );
+                                  ] );
+                            ]))
+                   ())
+          | None -> reply_error id "Method not found: elicitation/create")
+      | Some id, Some (Json.String method_name) ->
+          reply_error id ("Method not found: " ^ method_name)
       | None, Some (Json.String "notifications/elicitation/complete") -> (
           match (client.elicitation, List.assoc_opt "params" fields) with
           | Some handler, Some (Json.Object params) -> (
@@ -1412,16 +1445,262 @@ let answer_server_request client ~timeout_ms message =
                   handler.complete ~server:client.name ~elicitation_id
               | None -> ())
           | _ -> ())
+      | None, Some (Json.String "notifications/subscriptions/acknowledged") ->
+          client.listen_backoff_ms <- 1_000
+      | None, Some (Json.String "notifications/tools/list_changed") ->
+          Option.iter
+            (fun callback -> ignore (Thread.create callback ()))
+            client.on_tools_changed
       | None, Some (Json.String "notifications/prompts/list_changed") ->
-          Option.iter (fun callback -> callback ()) client.on_prompts_changed
+          Option.iter
+            (fun callback -> ignore (Thread.create callback ()))
+            client.on_prompts_changed
       | None, Some (Json.String "notifications/resources/list_changed") ->
-          Option.iter (fun callback -> callback ()) client.on_resources_changed
+          Option.iter
+            (fun callback -> ignore (Thread.create callback ()))
+            client.on_resources_changed
       | _ -> ())
   | _ -> ()
 
+(* ---------- streaming curl ---------- *)
+
+type stream = { pid : int; out : Unix.file_descr }
+
+(* Spawn curl for a request whose response is read incrementally:
+   headers in a config pipe (token never in argv), body on stdin
+   for POST. *)
+let spawn_curl client ~method_name ~body =
+  let config_r, config_w = Unix.pipe ~cloexec:false () in
+  Unix.set_close_on_exec config_w;
+  let body_r, body_w = Unix.pipe () in
+  let out_r, out_w = Unix.pipe () in
+  Unix.set_close_on_exec body_w;
+  Unix.set_close_on_exec out_r;
+  let err_fd = Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0o600 in
+  Unix.set_close_on_exec err_fd;
+  let args =
+    [ "curl"; "-sS"; "-N"; "--no-buffer"; "-i"; "-X"; method_name; "-K";
+      Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int) ]
+    @ (if method_name = "POST" then [ "--data-binary"; "@-" ] else [])
+    @ [ client.config.url ]
+  in
+  match
+    (try
+       Ok
+         (Unix.create_process "curl" (Array.of_list args) body_r out_w err_fd)
+     with Unix.Unix_error (err, _, _) -> Error (Unix.error_message err))
+  with
+  | Error message ->
+      List.iter
+        (fun fd -> try Unix.close fd with _ -> ())
+        [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
+      Error (Transport message)
+  | Ok pid ->
+      Unix.close config_r;
+      Unix.close body_r;
+      Unix.close out_w;
+      Unix.close err_fd;
+      let config =
+        request_headers client
+        |> List.map (fun (name, value) ->
+               Printf.sprintf "header = \"%s: %s\"\n" name (curl_escape value))
+        |> String.concat ""
+      in
+      (try write_all config_w config with _ -> ());
+      Unix.close config_w;
+      (try write_all body_w body with _ -> ());
+      Unix.close body_w;
+      Ok { pid; out = out_r }
+
+let kill_stream stream =
+  (try Unix.kill stream.pid Sys.sigkill with _ -> ());
+  (try ignore (Unix.waitpid [] stream.pid) with _ -> ());
+  (try Unix.close stream.out with _ -> ())
+
+(* Incremental HTTP response reader over a curl stream: interim
+   1xx blocks skipped, then SSE events or a whole JSON body. *)
+type reader = {
+  stream : stream;
+  mutable buffer : string;
+  mutable headers : (int * (string * string) list) option;
+  mutable eof : bool;
+}
+
+let reader_fill reader ~deadline =
+  if reader.eof then `Eof
+  else
+    let remaining = deadline -. Unix.gettimeofday () in
+    if remaining <= 0.0 then `Timeout
+    else
+      match Unix.select [ reader.stream.out ] [] [] remaining with
+      | [], _, _ -> `Timeout
+      | _ -> (
+          let chunk = Bytes.create 8192 in
+          match Unix.read reader.stream.out chunk 0 (Bytes.length chunk) with
+          | 0 ->
+              reader.eof <- true;
+              `Eof
+          | count ->
+              reader.buffer <-
+                reader.buffer ^ Bytes.sub_string chunk 0 count;
+              `Data
+          | exception _ ->
+              reader.eof <- true;
+              `Eof)
+
+let header_block buffer =
+  let rec find i =
+    if i + 3 < String.length buffer && String.sub buffer i 4 = "\r\n\r\n" then
+      Some (i, 4)
+    else if i + 1 < String.length buffer && String.sub buffer i 2 = "\n\n" then
+      Some (i, 2)
+    else if i < String.length buffer then find (i + 1)
+    else None
+  in
+  match find 0 with
+  | None -> None
+  | Some (index, sep) ->
+      let head = String.sub buffer 0 index in
+      let rest =
+        String.sub buffer (index + sep) (String.length buffer - index - sep)
+      in
+      let lines =
+        head |> String.split_on_char '\n' |> List.map String.trim
+      in
+      (match lines with
+       | status_line :: header_lines -> (
+           match String.split_on_char ' ' status_line with
+           | _ :: code :: _ -> (
+               match int_of_string_opt code with
+               | Some code ->
+                   let headers =
+                     header_lines
+                     |> List.filter_map (fun line ->
+                            match String.index_opt line ':' with
+                            | Some i ->
+                                Some
+                                  ( String.lowercase_ascii
+                                      (String.trim (String.sub line 0 i)),
+                                    String.trim
+                                      (String.sub line (i + 1)
+                                         (String.length line - i - 1)) )
+                            | None -> None)
+                   in
+                   Some (code, headers, rest)
+               | None -> None)
+           | _ -> None)
+       | [] -> None)
+
+(* Wait for the response head. *)
+let reader_head reader ~deadline =
+  let rec loop () =
+    match reader.headers with
+    | Some head -> Ok head
+    | None -> (
+        match header_block reader.buffer with
+        | Some (code, _headers, rest) when code >= 100 && code < 200 ->
+            reader.buffer <- rest;
+            loop ()
+        | Some (code, headers, rest) ->
+            reader.buffer <- rest;
+            reader.headers <- Some (code, headers);
+            Ok (code, headers)
+        | None -> (
+            match reader_fill reader ~deadline with
+            | `Data -> loop ()
+            | `Timeout -> Error `Timeout
+            | `Eof -> Error `Eof))
+  in
+  loop ()
+
+(* Next SSE event payload, or the rest of a JSON body at EOF. *)
+let reader_event reader ~deadline =
+  let rec loop () =
+    let buffer = reader.buffer in
+    let rec find i =
+      if i + 1 < String.length buffer && String.sub buffer i 2 = "\n\n" then
+        Some (i, 2)
+      else if
+        i + 3 < String.length buffer && String.sub buffer i 4 = "\r\n\r\n"
+      then Some (i, 4)
+      else if i < String.length buffer then find (i + 1)
+      else None
+    in
+    match find 0 with
+    | Some (index, sep) ->
+        let block = String.sub buffer 0 index in
+        reader.buffer <-
+          String.sub buffer (index + sep) (String.length buffer - index - sep);
+        let data =
+          block |> String.split_on_char '\n'
+          |> List.filter_map (fun line ->
+                 let line = String.trim line in
+                 if String.length line >= 5 && String.sub line 0 5 = "data:"
+                 then
+                   Some
+                     (String.trim
+                        (String.sub line 5 (String.length line - 5)))
+                 else None)
+          |> String.concat "\n"
+        in
+        if data = "" then loop () else Ok (Some data)
+    | None -> (
+        match reader_fill reader ~deadline with
+        | `Data -> loop ()
+        | `Timeout -> Error `Timeout
+        | `Eof ->
+            let rest = String.trim reader.buffer in
+            reader.buffer <- "";
+            if rest = "" then Ok None
+            else
+              (* A trailing event without its blank line, or a JSON
+                 body: strip SSE data: prefixes when present. *)
+              let data =
+                rest |> String.split_on_char '\n'
+                |> List.map (fun line ->
+                       let line = String.trim line in
+                       if
+                         String.length line >= 5
+                         && String.sub line 0 5 = "data:"
+                       then
+                         String.trim
+                           (String.sub line 5 (String.length line - 5))
+                       else line)
+                |> String.concat "\n"
+              in
+              Ok (Some data))
+  in
+  loop ()
+
+let rpc_error_of fields =
+  match List.assoc_opt "error" fields with
+  | Some (Json.Object error) ->
+      let message =
+        match string_field error "message" with
+        | Some text -> text
+        | None -> Json.to_string (Json.Object error)
+      in
+      Some
+        (match List.assoc_opt "code" error with
+         | Some value -> (
+             match Json.as_int value with
+             | Some code -> Rpc_code { code; message }
+             | None -> Rpc message)
+         | None -> Rpc message)
+  | _ -> None
+
+(* One request, streamed: server-initiated requests and
+   notifications in the response are dispatched as they arrive,
+   so an elicitation can be answered while the server holds the
+   response open. A 401 refreshes once and retries. *)
 let request client ~timeout_ms method_name params =
   let id = client.next_id in
   client.next_id <- id + 1;
+  let params =
+    if client.modern || method_name = "server/discover" then
+      with_envelope client params
+    else params
+  in
   let body =
     Json.to_string
       (Json.Object
@@ -1432,65 +1711,366 @@ let request client ~timeout_ms method_name params =
            ("params", params);
          ])
   in
-  match post client ~timeout_ms body with
-  | Error _ as error -> error
-  | Ok response ->
-      capture_session client response;
-      let messages = messages_of_response response in
-      let result = ref None in
-      List.iter
-        (fun message ->
-          match message with
-          | Json.Object fields -> (
-              match List.assoc_opt "id" fields with
-              | Some value when Json.as_int value = Some id -> (
-                  match List.assoc_opt "error" fields with
-                  | Some (Json.Object error) ->
-                      result :=
-                        Some
-                          (Error
-                             (Rpc
-                                (match string_field error "message" with
-                                 | Some text -> text
-                                 | None -> Json.to_string (Json.Object error))))
-                  | _ ->
-                      result :=
-                        Some
-                          (Ok
-                             (Option.value ~default:Json.Null
-                                (List.assoc_opt "result" fields))))
-              | _ ->
-                  if List.mem_assoc "method" fields then
-                    answer_server_request client ~timeout_ms message)
-          | _ -> ())
-        messages;
-      (match !result with
-       | Some result -> result
-       | None ->
-           Error
-             (Transport
-                (Printf.sprintf "MCP server %s returned no response to %s"
-                   client.name method_name)))
-
-let initialize ?(version = "unknown") ?(elicitation = false) ~timeout_ms client =
-  let capabilities =
-    Json.Object
-      ((if elicitation then
-          [
-            ( "elicitation",
-              Json.Object [ ("form", Json.Object []); ("url", Json.Object []) ] );
-          ]
-        else [])
-      @ [ ("roots", Json.Object []) ])
+  let deadline = Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.0) in
+  let timeout_error () =
+    Error
+      (Transport
+         (Printf.sprintf "MCP request %s timed out after %dms" method_name
+            timeout_ms))
   in
+  let rec attempt refreshed =
+    match spawn_curl client ~method_name:"POST" ~body with
+    | Error _ as error -> error
+    | Ok stream ->
+        let reader =
+          { stream; buffer = ""; headers = None; eof = false }
+        in
+        (match reader_head reader ~deadline with
+         | Error `Timeout ->
+             kill_stream stream;
+             timeout_error ()
+         | Error `Eof ->
+             kill_stream stream;
+             Error
+               (Transport
+                  (Printf.sprintf "MCP server %s returned no response to %s"
+                     client.name method_name))
+         | Ok (status, headers) ->
+             capture_session client { status; headers; body = "" };
+             if status = 401 && not refreshed then begin
+               kill_stream stream;
+               let challenge = challenge_of_headers headers in
+               match client.provider.on_unauthorized challenge with
+               | Error _ ->
+                   Error
+                     (classify_failure client { status; headers; body = "" })
+               | Ok () -> attempt true
+             end
+             else if status >= 400 then begin
+               (* Drain the error body for classification. *)
+               let collected = ref [] in
+               let rec collect () =
+                 match reader_event reader ~deadline with
+                 | Ok (Some data) ->
+                     collected := data :: !collected;
+                     collect ()
+                 | _ -> ()
+               in
+               collect ();
+               kill_stream stream;
+               Error
+                 (classify_failure client
+                    {
+                      status;
+                      headers;
+                      body = String.concat "\n" (List.rev !collected);
+                    })
+             end
+             else begin
+               let rec await () =
+                 match reader_event reader ~deadline with
+                 | Error `Timeout ->
+                     kill_stream stream;
+                     timeout_error ()
+                 | Ok None ->
+                     kill_stream stream;
+                     Error
+                       (Transport
+                          (Printf.sprintf
+                             "MCP server %s returned no response to %s"
+                             client.name method_name))
+                 | Ok (Some data) -> (
+                     match Json.parse data with
+                     | Ok (Json.Object fields as message) -> (
+                         match List.assoc_opt "id" fields with
+                         | Some value
+                           when Json.as_int value = Some id
+                                && not (List.mem_assoc "method" fields) ->
+                             kill_stream stream;
+                             (match rpc_error_of fields with
+                              | Some error -> Error error
+                              | None ->
+                                  Ok
+                                    (Option.value ~default:Json.Null
+                                       (List.assoc_opt "result" fields)))
+                         | _ ->
+                             if List.mem_assoc "method" fields then
+                               answer_server_request client ~timeout_ms
+                                 message;
+                             await ())
+                     | _ -> await ())
+               in
+               await ()
+             end)
+  in
+  attempt false
+
+(* A modern request that can come back asking for input: answer
+   inputRequests and retry with inputResponses + requestState,
+   as in Mcp.request_input. *)
+let request_input ?elicitation client ~timeout_ms method_name params =
+  let rec attempt params =
+    match request client ~timeout_ms method_name params with
+    | Error _ as error -> error
+    | Ok (Json.Object fields as result) -> (
+        match Mcp.string_field fields "resultType" with
+        | Some "input_required" ->
+            let requests =
+              match List.assoc_opt "inputRequests" fields with
+              | Some (Json.Object requests) -> requests
+              | _ -> []
+            in
+            let answer (key, request) =
+              match request with
+              | Json.Object request_fields -> (
+                  let request_params =
+                    Option.value ~default:(Json.Object [])
+                      (List.assoc_opt "params" request_fields)
+                  in
+                  match Mcp.string_field request_fields "method" with
+                  | Some "elicitation/create" -> (
+                      match
+                        match elicitation with
+                        | Some _ as handler -> handler
+                        | None -> client.elicitation
+                      with
+                      | Some handler ->
+                          Ok
+                            ( key,
+                              Mcp.handle_elicitation ~server:client.name
+                                handler request_params )
+                      | None ->
+                          Error (Rpc "Method not found: elicitation/create"))
+                  | Some "roots/list" ->
+                      if client.roots then
+                        Ok
+                          ( key,
+                            Json.Object
+                              [
+                                ( "roots",
+                                  Json.Array
+                                    [
+                                      Json.Object
+                                        [
+                                          ( "uri",
+                                            Json.String
+                                              (Mcp.file_uri client.directory)
+                                          );
+                                        ];
+                                    ] );
+                              ] )
+                      else Error (Rpc "Method not found: roots/list")
+                  | Some other -> Error (Rpc ("Method not found: " ^ other))
+                  | None -> Error (Rpc "Method not found"))
+              | _ -> Error (Rpc "Method not found")
+            in
+            let rec collect acc = function
+              | [] -> Ok (List.rev acc)
+              | request :: rest -> (
+                  match answer request with
+                  | Ok response -> collect (response :: acc) rest
+                  | Error _ as error -> error)
+            in
+            (match collect [] requests with
+             | Error _ as error -> error
+             | Ok responses ->
+                 let base =
+                   match params with Json.Object fields -> fields | _ -> []
+                 in
+                 let retry =
+                   Json.Object
+                     (List.filter
+                        (fun (key, _) ->
+                          key <> "inputResponses" && key <> "requestState")
+                        base
+                     @ [ ("inputResponses", Json.Object responses) ]
+                     @
+                     match List.assoc_opt "requestState" fields with
+                     | Some state -> [ ("requestState", state) ]
+                     | None -> [])
+                 in
+                 attempt retry)
+        | _ -> Ok result)
+    | Ok result -> Ok result
+  in
+  attempt params
+
+(* ---------- notification streams ---------- *)
+
+(* subscriptions/listen (modern) and the standalone GET stream
+   (legacy) run on their own threads; a listen the server ends
+   or drops reopens with backoff and relists, a refusal (JSON-RPC
+   error or HTTP refusal) is not retried. *)
+let rec listen_loop client generation =
+  if (not client.closed) && client.listen_generation = generation then begin
+    let id = client.next_id in
+    client.next_id <- id + 1;
+    let body =
+      Json.to_string
+        (Json.Object
+           [
+             ("jsonrpc", Json.String "2.0");
+             ("id", Json.Number (string_of_int id));
+             ("method", Json.String "subscriptions/listen");
+             ( "params",
+               with_envelope client
+                 (Json.Object
+                    [
+                      ( "notifications",
+                        Json.Object
+                          (List.map
+                             (fun kind -> (kind ^ "ListChanged", Json.Bool true))
+                             client.listen_kinds) );
+                    ]) );
+           ])
+    in
+    let outcome =
+      match spawn_curl client ~method_name:"POST" ~body with
+      | Error _ -> `Dropped
+      | Ok stream ->
+          client.stream_pids <- stream.pid :: client.stream_pids;
+          let reader = { stream; buffer = ""; headers = None; eof = false } in
+          let deadline = Unix.gettimeofday () +. 86_400.0 in
+          let rec read () =
+            match reader_event reader ~deadline with
+            | Ok (Some data) -> (
+                match Json.parse data with
+                | Ok (Json.Object fields as message) ->
+                    if
+                      Json.as_int
+                        (Option.value ~default:Json.Null
+                           (List.assoc_opt "id" fields))
+                      = Some id
+                      && not (List.mem_assoc "method" fields)
+                    then
+                      if List.mem_assoc "error" fields then `Refused
+                      else `Closed
+                    else begin
+                      if List.mem_assoc "method" fields then
+                        answer_server_request client ~timeout_ms:30_000
+                          message;
+                      read ()
+                    end
+                | _ -> read ())
+            | _ -> `Dropped
+          in
+          let outcome =
+            match reader_head reader ~deadline with
+            | Ok (status, _) when status >= 400 -> `Refused
+            | Ok _ -> read ()
+            | Error _ -> `Dropped
+          in
+          kill_stream stream;
+          client.stream_pids <-
+            List.filter (fun pid -> pid <> stream.pid) client.stream_pids;
+          outcome
+    in
+    match outcome with
+    | `Refused -> client.listen_kinds <- []
+    | `Closed | `Dropped ->
+        if (not client.closed) && client.listen_generation = generation then begin
+          let backoff = client.listen_backoff_ms in
+          client.listen_backoff_ms <- min 30_000 (backoff * 2);
+          Thread.delay
+            (float_of_int backoff *. (0.8 +. Random.float 0.4) /. 1000.0);
+          if (not client.closed) && client.listen_generation = generation then begin
+            List.iter
+              (fun kind ->
+                Option.iter (fun callback -> callback ())
+                  (changed_callback client kind))
+              client.listen_kinds;
+            listen_loop client generation
+          end
+        end
+  end
+
+let start_listen client =
+  let kinds =
+    match client.capabilities with
+    | Some (Json.Object capabilities) ->
+        List.filter
+          (fun kind ->
+            match List.assoc_opt kind capabilities with
+            | Some (Json.Object fields) ->
+                List.assoc_opt "listChanged" fields = Some (Json.Bool true)
+            | _ -> false)
+          [ "tools"; "prompts"; "resources" ]
+    | _ -> []
+  in
+  client.listen_kinds <- kinds;
+  client.listen_generation <- client.listen_generation + 1;
+  if kinds <> [] then
+    ignore (Thread.create (fun () -> listen_loop client client.listen_generation) ())
+
+(* Legacy standalone GET stream for server notifications and
+   requests. A 405/404 means the server offers none. *)
+let start_get_stream client =
+  if not client.get_stream_started then begin
+    client.get_stream_started <- true;
+    ignore
+      (Thread.create
+         (fun () ->
+           let rec loop backoff =
+             if not client.closed then begin
+               let outcome =
+                 match spawn_curl client ~method_name:"GET" ~body:"" with
+                 | Error _ -> `Dropped
+                 | Ok stream ->
+                     client.stream_pids <- stream.pid :: client.stream_pids;
+                     let reader =
+                       { stream; buffer = ""; headers = None; eof = false }
+                     in
+                     let deadline = Unix.gettimeofday () +. 86_400.0 in
+                     let rec read () =
+                       match reader_event reader ~deadline with
+                       | Ok (Some data) -> (
+                           match Json.parse data with
+                           | Ok message ->
+                               answer_server_request client
+                                 ~timeout_ms:30_000 message;
+                               read ()
+                           | Error _ -> read ())
+                       | _ -> `Dropped
+                     in
+                     let outcome =
+                       match reader_head reader ~deadline with
+                       | Ok (status, _) when status = 405 || status = 404 ->
+                           `Refused
+                       | Ok (status, _) when status >= 400 -> `Dropped
+                       | Ok _ -> read ()
+                       | Error _ -> `Dropped
+                     in
+                     kill_stream stream;
+                     client.stream_pids <-
+                       List.filter (fun pid -> pid <> stream.pid)
+                         client.stream_pids;
+                     outcome
+               in
+               match outcome with
+               | `Refused -> ()
+               | `Dropped ->
+                   if not client.closed then begin
+                     Thread.delay (float_of_int backoff /. 1000.0);
+                     loop (min 30_000 (backoff * 2))
+                   end
+             end
+           in
+           loop 1_000)
+         ())
+  end
+
+let initialize ~timeout_ms client =
   let params =
     Json.Object
       [
         ("protocolVersion", Json.String Mcp.legacy_protocol_version);
-        ("capabilities", capabilities);
+        ("capabilities", client.client_capabilities);
         ( "clientInfo",
           Json.Object
-            [ ("name", Json.String "opencode"); ("version", Json.String version) ] );
+            [
+              ("name", Json.String "opencode");
+              ("version", Json.String client.version);
+            ] );
       ]
   in
   match request client ~timeout_ms "initialize" params with
@@ -1503,48 +2083,159 @@ let initialize ?(version = "unknown") ?(elicitation = false) ~timeout_ms client 
               | Some _ as version -> version
               | None -> Some Mcp.legacy_protocol_version);
            client.server_info <- List.assoc_opt "serverInfo" fields;
-           client.capabilities <- List.assoc_opt "capabilities" fields
+           client.capabilities <- List.assoc_opt "capabilities" fields;
+           client.instructions <-
+             Mcp.trimmed (string_field fields "instructions")
        | _ -> ());
-      notify client ~timeout_ms "notifications/initialized" (Json.Object [])
+      (match notify client ~timeout_ms "notifications/initialized" (Json.Object []) with
+       | Ok () ->
+           start_get_stream client;
+           Ok ()
+       | Error _ as error -> error)
 
-let connect_remote ?version ?(provider = anonymous_provider) ?elicitation
-    ?on_prompts_changed ?on_resources_changed ~directory ~name
-    ~global_timeout (config : Mcp.remote) =
+let discover ~timeout_ms client =
+  match request client ~timeout_ms "server/discover" (Json.Object []) with
+  | Error _ as error -> error
+  | Ok (Json.Object fields) ->
+      let supported =
+        match List.assoc_opt "supportedVersions" fields with
+        | Some (Json.Array items) ->
+            List.filter_map
+              (function Json.String text -> Some text | _ -> None)
+              items
+        | _ -> []
+      in
+      if not (List.mem Mcp.modern_protocol_version supported) then
+        Error
+          (Rpc
+             (Printf.sprintf
+                "Unsupported protocol version: %s; the server supports %s. \
+                 Set \"protocol\" for this server to one of those or to \
+                 \"legacy\"."
+                Mcp.modern_protocol_version (String.concat ", " supported)))
+      else begin
+        client.modern <- true;
+        client.protocol_version <- Some Mcp.modern_protocol_version;
+        client.session_id <- None;
+        client.capabilities <- List.assoc_opt "capabilities" fields;
+        client.instructions <-
+          Mcp.trimmed (string_field fields "instructions");
+        client.server_info <-
+          (match List.assoc_opt "_meta" fields with
+           | Some (Json.Object meta) ->
+               List.assoc_opt "io.modelcontextprotocol/serverInfo" meta
+           | _ -> None);
+        Ok ()
+      end
+  | Ok _ ->
+      Error (Rpc ("Invalid server/discover result from MCP server " ^ client.name))
+
+let refusal_of_error = function
+  | Needs_auth _ -> None
+  | Http { status = 404 | 410; _ } -> Some Mcp.Refusal_missing
+  | Http { status; _ } when status >= 400 && status < 500 -> Some Mcp.Refusal_answered
+  | Rpc_code _ | Rpc _ -> Some Mcp.Refusal_answered
+  | _ -> None
+
+let connect_remote_ex ?(version = "unknown") ?(provider = anonymous_provider)
+    ?elicitation ?on_tools_changed ?on_prompts_changed ?on_resources_changed
+    ?(roots = true) ~directory ~name ~global_timeout (config : Mcp.remote) =
   if config.disabled = Some true then
-    Error (Transport "disabled")
+    Error { error = Transport "disabled"; refusal = None }
   else
     let client =
       {
         name;
         directory;
+        version;
+        roots;
         config;
         provider;
         session_id = None;
         next_id = 1;
+        progress_counter = 0;
         protocol_version = None;
+        modern = false;
+        instructions = None;
         server_info = None;
         capabilities = None;
+        client_capabilities =
+          Mcp.client_capabilities ~elicitation:(elicitation <> None) ~roots;
         closed = false;
         session_reported = false;
         elicitation;
+        on_tools_changed;
         on_prompts_changed;
         on_resources_changed;
+        stream_pids = [];
+        listen_kinds = [];
+        listen_backoff_ms = 1_000;
+        listen_generation = 0;
+        get_stream_started = false;
       }
     in
     let timeout = Mcp.resolve_timeout global_timeout config.timeout in
     let startup =
       Option.value ~default:Mcp.default_startup_timeout timeout.startup
     in
-    match
-      initialize ?version ~elicitation:(elicitation <> None)
-        ~timeout_ms:startup client
-    with
-    | Ok () -> Ok client
-    | Error _ as error -> error
+    let protocol = Option.value ~default:Mcp.Auto config.protocol in
+    let fail error = Error { error; refusal = refusal_of_error error } in
+    let legacy timeout_ms =
+      match initialize ~timeout_ms client with
+      | Ok () -> Ok client
+      | Error error -> fail error
+    in
+    let modern () =
+      start_listen client;
+      Ok client
+    in
+    match protocol with
+    | Mcp.Legacy -> legacy startup
+    | Mcp.V2026_07_28 -> (
+        match discover ~timeout_ms:startup client with
+        | Ok () -> modern ()
+        | Error error -> fail error)
+    | Mcp.Auto -> (
+        (* Probe first; an unanswered probe, a 5xx answer or a
+           method-not-found falls back to legacy initialize with
+           what is left of the startup timeout (client.ts). *)
+        let started = Unix.gettimeofday () in
+        let probe = min Mcp.probe_timeout_ms startup in
+        match discover ~timeout_ms:probe client with
+        | Ok () -> modern ()
+        | Error (Needs_auth _ as error) -> fail error
+        | Error error ->
+            let fallback =
+              match error with
+              | Rpc_code { code = -32601; _ } -> true
+              | Rpc message ->
+                  contains message "Unsupported protocol version"
+              | Http { status; _ } -> status >= 500
+              | Transport message -> contains message "timed out"
+              | _ -> false
+            in
+            if not fallback then fail error
+            else
+              let elapsed =
+                int_of_float ((Unix.gettimeofday () -. started) *. 1000.0)
+              in
+              let remaining = startup - elapsed in
+              if remaining <= 0 then fail error else legacy remaining)
+
+let connect_remote ?version ?provider ?elicitation ?on_tools_changed
+    ?on_prompts_changed ?on_resources_changed ?roots ~directory ~name
+    ~global_timeout config =
+  Result.map_error
+    (fun (failure : connect_error) -> failure.error)
+    (connect_remote_ex ?version ?provider ?elicitation ?on_tools_changed
+       ?on_prompts_changed ?on_resources_changed ?roots ~directory ~name
+       ~global_timeout config)
+
+let instructions client = client.instructions
 
 let server_title client =
   match client.server_info with
-  | Some (Json.Object fields) -> string_field fields "title"
+  | Some (Json.Object fields) -> Mcp.trimmed (string_field fields "title")
   | _ -> None
 
 let advertised client capability =
@@ -1580,23 +2271,26 @@ let tools_list ?(codemode = true) ~timeout_ms client =
     in
     page None []
 
-let tools_call ?session_id ~timeout_ms client ~name ~arguments =
+let tools_call ?elicitation ?session_id ~timeout_ms client ~name ~arguments =
+  client.progress_counter <- client.progress_counter + 1;
   let params =
     Json.Object
-      ([
-         ("name", Json.String name);
-         ("arguments", Option.value ~default:(Json.Object []) arguments);
-       ]
-      @
-      match session_id with
-      | Some session_id ->
-          [
-            ( "_meta",
-              Json.Object [ ("ai.opencode/sessionID", Json.String session_id) ] );
-          ]
-      | None -> [])
+      [
+        ("name", Json.String name);
+        ("arguments", Option.value ~default:(Json.Object []) arguments);
+        ( "_meta",
+          Json.Object
+            ((match session_id with
+              | Some session_id ->
+                  [ ("ai.opencode/sessionID", Json.String session_id) ]
+              | None -> [])
+            @ [
+                ( "progressToken",
+                  Json.Number (string_of_int client.progress_counter) );
+              ]) );
+      ]
   in
-  match request client ~timeout_ms "tools/call" params with
+  match request_input ?elicitation client ~timeout_ms "tools/call" params with
   | Error _ as error -> error
   | Ok (Json.Object fields) ->
       let blocks =
@@ -1633,6 +2327,12 @@ let tools_call ?session_id ~timeout_ms client ~name ~arguments =
 let close client =
   if not client.closed then begin
     client.closed <- true;
+    client.listen_generation <- client.listen_generation + 1;
+    client.listen_kinds <- [];
+    List.iter
+      (fun pid -> try Unix.kill pid Sys.sigkill with _ -> ())
+      client.stream_pids;
+    client.stream_pids <- [];
     match client.session_id with
     | Some _ when not client.session_reported ->
         ignore
@@ -1683,7 +2383,7 @@ let resource_templates_list ~timeout_ms client =
     ~method_name:"resources/templates/list" ~key:"resourceTemplates"
     ~decode:Mcp.decode_resource_template ~timeout_ms client
 
-let prompt_get ~timeout_ms client ~name ~args =
+let prompt_get ?elicitation ~timeout_ms client ~name ~args =
   let params =
     Json.Object
       [
@@ -1693,7 +2393,7 @@ let prompt_get ~timeout_ms client ~name ~args =
             (List.map (fun (key, value) -> (key, Json.String value)) args) );
       ]
   in
-  match request client ~timeout_ms "prompts/get" params with
+  match request_input ?elicitation client ~timeout_ms "prompts/get" params with
   | Error _ as error -> error
   | Ok (Json.Object fields as raw) ->
       Ok
@@ -1719,11 +2419,11 @@ let prompt_get ~timeout_ms client ~name ~args =
         }
   | Ok raw -> Ok { Mcp.description = None; messages = []; raw }
 
-let read_resource ~timeout_ms client ~uri =
+let read_resource ?elicitation ~timeout_ms client ~uri =
   if not (advertised client "resources") then Ok None
   else
     match
-      request client ~timeout_ms "resources/read"
+      request_input ?elicitation client ~timeout_ms "resources/read"
         (Json.Object [ ("uri", Json.String uri) ])
     with
     | Error _ as error -> error
