@@ -2036,6 +2036,17 @@ let compaction_auto_hook :
 let compaction_overflow_hook : (context -> string -> bool) option ref =
   ref None
 
+(* precompute before the step and again at idle (with the cache
+   window); resume takes a ready idle summary before the prompt
+   is promoted. *)
+let compaction_precompute_hook :
+    (context -> string -> (int64 * string option) option -> unit)
+    option ref =
+  ref None
+
+let compaction_resume_hook : (context -> string -> bool) option ref =
+  ref None
+
 (* ---------- host-hook tools wiring (question/subagent/websearch/
    skill/wait/cancel/request_secret) ----------
 
@@ -3576,6 +3587,11 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
   Option.iter
     (fun boundary -> boundary ctx session.Session.id)
     !compaction_boundary_hook;
+  (* resume(): a ready idle summary is taken before promoting
+     the next prompt; the history load below picks it up. *)
+  ignore
+    (Option.fold !compaction_resume_hook ~none:false
+       ~some:(fun resume -> resume ctx session.Session.id));
   (* runStep auto check: compact when due before the step; a
      failed auto compaction fails the step, a completed one is
      picked up by the history load below. *)
@@ -3585,6 +3601,11 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
   with
   | Error message -> Error message
   | Ok () ->
+  (* precompute: near the ceiling a background summary starts
+     before the step runs. *)
+  Option.iter
+    (fun precompute -> precompute ctx session.Session.id None)
+    !compaction_precompute_hook;
   let mode, wait = ensure_codemode ctx session ~agent_id ~model ~emit in
   let agent = agent_info ctx agent_id in
   (* Tool.snapshot definitions for this session: execute appended
@@ -3684,6 +3705,14 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
       Option.iter
         (fun boundary -> boundary ctx session.Session.id)
         !compaction_boundary_hook;
+      (* Idle precompute: the session is about to go idle, which
+         leaves the background summary time to finish; the cache
+         window arms the idle timer. *)
+      Option.iter
+        (fun precompute ->
+          precompute ctx session.Session.id
+            (Some (Message.now_ms (), None)))
+        !compaction_precompute_hook;
       (* Goal idle hook: judge the round; a synthetic continuation
          wakes the session for another turn, bounded by the goal
          round cap the judge loop itself enforces. *)
@@ -3775,7 +3804,7 @@ and build_compaction_executor ctx =
         }
     | None -> { Compaction.context = 0; input = 0; output = 0 }
   in
-  let summarize ~session_id ~messages =
+  let summarize ~on_delta ~session_id ~messages =
     let session = Session_store.get ctx.store session_id in
     let agent_id =
       Option.value
@@ -3848,7 +3877,8 @@ and build_compaction_executor ctx =
       Runner_routing.stream
         ~on_event:(function
           | Turn.Text_delta { text = delta; _ } ->
-              Buffer.add_string text delta
+              Buffer.add_string text delta;
+              Option.iter (fun on_delta -> on_delta delta) on_delta
           | Turn.Step_finish { usage = reported; _ }
           | Turn.Finish { usage = reported; _ } ->
               Option.iter (fun reported -> usage := Some reported) reported
@@ -3863,10 +3893,151 @@ and build_compaction_executor ctx =
           }
     | Error error -> Error (error.Session_runner.error, recorded ())
   in
+  (* Resolved model settings (model-resolver prepare): provider
+     settings overlaid with the model's compaction/cache/encoding
+     settings, then the variant's (a variant can't change the
+     prompt cache). *)
+  let settings_of (model : Message.model_ref) =
+    match
+      List.find_opt
+        (fun (snapshot : Models_catalog.snapshot) ->
+          snapshot.provider.id = model.providerID)
+        ctx.catalog
+    with
+    | None -> None
+    | Some snapshot -> (
+        match
+          List.find_opt
+            (fun (info : Models_catalog.model_info) -> info.id = model.id)
+            snapshot.models
+        with
+        | None -> snapshot.provider.settings
+        | Some info ->
+            let variant_settings =
+              Option.bind model.variant (fun variant_id ->
+                  List.find_opt
+                    (fun (variant : Models_catalog.variant) ->
+                      variant.id = variant_id)
+                    info.variants
+                  |> Option.map (fun (variant : Models_catalog.variant) ->
+                         Models_catalog.omit_settings [ "cache" ]
+                           variant.settings))
+            in
+            Runner_provider.merge_json_options
+              [ snapshot.provider.settings;
+                Models_catalog.model_settings info.settings;
+                Option.join variant_settings ])
+  in
+  let native_of model =
+    match Runner_provider.json_field "compaction" (settings_of model) with
+    | Some (Json.Object fields) ->
+        List.assoc_opt "type" fields = Some (Json.String "native")
+    | _ -> false
+  in
+  let cache_ttl_of model =
+    match Runner_provider.json_field "cache" (settings_of model) with
+    | Some (Json.Object fields) -> (
+        match List.assoc_opt "ttl" fields with
+        | Some (Json.String ttl) -> Some ttl
+        | _ -> None)
+    | _ -> None
+  in
+  (* compactNatively: the unchanged window through the session
+     model's route; retained user messages within keep precede a
+     trigger checkpoint (recentUserMessages). *)
+  let native_compact ~session_id ~messages ~keep ~budget:_ =
+    let session = Session_store.get ctx.store session_id in
+    let agent_id =
+      Option.value
+        (Option.bind session (fun session -> session.Session.agent))
+        ~default:Session.default_agent
+    in
+    let model =
+      match Option.bind session (fun session -> session.Session.model) with
+      | Some model -> model
+      | None -> (
+          match default_model_ref ctx with
+          | Some model -> model
+          | None -> { Message.id = ""; providerID = ""; variant = None })
+    in
+    let request : Session_runner.request =
+      { session_id;
+        agent = agent_info ctx agent_id;
+        model;
+        step = 1;
+        attempt = 1;
+        last_step = false;
+        system = system_parts_for ctx (agent_info ctx agent_id);
+        history = messages }
+    in
+    let users =
+      List.filter_map
+        (function
+          | Message.User { text; _ } when text <> "" -> Some text
+          | Message.Synthetic { text; _ } when text <> "" -> Some text
+          | _ -> None)
+        messages
+    in
+    let sizes = List.map Compaction.estimate_text users in
+    let retained =
+      users
+      |> List.filteri
+           (fun index _ -> index >= Compaction.oldest_to_drop sizes keep)
+      |> List.map (fun text ->
+             Message.Object
+               [ ("role", Message.String "user");
+                 ( "content",
+                   Message.Array
+                     [ Message.Object
+                         [ ("type", Message.String "text");
+                           ("text", Message.String text) ] ] ) ])
+    in
+    match
+      Runner_routing.compact_native (runner_config ?session ctx) request
+        ~retained
+    with
+    | Ok (native_messages, usage) ->
+        let recorded =
+          Option.map
+            (fun (usage : Turn.usage) ->
+              let costs =
+                match
+                  Models_catalog.find_model ctx.catalog model.providerID
+                    model.id
+                with
+                | Some info ->
+                    List.map
+                      (fun (cost : Models_catalog.cost) ->
+                        { Session_usage.tier_context_size =
+                            Option.map float_of_int cost.tier_size;
+                          input = cost.input;
+                          output = cost.output;
+                          cache_read = cost.cache_read;
+                          cache_write = cost.cache_write })
+                      info.cost
+                | None -> []
+              in
+              Session_usage.record
+                { Session_usage.non_cached_input_tokens =
+                    usage.nonCachedInputTokens;
+                  cache_read_input_tokens = usage.cacheReadInputTokens;
+                  cache_write_input_tokens = usage.cacheWriteInputTokens;
+                  output_tokens = usage.outputTokens;
+                  reasoning_tokens = usage.reasoningTokens;
+                  context_tokens = usage.contextTokens;
+                  cost_usd = usage.cost_usd;
+                  cost_source = usage.cost_source;
+                  native = [] }
+                costs)
+            usage
+        in
+        Ok { Compaction_exec.native_messages; usage = recorded }
+    | Error error -> Error (error.Session_runner.error, None)
+  in
   Compaction_exec.create ~deep:ctx.deep ~store:ctx.store
     ~ops:
       {
-        (Compaction_exec.default_ops ~summarize) with
+        (Compaction_exec.default_ops ~summarize:(summarize ~on_delta:None)) with
         publish =
           (fun event ->
             match !goal_event_producer with
@@ -3878,6 +4049,23 @@ and build_compaction_executor ctx =
         settings = Compaction.settings_of_config ctx.config;
         model_of;
         limit_of;
+        jobs = flag_of ctx "compaction_jobs";
+        summarize_stream =
+          Some
+            (fun ~session_id ~messages ~on_delta ->
+              summarize ~on_delta:(Some on_delta) ~session_id ~messages);
+        native_of;
+        native_compact;
+        cache_ttl_of;
+        idle_compaction = flag_of ctx "idle_compaction";
+        running_background =
+          (fun () ->
+            Codemode_exec.all_running_jobs ()
+            |> List.map (fun (job : Codemode_exec.job_info) ->
+                   Message.Object
+                     [ ("kind", Message.String "codemode");
+                       ("sessionID", Message.String job.session_id);
+                       ("jobID", Message.String job.id) ]));
       }
 
 let () =
@@ -3891,6 +4079,15 @@ let () =
         match Compaction_exec.auto (compaction_executor ctx) ~session_id with
         | Compaction_exec.Failed error -> Error error.message
         | _ -> Ok ());
+  compaction_precompute_hook :=
+    Some
+      (fun ctx session_id idle ->
+        Compaction_exec.precompute (compaction_executor ctx) ~session_id
+          ?idle ());
+  compaction_resume_hook :=
+    Some
+      (fun ctx session_id ->
+        Compaction_exec.resume (compaction_executor ctx) ~session_id);
   compaction_overflow_hook :=
     Some
       (fun ctx session_id ->
@@ -6105,7 +6302,7 @@ let stats_of_store store options range : Stats_debug.stats =
                               }
                         in
                         Hashtbl.replace tools name usage
-                    | Message.Text _ | Message.Reasoning _ -> ())
+                    | Message.Text _ | Message.Reasoning _ | Message.Compaction_part _ -> ())
                   m.content
             | _ -> ())
         (Session.history session))

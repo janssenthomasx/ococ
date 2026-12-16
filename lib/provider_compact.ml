@@ -610,3 +610,94 @@ let compact config api ?mechanism ?overlay request =
         (fun response -> `Endpoint response)
         (compact_endpoint config api ?overlay request)
   | _ -> Error (unsupported_error api mechanism)
+
+(* ---------- native window JSON (compaction.ts toResult) ---------- *)
+
+(* The replacement window persists as canonical ai Messages JSON
+   (native.messages), replayed by to-llm-message decode. *)
+let media_part_json (asset : Ai_core.Media.asset) filename =
+  let source =
+    match asset.source with
+    | Ai_core.Media.Bytes { data; media_type } ->
+        Message.Object
+          [ ("type", Message.String "bytes");
+            ("data", Message.String (Ai_core.Media.base64_encode data));
+            ("mediaType", Message.String media_type) ]
+    | Ai_core.Media.Base64 { data; media_type } ->
+        Message.Object
+          [ ("type", Message.String "base64");
+            ("data", Message.String data);
+            ("mediaType", Message.String media_type) ]
+    | Ai_core.Media.Url { url; media_type; expires_at } ->
+        Message.Object
+          (([ ("type", Message.String "url");
+              ("url", Message.String url) ]
+            @ (match media_type with
+               | Some media_type ->
+                   [ ("mediaType", Message.String media_type) ]
+               | None -> []))
+           @ (match expires_at with
+              | Some expires_at ->
+                  [ ("expiresAt", Message.Float expires_at) ]
+              | None -> []))
+    | Ai_core.Media.Ref { provider; id; media_type } ->
+        Message.Object
+          (([ ("type", Message.String "ref");
+              ("provider", Message.String provider);
+              ("id", Message.String id) ]
+            @ (match media_type with
+               | Some media_type ->
+                   [ ("mediaType", Message.String media_type) ]
+               | None -> [])))
+  in
+  Message.Object
+    (([ ("type", Message.String "media");
+        ("media", Message.Object [ ("source", source) ]) ]
+      @ (match filename with
+         | Some filename -> [ ("filename", Message.String filename) ]
+         | None -> [])))
+
+let content_part_json = function
+  | Ai_core.Content_part.Text text ->
+      Message.Object
+        [ ("type", Message.String "text"); ("text", Message.String text) ]
+  | Ai_core.Content_part.Media { asset; filename } ->
+      media_part_json asset filename
+
+let checkpoint_json (part : Ai_core.Compaction.part) =
+  Message.Object
+    [ ("role", Message.String "assistant");
+      ("content", Message.Array [ Ai_core.Compaction.part_to_json part ]) ]
+
+let replacement_window_json replacement =
+  List.map
+    (function
+      | Assistant_compaction part -> checkpoint_json part
+      | Assistant_reasoning { text; item_id; encrypted_content } ->
+          Message.Object
+            [ ("role", Message.String "assistant");
+              ( "content",
+                Message.Array
+                  [ Message.Object
+                      (([ ("type", Message.String "reasoning");
+                          ("text", Message.String text) ]
+                        @ (match item_id with
+                           | Some id -> [ ("id", Message.String id) ]
+                           | None -> []))
+                       @ (match encrypted_content with
+                          | Some encrypted ->
+                              [ ("encrypted", Message.String encrypted) ]
+                          | None -> [])) ] ) ]
+      | User_parts parts ->
+          Message.Object
+            [ ("role", Message.String "user");
+              ("content", Message.Array (List.map content_part_json parts)) ]
+      | Assistant_text text ->
+          Message.Object
+            [ ("role", Message.String "assistant");
+              ( "content",
+                Message.Array
+                  [ Message.Object
+                      [ ("type", Message.String "text");
+                        ("text", Message.String text) ] ] ) ])
+    replacement

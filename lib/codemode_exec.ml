@@ -4460,6 +4460,22 @@ let running_jobs session_id =
   List.sort (fun a b -> compare a.started_at b.started_at) running
 
 (* Claim a job's result inline; false when already claimed. *)
+(* Every running job, for compaction_jobs outstanding lists. *)
+let all_running_jobs () =
+  Mutex.lock jobs_mutex;
+  let running =
+    Hashtbl.fold
+      (fun _ (job : job) acc ->
+        if job.status = "running" then
+          { id = job.id; session_id = job.session_id;
+            started_at = job.started_at }
+          :: acc
+        else acc)
+      jobs []
+  in
+  Mutex.unlock jobs_mutex;
+  List.sort (fun a b -> compare a.started_at b.started_at) running
+
 let claim_job id =
   Mutex.lock jobs_mutex;
   let claimed =

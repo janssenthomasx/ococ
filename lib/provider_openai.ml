@@ -32,6 +32,15 @@ type message =
   (* Canonical assistant parts (text/media): Chat rejects media
      (unsupportedContent), Responses replays it as user input. *)
   | Assistant_content of part list
+  (* Canonical compaction part replayed from a native window:
+     encrypted checkpoints belong to Responses, summary text to
+     Anthropic; every other protocol rejects it. *)
+  | Assistant_compaction of {
+      provider : string;
+      id : string option;
+      encrypted : string option;
+      text : string option;
+    }
 
 type tool_choice = Auto | None_choice | Required | Function of string
 
@@ -337,6 +346,10 @@ let lower_message = function
                         | _ -> None)
                       parts)) );
           ]
+  | Assistant_compaction _ ->
+      failwith
+        "OpenAI Chat assistant messages only support text, reasoning, \
+         and tool-call content for now"
   | Tool_result { id; content } ->
       obj
         [
@@ -418,6 +431,7 @@ let lower_message_cached marker = function
       obj
         [ ("role", str "user"); ("content", lower_user_content marker parts) ]
   | Assistant_content _ as message -> lower_message message
+  | Assistant_compaction _ as message -> lower_message message
   | Tool_result { id; content } ->
       obj
         [
@@ -584,6 +598,8 @@ let abstract_message = function
             parts;
         marker = false;
       }
+  | Assistant_compaction _ ->
+      { Cache.role = "assistant"; content = [ abstract_part "compaction" ]; marker = false }
   | Tool_result _ | Tool_result_content _ ->
       { Cache.role = "tool"; content = [ abstract_part "tool-result" ]; marker = false }
 
@@ -658,6 +674,7 @@ let cache_markers request =
                 | System _ | User _ | Tool_result _
                 | Tool_result_content _ ->
                     Some 0
+                | Assistant_compaction _ -> None
                 | Assistant_content parts | User_content parts ->
                     let rec first_text index = function
                       | [] -> None

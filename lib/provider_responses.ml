@@ -207,7 +207,7 @@ let lower_content_part = function
   | Ai_core.Content_part.Media { asset; filename } ->
       lower_media_part asset filename
 
-let lower_message = function
+let lower_message ~provider = function
   | Provider_openai.System text ->
       [
         obj
@@ -284,6 +284,21 @@ let lower_message = function
           tool_calls
       in
       reasoning_items @ text_items @ call_items
+  | Provider_openai.Assistant_compaction
+      { provider = part_provider; id; encrypted; _ } ->
+      (* open-responses.ts: the encrypted checkpoint replays as a
+         compaction input item, only to its originating provider
+         and API. *)
+      (match encrypted with
+       | Some encrypted when part_provider = provider ->
+           [ obj
+               ((("type", str "compaction")
+                 :: opt_field "id" (Option.map str id) [])
+                @ [ ("encrypted_content", str encrypted) ]) ]
+       | _ ->
+           failwith
+             "Compaction state must be replayed to its originating \
+              provider and API")
   | Provider_openai.Assistant_content parts ->
       (* open-responses.ts: Responses has no assistant-authored image
          item; generated media replays as user input, text flushes
@@ -439,7 +454,7 @@ let body request =
   List.iter validate_hosted_tool request.hosted_tools;
   let input =
     lower_system request.system
-    @ List.concat_map lower_message request.messages
+    @ List.concat_map (lower_message ~provider:request.provider) request.messages
     @ request.hosted_items
   in
   let fields =

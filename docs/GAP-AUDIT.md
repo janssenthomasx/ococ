@@ -74,14 +74,22 @@ deliberately not covered), all 46 help entries identical.
   available-subagents context hook and wait/join variants.
 - Compaction: native provider compaction, background precompute
   with idle resume, compaction_jobs lists and Delta streaming
-  events are implemented in the executor; cli does not yet feed
-  native_of/native_compact/summarize_stream/cache ttl/idle and
-  jobs flags/running_background, nor call precompute/resume from
-  the runner; encrypted native items stay in native.messages
-  (provider lowering does not replay them yet); retry policy
-  inside deliver not done; fitOutput cap not fed to transport;
-  estimate is a recent-text approximation; prompt/move controls
-  still drain on their own paths.
+  events are implemented in the executor and wired from cli
+  (native_of/cache ttl from merged model settings, jobs/idle
+  flags, summarize_stream deltas, native_compact through the
+  session model's Responses route with retained user messages,
+  codemode running jobs as outstanding background, precompute
+  before the step and at idle, resume before promote); encrypted
+  native items decode from native.messages and replay in
+  Responses lowering (summary-text checkpoints in Anthropic),
+  other protocols reject them. Remaining: retained/native user
+  media parts do not round-trip through window decode, shell/
+  image/video background jobs are not fed to running_background,
+  idle cache ttl comes from model settings rather than the
+  finish usage, retry policy inside deliver not done; fitOutput
+  cap not fed to transport; estimate is a recent-text
+  approximation; prompt/move controls still drain on their own
+  paths.
 - Codemode: vm subprocess host with context-realm guest globals;
   program suspend/resume via journal replay (plain blocks,
   idempotent reruns with the same key, durable start/wait/cancel,

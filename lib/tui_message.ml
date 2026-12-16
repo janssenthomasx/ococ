@@ -1365,7 +1365,8 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
                    ?message_completed:time_completed
                    ~message_created:base.time_created ~width part
              | Message.Tool _ as part ->
-                 tool_part_lines ~color ~theme ~animations ~frame ~width part)
+                 tool_part_lines ~color ~theme ~animations ~frame ~width part
+             | Message.Compaction_part _ -> [])
       in
       parts
       @ assistant_footer_lines ~color ~theme ~agent_index ?model_name

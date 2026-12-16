@@ -556,7 +556,7 @@ let message_to_text = function
            | Message.Text { text; _ } -> [ "[Assistant]: " ^ text ]
            (* Reasoning summaries are left out: written as text they
               can read like an attempt to extract the model's thinking. *)
-           | Message.Reasoning _ -> []
+           | Message.Reasoning _ | Message.Compaction_part _ -> []
            | Message.Tool tool ->
                let input =
                  match tool.state with
@@ -1140,7 +1140,7 @@ let flatten_entry level entry =
           |> List.concat_map (function
                | Message.Text { text; _ } ->
                    if text = "" then [] else [ "[Assistant]: " ^ text ]
-               | Message.Reasoning _ -> []
+               | Message.Reasoning _ | Message.Compaction_part _ -> []
                | Message.Tool tool ->
                    let input =
                      match tool.state with
@@ -1415,10 +1415,10 @@ let window_history history =
       | Message _ -> []
     in
     (* A native window replays in place of the history it covers
-       (to-llm-message.ts): retained user messages decode back,
-       the encrypted compaction item has no Message.t shape and
-       stays in native.messages for the provider lowering; the
-       jobs lists follow as one user message. *)
+       (to-llm-message.ts decodeNativeWindow): canonical messages
+       decode back, the encrypted compaction part included, so
+       provider lowering can replay it to its originating
+       provider/API; the jobs lists follow as one user message. *)
     let native_messages =
       match checkpoint with
       | Compaction
@@ -1430,54 +1430,94 @@ let window_history history =
     | None ->
         Message.synthetic (checkpoint_text ~lists ~summary ~kept ()) :: after
     | Some messages ->
-        let text_of_content = function
-          | Message.Array parts ->
-              parts
-              |> List.filter_map (function
-                   | Message.Object fields -> (
-                       match
-                         ( List.assoc_opt "type" fields,
-                           List.assoc_opt "text" fields )
-                       with
-                       | Some (Message.String "text"), Some (Message.String text) ->
-                           Some text
-                       | _ -> None)
-                   | _ -> None)
-              |> String.concat ""
-          | Message.String text -> text
-          | _ -> ""
+        let model =
+          match checkpoint with
+          | Compaction { status = Completed { model = Some model; _ }; _ } ->
+              model
+          | _ -> { Message.id = ""; providerID = ""; variant = None }
+        in
+        let string_field name fields =
+          match List.assoc_opt name fields with
+          | Some (Message.String value) -> Some value
+          | _ -> None
+        in
+        let parts_of fields =
+          match List.assoc_opt "content" fields with
+          | Some (Message.Array parts) -> parts
+          | Some (Message.String text) ->
+              [ Message.Object
+                  [ ("type", Message.String "text");
+                    ("text", Message.String text) ] ]
+          | _ -> []
+        in
+        let assistant_part = function
+          | Message.Object fields -> (
+              match string_field "type" fields with
+              | Some "text" ->
+                  Option.map
+                    (fun text -> Message.Text { text; native = None })
+                    (string_field "text" fields)
+              | Some "reasoning" ->
+                  Some
+                    (Message.Reasoning
+                       { text =
+                           Option.value (string_field "text" fields)
+                             ~default:"";
+                         native =
+                           (match string_field "encrypted" fields with
+                            | Some encrypted ->
+                                Some
+                                  [ ("encrypted", Message.String encrypted) ]
+                            | None -> None);
+                         time_created = None;
+                         time_completed = None })
+              | Some "compaction" ->
+                  Option.map
+                    (fun provider ->
+                      Message.Compaction_part
+                        { provider;
+                          id = string_field "id" fields;
+                          encrypted = string_field "encrypted" fields;
+                          text = string_field "text" fields })
+                    (string_field "provider" fields)
+              | _ -> None)
+          | _ -> None
         in
         let decoded =
           messages
           |> List.filter_map (function
                | Message.Object fields -> (
-                   let text =
-                     text_of_content
-                       (Option.value (List.assoc_opt "content" fields)
-                          ~default:Message.Null)
-                   in
-                   match List.assoc_opt "role" fields with
-                   | Some (Message.String "user") when text <> "" ->
-                       Some (Message.user text)
-                   | Some (Message.String "assistant") when text <> "" ->
-                       Some
-                         (Message.assistant_text ~agent:"build"
-                            ~model:
-                              (match checkpoint with
-                               | Compaction
-                                   {
-                                     status =
-                                       Completed { model = Some model; _ };
-                                     _;
-                                   } ->
-                                   model
-                               | _ ->
-                                   {
-                                     Message.id = "";
-                                     providerID = "";
-                                     variant = None;
-                                   })
-                            text)
+                   match string_field "role" fields with
+                   | Some "user" ->
+                       let text =
+                         parts_of fields
+                         |> List.filter_map (function
+                              | Message.Object part
+                                when string_field "type" part = Some "text" ->
+                                  string_field "text" part
+                              | _ -> None)
+                         |> String.concat ""
+                       in
+                       if text = "" then None else Some (Message.user text)
+                   | Some "assistant" -> (
+                       match List.filter_map assistant_part (parts_of fields) with
+                       | [] -> None
+                       | content ->
+                           Some
+                             (Message.assistant ~agent:"build" ~model content))
+                   | Some "system" ->
+                       let text =
+                         parts_of fields
+                         |> List.filter_map (function
+                              | Message.Object part
+                                when string_field "type" part = Some "text" ->
+                                  string_field "text" part
+                              | _ -> None)
+                         |> String.concat ""
+                       in
+                       if text = "" then None
+                       else
+                         Some (Message.system text)
                    | _ -> None)
                | _ -> None)
         in

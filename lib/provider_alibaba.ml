@@ -233,6 +233,12 @@ type chat_message =
       tool_calls : Provider_openai.tool_call list;
     }
   | Chat_assistant_content of Ai_core.Content_part.t list
+  | Chat_assistant_compaction of {
+      provider : string;
+      id : string option;
+      encrypted : string option;
+      text : string option;
+    }
   | Chat_tool_result of { id : string; content : string }
   | Chat_tool_result_content of {
       id : string;
@@ -307,6 +313,9 @@ let lower_chat_message = function
       Provider_openai.lower_message (Assistant { text; reasoning; tool_calls })
   | Chat_assistant_content parts ->
       Provider_openai.lower_message (Assistant_content parts)
+  | Chat_assistant_compaction { provider; id; encrypted; text } ->
+      Provider_openai.lower_message
+        (Assistant_compaction { provider; id; encrypted; text })
   | Chat_tool_result { id; content } ->
       Provider_openai.lower_message (Tool_result { id; content })
   | Chat_tool_result_content { id; content } ->
@@ -324,6 +333,9 @@ let lower_chat_message_cached marker = function
         (Assistant { text; reasoning; tool_calls })
   | Chat_assistant_content parts ->
       Provider_openai.lower_message_cached marker (Assistant_content parts)
+  | Chat_assistant_compaction { provider; id; encrypted; text } ->
+      Provider_openai.lower_message_cached marker
+        (Assistant_compaction { provider; id; encrypted; text })
   | Chat_tool_result { id; content } ->
       Provider_openai.lower_message_cached marker (Tool_result { id; content })
   | Chat_tool_result_content { id; content } ->
@@ -371,6 +383,9 @@ let chat_body request =
     | Chat_assistant { text; reasoning; tool_calls } ->
         Provider_openai.Assistant { text; reasoning; tool_calls }
     | Chat_assistant_content parts -> Provider_openai.Assistant_content parts
+    | Chat_assistant_compaction { provider; id; encrypted; text } ->
+        Provider_openai.Assistant_compaction
+          { provider; id; encrypted; text }
     | Chat_tool_result { id; content } ->
         Provider_openai.Tool_result { id; content }
     | Chat_tool_result_content { id; content } ->
@@ -461,6 +476,10 @@ type messages_message =
       tool_calls : Provider_openai.tool_call list;
     }
   | Messages_assistant_content of Ai_core.Content_part.t list
+  | Messages_assistant_compaction of {
+      provider : string;
+      text : string option;
+    }
   | Messages_tool_result of { id : string; content : string; is_error : bool }
   | Messages_tool_result_content of {
       id : string;
@@ -507,6 +526,9 @@ let _lower_messages_message = function
       Provider_anthropic.lower_message (User_content parts)
   | Messages_assistant_content parts ->
       Provider_anthropic.lower_message (Assistant_content parts)
+  | Messages_assistant_compaction { provider; text } ->
+      Provider_anthropic.lower_message ~provider
+        (Assistant_compaction { provider; text })
   | Messages_tool_result_content { id; content; is_error } ->
       Provider_anthropic.lower_message
         (Tool_result_content { id; content; is_error })
@@ -568,6 +590,8 @@ let messages_body request =
     | Messages_user_content parts -> Provider_anthropic.User_content parts
     | Messages_assistant_content parts ->
         Provider_anthropic.Assistant_content parts
+    | Messages_assistant_compaction { provider; text } ->
+        Provider_anthropic.Assistant_compaction { provider; text }
     | Messages_tool_result_content { id; content; is_error } ->
         Provider_anthropic.Tool_result_content { id; content; is_error }
     | Messages_assistant { text; reasoning; tool_calls } ->

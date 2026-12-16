@@ -36,6 +36,10 @@ type message =
       is_error : bool;
     }
   | Assistant_content of part list
+  | Assistant_compaction of {
+      provider : string;
+      text : string option;
+    }
 
 type tool_choice = Auto | Any | None_choice | Tool of string
 
@@ -45,6 +49,7 @@ type thinking =
   | Disabled
 
 type request = {
+  provider : string;
   model : string;
   system : string list;
   messages : message list;
@@ -68,8 +73,9 @@ type request = {
   cache_manual : Ai_core.Cache_policy.manual;
 }
 
-let default_request ~model messages =
+let default_request ?(provider = "anthropic") ~model messages =
   {
+    provider;
     model;
     system = [];
     messages;
@@ -166,7 +172,7 @@ let with_marker marker block =
       Message.Object (fields @ [ ("cache_control", marker) ])
   | _ -> block
 
-let lower_message = function
+let lower_message ?(provider = "anthropic") = function
   | User text ->
       obj
         [
@@ -233,6 +239,22 @@ let lower_message = function
                      | _ -> None)
                    parts) );
           ]
+  | Assistant_compaction { provider = part_provider; text } ->
+      (* anthropic-messages.ts: a compaction block replays only
+         to its originating provider and API, with its text. *)
+      (match text with
+       | Some text when part_provider = provider ->
+           obj
+             [ ("role", str "assistant");
+               ( "content",
+                 Message.Array
+                   [ obj
+                       [ ("type", str "compaction");
+                         ("content", str text) ] ] ) ]
+       | _ ->
+           failwith
+             "Compaction state must be replayed to its originating \
+              provider and API")
   | Tool_result { id; content; is_error } ->
       let block =
         [
@@ -272,7 +294,7 @@ let lower_message = function
 (* Marker lookup by abstract part index: reasoning parts never
    carry cache_control in the lowering, text/tool-call/tool-result
    do (anthropic-messages.ts lowerMessages). *)
-let lower_message_cached marker_of = function
+let lower_message_cached ?provider marker_of = function
   | User text ->
       let block = text_block text in
       let block =
@@ -296,7 +318,8 @@ let lower_message_cached marker_of = function
                    with_marker (marker_of index) (lower_content_block part))
                  parts) );
         ]
-  | Assistant_content _ as message -> lower_message message
+  | Assistant_content _ as message -> lower_message ?provider message
+  | Assistant_compaction _ as message -> lower_message ?provider message
   | Assistant { text; thinking; signature; tool_calls } ->
       let blocks = ref [] in
       let part = ref 0 in
@@ -447,6 +470,10 @@ let abstract_message = function
             parts;
         marker = false;
       }
+  | Assistant_compaction _ ->
+      { Cache.role = "assistant";
+        content = [ abstract_part "compaction" ];
+        marker = false }
   | Tool_result _ | Tool_result_content _ ->
       {
         Cache.role = "tool";
@@ -539,7 +566,7 @@ let body request =
   let messages =
     List.mapi
       (fun index message ->
-        lower_message_cached
+        lower_message_cached ~provider:request.provider
           (fun part ->
             match List.nth_opt message_markers index with
             | Some markers -> Option.join (List.nth_opt markers part)

@@ -156,7 +156,8 @@ let entries_of_content content =
                     else "Thinking: " ^ text);
                }
        | Message.Tool { name; state; _ } ->
-           Some { Mini.kind = Mini.Tool; text = tool_entry_text name state })
+           Some { Mini.kind = Mini.Tool; text = tool_entry_text name state }
+       | Message.Compaction_part _ -> None)
 
 let live_entries state =
   match state.turn with

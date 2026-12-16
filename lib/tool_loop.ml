@@ -1619,7 +1619,7 @@ let calls_of_turn (turn : Turn.result) =
                 }
           | Message.Streaming _ | Message.Completed _ | Message.Error _ ->
               None)
-      | Message.Text _ | Message.Reasoning _ -> None)
+      | Message.Text _ | Message.Reasoning _ | Message.Compaction_part _ -> None)
     turn.content
 
 (* Streaming tool input that never became a call settles
@@ -1667,7 +1667,7 @@ let incomplete_settled turn =
                    }
                    "tool.input-incomplete" message)
           | _ -> None)
-      | Message.Text _ | Message.Reasoning _ -> None)
+      | Message.Text _ | Message.Reasoning _ | Message.Compaction_part _ -> None)
     turn.content
 
 let settle_turn context turn =

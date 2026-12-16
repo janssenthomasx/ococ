@@ -1831,6 +1831,25 @@ let assistant_parts content =
   let results = List.filter_map tool_result_of_content content in
   (text, (if reasoning = "" then None else Some reasoning), signature, calls, results)
 
+(* Canonical compaction parts in an assistant message (native
+   window replay). Responses/Anthropic lower them; other
+   protocols reject them as unsupported assistant content. *)
+let compaction_parts content =
+  List.filter_map
+    (function
+      | Message.Compaction_part { provider; id; encrypted; text } ->
+          Some (provider, id, encrypted, text)
+      | _ -> None)
+    content
+
+let reject_compaction ~route content =
+  if compaction_parts content <> [] then
+    failwith
+      (Printf.sprintf
+         "%s assistant messages only support text, reasoning, and \
+          tool-call content for now"
+         route)
+
 let user_text (message : Message.t) =
   match message with
   | Message.User { text; skills; _ } ->
@@ -1899,7 +1918,12 @@ let openai_messages ?paths ?(exclude_result_ids = [])
                     { text; reasoning; tool_calls = calls };
                 ]
             in
-            assistant
+            List.map
+              (fun (provider, id, encrypted, text) ->
+                Provider_openai.Assistant_compaction
+                  { provider; id; encrypted; text })
+              (compaction_parts content)
+            @ assistant
             @ List.map
                 (fun (id, content, _is_error, parts) ->
                   match parts with
@@ -1938,7 +1962,11 @@ let anthropic_messages ?paths (request : Session_runner.request) =
                   { text; thinking; signature; tool_calls = calls };
               ]
           in
-          assistant
+          List.map
+            (fun (provider, _id, _encrypted, text) ->
+              Provider_anthropic.Assistant_compaction { provider; text })
+            (compaction_parts content)
+          @ assistant
           @ List.map
               (fun (id, content, is_error, parts) ->
                 match parts with
@@ -2068,6 +2096,7 @@ let mistral_messages ?paths (request : Session_runner.request) =
           [ Provider_mistral.User [ Provider_mistral.Text text ] ]
       | Message.System { text; _ } -> [ Provider_mistral.System text ]
       | Message.Assistant { content; _ } ->
+          reject_compaction ~route:"Mistral Chat" content;
           let text, reasoning, _signature, calls, _results =
             assistant_parts content
           in
@@ -2127,6 +2156,7 @@ let cohere_messages ?paths (request : Session_runner.request) =
           [ Provider_cohere.User [ Provider_cohere.Text text ] ]
       | Message.System { text; _ } -> [ Provider_cohere.System_update text ]
       | Message.Assistant { content; _ } ->
+          reject_compaction ~route:"Cohere Chat" content;
           let text, reasoning, _signature, calls, _results =
             assistant_parts content
           in
@@ -2195,6 +2225,7 @@ let alibaba_chat_messages ?paths (request : Session_runner.request) =
             [ Provider_alibaba.Chat_user text ]
         | Message.System { text; _ } -> [ Provider_alibaba.Chat_system text ]
         | Message.Assistant { content; _ } ->
+            reject_compaction ~route:"OpenAI Chat" content;
             let text, reasoning, _signature, calls, results =
               assistant_parts content
             in
@@ -2255,7 +2286,12 @@ let alibaba_messages_messages ?paths (request : Session_runner.request) =
                   { text; reasoning; tool_calls = calls };
               ]
           in
-          assistant
+          List.map
+            (fun (provider, _id, _encrypted, text) ->
+              Provider_alibaba.Messages_assistant_compaction
+                { provider; text })
+            (compaction_parts content)
+          @ assistant
           @ List.map
               (fun (id, content, is_error, parts) ->
                 match parts with

@@ -255,6 +255,12 @@ let sanitize_message message =
                               ])
                             r.native;
                       }
+                | Message.Compaction_part c ->
+                    Message.Compaction_part
+                      { c with
+                        encrypted =
+                          Option.map (fun _ -> "redacted:" ^ id) c.encrypted;
+                        text = Option.map (redact "compaction" id) c.text }
                 | Message.Tool t ->
                     Message.Tool
                       {

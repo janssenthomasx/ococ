@@ -315,6 +315,15 @@ let assistant_content_to_json = function
         (("type", Message.String "reasoning")
          :: ("text", Message.String text)
          :: opt_field "native" (Option.map record_to_json native) time)
+  | Message.Compaction_part { provider; id; encrypted; text } ->
+      Message.Object
+        ((("type", Message.String "compaction")
+          :: ("provider", Message.String provider)
+          :: opt_field "id" (Option.map (fun v -> Message.String v) id) [])
+         @ (match (encrypted, text) with
+            | Some encrypted, _ -> [ ("encrypted", Message.String encrypted) ]
+            | None, Some text -> [ ("text", Message.String text) ]
+            | None, None -> [ ("text", Message.Null) ]))
   | Message.Tool
       { id; name; executed; native; state; time_created; time_ran; time_completed }
     ->
@@ -350,6 +359,24 @@ let assistant_content_of_json value =
       let* time_created = opt_time_field fields "created" in
       let* time_completed = opt_time_field fields "completed" in
       Ok (Message.Reasoning { text; native; time_created; time_completed })
+  | "compaction" ->
+      let* provider = Result.bind (required "provider" fields) as_string in
+      let id =
+        match field "id" fields with
+        | Some (Message.String id) -> Some id
+        | _ -> None
+      in
+      let encrypted =
+        match field "encrypted" fields with
+        | Some (Message.String encrypted) -> Some encrypted
+        | _ -> None
+      in
+      let text =
+        match field "text" fields with
+        | Some (Message.String text) -> Some text
+        | _ -> None
+      in
+      Ok (Message.Compaction_part { provider; id; encrypted; text })
   | "tool" ->
       let* id = Result.bind (required "id" fields) as_string in
       let* name = Result.bind (required "name" fields) as_string in

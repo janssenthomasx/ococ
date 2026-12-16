@@ -159,6 +159,17 @@ type assistant_content =
       time_created : int64 option;
       time_completed : int64 option;
     }
+  (* Canonical compaction part (ai schema/messages.ts): an
+     encrypted checkpoint (Responses) or a summary text
+     (Anthropic), replayed only to its originating provider/API.
+     It appears in native compaction windows, not in ordinary
+     session replies. *)
+  | Compaction_part of {
+      provider : string;
+      id : string option;
+      encrypted : string option;
+      text : string option;
+    }
   | Tool of {
       id : string;
       name : string;
@@ -173,6 +184,7 @@ type assistant_content =
 let assistant_content_type = function
   | Text _ -> "text"
   | Reasoning _ -> "reasoning"
+  | Compaction_part _ -> "compaction"
   | Tool _ -> "tool"
 
 type base = {
@@ -317,6 +329,6 @@ let text_of = function
       m.content
       |> List.filter_map (function
            | Text t -> Some t.text
-           | Reasoning _ | Tool _ -> None)
+           | Reasoning _ | Compaction_part _ | Tool _ -> None)
       |> String.concat ""
   | AgentSelected _ | ModelSelected _ | Idle _ | Compaction _ -> ""

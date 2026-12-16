@@ -862,6 +862,7 @@ let gemini_messages ?paths (request : Session_runner.request) =
       | Message.Synthetic { text; _ } -> [ Provider_gemini.User text ]
       | Message.System { text; _ } -> [ Provider_gemini.System text ]
       | Message.Assistant { content; _ } ->
+          RP.reject_compaction ~route:"Gemini" content;
           let text, reasoning, signature, calls, results =
             RP.assistant_parts content
           in
@@ -918,6 +919,7 @@ let bedrock_messages ?paths (request : Session_runner.request) =
       | Message.Synthetic { text; _ } -> [ Provider_bedrock.User text ]
       | Message.System _ -> []
       | Message.Assistant { content; _ } ->
+          RP.reject_compaction ~route:"Bedrock Converse" content;
           let text, reasoning, signature, calls, results =
             RP.assistant_parts content
           in
@@ -1806,3 +1808,135 @@ let stream ?on_event ?(include_raw = false) config request =
 let provider config request = stream config request
 
 let make_provider = provider
+
+(* Native provider compaction (compaction.ts compactNatively):
+   trigger when the route supports it (retained user messages
+   precede the checkpoint), else the endpoint replacement
+   window, else the original unsupported wording. The request
+   is the unchanged window through the same Responses lowering
+   as a turn; the body overlay rides along as prepared.options. *)
+let compact_native config (request : Session_runner.request) ~retained =
+  let legacy_unsupported =
+    match select_model config request with
+    | Ok (snapshot, model, _variant) -> (
+        match RP.package_of snapshot model with
+        | Some package
+          when route_of_package_model package model.model_id = None -> (
+            match RP.route_of_package package with
+            | Some route ->
+                Some
+                  (RP.make_provider_error
+                     ~type_:"provider.unsupported-operation"
+                     ~message:
+                       (Printf.sprintf
+                          "Native compaction is not supported for %s/%s"
+                          model.provider_id (RP.route_api_name route))
+                     ())
+            | None -> None)
+        | _ -> None)
+    | Error _ -> None
+  in
+  match legacy_unsupported with
+  | Some error -> Error error
+  | None -> (
+  match resolve config request with
+  | Error _ as error -> error
+  | Ok resolved -> (
+      let package = RP.normalize_package resolved.package in
+      let api =
+        if resolved.route <> Openai_responses then None
+        else if Provider_openai.contains_ci package "azure" then
+          Some Provider_compact.Azure_responses
+        else if Provider_openai.contains_ci package "xai" then
+          Some Provider_compact.Xai_responses
+        else Some Provider_compact.Openai_responses
+      in
+      match api with
+      | None ->
+          Error
+            (RP.make_provider_error
+               ~type_:"provider.unsupported-operation"
+               ~message:
+                 (Printf.sprintf
+                    "Native compaction is not supported for %s/%s"
+                    resolved.model.provider_id
+                    (route_to_string resolved.route))
+               ())
+      | Some api ->
+          let paths = config.RP.attachment_paths request.history in
+          let hosted_items = RP.hosted_items request in
+          let hosted_ids =
+            List.filter_map
+              (function
+                | Message.Object fields -> (
+                    match List.assoc_opt "id" fields with
+                    | Some (Message.String id) -> Some id
+                    | _ -> None)
+                | _ -> None)
+              hosted_items
+          in
+          let responses_request =
+            {
+              (Provider_responses.default_request
+                 ~provider:resolved.model.provider_id
+                 ~model:resolved.model.model_id
+                 (RP.openai_messages ?paths
+                    ~exclude_result_ids:hosted_ids request))
+              with
+              Provider_responses.tools =
+                (if resolved.model.capabilities.tools then config.RP.tools
+                 else []);
+              prompt_cache_key =
+                Some (RP.prompt_cache_key request.session_id);
+              hosted_tools =
+                hosted_declarations resolved.settings resolved.body_overlay;
+              hosted_items;
+              options =
+                {
+                  Provider_responses.default_options with
+                  store = Some false;
+                  include_ = Some [ "reasoning.encrypted_content" ];
+                  reasoning_effort =
+                    effort_of resolved resolved.settings
+                      resolved.body_overlay;
+                };
+            }
+          in
+          let compact_config =
+            {
+              (Provider_compact.default_config
+                 ~base_url:resolved.base_url)
+              with
+              headers = resolved.headers;
+              auth = resolved.auth;
+              timeouts = resolved.timeouts;
+              curl_path = config.RP.curl_path;
+              encoding =
+                RP.encoding_of config resolved.settings
+                  ~provider_id:resolved.model.provider_id
+                  ~base_url:resolved.base_url;
+            }
+          in
+          let overlay =
+            Option.map RP.message_json_of_json resolved.body_overlay
+          in
+          let mechanism =
+            if Provider_compact.can_compact ~mechanism:"trigger" api then
+              Some "trigger"
+            else None
+          in
+          match
+            Provider_compact.compact compact_config api ?mechanism
+              ?overlay responses_request
+          with
+          | Error error -> Error (error_of_provider error)
+          | Ok (`Trigger response) ->
+              Ok
+                ( retained
+                  @ [ Provider_compact.checkpoint_json response.checkpoint ],
+                  response.usage )
+          | Ok (`Endpoint response) ->
+              Ok
+                ( Provider_compact.replacement_window_json
+                    response.replacement,
+                  response.usage )) )
