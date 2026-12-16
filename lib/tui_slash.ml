@@ -131,6 +131,15 @@ type server_command = {
   server_description : string option;
 }
 
+(* plugin/goal.ts ctx.command.transform: /goal is a server command,
+   always registered, queueable like other server commands. *)
+let goal_server_command =
+  {
+    server_name = "goal";
+    server_description =
+      Some "keep working until an objective is met [pause|resume|clear]";
+  }
+
 let completion_options ?(server = []) ?(in_session = true)
     ?(highlights = false) ?(update = false) ?(restart = false) () :
     Tui_input.completion_option list =
@@ -152,6 +161,10 @@ let completion_options ?(server = []) ?(in_session = true)
              ?description:
                (Some (Option.value c.description ~default:c.title))
              c.name)
+  in
+  let server =
+    if List.exists (fun s -> s.server_name = "goal") server then server
+    else goal_server_command :: server
   in
   let server_options =
     List.map
