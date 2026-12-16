@@ -1588,7 +1588,11 @@ let validate_serve_options options =
   else
     match options.port with
     | Some port when port < 0 || port > 65_535 ->
-        Error "port must be between 0 and 65535"
+        Error
+          (Printf.sprintf
+             "Invalid value for flag --port: \"%d\". Expected: Schema \
+              validation failed: Expected a value between 0 and 65535"
+             port)
     | _ ->
         if List.exists (fun origin -> origin = "") options.cors then
           Error "cors origin must not be empty"

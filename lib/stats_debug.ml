@@ -204,13 +204,28 @@ let validate_stats_options o =
   let project = match o.project with Some "" -> None | p -> p in
   let o = { o with project } in
   match o.days with
-  | Some d when d < 0 -> Error "Invalid value for --days: expected an integer >= 0"
+  | Some d when d < 0 ->
+      Error
+        (Printf.sprintf
+           "Invalid value for flag --days: \"%d\". Expected: Schema \
+            validation failed: Expected a value greater than or equal to 0"
+           d)
   | _ -> (
       match o.year with
       | Some y when y < 1970 || y > 9999 ->
-          Error "Invalid value for --year: expected an integer between 1970 and 9999"
+          Error
+            (Printf.sprintf
+               "Invalid value for flag --year: \"%d\". Expected: Schema \
+                validation failed: Expected a value between 1970 and 9999"
+               y)
       | _ ->
-          if o.limit < 1 then Error "Invalid value for --limit: expected an integer >= 1"
+          if o.limit < 1 then
+            Error
+              (Printf.sprintf
+                 "Invalid value for flag --limit: \"%d\". Expected: Schema \
+                  validation failed: Expected a value greater than or equal \
+                  to 1"
+                 o.limit)
           else
             let chosen =
               (if o.days <> None then 1 else 0)
