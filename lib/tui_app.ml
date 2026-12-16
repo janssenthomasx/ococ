@@ -1661,9 +1661,47 @@ let render_lines ?color ~width ~height state =
         ~color_enabled:(tui state).Tui.color_enabled ~width
         state.toast_queue lines)
 
+(* Cell-exact notty image: Pair/Update/Image-preview panels and the
+   toast overlay render through Tui_pixel (dialog columns, button
+   row, toast box, halfblock image) over the line-rendered base;
+   everything else is the line model as before. *)
 let image_of_state state =
-  Tui_notty.image_of_lines
-    (render_lines ~width:(width state) ~height:(height state) state)
+  let width = width state and height = height state in
+  let theme = (tui state).Tui.theme in
+  let base_lines st =
+    Tui_notty.image_of_lines (render_lines ~width ~height st)
+  in
+  match state.panel with
+  | Some (Pair, _) ->
+      let base =
+        base_lines
+          { state with panel = None; toast_queue = Tui_screens.toast_empty }
+      in
+      Tui_pixel.pair_image ~base ~theme ~width ~height
+        ~scroll:state.screen_scroll state.screens.pair_load
+  | Some (Update, _) ->
+      let base =
+        base_lines
+          { state with panel = None; toast_queue = Tui_screens.toast_empty }
+      in
+      Tui_pixel.update_image ~base ~theme ~width ~height
+        ~active:state.update_active state.screens.update_state
+  | Some (Image_preview, _) ->
+      let base =
+        base_lines
+          { state with panel = None; toast_queue = Tui_screens.toast_empty }
+      in
+      Tui_pixel.image_preview_image ~base ~theme ~width ~height
+        ~failed:state.image_failed ~index:state.image_index
+        state.screens.images
+  | _ ->
+      let base =
+        base_lines { state with toast_queue = Tui_screens.toast_empty }
+      in
+      if dialog_open state then base
+      else
+        Tui_pixel.overlay_toast_image ~theme ~width ~height
+          state.toast_queue base
 
 (* Cursor cell (0-based): prompt textarea position inside the
    content column. Hidden under a dialog or permission footer. *)
