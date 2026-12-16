@@ -9,7 +9,7 @@
    prompt/cancel, session/update notifications and the error mapping
    of error.ts. The prompt turn itself is injected by the caller
    (transport seam), mirroring how the original injects the server
-   client; cli wiring is a later segment. *)
+   client; cli.ml wires it to the runner transport. *)
 
 let protocol_version = 1
 let auth_method_id = "opencode-login"

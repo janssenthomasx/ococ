@@ -1065,7 +1065,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                 base_outcome
                               end)))))
 
-(* Convenience for cli wiring later: parse then execute; parse
+(* Convenience for cli wiring: parse then execute; parse
    failures are reported like run errors (help display stays in
    cli.ml, which owns the help text). *)
 let run_args ~store ~transport ~sink ?piped ?directory ?now args =

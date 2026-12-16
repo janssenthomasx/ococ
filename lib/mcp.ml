@@ -25,7 +25,7 @@
    mirror core/src/mcp/client.ts + index.ts: unadvertised catalogs
    list empty without a request, readResource resolves to None when
    resources are unadvertised, prompt arguments default to {}.
-   The 2026-07-28 protocol revision and pooling are later sections. *)
+   The 2026-07-28 protocol revision and pooling are not implemented. *)
 
 (* ---------- config ---------- *)
 

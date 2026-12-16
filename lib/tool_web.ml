@@ -778,20 +778,57 @@ module Webfetch = struct
         Some (String.sub rest 0 stop)
 
   let validate_url url =
-    if String.contains url ' ' || String.contains url '\t'
-       || String.contains url '\n' || String.contains url '\r'
-    then Error "Invalid URL"
-    else
-      match scheme_of url with
-      | Some ("http" | "https") -> (
-          match authority_of url with
-          | Some authority when authority <> "" ->
-              if String.contains authority '@' then
-                Error "URL must not include credentials"
-              else Ok ()
-          | _ -> Error "Invalid URL")
-      | Some _ -> Error "URL must use http:// or https://"
-      | None -> Error "Invalid URL"
+    (* WHATWG URL parsing (new URL): tabs/newlines are removed,
+       spaces percent-encode, the scheme is case-insensitive, and
+       only a non-empty username/password counts as credentials. *)
+    let url =
+      let buffer = Buffer.create (String.length url) in
+      String.iter
+        (fun c ->
+          if c <> '\t' && c <> '\n' && c <> '\r' then
+            Buffer.add_char buffer c)
+        url;
+      trim (Buffer.contents buffer)
+    in
+    match scheme_of url with
+    | Some ("http" | "https") -> (
+        match authority_of url with
+        | Some authority when authority <> "" ->
+            let userinfo =
+              match String.rindex_opt authority '@' with
+              | Some i -> String.sub authority 0 i
+              | None -> ""
+            in
+            let host =
+              match String.rindex_opt authority '@' with
+              | Some i ->
+                  String.sub authority (i + 1)
+                    (String.length authority - i - 1)
+              | None -> authority
+            in
+            if host = "" then Error "Invalid URL"
+            else if userinfo <> "" then
+              Error "URL must not include credentials"
+            else Ok ()
+        | _ -> Error "Invalid URL")
+    | Some _ -> Error "URL must use http:// or https://"
+    | None ->
+        (* A scheme without // (mailto:, data:) still parses as a URL
+           in the original and fails the protocol check. *)
+        let has_scheme =
+          match String.index_opt url ':' with
+          | Some colon when colon > 0 ->
+              String.for_all
+                (fun c ->
+                  (c >= 'a' && c <= 'z')
+                  || (c >= 'A' && c <= 'Z')
+                  || (c >= '0' && c <= '9')
+                  || List.mem c [ '+'; '-'; '.' ])
+                (String.sub url 0 colon)
+          | _ -> false
+        in
+        if has_scheme then Error "URL must use http:// or https://"
+        else Error "Invalid URL"
 
   let permission_request (input : input) =
     let url = strip_fragment input.url in
@@ -818,55 +855,228 @@ module Webfetch = struct
         [ ("url", next); ("format", format_to_string input.format) ];
     }
 
-  (* Resolve a Location header against the current URL (RFC 3986 subset:
-     absolute, scheme-relative, absolute-path, query-only, relative). *)
+  (* Resolve a Location header against the current URL with WHATWG
+     URL semantics (the original's [new URL(location, url)] with the
+     hash cleared): tab/newline removal, backslashes as slashes for
+     special schemes, dot-segment removal (including %2e forms),
+     scheme/host lowercasing, default-port removal, empty-path slash,
+     and percent-encoding of spaces, controls, and non-ASCII bytes in
+     path and query. *)
   let resolve_redirect ~current location =
-    let location = strip_fragment (trim location) in
-    if contains_sub location "://" then location
-    else
-      let scheme = Option.value (scheme_of current) ~default:"https" in
-      let authority = Option.value (authority_of current) ~default:"" in
-      let origin = scheme ^ "://" ^ authority in
-      if starts_with location "//" then scheme ^ ":" ^ location
-      else if starts_with location "/" then origin ^ location
-      else if starts_with location "?" then
-        let base =
-          match String.index_opt current '?' with
-          | Some i -> String.sub current 0 i
-          | None -> current
+    let clean text =
+      let buffer = Buffer.create (String.length text) in
+      String.iter
+        (fun c ->
+          if c <> '\t' && c <> '\n' && c <> '\r' then
+            Buffer.add_char buffer c)
+        text;
+      trim (Buffer.contents buffer)
+    in
+    let encode text =
+      let buffer = Buffer.create (String.length text) in
+      String.iter
+        (fun c ->
+          let code = Char.code c in
+          if
+            code <= 0x20 || code > 0x7e
+            || List.mem c [ '"'; '<'; '>'; '`'; '^'; '{'; '}'; '|' ]
+          then Printf.bprintf buffer "%%%02X" code
+          else Buffer.add_char buffer c)
+        text;
+      Buffer.contents buffer
+    in
+    let remove_dot_segments path =
+      let is_dot segment =
+        let lower = String.lowercase_ascii segment in
+        lower = "." || lower = "%2e"
+      in
+      let is_dotdot segment =
+        let lower = String.lowercase_ascii segment in
+        lower = ".." || lower = ".%2e" || lower = "%2e." || lower = "%2e%2e"
+      in
+      let trailing =
+        ends_with path "/" || ends_with path "/." || ends_with path "/.."
+        || is_dot (Filename.basename path)
+        || is_dotdot (Filename.basename path)
+      in
+      let parts = String.split_on_char '/' path in
+      let rec normalize acc = function
+        | [] -> List.rev acc
+        | "" :: rest -> normalize acc rest
+        | segment :: rest when is_dot segment -> normalize acc rest
+        | segment :: rest when is_dotdot segment -> (
+            match acc with
+            | _ :: tail -> normalize tail rest
+            | [] -> normalize [] rest)
+        | segment :: rest -> normalize (segment :: acc) rest
+      in
+      let segments = normalize [] parts in
+      "/"
+      ^ String.concat "/" segments
+      ^ if trailing && segments <> [] then "/" else ""
+    in
+    let parse_absolute url =
+      (* scheme://authority/path?query, fragment already stripped *)
+      match split_once url "://" with
+      | None -> None
+      | Some (scheme, rest) ->
+          let authority, tail =
+            let stop =
+              List.fold_left
+                (fun acc sep ->
+                  match String.index_opt rest sep with
+                  | Some i -> min acc i
+                  | None -> acc)
+                (String.length rest) [ '/'; '?'; '\\' ]
+            in
+            ( String.sub rest 0 stop,
+              String.sub rest stop (String.length rest - stop) )
+          in
+          let path, query =
+            match String.index_opt tail '?' with
+            | Some i ->
+                ( String.sub tail 0 i,
+                  Some
+                    (String.sub tail (i + 1) (String.length tail - i - 1)) )
+            | None -> (tail, None)
+          in
+          Some (String.lowercase_ascii scheme, authority, path, query)
+    in
+    let normalize_authority scheme authority =
+      let userinfo, hostport =
+        match String.rindex_opt authority '@' with
+        | Some i ->
+            ( Some (String.sub authority 0 (i + 1)),
+              String.sub authority (i + 1)
+                (String.length authority - i - 1) )
+        | None -> (None, authority)
+      in
+      let hostport =
+        if starts_with hostport "[" then
+          match String.index_opt hostport ']' with
+          | Some i ->
+              String.lowercase_ascii (String.sub hostport 0 (i + 1))
+              ^ String.sub hostport (i + 1)
+                  (String.length hostport - i - 1)
+          | None -> String.lowercase_ascii hostport
+        else
+          match String.rindex_opt hostport ':' with
+          | Some i ->
+              String.lowercase_ascii (String.sub hostport 0 i)
+              ^ String.sub hostport i (String.length hostport - i)
+          | None -> String.lowercase_ascii hostport
+      in
+      let hostport =
+        let default_port =
+          match scheme with "http" -> Some ":80" | "https" -> Some ":443" | _ -> None
         in
-        base ^ location
-      else
-        let path =
-          match split_once current "://" with
-          | Some (_, rest) -> (
-              match String.index_opt rest '/' with
-              | Some i -> String.sub rest i (String.length rest - i)
-              | None -> "/")
-          | None -> "/"
+        match default_port with
+        | Some suffix when ends_with hostport suffix ->
+            String.sub hostport 0
+              (String.length hostport - String.length suffix)
+        | _ -> hostport
+      in
+      Option.value userinfo ~default:"" ^ hostport
+    in
+    let render scheme authority path query =
+      let path =
+        let path = String.map (fun c -> if c = '\\' then '/' else c) path in
+        if path = "" then "/" else remove_dot_segments path
+      in
+      scheme ^ "://" ^ normalize_authority scheme authority ^ encode path
+      ^
+      match query with
+      | Some query -> "?" ^ encode query
+      | None -> ""
+    in
+    let location = strip_fragment (clean location) in
+    let base = parse_absolute (strip_fragment (clean current)) in
+    let scheme_of_location =
+      (* A scheme is ALPHA *( ALPHA / DIGIT / + / - / . ) followed by
+         ':'; a colon later in a relative path does not count. *)
+      let length = String.length location in
+      let rec scan index =
+        if index >= length then None
+        else
+          let c = location.[index] in
+          if c = ':' && index > 0 then
+            Some (String.lowercase_ascii (String.sub location 0 index))
+          else if
+            (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (index > 0
+               && ((c >= '0' && c <= '9') || List.mem c [ '+'; '-'; '.' ]))
+          then scan (index + 1)
+          else None
+      in
+      scan 0
+    in
+    match (scheme_of_location, base) with
+    | Some scheme, _ when scheme = "http" || scheme = "https" -> (
+        (* Absolute special-scheme URL; slashes after the colon are
+           lenient in WHATWG parsing (https:example.com, https:/x). *)
+        let rest =
+          String.sub location (String.length scheme + 1)
+            (String.length location - String.length scheme - 1)
         in
-        let path =
-          match String.index_opt path '?' with
-          | Some i -> String.sub path 0 i
-          | None -> path
+        let rest =
+          let rec strip_slashes text =
+            if starts_with text "/" || starts_with text "\\" then
+              strip_slashes (String.sub text 1 (String.length text - 1))
+            else text
+          in
+          strip_slashes rest
         in
-        let directory =
-          match String.rindex_opt path '/' with
-          | Some i -> String.sub path 0 (i + 1)
-          | None -> "/"
+        match parse_absolute (scheme ^ "://" ^ rest) with
+        | Some (scheme, authority, path, query) ->
+            render scheme authority path query
+        | None -> location)
+    | Some _, _ ->
+        (* Non-special scheme: returned as written; validate_url
+           rejects it with the original wording. *)
+        location
+    | None, Some (scheme, authority, base_path, base_query) ->
+        let location =
+          String.map (fun c -> if c = '\\' then '/' else c) location
         in
-        (* Collapse "." and ".." segments lexically. *)
-        let parts = String.split_on_char '/' (directory ^ location) in
-        let rec normalize acc = function
-          | [] -> List.rev acc
-          | ("" | ".") :: rest -> normalize acc rest
-          | ".." :: rest -> (
-              match acc with
-              | _ :: tail -> normalize tail rest
-              | [] -> normalize [] rest)
-          | part :: rest -> normalize (part :: acc) rest
-        in
-        origin ^ "/" ^ String.concat "/" (normalize [] parts)
+        if starts_with location "//" then
+          match parse_absolute (scheme ^ ":" ^ location) with
+          | Some (scheme, authority, path, query) ->
+              render scheme authority path query
+          | None -> location
+        else if location = "" then
+          render scheme authority base_path base_query
+        else if starts_with location "?" then
+          render scheme authority base_path
+            (Some (String.sub location 1 (String.length location - 1)))
+        else if starts_with location "/" then
+          let path, query =
+            match String.index_opt location '?' with
+            | Some i ->
+                ( String.sub location 0 i,
+                  Some
+                    (String.sub location (i + 1)
+                       (String.length location - i - 1)) )
+            | None -> (location, None)
+          in
+          render scheme authority path query
+        else
+          let path, query =
+            match String.index_opt location '?' with
+            | Some i ->
+                ( String.sub location 0 i,
+                  Some
+                    (String.sub location (i + 1)
+                       (String.length location - i - 1)) )
+            | None -> (location, None)
+          in
+          let directory =
+            match String.rindex_opt base_path '/' with
+            | Some i -> String.sub base_path 0 (i + 1)
+            | None -> "/"
+          in
+          render scheme authority (directory ^ path) query
+    | None, None -> location
 
   (* ---------- HTML conversion ---------- *)
 

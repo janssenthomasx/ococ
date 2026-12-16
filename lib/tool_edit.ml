@@ -1129,7 +1129,7 @@ module Patch = struct
   type input = { patch_text : string }
 
   (* Structured output is intentionally empty in the original; model
-     content lists A/D/M per file. Full patch application is a later
-     section, see docs/TOOL-EDIT.md. *)
+     content lists A/D/M per file; application lives in
+     tool_patch.ml. *)
   type output = unit
 end

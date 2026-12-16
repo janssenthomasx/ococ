@@ -149,7 +149,7 @@ let substitute ?(getenv = Sys.getenv_opt) ~home ~dir text =
       | Error _ ->
           substitute_files ~home ~dir (replace_env getenv true text)
 
-(* --- legacy normalization subset (config/normalize.ts) --- *)
+(* --- legacy normalization (config/normalize.ts) --- *)
 
 let normalize_action = function
   | "write" | "patch" | "apply_patch" -> "edit"
@@ -197,6 +197,99 @@ let normalize_legacy value =
             diagnose Unsupported [ key ] "omitted unsupported legacy setting";
           remove key)
         [ "logLevel"; "server"; "subagent_depth"; "layout" ];
+      (* Unsupported legacy leaves diagnose (normalize.ts
+         diagnoseProviderUnsupported / diagnoseAgentUnsupported /
+         diagnoseSelectionMap); values still migrate. *)
+      let diagnose_selection path entry =
+        let model_valid =
+          match List.assoc_opt "model" entry with
+          | Some (Json.String text) -> (
+              match Model_ref.parse text with Ok _ -> true | Error _ -> false)
+          | _ -> false
+        in
+        (match List.assoc_opt "model" entry with
+         | Some (Json.String _) when not model_valid ->
+             diagnose Unsupported (path @ [ "model" ])
+               "omitted unsupported legacy model reference"
+         | _ -> ());
+        match List.assoc_opt "variant" entry with
+        | Some (Json.String variant)
+          when (not model_valid) || variant = ""
+               || String.contains variant '#' ->
+            diagnose Unsupported (path @ [ "variant" ])
+              "omitted unsupported legacy model variant"
+        | _ -> ()
+      in
+      List.iter
+        (fun map_name ->
+          match get map_name with
+          | Some (Json.Object entries) ->
+              List.iter
+                (fun (name, entry) ->
+                  match entry with
+                  | Json.Object fields ->
+                      if map_name <> "command"
+                         && List.mem_assoc "name" fields
+                      then
+                        diagnose Unsupported [ map_name; name; "name" ]
+                          "omitted unsupported legacy setting";
+                      diagnose_selection [ map_name; name ] fields
+                  | _ -> ())
+                entries
+          | _ -> ())
+        [ "agent"; "mode"; "command" ];
+      (match get "provider" with
+       | Some (Json.Object entries) ->
+           List.iter
+             (fun (name, entry) ->
+               match entry with
+               | Json.Object fields ->
+                   List.iter
+                     (fun key ->
+                       if List.mem_assoc key fields then
+                         diagnose Unsupported [ "provider"; name; key ]
+                           "omitted unsupported legacy setting")
+                     [ "id"; "whitelist"; "blacklist" ];
+                   (match List.assoc_opt "models" fields with
+                    | Some (Json.Object models) ->
+                        List.iter
+                          (fun (model_name, model) ->
+                            match model with
+                            | Json.Object model_fields ->
+                                List.iter
+                                  (fun key ->
+                                    if List.mem_assoc key model_fields then
+                                      diagnose Unsupported
+                                        [ "provider"; name; "models";
+                                          model_name; key ]
+                                        "omitted unsupported legacy setting")
+                                  [ "release_date"; "attachment";
+                                    "reasoning"; "temperature";
+                                    "experimental" ];
+                                (match List.assoc_opt "status" model_fields with
+                                 | Some (Json.String "deprecated") -> ()
+                                 | Some _ ->
+                                     diagnose Unsupported
+                                       [ "provider"; name; "models";
+                                         model_name; "status" ]
+                                       "omitted unsupported legacy setting"
+                                 | None -> ());
+                                (match
+                                   List.assoc_opt "interleaved" model_fields
+                                 with
+                                 | Some (Json.Bool _) ->
+                                     diagnose Unsupported
+                                       [ "provider"; name; "models";
+                                         model_name; "interleaved" ]
+                                       "omitted unsupported legacy setting"
+                                 | _ -> ())
+                            | _ -> ())
+                          models
+                    | _ -> ())
+               | _ -> ())
+             entries
+       | _ -> ());
+
       (match get "snapshot" with
        | Some (Json.Bool _ as value) -> prefer "snapshots" (Some value)
        | Some _ ->
@@ -259,7 +352,76 @@ let normalize_legacy value =
       merge_map "reference" "references" (fun entries -> entries);
       merge_map "command" "commands" (fun entries -> entries);
       merge_map "provider" "providers" (fun entries ->
-          List.map (fun (name, value) -> (provider_id name, value)) entries);
+          let valid =
+            List.filter
+              (fun (name, value) ->
+                match value with
+                | Json.Object fields -> (
+                    match List.assoc_opt "options" fields with
+                    | Some (Json.Object options) ->
+                        let headers_invalid =
+                          match List.assoc_opt "headers" options with
+                          | Some (Json.Object headers) ->
+                              List.exists
+                                (fun (_, item) ->
+                                  match item with
+                                  | Json.String _ -> false
+                                  | _ -> true)
+                                headers
+                          | Some _ -> true
+                          | None -> false
+                        in
+                        let body_invalid =
+                          match List.assoc_opt "body" options with
+                          | Some (Json.Object _) | None -> false
+                          | Some _ -> true
+                        in
+                        if headers_invalid then
+                          diagnose Invalid
+                            [ "provider"; name; "options"; "headers" ]
+                            "skipped malformed recognized value";
+                        if body_invalid then
+                          diagnose Invalid
+                            [ "provider"; name; "options"; "body" ]
+                            "skipped malformed recognized value";
+                        not (headers_invalid || body_invalid)
+                    | _ -> true)
+                | _ -> true)
+              entries
+          in
+          let current =
+            (* A current-name entry only blocks the retired alias when
+               it itself decodes (decodeMap drops malformed entries,
+               e.g. a non-string env list). *)
+            List.filter_map
+              (fun (name, value) ->
+                let plausible =
+                  match value with
+                  | Json.Object fields ->
+                      (match List.assoc_opt "env" fields with
+                       | Some (Json.Array items) ->
+                           List.for_all
+                             (function Json.String _ -> true | _ -> false)
+                             items
+                       | Some _ -> false
+                       | None -> true)
+                      &&
+                      (match List.assoc_opt "models" fields with
+                       | Some (Json.Object _) | None -> true
+                       | Some _ -> false)
+                  | _ -> false
+                in
+                if provider_id name = name && plausible then Some name
+                else None)
+              valid
+          in
+          List.filter_map
+            (fun (name, value) ->
+              let destination = provider_id name in
+              if destination <> name && List.mem destination current then
+                None
+              else Some (destination, value))
+            valid);
       (* agent + mode (mode forces primary) + small_model title agent *)
       let legacy_agents =
         let from name force_primary =
@@ -1212,7 +1374,20 @@ let normalize_legacy value =
                in
                let legacy =
                  List.filter
-                   (fun (key, _) -> key <> "servers" && key <> "timeout")
+                   (fun (key, value) ->
+                     if key = "servers" || key = "timeout" then false
+                     else
+                       match value with
+                       | Json.Object fields
+                         when (not (List.mem_assoc "type" fields))
+                              &&
+                              match List.assoc_opt "enabled" fields with
+                              | Some (Json.Bool _) -> true
+                              | _ -> false ->
+                           diagnose Unsupported [ "mcp"; key ]
+                             "omitted enabled-only legacy MCP entry";
+                           false
+                       | _ -> true)
                    mcp
                in
                (legacy, native, List.assoc_opt "timeout" mcp)
@@ -1294,7 +1469,8 @@ let normalize_legacy value =
              if servers = [] then []
              else [ ("servers", Json.Object servers) ]
            in
-           if result = [] then remove "mcp" else set "mcp" (Json.Object result)
+           if result = [] && mcp <> [] then remove "mcp"
+           else set "mcp" (Json.Object result)
        | _ -> ());
       (* --- formatter / lsp selection maps (normalizeSelection) --- *)
       (match get "formatter" with
@@ -1373,8 +1549,131 @@ let normalize_legacy value =
            in
            if kept = [] then remove "lsp" else set "lsp" (Json.Object kept)
        | _ -> ());
+      (* --- experimental / watcher / identities / roots --- *)
+      (match get "experimental" with
+       | Some (Json.Object experimental) ->
+           let experimental = ref experimental in
+           List.iter
+             (fun key ->
+               if List.mem_assoc key !experimental then
+                 diagnose Unsupported [ "experimental"; key ]
+                   "omitted unsupported legacy setting";
+               experimental := List.remove_assoc key !experimental)
+             [ "disable_paste_summary"; "batch_tool"; "openTelemetry";
+               "primary_tools"; "continue_loop_on_deny" ];
+           List.iter
+             (fun key ->
+               if List.mem_assoc key !experimental then
+                 diagnose Removed [ "experimental"; key ]
+                   "Use the top-level automations setting. Automations \
+                    are enabled by default.";
+               experimental := List.remove_assoc key !experimental)
+             [ "automations"; "schedules" ];
+           if !experimental = [] then remove "experimental"
+           else set "experimental" (Json.Object !experimental)
+       | Some _ ->
+           diagnose Invalid [ "experimental" ]
+             "skipped malformed recognized value";
+           remove "experimental"
+       | None -> ());
+      (match get "watcher" with
+       | Some (Json.Object watcher) -> (
+           match List.assoc_opt "ignore" watcher with
+           | Some (Json.Array items) ->
+               let kept =
+                 List.filter_map
+                   (fun (index, item) ->
+                     match item with
+                     | Json.String _ -> Some item
+                     | _ ->
+                         diagnose Invalid
+                           [ "watcher"; "ignore"; string_of_int index ]
+                           "skipped malformed recognized value";
+                         None)
+                   (List.mapi (fun index item -> (index, item)) items)
+               in
+               set "watcher"
+                 (Json.Object [ ("ignore", Json.Array kept) ])
+           | Some _ ->
+               diagnose Invalid [ "watcher"; "ignore" ]
+                 "skipped malformed recognized value";
+               set "watcher" (Json.Object [])
+           | None -> set "watcher" (Json.Object []))
+       | Some _ ->
+           diagnose Invalid [ "watcher" ]
+             "skipped malformed recognized value";
+           remove "watcher"
+       | None -> ());
+      (match get "identities" with
+       | Some (Json.Object entries) ->
+           let kept =
+             List.filter
+               (fun (name, entry) ->
+                 match entry with
+                 | Json.Object _ -> true
+                 | _ ->
+                     diagnose Invalid [ "identities"; name ]
+                       "skipped malformed recognized value";
+                     false)
+               entries
+           in
+           set "identities" (Json.Object kept)
+       | Some _ ->
+           diagnose Invalid [ "identities" ]
+             "skipped malformed recognized value";
+           remove "identities"
+       | None -> ());
+      (match get "skills" with
+       | Some (Json.Object _) | Some (Json.Array _) | None -> ()
+       | Some _ ->
+           diagnose Invalid [ "skills" ]
+             "skipped malformed recognized value";
+           remove "skills");
+      (match get "mcp" with
+       | Some (Json.Object _) | None -> ()
+       | Some _ ->
+           diagnose Invalid [ "mcp" ] "skipped malformed recognized value";
+           remove "mcp");
+      (match get "compaction" with
+       | Some (Json.Object compaction) ->
+           let compaction =
+             List.filter
+               (fun (key, value) ->
+                 match key with
+                 | "auto" | "background" -> (
+                     match value with
+                     | Json.Bool _ -> true
+                     | _ ->
+                         diagnose Invalid [ "compaction"; key ]
+                           "skipped malformed recognized value";
+                         false)
+                 | "keep" -> (
+                     match value with
+                     | Json.Object _ -> true
+                     | _ ->
+                         diagnose Invalid [ "compaction"; "keep" ]
+                           "skipped malformed recognized value";
+                         false)
+                 | _ -> true)
+               compaction
+           in
+           set "compaction" (Json.Object compaction)
+       | Some _ ->
+           diagnose Invalid [ "compaction" ]
+             "skipped malformed recognized value";
+           remove "compaction"
+       | None -> ());
       (Json.Object !fields, List.rev !diagnostics)
-  | _ -> (value, [])
+  | _ ->
+      ( Json.Object [],
+        [
+          {
+            Config.kind = Invalid;
+            path = [ "$" ];
+            message =
+              "rejected configuration because its root is not an object";
+          };
+        ] )
 
 (* --- document parsing (parseInfo) --- *)
 

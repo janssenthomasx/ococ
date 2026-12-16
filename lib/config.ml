@@ -87,10 +87,10 @@ type t = {
   providers : (string * provider) list option;
   identities : (string * Json.t) list option;
   formatter : formatter_config option;
-  (* Known top-level fields whose nested schema is owned by later
-     sections (watcher, lsp, media, tool_output, mcp,
-     compaction, references, websearch, worktree, warming,
-     experimental) are preserved verbatim. *)
+  (* Known top-level fields whose nested schema is owned by other
+     modules (watcher, lsp, media, tool_output, mcp, compaction,
+     references, websearch, worktree, warming, experimental) are
+     preserved verbatim. *)
   extra : (string * Json.t) list;
 }
 

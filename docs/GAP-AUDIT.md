@@ -42,24 +42,23 @@ checked against the original source read as plain text.
 
 ## Remaining known gaps (by area, other lines own most)
 
-- Stale comments only: `lib/acp.ml` "cli wiring is a later segment"
-  (wired), `lib/plugin.ml` "JS plugin execution itself is NOT
-  implemented in this section" (plugin_js.ml exists),
-  `lib/mcp_wiring.ml` identity sign-in note (identity_wire exists;
-  mcp connect path still to feed it).
-- `lib/repl.ml`: early invented session REPL, only used by
-  test_session with an injected responder; not reachable from the
-  CLI. Candidate for deletion once the test moves.
+- Cleared in gap4-cleanup: stale "later segment" comments
+  (acp/mcp/mcp_wiring/tool_edit/run_cmd/config), and `lib/repl.ml`
+  (early invented session REPL) deleted; test_session now asserts
+  the Session model directly.
 - `lib/provider_cohere.ml`: native `/v2/embed` API not wired
   (chat compatibility base is).
 - `lib/plugin.ml`: package exports-map resolution.
 - Approximations: fuzzysort subsequence scoring (tui_dialog,
   tui_input), grapheme/terminal width (tui_util, tui_input),
   localeCompare bytewise (stats_debug), JS string semantics
-  (stats_debug), repo.discover via rev-parse (worktree), YAML
-  frontmatter subset (instructions), legacy config normalization
-  subset (config_load), RFC 3986 subset (tool_web), UTF-8 boundary
-  (tool_grep).
+  (stats_debug), repo.discover via rev-parse (worktree), UTF-8
+  boundary (tool_grep). YAML frontmatter (anchors/aliases/merge
+  keys, tags, js-yaml scalars, multiline plain/quoted, explicit
+  keys), legacy config normalization diagnostics, and WHATWG URL
+  redirect resolution were completed in gap4-cleanup; remaining
+  YAML edges: complex mapping keys, sets/omap tags, and full
+  timestamp timezone normalization.
 - Session model subset: Session.t lacks projectID/location
   (session.ml, session_cmd.ml, session_store.ml); subset sqlite
   schema bootstrapped under the full migration journal

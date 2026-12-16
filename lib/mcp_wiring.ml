@@ -30,8 +30,10 @@
    list stale and relists on the next prompts read instead of in a
    background fiber), resources are read on demand as a catalog
    (templates failing list empty), and elicitation/create asks the
-   injected form handler with index.ts field mapping. Pooling, the
-   2026-07-28 protocol and identity sign-in are later sections. *)
+   injected form handler with index.ts field mapping. Identity
+   sign-in registers through identity_wire.ml (oidc identities share
+   their sign-in under the server's mcp_ integration). Pooling and
+   the 2026-07-28 protocol revision are not implemented. *)
 
 (* ---------- SHA-1 (integration id suffix) ---------- *)
 
