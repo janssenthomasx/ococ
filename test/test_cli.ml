@@ -72,4 +72,61 @@ let () =
   assert (Cli.run [| "opencode"; "run"; "hello" |] = 1);
   assert (Cli.run [| "opencode"; "run"; "--format"; "json"; "hello" |] = 1);
   assert (Cli.run [| "opencode"; "session"; "list"; "--format"; "json" |] = 0);
+  (* CLI wiring 2: acp/stats/debug/service/serve/mcp/plugin help and
+     exit semantics mirror the original binary. *)
+  assert (contains Cli.acp_help "Agent Client Protocol");
+  assert (contains Cli.stats_help "Show shareable usage statistics");
+  assert (contains Cli.service_help "Manage the background server");
+  assert (contains Cli.serve_help "v2 API and web server");
+  assert (contains Cli.mcp_help "Model Context Protocol");
+  assert (contains Cli.plugin_help "Manage plugins");
+  List.iter
+    (fun argv -> assert (Cli.run argv = 0))
+    [
+      [| "opencode"; "acp"; "--help" |];
+      [| "opencode"; "stats"; "--help" |];
+      [| "opencode"; "debug"; "agents"; "--help" |];
+      [| "opencode"; "debug"; "config"; "--help" |];
+      [| "opencode"; "debug"; "heap-dump"; "--help" |];
+      [| "opencode"; "service"; "--help" |];
+      [| "opencode"; "service"; "start"; "--help" |];
+      [| "opencode"; "service"; "get"; "--help" |];
+      [| "opencode"; "service"; "set"; "--help" |];
+      [| "opencode"; "service"; "unset"; "--help" |];
+      [| "opencode"; "serve"; "--help" |];
+      [| "opencode"; "mcp"; "--help" |];
+      [| "opencode"; "mcp"; "list"; "--help" |];
+      [| "opencode"; "mcp"; "add"; "--help" |];
+      [| "opencode"; "plugin"; "--help" |];
+      [| "opencode"; "plugin"; "list"; "--help" |];
+    ];
+  List.iter
+    (fun argv -> assert (Cli.run argv = 1))
+    [
+      [| "opencode"; "acp"; "--badflag" |];
+      [| "opencode"; "stats"; "--badflag" |];
+      [| "opencode"; "stats"; "--days"; "1"; "--all" |];
+      [| "opencode"; "service"; "badcmd" |];
+      [| "opencode"; "service"; "set" |];
+      [| "opencode"; "serve"; "--badflag" |];
+      [| "opencode"; "serve"; "--service"; "--stdio" |];
+      [| "opencode"; "mcp"; "badcmd" |];
+      [| "opencode"; "mcp"; "add" |];
+      [| "opencode"; "plugin"; "badcmd" |];
+      [| "opencode"; "debug"; "badcmd" |];
+      [| "opencode"; "debug"; "heap-dump" |];
+    ];
+  (* Wired commands on empty state. *)
+  assert (Cli.run [| "opencode"; "stats" |] = 0);
+  assert (Cli.run [| "opencode"; "stats"; "--json" |] = 0);
+  assert (Cli.run [| "opencode"; "debug"; "agents" |] = 0);
+  assert (Cli.run [| "opencode"; "debug"; "config" |] = 0);
+  assert (Cli.run [| "opencode"; "service"; "status" |] = 0);
+  assert (Cli.run [| "opencode"; "service"; "get" |] = 0);
+  assert (Cli.run [| "opencode"; "service"; "set"; "port"; "4567" |] = 0);
+  assert (Cli.run [| "opencode"; "service"; "get"; "port" |] = 0);
+  assert (Cli.run [| "opencode"; "service"; "unset"; "port" |] = 0);
+  assert (Cli.run [| "opencode"; "mcp"; "list" |] = 0);
+  assert (Cli.run [| "opencode"; "plugin"; "list" |] = 0);
+  assert (Cli.run [| "opencode"; "plugin"; "list"; "--builtin" |] = 0);
   print_endline "test_cli ok"

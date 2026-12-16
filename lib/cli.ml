@@ -298,6 +298,288 @@ let debug_help =
       "";
     ]
 
+let acp_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Start an Agent Client Protocol server";
+      "";
+      "USAGE";
+      "  opencode acp [flags]";
+      "";
+      "FLAGS";
+      "  --login    Run auth login instead of starting the server";
+      "";
+      global_flags;
+      "";
+    ]
+
+let stats_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Show shareable usage statistics";
+      "";
+      "USAGE";
+      "  opencode stats [flags]";
+      "";
+      "FLAGS";
+      "  --days integer      Show the last N days; 0 means today";
+      "  --year integer      Show a calendar year";
+      "  --all               Show lifetime statistics";
+      "  --project string    Filter by project ID, or use \".\" for the current project";
+      "  --models            Show model usage";
+      "  --tools             Show tool reliability";
+      "  --cost              Show cost and token details";
+      "  --full              Show every detailed section";
+      "  --limit integer     Number of rows in detailed sections";
+      "  --json              Output statistics as JSON";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let debug_agents_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  List all agents";
+      "";
+      "USAGE";
+      "  opencode debug agents [flags]";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let debug_config_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  List configuration sources";
+      "";
+      "USAGE";
+      "  opencode debug config [flags]";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let debug_heap_dump_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Write a heap snapshot of the running server and print its path";
+      "";
+      "USAGE";
+      "  opencode debug heap-dump [flags]";
+      "";
+      "FLAGS";
+      "  --directory string    Directory to write the snapshot into instead of the server's log directory";
+      "";
+      global_flags;
+      "  --server string                                                     Connect to a server URL instead of the background service";
+      "";
+    ]
+
+let service_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Manage the background server";
+      "";
+      "USAGE";
+      "  opencode service <subcommand> [flags]";
+      "";
+      global_flags;
+      "";
+      "SUBCOMMANDS";
+      "  start      Start the background server";
+      "  restart    Restart the background server";
+      "  status     Show background server status";
+      "  stop       Stop the background server";
+      "  get        Get service configuration";
+      "  set        Set service configuration";
+      "  unset      Unset service configuration";
+      "";
+    ]
+
+let service_simple_help description name =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  " ^ description;
+      "";
+      "USAGE";
+      "  opencode service " ^ name ^ " [flags]";
+      "";
+      global_flags;
+      "";
+    ]
+
+let service_get_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Get service configuration";
+      "";
+      "USAGE";
+      "  opencode service get [flags] [<key>] [<name>]";
+      "";
+      "ARGUMENTS";
+      "  key string     Service setting or env (optional)";
+      "  name string    Environment variable name (optional)";
+      "";
+      global_flags;
+      "";
+    ]
+
+let service_set_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Set service configuration";
+      "";
+      "USAGE";
+      "  opencode service set [flags] <key> <value> [<env-value>]";
+      "";
+      "ARGUMENTS";
+      "  key string          Service setting or env";
+      "  value string        Setting value or environment variable name";
+      "  env-value string    Environment variable value (optional)";
+      "";
+      global_flags;
+      "";
+    ]
+
+let service_unset_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Unset service configuration";
+      "";
+      "USAGE";
+      "  opencode service unset [flags] <key> [<name>]";
+      "";
+      "ARGUMENTS";
+      "  key string     Service setting or env";
+      "  name string    Environment variable name (optional)";
+      "";
+      global_flags;
+      "";
+    ]
+
+let serve_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Start the v2 API and web server";
+      "";
+      "USAGE";
+      "  opencode serve [flags]";
+      "";
+      "FLAGS";
+      "  --hostname string    ";
+      "  --port integer       ";
+      "  --cors string        Additional allowed CORS origin (repeat for multiple origins)";
+      "  --service            ";
+      "  --stdio              ";
+      "";
+      global_flags;
+      "";
+    ]
+
+let mcp_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Manage MCP (Model Context Protocol) servers";
+      "";
+      "USAGE";
+      "  opencode mcp <subcommand> [flags]";
+      "";
+      global_flags;
+      "";
+      "SUBCOMMANDS";
+      "  list      List configured MCP servers and their status";
+      "  add       Add an MCP server to your configuration";
+      "  auth      Authenticate with an OAuth-capable remote MCP server";
+      "  logout    Remove stored OAuth credentials for an MCP server";
+      "";
+    ]
+
+let mcp_list_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  List configured MCP servers and their status";
+      "";
+      "USAGE";
+      "  opencode mcp list [flags]";
+      "";
+      server_global_flags;
+      "";
+    ]
+
+let mcp_add_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Add an MCP server to your configuration";
+      "";
+      "USAGE";
+      "  opencode mcp add [flags] <name> [<command...>]";
+      "";
+      "ARGUMENTS";
+      "  name string          Name of the MCP server";
+      "  command... string    Command and arguments for a local server, passed after -- (optional)";
+      "";
+      "FLAGS";
+      "  --url string          URL for a remote MCP server";
+      "  --header key=value    HTTP header for a remote server, as name=value";
+      "  --env key=value       Environment variable for a local server, as name=value";
+      "  --global              Write to the global config instead of the project config";
+      "";
+      global_flags;
+      "";
+    ]
+
+let plugin_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Manage plugins";
+      "";
+      "USAGE";
+      "  opencode plugin <subcommand> [flags]";
+      "";
+      global_flags;
+      "";
+      "SUBCOMMANDS";
+      "  list      List plugins";
+      "  add       Install a plugin and add it to the global configuration";
+      "  check     Check package plugins for updates";
+      "  update    Update package plugins";
+      "  remove    Remove a plugin from global configuration";
+      "";
+    ]
+
+let plugin_list_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  List plugins";
+      "";
+      "USAGE";
+      "  opencode plugin list [flags]";
+      "";
+      "FLAGS";
+      "  --builtin    Include built-in server plugins";
+      "";
+      server_global_flags;
+      "";
+    ]
+
 let help_text = root_help
 
 let is_directory path =
@@ -338,9 +620,20 @@ let split_eq arg =
       (String.sub arg 0 i, Some (String.sub arg (i + 1) (String.length arg - i - 1)))
   | _ -> (arg, None)
 
-let parse_spec ~command ~value_flags ~bool_flags args =
-  let value_flags = value_flags @ global_value_flags in
-  let bool_flags = bool_flags @ global_bool_flags in
+let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
+  let value_flags =
+    value_flags
+    @ (if server_flags then global_value_flags
+       else
+         List.filter
+           (fun (name, _) -> name <> "--server")
+           global_value_flags)
+  in
+  let bool_flags =
+    bool_flags
+    @ (if server_flags then global_bool_flags
+       else List.filter (fun name -> name <> "--standalone") global_bool_flags)
+  in
   let rec loop values bools pos = function
     | [] -> Ok { values = List.rev values; bools = List.rev bools; positionals = List.rev pos }
     | "--" :: rest ->
@@ -375,6 +668,7 @@ let has_bool parsed name = List.mem name parsed.bools
 
 type context = {
   config : Config.t;
+  config_entries : Config_load.entry list;
   db : Sqlite_store.t option;
   store : Session_store.t;
   credentials : Credential.store;
@@ -383,11 +677,12 @@ type context = {
 let load_context () =
   let paths = Global_paths.current () in
   let start = Sys.getcwd () in
-  let config =
+  let config, config_entries =
     try
       let sources = Config_discovery.discover ~paths ~start () in
-      (Config_load.load ~paths ~sources ~start ()).Config_load.config
-    with _ -> Config.empty
+      let loaded = Config_load.load ~paths ~sources ~start () in
+      (loaded.Config_load.config, loaded.Config_load.entries)
+    with _ -> (Config.empty, [])
   in
   let store = Session_store.create_store () in
   let credentials = Credential.create_store () in
@@ -419,7 +714,7 @@ let load_context () =
          | Error _ -> ());
         Some db
   in
-  { config; db; store; credentials }
+  { config; config_entries; db; store; credentials }
 
 let close_context ctx =
   match ctx.db with Some db -> Sqlite_store.close db | None -> ()
@@ -713,8 +1008,18 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
     | Some ref -> (Some ref.Model_ref.model_id, Some ref.provider_id, ref.variant)
     | None -> (None, None, None)
   in
+  let transport (request : Tui_live.request) _emit _ask =
+    if request.model.providerID = "" || request.model.id = "" then
+      Error
+        (Printf.sprintf "No model is available for session %s"
+           request.session_id)
+    else
+      Error
+        (Printf.sprintf "Model unavailable: %s/%s" request.model.providerID
+           request.model.id)
+  in
   let code =
-    Tui_notty.run ?model ?provider ?variant ~directory session
+    Tui_live.run ?model ?provider ?variant ~directory ~transport session
   in
   persist_session ctx session;
   close_context ctx;
@@ -1005,6 +1310,779 @@ let session_command = function
       error_exit session_help
         (Printf.sprintf "No command named \"%s\" in opencode session" arg)
 
+(* --- acp --- *)
+
+let acp_command args =
+  if has_help args then begin
+    print_string acp_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode acp" ~value_flags:[]
+        ~bool_flags:[ "--login" ] args
+    with
+    | Error message -> error_exit acp_help message
+    | Ok parsed ->
+        if parsed.positionals <> [] then
+          error_exit acp_help
+            (Printf.sprintf "Unexpected argument: %s"
+               (List.hd parsed.positionals))
+        else if has_bool parsed "--login" then begin
+          (* auth login flow is not wired yet. *)
+          prerr_endline "auth login is not available in this build";
+          1
+        end
+        else begin
+          let ctx = load_context () in
+          let turn ~session_id ~prompt:_ ~emit:_ =
+            Error
+              (Acp.service_failure
+                 (match ctx.config.Config.model with
+                  | None ->
+                      Printf.sprintf "No model is available for session %s"
+                        session_id
+                  | Some ref ->
+                      Printf.sprintf "Model unavailable: %s/%s"
+                        ref.Model_ref.provider_id ref.model_id))
+          in
+          let server = Acp.create_server ~version ~turn () in
+          Acp.serve_stdio server ();
+          List.iter (persist_session ctx)
+            (Session_store.list server.Acp.store ~limit:10000 ());
+          close_context ctx;
+          0
+        end
+
+(* --- stats --- *)
+
+let stats_of_store store options range : Stats_debug.stats =
+  let in_range ms =
+    let ms = Int64.to_float ms in
+    ms < range.Stats_debug.to_ms
+    && (match range.from_ms with None -> true | Some from -> ms >= from)
+  in
+  let sessions =
+    Session_store.list store ~limit:100000 ()
+    |> List.filter (fun (s : Session.t) -> in_range s.time_created)
+  in
+  let prompts = ref 0 and steps = ref 0 in
+  let tokens = ref Stats_debug.zero_tokens in
+  let cost = ref 0. in
+  let models = Hashtbl.create 16 in
+  let tools = Hashtbl.create 16 in
+  let activity = Hashtbl.create 64 in
+  let add_tokens (t : Message.tokens) =
+    let cur = !tokens in
+    tokens :=
+      {
+        Stats_debug.input = cur.input +. t.input;
+        output = cur.output +. t.output;
+        reasoning = cur.reasoning +. t.reasoning;
+        cache_read = cur.cache_read +. t.cache_read;
+        cache_write = cur.cache_write +. t.cache_write;
+      }
+  in
+  List.iter
+    (fun (session : Session.t) ->
+      List.iter
+        (fun message ->
+          if in_range (Message.time_created message) then
+            match message with
+            | Message.User _ -> incr prompts
+            | Message.Assistant m ->
+                incr steps;
+                let day =
+                  let lt =
+                    Unix.localtime
+                      (Int64.to_float m.base.time_created /. 1000.)
+                  in
+                  Printf.sprintf "%04d-%02d-%02d" (lt.tm_year + 1900)
+                    (lt.tm_mon + 1) lt.tm_mday
+                in
+                Hashtbl.replace activity day
+                  (1 + Option.value (Hashtbl.find_opt activity day) ~default:0);
+                (match m.tokens with Some t -> add_tokens t | None -> ());
+                let mcost = Option.value m.cost ~default:0. in
+                cost := !cost +. mcost;
+                let key =
+                  (m.model.providerID, m.model.id, m.model.variant)
+                in
+                let usage =
+                  Option.value (Hashtbl.find_opt models key)
+                    ~default:
+                      {
+                        Stats_debug.provider_id = m.model.providerID;
+                        model_id = m.model.id;
+                        variant = m.model.variant;
+                        steps = 0;
+                        tokens = Stats_debug.zero_tokens;
+                        cost = 0.;
+                      }
+                in
+                let mtokens =
+                  match m.tokens with
+                  | None -> usage.tokens
+                  | Some t ->
+                      {
+                        Stats_debug.input = usage.tokens.input +. t.input;
+                        output = usage.tokens.output +. t.output;
+                        reasoning = usage.tokens.reasoning +. t.reasoning;
+                        cache_read =
+                          usage.tokens.cache_read +. t.cache_read;
+                        cache_write =
+                          usage.tokens.cache_write +. t.cache_write;
+                      }
+                in
+                Hashtbl.replace models key
+                  {
+                    usage with
+                    steps = usage.steps + 1;
+                    tokens = mtokens;
+                    cost = usage.cost +. mcost;
+                  };
+                List.iter
+                  (function
+                    | Message.Tool { name; state; _ } ->
+                        let usage =
+                          Option.value (Hashtbl.find_opt tools name)
+                            ~default:
+                              {
+                                Stats_debug.name;
+                                calls = 0;
+                                succeeded = 0;
+                                failed = 0;
+                                unfinished = 0;
+                                duration_p50 = None;
+                              }
+                        in
+                        let usage =
+                          match state with
+                          | Message.Completed _ ->
+                              {
+                                usage with
+                                calls = usage.calls + 1;
+                                succeeded = usage.succeeded + 1;
+                              }
+                          | Message.Error _ ->
+                              {
+                                usage with
+                                calls = usage.calls + 1;
+                                failed = usage.failed + 1;
+                              }
+                          | Message.Streaming _ | Message.Running _ ->
+                              {
+                                usage with
+                                calls = usage.calls + 1;
+                                unfinished = usage.unfinished + 1;
+                              }
+                        in
+                        Hashtbl.replace tools name usage
+                    | Message.Text _ | Message.Reasoning _ -> ())
+                  m.content
+            | _ -> ())
+        (Session.history session))
+    sessions;
+  let tool_list =
+    Hashtbl.fold (fun _ usage acc -> usage :: acc) tools []
+    |> List.sort (fun a b -> compare b.Stats_debug.calls a.calls)
+  in
+  let totals =
+    List.fold_left
+      (fun acc (u : Stats_debug.tool_usage) ->
+        {
+          Stats_debug.t_calls = acc.Stats_debug.t_calls + u.calls;
+          t_succeeded = acc.t_succeeded + u.succeeded;
+          t_failed = acc.t_failed + u.failed;
+          t_unfinished = acc.t_unfinished + u.unfinished;
+        })
+      {
+        Stats_debug.t_calls = 0;
+        t_succeeded = 0;
+        t_failed = 0;
+        t_unfinished = 0;
+      }
+      tool_list
+  in
+  let activity_list =
+    Hashtbl.fold
+      (fun date steps acc -> { Stats_debug.date; steps } :: acc)
+      activity []
+    |> List.sort (fun a b -> String.compare a.Stats_debug.date b.date)
+  in
+  let streak =
+    let today =
+      let lt = Unix.localtime (Unix.gettimeofday ()) in
+      Stats_debug.days_from_civil (lt.tm_year + 1900) (lt.tm_mon + 1)
+        lt.tm_mday
+    in
+    let active =
+      List.map
+        (fun (a : Stats_debug.activity) ->
+          match String.split_on_char '-' a.date with
+          | [ y; m; d ] ->
+              Stats_debug.days_from_civil (int_of_string y) (int_of_string m)
+                (int_of_string d)
+          | _ -> -1)
+        activity_list
+    in
+    let rec go day count =
+      if List.mem day active then go (day - 1) (count + 1) else count
+    in
+    if List.mem today active then go today 0 else go (today - 1) 0
+  in
+  {
+    Stats_debug.range_from_ms =
+      Option.value range.from_ms ~default:0.;
+    range_to_ms = range.to_ms;
+    sessions =
+      List.length
+        (List.filter
+           (fun (s : Session.t) -> s.parentID = None)
+           sessions);
+    subagents =
+      List.length
+        (List.filter
+           (fun (s : Session.t) -> s.parentID <> None)
+           sessions);
+    prompts = !prompts;
+    steps = !steps;
+    tokens = !tokens;
+    cost = !cost;
+    tools =
+      (match Stats_debug.requested_tool_mode options with
+       | Stats_debug.Mode_none -> Stats_debug.Tools_none
+       | Mode_summary -> Tools_summary totals
+       | Mode_detail -> Tools_detail (totals, tool_list));
+    active_days = List.length activity_list;
+    streak;
+    activity = activity_list;
+    models =
+      Hashtbl.fold (fun _ usage acc -> usage :: acc) models []
+      |> List.sort
+           (fun (a : Stats_debug.model_usage) (b : Stats_debug.model_usage) ->
+             compare b.steps a.steps);
+  }
+
+let stats_command args =
+  if has_help args then begin
+    print_string stats_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode stats"
+        ~value_flags:
+          [
+            ("--days", "--days"); ("--year", "--year");
+            ("--project", "--project"); ("--limit", "--limit");
+          ]
+        ~bool_flags:[ "--all"; "--models"; "--tools"; "--cost"; "--full"; "--json" ]
+        args
+    with
+    | Error message -> error_exit stats_help message
+    | Ok parsed -> (
+        let int_flag name =
+          match value_of parsed name with
+          | None -> Ok None
+          | Some text -> (
+              match int_of_string_opt text with
+              | Some n -> Ok (Some n)
+              | None ->
+                  Error
+                    (Printf.sprintf
+                       "Invalid value for flag %s: \"%s\". Expected a string representing a finite number"
+                       name text))
+        in
+        match (int_flag "--days", int_flag "--year", int_flag "--limit") with
+        | Error message, _, _ | _, Error message, _ | _, _, Error message ->
+            error_exit stats_help message
+        | Ok days, Ok year, Ok limit -> (
+            let options =
+              {
+                Stats_debug.days;
+                year;
+                all = has_bool parsed "--all";
+                project = value_of parsed "--project";
+                models = has_bool parsed "--models";
+                tools = has_bool parsed "--tools";
+                cost = has_bool parsed "--cost";
+                full = has_bool parsed "--full";
+                limit = Option.value limit ~default:5;
+                json = has_bool parsed "--json";
+              }
+            in
+            match Stats_debug.validate_stats_options options with
+            | Error message -> error_exit stats_help message
+            | Ok options ->
+                let ctx = load_context () in
+                let now_ms = Unix.gettimeofday () *. 1000. in
+                let range = Stats_debug.stats_range ~now_ms options in
+                let stats = stats_of_store ctx.store options range in
+                let width =
+                  match Sys.getenv_opt "COLUMNS" with
+                  | Some text ->
+                      Option.value (int_of_string_opt text) ~default:80
+                  | None -> 80
+                in
+                let color =
+                  Unix.isatty Unix.stdout && Sys.getenv_opt "NO_COLOR" = None
+                in
+                print_endline
+                  (Stats_debug.stats_output stats options ~label:range.label
+                     ~color ~width ~colorfgbg:(Sys.getenv_opt "COLORFGBG"));
+                close_context ctx;
+                0))
+
+(* --- service / serve --- *)
+
+let service_command_line () =
+  [ Sys.executable_name; "serve"; "--service" ]
+
+let service_simple_command name description action args =
+  if has_help args then begin
+    print_string (service_simple_help description name);
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false
+        ~command:("opencode service " ^ name) ~value_flags:[] ~bool_flags:[]
+        args
+    with
+    | Error message ->
+        error_exit (service_simple_help description name) message
+    | Ok parsed ->
+        if parsed.positionals <> [] then
+          error_exit (service_simple_help description name)
+            (Printf.sprintf "Unexpected argument: %s"
+               (List.hd parsed.positionals))
+        else action ()
+
+let service_result = function
+  | Ok endpoint ->
+      print_endline endpoint.Service.url;
+      0
+  | Error message ->
+      prerr_endline message;
+      1
+
+let service_get_command args =
+  if has_help args then begin
+    print_string service_get_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode service get"
+        ~value_flags:[] ~bool_flags:[] args
+    with
+    | Error message -> error_exit service_get_help message
+    | Ok parsed -> (
+        let key, name =
+          match parsed.positionals with
+          | [] -> (None, None)
+          | [ key ] -> (Some key, None)
+          | key :: name :: _ -> (Some key, Some name)
+        in
+        match
+          Service.service_get (Global_paths.current ()) ?key ?name ()
+        with
+        | Ok output ->
+            print_endline output;
+            0
+        | Error message ->
+            prerr_endline message;
+            1)
+
+let service_set_command args =
+  if has_help args then begin
+    print_string service_set_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode service set"
+        ~value_flags:[] ~bool_flags:[] args
+    with
+    | Error message -> error_exit service_set_help message
+    | Ok parsed -> (
+        match parsed.positionals with
+        | [] -> error_exit service_set_help "Missing required argument: key"
+        | [ _ ] ->
+            error_exit service_set_help "Missing required argument: value"
+        | key :: value :: rest -> (
+            let nested_value =
+              match rest with [] -> None | v :: _ -> Some v
+            in
+            match
+              Service.service_set (Global_paths.current ())
+                ~stop_service:(fun () -> Service.stop ()) ~key ~value
+                ?nested_value ()
+            with
+            | Ok () -> 0
+            | Error message ->
+                prerr_endline message;
+                1))
+
+let service_unset_command args =
+  if has_help args then begin
+    print_string service_unset_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode service unset"
+        ~value_flags:[] ~bool_flags:[] args
+    with
+    | Error message -> error_exit service_unset_help message
+    | Ok parsed -> (
+        match parsed.positionals with
+        | [] -> error_exit service_unset_help "Missing required argument: key"
+        | key :: rest -> (
+            let name = match rest with [] -> None | n :: _ -> Some n in
+            match
+              Service.service_unset (Global_paths.current ())
+                ~stop_service:(fun () -> Service.stop ()) ~key ?name ()
+            with
+            | Ok () -> 0
+            | Error message ->
+                prerr_endline message;
+                1))
+
+let service_command = function
+  | [] ->
+      print_string service_help;
+      0
+  | ("--help" | "-h") :: _ ->
+      print_string service_help;
+      0
+  | ("--version" | "-v") :: _ -> print_version ()
+  | "start" :: rest ->
+      service_simple_command "start" "Start the background server"
+        (fun () ->
+          service_result
+            (Service.start ~version ~command:(service_command_line ()) ()))
+        rest
+  | "restart" :: rest ->
+      service_simple_command "restart" "Restart the background server"
+        (fun () ->
+          service_result
+            (Service.restart ~version ~command:(service_command_line ()) ()))
+        rest
+  | "status" :: rest ->
+      service_simple_command "status" "Show background server status"
+        (fun () ->
+          print_endline (Service.status ());
+          0)
+        rest
+  | "stop" :: rest ->
+      service_simple_command "stop" "Stop the background server"
+        (fun () ->
+          Service.stop ();
+          0)
+        rest
+  | "get" :: rest -> service_get_command rest
+  | "set" :: rest -> service_set_command rest
+  | "unset" :: rest -> service_unset_command rest
+  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
+      error_exit service_help
+        (Printf.sprintf "Unrecognized flag: %s in command opencode service"
+           arg)
+  | arg :: _ ->
+      error_exit service_help
+        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode service\""
+           arg)
+
+let serve_command args =
+  if has_help args then begin
+    print_string serve_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode serve"
+        ~value_flags:
+          [
+            ("--hostname", "--hostname"); ("--port", "--port");
+            ("--cors", "--cors");
+          ]
+        ~bool_flags:[ "--service"; "--stdio" ] args
+    with
+    | Error message -> error_exit serve_help message
+    | Ok parsed -> (
+        let port =
+          match value_of parsed "--port" with
+          | None -> Ok None
+          | Some text -> (
+              match int_of_string_opt text with
+              | Some n -> Ok (Some n)
+              | None ->
+                  Error
+                    (Printf.sprintf
+                       "Invalid value for flag --port: \"%s\". Expected a string representing a finite number"
+                       text))
+        in
+        match port with
+        | Error message -> error_exit serve_help message
+        | Ok port ->
+            let options =
+              {
+                Service.hostname = value_of parsed "--hostname";
+                port;
+                cors =
+                  List.filter_map
+                    (fun (name, value) ->
+                      if name = "--cors" then Some value else None)
+                    parsed.values;
+                service = has_bool parsed "--service";
+                stdio = has_bool parsed "--stdio";
+              }
+            in
+            (match Service.validate_serve_options options with
+             | Error message -> error_exit serve_help message
+             | Ok () ->
+                 let ctx = load_context () in
+                 let paths = Global_paths.current () in
+                 let directory = Sys.getcwd () in
+                 let server_ctx =
+                   Server_handlers.make_context ~directory
+                     ~project_id:(project_id_of directory) ~version
+                     ~tmp:paths.tmp ctx.store
+                 in
+                 let result =
+                   Service.run_serve ~version paths options
+                     (Server_handlers.handler server_ctx)
+                 in
+                 close_context ctx;
+                 (match result with
+                  | Ok () -> 0
+                  | Error message ->
+                      prerr_endline message;
+                      1)))
+
+(* --- mcp --- *)
+
+let mcp_list_command args =
+  if has_help args then begin
+    print_string mcp_list_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode mcp list" ~value_flags:[] ~bool_flags:[]
+        args
+    with
+    | Error message -> error_exit mcp_list_help message
+    | Ok _ ->
+        let ctx = load_context () in
+        let config = Mcp.of_config ctx.config in
+        let servers =
+          List.map
+            (fun (name, server) ->
+              {
+                Mcp.name;
+                status =
+                  (if Mcp.server_disabled server then Mcp.Disabled
+                   else Mcp.Pending);
+                title = None;
+              })
+            config.servers
+        in
+        print_string (Mcp.render_list servers);
+        close_context ctx;
+        0
+
+let split_key_value text =
+  match String.index_opt text '=' with
+  | Some i ->
+      Some
+        ( String.sub text 0 i,
+          String.sub text (i + 1) (String.length text - i - 1) )
+  | None -> None
+
+let mcp_add_command args =
+  if has_help args then begin
+    print_string mcp_add_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode mcp add"
+        ~value_flags:
+          [
+            ("--url", "--url"); ("--header", "--header");
+            ("--env", "--env");
+          ]
+        ~bool_flags:[ "--global" ] args
+    with
+    | Error message -> error_exit mcp_add_help message
+    | Ok parsed -> (
+        match parsed.positionals with
+        | [] -> error_exit mcp_add_help "Missing required argument: name"
+        | name :: command ->
+            let collect flag =
+              let values =
+                List.filter_map
+                  (fun (n, v) -> if n = flag then Some v else None)
+                  parsed.values
+              in
+              match values with
+              | [] -> None
+              | _ -> Some (List.filter_map split_key_value values)
+            in
+            let input =
+              {
+                Mcp.name;
+                command;
+                url = value_of parsed "--url";
+                headers = collect "--header";
+                environment = collect "--env";
+                global = has_bool parsed "--global";
+              }
+            in
+            (match Mcp.add_server input with
+             | Error message ->
+                 prerr_endline message;
+                 1
+             | Ok server ->
+                 let directory =
+                   if input.global then (Global_paths.current ()).config
+                   else Sys.getcwd ()
+                 in
+                 let config_path = Mcp.resolve_config_path directory in
+                 let existing =
+                   try read_file config_path with Sys_error _ -> "{}"
+                 in
+                 (try
+                    let channel = open_out_bin config_path in
+                    output_string channel
+                      (Mcp.add_to_config_text existing name server);
+                    close_out channel;
+                    print_string (Mcp.added_message name config_path);
+                    0
+                  with Sys_error message ->
+                    prerr_endline message;
+                    1)))
+
+let mcp_command = function
+  | [] ->
+      print_string mcp_help;
+      0
+  | ("--help" | "-h") :: _ ->
+      print_string mcp_help;
+      0
+  | ("--version" | "-v") :: _ -> print_version ()
+  | "list" :: rest -> mcp_list_command rest
+  | "add" :: rest -> mcp_add_command rest
+  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
+      error_exit mcp_help
+        (Printf.sprintf "Unrecognized flag: %s in command opencode mcp" arg)
+  | arg :: _ ->
+      error_exit mcp_help
+        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode mcp\"" arg)
+
+(* --- plugin --- *)
+
+let plugin_list_command args =
+  if has_help args then begin
+    print_string plugin_list_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode plugin list" ~value_flags:[]
+        ~bool_flags:[ "--builtin" ] args
+    with
+    | Error message -> error_exit plugin_list_help message
+    | Ok parsed ->
+        let ctx = load_context () in
+        let paths = Global_paths.current () in
+        let entries, _diagnostics = Plugin.entries_of_config ctx.config in
+        let operations =
+          List.filter_map
+            (fun entry ->
+              match Plugin.operation_of_entry entry with
+              | Ok (Plugin.Add { target; _ })
+                when not (Plugin.is_skipped_target target) ->
+                  Some target
+              | _ -> None)
+            entries
+        in
+        let info_of_target target =
+          let resolved =
+            Plugin.resolve_target ~config_directory:paths.config target
+          in
+          let source =
+            if is_directory resolved || Sys.file_exists resolved then
+              Plugin.Local resolved
+            else
+              Plugin.Package
+                {
+                  target;
+                  version = None;
+                  outdated = false;
+                  updating = false;
+                }
+          in
+          {
+            Plugin.id = None;
+            source;
+            features = Plugin.no_features;
+            state = Plugin.Active;
+          }
+        in
+        let discovered =
+          Plugin.discover_in paths.config
+          @ Plugin.discover_in
+              (Filename.concat (Sys.getcwd ()) ".opencode")
+        in
+        let plugins =
+          List.map info_of_target operations
+          @ List.map
+              (fun path ->
+                {
+                  Plugin.id = None;
+                  source = Plugin.Local path;
+                  features = Plugin.no_features;
+                  state = Plugin.Active;
+                })
+              discovered
+        in
+        print_endline
+          (Plugin.list_output ~builtin:(has_bool parsed "--builtin") plugins
+             []);
+        close_context ctx;
+        0
+
+let plugin_command = function
+  | [] ->
+      print_string plugin_help;
+      0
+  | ("--help" | "-h") :: _ ->
+      print_string plugin_help;
+      0
+  | ("--version" | "-v") :: _ -> print_version ()
+  | "list" :: rest -> plugin_list_command rest
+  | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
+      error_exit plugin_help
+        (Printf.sprintf "Unrecognized flag: %s in command opencode plugin"
+           arg)
+  | arg :: _ ->
+      error_exit plugin_help
+        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode plugin\""
+           arg)
+
 (* --- debug --- *)
 
 let debug_paths_command args =
@@ -1041,6 +2119,137 @@ let debug_paths_command args =
              error_exit debug_paths_help
                (Printf.sprintf "Unexpected argument: %s" name))
 
+let agent_json (agent : Agent.info) =
+  Json.Object
+    ([
+       ("id", Json.String agent.id);
+       ("name", Json.String agent.name);
+       ("mode", Json.String (Agent.mode_to_string agent.mode));
+       ("hidden", Json.Bool agent.hidden);
+     ]
+    @ (match agent.description with
+       | Some description -> [ ("description", Json.String description) ]
+       | None -> [])
+    @
+    match agent.model with
+    | Some ref ->
+        [
+          ( "model",
+            Json.Object
+              ([
+                 ("id", Json.String ref.Model_ref.model_id);
+                 ("providerID", Json.String ref.provider_id);
+               ]
+              @
+              match ref.variant with
+              | Some variant -> [ ("variant", Json.String variant) ]
+              | None -> []) );
+        ]
+    | None -> [])
+
+let debug_agents_command args =
+  if has_help args then begin
+    print_string debug_agents_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode debug agents" ~value_flags:[]
+        ~bool_flags:[] args
+    with
+    | Error message -> error_exit debug_agents_help message
+    | Ok _ ->
+        let ctx = load_context () in
+        let paths = Global_paths.current () in
+        let registry =
+          Agent.apply_config ~home:paths.home
+            (Agent.registry_of (Agent.builtins ~home:paths.home ()))
+            ctx.config
+        in
+        print_endline
+          (Stats_debug.debug_agents_output
+             (List.map agent_json (Agent.list registry)));
+        close_context ctx;
+        0
+
+let config_entry_json = function
+  | Config_load.Document { path; info } ->
+      Json.Object
+        ([
+           ("type", Json.String "document");
+           ( "info",
+             Json.Object
+               (info.Config.extra
+               @ (match info.model with
+                  | Some ref ->
+                      [
+                        ( "model",
+                          Json.String
+                            (ref.provider_id ^ "/" ^ ref.model_id
+                            ^
+                            match ref.variant with
+                            | Some variant -> "#" ^ variant
+                            | None -> "") );
+                      ]
+                  | None -> [])
+               @
+               match info.plugins with
+               | Some plugins -> [ ("plugins", Json.Array plugins) ]
+               | None -> []) );
+         ]
+        @
+        match path with
+        | Some path -> [ ("path", Json.String path) ]
+        | None -> [])
+  | Config_load.Directory path ->
+      Json.Object
+        [ ("type", Json.String "directory"); ("path", Json.String path) ]
+
+let debug_config_command args =
+  if has_help args then begin
+    print_string debug_config_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode debug config" ~value_flags:[]
+        ~bool_flags:[] args
+    with
+    | Error message -> error_exit debug_config_help message
+    | Ok _ ->
+        let ctx = load_context () in
+        print_endline
+          (Stats_debug.debug_config_output
+             (Json.Array (List.map config_entry_json ctx.config_entries)));
+        close_context ctx;
+        0
+
+let debug_heap_dump_command args =
+  if has_help args then begin
+    print_string debug_heap_dump_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode debug heap-dump"
+        ~value_flags:
+          [ ("--directory", "--directory"); ("--server", "--server") ]
+        ~bool_flags:[] args
+    with
+    | Error message -> error_exit debug_heap_dump_help message
+    | Ok parsed -> (
+        match value_of parsed "--server" with
+        | None ->
+            prerr_endline Stats_debug.heap_dump_no_server_error;
+            1
+        | Some url ->
+            (* The heap-dump endpoint is not wired on the server yet. *)
+            prerr_endline (Stats_debug.heap_dump_unsupported_error url);
+            1)
+
 let debug_command = function
   | [] ->
       print_string debug_help;
@@ -1050,12 +2259,15 @@ let debug_command = function
       0
   | ("--version" | "-v") :: _ -> print_version ()
   | "paths" :: rest -> debug_paths_command rest
+  | "agents" :: rest -> debug_agents_command rest
+  | "config" :: rest -> debug_config_command rest
+  | "heap-dump" :: rest -> debug_heap_dump_command rest
   | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
       error_exit debug_help
         (Printf.sprintf "Unrecognized flag: %s in command opencode debug" arg)
   | arg :: _ ->
       error_exit debug_help
-        (Printf.sprintf "No command named \"%s\" in opencode debug" arg)
+        (Printf.sprintf "Unknown subcommand \"%s\" for \"opencode debug\"" arg)
 
 (* --- root --- *)
 
@@ -1105,4 +2317,10 @@ let run argv =
   | _ :: "models" :: rest -> models_command rest
   | _ :: "session" :: rest -> session_command rest
   | _ :: "debug" :: rest -> debug_command rest
+  | _ :: "acp" :: rest -> acp_command rest
+  | _ :: "stats" :: rest -> stats_command rest
+  | _ :: "service" :: rest -> service_command rest
+  | _ :: "serve" :: rest -> serve_command rest
+  | _ :: "mcp" :: rest -> mcp_command rest
+  | _ :: "plugin" :: rest -> plugin_command rest
   | _ :: rest -> root_command rest
