@@ -1,0 +1,462 @@
+(* Session command logic mirroring opencode cli session handlers:
+   packages/cli/src/commands/handlers/session/{list,delete,export,import}.ts
+   and core/src/session/transfer.ts (export/import/sanitize).
+
+   The CLI is a client of the background service; this module is the
+   pure command logic over Session_store that the cli wiring calls.
+   Session.t is still the Info subset, so projectID and location
+   directory travel in [entry] until those fields land on Session.t. *)
+
+type format = Table | Json
+
+type entry = {
+  session : Session.t;
+  project_id : string;
+  directory : string;
+}
+
+let eol = "\n"
+
+(* --- JSON conversion between Message.json and Json.t --- *)
+
+let rec json_of_message_json = function
+  | Message.Null -> Json.Null
+  | Message.Bool b -> Json.Bool b
+  | Message.Int i -> Json.Number (string_of_int i)
+  | Message.Float f ->
+      Json.Number
+        (if Float.is_integer f then Printf.sprintf "%.0f" f
+         else Printf.sprintf "%g" f)
+  | Message.String s -> Json.String s
+  | Message.Array items -> Json.Array (List.map json_of_message_json items)
+  | Message.Object fields ->
+      Json.Object
+        (List.map (fun (k, v) -> (k, json_of_message_json v)) fields)
+
+let rec message_json_of_json = function
+  | Json.Null -> Message.Null
+  | Json.Bool b -> Message.Bool b
+  | Json.Number raw -> (
+      match int_of_string_opt raw with
+      | Some i -> Message.Int i
+      | None -> Message.Float (float_of_string raw))
+  | Json.String s -> Message.String s
+  | Json.Array items -> Message.Array (List.map message_json_of_json items)
+  | Json.Object fields ->
+      Message.Object
+        (List.map (fun (k, v) -> (k, message_json_of_json v)) fields)
+
+let opt_field name value fields =
+  match value with None -> fields | Some v -> (name, v) :: fields
+
+let int64_json value = Json.Number (Int64.to_string value)
+
+(* --- list --- *)
+
+(* new Date(ms).toLocaleString() in the default en-US locale. *)
+let format_updated ms =
+  let tm = Unix.localtime (Int64.to_float ms /. 1000.) in
+  let hour12 =
+    let h = tm.Unix.tm_hour mod 12 in
+    if h = 0 then 12 else h
+  in
+  Printf.sprintf "%d/%d/%d, %d:%02d:%02d %s" (tm.Unix.tm_mon + 1)
+    tm.Unix.tm_mday (tm.Unix.tm_year + 1900) hour12 tm.Unix.tm_min
+    tm.Unix.tm_sec
+    (if tm.Unix.tm_hour < 12 then "AM" else "PM")
+
+let clean_title title =
+  String.map
+    (fun c -> if c = '\r' || c = '\n' || c = '\t' then ' ' else c)
+    title
+
+let list_output format entries =
+  match format with
+  | Table ->
+      if entries = [] then ""
+      else
+        String.concat eol
+          (List.map
+             (fun entry ->
+               String.concat "\t"
+                 [
+                   entry.session.Session.id;
+                   clean_title
+                     (Option.value entry.session.Session.title
+                        ~default:"Untitled session");
+                   format_updated entry.session.Session.time_updated;
+                 ])
+             entries)
+        ^ eol
+  | Json ->
+      let items =
+        List.map
+          (fun entry ->
+            Json.Object
+              [
+                ("id", Json.String entry.session.Session.id);
+                ( "title",
+                  match entry.session.Session.title with
+                  | Some title -> Json.String title
+                  | None -> Json.Null );
+                ("updated", int64_json entry.session.Session.time_updated);
+                ("created", int64_json entry.session.Session.time_created);
+                ("projectId", Json.String entry.project_id);
+                ("directory", Json.String entry.directory);
+              ])
+          entries
+      in
+      Json.to_string_pretty (Json.Array items) ^ eol
+
+(* Top-level sessions in the current project, newest first.
+   --max-count/-n defaults to 100, --format defaults to table.
+   The pager (less -R -S on a TTY without -n/json) is cli wiring. *)
+let list store ~project_id ~directory ?max_count ?(format = Table) () =
+  let limit = Option.value max_count ~default:100 in
+  Session_store.list store ~parent:Session_store.Root ~limit ()
+  |> List.map (fun session -> { session; project_id; directory })
+  |> list_output format
+
+(* --- delete --- *)
+
+let delete store session_id =
+  match Session_store.remove store session_id with
+  | Ok () -> Ok (Printf.sprintf "Session %s deleted%s" session_id eol)
+  | Error (Session_store.Not_found id) ->
+      Error (Printf.sprintf "Session not found: %s" id)
+
+(* --- export --- *)
+
+let model_json (ref : Message.model_ref) =
+  Json.Object
+    (opt_field "variant"
+       (Option.map (fun v -> Json.String v) ref.variant)
+       [ ("id", Json.String ref.id); ("providerID", Json.String ref.providerID) ]
+    |> List.rev)
+
+let info_json entry =
+  let s = entry.session in
+  let fields =
+    [ ("id", Json.String s.Session.id) ]
+    |> opt_field "parentID" (Option.map (fun v -> Json.String v) s.parentID)
+    |> fun fields ->
+    fields @ [ ("projectID", Json.String entry.project_id) ]
+    |> opt_field "agent" (Option.map (fun v -> Json.String v) s.agent)
+    |> opt_field "model" (Option.map model_json s.model)
+    |> fun fields ->
+    fields
+    @ [
+        ("cost", Json.Number "0");
+        ( "tokens",
+          Json.Object
+            [
+              ("input", Json.Number "0");
+              ("output", Json.Number "0");
+              ("reasoning", Json.Number "0");
+              ( "cache",
+                Json.Object
+                  [ ("read", Json.Number "0"); ("write", Json.Number "0") ] );
+            ] );
+        ( "time",
+          Json.Object
+            [
+              ("created", int64_json s.time_created);
+              ("updated", int64_json s.time_updated);
+            ] );
+      ]
+    |> opt_field "title" (Option.map (fun v -> Json.String v) s.title)
+    |> fun fields ->
+    fields
+    @ [
+        ( "location",
+          Json.Object [ ("directory", Json.String entry.directory) ] );
+      ]
+  in
+  Json.Object fields
+
+(* transfer.ts isSettled: assistant needs time.completed;
+   shell/compaction need status <> running (variants not modelled yet). *)
+let is_settled = function
+  | Message.Assistant m -> m.time_completed <> None
+  | _ -> true
+
+let redact kind id value =
+  if String.trim value = "" then value
+  else Printf.sprintf "[redacted:%s:%s]" kind id
+
+let sanitize_metadata kind id = function
+  | Some (_ :: _) -> Some [ ("redacted", Message.String (kind ^ ":" ^ id)) ]
+  | other -> other
+
+let sanitize_tool_content id = function
+  | Message.ToolText t ->
+      Message.ToolText { text = redact "tool-output" id t.text }
+  | Message.ToolFile f ->
+      Message.ToolFile
+        {
+          f with
+          uri = redact "tool-file-uri" id f.uri;
+          name =
+            Option.map (redact "tool-file-name" id) f.name;
+        }
+
+let sanitize_tool_state id = function
+  | Message.Streaming s ->
+      Message.Streaming { input = redact "tool-input" id s.input }
+  | Message.Running _ ->
+      Message.Running
+        {
+          input = [ ("redacted", Message.String ("tool-input:" ^ id)) ];
+          metadata = [ ("redacted", Message.String ("tool-metadata:" ^ id)) ];
+          data = None;
+        }
+  | Message.Completed s ->
+      Message.Completed
+        {
+          input = [ ("redacted", Message.String ("tool-input:" ^ id)) ];
+          content = List.map (sanitize_tool_content id) s.content;
+          metadata =
+            Option.map
+              (fun _ -> [ ("redacted", Message.String ("tool-metadata:" ^ id)) ])
+              s.metadata;
+        }
+  | Message.Error s ->
+      Message.Error
+        {
+          s with
+          input = [ ("redacted", Message.String ("tool-input:" ^ id)) ];
+          content =
+            Option.map (List.map (sanitize_tool_content id)) s.content;
+          metadata =
+            Option.map
+              (fun _ -> [ ("redacted", Message.String ("tool-metadata:" ^ id)) ])
+              s.metadata;
+        }
+
+let sanitize_message message =
+  let id = Message.id message in
+  let meta base =
+    {
+      base with
+      Message.metadata =
+        sanitize_metadata "message-metadata" id base.Message.metadata;
+    }
+  in
+  match message with
+  | Message.User m ->
+      Message.User { m with base = meta m.base; text = redact "text" id m.text }
+  | Message.Synthetic m ->
+      Message.Synthetic
+        {
+          base = meta m.base;
+          text = redact "synthetic" id m.text;
+          description =
+            Option.map (redact "synthetic-description" id) m.description;
+        }
+  | Message.System m ->
+      Message.System
+        { m with base = meta m.base; text = redact "system" id m.text }
+  | Message.Assistant m ->
+      Message.Assistant
+        {
+          m with
+          base = meta m.base;
+          content =
+            List.map
+              (function
+                | Message.Text t ->
+                    Message.Text
+                      {
+                        text = redact "text" id t.text;
+                        native =
+                          Option.map
+                            (fun _ ->
+                              [
+                                ( "redacted",
+                                  Message.String ("text-native:" ^ id) );
+                              ])
+                            t.native;
+                      }
+                | Message.Reasoning r ->
+                    Message.Reasoning
+                      {
+                        r with
+                        text = redact "reasoning" id r.text;
+                        native =
+                          Option.map
+                            (fun _ ->
+                              [
+                                ( "redacted",
+                                  Message.String ("reasoning-native:" ^ id) );
+                              ])
+                            r.native;
+                      }
+                | Message.Tool t ->
+                    Message.Tool
+                      {
+                        t with
+                        native =
+                          Option.map
+                            (fun _ ->
+                              [
+                                ( "redacted",
+                                  Message.String ("tool-native:" ^ id) );
+                              ])
+                            t.native;
+                        state = sanitize_tool_state id t.state;
+                      })
+              m.content;
+        }
+  | Message.AgentSelected m -> Message.AgentSelected { m with base = meta m.base }
+  | Message.ModelSelected m -> Message.ModelSelected { m with base = meta m.base }
+  | Message.Idle m -> Message.Idle { m with base = meta m.base }
+
+let export entry ?(sanitize = false) () =
+  let session = entry.session in
+  let messages =
+    Session.history session |> List.filter is_settled
+    |> if sanitize then List.map sanitize_message else fun x -> x
+  in
+  let info =
+    if not sanitize then info_json entry
+    else
+      let title =
+        Option.map (redact "session-title" session.Session.id) session.title
+      in
+      let directory =
+        "/" ^ redact "session-directory" session.Session.id entry.directory
+      in
+      info_json
+        {
+          entry with
+          session = { session with Session.title = title };
+          directory;
+        }
+  in
+  Json.Object
+    [
+      ("info", info);
+      ( "messages",
+        Json.Array
+          (List.map
+             (fun m -> json_of_message_json (Message_json.to_json m))
+             messages) );
+    ]
+  |> Json.to_string_pretty
+  |> fun text -> text ^ eol
+
+let export_by_id store ~project_id ~directory ?(sanitize = false) session_id =
+  match Session_store.get store session_id with
+  | None -> Error (Printf.sprintf "Session not found: %s" session_id)
+  | Some session -> Ok (export { session; project_id; directory } ~sanitize ())
+
+(* export without an id in a non-interactive terminal *)
+let export_no_id_error =
+  "Pass a session ID when running without an interactive terminal"
+
+(* --- import --- *)
+
+type import_result = Imported of string | Already_exists
+
+let import_already_exists_output = "Session already exists" ^ eol
+
+let field name = function
+  | Json.Object fields -> List.assoc_opt name fields
+  | _ -> None
+
+let string_field name json =
+  match field name json with Some (Json.String s) -> Some s | _ -> None
+
+let int64_field name json =
+  match field name json with
+  | Some (Json.Number raw) -> Int64.of_string_opt raw
+  | _ -> None
+
+let model_of_json = function
+  | Json.Object _ as value -> (
+      match (string_field "id" value, string_field "providerID" value) with
+      | Some id, Some providerID ->
+          Some
+            {
+              Message.id;
+              providerID;
+              variant = string_field "variant" value;
+            }
+      | _ -> None)
+  | _ -> None
+
+(* Parse an exported transcript ({info, messages}); the server
+   validates it, including exports from earlier releases. *)
+let import_parse text =
+  match Json.parse text with
+  | Error e -> Error (Json.error_to_string e)
+  | Ok (Json.Object _ as data) -> (
+      match (field "info" data, field "messages" data) with
+      | Some info, Some (Json.Array raw_messages) -> (
+          match string_field "id" info with
+          | None -> Error "Missing session id in import data"
+          | Some session_id ->
+              let rec decode acc = function
+                | [] -> Ok (List.rev acc)
+                | raw :: rest -> (
+                    match
+                      Message_json.of_json (message_json_of_json raw)
+                    with
+                    | Ok message -> decode (message :: acc) rest
+                    | Error message -> Error message)
+              in
+              Result.map
+                (fun messages -> (info, session_id, List.filter is_settled messages))
+                (decode [] raw_messages))
+      | _ -> Error "Import data must contain info and messages")
+  | Ok _ -> Error "Import data must be a JSON object"
+
+let import_into store text =
+  match import_parse text with
+  | Error message -> Error message
+  | Ok (info, session_id, messages) ->
+      if Session_store.get store session_id <> None then Ok Already_exists
+      else
+        let ids = List.map Message.id messages in
+        let rec has_dup seen = function
+          | [] -> false
+          | id :: rest -> List.mem id seen || has_dup (id :: seen) rest
+        in
+        if has_dup [] ids then
+          Error
+            (Printf.sprintf "Session messages already exist: %s" session_id)
+        else
+          let parentID = string_field "parentID" info in
+          match parentID with
+          | Some parent_id when Session_store.get store parent_id = None ->
+              Error (Printf.sprintf "Session not found: %s" parent_id)
+          | _ ->
+              let time = field "time" info in
+              let created =
+                Option.bind time (int64_field "created")
+                |> Option.value ~default:(Message.now_ms ())
+              in
+              let updated =
+                Option.bind time (int64_field "updated")
+                |> Option.value ~default:created
+              in
+              let session : Session.t =
+                {
+                  id = session_id;
+                  parentID;
+                  agent = string_field "agent" info;
+                  model =
+                    Option.bind (field "model" info) model_of_json;
+                  title = string_field "title" info;
+                  time_created = created;
+                  time_updated = updated;
+                  messages_rev = List.rev messages;
+                }
+              in
+              ignore (Session_store.put store session);
+              Ok (Imported session_id)
+
+let import_output = function
+  | Imported session_id ->
+      Printf.sprintf "Imported session: %s%s" session_id eol
+  | Already_exists -> import_already_exists_output
