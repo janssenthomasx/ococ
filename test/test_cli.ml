@@ -17,6 +17,13 @@ let () =
   Unix.putenv "HOME" dir;
   Unix.putenv "OPENCODE_DB" (Filename.concat dir "opencode.db");
   Unix.putenv "OPENCODE_CONFIG_DIR" (Filename.concat dir "config");
+  (* No real catalog fetch or key in wiring tests: the free-model
+     catalog path is covered with mocks in test_free_live. *)
+  Unix.putenv "XDG_CACHE_HOME" (Filename.concat dir "cache");
+  Unix.putenv "OPENCODE_DISABLE_MODELS_FETCH" "1";
+  Unix.putenv "OPENCODE_MODELS_URL" "";
+  Unix.putenv "OPENCODE_MODELS_PATH" "";
+  Unix.putenv "OPENCODE_API_KEY" "";
   (* Help/version mirror opencode v2.5.1 *)
   assert (contains Cli.root_help "OpenCode command line interface");
   assert (contains Cli.root_help "opencode <subcommand> [flags] [<directory>]");

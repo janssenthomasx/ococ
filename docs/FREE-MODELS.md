@@ -92,13 +92,27 @@ OCaml 对应：`fetch_request`、`decode_fetch_response`、
 
 ## 本节实现与遗留差距
 
-- 已实现：`lib/free_models.ml`、`test/test_free_models.ml`
-  （未注册进 `test/dune`，合并时加 `test_free_models`）。
-- 未接线：cli/run/TUI 调用方尚未改走 `Free_models.prepare` 与
-  `default_model`；真实 catalog 拉取、KV 存储、bundled snapshot
-  打包、Refreshed 事件与后台定时 refresh 未实现（形状与判定已
-  备）；cache `base` 仍是 `Models_catalog` 的明文 JSON 而非
-  base64 gzip；dateCosts/promotion/speeds 未展开；Console
-  config（登录后 workspace providers/policy）不在本节。
-- free 模型真实推理请求（public key 发往 inference 端点）待
-  run/provider 接线小节用真实 catalog 验证，本节未联网。
+- 已实现：`lib/free_models.ml`、`test/test_free_models.ml`。
+- free-live 接线：cli context 经 `Catalog_fetch` 拉取/刷新/KV
+  cache catalog（`OPENCODE_MODELS_URL` / `OPENCODE_MODELS_PATH` /
+  `OPENCODE_DISABLE_MODELS_FETCH` 与原版 server-process 一致；
+  离线回退 cache 或空 catalog），`Models_catalog.prepare` 后叠加
+  配置再走 `Free_models.prepare`；无配置未登录时 `models` 列出
+  free 模型、`run` 默认偏好 free 模型，请求带 `Bearer public`
+  （anthropic 包为 `x-api-key: public`）与配套头
+  `User-Agent: opencode/stable/<version>/opencode`、
+  `x-opencode-session-id`、`x-session-affinity`、`X-Session-Id`、
+  `x-opencode-project`、`x-opencode-session`、
+  `x-opencode-client`。`FreeUsageLimitError` 映射为
+  `provider.free-limit` 与原版文案
+  `Free usage limit reached. Connect a provider or subscribe to
+  OpenCode Go to keep going, or switch models.`，不重试。
+  `test/test_free_live.ml` 用 mock catalog + inference 网关验证
+  全链路（不真实联网）。
+- 遗留差距：bundled snapshot 未内嵌（首次启动离线且无 cache
+  时 catalog 为空）；原版后台定时 refresh 在同步 shell 里是
+  stale cache 时内联 refresh；KV 为 cache 目录文件而非 SQLite
+  KV；dateCosts/promotion/speeds 未展开；`@ai-sdk/openai` 包
+  （Responses 协议）未路由，free 模型走 openai-compatible /
+  anthropic 两条已接协议；Console config（登录后 workspace
+  providers/policy）不在本节。

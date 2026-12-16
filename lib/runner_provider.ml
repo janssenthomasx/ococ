@@ -203,6 +203,7 @@ let no_route message =
 
 let session_error_type problem =
   match problem with
+  | "provider.free-limit" -> "provider.free-limit"
   | "rate-limit" -> "provider.rate-limit"
   | "quota" -> "provider.quota"
   | "context-overflow" | "payload-too-large" | "media-limit"
@@ -218,10 +219,26 @@ let session_error_type problem =
   | "provider-configuration" -> "unknown"
   | other -> "provider." ^ other
 
+(* to-session-error.ts: the opencode gateway's free-usage refusal
+   (429, error type FreeUsageLimitError) is its own session error,
+   not a retryable paid rate limit; the wording is the original's. *)
+let free_usage_limit_message =
+  "Free usage limit reached. Connect a provider or subscribe to \
+   OpenCode Go to keep going, or switch models."
+
+let is_free_usage_limit (error : Provider_transport.error) =
+  error.code = Some "FreeUsageLimitError"
+  || Provider_openai.contains_ci error.message "FreeUsageLimitError"
+
 let error_of_transport (error : Provider_transport.error) =
-  make_provider_error ?code:error.code ~retryable:error.retryable
-    ~type_:error.problem ~message:error.message ?status:error.status
-    ?retry_after_ms:error.retry_after_ms ()
+  if is_free_usage_limit error then
+    make_provider_error ?code:error.code ~retryable:false
+      ~type_:"provider.free-limit" ~message:free_usage_limit_message
+      ?status:error.status ?retry_after_ms:error.retry_after_ms ()
+  else
+    make_provider_error ?code:error.code ~retryable:error.retryable
+      ~type_:error.problem ~message:error.message ?status:error.status
+      ?retry_after_ms:error.retry_after_ms ()
 
 (* ---------- JSON helpers ---------- *)
 

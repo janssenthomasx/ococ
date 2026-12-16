@@ -678,6 +678,63 @@ type context = {
   agents : Agent.registry;
 }
 
+(* App identity for the companion request headers the gateway
+   requires (User-Agent opencode/<channel>/<version>/<client> and
+   x-opencode-client): channel is the release channel of this
+   build, client follows OPENCODE_CLIENT as in server-process.ts. *)
+let app_channel = "stable"
+
+let app_name () =
+  match Sys.getenv_opt "OPENCODE_CLIENT" with
+  | Some name when name <> "" -> name
+  | _ -> "opencode"
+
+let user_agent () =
+  Printf.sprintf "opencode/%s/%s/%s" app_channel version (app_name ())
+
+(* server-process.ts truthy(): only "1" / "true" (any case). *)
+let truthy_env name =
+  match Sys.getenv_opt name with
+  | Some value -> value = "1" || String.lowercase_ascii value = "true"
+  | None -> false
+
+let env_nonempty name =
+  match Sys.getenv_opt name with
+  | Some value when value <> "" -> Some value
+  | _ -> None
+
+(* Models catalog through Catalog_fetch, wired as server-process.ts
+   wires ModelsDev options: OPENCODE_MODELS_URL source,
+   OPENCODE_MODELS_PATH file, OPENCODE_DISABLE_MODELS_FETCH fetch
+   switch. Populate precedence is file > pending > KV cache >
+   bundled > fetch; a stale cache is refreshed (TTL/ETag inside
+   Catalog_fetch) and a refreshed catalog replaces the populated
+   one. Offline with no cache the catalog is empty and configured
+   providers still apply, instead of failing the command. The
+   original refreshes in the background on the TTL; this shell is
+   synchronous, so a stale cache refreshes inline. *)
+let load_catalog (paths : Global_paths.t) =
+  let options =
+    {
+      (Catalog_fetch.default_options ~app_version:version
+         ~user_agent:(user_agent ()) ~cache_dir:paths.cache) with
+      Catalog_fetch.source =
+        Option.value (env_nonempty "OPENCODE_MODELS_URL")
+          ~default:Models_catalog.default_source;
+      file = env_nonempty "OPENCODE_MODELS_PATH";
+      fetch_enabled = not (truthy_env "OPENCODE_DISABLE_MODELS_FETCH");
+    }
+  in
+  let fetch = Catalog_fetch.create options in
+  match Catalog_fetch.get fetch with
+  | Error _ -> []
+  | Ok base ->
+      if options.file = None && options.fetch_enabled && base <> [] then
+        match Catalog_fetch.refresh fetch with
+        | Catalog_fetch.Refreshed_catalog catalog -> catalog
+        | _ -> base
+      else base
+
 let load_context () =
   let paths = Global_paths.current () in
   let start = Sys.getcwd () in
@@ -712,12 +769,16 @@ let load_context () =
          (Credential.all credentials))
   in
   let connected = List.mem Free_models.provider_id connected_ids in
-  (* Catalog: configured providers/models over the (not yet bundled)
-     models.dev base, then the free-model transforms so signed-out
-     opencode free models are enabled with the public key. *)
+  (* Catalog: models.dev base through Catalog_fetch (populate /
+     refresh / KV cache, offline falls back to cache or empty),
+     prepared like the models-dev plugin, configured
+     providers/models overlaid, then the free-model transforms so
+     signed-out opencode free models are enabled with the public
+     key and paid opencode models are disabled. *)
   let catalog =
-    let base, _configured = Models_catalog.apply_config [] config in
-    Free_models.prepare ~getenv:Sys.getenv_opt ~connected base
+    let base = Models_catalog.prepare (load_catalog paths) in
+    let overlaid, _configured = Models_catalog.apply_config base config in
+    Free_models.prepare ~getenv:Sys.getenv_opt ~connected overlaid
   in
   let agents =
     Agent.apply_config ~home:paths.home
@@ -782,8 +843,8 @@ let runner_config ctx =
   in
   Runner_provider.create ~catalog:ctx.catalog ~credentials:ctx.credentials
     ~getenv:Sys.getenv_opt ?configured_model:ctx.config.Config.model
-    ?recent_model:recent ~app_version:version
-    ~project_id:(project_id_of (Sys.getcwd ())) ()
+    ?recent_model:recent ~app_name:(app_name ()) ~app_version:version
+    ~app_channel ~project_id:(project_id_of (Sys.getcwd ())) ()
 
 let agent_info ctx agent_id =
   match Agent.resolve ctx.agents (Some agent_id) with
@@ -862,9 +923,8 @@ let integrations ctx =
         ~env_names:(provider_env_names ctx id) ~getenv:Sys.getenv_opt)
     ids
 
-(* Models come only from configured providers.<id>.models; the
-   models.dev catalog sync is a later segment, so unconfigured
-   installs list nothing rather than an invented catalog. *)
+(* Configured providers.<id>.models are listed alongside the
+   usable catalog models (signed out, the opencode free models). *)
 let configured_models ctx =
   List.concat_map
     (fun (provider_id, provider) ->
