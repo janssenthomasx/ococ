@@ -1,0 +1,87 @@
+# 对照测量：OCaml 版 vs 原版 opencode
+
+按 docs/ALIGNMENT.md 第 8 小节：启动、RSS、冷编译、产物大小，
+与原版同机同法对照。脚本：`bench/compare.sh`（可复现，
+`sh bench/compare.sh [runs]`）。
+
+## 方法
+
+- 原版：已安装二进制 `~/.opencode/bin/opencode`，opencode v2.5.1；
+  只运行 `--version` / `--help` / `debug paths`，不启动 TUI、不登录；
+  原版源码未编译、未运行。
+- OCaml 版：本仓库 `dune build` 产物 `_build/default/bin/main.exe`，
+  本地 commit `96256b2`（测量时）。
+- 启动时间：每命令预热 3 次丢弃，再测 21 次，stdout/stderr 丢弃，
+  fork/exec/wait4 墙钟计时，报中位/min/max。
+- RSS：同一 wait4 的 `ru_maxrss`（子进程峰值），报 21 次中位。
+- 冷编译：`dune clean` 后 `dune build` 墙钟；热编译为紧接着的
+  无变更 `dune build`。原版无对应冷编译（不编译原版源码），
+  只对照产物大小。
+- 先核对三条命令两边输出逐字一致（diff 无差异），再测速，
+  保证测的是同一语义。
+
+## 环境
+
+- 2026-12-16 19:01 CST（第一轮）/ 19:02 CST（第二轮）
+- Linux 7.0.0-57-generic x86_64，可见 4 核，7.8GiB 内存
+- OCaml 4.14.1，dune 3.25.0
+- 测量时机器有其他并发开发线在编译（load average 约 2.3–4.2），
+  第二轮明显受争用影响，见限制一节。
+
+## 数据
+
+### 产物与编译
+
+| 项 | OCaml 版 | 原版 |
+|---|---:|---:|
+| 产物大小 | 3,039,944 B（2.90 MiB） | 274,344,112 B（261.63 MiB） |
+| 冷编译 | 13.08 s（第一轮）/ 32.17 s（第二轮，争用） | 不测（不编译原版源码） |
+| 热编译（无变更） | 0.13 s / 1.08 s（争用） | — |
+
+产物大小比：原版约为 OCaml 版的 90.2 倍。
+
+### 启动时间与峰值 RSS（第一轮，争用较轻）
+
+| 命令 | 版本 | 中位 ms | min ms | max ms | 峰值 RSS 中位 MiB |
+|---|---|---:|---:|---:|---:|
+| opencode --version | 原版 | 146.5 | 121.8 | 250.7 | 83.8 |
+| opencode --version | OCaml | 3.7 | 2.8 | 9.9 | 8.4 |
+| opencode --help | 原版 | 152.1 | 116.7 | 301.3 | 83.8 |
+| opencode --help | OCaml | 3.0 | 2.8 | 3.9 | 8.5 |
+| opencode debug paths | 原版 | 158.0 | 122.7 | 315.2 | 83.8 |
+| opencode debug paths | OCaml | 3.0 | 2.8 | 24.5 | 8.5 |
+
+### 第二轮（机器争用严重，仅作噪声参考）
+
+| 命令 | 版本 | 中位 ms | min ms | max ms | 峰值 RSS 中位 MiB |
+|---|---|---:|---:|---:|---:|
+| opencode --version | 原版 | 1367.7 | 524.6 | 3075.1 | 83.6 |
+| opencode --version | OCaml | 16.9 | 3.9 | 106.6 | 8.3 |
+| opencode --help | 原版 | 1381.4 | 430.0 | 2440.4 | 83.6 |
+| opencode --help | OCaml | 19.7 | 3.3 | 80.4 | 8.2 |
+| opencode debug paths | 原版 | 1132.4 | 782.1 | 2622.6 | 83.4 |
+| opencode debug paths | OCaml | 10.4 | 3.3 | 73.9 | 8.2 |
+
+## 结论
+
+- 启动：OCaml 版中位约 3–4 ms，原版约 147–158 ms，约快 40–50 倍；
+  即使在争用轮次，OCaml 版 min 仍约 3–4 ms。
+- RSS：OCaml 版峰值约 8.4 MiB，原版约 83.8 MiB，约 1/10；
+  两轮 RSS 中位稳定，不受 CPU 争用影响。
+- 产物：2.90 MiB vs 261.63 MiB，约 1/90。
+- 冷编译：无争用时约 13 s 全量重建；热编译约 0.13 s。
+
+## 限制与差距
+
+- 只测了三条无副作用短命令；未测 TUI 启动、service 拉起、
+  一轮真实流式对话（无已确认的 provider/model/凭据，不编造）。
+  原版这三条命令不拉起 background service，OCaml 版亦然，
+  对照口径一致，但不能外推到完整会话负载。
+- 测量时有并发编译争用，墙钟中位偏高且波动大（第二轮原版
+  中位涨到 1.1–1.4 s）；min 与第一轮中位更接近真实启动成本。
+  机器空闲时应重跑 `bench/compare.sh` 更新本表。
+- OCaml 版功能仍在逐段补齐，产物与 RSS 会随小节增长；
+  本表是 commit `96256b2` 时的快照，后续小节后需复测。
+- 原版产物包含完整运行时与全部功能，OCaml 版尚未 1:1 补齐
+  全部语义，大小/RSS 优势有一部分来自功能未完备，不能当作
+  最终结论。
