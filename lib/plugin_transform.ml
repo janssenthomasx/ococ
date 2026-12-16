@@ -492,3 +492,570 @@ let reverse_handler client method_name params =
     when List.mem domain [ "agent"; "command"; "provider"; "model" ] ->
       client.reload domain
   | _ -> Error ("Reverse RPC is not available: " ^ method_name)
+
+(* ---------- State: group / batch / notify (core/src/state.ts) ---------- *)
+
+(* Synchronous transcription of core/state.ts. Effects become plain
+   thunks; Scope finalizers become the returned dispose function.
+   Semantics kept 1:1:
+   - reads rebuild lazily when dirty, replaying transforms in
+     registration order over a fresh initial state; a grouped
+     transform that throws disables its whole group (all its
+     registrations detach, report fires with a refresh thunk) and
+     the read restarts from a fresh candidate; an ungrouped throw
+     propagates.
+   - every registration/disposal/reload invalidates (revision+1)
+     and notifies once applied; a batch coalesces notifications
+     into one per State at batch end (reads inside stay fresh,
+     nothing rolls back, nested batches join the outer one);
+     a shutdown batch closes changed States permanently and they
+     never notify again.
+   - registering into a failed group is a no-op registration. *)
+module State = struct
+  type failure = { state : string; cause : exn }
+
+  type group = {
+    mutable failed : bool;
+    mutable registrations : grouped_registration list;
+    report : failure -> (unit -> unit) -> unit;
+  }
+
+  and grouped_registration = {
+    remove : unit -> bool;
+    notify : unit -> unit;
+  }
+
+  let group report = { failed = false; registrations = []; report }
+
+  let group_failed group = group.failed
+
+  let disable group failure =
+    if not group.failed then begin
+      group.failed <- true;
+      let notifications = ref [] in
+      List.iter
+        (fun registration ->
+          ignore (registration.remove ());
+          if not (List.exists (fun n -> n == registration.notify) !notifications)
+          then notifications := registration.notify :: !notifications)
+        group.registrations;
+      group.report failure (fun () ->
+          List.iter (fun notify -> notify ()) (List.rev !notifications))
+    end
+
+  type batch = {
+    mutable active : bool;
+    shutdown : bool;
+    mutable notifications : (unit -> unit) list;
+  }
+
+  let current_batch : batch option ref = ref None
+  let current_group : group option ref = ref None
+
+  let with_group group run =
+    let previous = !current_group in
+    current_group := Some group;
+    Fun.protect ~finally:(fun () -> current_group := previous) run
+
+  let run_batch shutdown run =
+    match !current_batch with
+    | Some batch when batch.active && not shutdown -> run ()
+    | _ ->
+        let batch = { active = true; shutdown; notifications = [] } in
+        let previous = !current_batch in
+        current_batch := Some batch;
+        let exit =
+          Fun.protect
+            ~finally:(fun () -> current_batch := previous)
+            (fun () ->
+              match run () with
+              | value -> Ok value
+              | exception cause -> Error cause)
+        in
+        batch.active <- false;
+        let first_error = ref None in
+        List.iter
+          (fun notify ->
+            match notify () with
+            | () -> ()
+            | exception cause ->
+                if !first_error = None then first_error := Some cause)
+          (List.rev batch.notifications);
+        (match (exit, !first_error) with
+        | Error cause, _ -> raise cause
+        | Ok _, Some cause -> raise cause
+        | Ok value, None -> value)
+
+  let batch run = run_batch false run
+  let shutdown run = run_batch true run
+
+  (* State.changes: notify only when the serialized projection
+     differs from the last notified value; first always runs. *)
+  let changes project notify =
+    let published = ref None in
+    fun state ->
+      let next = Json.to_string (project state) in
+      if !published <> Some next then begin
+        published := Some next;
+        notify state
+      end
+
+  type ('state, 'editor) t = {
+    name : string;
+    initial : unit -> 'state;
+    editor : 'state -> 'editor;
+    notify_state : ('state -> unit) option;
+    mutable value : 'state;
+    mutable transforms : transform list;
+    mutable dirty : bool;
+    mutable closed : bool;
+    mutable version : int;
+    mutable notify_thunk : (unit -> unit) option;
+  }
+
+  and transform = {
+    run : Obj.t -> unit;
+    transform_group : group option;
+  }
+
+  let create ?(name = "anonymous") ~initial ~editor ?notify () =
+    {
+      name;
+      initial;
+      editor;
+      notify_state = notify;
+      value = initial ();
+      transforms = [];
+      dirty = false;
+      closed = false;
+      version = 0;
+      notify_thunk = None;
+    }
+
+  let invalidate state =
+    state.dirty <- true;
+    state.version <- state.version + 1
+
+  let revision state = state.version
+
+  let rec get state =
+    if state.closed || not state.dirty then state.value
+    else begin
+      let started = state.version in
+      let next = state.initial () in
+      let editor = state.editor next in
+      let rec apply = function
+        | [] -> ()
+        | transform :: rest ->
+            (match transform.run (Obj.repr editor) with
+            | () -> ()
+            | exception cause -> (
+                match transform.transform_group with
+                | None -> raise cause
+                | Some group ->
+                    disable group { state = state.name; cause }));
+            if state.version = started then apply rest
+      in
+      apply state.transforms;
+      if state.version <> started then get state
+      else begin
+        state.value <- next;
+        state.dirty <- false;
+        state.value
+      end
+    end
+
+  (* One stable notify thunk per State, so a batch holds it once. *)
+  let notify_thunk state =
+    match state.notify_thunk with
+    | Some thunk -> thunk
+    | None ->
+        let thunk =
+          match state.notify_state with
+          | None -> fun () -> ()
+          | Some notify -> fun () -> if not state.closed then notify (get state)
+        in
+        state.notify_thunk <- Some thunk;
+        thunk
+
+  let changed state =
+    if not state.closed then begin
+      invalidate state;
+      match !current_batch with
+      | Some batch when batch.active ->
+          if batch.shutdown then state.closed <- true
+          else begin
+            let notify = notify_thunk state in
+            if not (List.exists (fun n -> n == notify) batch.notifications)
+            then batch.notifications <- notify :: batch.notifications
+          end
+      | _ -> notify_thunk state ()
+    end
+
+  let transform state update =
+    let group = !current_group in
+    match group with
+    | Some group when group.failed -> fun () -> ()
+    | _ ->
+        let entry =
+          {
+            run = (fun editor -> update (Obj.obj editor));
+            transform_group = group;
+          }
+        in
+        let registration_ref = ref None in
+        let registration =
+          {
+            remove =
+              (fun () ->
+                if List.exists (fun t -> t == entry) state.transforms then begin
+                  state.transforms <-
+                    List.filter (fun t -> t != entry) state.transforms;
+                  (match group with
+                  | Some group ->
+                      group.registrations <-
+                        List.filter
+                          (fun r -> Some r != !registration_ref)
+                          group.registrations
+                  | None -> ());
+                  invalidate state;
+                  true
+                end
+                else false);
+            notify = (fun () -> changed state);
+          }
+        in
+        registration_ref := Some registration;
+        state.transforms <- state.transforms @ [ entry ];
+        (match group with
+        | Some group -> group.registrations <- registration :: group.registrations
+        | None -> ());
+        changed state;
+        fun () -> if registration.remove () then changed state
+
+  let reload state = changed state
+end
+
+(* ---------- domain registries over State ---------- *)
+
+(* The four transform domains as live registries seeded from the
+   real catalogs (agent/command/provider/model *.ts): initial state
+   is the seed, plugin transforms replay over it, notify publishes
+   the domain *.updated event through State.changes where the
+   original does (agent/command), provider/model notify directly. *)
+type domain_registry = {
+  agents : (agent_state ref, agent_editor) State.t;
+  commands : (command_state ref, command_editor) State.t;
+  providers : (provider_state ref, provider_editor) State.t;
+  models : (model_state ref, model_editor) State.t;
+  events : string list ref;
+}
+
+let agent_state_of_json value =
+  let agents =
+    match field "agents" value with
+    | Some (Json.Array items) ->
+        List.filter_map
+          (fun agent ->
+            Option.map (fun id -> (id, agent)) (string_field "id" agent))
+          items
+    | Some (Json.Object fields) -> fields
+    | _ -> []
+  in
+  { agents; default = string_field "default" value }
+
+let command_state_of_json = function
+  | Json.Array items ->
+      List.filter_map
+        (fun command ->
+          Option.map (fun name -> (name, command)) (string_field "name" command))
+        items
+  | Json.Object fields -> fields
+  | _ -> []
+
+let provider_record_of_json value =
+  match field "provider" value with
+  | Some provider ->
+      let models =
+        match field "models" value with
+        | Some (Json.Array items) -> index_models items
+        | Some (Json.Object fields) -> fields
+        | _ -> []
+      in
+      Some
+        {
+          provider;
+          models;
+          source_connection =
+            (match field "sourceConnection" value with
+            | Some Json.Null | None -> None
+            | Some other -> Some other);
+        }
+  | None -> None
+
+let provider_state_of_json = function
+  | Json.Array items ->
+      List.filter_map
+        (fun item ->
+          Option.bind (provider_record_of_json item) (fun record ->
+              Option.map
+                (fun id -> (id, record))
+                (string_field "id" record.provider)))
+        items
+  | Json.Object fields ->
+      List.filter_map
+        (fun (id, item) ->
+          Option.map (fun record -> (id, record)) (provider_record_of_json item))
+        fields
+  | _ -> []
+
+let model_state_of_json providers value =
+  let models =
+    match field "models" value with
+    | Some (Json.Object fields) ->
+        List.map
+          (fun (provider_id, models) ->
+            ( provider_id,
+              match models with
+              | Json.Array items -> index_models items
+              | Json.Object fields -> fields
+              | _ -> [] ))
+          fields
+    | _ -> []
+  in
+  let default_model =
+    match field "defaultModel" value with
+    | Some default -> (
+        match
+          (string_field "providerID" default, string_field "modelID" default)
+        with
+        | Some provider_id, Some model_id -> Some (provider_id, model_id)
+        | _ -> None)
+    | None -> None
+  in
+  { models; default_model; providers }
+
+(* Editors mutate a ref cell so State rebuilds produce fresh state
+   values while earlier reads stay untouched. *)
+let agent_editor_ref cell =
+  let editor, get = agent_editor !cell in
+  let sync () = cell := get () in
+  {
+    agent_list = editor.agent_list;
+    agent_get = editor.agent_get;
+    agent_default = (fun id -> editor.agent_default id; sync ());
+    agent_update = (fun id update -> editor.agent_update id update; sync ());
+    agent_remove = (fun id -> editor.agent_remove id; sync ());
+  }
+
+let command_editor_ref cell =
+  let editor, get = command_editor !cell in
+  { command_add = (fun definition -> editor.command_add definition; cell := get ()) }
+
+let provider_editor_ref cell =
+  let editor, get = provider_editor !cell in
+  let sync () = cell := get () in
+  {
+    provider_list = editor.provider_list;
+    provider_get = editor.provider_get;
+    provider_add = (fun record -> editor.provider_add record; sync ());
+    provider_update =
+      (fun id update -> editor.provider_update id update; sync ());
+    provider_remove = (fun id -> editor.provider_remove id; sync ());
+    provider_models_set =
+      (fun id models -> editor.provider_models_set id models; sync ());
+    provider_models_update =
+      (fun p m update -> editor.provider_models_update p m update; sync ());
+    provider_models_remove =
+      (fun p m -> editor.provider_models_remove p m; sync ());
+  }
+
+let model_editor_ref cell =
+  let editor, get = model_editor !cell in
+  let sync () = cell := get () in
+  {
+    model_list = editor.model_list;
+    model_get = editor.model_get;
+    model_update = (fun p m update -> editor.model_update p m update; sync ());
+    model_remove = (fun p m -> editor.model_remove p m; sync ());
+    model_default_get = editor.model_default_get;
+    model_default_set = (fun p m -> editor.model_default_set p m; sync ());
+    model_provider_list = editor.model_provider_list;
+    model_provider_get = editor.model_provider_get;
+  }
+
+let create_registry ?(seed = Json.Object []) ?on_event () =
+  let events = ref [] in
+  let publish event =
+    events := !events @ [ event ];
+    Option.iter (fun on_event -> on_event event) on_event
+  in
+  let seed_field name =
+    Option.value (field name seed) ~default:(Json.Object [])
+  in
+  let agent_seed = agent_state_of_json (seed_field "agent") in
+  let command_seed = command_state_of_json (seed_field "command") in
+  let provider_seed = provider_state_of_json (seed_field "provider") in
+  let model_seed = model_state_of_json provider_seed (seed_field "model") in
+  {
+    agents =
+      State.create ~name:"agent"
+        ~initial:(fun () -> ref agent_seed)
+        ~editor:agent_editor_ref
+        ~notify:
+          (State.changes
+             (fun cell -> Json.Array (agent_list_sorted !cell))
+             (fun _ -> publish "agent.updated"))
+        ();
+    commands =
+      State.create ~name:"command"
+        ~initial:(fun () -> ref command_seed)
+        ~editor:command_editor_ref
+        ~notify:
+          (State.changes
+             (fun cell -> Json.Array (List.map snd !cell))
+             (fun _ -> publish "command.updated"))
+        ();
+    providers =
+      State.create ~name:"provider"
+        ~initial:(fun () -> ref provider_seed)
+        ~editor:provider_editor_ref
+        ~notify:(fun _ -> publish "provider.updated")
+        ();
+    models =
+      State.create ~name:"model"
+        ~initial:(fun () -> ref model_seed)
+        ~editor:model_editor_ref
+        ~notify:(fun _ -> publish "model.updated")
+        ();
+    events;
+  }
+
+let registry_agents registry = !(State.get registry.agents)
+let registry_commands registry = !(State.get registry.commands)
+let registry_providers registry = !(State.get registry.providers)
+let registry_models registry = !(State.get registry.models)
+let registry_events registry = !(registry.events)
+
+(* Seed shape plugin_js load expects (record.seed): agent
+   {agents:{id:agent},default}, command {name:info}, provider
+   {id:{provider,models:{id:model},sourceConnection}}, model
+   {models:{providerID:{id:model}},defaultModel,providers}. *)
+let registry_seed_json registry =
+  let agents = registry_agents registry in
+  let providers = registry_providers registry in
+  let models = registry_models registry in
+  let provider_json (id, record) =
+    ( id,
+      Json.Object
+        ([
+           ("provider", record.provider);
+           ("models", Json.Object record.models);
+         ]
+        @
+        match record.source_connection with
+        | Some connection -> [ ("sourceConnection", connection) ]
+        | None -> []) )
+  in
+  Json.Object
+    [
+      ( "agent",
+        Json.Object
+          (("agents", Json.Object agents.agents)
+          ::
+          (match agents.default with
+           | Some default -> [ ("default", Json.String default) ]
+           | None -> [])) );
+      ("command", Json.Object (registry_commands registry));
+      ("provider", Json.Object (List.map provider_json providers));
+      ( "model",
+        Json.Object
+          ([
+             ( "models",
+               Json.Object
+                 (List.map
+                    (fun (id, models) -> (id, Json.Object models))
+                    models.models) );
+             ("providers", Json.Object (List.map provider_json providers));
+           ]
+          @
+          match models.default_model with
+          | Some (provider_id, model_id) ->
+              [
+                ( "defaultModel",
+                  Json.Object
+                    [
+                      ("providerID", Json.String provider_id);
+                      ("modelID", Json.String model_id);
+                    ] );
+              ]
+          | None -> []) );
+    ]
+
+(* Apply one plugin's transform snapshot (plugin_js loaded.transforms)
+   as a grouped registration per domain: the snapshot replaces the
+   seeded entries it names, exactly the editor operations the
+   plugin performed. A failure while replaying disables the group
+   (State.group) and reports through [report]; dispose removes the
+   plugin's contribution and rebuilds. *)
+let apply_snapshot registry ~report snapshot =
+  let group =
+    State.group (fun failure refresh ->
+        report failure.State.state (Printexc.to_string failure.State.cause);
+        refresh ())
+  in
+  let disposers = ref [] in
+  State.with_group group (fun () ->
+      State.batch (fun () ->
+          (match field "agent" snapshot with
+          | Some agent ->
+              let state = agent_state_of_json agent in
+              disposers :=
+                State.transform registry.agents (fun editor ->
+                    List.iter
+                      (fun (id, value) ->
+                        editor.agent_update id (fun _ -> clone value))
+                      state.agents;
+                    Option.iter (fun id -> editor.agent_default (Some id)) state.default)
+                :: !disposers
+          | None -> ());
+          (match field "command" snapshot with
+          | Some command ->
+              let state = command_state_of_json command in
+              disposers :=
+                State.transform registry.commands (fun editor ->
+                    List.iter
+                      (fun (_, value) -> editor.command_add (clone value))
+                      state)
+                :: !disposers
+          | None -> ());
+          (match field "provider" snapshot with
+          | Some provider ->
+              let state = provider_state_of_json provider in
+              disposers :=
+                State.transform registry.providers (fun editor ->
+                    List.iter
+                      (fun (_, record) -> editor.provider_add record)
+                      state)
+                :: !disposers
+          | None -> ());
+          match field "model" snapshot with
+          | Some model ->
+              let state = model_state_of_json [] model in
+              disposers :=
+                State.transform registry.models (fun editor ->
+                    List.iter
+                      (fun (provider_id, models) ->
+                        List.iter
+                          (fun (model_id, value) ->
+                            editor.model_update provider_id model_id
+                              (fun _ -> clone value))
+                          models)
+                      state.models;
+                    Option.iter
+                      (fun (provider_id, model_id) ->
+                        editor.model_default_set provider_id model_id)
+                      state.default_model)
+                :: !disposers
+          | None -> ()));
+  fun () -> State.batch (fun () -> List.iter (fun dispose -> dispose ()) !disposers)

@@ -152,12 +152,14 @@ type loaded_plugin = {
   loaded : Plugin_js.loaded option;
   plugin_target : string;
   plugin_revision : string;
+  dispose_transforms : unit -> unit;
 }
 
 type t = {
   host : Plugin_js.host option;
   plugins : loaded_plugin list;
   diagnostics : string list;
+  registry : Plugin_transform.domain_registry;
 }
 
 let infos wiring = List.map (fun plugin -> plugin.info) wiring.plugins
@@ -204,7 +206,15 @@ let source_of (item : plan_item) =
    only when something is loadable). One plugin's failure is its
    own failed state; the rest still load, in plan order. *)
 let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
-    (plan : plan) : t =
+    ?registry_seed ?on_registry_event ?registry:given_registry (plan : plan) :
+    t =
+  let registry =
+    match given_registry with
+    | Some registry -> registry
+    | None ->
+        Plugin_transform.create_registry ?seed:registry_seed
+          ?on_event:on_registry_event ()
+  in
   let host = ref given_host in
   let host_error = ref None in
   let ensure_host () =
@@ -253,6 +263,7 @@ let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
             loaded = None;
             plugin_target = item.target;
             plugin_revision = revision;
+            dispose_transforms = (fun () -> ());
           }
         in
         match entrypoint_of item with
@@ -263,19 +274,33 @@ let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
             | Ok host -> (
                 match
                   Plugin_js.load ?timeout_ms
-                    ~options:(Json.Object item.options) ~location host ~path
+                    ~options:(Json.Object item.options) ~location
+                    ~state:(Plugin_transform.registry_seed_json registry)
+                    host ~path
                 with
                 | Error message -> failed message
                 | Ok loaded ->
+                    let diagnostics = ref [] in
+                    let dispose_transforms =
+                      Plugin_transform.apply_snapshot registry
+                        ~report:(fun state cause ->
+                          diagnostics :=
+                            Printf.sprintf
+                              "plugin %s transform failed in %s: %s" loaded.id
+                              state cause
+                            :: !diagnostics)
+                        loaded.transforms
+                    in
                     {
                       info = { base_info with id = Some loaded.id };
                       loaded = Some loaded;
                       plugin_target = item.target;
                       plugin_revision = revision;
+                      dispose_transforms;
                     })))
       plan.items
   in
-  { host = !host; plugins; diagnostics = plan.diagnostics }
+  { host = !host; plugins; diagnostics = plan.diagnostics; registry }
 
 let shutdown wiring =
   match wiring.host with
@@ -892,6 +917,7 @@ let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
        |> List.filter (fun plugin -> not (keep plugin))
        |> List.rev
        |> List.iter (fun plugin ->
+              plugin.dispose_transforms ();
               match plugin.loaded with
               | Some loaded ->
                   ignore
@@ -920,7 +946,7 @@ let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
                 previous.plugins
             in
             let fresh =
-              load ?host ?timeout_ms ~location
+              load ?host ?timeout_ms ~location ~registry:previous.registry
                 { items = [ item ]; diagnostics = [] }
             in
             match fresh.plugins with
@@ -946,4 +972,4 @@ let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
             | _ -> assert false))
       plan.items
   in
-  { host; plugins; diagnostics = plan.diagnostics }
+  { host; plugins; diagnostics = plan.diagnostics; registry = previous.registry }
