@@ -112,6 +112,7 @@ let options ~port ~cache_dir =
        ~user_agent:"opencode/2.5.1" ~cache_dir) with
     Catalog_fetch.source = Printf.sprintf "http://127.0.0.1:%d" port;
     retry_base_ms = 1;
+    snapshot_enabled = false;
   }
 
 let provider_ids catalog =
@@ -244,6 +245,7 @@ let () =
     {
       (options ~port:1 ~cache_dir:cache_dir2) with
       Catalog_fetch.bundled = Some bundled;
+      snapshot_enabled = true;
     }
   in
   let tb = Catalog_fetch.create opts_b in

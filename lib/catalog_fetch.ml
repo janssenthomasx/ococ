@@ -25,6 +25,7 @@ let event_to_json = function Refreshed -> Json.Object []
    is base64-encoded gzipped JSON of normalized snapshots. *)
 type bundled =
   | Raw_text of string
+  | Raw_gzip_base64 of string
   | Compiled of { base : string; date_costs : Json.t }
 
 type options = {
@@ -51,7 +52,7 @@ let default_options ~app_version ~user_agent ~cache_dir =
     app_version;
     user_agent;
     cache_dir;
-    bundled = None;
+    bundled = Some (Raw_gzip_base64 Catalog_snapshot.gzip_base64);
     curl_path = "curl";
     timeout_seconds = 10;
     retries = 2;
@@ -565,6 +566,14 @@ let fetch_api t ~etag =
 (* --- bundled snapshot --- *)
 
 let decode_bundled = function
+  | Raw_gzip_base64 encoded -> (
+      match Option.bind (base64_decode encoded) gunzip_text with
+      | Some text -> (
+          match Json.parse text with
+          | Ok (Json.Object _ as value) ->
+              Some (Models_catalog.decode_catalog value)
+          | _ -> None)
+      | None -> None)
   | Raw_text text -> (
       match Json.parse text with
       | Ok (Json.Object _ as value) ->
@@ -582,6 +591,8 @@ let bundled_of_json value =
 
 let bundled_to_json = function
   | Raw_text text -> Json.Object [ ("raw", Json.String text) ]
+  | Raw_gzip_base64 encoded ->
+      Json.Object [ ("rawGzipBase64", Json.String encoded) ]
   | Compiled { base; date_costs } ->
       Json.Object [ ("base", Json.String base); ("dateCosts", date_costs) ]
 
