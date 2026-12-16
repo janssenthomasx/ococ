@@ -1,0 +1,762 @@
+(* models.dev catalog fetch / KV cache / bundled snapshot.
+
+   Alignment source (read as plain text only):
+   packages/core/src/models-dev.ts (layer: populate, refresh,
+   fetchApi, loadFromCache, writeCache, bundledSnapshot, cacheKey),
+   packages/core/src/models-dev/bundled.ts (raw snapshot.txt in dev,
+   pre-normalized gzipped CompiledSnapshot in production builds),
+   packages/schema/src/models-dev.ts (Refreshed event).
+
+   The pure request/response/refresh-decision shapes live in
+   Free_models; this module is the effectful shell around them:
+   curl subprocess fetch (10s timeout, transient retry), a
+   file-backed KV store keyed exactly like the original
+   (models-dev:v8:catalog[:meta]), base64-gzipped cache base, and
+   the populate precedence file > pending > cache > bundled > fetch. *)
+
+let event_type = "models-dev.refreshed"
+
+type event = Refreshed
+
+let event_to_json = function Refreshed -> Json.Object []
+
+(* Bundled snapshot shapes from bundled.ts: a raw catalog JSON text
+   (snapshot.txt) or a compiled {base, dateCosts} payload where base
+   is base64-encoded gzipped JSON of normalized snapshots. *)
+type bundled =
+  | Raw_text of string
+  | Compiled of { base : string; date_costs : Json.t }
+
+type options = {
+  source : string;
+  file : string option;
+  fetch_enabled : bool;
+  snapshot_enabled : bool;
+  app_version : string;
+  user_agent : string;
+  cache_dir : string;
+  bundled : bundled option;
+  curl_path : string;
+  timeout_seconds : int;
+  retries : int;
+  retry_base_ms : int;
+}
+
+let default_options ~app_version ~user_agent ~cache_dir =
+  {
+    source = Models_catalog.default_source;
+    file = None;
+    fetch_enabled = true;
+    snapshot_enabled = true;
+    app_version;
+    user_agent;
+    cache_dir;
+    bundled = None;
+    curl_path = "curl";
+    timeout_seconds = 10;
+    retries = 2;
+    retry_base_ms = 200;
+  }
+
+type t = {
+  options : options;
+  mutable pending : Models_catalog.catalog option;
+  mutable memory_meta : Models_catalog.cache_meta option;
+  mutable cached : Models_catalog.catalog option;
+  mutable bundled_cache : (string * Models_catalog.catalog) option;
+}
+
+let now_ms () = Unix.gettimeofday () *. 1000.
+
+let utc_day () =
+  let tm = Unix.gmtime (Unix.gettimeofday ()) in
+  Printf.sprintf "%04d-%02d-%02d" (tm.Unix.tm_year + 1900) (tm.Unix.tm_mon + 1)
+    tm.Unix.tm_mday
+
+(* --- subprocess capture (temp files, no pipe deadlock) --- *)
+
+let run_capture prog args input =
+  let in_path = Filename.temp_file "catalog-fetch-in" ".tmp" in
+  let out_path = Filename.temp_file "catalog-fetch-out" ".tmp" in
+  let err_path = Filename.temp_file "catalog-fetch-err" ".tmp" in
+  Fun.protect
+    ~finally:(fun () ->
+      List.iter
+        (fun path -> try Sys.remove path with Sys_error _ -> ())
+        [ in_path; out_path; err_path ])
+    (fun () ->
+      (match input with
+       | Some text ->
+           let channel = open_out_bin in_path in
+           output_string channel text;
+           close_out channel
+       | None -> ());
+      let in_fd = Unix.openfile in_path [ Unix.O_RDONLY ] 0 in
+      let out_fd = Unix.openfile out_path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+      let err_fd = Unix.openfile err_path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+      let pid =
+        try
+          Unix.create_process prog (Array.of_list (prog :: args)) in_fd out_fd
+            err_fd
+        with Unix.Unix_error (err, _, _) ->
+          Unix.close in_fd;
+          Unix.close out_fd;
+          Unix.close err_fd;
+          raise (Failure (Unix.error_message err))
+      in
+      Unix.close in_fd;
+      Unix.close out_fd;
+      Unix.close err_fd;
+      let _, status = Unix.waitpid [] pid in
+      let read path =
+        let channel = open_in_bin path in
+        Fun.protect
+          ~finally:(fun () -> close_in_noerr channel)
+          (fun () -> really_input_string channel (in_channel_length channel))
+      in
+      let code =
+        match status with
+        | Unix.WEXITED code -> code
+        | Unix.WSIGNALED signal -> 128 + signal
+        | Unix.WSTOPPED signal -> 128 + signal
+      in
+      (code, read out_path, read err_path))
+
+(* --- base64 (pure) + gzip (system gzip, as sqlite3/curl engines) --- *)
+
+let base64_alphabet =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+let base64_encode text =
+  let length = String.length text in
+  let buf = Buffer.create ((length + 2) / 3 * 4) in
+  let rec loop i =
+    if i < length then begin
+      let a = Char.code text.[i] in
+      let b = if i + 1 < length then Char.code text.[i + 1] else 0 in
+      let c = if i + 2 < length then Char.code text.[i + 2] else 0 in
+      Buffer.add_char buf base64_alphabet.[a lsr 2];
+      Buffer.add_char buf base64_alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      Buffer.add_char buf
+        (if i + 1 < length then
+           base64_alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+         else '=');
+      Buffer.add_char buf
+        (if i + 2 < length then base64_alphabet.[c land 63] else '=');
+      loop (i + 3)
+    end
+  in
+  loop 0;
+  Buffer.contents buf
+
+let base64_decode text =
+  let value = function
+    | 'A' .. 'Z' as c -> Char.code c - Char.code 'A'
+    | 'a' .. 'z' as c -> Char.code c - Char.code 'a' + 26
+    | '0' .. '9' as c -> Char.code c - Char.code '0' + 52
+    | '+' -> 62
+    | '/' -> 63
+    | '=' -> -1
+    | _ -> -2
+  in
+  let clean =
+    String.concat ""
+      (String.split_on_char '\n' text |> List.map String.trim)
+  in
+  let length = String.length clean in
+  if length mod 4 <> 0 then None
+  else
+    let buf = Buffer.create (length / 4 * 3) in
+    let ok = ref true in
+    let rec loop i =
+      if i < length && !ok then begin
+        let v j = value clean.[i + j] in
+        let a, b, c, d = (v 0, v 1, v 2, v 3) in
+        if a < 0 || b < 0 || c = -2 || d = -2 then ok := false
+        else begin
+          Buffer.add_char buf (Char.chr ((a lsl 2) lor (b lsr 4)));
+          if c >= 0 then
+            Buffer.add_char buf (Char.chr (((b land 15) lsl 4) lor (c lsr 2)));
+          if d >= 0 && c >= 0 then
+            Buffer.add_char buf (Char.chr (((c land 3) lsl 6) lor d))
+        end;
+        loop (i + 4)
+      end
+    in
+    loop 0;
+    if !ok then Some (Buffer.contents buf) else None
+
+let gzip_text text =
+  match run_capture "gzip" [ "-cn" ] (Some text) with
+  | 0, out, _ -> Some out
+  | _ -> None
+  | exception Failure _ -> None
+
+let gunzip_text text =
+  match run_capture "gzip" [ "-dc" ] (Some text) with
+  | 0, out, _ -> Some out
+  | _ -> None
+  | exception Failure _ -> None
+
+(* Cache base exactly as the original KV value: base64 gzipped JSON
+   of the normalized snapshot array. Falls back to plain JSON text
+   when gzip is unavailable so population never dies on cache write. *)
+let encode_base catalog =
+  let json = Json.to_string (Models_catalog.catalog_to_json catalog) in
+  match gzip_text json with
+  | Some gz -> base64_encode gz
+  | None -> json
+
+let is_snapshot_array = function
+  | Json.Array items ->
+      List.for_all
+        (function
+          | Json.Object _ as item ->
+              (match Json.find "info" item with
+               | Some (Json.Object _ as info) ->
+                   Option.is_some
+                     (Option.bind (Json.find "id" info) Json.as_string)
+               | _ -> false)
+              && (match Json.find "models" item with
+                  | Some (Json.Array _) -> true
+                  | _ -> false)
+          | _ -> false)
+        items
+  | _ -> false
+
+let decode_base base =
+  let text =
+    match base64_decode base with
+    | Some gz -> gunzip_text gz
+    | None -> None
+  in
+  let text = match text with Some _ -> text | None -> Some base in
+  match text with
+  | None -> None
+  | Some text -> (
+      match Json.parse text with
+      | Ok value when is_snapshot_array value ->
+          Some (Models_catalog.catalog_of_json value)
+      | _ -> None)
+
+(* --- file-backed KV --- *)
+
+let kv_filename key =
+  String.map
+    (fun c ->
+      if
+        (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c = '-' || c = '.' || c = '_'
+      then c
+      else '_')
+    key
+  ^ ".json"
+
+let kv_path options key = Filename.concat options.cache_dir (kv_filename key)
+
+let ensure_dir dir =
+  let rec make path =
+    if path <> "" && path <> "." && not (Sys.file_exists path) then begin
+      make (Filename.dirname path);
+      try Unix.mkdir path 0o700 with Unix.Unix_error _ -> ()
+    end
+  in
+  make dir
+
+let kv_get options key =
+  try
+    let channel = open_in_bin (kv_path options key) in
+    Fun.protect
+      ~finally:(fun () -> close_in_noerr channel)
+      (fun () ->
+        Some (really_input_string channel (in_channel_length channel)))
+  with Sys_error _ -> None
+
+let kv_set options key text =
+  try
+    ensure_dir options.cache_dir;
+    let path = kv_path options key in
+    let tmp = path ^ ".tmp" in
+    let fd =
+      Unix.openfile tmp [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
+    in
+    Fun.protect
+      ~finally:(fun () -> Unix.close fd)
+      (fun () ->
+        let bytes = Bytes.of_string text in
+        let rec write offset =
+          if offset < Bytes.length bytes then
+            write
+              (offset + Unix.write fd bytes offset (Bytes.length bytes - offset))
+        in
+        write 0);
+    Unix.rename tmp path;
+    true
+  with Unix.Unix_error _ | Sys_error _ -> false
+
+let kv_remove options key =
+  try Sys.remove (kv_path options key) with Sys_error _ -> ()
+
+let cache_key options = Models_catalog.cache_key options.source
+let meta_key options = Models_catalog.cache_meta_key options.source
+
+(* Free the multi-MB rows cached under earlier keys, as layer() does
+   on startup: "", v2: .. v7: variants of the v8 key. *)
+let evict_old_keys options =
+  let key = cache_key options in
+  let prefix = "models-dev:v8:" in
+  if String.length key >= String.length prefix then
+    List.iter
+      (fun version ->
+        let old =
+          "models-dev:" ^ version
+          ^ String.sub key (String.length prefix)
+              (String.length key - String.length prefix)
+        in
+        kv_remove options old;
+        kv_remove options (old ^ ":meta"))
+      [ ""; "v2:"; "v3:"; "v4:"; "v5:"; "v6:"; "v7:" ]
+
+let create options =
+  evict_old_keys options;
+  { options; pending = None; memory_meta = None; cached = None; bundled_cache = None }
+
+let evict_cache t =
+  kv_remove t.options (cache_key t.options);
+  kv_remove t.options (meta_key t.options)
+
+let read_meta t =
+  let parse text =
+    Option.bind (Result.to_option (Json.parse text))
+      Models_catalog.cache_meta_of_json
+  in
+  match kv_get t.options (meta_key t.options) with
+  | Some text -> parse text
+  | None -> Option.bind (kv_get t.options (cache_key t.options)) parse
+
+let read_entry t =
+  Option.bind (kv_get t.options (cache_key t.options)) (fun text ->
+      Option.bind (Result.to_option (Json.parse text))
+        Models_catalog.cache_entry_of_json)
+
+(* loadFromCache: invalid entry or version mismatch evicts; a base
+   that does not gunzip to a snapshot array evicts. *)
+let load_from_cache t =
+  if t.options.file <> None then None
+  else
+    match read_entry t with
+    | None ->
+        let value = kv_get t.options (cache_key t.options) in
+        let meta = kv_get t.options (meta_key t.options) in
+        if value <> None || meta <> None then evict_cache t;
+        None
+    | Some entry ->
+        if entry.Models_catalog.version <> t.options.app_version then begin
+          evict_cache t;
+          None
+        end
+        else
+          match decode_base entry.base with
+          | Some catalog -> Some catalog
+          | None ->
+              evict_cache t;
+              None
+
+(* writeCache is best-effort: failure keeps metadata in memory so
+   refresh TTL/ETag logic still works, and never kills population. *)
+let write_cache t ~now_ms catalog ~etag ~digest =
+  let meta : Models_catalog.cache_meta =
+    {
+      updated_at = now_ms;
+      digest = Some digest;
+      etag;
+      version = Some t.options.app_version;
+    }
+  in
+  let entry : Models_catalog.cache_entry =
+    {
+      meta;
+      version = t.options.app_version;
+      base = encode_base catalog;
+      date_costs = Json.Array [];
+    }
+  in
+  let ok =
+    kv_set t.options (cache_key t.options)
+      (Json.to_string (Models_catalog.cache_entry_to_json entry))
+    && kv_set t.options (meta_key t.options)
+         (Json.to_string (Models_catalog.cache_meta_to_json meta))
+  in
+  t.memory_meta <- (if ok then None else Some meta);
+  ok
+
+let write_meta t (meta : Models_catalog.cache_meta) =
+  match t.memory_meta with
+  | Some _ ->
+      t.memory_meta <- Some meta;
+      true
+  | None ->
+      kv_set t.options (meta_key t.options)
+        (Json.to_string (Models_catalog.cache_meta_to_json meta))
+
+(* --- fetch via curl --- *)
+
+type fetch_error = { message : string; status : int option }
+
+let parse_http_response raw =
+  (* curl -i -L: one header block per response; the last one wins. *)
+  let rec split_blocks text acc =
+    match String.index_opt text '\n' with
+    | None -> List.rev acc
+    | Some _ -> (
+        let marker = "\r\n\r\n" in
+        let rec find from =
+          if from + 4 > String.length text then None
+          else if String.sub text from 4 = marker then Some from
+          else find (from + 1)
+        in
+        match find 0 with
+        | None -> List.rev acc
+        | Some at ->
+            let head = String.sub text 0 at in
+            let rest =
+              String.sub text (at + 4) (String.length text - at - 4)
+            in
+            if String.length rest >= 5 && String.sub rest 0 5 = "HTTP/" then
+              split_blocks rest acc
+            else List.rev ((head, rest) :: acc))
+  in
+  match split_blocks raw [] with
+  | [] -> None
+  | (head, body) :: _ ->
+      let lines =
+        String.split_on_char '\n' head |> List.map String.trim
+      in
+      (match lines with
+       | [] -> None
+       | status_line :: header_lines ->
+           let status =
+             try
+               Scanf.sscanf status_line "HTTP/%s %d" (fun _ code -> code)
+             with Scanf.Scan_failure _ | End_of_file -> 0
+           in
+           let headers =
+             List.filter_map
+               (fun line ->
+                 match String.index_opt line ':' with
+                 | Some at ->
+                     Some
+                       ( String.lowercase_ascii
+                           (String.trim (String.sub line 0 at)),
+                         String.trim
+                           (String.sub line (at + 1)
+                              (String.length line - at - 1)) )
+                 | None -> None)
+               header_lines
+           in
+           Some (status, headers, body))
+
+let curl_once t ~url ~etag =
+  let args =
+    [
+      "-sS";
+      "-i";
+      "-L";
+      "--max-redirs";
+      "5";
+      "--max-time";
+      string_of_int t.options.timeout_seconds;
+      "-H";
+      "User-Agent: " ^ t.options.user_agent;
+    ]
+    @ (match etag with
+       | Some etag -> [ "-H"; "If-None-Match: " ^ etag ]
+       | None -> [])
+    @ [ url ]
+  in
+  match run_capture t.options.curl_path args None with
+  | code, out, err -> (
+      match parse_http_response out with
+      | Some (status, headers, body) ->
+          Ok
+            {
+              Free_models.status;
+              etag = List.assoc_opt "etag" headers;
+              body;
+            }
+      | None ->
+          Error
+            {
+              message =
+                (if String.trim err <> "" then String.trim err
+                 else Printf.sprintf "curl exited with code %d" code);
+              status = None;
+            })
+  | exception Failure message -> Error { message; status = None }
+
+(* HttpClient.retryTransient: errors and transient responses, 2
+   retries, exponential 200ms jittered. Jitter is deterministic
+   here (factor 1) so tests stay reproducible. *)
+let curl_fetch t ~url ~etag =
+  let rec attempt n =
+    match curl_once t ~url ~etag with
+    | Ok response
+      when (response.Free_models.status >= 500
+           || response.status = 429)
+           && n < t.options.retries ->
+        Unix.sleepf
+          (float_of_int (t.options.retry_base_ms * (1 lsl n)) /. 1000.);
+        attempt (n + 1)
+    | Error _ when n < t.options.retries ->
+        Unix.sleepf
+          (float_of_int (t.options.retry_base_ms * (1 lsl n)) /. 1000.);
+        attempt (n + 1)
+    | result -> result
+  in
+  attempt 0
+
+(* fetchApi: 304 (only when an ETag was sent) is None; non-2xx is an
+   error; a 404 from a non-default source falls back to /api.json. *)
+let fetch_api t ~etag =
+  let url = Free_models.catalog_url ~source:t.options.source () in
+  match curl_fetch t ~url ~etag with
+  | Error _ as error -> error
+  | Ok response ->
+      if etag <> None && response.Free_models.status = 304 then Ok None
+      else if response.status = 404 then
+        match Free_models.fallback_url ~source:t.options.source () with
+        | Some fallback -> (
+            match curl_fetch t ~url:fallback ~etag with
+            | Ok response
+              when etag <> None && response.Free_models.status = 304 ->
+                Ok None
+            | Ok response when response.status >= 200 && response.status < 300 ->
+                Ok (Some response)
+            | Ok response ->
+                Error
+                  {
+                    message =
+                      Printf.sprintf "models.dev fetch failed with status %d"
+                        response.status;
+                    status = Some response.status;
+                  }
+            | Error _ as error -> error)
+        | None ->
+            Error
+              {
+                message = "models.dev fetch failed with status 404";
+                status = Some 404;
+              }
+      else if response.status < 200 || response.status >= 300 then
+        Error
+          {
+            message =
+              Printf.sprintf "models.dev fetch failed with status %d"
+                response.status;
+            status = Some response.status;
+          }
+      else Ok (Some response)
+
+(* --- bundled snapshot --- *)
+
+let decode_bundled = function
+  | Raw_text text -> (
+      match Json.parse text with
+      | Ok (Json.Object _ as value) ->
+          Some (Models_catalog.decode_catalog value)
+      | _ -> None)
+  | Compiled { base; date_costs = _ } -> decode_base base
+
+let bundled_of_json value =
+  match
+    ( Option.bind (Json.find "base" value) Json.as_string,
+      Json.find "dateCosts" value )
+  with
+  | Some base, Some date_costs -> Some (Compiled { base; date_costs })
+  | _ -> None
+
+let bundled_to_json = function
+  | Raw_text text -> Json.Object [ ("raw", Json.String text) ]
+  | Compiled { base; date_costs } ->
+      Json.Object [ ("base", Json.String base); ("dateCosts", date_costs) ]
+
+(* Cached once per isolate, invalidated on UTC day rollover. *)
+let bundled_snapshot t =
+  if not t.options.snapshot_enabled then None
+  else
+    match t.options.bundled with
+    | None -> None
+    | Some bundled ->
+        let day = utc_day () in
+        (match t.bundled_cache with
+         | Some (cached_day, catalog) when cached_day = day -> Some catalog
+         | _ ->
+             let catalog = decode_bundled bundled in
+             (match catalog with
+              | Some catalog -> t.bundled_cache <- Some (day, catalog)
+              | None -> ());
+             catalog)
+
+(* --- populate / get --- *)
+
+let read_file_catalog path =
+  try
+    let channel = open_in_bin path in
+    Fun.protect
+      ~finally:(fun () -> close_in_noerr channel)
+      (fun () ->
+        let text = really_input_string channel (in_channel_length channel) in
+        match Json.parse text with
+        | Ok (Json.Object _ as value) ->
+            Some (Models_catalog.decode_catalog value)
+        | _ -> None)
+  with Sys_error _ -> None
+
+let consume_pending t =
+  let pending = t.pending in
+  t.pending <- None;
+  pending
+
+let populate ?(now_ms = now_ms ()) t =
+  let first_some options =
+    List.fold_left
+      (fun acc f -> match acc with Some _ -> acc | None -> f ())
+      None options
+  in
+  let local =
+    first_some
+      [
+        (fun () -> Option.bind t.options.file read_file_catalog);
+        (fun () ->
+          if t.options.file = None then consume_pending t else None);
+        (fun () -> load_from_cache t);
+        (fun () -> bundled_snapshot t);
+      ]
+  in
+  match local with
+  | Some catalog -> Ok catalog
+  | None ->
+      if not t.options.fetch_enabled then Ok []
+      else
+        (* Recheck under the lock in the original; this shell is
+           single-threaded, so recheck pending and cache first. *)
+        let stored =
+          match consume_pending t with
+          | Some catalog -> Some catalog
+          | None -> load_from_cache t
+        in
+        (match stored with
+         | Some catalog -> Ok catalog
+         | None -> (
+             match fetch_api t ~etag:None with
+             | Error error -> Error error
+             | Ok None -> Ok []
+             | Ok (Some response) -> (
+                 match Free_models.decode_fetch_response response with
+                 | Error message -> Error { message; status = None }
+                 | Ok Free_models.Empty_catalog -> Ok []
+                 | Ok Free_models.Not_modified -> Ok []
+                 | Ok (Free_models.Updated { catalog; etag; digest }) ->
+                     ignore (write_cache t ~now_ms catalog ~etag ~digest);
+                     Ok catalog)))
+
+let get ?now_ms t =
+  match t.cached with
+  | Some catalog -> Ok catalog
+  | None -> (
+      match populate ?now_ms t with
+      | Ok catalog ->
+          t.cached <- Some catalog;
+          Ok catalog
+      | Error _ as error -> error)
+
+let invalidate t = t.cached <- None
+
+(* --- refresh --- *)
+
+type refresh_outcome =
+  | Skipped_fresh
+  | Unchanged
+  | Refreshed_catalog of Models_catalog.catalog
+  | Ignored_empty
+  | Failed of fetch_error
+
+(* refresh(): TTL skip, ETag revalidation only when a digest backs
+   the cache, byte-identical/304 updates metadata only, empty
+   catalog ignored, changed catalog writes cache, sets pending,
+   invalidates, and publishes models-dev.refreshed. Errors are
+   logged and swallowed in the original; here they are returned. *)
+let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
+  let stored =
+    match t.memory_meta with
+    | Some meta -> Some meta
+    | None -> (
+        match read_meta t with
+        | Some meta when meta.Models_catalog.version = Some t.options.app_version ->
+            Some meta
+        | _ -> None)
+  in
+  if
+    (not force)
+    && match stored with
+       | Some meta ->
+           now_ms -. meta.Models_catalog.updated_at
+           < float_of_int Models_catalog.cache_ttl_ms
+       | None -> false
+  then Skipped_fresh
+  else
+    let etag =
+      if (not force) then
+        match stored with
+        | Some meta when meta.Models_catalog.digest <> None -> meta.etag
+        | _ -> None
+      else None
+    in
+    match fetch_api t ~etag with
+    | Error error -> Failed error
+    | Ok response ->
+        let digest =
+          Option.map
+            (fun (r : Free_models.fetch_response) ->
+              Free_models.body_digest r.body)
+            response
+        in
+        if
+          (not force)
+          && match stored with
+             | Some meta -> response = None || meta.digest = digest
+             | None -> false
+        then begin
+          t.pending <- None;
+          let meta = Option.get stored in
+          ignore
+            (write_meta t
+               {
+                 meta with
+                 Models_catalog.updated_at = now_ms;
+                 version = Some t.options.app_version;
+                 etag =
+                   (match response with
+                    | Some r when r.Free_models.etag <> None -> r.etag
+                    | _ -> meta.etag);
+               });
+          Unchanged
+        end
+        else
+          match (response, digest) with
+          | None, _ | _, None -> Unchanged
+          | Some response, Some digest -> (
+              match Free_models.decode_fetch_response response with
+              | Error message -> Failed { message; status = None }
+              | Ok Free_models.Empty_catalog -> Ignored_empty
+              | Ok Free_models.Not_modified -> Unchanged
+              | Ok (Free_models.Updated { catalog; etag; digest = _ }) ->
+                  ignore (write_cache t ~now_ms catalog ~etag ~digest);
+                  t.pending <- Some catalog;
+                  invalidate t;
+                  (match on_event with
+                   | Some publish -> publish Refreshed
+                   | None -> ());
+                  Refreshed_catalog catalog)
