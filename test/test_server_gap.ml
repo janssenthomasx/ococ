@@ -165,9 +165,20 @@ let () =
   assert_eq "command list" "200" (string_of_int commands.status);
   assert_true "command location"
     (field "location" (json_of commands) <> None);
-  let created =
+  (* automations are disabled until config enables them
+     (handlers/automation.ts) *)
+  let gated =
     call state "POST" "/api/experimental/automation"
       ~body:{|{"name":"nightly"}|} ()
+  in
+  assert_eq "automation gated" "403" (string_of_int gated.status);
+  Server_gap.set_flags state
+    (Json.Object [ ("automations", Json.Bool true) ]);
+  let created =
+    call state "POST" "/api/experimental/automation"
+      ~body:
+        {|{"name":"nightly","directory":"/tmp","trigger":{"type":"every","every":"1h"},"action":{"type":"shell","command":"true"}}|}
+      ()
   in
   assert_eq "automation create" "200" (string_of_int created.status);
   let automation = Option.get (field "data" (json_of created)) in

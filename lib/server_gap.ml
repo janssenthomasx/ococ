@@ -1338,10 +1338,3494 @@ let socket_connect state ~password request route params fd =
            ~password request pty_id fd)
   | _ -> None
 
+(* --- fs / vcs / websearch / rpc / job / skill.file ---
+   handlers/{fs,vcs,websearch,rpc,job,skill}.ts over the location
+   directory. Location resolution mirrors server/src/location.ts:
+   location[directory] query, then x-opencode-directory header, then
+   the server default directory. *)
+
+let location_directory state request =
+  match Http_server.query_param request "location[directory]" with
+  | Some directory when directory <> "" -> directory
+  | _ -> (
+      match Http_server.header request "x-opencode-directory" with
+      | Some directory when directory <> "" ->
+          Http_server.percent_decode directory
+      | _ -> state.directory)
+
+let location_data_at directory value =
+  json
+    (Json.Object
+       [
+         ("location", Json.Object [ ("directory", Json.String directory) ]);
+         ("data", value);
+       ])
+
+let normalize_path path =
+  let absolute = String.length path > 0 && path.[0] = '/' in
+  let parts =
+    List.fold_left
+      (fun acc part ->
+        match part with
+        | "" | "." -> acc
+        | ".." -> ( match acc with _ :: rest -> rest | [] -> acc)
+        | part -> part :: acc)
+      [] (String.split_on_char '/' path)
+    |> List.rev
+  in
+  (if absolute then "/" else "") ^ String.concat "/" parts
+
+let resolve_path directory path =
+  if String.length path > 0 && path.[0] = '/' then normalize_path path
+  else normalize_path (directory ^ "/" ^ path)
+
+let path_contains root path =
+  let root = normalize_path root in
+  path = root
+  || (String.length path > String.length root
+     && String.sub path 0 (String.length root) = root
+     && (root = "/" || path.[String.length root] = '/'))
+
+let relative_path directory path =
+  let directory = normalize_path directory in
+  if path = directory then "."
+  else if path_contains directory path then
+    let skip = if directory = "/" then 1 else String.length directory + 1 in
+    String.sub path skip (String.length path - skip)
+  else
+    (* ../ segments back to the common prefix, like path.relative. *)
+    let dir_parts =
+      List.filter (fun p -> p <> "") (String.split_on_char '/' directory)
+    in
+    let path_parts =
+      List.filter (fun p -> p <> "") (String.split_on_char '/' path)
+    in
+    let rec common a b =
+      match (a, b) with
+      | x :: xs, y :: ys when x = y -> common xs ys
+      | _ -> (a, b)
+    in
+    let up, rest = common dir_parts path_parts in
+    String.concat "/" (List.map (fun _ -> "..") up @ rest)
+
+let read_file_bytes path =
+  try
+    let ic = open_in_bin path in
+    let buf = Buffer.create 4096 in
+    let chunk = Bytes.create 8192 in
+    let rec loop () =
+      match input ic chunk 0 (Bytes.length chunk) with
+      | 0 -> ()
+      | n ->
+          Buffer.add_subbytes buf chunk 0 n;
+          loop ()
+    in
+    loop ();
+    close_in ic;
+    Some (Buffer.contents buf)
+  with Sys_error _ -> None
+
+let file_not_found path =
+  error "FileNotFoundError"
+    [ ("path", Json.String path) ]
+    ("File not found: " ^ path)
+
+(* server/src/content-headers.ts download/disposition. *)
+let content_disposition name =
+  if name = "" then "attachment"
+  else
+    let fallback =
+      String.map
+        (fun c ->
+          if c < '\x20' || c > '\x7e' || c = '"' || c = '\\' || c = '%'
+          then '_'
+          else c)
+        name
+    in
+    let encoded =
+      let buf = Buffer.create (String.length name) in
+      String.iter
+        (fun c ->
+          match c with
+          | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '~'
+          | '!' | '$' | '&' | '+' | ',' | '/' | ':' | ';' | '=' | '@' ->
+              Buffer.add_char buf c
+          | c -> Printf.bprintf buf "%%%02X" (Char.code c))
+        name;
+      Buffer.contents buf
+    in
+    Printf.sprintf "attachment; filename=\"%s\"; filename*=UTF-8''%s"
+      fallback encoded
+
+let download_headers ~path ~mime =
+  let lower = String.lowercase_ascii mime in
+  let starts prefix =
+    String.length lower >= String.length prefix
+    && String.sub lower 0 (String.length prefix) = prefix
+  in
+  let contains needle =
+    let rec go i =
+      i + String.length needle <= String.length lower
+      && (String.sub lower i (String.length needle) = needle || go (i + 1))
+    in
+    go 0
+  in
+  let content_type =
+    if
+      starts "text/html" || starts "text/javascript"
+      || starts "application/javascript" || starts "application/x-javascript"
+      || contains "/xml" || contains "+xml"
+    then "text/plain; charset=utf-8"
+    else mime
+  in
+  [
+    ("content-type", content_type);
+    ("content-disposition", content_disposition (Filename.basename path));
+    ( "content-security-policy",
+      "default-src 'none'; img-src 'self'; media-src 'self'; sandbox" );
+    ("referrer-policy", "no-referrer");
+    ("x-content-type-options", "nosniff");
+  ]
+
+let http_date time =
+  let tm = Unix.gmtime time in
+  let days = [| "Sun"; "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat" |] in
+  let months =
+    [|
+      "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct";
+      "Nov"; "Dec";
+    |]
+  in
+  Printf.sprintf "%s, %02d %s %04d %02d:%02d:%02d GMT" days.(tm.tm_wday)
+    tm.tm_mday months.(tm.tm_mon) (tm.tm_year + 1900) tm.tm_hour tm.tm_min
+    tm.tm_sec
+
+(* handlers/fs.ts serveFile: ETag/Last-Modified validators, 304,
+   single-range 206/416 (server/src/range.ts). *)
+let serve_file_bytes request ~path ~mime ~mtime body =
+  let size = String.length body in
+  let etag =
+    Printf.sprintf "W/\"%x-%s\"" size
+      (match mtime with
+      | Some time -> Printf.sprintf "%x" (int_of_float (time *. 1000.))
+      | None -> "0")
+  in
+  let last_modified = Option.map http_date mtime in
+  let validators =
+    [
+      ("cache-control", "private, no-cache, no-transform");
+      ("etag", etag);
+    ]
+    @ (match last_modified with
+      | Some value -> [ ("last-modified", value) ]
+      | None -> [])
+  in
+  let content = download_headers ~path ~mime in
+  let strip_weak tag =
+    let tag = Http_server.trim tag in
+    if
+      String.length tag >= 2
+      && (String.sub tag 0 2 = "W/" || String.sub tag 0 2 = "w/")
+    then String.sub tag 2 (String.length tag - 2)
+    else tag
+  in
+  let not_modified =
+    match Http_server.header request "if-none-match" with
+    | Some value ->
+        List.exists
+          (fun tag ->
+            let tag = Http_server.trim tag in
+            tag = "*" || strip_weak tag = strip_weak etag)
+          (String.split_on_char ',' value)
+    | None -> (
+        match
+          ( Http_server.header request "if-modified-since",
+            last_modified )
+        with
+        | Some since, Some modified -> modified <= since
+        | _ -> false)
+  in
+  if not_modified then
+    { Http_server.status = 304; headers = validators @ content; body = "" }
+  else
+    let range =
+      match Http_server.header request "range" with
+      | None -> `Whole
+      | Some header -> (
+          let header = Http_server.trim header in
+          let parse () =
+            if
+              String.length header < 6
+              || String.lowercase_ascii (String.sub header 0 6) <> "bytes="
+            then None
+            else
+              let rest =
+                Http_server.trim
+                  (String.sub header 6 (String.length header - 6))
+              in
+              match String.split_on_char '-' rest with
+              | [ start; finish ] ->
+                  let start = Http_server.trim start in
+                  let finish = Http_server.trim finish in
+                  let digits s =
+                    s = ""
+                    || String.for_all
+                         (fun c -> c >= '0' && c <= '9')
+                         s
+                  in
+                  if digits start && digits finish then Some (start, finish)
+                  else None
+              | _ -> None
+          in
+          match parse () with
+          | None | Some ("", "") -> `Whole
+          | Some ("", suffix) ->
+              let suffix = int_of_string suffix in
+              if suffix = 0 || size = 0 then `Unsatisfiable
+              else `Range (max (size - suffix) 0, size - 1)
+          | Some (start, finish) ->
+              let start = int_of_string start in
+              let finish =
+                if finish = "" then size - 1 else int_of_string finish
+              in
+              if start > finish || start >= size then `Unsatisfiable
+              else `Range (start, min finish (size - 1)))
+    in
+    match range with
+    | `Unsatisfiable ->
+        {
+          Http_server.status = 416;
+          headers =
+            [
+              ("accept-ranges", "bytes");
+              ("cache-control", "private, no-store");
+              ("content-range", Printf.sprintf "bytes */%d" size);
+            ];
+          body = "";
+        }
+    | `Whole ->
+        {
+          Http_server.status = 200;
+          headers = validators @ content @ [ ("accept-ranges", "bytes") ];
+          body;
+        }
+    | `Range (start, finish) ->
+        {
+          Http_server.status = 206;
+          headers =
+            validators @ content
+            @ [
+                ("accept-ranges", "bytes");
+                ( "content-range",
+                  Printf.sprintf "bytes %d-%d/%d" start finish size );
+              ];
+          body = String.sub body start (finish - start + 1);
+        }
+
+let fs_read state request params =
+  let directory = location_directory state request in
+  (* decodeRequestPath: pathname after /api/fs/read/ (13 chars). *)
+  let raw =
+    let path = request.Http_server.path in
+    let prefix = "/api/fs/read/" in
+    if
+      String.length path >= String.length prefix
+      && String.sub path 0 (String.length prefix) = prefix
+    then
+      String.sub path (String.length prefix)
+        (String.length path - String.length prefix)
+    else Option.value (List.assoc_opt "*" params) ~default:""
+  in
+  let relative = Http_server.percent_decode raw in
+  if String.contains relative '\x00' then file_not_found relative
+  else
+    let absolute = resolve_path directory relative in
+    if not (path_contains (normalize_path directory) absolute) then
+      file_not_found relative
+    else
+      (* Symlink containment against the real location root. *)
+      let real_root =
+        try Unix.realpath directory with Unix.Unix_error _ -> directory
+      in
+      let real_target =
+        try Some (Unix.realpath absolute) with Unix.Unix_error _ -> None
+      in
+      match real_target with
+      | None -> file_not_found relative
+      | Some target when not (path_contains real_root target) ->
+          file_not_found relative
+      | Some target -> (
+          match
+            (try Some (Unix.stat target) with Unix.Unix_error _ -> None)
+          with
+          | Some stat when stat.Unix.st_kind = Unix.S_REG -> (
+              match read_file_bytes target with
+              | Some body ->
+                  serve_file_bytes request ~path:relative
+                    ~mime:
+                      (Option.value (Mime.extension_media_type target)
+                         ~default:"application/octet-stream")
+                    ~mtime:
+                      (if stat.Unix.st_mtime > 0. then
+                         Some stat.Unix.st_mtime
+                       else None)
+                    body
+              | None -> file_not_found relative)
+          | _ -> file_not_found relative)
+
+let fs_list state request =
+  let directory = location_directory state request in
+  let input = Http_server.query_param request "path" in
+  let target = resolve_path directory (Option.value input ~default:".") in
+  match (try Some (Sys.readdir target) with Sys_error _ -> None) with
+  | None ->
+      let shown = Option.value input ~default:"." in
+      error "FileNotFoundError"
+        [ ("path", Json.String shown) ]
+        ("Directory not found: " ^ shown)
+  | Some names ->
+      let entries =
+        Array.to_list names
+        |> List.filter_map (fun name ->
+               let absolute = target ^ "/" ^ name in
+               match
+                 (try Some (Unix.stat absolute)
+                  with Unix.Unix_error _ -> None)
+               with
+               | Some stat when stat.Unix.st_kind = Unix.S_DIR ->
+                   Some
+                     ( "directory",
+                       relative_path directory absolute ^ "/" )
+               | Some stat when stat.Unix.st_kind = Unix.S_REG ->
+                   Some ("file", relative_path directory absolute)
+               | _ -> None)
+        |> List.sort (fun (kind_a, path_a) (kind_b, path_b) ->
+               if kind_a = kind_b then Fuzzy.locale_compare path_a path_b
+               else if kind_a = "directory" then -1
+               else 1)
+        |> List.map (fun (kind, path) ->
+               Json.Object
+                 [ ("path", Json.String path); ("type", Json.String kind) ])
+      in
+      location_data_at directory (Json.Array entries)
+
+let fs_find state request =
+  let directory = location_directory state request in
+  let query = Option.value (Http_server.query_param request "query") ~default:"" in
+  let kind = Http_server.query_param request "type" in
+  let limit =
+    Option.value
+      (Option.bind (Http_server.query_param request "limit") int_of_string_opt)
+      ~default:50
+  in
+  (* filesystem/search.ts: fuzzysort over the recursive index;
+     directories carry a trailing separator. Hidden entries are
+     indexed; .git internals are not walked. *)
+  let files = ref [] in
+  let directories = ref [] in
+  let rec walk relative absolute depth =
+    if depth <= 32 && List.length !files + List.length !directories < 100000
+    then
+      match (try Some (Sys.readdir absolute) with Sys_error _ -> None) with
+      | None -> ()
+      | Some names ->
+          Array.iter
+            (fun name ->
+              if name <> ".git" then
+                let child_rel =
+                  if relative = "" then name else relative ^ "/" ^ name
+                in
+                let child_abs = absolute ^ "/" ^ name in
+                match
+                  (try Some (Unix.lstat child_abs)
+                   with Unix.Unix_error _ -> None)
+                with
+                | Some stat when stat.Unix.st_kind = Unix.S_DIR ->
+                    directories := (child_rel ^ "/") :: !directories;
+                    walk child_rel child_abs (depth + 1)
+                | Some stat when stat.Unix.st_kind = Unix.S_REG ->
+                    files := child_rel :: !files
+                | _ -> ())
+            names
+  in
+  walk "" (normalize_path directory) 0;
+  let items =
+    match kind with
+    | Some "file" -> List.rev !files
+    | Some "directory" -> List.rev !directories
+    | _ -> List.rev !files @ List.rev !directories
+  in
+  let ranked =
+    if query = "" then []
+    else
+      let arr = Array.of_list items in
+      Fuzzy.go ~limit
+        ~keys:(fun item -> [ Some item ])
+        ~score_fn:(fun _scores combined _index -> combined)
+        query items
+      |> List.map (fun i -> arr.(i))
+  in
+  location_data_at directory
+    (Json.Array
+       (List.map
+          (fun path ->
+            Json.Object
+              [
+                ("path", Json.String path);
+                ( "type",
+                  Json.String
+                    (if
+                       String.length path > 0
+                       && path.[String.length path - 1] = '/'
+                     then "directory"
+                     else "file") );
+              ])
+          ranked))
+
+let fs_write state request =
+  let directory = location_directory state request in
+  match Http_server.query_param request "path" with
+  | None -> invalid ~field:"path" "path is required"
+  | Some path ->
+      let target = resolve_path directory path in
+      let rec mkdir_p dir =
+        if dir <> "/" && dir <> "." && dir <> "" && not (Sys.file_exists dir)
+        then begin
+          mkdir_p (Filename.dirname dir);
+          try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ()
+        end
+      in
+      (try
+         mkdir_p (Filename.dirname target);
+         let oc = open_out_bin target in
+         output_string oc request.Http_server.body;
+         close_out oc;
+         location_data_at directory
+           (Json.Object [ ("path", Json.String target) ])
+       with Sys_error message | Unix.Unix_error (_, message, _) ->
+         unavailable "filesystem" message)
+
+(* Watched files: path -> expiry (24h). Change publication joins the
+   serve loop event queue through record_event on poll. *)
+let watched_files : (string, float * float) Hashtbl.t = Hashtbl.create 16
+
+let fs_watch state request ~watch =
+  let directory = location_directory state request in
+  match parse_body request with
+  | Error response -> response
+  | Ok payload -> (
+      match string_field payload "path" with
+      | None -> invalid ~field:"path" "path is required"
+      | Some path ->
+          let absolute = resolve_path directory path in
+          if watch then
+            if
+              (not (path_contains (normalize_path directory) absolute))
+              || not (Sys.file_exists absolute)
+              || Sys.is_directory absolute
+            then file_not_found path
+            else begin
+              let mtime =
+                (try (Unix.stat absolute).Unix.st_mtime
+                 with Unix.Unix_error _ -> 0.)
+              in
+              Hashtbl.replace watched_files absolute
+                (Unix.gettimeofday () +. 86400., mtime);
+              no_content
+            end
+          else begin
+            Hashtbl.remove watched_files absolute;
+            no_content
+          end)
+
+let poll_watched_files state =
+  let now = Unix.gettimeofday () in
+  let expired = ref [] in
+  Hashtbl.iter
+    (fun path (expiry, mtime) ->
+      if now > expiry then expired := path :: !expired
+      else
+        match (try Some (Unix.stat path) with Unix.Unix_error _ -> None) with
+        | None ->
+            record_event state "filesystem.changed"
+              (Json.Object
+                 [
+                   ("file", Json.String path);
+                   ("event", Json.String "unlink");
+                 ]);
+            expired := path :: !expired
+        | Some stat when stat.Unix.st_mtime <> mtime ->
+            record_event state "filesystem.changed"
+              (Json.Object
+                 [
+                   ("file", Json.String path);
+                   ("event", Json.String "change");
+                 ]);
+            Hashtbl.replace watched_files path (expiry, stat.Unix.st_mtime)
+        | Some _ -> ())
+    watched_files;
+  List.iter (Hashtbl.remove watched_files) !expired
+
+(* --- vcs (handlers/vcs.ts + core/plugin/vcs/git.ts) --- *)
+
+let run_capture argv =
+  try
+    let out_r, out_w = Unix.pipe () in
+    let err_r, err_w = Unix.pipe () in
+    let pid =
+      Unix.create_process_env argv.(0) argv (Unix.environment ()) Unix.stdin
+        out_w err_w
+    in
+    Unix.close out_w;
+    Unix.close err_w;
+    let read_all fd =
+      let buffer = Buffer.create 4096 in
+      let chunk = Bytes.create 8192 in
+      let rec loop () =
+        match Unix.read fd chunk 0 (Bytes.length chunk) with
+        | 0 -> ()
+        | n ->
+            Buffer.add_subbytes buffer chunk 0 n;
+            loop ()
+      in
+      (try loop () with _ -> ());
+      Unix.close fd;
+      Buffer.contents buffer
+    in
+    let stdout = read_all out_r in
+    let stderr = read_all err_r in
+    let _, status = Unix.waitpid [] pid in
+    let exit_code = match status with Unix.WEXITED code -> code | _ -> 1 in
+    (exit_code, stdout, stderr)
+  with Unix.Unix_error _ -> (1, "", "")
+
+let git_cfg =
+  [
+    "--no-optional-locks";
+    "-c";
+    "core.fsmonitor=false";
+    "-c";
+    "core.longpaths=true";
+    "-c";
+    "core.quotepath=false";
+  ]
+
+let git_run directory args =
+  run_capture
+    (Array.of_list
+       (Git_executable.git_executable "linux" (fun () -> None) :: git_cfg @ [ "-C"; directory ] @ args))
+
+let git_text directory args =
+  let _, stdout, _ = git_run directory args in
+  stdout
+
+let git_lines directory args =
+  git_text directory args
+  |> String.split_on_char '\n'
+  |> List.map Http_server.trim
+  |> List.filter (fun line -> line <> "")
+
+let git_is_repo directory =
+  Sys.file_exists (directory ^ "/.git")
+  || fst (let code, _, _ = git_run directory [ "rev-parse"; "--git-dir" ] in (code, ())) = 0
+
+let git_branch directory =
+  let code, stdout, _ =
+    git_run directory [ "symbolic-ref"; "--quiet"; "--short"; "HEAD" ]
+  in
+  if code <> 0 then None
+  else
+    let name = Http_server.trim stdout in
+    if name = "" then None else Some name
+
+let git_default_branch directory =
+  let remotes = git_lines directory [ "remote" ] in
+  let primary =
+    if List.mem "origin" remotes then Some "origin"
+    else if List.length remotes = 1 then List.nth_opt remotes 0
+    else if List.mem "upstream" remotes then Some "upstream"
+    else List.nth_opt remotes 0
+  in
+  let from_remote =
+    Option.bind primary (fun remote ->
+        let code, stdout, _ =
+          git_run directory
+            [ "symbolic-ref"; "refs/remotes/" ^ remote ^ "/HEAD" ]
+        in
+        if code <> 0 then None
+        else
+          let ref_ = Http_server.trim stdout in
+          let prefix = "refs/remotes/" in
+          let ref_ =
+            if
+              String.length ref_ > String.length prefix
+              && String.sub ref_ 0 (String.length prefix) = prefix
+            then
+              String.sub ref_ (String.length prefix)
+                (String.length ref_ - String.length prefix)
+            else ref_
+          in
+          let remote_prefix = remote ^ "/" in
+          if
+            String.length ref_ > String.length remote_prefix
+            && String.sub ref_ 0 (String.length remote_prefix) = remote_prefix
+          then
+            Some
+              ( String.sub ref_ (String.length remote_prefix)
+                  (String.length ref_ - String.length remote_prefix),
+                ref_ )
+          else None)
+  in
+  match from_remote with
+  | Some _ as found -> found
+  | None ->
+      let list =
+        git_lines directory
+          [ "for-each-ref"; "--format=%(refname:lstrip=2)"; "refs/heads" ]
+      in
+      let configured =
+        let name =
+          Http_server.trim
+            (git_text directory [ "config"; "init.defaultBranch" ])
+        in
+        if name <> "" && List.mem name list then Some (name, name) else None
+      in
+      (match configured with
+      | Some _ as found -> found
+      | None ->
+          if List.mem "main" list then Some ("main", "main")
+          else if List.mem "master" list then Some ("master", "master")
+          else None)
+
+let vcs_kind directory =
+  if Sys.file_exists (directory ^ "/.git") then Some "git"
+  else if Sys.file_exists (directory ^ "/.hg") then Some "hg"
+  else if git_is_repo directory then Some "git"
+  else None
+
+let vcs_info state request =
+  let directory = location_directory state request in
+  let provider = vcs_kind directory in
+  let branch_fields =
+    match provider with
+    | Some "git" ->
+        (match git_branch directory with
+        | Some current -> [ ("current", Json.String current) ]
+        | None -> [])
+        @ (match git_default_branch directory with
+          | Some (name, _) -> [ ("default", Json.String name) ]
+          | None -> [])
+    | Some "hg" -> (
+        match
+          Http_server.trim
+            (snd (let code, out, _ = run_capture [| "hg"; "-R"; directory; "branch" |] in (code, out)))
+        with
+        | "" -> []
+        | current -> [ ("current", Json.String current) ])
+    | _ -> []
+  in
+  location_data_at directory
+    (Json.Object
+       ((match provider with
+        | Some provider -> [ ("provider", Json.String provider) ]
+        | None -> [])
+       @ [ ("branch", Json.Object branch_fields) ]))
+
+let vcs_branches state request =
+  let directory = location_directory state request in
+  let search =
+    Option.map
+      (fun s -> String.lowercase_ascii (Http_server.trim s))
+      (Http_server.query_param request "search")
+  in
+  let limit =
+    min
+      (Option.value
+         (Option.bind (Http_server.query_param request "limit")
+            int_of_string_opt)
+         ~default:50)
+      100
+  in
+  let branches =
+    match vcs_kind directory with
+    | Some "git" ->
+        git_lines directory
+          [
+            "for-each-ref";
+            "--sort=refname";
+            "--sort=-committerdate";
+            "--format=%(refname:lstrip=2)%00%(symref)";
+            "refs/heads";
+            "refs/remotes";
+          ]
+        |> List.filter_map (fun line ->
+               match String.index_opt line '\x00' with
+               | None -> None
+               | Some sep ->
+                   let name = String.sub line 0 sep in
+                   let symref =
+                     String.sub line (sep + 1) (String.length line - sep - 1)
+                   in
+                   if name = "" || symref <> "" then None
+                   else if
+                     match search with
+                     | None | Some "" -> false
+                     | Some needle ->
+                         let haystack = String.lowercase_ascii name in
+                         let rec go i =
+                           i + String.length needle <= String.length haystack
+                           && (String.sub haystack i (String.length needle)
+                               = needle
+                              || go (i + 1))
+                         in
+                         not (go 0)
+                   then None
+                   else Some name)
+    | Some "hg" ->
+        let _, stdout, _ =
+          run_capture [| "hg"; "-R"; directory; "branches"; "-T"; "{branch}\n" |]
+        in
+        String.split_on_char '\n' stdout
+        |> List.map Http_server.trim
+        |> List.filter (fun line -> line <> "")
+    | _ -> []
+  in
+  let branches =
+    List.filteri (fun i _ -> i < limit) branches
+  in
+  location_data_at directory
+    (Json.Array (List.map (fun name -> Json.String name) branches))
+
+let nuls text =
+  String.split_on_char '\x00' text |> List.filter (fun item -> item <> "")
+
+let vcs_kind_of_code code =
+  let contains c = String.contains code c in
+  if code = "??" then "added"
+  else if contains 'U' then "modified"
+  else if contains 'A' && not (contains 'D') then "added"
+  else if contains 'D' && not (contains 'A') then "deleted"
+  else "modified"
+
+let numstat_map text =
+  List.filter_map
+    (fun item ->
+      match String.split_on_char '\t' item with
+      | additions :: deletions :: rest when rest <> [] ->
+          let file = String.concat "\t" rest in
+          if file = "" then None
+          else
+            let count value =
+              if value = "-" then 0
+              else Option.value (int_of_string_opt value) ~default:0
+            in
+            Some (file, (count additions, count deletions))
+      | _ -> None)
+    (nuls text)
+
+let count_lines path =
+  match read_file_bytes path with
+  | None -> 0
+  | Some body ->
+      if body = "" then 0
+      else
+        let lines = String.split_on_char '\n' body in
+        let count = List.length lines in
+        if body.[String.length body - 1] = '\n' then count - 1 else count
+
+let vcs_status state request =
+  let directory = location_directory state request in
+  let rows =
+    match vcs_kind directory with
+    | Some "git" ->
+        let has_head =
+          let code, _, _ =
+            git_run directory [ "rev-parse"; "--verify"; "HEAD" ]
+          in
+          code = 0
+        in
+        let items =
+          nuls
+            (git_text directory
+               [
+                 "status";
+                 "--porcelain=v1";
+                 "--untracked-files=normal";
+                 "--no-renames";
+                 "-z";
+                 "--";
+                 ".";
+               ])
+          |> List.filter_map (fun item ->
+                 if String.length item < 4 then None
+                 else
+                   let code = String.sub item 0 2 in
+                   let file =
+                     String.sub item 3 (String.length item - 3)
+                   in
+                   if file = "" then None
+                   else Some (file, vcs_kind_of_code code))
+        in
+        let stats =
+          if has_head then
+            numstat_map
+              (git_text directory
+                 [
+                   "diff";
+                   "--no-ext-diff";
+                   "--no-renames";
+                   "--numstat";
+                   "-z";
+                   "HEAD";
+                   "--";
+                   ".";
+                 ])
+          else []
+        in
+        List.map
+          (fun (file, status) ->
+            let additions, deletions =
+              match List.assoc_opt file stats with
+              | Some pair -> pair
+              | None ->
+                  if status = "added" then
+                    (count_lines (directory ^ "/" ^ file), 0)
+                  else (0, 0)
+            in
+            Json.Object
+              [
+                ("file", Json.String file);
+                ("additions", Json.Number (string_of_int additions));
+                ("deletions", Json.Number (string_of_int deletions));
+                ("status", Json.String status);
+              ])
+          items
+    | _ -> []
+  in
+  location_data_at directory (Json.Array rows)
+
+let empty_patch file =
+  Printf.sprintf "diff --git a/%s b/%s\n" file file
+
+let vcs_diff state request =
+  let directory = location_directory state request in
+  let mode = Http_server.query_param request "mode" in
+  match mode with
+  | Some ("working" | "branch" | "committed" as mode) -> (
+      match vcs_kind directory with
+      | Some "git" ->
+          let context =
+            Option.value
+              (Option.bind (Http_server.query_param request "context")
+                 int_of_string_opt)
+              ~default:3
+          in
+          let untracked = Http_server.query_param request "untracked" in
+          let has_head =
+            let code, _, _ =
+              git_run directory [ "rev-parse"; "--verify"; "HEAD" ]
+            in
+            code = 0
+          in
+          let ref_result =
+            if mode = "working" then
+              Ok
+                (if has_head then "HEAD"
+                 else "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+            else if not has_head then
+              Ok "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            else
+              let base =
+                match Http_server.query_param request "base" with
+                | Some base -> Some base
+                | None ->
+                    Option.map snd (git_default_branch directory)
+              in
+              match base with
+              | None -> Error "No review base available"
+              | Some base -> (
+                  let code, stdout, _ =
+                    git_run directory
+                      [
+                        "rev-parse";
+                        "--verify";
+                        "--end-of-options";
+                        base ^ "^{commit}";
+                      ]
+                  in
+                  if code <> 0 then
+                    Error ("No merge base available for " ^ base)
+                  else
+                    let resolved = Http_server.trim stdout in
+                    let code, stdout, _ =
+                      git_run directory [ "merge-base"; resolved; "HEAD" ]
+                    in
+                    if code <> 0 then
+                      Error ("No merge base available for " ^ base)
+                    else Ok (Http_server.trim stdout))
+          in
+          (match ref_result with
+          | Error message -> unavailable "vcs" message
+          | Ok ref_ ->
+              let target =
+                if mode = "committed" then [ "HEAD" ] else []
+              in
+              let code, stdout, _ =
+                git_run directory
+                  ([
+                     "diff";
+                     "--no-ext-diff";
+                     "--no-renames";
+                     "--name-status";
+                     "-z";
+                     ref_;
+                   ]
+                  @ target @ [ "--"; "." ])
+              in
+              if code <> 0 then
+                unavailable "vcs" "Unable to list Git changes"
+              else
+                let parts = nuls stdout in
+                let rec pairs acc = function
+                  | code :: file :: rest ->
+                      pairs ((file, vcs_kind_of_code code) :: acc) rest
+                  | _ -> List.rev acc
+                in
+                let items = pairs [] parts in
+                let stats =
+                  numstat_map
+                    (git_text directory
+                       ([
+                          "diff";
+                          "--no-ext-diff";
+                          "--no-renames";
+                          "--numstat";
+                          "-z";
+                          ref_;
+                        ]
+                       @ target @ [ "--"; "." ]))
+                in
+                let untracked_items =
+                  if mode = "committed" then []
+                  else
+                    let mode_arg =
+                      match untracked with
+                      | Some "folders" -> "--untracked-files=normal"
+                      | _ -> "--untracked-files=all"
+                    in
+                    nuls
+                      (git_text directory
+                         [
+                           "status";
+                           "--porcelain=v1";
+                           mode_arg;
+                           "--no-renames";
+                           "-z";
+                           "--";
+                           ".";
+                         ])
+                    |> List.filter_map (fun item ->
+                           if
+                             String.length item >= 4
+                             && String.sub item 0 2 = "??"
+                           then
+                             Some
+                               (String.sub item 3 (String.length item - 3))
+                           else None)
+                    |> List.filter (fun file ->
+                           not (List.mem_assoc file items))
+                    |> List.map (fun file -> (file, "added"))
+                in
+                let rows =
+                  List.map
+                    (fun (file, status) ->
+                      let additions, deletions =
+                        match List.assoc_opt file stats with
+                        | Some pair -> pair
+                        | None ->
+                            if status = "added" then
+                              (count_lines (directory ^ "/" ^ file), 0)
+                            else (0, 0)
+                      in
+                      let patch =
+                        if status = "added" && not (List.mem_assoc file stats)
+                        then
+                          match read_file_bytes (directory ^ "/" ^ file) with
+                          | Some body ->
+                              let lines =
+                                String.split_on_char '\n' body
+                              in
+                              let lines =
+                                if
+                                  body <> ""
+                                  && body.[String.length body - 1] = '\n'
+                                then
+                                  List.filteri
+                                    (fun i _ -> i < List.length lines - 1)
+                                    lines
+                                else lines
+                              in
+                              Printf.sprintf
+                                "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n%s"
+                                file file file (List.length lines)
+                                (String.concat ""
+                                   (List.map (fun line -> "+" ^ line ^ "\n") lines))
+                          | None -> empty_patch file
+                        else
+                          git_text directory
+                            ([
+                               "diff";
+                               "--no-ext-diff";
+                               "--no-renames";
+                               Printf.sprintf "--unified=%d" context;
+                               ref_;
+                             ]
+                            @ target
+                            @ [ "--"; ":(literal)" ^ file ])
+                      in
+                      Json.Object
+                        [
+                          ("file", Json.String file);
+                          ("patch", Json.String patch);
+                          ( "additions",
+                            Json.Number (string_of_int additions) );
+                          ( "deletions",
+                            Json.Number (string_of_int deletions) );
+                          ("status", Json.String status);
+                        ])
+                    (items @ untracked_items)
+                in
+                location_data_at directory (Json.Array rows))
+      | _ -> location_data_at directory (Json.Array []))
+  | _ -> invalid ~field:"mode" "mode is required"
+
+let vcs_base state request =
+  let directory = location_directory state request in
+  match vcs_kind directory with
+  | Some "git" ->
+      let has_head =
+        let code, _, _ = git_run directory [ "rev-parse"; "--verify"; "HEAD" ] in
+        code = 0
+      in
+      if not has_head then location_data_at directory Json.Null
+      else
+        (match git_branch directory with
+        | None -> unavailable "vcs" "Choose a review base"
+        | Some current ->
+            let history =
+              git_lines directory
+                [
+                  "reflog";
+                  "show";
+                  "--max-count=256";
+                  "--format=%H%x00%gs";
+                  "refs/heads/" ^ current;
+                ]
+              |> List.filter_map (fun line ->
+                     match String.index_opt line '\x00' with
+                     | Some sep ->
+                         Some
+                           ( String.sub line 0 sep,
+                             String.sub line (sep + 1)
+                               (String.length line - sep - 1) )
+                     | None -> None)
+            in
+            let renamed =
+              List.exists
+                (fun (_, message) ->
+                  String.length message >= 17
+                  && String.sub message 0 17 = "Branch: renamed ")
+                history
+            in
+            let creation =
+              if renamed then None
+              else
+                List.find_opt
+                  (fun (_, message) ->
+                    String.length message >= 20
+                    && String.sub message 0 20 = "branch: Created from ")
+                  history
+            in
+            let from_reflog =
+              Option.bind creation (fun (commit, message) ->
+                  let origin =
+                    String.sub message 20 (String.length message - 20)
+                  in
+                  if
+                    origin = "HEAD"
+                    || String.exists
+                         (fun c -> List.mem c [ '~'; '^'; ':'; '@'; '{'; '}'; ' ' ])
+                         origin
+                  then None
+                  else
+                    let ref_ =
+                      Http_server.trim
+                        (git_text directory
+                           [
+                             "rev-parse";
+                             "--symbolic-full-name";
+                             "--verify";
+                             "--end-of-options";
+                             origin;
+                           ])
+                    in
+                    let valid_ref =
+                      (String.length ref_ > 11
+                      && String.sub ref_ 0 11 = "refs/heads/")
+                      || (String.length ref_ > 13
+                         && String.sub ref_ 0 13 = "refs/remotes/")
+                    in
+                    if not valid_ref then None
+                    else
+                      let name =
+                        if String.sub ref_ 0 11 = "refs/heads/" then
+                          String.sub ref_ 11 (String.length ref_ - 11)
+                        else
+                          let rest =
+                            String.sub ref_ 13 (String.length ref_ - 13)
+                          in
+                          match String.index_opt rest '/' with
+                          | Some i ->
+                              String.sub rest (i + 1)
+                                (String.length rest - i - 1)
+                          | None -> rest
+                      in
+                      let ancestor ref_ =
+                        let code, _, _ =
+                          git_run directory
+                            [ "merge-base"; "--is-ancestor"; commit; ref_ ]
+                        in
+                        code = 0
+                      in
+                      if
+                        name <> current && ancestor "HEAD" && ancestor ref_
+                      then Some (name, ref_, "reflog")
+                      else None)
+            in
+            (match from_reflog with
+            | Some (name, ref_, source) ->
+                location_data_at directory
+                  (Json.Object
+                     [
+                       ("name", Json.String name);
+                       ("ref", Json.String ref_);
+                       ("source", Json.String source);
+                     ])
+            | None -> (
+                match git_default_branch directory with
+                | Some (name, ref_) when current = name ->
+                    location_data_at directory
+                      (Json.Object
+                         [
+                           ("name", Json.String name);
+                           ("ref", Json.String ref_);
+                           ("source", Json.String "default");
+                         ])
+                | _ -> unavailable "vcs" "Choose a review base")))
+  | _ -> location_data_at directory Json.Null
+
+let vcs_init state request =
+  let directory = location_directory state request in
+  let provider =
+    Option.value (Http_server.query_param request "provider") ~default:"git"
+  in
+  if not (Sys.file_exists directory && Sys.is_directory directory) then
+    invalid ~field:"location" "Project directory does not exist"
+  else if vcs_kind directory <> None then
+    error "ConflictError"
+      [ ("resource", Json.String directory) ]
+      "Project already has version control"
+  else if provider <> "git" && provider <> "hg" then
+    invalid ~field:"provider" "Unknown VCS provider"
+  else
+    let code =
+      if provider = "git" then
+        let code, _, _ =
+          run_capture
+            [| Git_executable.git_executable "linux" (fun () -> None); "init"; directory |]
+        in
+        code
+      else
+        let code, _, _ = run_capture [| "hg"; "init"; directory |] in
+        code
+    in
+    if code <> 0 then
+      unavailable provider "VCS initialization failed"
+    else begin
+      record_event state "worktree.updated"
+        (Json.Object [ ("projectID", Json.String state.project_id) ]);
+      no_content
+    end
+
+(* --- websearch.query (handlers/websearch.ts) --- *)
+
+let websearch_executor_hook :
+    (Json.t -> (Json.t, string) result) option ref =
+  ref None
+
+let websearch_query state request =
+  let directory = location_directory state request in
+  match parse_body request with
+  | Error response -> response
+  | Ok payload -> (
+      let providers = !(collection state "websearch") in
+      let provider_id = string_field payload "providerID" in
+      match provider_id with
+      | Some id
+        when not
+               (List.exists
+                  (fun item -> string_field item "id" = Some id)
+                  providers) ->
+          invalid ~kind:"websearch_provider_not_found" ~field:"providerID"
+            ("Web search provider not found: " ^ id)
+      | _ -> (
+          match !websearch_executor_hook with
+          | Some executor -> (
+              match executor payload with
+              | Ok result -> location_data_at directory result
+              | Error _ ->
+                  let id =
+                    Option.value provider_id
+                      ~default:
+                        (match providers with
+                        | first :: _ ->
+                            Option.value (string_field first "id") ~default:""
+                        | [] -> "")
+                  in
+                  unavailable id ("Web search request failed: " ^ id))
+          | None ->
+              if provider_id = None && providers = [] then
+                invalid ~kind:"websearch_provider_required"
+                  ~field:"providerID" "Web search provider is required"
+              else
+                let id =
+                  Option.value provider_id
+                    ~default:
+                      (match providers with
+                      | first :: _ ->
+                          Option.value (string_field first "id") ~default:""
+                      | [] -> "")
+                in
+                unavailable id ("Web search request failed: " ^ id)))
+
+(* --- rpc.call (handlers/rpc.ts) --- *)
+
+let rpc_handler_hook :
+    (rpc_id:string ->
+     method_:string ->
+     input:Json.t option ->
+     (Json.t option, string * string * Json.t option) result)
+    option
+    ref =
+  ref None
+
+let rpc_call state request params =
+  ignore state;
+  let rpc_id = Option.value (List.assoc_opt "rpcID" params) ~default:"" in
+  let method_ = Option.value (List.assoc_opt "method" params) ~default:"" in
+  match parse_body request with
+  | Error response -> response
+  | Ok payload -> (
+      let input = Json.find "input" payload in
+      let result =
+        match !rpc_handler_hook with
+        | Some handler -> handler ~rpc_id ~method_ ~input
+        | None ->
+            Error
+              ( "rpc.unavailable",
+                "RPC is unavailable: " ^ rpc_id,
+                None )
+      in
+      match result with
+      | Ok None -> json (Json.Object [])
+      | Ok (Some output) -> json (Json.Object [ ("output", output) ])
+      | Error (type_, message, data) ->
+          if type_ = "rpc.invalid_output" || type_ = "rpc.internal" then
+            error "RpcInternalError" [ ("type", Json.String type_) ] message
+          else
+            error "RpcError"
+              ([ ("type", Json.String type_) ]
+              @ match data with
+                | Some data -> [ ("data", data) ]
+                | None -> [])
+              message)
+
+(* --- job.cancel (handlers/job.ts): cancelling a finished or
+   unknown job does nothing. --- *)
+
+let job_cancel state params =
+  let id = Option.value (List.assoc_opt "id" params) ~default:"" in
+  let jobs = collection state "job" in
+  jobs :=
+    List.map
+      (fun item ->
+        if item_id item = Some id then
+          merge
+            (Json.Object [ ("status", Json.String "cancelled") ])
+            item
+        else item)
+      !jobs;
+  no_content
+
+(* --- skill.file (handlers/skill.ts) --- *)
+
+let skill_file state request params =
+  let skill_id =
+    Option.value (List.assoc_opt "skillID" params) ~default:""
+  in
+  let raw =
+    let path = request.Http_server.path in
+    let parts = String.split_on_char '/' path in
+    (* ["", "api", "experimental", "skill", id, "file", ...rest] *)
+    let rec drop n = function
+      | [] -> []
+      | _ :: rest when n > 0 -> drop (n - 1) rest
+      | list -> list
+    in
+    String.concat "/" (drop 6 parts)
+  in
+  let relative = Http_server.percent_decode raw in
+  let skills = !(collection state "skill") in
+  let skill =
+    List.find_opt
+      (fun item ->
+        item_id item = Some skill_id
+        || string_field item "id" = Some skill_id
+        || string_field item "name" = Some skill_id)
+      skills
+  in
+  match skill with
+  | None ->
+      error "SkillNotFoundError"
+        [ ("skill", Json.String skill_id) ]
+        ("Skill not found: " ^ skill_id)
+  | Some skill -> (
+      let base =
+        match string_field skill "location" with
+        | Some location -> Filename.dirname location
+        | None -> (
+            match string_field skill "path" with
+            | Some path -> Filename.dirname path
+            | None -> "")
+      in
+      if base = "" || relative = "" || String.contains relative '\x00' then
+        file_not_found relative
+      else
+        let target = resolve_path base relative in
+        if not (path_contains (normalize_path base) target) then
+          file_not_found relative
+        else
+          match read_file_bytes target with
+          | None -> file_not_found relative
+          | Some body ->
+              let stat =
+                try Some (Unix.stat target) with Unix.Unix_error _ -> None
+              in
+              serve_file_bytes request ~path:relative
+                ~mime:
+                  (Option.value (Mime.extension_media_type target)
+                     ~default:"application/octet-stream")
+                ~mtime:
+                  (Option.map (fun s -> s.Unix.st_mtime) stat)
+                body)
+
+
+(* --- integration / mcp / plugin / push ---
+   handlers/{integration,mcp,plugin,push}.ts. Integration and MCP
+   inventories are the seeded collections; connect attempts live in
+   process tables keyed by attemptID (core keeps them in the
+   location service). Push state is the PushList shape from
+   schema/push.ts, held in process and never echoing callback
+   URLs or keys. *)
+
+type connect_attempt = {
+  integration_id : string;
+  kind : string; (* "oauth" | "command" *)
+  mutable status : string; (* pending | complete | failed | expired *)
+  mutable message : string option;
+  created : int;
+  expires : int;
+  url : string;
+  instructions : string;
+  mode : string;
+}
+
+let connect_attempts : (string, connect_attempt) Hashtbl.t =
+  Hashtbl.create 16
+
+let integration_not_found id =
+  error "IntegrationNotFoundError"
+    [ ("integrationID", Json.String id) ]
+    ("Integration not found: " ^ id)
+
+let find_integration state id =
+  List.find_opt
+    (fun item -> string_field item "id" = Some id)
+    !(collection state "integration")
+
+let attempt_time_json attempt =
+  Json.Object
+    [
+      ("created", Json.Number (string_of_int attempt.created));
+      ("expires", Json.Number (string_of_int attempt.expires));
+    ]
+
+let new_attempt state ~integration_id ~kind ~url ~instructions ~mode =
+  let attempt_id = next_id state "attempt" in
+  let now = now_ms () in
+  let attempt =
+    {
+      integration_id;
+      kind;
+      status = "pending";
+      message = None;
+      created = now;
+      expires = now + 600_000;
+      url;
+      instructions;
+      mode;
+    }
+  in
+  Hashtbl.replace connect_attempts attempt_id attempt;
+  (attempt_id, attempt)
+
+let attempt_status_json attempt =
+  let status =
+    if attempt.status = "pending" && now_ms () > attempt.expires then
+      "expired"
+    else attempt.status
+  in
+  Json.Object
+    ([ ("status", Json.String status) ]
+    @ (match (status, attempt.message) with
+      | "failed", Some message -> [ ("message", Json.String message) ]
+      | _ -> [])
+    @ [ ("time", attempt_time_json attempt) ])
+
+let integration_handler state request operation params =
+  let directory = location_directory state request in
+  let loc value = location_data_at directory value in
+  let integration_id =
+    Option.value (List.assoc_opt "integrationID" params) ~default:""
+  in
+  let attempt_id =
+    Option.value (List.assoc_opt "attemptID" params) ~default:""
+  in
+  match operation with
+  | "integration.get" -> (
+      match find_integration state integration_id with
+      | Some item -> Some (loc item)
+      | None -> Some (integration_not_found integration_id))
+  | "experimental.integration.wellknown.add" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match string_field payload "url" with
+          | None -> Some (invalid ~field:"url" "url is required")
+          | Some url ->
+              (* Discovery fetches <url>/.well-known/opencode; without
+                 a reachable document this is the discovery failure
+                 the handler maps to kind well_known_discovery. *)
+              let trimmed =
+                let rec strip s =
+                  if s <> "" && s.[String.length s - 1] = '/' then
+                    strip (String.sub s 0 (String.length s - 1))
+                  else s
+                in
+                strip url
+              in
+              let code, _, stderr =
+                run_capture
+                  [|
+                    "curl";
+                    "-fsSL";
+                    "--max-time";
+                    "10";
+                    trimmed ^ "/.well-known/opencode";
+                  |]
+              in
+              if code = 0 then Some no_content
+              else
+                Some
+                  (invalid ~kind:"well_known_discovery"
+                     (let message = Http_server.trim stderr in
+                      if message = "" then
+                        "Failed to fetch well-known configuration from "
+                        ^ trimmed
+                      else message))))
+  | "integration.connect.key" | "integration.connect.external" -> (
+      match find_integration state integration_id with
+      | None -> Some (integration_not_found integration_id)
+      | Some _ -> (
+          match parse_body request with
+          | Error response -> Some response
+          | Ok payload ->
+              if
+                operation = "integration.connect.key"
+                && string_field payload "key" = None
+              then Some (invalid ~field:"key" "key is required")
+              else if
+                operation = "integration.connect.external"
+                && string_field payload "methodID" = None
+              then Some (invalid ~field:"methodID" "methodID is required")
+              else
+                (* Credential persistence joins the credential store;
+                   admission succeeds for a known integration. *)
+                Some no_content))
+  | "integration.oauth.connect" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match string_field payload "methodID" with
+          | None -> Some (invalid ~field:"methodID" "methodID is required")
+          | Some _method_id ->
+              let attempt_id, attempt =
+                new_attempt state ~integration_id ~kind:"oauth" ~url:""
+                  ~instructions:"" ~mode:"auto"
+              in
+              Some
+                (loc
+                   (Json.Object
+                      [
+                        ("attemptID", Json.String attempt_id);
+                        ("url", Json.String attempt.url);
+                        ("instructions", Json.String attempt.instructions);
+                        ("mode", Json.String attempt.mode);
+                        ("time", attempt_time_json attempt);
+                      ]))))
+  | "integration.oauth.status" | "integration.command.status" -> (
+      let label =
+        if operation = "integration.oauth.status" then "OAuth"
+        else "Command"
+      in
+      match Hashtbl.find_opt connect_attempts attempt_id with
+      | Some attempt when attempt.integration_id = integration_id ->
+          Some (loc (attempt_status_json attempt))
+      | _ ->
+          Some
+            (error "IntegrationAttemptNotFoundError"
+               [
+                 ("integrationID", Json.String integration_id);
+                 ("attemptID", Json.String attempt_id);
+               ]
+               (label ^ " attempt not found: " ^ attempt_id)))
+  | "integration.oauth.complete" -> (
+      match Hashtbl.find_opt connect_attempts attempt_id with
+      | None ->
+          Some
+            (error "IntegrationAttemptNotFoundError"
+               [
+                 ("integrationID", Json.String integration_id);
+                 ("attemptID", Json.String attempt_id);
+               ]
+               ("OAuth attempt not found: " ^ attempt_id))
+      | Some attempt -> (
+          match parse_body request with
+          | Error response -> Some response
+          | Ok payload ->
+              if attempt.mode = "code" && string_field payload "code" = None
+              then
+                Some
+                  (invalid ~kind:"integration_code_required"
+                     "Authorization code is required")
+              else begin
+                attempt.status <- "complete";
+                Some no_content
+              end))
+  | "integration.oauth.cancel" | "integration.command.cancel" ->
+      (match Hashtbl.find_opt connect_attempts attempt_id with
+      | Some attempt -> attempt.status <- "expired"
+      | None -> ());
+      Some no_content
+  | "integration.command.connect" -> (
+      match find_integration state integration_id with
+      | None -> Some (integration_not_found integration_id)
+      | Some item -> (
+          match parse_body request with
+          | Error response -> Some response
+          | Ok payload -> (
+              match string_field payload "methodID" with
+              | None ->
+                  Some (invalid ~field:"methodID" "methodID is required")
+              | Some method_id ->
+                  let methods =
+                    match Json.find "methods" item with
+                    | Some (Json.Array methods) -> methods
+                    | _ -> []
+                  in
+                  let known =
+                    List.exists
+                      (fun method_ ->
+                        string_field method_ "type" = Some "command"
+                        && string_field method_ "id" = Some method_id)
+                      methods
+                  in
+                  if not known then
+                    Some
+                      (error "IntegrationMethodNotFoundError"
+                         [
+                           ("integrationID", Json.String integration_id);
+                           ("methodID", Json.String method_id);
+                         ]
+                         ("Integration method not found: " ^ method_id))
+                  else
+                    let attempt_id, attempt =
+                      new_attempt state ~integration_id ~kind:"command"
+                        ~url:"" ~instructions:"" ~mode:"auto"
+                    in
+                    Some
+                      (loc
+                         (Json.Object
+                            [
+                              ("attemptID", Json.String attempt_id);
+                              ("time", attempt_time_json attempt);
+                            ])))))
+  | _ -> None
+
+let mcp_not_found server =
+  error "McpServerNotFoundError"
+    [ ("server", Json.String server) ]
+    ("MCP server not found: " ^ server)
+
+let mcp_handler state request operation params =
+  let directory = location_directory state request in
+  let loc value = location_data_at directory value in
+  let server = Option.value (List.assoc_opt "server" params) ~default:"" in
+  let servers = collection state "mcp" in
+  let find_server () =
+    List.find_opt
+      (fun item -> string_field item "name" = Some server)
+      !servers
+  in
+  match operation with
+  | "experimental.mcp.add" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match Json.find "config" payload with
+          | None -> Some (invalid ~field:"config" "config is required")
+          | Some _config ->
+              let item =
+                Json.Object
+                  [
+                    ("name", Json.String server);
+                    ( "status",
+                      Json.Object [ ("status", Json.String "pending") ] );
+                  ]
+              in
+              servers :=
+                List.filter
+                  (fun candidate ->
+                    string_field candidate "name" <> Some server)
+                  !servers
+                @ [ item ];
+              Some no_content))
+  | "experimental.mcp.remove" ->
+      if find_server () = None then Some (mcp_not_found server)
+      else begin
+        servers :=
+          List.filter
+            (fun candidate -> string_field candidate "name" <> Some server)
+            !servers;
+        Some no_content
+      end
+  | "experimental.mcp.connect" | "experimental.mcp.disconnect" -> (
+      match find_server () with
+      | None -> Some (mcp_not_found server)
+      | Some _ ->
+          let status =
+            if operation = "experimental.mcp.connect" then "connected"
+            else "disabled"
+          in
+          servers :=
+            List.map
+              (fun item ->
+                if string_field item "name" = Some server then
+                  merge
+                    (Json.Object
+                       [
+                         ( "status",
+                           Json.Object
+                             [ ("status", Json.String status) ] );
+                       ])
+                    item
+                else item)
+              !servers;
+          Some no_content)
+  | "mcp.resource.catalog" ->
+      Some
+        (loc
+           (Json.Object
+              [
+                ("resources", Json.Array !(collection state "mcp_resource"));
+                ( "templates",
+                  Json.Array !(collection state "mcp_resource_template") );
+              ]))
+  | "experimental.mcp.app.resource" | "experimental.mcp.app.call" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload ->
+          let session_id =
+            Option.value (string_field payload "sessionID") ~default:""
+          in
+          if find_server () = None then
+            if operation = "experimental.mcp.app.resource" then
+              Some (mcp_not_found server)
+            else
+              Some
+                (loc
+                   (Json.Object
+                      [
+                        ("isError", Json.Bool true);
+                        ("content", Json.Array []);
+                      ]))
+          else if session_id = "" then
+            Some (invalid ~field:"sessionID" "sessionID is required")
+          else if operation = "experimental.mcp.app.resource" then
+            Some
+              (loc
+                 (Json.Object
+                    [
+                      ("server", Json.String server);
+                      ( "uri",
+                        Json.String
+                          (Option.value (string_field payload "uri")
+                             ~default:"") );
+                      ("contents", Json.Array []);
+                    ]))
+          else
+            Some
+              (loc
+                 (Json.Object
+                    [
+                      ("isError", Json.Bool false);
+                      ("content", Json.Array []);
+                    ])))
+  | "experimental.mcp.clientToken" ->
+      let name =
+        Option.value (Http_server.query_param request "name") ~default:""
+      in
+      let name_ok =
+        name <> ""
+        && String.for_all
+             (fun c ->
+               (c >= 'a' && c <= 'z')
+               || (c >= 'A' && c <= 'Z')
+               || (c >= '0' && c <= '9')
+               || c = '_' || c = '-')
+             name
+      in
+      if
+        (not name_ok)
+        || Http_server.header request "x-opencode-ticket" <> Some "1"
+        || not (Pty_socket.origin_allowed request)
+      then Some (forbidden "Invalid client MCP connect token request")
+      else
+        let token =
+          Pty.Ticket.issue state.tickets
+            {
+              Pty.Ticket.pty_id = None;
+              mcp_client = Some name;
+              directory = Some directory;
+              workspace_id = None;
+            }
+        in
+        Some (loc (Pty.Ticket.json token))
+  | "experimental.mcp.client" ->
+      (* WebSocket upgrade is taken over by the serve loop hook;
+         a plain request gets the forbidden answer. *)
+      Some
+        {
+          Http_server.status = 403;
+          headers = [];
+          body = "";
+        }
+  | _ -> None
+
+let plugin_handler state request operation params =
+  ignore params;
+  let directory = location_directory state request in
+  let loc value = location_data_at directory value in
+  let plugins = !(collection state "plugin") in
+  let package_targets =
+    List.filter_map
+      (fun item ->
+        match Json.find "source" item with
+        | Some source when string_field source "type" = Some "package" ->
+            string_field source "target"
+        | _ -> None)
+      plugins
+    |> List.sort_uniq String.compare
+  in
+  match operation with
+  | "plugin.gui" -> (
+      let id =
+        Option.value (Http_server.query_param request "id") ~default:""
+      in
+      match
+        List.find_opt
+          (fun item -> string_field item "id" = Some id)
+          plugins
+      with
+      | Some item -> (
+          match Json.find "gui" item with
+          | Some gui -> Some (loc gui)
+          | None ->
+              Some
+                (error "PluginNotFoundError"
+                   [ ("pluginID", Json.String id) ]
+                   ("No active plugin with a ./gui-experimental manifest: "
+                   ^ id)))
+      | None ->
+          Some
+            (error "PluginNotFoundError"
+              [ ("pluginID", Json.String id) ]
+              ("No active plugin with a ./gui-experimental manifest: " ^ id)))
+  | "plugin.check" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match string_field payload "target" with
+          | Some target when not (List.mem target package_targets) ->
+              Some
+                (invalid ~field:"target"
+                   ("Plugin package is not in the current server inventory: "
+                   ^ target))
+          | _ -> Some (loc (Json.Array plugins))))
+  | "plugin.update" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload ->
+          let targets =
+            match Json.find "targets" payload with
+            | Some (Json.Array items) ->
+                List.filter_map Json.as_string items
+            | _ -> []
+          in
+          let unknown =
+            List.filter (fun t -> not (List.mem t package_targets)) targets
+          in
+          if unknown <> [] then
+            Some
+              (invalid ~field:"targets"
+                 ("Plugin packages are not in the current server inventory: "
+                 ^ String.concat ", " unknown))
+          else Some no_content)
+  | _ -> None
+
+(* --- push (handlers/push.ts + schema/push.ts) --- *)
+
+type push_device = {
+  id : string;
+  name : string;
+  platform : string;
+  expires_at : int;
+  mutable default_level : string;
+  mutable paused : bool;
+  mutable sessions : (string * Json.t) list;
+  created : int;
+  mutable updated : int;
+}
+
+
+let push_base64_encode data =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let n = String.length data in
+  let buf = Buffer.create ((n + 2) / 3 * 4) in
+  let rec go i =
+    if i < n then begin
+      let a = Char.code data.[i] in
+      let b = if i + 1 < n then Char.code data.[i + 1] else 0 in
+      let c = if i + 2 < n then Char.code data.[i + 2] else 0 in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      Buffer.add_char buf
+        (if i + 1 < n then alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+         else '=');
+      Buffer.add_char buf (if i + 2 < n then alphabet.[c land 63] else '=');
+      go (i + 3)
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+let push_settings = ref (Json.Object [ ("paused", Json.Bool false) ])
+let push_devices : (string, push_device) Hashtbl.t = Hashtbl.create 8
+let push_session_bells : (string, Json.t) Hashtbl.t = Hashtbl.create 8
+let push_public_key = ref ""
+
+let push_device_json device =
+  Json.Object
+    [
+      ("id", Json.String device.id);
+      ("name", Json.String device.name);
+      ("platform", Json.String device.platform);
+      ("expiresAt", Json.Number (string_of_int device.expires_at));
+      ( "settings",
+        Json.Object [ ("default", Json.String device.default_level) ] );
+      ("paused", Json.Bool device.paused);
+      ("sessions", Json.Object device.sessions);
+      ( "time",
+        Json.Object
+          [
+            ("created", Json.Number (string_of_int device.created));
+            ("updated", Json.Number (string_of_int device.updated));
+          ] );
+    ]
+
+let push_device_not_found id =
+  error "PushDeviceNotFoundError"
+    [ ("deviceID", Json.String id) ]
+    ("Push device not found: " ^ id)
+
+let bell_of payload =
+  match string_field payload "level" with
+  | Some ("all" | "attention" | "none" as level) ->
+      Ok
+        (Json.Object
+           ([ ("level", Json.String level) ]
+           @ match Json.find "until" payload with
+             | Some until -> [ ("until", until) ]
+             | None -> []))
+  | _ -> Error (invalid "level must be one of all, attention, none")
+
+let push_handler state request operation params =
+  ignore state;
+  let device_id =
+    Option.value (List.assoc_opt "deviceID" params) ~default:""
+  in
+  let session_id =
+    Option.value (List.assoc_opt "sessionID" params) ~default:""
+  in
+  match operation with
+  | "experimental.push.get" ->
+      let devices =
+        Hashtbl.fold (fun _ device acc -> device :: acc) push_devices []
+        |> List.sort (fun a b -> String.compare a.id b.id)
+        |> List.map push_device_json
+      in
+      let sessions =
+        Hashtbl.fold
+          (fun id bell acc -> (id, bell) :: acc)
+          push_session_bells []
+      in
+      Some
+        (data
+           (Json.Object
+              [
+                ("settings", !push_settings);
+                ("devices", Json.Array devices);
+                ("sessions", Json.Object sessions);
+              ]))
+  | "experimental.push.device.register" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match
+            ( string_field payload "callbackURL",
+              string_field payload "publicKey",
+              string_field payload "platform",
+              string_field payload "name" )
+          with
+          | Some _, Some _, Some platform, Some name ->
+              if platform <> "android" && platform <> "ios" then
+                Some (invalid "platform must be android or ios")
+              else
+                let now = now_ms () in
+                let existing = Hashtbl.find_opt push_devices device_id in
+                let default_level =
+                  match Json.find "settings" payload with
+                  | Some settings -> (
+                      match string_field settings "default" with
+                      | Some level -> level
+                      | None ->
+                          Option.fold existing ~none:"all"
+                            ~some:(fun d -> d.default_level))
+                  | None ->
+                      Option.fold existing ~none:"all"
+                        ~some:(fun d -> d.default_level)
+                in
+                let device =
+                  {
+                    id = device_id;
+                    name;
+                    platform;
+                    expires_at =
+                      Option.value
+                        (Option.bind (Json.find "expiresAt" payload)
+                           Json.as_int)
+                        ~default:0;
+                    default_level;
+                    paused =
+                      Option.fold existing ~none:false ~some:(fun d -> d.paused);
+                    sessions =
+                      Option.fold existing ~none:[] ~some:(fun d -> d.sessions);
+                    created =
+                      Option.fold existing ~none:now ~some:(fun d -> d.created);
+                    updated = now;
+                  }
+                in
+                Hashtbl.replace push_devices device_id device;
+                if !push_public_key = "" then
+                  push_public_key :=
+                    push_base64_encode (random_bytes 32);
+                Some
+                  (data
+                     (Json.Object
+                        [ ("publicKey", Json.String !push_public_key) ]))
+          | _ ->
+              Some
+                (invalid
+                   "callbackURL, publicKey, platform and name are required")))
+  | "experimental.push.device.remove" ->
+      Hashtbl.remove push_devices device_id;
+      Some no_content
+  | "experimental.push.device.update" -> (
+      match Hashtbl.find_opt push_devices device_id with
+      | None -> Some (push_device_not_found device_id)
+      | Some device -> (
+          match parse_body request with
+          | Error response -> Some response
+          | Ok payload ->
+              (match Json.find "paused" payload with
+              | Some (Json.Bool paused) -> device.paused <- paused
+              | _ -> ());
+              (match Json.find "settings" payload with
+              | Some settings -> (
+                  match string_field settings "default" with
+                  | Some level -> device.default_level <- level
+                  | None -> ())
+              | None -> ());
+              device.updated <- now_ms ();
+              Some (data (push_device_json device))))
+  | "experimental.push.device.session.set" -> (
+      match Hashtbl.find_opt push_devices device_id with
+      | None -> Some (push_device_not_found device_id)
+      | Some device -> (
+          match parse_body request with
+          | Error response -> Some response
+          | Ok payload -> (
+              match bell_of payload with
+              | Error response -> Some response
+              | Ok bell ->
+                  device.sessions <-
+                    (session_id, bell)
+                    :: List.remove_assoc session_id device.sessions;
+                  device.updated <- now_ms ();
+                  Some (data bell))))
+  | "experimental.push.device.session.remove" -> (
+      match Hashtbl.find_opt push_devices device_id with
+      | None -> Some (push_device_not_found device_id)
+      | Some device ->
+          device.sessions <- List.remove_assoc session_id device.sessions;
+          device.updated <- now_ms ();
+          Some no_content)
+  | "experimental.push.session.set" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match bell_of payload with
+          | Error response -> Some response
+          | Ok bell ->
+              Hashtbl.replace push_session_bells session_id bell;
+              Some (data bell)))
+  | "experimental.push.session.remove" ->
+      Hashtbl.remove push_session_bells session_id;
+      Some no_content
+  | "experimental.push.settings.set" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match Json.find "paused" payload with
+          | Some (Json.Bool paused) ->
+              let settings =
+                Json.Object
+                  ([ ("paused", Json.Bool paused) ]
+                  @ match Json.find "until" payload with
+                    | Some until -> [ ("until", until) ]
+                    | None -> [])
+              in
+              push_settings := settings;
+              Some (data settings)
+          | _ -> Some (invalid "paused is required")))
+  | _ -> None
+
+
+(* --- artifact / automation / blob / secret / browser / credential /
+   project.update / permission.saved.update ---
+   handlers/{artifact,automation,blob,env-secret,experimental/
+   browser-tunnel,credential,project,permission}.ts. *)
+
+let flag_enabled state name =
+  match Json.find name state.flags with
+  | Some (Json.Bool value) -> value
+  | _ -> (
+      match Sys.getenv_opt "OPENCODE_FLAGS" with
+      | Some overrides ->
+          String.split_on_char ',' overrides
+          |> List.exists (fun item -> Http_server.trim item = name)
+      | None -> false)
+
+(* --- artifacts --- *)
+
+let artifacts_disabled state =
+  if flag_enabled state "artifacts" then None
+  else
+    Some
+      (forbidden
+         "Artifacts are disabled; set experimental.artifacts in config")
+
+let artifact_not_found id =
+  error "ArtifactNotFoundError"
+    [ ("artifactID", Json.String id) ]
+    ("Artifact not found: " ^ id)
+
+let artifact_invalid ?field message =
+  invalid ~kind:"artifact_invalid" ?field message
+
+let artifact_files payload =
+  match Json.find "files" payload with
+  | Some (Json.Object fields) ->
+      Some
+        (List.filter_map
+           (fun (path, value) ->
+             match value with
+             | Json.String content -> Some (path, content)
+             | _ -> None)
+           fields)
+  | _ -> None
+
+let validate_artifact_files files entry =
+  let bad_path path =
+    path = "" || String.contains path '\x00'
+    || List.exists (fun part -> part = "" || part = "..")
+         (String.split_on_char '/' path)
+  in
+  match List.find_opt (fun (path, _) -> bad_path path) files with
+  | Some (path, _) ->
+      Error
+        (artifact_invalid ~field:"files"
+           (if String.length path > 0 && path.[0] = '/' then
+              Printf.sprintf "Artifact file path must stay relative: %s"
+                (Json.to_string (Json.String path))
+            else
+              Printf.sprintf "Invalid artifact file path: %s"
+                (Json.to_string (Json.String path))))
+  | None -> (
+      match entry with
+      | Some entry when not (List.mem_assoc entry files) ->
+          Error
+            (artifact_invalid ~field:"entry"
+               ("Entry file not found in files: " ^ entry))
+      | Some entry -> Ok entry
+      | None ->
+          if List.mem_assoc "index.html" files then Ok "index.html"
+          else if List.mem_assoc "index.md" files then Ok "index.md"
+          else if List.length files = 1 then Ok (fst (List.hd files))
+          else
+            Error
+              (artifact_invalid ~field:"entry"
+                 "Include \"index.html\" or \"index.md\", or specify \
+                  \"entry\" when publishing multiple files"))
+
+let artifact_info_json item =
+  match Json.find "info" item with Some info -> info | None -> item
+
+let artifact_handler state request operation params =
+  let directory = location_directory state request in
+  let loc value = location_data_at directory value in
+  match artifacts_disabled state with
+  | Some response -> Some response
+  | None -> (
+      let artifacts = collection state "artifact" in
+      let artifact_id =
+        Option.value (List.assoc_opt "artifactID" params) ~default:""
+      in
+      let find () =
+        List.find_opt
+          (fun item ->
+            string_field (artifact_info_json item) "id" = Some artifact_id)
+          !artifacts
+      in
+      match operation with
+      | "experimental.artifacts.providers" ->
+          Some
+            (loc
+               (Json.Array
+                  [
+                    Json.Object
+                      [
+                        ("id", Json.String "local");
+                        ("name", Json.String "Local");
+                        ( "capabilities",
+                          Json.Array
+                            [
+                              Json.String "static";
+                              Json.String "spa";
+                            ] );
+                        ( "audiences",
+                          Json.Array [ Json.String "local" ] );
+                        ("defaultAudience", Json.String "local");
+                        ("default", Json.Bool true);
+                      ];
+                  ]))
+      | "experimental.artifacts.list" ->
+          let session_id = Http_server.query_param request "sessionID" in
+          let provider = Http_server.query_param request "provider" in
+          let items =
+            !artifacts
+            |> List.filter (fun item ->
+                   let info = artifact_info_json item in
+                   (match session_id with
+                   | None -> true
+                   | Some id -> string_field info "sessionID" = Some id)
+                   &&
+                   match provider with
+                   | None -> true
+                   | Some id -> string_field info "provider" = Some id)
+            |> List.map artifact_info_json
+          in
+          Some (loc (Json.Array items))
+      | "experimental.artifacts.create" -> (
+          match parse_body request with
+          | Error response -> Some response
+          | Ok payload -> (
+              match
+                ( string_field payload "title",
+                  artifact_files payload )
+              with
+              | None, _ | Some "", _ ->
+                  Some
+                    (artifact_invalid ~field:"title"
+                       "Artifact title must not be empty")
+              | Some _, None | Some _, Some [] ->
+                  Some
+                    (artifact_invalid ~field:"files"
+                       "Artifact must include at least one file")
+              | Some title, Some files -> (
+                  match
+                    validate_artifact_files files
+                      (string_field payload "entry")
+                  with
+                  | Error response -> Some response
+                  | Ok entry ->
+                      let provider =
+                        Option.value (string_field payload "provider")
+                          ~default:"local"
+                      in
+                      if provider <> "local" then
+                        Some
+                          (error "ProviderNotFoundError"
+                             [ ("providerID", Json.String provider) ]
+                             ("Artifact provider not found: " ^ provider))
+                      else
+                        let id = next_id state "art" in
+                        let now = now_ms () in
+                        let info =
+                          Json.Object
+                            ([
+                               ("id", Json.String id);
+                               ("provider", Json.String provider);
+                             ]
+                            @ (match string_field payload "sessionID" with
+                              | Some session_id ->
+                                  [ ("sessionID", Json.String session_id) ]
+                              | None -> [])
+                            @ [
+                                ("title", Json.String title);
+                                ("entry", Json.String entry);
+                                ( "url",
+                                  Json.String
+                                    ("/api/experimental/artifacts/" ^ id
+                                   ^ "/view/") );
+                              ]
+                            @ (match string_field payload "visibility" with
+                              | Some visibility ->
+                                  [ ("visibility", Json.String visibility) ]
+                              | None -> [])
+                            @ [
+                                ( "time",
+                                  Json.Object
+                                    [
+                                      ( "created",
+                                        Json.Number (string_of_int now) );
+                                      ( "updated",
+                                        Json.Number (string_of_int now) );
+                                    ] );
+                              ])
+                        in
+                        let item =
+                          Json.Object
+                            [
+                              ("info", info);
+                              ( "files",
+                                Json.Object
+                                  (List.map
+                                     (fun (path, content) ->
+                                       (path, Json.String content))
+                                     files) );
+                            ]
+                        in
+                        artifacts := item :: !artifacts;
+                        Some (loc info))))
+      | "experimental.artifacts.get" -> (
+          match find () with
+          | None -> Some (artifact_not_found artifact_id)
+          | Some item ->
+              let files =
+                match Json.find "files" item with
+                | Some (Json.Object fields) -> fields
+                | _ -> []
+              in
+              let included, omitted =
+                List.fold_left
+                  (fun (included, omitted) (path, value) ->
+                    match value with
+                    | Json.String content
+                      when String.length content <= 65536 ->
+                        ((path, value) :: included, omitted)
+                    | Json.String content ->
+                        ( included,
+                          ( path,
+                            Json.Number
+                              (string_of_int (String.length content)) )
+                          :: omitted )
+                    | _ -> (included, omitted))
+                  ([], []) files
+              in
+              Some
+                (loc
+                   (Json.Object
+                      [
+                        ("info", artifact_info_json item);
+                        ("files", Json.Object (List.rev included));
+                        ("omitted", Json.Object (List.rev omitted));
+                        ("source", Json.String "live");
+                      ])))
+      | "experimental.artifacts.update" -> (
+          match find () with
+          | None -> Some (artifact_not_found artifact_id)
+          | Some item -> (
+              match parse_body request with
+              | Error response -> Some response
+              | Ok payload -> (
+                  match artifact_files payload with
+                  | None | Some [] ->
+                      Some
+                        (artifact_invalid ~field:"files"
+                           "Artifact must include at least one file")
+                  | Some files -> (
+                      match
+                        validate_artifact_files files
+                          (string_field payload "entry")
+                      with
+                      | Error response -> Some response
+                      | Ok entry ->
+                          let info = artifact_info_json item in
+                          let now = now_ms () in
+                          let info =
+                            merge
+                              (Json.Object
+                                 ([
+                                    ("entry", Json.String entry);
+                                    ( "time",
+                                      Json.Object
+                                        [
+                                          ( "created",
+                                            Option.value
+                                              (Option.bind
+                                                 (Json.find "time" info)
+                                                 (fun time ->
+                                                   Json.find "created" time))
+                                              ~default:
+                                                (Json.Number
+                                                   (string_of_int now)) );
+                                          ( "updated",
+                                            Json.Number (string_of_int now) );
+                                        ] );
+                                  ]
+                                 @ match string_field payload "title" with
+                                   | Some title ->
+                                       [ ("title", Json.String title) ]
+                                   | None -> []))
+                              info
+                          in
+                          let updated =
+                            Json.Object
+                              [
+                                ("info", info);
+                                ( "files",
+                                  Json.Object
+                                    (List.map
+                                       (fun (path, content) ->
+                                         (path, Json.String content))
+                                       files) );
+                              ]
+                          in
+                          artifacts :=
+                            List.map
+                              (fun candidate ->
+                                if
+                                  string_field
+                                    (artifact_info_json candidate)
+                                    "id"
+                                  = Some artifact_id
+                                then updated
+                                else candidate)
+                              !artifacts;
+                          Some (loc info)))))
+      | "experimental.artifacts.delete" ->
+          if find () = None then Some (artifact_not_found artifact_id)
+          else begin
+            artifacts :=
+              List.filter
+                (fun item ->
+                  string_field (artifact_info_json item) "id"
+                  <> Some artifact_id)
+                !artifacts;
+            Some no_content
+          end
+      | "experimental.artifacts.view" -> (
+          match find () with
+          | None -> Some (artifact_not_found artifact_id)
+          | Some item ->
+              let path = request.Http_server.path in
+              let marker = "/view" in
+              let sub =
+                let rec find_marker i =
+                  if i + String.length marker > String.length path then
+                    String.length path
+                  else if
+                    String.sub path i (String.length marker) = marker
+                  then i + String.length marker
+                  else find_marker (i + 1)
+                in
+                let start = find_marker 0 in
+                if start >= String.length path then ""
+                else String.sub path start (String.length path - start)
+              in
+              if sub = "" then
+                Some
+                  {
+                    Http_server.status = 308;
+                    headers = [ ("location", path ^ "/") ];
+                    body = "";
+                  }
+              else
+                let relative =
+                  let stripped =
+                    if sub.[0] = '/' then
+                      String.sub sub 1 (String.length sub - 1)
+                    else sub
+                  in
+                  Http_server.percent_decode stripped
+                in
+                let info = artifact_info_json item in
+                let provider =
+                  Option.value (string_field info "provider")
+                    ~default:"local"
+                in
+                if provider <> "local" then
+                  Some
+                    (artifact_invalid ~field:"artifactID"
+                       (Printf.sprintf
+                          "Artifact %s is hosted by provider \"%s\", not \
+                           the local server"
+                          artifact_id provider))
+                else
+                  let target =
+                    if relative = "" then
+                      Option.value (string_field info "entry") ~default:""
+                    else relative
+                  in
+                  if
+                    String.contains target '\x00'
+                    || List.exists
+                         (fun part -> part = ".." || part = "")
+                         (String.split_on_char '/' target)
+                  then
+                    Some
+                      (artifact_invalid ~field:"files"
+                         (Printf.sprintf "Invalid artifact file path: %s"
+                            (Json.to_string (Json.String target))))
+                  else
+                    let files =
+                      match Json.find "files" item with
+                      | Some (Json.Object fields) -> fields
+                      | _ -> []
+                    in
+                    (match List.assoc_opt target files with
+                    | Some (Json.String content) ->
+                        let mime =
+                          Option.value
+                            (Mime.extension_media_type target)
+                            ~default:"application/octet-stream"
+                        in
+                        let content_type =
+                          if
+                            String.length mime >= 5
+                            && String.sub mime 0 5 = "text/"
+                            || mime = "application/javascript"
+                            || mime = "application/json"
+                          then mime ^ "; charset=utf-8"
+                          else mime
+                        in
+                        Some
+                          {
+                            Http_server.status = 200;
+                            headers =
+                              [
+                                ("content-type", content_type);
+                                ("access-control-allow-origin", "*");
+                                ("cache-control", "private, no-cache");
+                                ( "content-security-policy",
+                                  "sandbox allow-scripts" );
+                                ("x-content-type-options", "nosniff");
+                              ];
+                            body = content;
+                          }
+                    | _ ->
+                        Some
+                          (error "FileNotFoundError"
+                             [ ("path", Json.String target) ]
+                             ("Artifact file not found: " ^ target))))
+      | _ -> None)
+
+(* --- automations --- *)
+
+let automations_disabled state =
+  if flag_enabled state "automations" then None
+  else
+    Some
+      (forbidden
+         "Automations are disabled. Set automations to true in config to \
+          enable them.")
+
+let automation_not_found id =
+  error "AutomationNotFoundError"
+    [ ("automationID", Json.String id) ]
+    ("Automation not found: " ^ id)
+
+let automation_handler state request operation params =
+  match automations_disabled state with
+  | Some response -> Some response
+  | None -> (
+      let automations = collection state "automation" in
+      let automation_id =
+        Option.value (List.assoc_opt "automationID" params) ~default:""
+      in
+      let find () =
+        List.find_opt
+          (fun item -> string_field item "id" = Some automation_id)
+          !automations
+      in
+      let replace updated =
+        automations :=
+          List.map
+            (fun item ->
+              if string_field item "id" = Some automation_id then updated
+              else item)
+            !automations
+      in
+      match operation with
+      | "experimental.automation.create" -> (
+          match parse_body request with
+          | Error response -> Some response
+          | Ok payload -> (
+              match
+                ( string_field payload "name",
+                  Json.find "trigger" payload,
+                  Json.find "action" payload )
+              with
+              | Some name, Some trigger, Some action ->
+                  let id = next_id state "aut" in
+                  let now = now_ms () in
+                  let directory =
+                    Option.value (string_field payload "directory")
+                      ~default:state.directory
+                  in
+                  if
+                    String.length directory = 0 || directory.[0] <> '/'
+                  then
+                    Some
+                      (invalid ~kind:"automation"
+                         ("Directory must be an absolute path: " ^ directory))
+                  else if not (Sys.file_exists directory) then
+                    Some
+                      (invalid ~kind:"automation"
+                         ("Directory does not exist: " ^ directory))
+                  else
+                    let info =
+                      Json.Object
+                        ([
+                           ("id", Json.String id);
+                           ("name", Json.String name);
+                           ("projectID", Json.String state.project_id);
+                         ]
+                        @ (match string_field payload "sessionID" with
+                          | Some session_id ->
+                              [ ("sessionID", Json.String session_id) ]
+                          | None -> [])
+                        @ [
+                            ("directory", Json.String directory);
+                            ("trigger", trigger);
+                            ( "tz",
+                              Json.String
+                                (Option.value
+                                   (Option.bind
+                                      (Json.find "tz" trigger)
+                                      Json.as_string)
+                                   ~default:"UTC") );
+                            ("action", action);
+                            ("status", Json.String "active");
+                            ("runCount", Json.Number "0");
+                            ( "time",
+                              Json.Object
+                                [
+                                  ("created", Json.Number (string_of_int now));
+                                  ("updated", Json.Number (string_of_int now));
+                                ] );
+                          ])
+                    in
+                    automations := !automations @ [ info ];
+                    Some (data info)
+              | _ ->
+                  Some
+                    (invalid ~kind:"automation"
+                       "name, trigger and action are required")))
+      | "experimental.automation.list" ->
+          let session_id = Http_server.query_param request "sessionID" in
+          let directory = Http_server.query_param request "directory" in
+          Some
+            (data
+               (Json.Array
+                  (List.filter
+                     (fun item ->
+                       (match session_id with
+                       | None -> true
+                       | Some id -> string_field item "sessionID" = Some id)
+                       &&
+                       match directory with
+                       | None -> true
+                       | Some dir -> string_field item "directory" = Some dir)
+                     !automations)))
+      | "experimental.automation.get" -> (
+          match find () with
+          | Some item -> Some (data item)
+          | None -> Some (automation_not_found automation_id))
+      | "experimental.automation.update" -> (
+          match find () with
+          | None -> Some (automation_not_found automation_id)
+          | Some item -> (
+              match parse_body request with
+              | Error response -> Some response
+              | Ok payload ->
+                  let updated = merge payload item in
+                  replace updated;
+                  Some (data updated)))
+      | "experimental.automation.pause"
+      | "experimental.automation.resume" -> (
+          match find () with
+          | None -> Some (automation_not_found automation_id)
+          | Some item ->
+              let status = string_field item "status" in
+              let next =
+                if operation = "experimental.automation.pause" then
+                  if status = Some "active" then Some "paused" else None
+                else if status = Some "paused" then Some "active"
+                else None
+              in
+              (match next with
+              | None -> Some (data item)
+              | Some status ->
+                  let updated =
+                    merge
+                      (Json.Object [ ("status", Json.String status) ])
+                      item
+                  in
+                  replace updated;
+                  Some (data updated)))
+      | "experimental.automation.run" -> (
+          match find () with
+          | None -> Some (automation_not_found automation_id)
+          | Some item ->
+              let trigger_type =
+                Option.bind (Json.find "trigger" item) (fun trigger ->
+                    string_field trigger "type")
+              in
+              if trigger_type = Some "event" then
+                Some
+                  (invalid ~kind:"automation"
+                     "An event automation runs only when its event arrives")
+              else if string_field item "status" <> Some "active" then
+                Some
+                  (invalid ~kind:"automation"
+                     "Resume the automation before running it")
+              else
+                let run_count =
+                  Option.value
+                    (Option.bind (Json.find "runCount" item) Json.as_int)
+                    ~default:0
+                in
+                let updated =
+                  merge
+                    (Json.Object
+                       [
+                         ( "runCount",
+                           Json.Number (string_of_int (run_count + 1)) );
+                         ( "lastRunAt",
+                           Json.Number (string_of_int (now_ms ())) );
+                         ("lastOutcome", Json.String "fired");
+                       ])
+                    item
+                in
+                replace updated;
+                Some (data updated))
+      | "experimental.automation.delete" ->
+          if find () = None then Some (automation_not_found automation_id)
+          else begin
+            automations :=
+              List.filter
+                (fun item -> string_field item "id" <> Some automation_id)
+                !automations;
+            Some no_content
+          end
+      | _ -> None)
+
+(* --- blobs --- *)
+
+let blob_not_found id =
+  error "BlobNotFoundError"
+    [ ("blobID", Json.String id) ]
+    ("Blob not found: " ^ id)
+
+let blob_bytes : (string, string) Hashtbl.t = Hashtbl.create 16
+
+let blob_handler state request operation params =
+  let blobs = collection state "blob" in
+  let blob_id = Option.value (List.assoc_opt "blobID" params) ~default:"" in
+  let find () =
+    List.find_opt (fun item -> string_field item "id" = Some blob_id) !blobs
+  in
+  match operation with
+  | "experimental.blob.list" ->
+      let session_id = Http_server.query_param request "sessionID" in
+      let mime = Http_server.query_param request "mime" in
+      let limit =
+        Option.value
+          (Option.bind (Http_server.query_param request "limit")
+             int_of_string_opt)
+          ~default:50
+      in
+      let items =
+        !blobs
+        |> List.filter (fun item ->
+               (match session_id with
+               | None -> true
+               | Some id -> string_field item "sessionID" = Some id)
+               &&
+               match mime with
+               | None -> true
+               | Some prefix -> (
+                   match string_field item "mime" with
+                   | Some value ->
+                       String.length value >= String.length prefix
+                       && String.sub value 0 (String.length prefix) = prefix
+                   | None -> false))
+        |> List.filteri (fun i _ -> i < limit)
+      in
+      Some
+        (json
+           (Json.Object
+              [
+                ("data", Json.Array items);
+                ("cursor", Json.Object []);
+              ]))
+  | "experimental.blob.create" ->
+      let body = request.Http_server.body in
+      let id = next_id state "blob" in
+      let mime =
+        match Mime.detect_media_type body with
+        | Some mime -> mime
+        | None ->
+            Option.value (Http_server.header request "content-type")
+              ~default:"application/octet-stream"
+      in
+      let kind =
+        if String.length mime >= 6 && String.sub mime 0 6 = "image/" then
+          "image"
+        else if String.length mime >= 6 && String.sub mime 0 6 = "video/"
+        then "video"
+        else if String.length mime >= 6 && String.sub mime 0 6 = "audio/"
+        then "audio"
+        else "file"
+      in
+      let now = now_ms () in
+      let info =
+        Json.Object
+          ([
+             ("id", Json.String id);
+             ("type", Json.String kind);
+           ]
+          @ (match Http_server.query_param request "sessionID" with
+            | Some session_id -> [ ("sessionID", Json.String session_id) ]
+            | None -> [])
+          @ [
+              ("mime", Json.String mime);
+              ("bytes", Json.Number (string_of_int (String.length body)));
+            ]
+          @ (match Http_server.query_param request "name" with
+            | Some name -> [ ("name", Json.String name) ]
+            | None -> [])
+          @ [
+              ( "time",
+                Json.Object
+                  [
+                    ("created", Json.Number (string_of_int now));
+                    ("updated", Json.Number (string_of_int now));
+                  ] );
+            ])
+      in
+      Hashtbl.replace blob_bytes id body;
+      blobs := info :: !blobs;
+      Some (data info)
+  | "experimental.blob.get" -> (
+      match find () with
+      | Some item -> Some (data item)
+      | None -> Some (blob_not_found blob_id))
+  | "experimental.blob.content" -> (
+      match (find (), Hashtbl.find_opt blob_bytes blob_id) with
+      | Some item, Some body ->
+          let mime =
+            Option.value (string_field item "mime")
+              ~default:"application/octet-stream"
+          in
+          let etag = "\"" ^ blob_id ^ "\"" in
+          let headers =
+            download_headers ~path:"" ~mime
+            @ [
+                ("etag", etag);
+                ("cache-control", "private, max-age=31536000, immutable");
+                ("accept-ranges", "bytes");
+              ]
+            |> List.filter (fun (name, _) -> name <> "cache-control")
+            |> fun headers ->
+            ("cache-control", "private, max-age=31536000, immutable")
+            :: headers
+          in
+          let not_modified =
+            match Http_server.header request "if-none-match" with
+            | Some value ->
+                List.exists
+                  (fun tag ->
+                    let tag = Http_server.trim tag in
+                    let stripped =
+                      if
+                        String.length tag >= 2
+                        && (String.sub tag 0 2 = "W/"
+                           || String.sub tag 0 2 = "w/")
+                      then String.sub tag 2 (String.length tag - 2)
+                      else tag
+                    in
+                    tag = "*" || stripped = etag)
+                  (String.split_on_char ',' value)
+            | None -> false
+          in
+          if not_modified then
+            Some { Http_server.status = 304; headers; body = "" }
+          else
+            let range_ok =
+              match Http_server.header request "if-range" with
+              | None -> true
+              | Some value -> Http_server.trim value = etag
+            in
+            let size = String.length body in
+            let range =
+              if not range_ok then `Whole
+              else
+                match Http_server.header request "range" with
+                | None -> `Whole
+                | Some header -> (
+                    let header = Http_server.trim header in
+                    if
+                      String.length header < 6
+                      || String.lowercase_ascii (String.sub header 0 6)
+                         <> "bytes="
+                    then `Whole
+                    else
+                      let rest =
+                        Http_server.trim
+                          (String.sub header 6 (String.length header - 6))
+                      in
+                      match String.split_on_char '-' rest with
+                      | [ start; finish ] ->
+                          let start = Http_server.trim start in
+                          let finish = Http_server.trim finish in
+                          let digits s =
+                            s = ""
+                            || String.for_all
+                                 (fun c -> c >= '0' && c <= '9')
+                                 s
+                          in
+                          if not (digits start && digits finish) then `Whole
+                          else if start = "" && finish = "" then `Whole
+                          else if start = "" then
+                            let suffix = int_of_string finish in
+                            if suffix = 0 || size = 0 then `Unsatisfiable
+                            else `Range (max (size - suffix) 0, size - 1)
+                          else
+                            let start = int_of_string start in
+                            let finish =
+                              if finish = "" then size - 1
+                              else int_of_string finish
+                            in
+                            if start > finish || start >= size then
+                              `Unsatisfiable
+                            else `Range (start, min finish (size - 1))
+                      | _ -> `Whole)
+            in
+            (match range with
+            | `Unsatisfiable ->
+                Some
+                  {
+                    Http_server.status = 416;
+                    headers =
+                      headers
+                      @ [
+                          ( "content-range",
+                            Printf.sprintf "bytes */%d" size );
+                        ];
+                    body = "";
+                  }
+            | `Whole ->
+                Some { Http_server.status = 200; headers; body }
+            | `Range (start, finish) ->
+                Some
+                  {
+                    Http_server.status = 206;
+                    headers =
+                      headers
+                      @ [
+                          ( "content-range",
+                            Printf.sprintf "bytes %d-%d/%d" start finish
+                              size );
+                        ];
+                    body = String.sub body start (finish - start + 1);
+                  })
+      | _ -> Some (blob_not_found blob_id))
+  | "experimental.blob.update" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          let metadata_bytes =
+            match Json.find "metadata" payload with
+            | Some metadata -> String.length (Json.to_string metadata)
+            | None -> 0
+          in
+          if metadata_bytes > 102400 then
+            Some
+              (invalid ~field:"metadata"
+                 "metadata must be at most 102400 bytes as JSON")
+          else
+            match find () with
+            | None -> Some (blob_not_found blob_id)
+            | Some item ->
+                let updated =
+                  merge
+                    (Json.Object
+                       ((match string_field payload "name" with
+                        | Some name -> [ ("name", Json.String name) ]
+                        | None -> [])
+                       @ match Json.find "metadata" payload with
+                         | Some metadata -> [ ("metadata", metadata) ]
+                         | None -> []))
+                    item
+                in
+                blobs :=
+                  List.map
+                    (fun candidate ->
+                      if string_field candidate "id" = Some blob_id then
+                        updated
+                      else candidate)
+                    !blobs;
+                Some (data updated)))
+  | "experimental.blob.remove" ->
+      if find () = None then Some (blob_not_found blob_id)
+      else begin
+        Hashtbl.remove blob_bytes blob_id;
+        blobs :=
+          List.filter
+            (fun item -> string_field item "id" <> Some blob_id)
+            !blobs;
+        Some no_content
+      end
+  | _ -> None
+
+(* --- env secrets --- *)
+
+let secret_reserved =
+  [
+    "PATH";
+    "HOME";
+    "USER";
+    "SHELL";
+    "IFS";
+    "LD_PRELOAD";
+    "LD_LIBRARY_PATH";
+    "DYLD_INSERT_LIBRARIES";
+    "DYLD_LIBRARY_PATH";
+    "NODE_OPTIONS";
+    "BUN_OPTIONS";
+    "OPENCODE_SESSION_ID";
+    "OPENCODE_PASSWORD";
+    "OPENCODE_FLAGS";
+    "OPENCODE_CONFIG";
+  ]
+
+let secrets_disabled state =
+  if flag_enabled state "env_secrets" then None
+  else
+    Some
+      (forbidden
+         "Environment secrets are disabled; enable experimental.env_secrets.")
+
+let secret_summary item =
+  Json.Object
+    (List.filter
+       (fun (key, _) -> key <> "value")
+       (match item with Json.Object fields -> fields | _ -> []))
+
+let secret_handler state request operation =
+  match secrets_disabled state with
+  | Some response -> Some response
+  | None -> (
+      let secrets = collection state "secret" in
+      let scope_check scope project_id =
+        match (scope, project_id) with
+        | Some "project", None ->
+            Some
+              (invalid ~kind:"env_secret_invalid" ~field:"projectID"
+                 "projectID is required for project-scoped secrets")
+        | Some "global", Some _ ->
+            Some
+              (invalid ~kind:"env_secret_invalid" ~field:"projectID"
+                 "projectID must be omitted for global secrets")
+        | _ -> None
+      in
+      match operation with
+      | "experimental.secret.list" ->
+          let scope = Http_server.query_param request "scope" in
+          let project_id = Http_server.query_param request "projectID" in
+          let items =
+            !secrets
+            |> List.filter (fun item ->
+                   match (scope, project_id) with
+                   | Some "global", _ ->
+                       string_field item "scope" = Some "global"
+                   | Some "project", Some id ->
+                       string_field item "scope" = Some "project"
+                       && string_field item "projectID" = Some id
+                   | Some "project", None ->
+                       string_field item "scope" = Some "project"
+                   | None, Some id ->
+                       string_field item "scope" = Some "global"
+                       || string_field item "projectID" = Some id
+                   | _ -> true)
+            |> List.sort (fun a b ->
+                   let by_name =
+                     String.compare
+                       (Option.value (string_field a "name") ~default:"")
+                       (Option.value (string_field b "name") ~default:"")
+                   in
+                   if by_name <> 0 then by_name
+                   else
+                     String.compare
+                       (Option.value (string_field a "scope") ~default:"")
+                       (Option.value (string_field b "scope") ~default:""))
+            |> List.map secret_summary
+          in
+          Some (data (Json.Array items))
+      | "experimental.secret.set" -> (
+          match parse_body request with
+          | Error response -> Some response
+          | Ok payload -> (
+              let name = string_field payload "name" in
+              let value = string_field payload "value" in
+              let scope = string_field payload "scope" in
+              let project_id = string_field payload "projectID" in
+              match scope_check scope project_id with
+              | Some response -> Some response
+              | None -> (
+                  match (name, value, scope) with
+                  | Some name, Some value, Some scope ->
+                      let name_ok =
+                        String.length name >= 1
+                        && String.length name <= 128
+                        && (name.[0] = '_'
+                           || (name.[0] >= 'A' && name.[0] <= 'Z'))
+                        && String.for_all
+                             (fun c ->
+                               c = '_'
+                               || (c >= 'A' && c <= 'Z')
+                               || (c >= '0' && c <= '9'))
+                             name
+                      in
+                      if not name_ok then
+                        Some
+                          (invalid ~kind:"env_secret_invalid" ~field:"name"
+                             ("Invalid environment variable name: " ^ name))
+                      else if List.mem name secret_reserved then
+                        Some
+                          (invalid ~kind:"env_secret_invalid" ~field:"name"
+                             ("Environment variable name is reserved: "
+                             ^ name))
+                      else if
+                        value = "" || String.contains value '\x00'
+                        || String.length value > 65536
+                      then
+                        Some
+                          (invalid ~kind:"env_secret_invalid" ~field:"value"
+                             "Secret value is invalid")
+                      else
+                        let existing =
+                          List.find_opt
+                            (fun item ->
+                              string_field item "name" = Some name
+                              && string_field item "scope" = Some scope
+                              && string_field item "projectID" = project_id)
+                            !secrets
+                        in
+                        let now = now_ms () in
+                        let item =
+                          Json.Object
+                            ([
+                               ( "id",
+                                 Json.String
+                                   (match existing with
+                                   | Some item ->
+                                       Option.value (string_field item "id")
+                                         ~default:(next_id state "sec")
+                                   | None -> next_id state "sec") );
+                               ("name", Json.String name);
+                               ("scope", Json.String scope);
+                             ]
+                            @ (match project_id with
+                              | Some id -> [ ("projectID", Json.String id) ]
+                              | None -> [])
+                            @ [
+                                ("value", Json.String value);
+                                ( "timeCreated",
+                                  Json.Number
+                                    (string_of_int
+                                       (match existing with
+                                       | Some item ->
+                                           Option.value
+                                             (Option.bind
+                                                (Json.find "timeCreated" item)
+                                                Json.as_int)
+                                             ~default:now
+                                       | None -> now)) );
+                                ("timeUpdated", Json.Number (string_of_int now));
+                              ])
+                        in
+                        secrets :=
+                          item
+                          :: List.filter
+                               (fun candidate ->
+                                 not
+                                   (string_field candidate "name" = Some name
+                                   && string_field candidate "scope"
+                                      = Some scope
+                                   && string_field candidate "projectID"
+                                      = project_id))
+                               !secrets;
+                        record_event state "env_secret.updated"
+                          (Json.Object
+                             ([ ("name", Json.String name);
+                                ("scope", Json.String scope) ]
+                             @ match project_id with
+                               | Some id -> [ ("projectID", Json.String id) ]
+                               | None -> []));
+                        Some (data (secret_summary item))
+                  | _ ->
+                      Some
+                        (invalid ~kind:"env_secret_invalid"
+                           "name, value and scope are required"))))
+      | "experimental.secret.remove" -> (
+          let name = Http_server.query_param request "name" in
+          let scope = Http_server.query_param request "scope" in
+          let project_id = Http_server.query_param request "projectID" in
+          match scope_check scope project_id with
+          | Some response -> Some response
+          | None ->
+              let before = List.length !secrets in
+              secrets :=
+                List.filter
+                  (fun item ->
+                    not
+                      (string_field item "name" = name
+                      && string_field item "scope" = scope
+                      && string_field item "projectID" = project_id))
+                  !secrets;
+              if List.length !secrets <> before then
+                record_event state "env_secret.updated"
+                  (Json.Object
+                     ([ ("name", Json.String (Option.value name ~default:""));
+                        ("scope", Json.String (Option.value scope ~default:"")) ]
+                     @ match project_id with
+                       | Some id -> [ ("projectID", Json.String id) ]
+                       | None -> []));
+              Some no_content)
+      | _ -> None)
+
+(* --- browser tunnel: WebSocket upgrade only; plain requests get
+   the empty-body rejection statuses from browser-tunnel.ts. --- *)
+
+let browser_tunnel state request =
+  ignore state;
+  let empty status = { Http_server.status; headers = []; body = "" } in
+  if not (Pty_socket.origin_allowed request) then empty 403
+  else if
+    request.Http_server.method_ <> "GET"
+    || not (Machine_link.is_websocket_upgrade request)
+  then empty 400
+  else if Http_server.query_param request "ticket" <> None then empty 403
+  else if Http_server.header request "x-opencode-browser-ticket" = None then
+    empty 403
+  else
+    let session_id =
+      match Http_server.header request "x-opencode-browser-session" with
+      | Some value -> Some value
+      | None -> Http_server.query_param request "sessionID"
+    in
+    let connection_id =
+      match Http_server.header request "x-opencode-browser-connection" with
+      | Some value -> Some value
+      | None -> Http_server.query_param request "connectionID"
+    in
+    let protocol =
+      match Http_server.header request "x-opencode-browser-protocol" with
+      | Some value -> Some value
+      | None -> Http_server.query_param request "protocol"
+    in
+    if session_id = None || connection_id = None || protocol <> Some "1"
+    then empty 403
+    else empty 403
+
+(* --- credential / project.update / permission.saved.update --- *)
+
+let credential_handler state request operation params =
+  let credentials = collection state "credential" in
+  match operation with
+  | "credential.create" -> (
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload -> (
+          match
+            (string_field payload "integrationID", Json.find "value" payload)
+          with
+          | Some integration_id, Some value ->
+              let id =
+                Option.value (string_field payload "id")
+                  ~default:(next_id state "cred")
+              in
+              if
+                List.exists
+                  (fun item -> string_field item "id" = Some id)
+                  !credentials
+              then
+                Some
+                  (error "ConflictError"
+                     [ ("resource", Json.String id) ]
+                     ("Credential already exists: " ^ id))
+              else
+                let has_active =
+                  List.exists
+                    (fun item ->
+                      string_field item "integrationID" = Some integration_id
+                      && Json.find "active" item = Some (Json.Bool true))
+                    !credentials
+                in
+                let activate =
+                  match Json.find "activate" payload with
+                  | Some (Json.Bool false) -> not has_active
+                  | _ -> true
+                in
+                if activate then
+                  credentials :=
+                    List.map
+                      (fun item ->
+                        if
+                          string_field item "integrationID"
+                          = Some integration_id
+                        then
+                          merge
+                            (Json.Object [ ("active", Json.Bool false) ])
+                            item
+                        else item)
+                      !credentials;
+                let entry =
+                  Json.Object
+                    [
+                      ("id", Json.String id);
+                      ("integrationID", Json.String integration_id);
+                      ( "label",
+                        Json.String
+                          (Option.value (string_field payload "label")
+                             ~default:"default") );
+                      ("active", Json.Bool activate);
+                      ("value", value);
+                    ]
+                in
+                credentials := !credentials @ [ entry ];
+                Some (data entry)
+          | _ ->
+              Some
+                (invalid "integrationID and value are required")))
+  | "credential.update" -> (
+      let credential_id =
+        Option.value (List.assoc_opt "credentialID" params) ~default:""
+      in
+      match parse_body request with
+      | Error response -> Some response
+      | Ok payload ->
+          (match string_field payload "label" with
+          | Some label ->
+              credentials :=
+                List.map
+                  (fun item ->
+                    if string_field item "id" = Some credential_id then
+                      merge
+                        (Json.Object [ ("label", Json.String label) ])
+                        item
+                    else item)
+                  !credentials
+          | None -> ());
+          Some no_content)
+  | "credential.remove" ->
+      let credential_id =
+        Option.value (List.assoc_opt "credentialID" params) ~default:""
+      in
+      let removed =
+        List.find_opt
+          (fun item -> string_field item "id" = Some credential_id)
+          !credentials
+      in
+      credentials :=
+        List.filter
+          (fun item -> string_field item "id" <> Some credential_id)
+          !credentials;
+      (match removed with
+      | Some item when Json.find "active" item = Some (Json.Bool true) ->
+          let integration_id = string_field item "integrationID" in
+          let promoted = ref false in
+          credentials :=
+            List.map
+              (fun candidate ->
+                if
+                  (not !promoted)
+                  && string_field candidate "integrationID" = integration_id
+                then begin
+                  promoted := true;
+                  merge (Json.Object [ ("active", Json.Bool true) ]) candidate
+                end
+                else candidate)
+              !credentials
+      | _ -> ());
+      Some no_content
+  | _ -> None
+
+let project_update state request params =
+  let project_id =
+    Option.value (List.assoc_opt "projectID" params) ~default:""
+  in
+  let projects = collection state "project" in
+  match
+    List.find_opt
+      (fun item -> string_field item "id" = Some project_id)
+      !projects
+  with
+  | None ->
+      error "ProjectNotFoundError"
+        [ ("projectID", Json.String project_id) ]
+        ("Project not found: " ^ project_id)
+  | Some item -> (
+      match parse_body request with
+      | Error response -> response
+      | Ok payload ->
+          let updated = merge payload item in
+          projects :=
+            List.map
+              (fun candidate ->
+                if string_field candidate "id" = Some project_id then
+                  updated
+                else candidate)
+              !projects;
+          json updated)
+
+let permission_saved_update state request params =
+  let id = Option.value (List.assoc_opt "id" params) ~default:"" in
+  let saved = collection state "permission_saved" in
+  match List.find_opt (fun item -> string_field item "id" = Some id) !saved with
+  | None ->
+      error "PermissionSavedNotFoundError"
+        [ ("id", Json.String id) ]
+        ("Saved permission not found: " ^ id)
+  | Some item -> (
+      match parse_body request with
+      | Error response -> response
+      | Ok payload ->
+          let updated =
+            merge
+              (Json.Object
+                 ((match string_field payload "action" with
+                  | Some action -> [ ("action", Json.String action) ]
+                  | None -> [])
+                 @ match string_field payload "resource" with
+                   | Some resource -> [ ("resource", Json.String resource) ]
+                   | None -> []))
+              item
+          in
+          let action =
+            Option.value (string_field updated "action") ~default:""
+          in
+          let resource =
+            Option.value (string_field updated "resource") ~default:""
+          in
+          let duplicate =
+            List.exists
+              (fun candidate ->
+                string_field candidate "id" <> Some id
+                && string_field candidate "projectID"
+                   = string_field updated "projectID"
+                && string_field candidate "action" = Some action
+                && string_field candidate "resource" = Some resource)
+              !saved
+          in
+          if duplicate then
+            error "ConflictError"
+              [ ("resource", Json.String id) ]
+              (Printf.sprintf
+                 "A saved permission already allows %s for %s" action
+                 resource)
+          else begin
+            saved :=
+              List.map
+                (fun candidate ->
+                  if string_field candidate "id" = Some id then updated
+                  else candidate)
+                !saved;
+            data updated
+          end)
+
+
 (* --- dispatch --- *)
 
 let handler state (request : Http_server.request)
     (route : Protocol.route) params =
+  poll_watched_files state;
   let operation = route.operation in
   let loc value = location_data state value in
   let plain value = data value in
@@ -1403,7 +4887,86 @@ let handler state (request : Http_server.request)
   | "experimental.config.update" -> Some no_content
   | "debug.heapDump" -> Some (heap_dump state request)
   | "debug.location" -> Some (bare (Json.Array []))
-  | "experimental.debug.location.evict" -> Some no_content
+  | "debug.location.evict" | "experimental.debug.location.evict" ->
+      Some no_content
+  | "fs.read" -> Some (fs_read state request params)
+  | "fs.list" -> Some (fs_list state request)
+  | "fs.find" -> Some (fs_find state request)
+  | "experimental.fs.write" -> Some (fs_write state request)
+  | "experimental.fs.watch" -> Some (fs_watch state request ~watch:true)
+  | "experimental.fs.unwatch" -> Some (fs_watch state request ~watch:false)
+  | "vcs.init" -> Some (vcs_init state request)
+  | "vcs.get" -> Some (vcs_info state request)
+  | "vcs.base" -> Some (vcs_base state request)
+  | "vcs.status" -> Some (vcs_status state request)
+  | "vcs.branch.list" -> Some (vcs_branches state request)
+  | "vcs.diff" -> Some (vcs_diff state request)
+  | "websearch.query" -> Some (websearch_query state request)
+  | "rpc.call" -> Some (rpc_call state request params)
+  | "experimental.job.cancel" -> Some (job_cancel state params)
+  | "experimental.job.list" ->
+      let jobs = !(collection state "job") in
+      let filter name field =
+        match Http_server.query_param request name with
+        | None -> fun _ -> true
+        | Some value -> fun item -> string_field item field = Some value
+      in
+      Some
+        (plain
+           (Json.Array
+              (List.filter
+                 (fun item ->
+                   filter "sessionID" "sessionID" item
+                   && filter "kind" "kind" item
+                   && filter "status" "status" item)
+                 jobs)))
+  | "experimental.skill.file" -> Some (skill_file state request params)
+  | "integration.get" | "experimental.integration.wellknown.add"
+  | "integration.connect.key" | "integration.connect.external"
+  | "integration.oauth.connect" | "integration.oauth.status"
+  | "integration.oauth.complete" | "integration.oauth.cancel"
+  | "integration.command.connect" | "integration.command.status"
+  | "integration.command.cancel" ->
+      integration_handler state request operation params
+  | "experimental.mcp.add" | "experimental.mcp.remove"
+  | "experimental.mcp.connect" | "experimental.mcp.disconnect"
+  | "mcp.resource.catalog" | "experimental.mcp.app.resource"
+  | "experimental.mcp.app.call" | "experimental.mcp.clientToken"
+  | "experimental.mcp.client" ->
+      mcp_handler state request operation params
+  | "plugin.gui" | "plugin.check" | "plugin.update" ->
+      plugin_handler state request operation params
+  | "experimental.push.get" | "experimental.push.device.register"
+  | "experimental.push.device.remove" | "experimental.push.device.update"
+  | "experimental.push.device.session.set"
+  | "experimental.push.device.session.remove"
+  | "experimental.push.session.set" | "experimental.push.session.remove"
+  | "experimental.push.settings.set" ->
+      push_handler state request operation params
+  | "experimental.artifacts.providers" | "experimental.artifacts.list"
+  | "experimental.artifacts.create" | "experimental.artifacts.get"
+  | "experimental.artifacts.update" | "experimental.artifacts.delete"
+  | "experimental.artifacts.view" ->
+      artifact_handler state request operation params
+  | "experimental.automation.create" | "experimental.automation.list"
+  | "experimental.automation.get" | "experimental.automation.update"
+  | "experimental.automation.pause" | "experimental.automation.resume"
+  | "experimental.automation.run" | "experimental.automation.delete" ->
+      automation_handler state request operation params
+  | "experimental.blob.list" | "experimental.blob.create"
+  | "experimental.blob.get" | "experimental.blob.content"
+  | "experimental.blob.update" | "experimental.blob.remove" ->
+      blob_handler state request operation params
+  | "experimental.secret.list" | "experimental.secret.set"
+  | "experimental.secret.remove" ->
+      secret_handler state request operation
+  | "experimental.browser.tunnel" ->
+      Some (browser_tunnel state request)
+  | "credential.create" | "credential.update" | "credential.remove" ->
+      credential_handler state request operation params
+  | "project.update" -> Some (project_update state request params)
+  | "permission.saved.update" ->
+      Some (permission_saved_update state request params)
   | "experimental.migration.v1.status" ->
       Some
         (bare

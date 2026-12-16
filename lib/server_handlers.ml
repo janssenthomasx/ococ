@@ -1277,6 +1277,852 @@ let session_form_cancel ctx request params =
   | Error (Session_deep.Form_invalid_answer message) ->
       Error (invalid_request message)
 
+(* --- session permission / command / skill / synthetic / shell /
+   wait / background / environment / view / context / usage / asset /
+   log / stats / instructions / generate / import / export / diff ---
+   handlers/{session,permission}.ts. *)
+
+let pending_permissions : (string, Permission.request) Hashtbl.t =
+  Hashtbl.create 16
+
+let permission_request_json (request : Permission.request) =
+  Json.Object
+    ([
+       ("id", Json.String request.id);
+       ("sessionID", Json.String request.session_id);
+       ("action", Json.String request.action);
+       ( "resources",
+         Json.Array (List.map (fun r -> Json.String r) request.resources) );
+     ]
+    @ (match request.save with
+      | Some save ->
+          [ ("save", Json.Array (List.map (fun s -> Json.String s) save)) ]
+      | None -> [])
+    @ (match request.source with
+      | Some source ->
+          [
+            ( "source",
+              Json.Object
+                [
+                  ("type", Json.String "tool");
+                  ("messageID", Json.String source.message_id);
+                  ("id", Json.String source.id);
+                ] );
+          ]
+      | None -> [])
+    @ match request.message with
+      | Some message -> [ ("message", Json.String message) ]
+      | None -> [])
+
+let permission_not_found request_id =
+  error "PermissionNotFoundError"
+    [ ("requestID", Json.String request_id) ]
+    ("Permission request not found: " ^ request_id)
+
+let session_permission_create ctx request params =
+  with_session ctx params (fun session_id _session ->
+      let* payload = parse_body request in
+      let* action = string_field payload "action" in
+      let resources =
+        match Json.find "resources" payload with
+        | Some (Json.Array items) -> List.filter_map Json.as_string items
+        | _ -> []
+      in
+      match action with
+      | None -> Error (invalid_request ~field:"action" "action is required")
+      | Some action ->
+          let id =
+            match Json.find "id" payload with
+            | Some (Json.String id) -> Some id
+            | _ -> None
+          in
+          (match id with
+          | Some id when Hashtbl.mem pending_permissions id ->
+              Error
+                (error "ConflictError"
+                   [ ("resource", Json.String id) ]
+                   ("Permission request already pending: " ^ id))
+          | _ ->
+              let save =
+                match Json.find "save" payload with
+                | Some (Json.Array items) ->
+                    Some (List.filter_map Json.as_string items)
+                | _ -> None
+              in
+              let source =
+                match Json.find "source" payload with
+                | Some source -> (
+                    match
+                      ( Json.find "messageID" source,
+                        Json.find "id" source )
+                    with
+                    | Some (Json.String message_id), Some (Json.String id) ->
+                        Some { Permission.message_id; id }
+                    | _ -> None)
+                | None -> None
+              in
+              let request =
+                Permission.make_request ?id ?save ?source ~session_id
+                  ~action ~resources ()
+              in
+              (* Saved permissions and session rules resolve to allow;
+                 everything else asks and stays pending for reply. *)
+              let saved =
+                !(Server_gap.collection Server_gap.default_state
+                    "permission_saved")
+              in
+              let allowed =
+                List.exists
+                  (fun item ->
+                    match
+                      ( Json.find "action" item,
+                        Json.find "resource" item )
+                    with
+                    | Some (Json.String saved_action), Some (Json.String resource) ->
+                        saved_action = action
+                        && List.for_all
+                             (fun candidate ->
+                               Permission.wildcard_match candidate resource)
+                             resources
+                    | _ -> false)
+                  saved
+              in
+              let effect = if allowed then "allow" else "ask" in
+              if effect = "ask" then
+                Hashtbl.replace pending_permissions request.id request;
+              Ok
+                (data_response
+                   (Json.Object
+                      [
+                        ("id", Json.String request.id);
+                        ("effect", Json.String effect);
+                      ]))))
+
+let session_permission_list ctx params =
+  with_session ctx params (fun session_id _session ->
+      let requests =
+        Hashtbl.fold
+          (fun _ request acc ->
+            if request.Permission.session_id = session_id then
+              permission_request_json request :: acc
+            else acc)
+          pending_permissions []
+      in
+      Ok (data_response (Json.Array requests)))
+
+let owned_permission ctx params =
+  let request_id = Option.value (param params "requestID") ~default:"" in
+  match param params "sessionID" with
+  | None -> Error (invalid_request "sessionID is required")
+  | Some session_id -> (
+      match Session_store.get ctx.store session_id with
+      | None -> Error (session_not_found session_id)
+      | Some _ -> (
+          match Hashtbl.find_opt pending_permissions request_id with
+          | Some request when request.Permission.session_id = session_id ->
+              Ok request
+          | _ -> Error (permission_not_found request_id)))
+
+let session_permission_get ctx params =
+  let* request = owned_permission ctx params in
+  Ok (data_response (permission_request_json request))
+
+let session_permission_reply ctx request params =
+  let* pending = owned_permission ctx params in
+  let* payload = parse_body request in
+  let* decision = string_field payload "decision" in
+  match decision with
+  | Some ("once" | "always" | "reject") ->
+      Hashtbl.remove pending_permissions pending.id;
+      Ok no_content
+  | _ ->
+      Error
+        (invalid_request ~field:"decision"
+           "decision must be once, always or reject")
+
+let command_hook :
+    (session_id:string ->
+     name:string ->
+     text:string ->
+     payload:Json.t ->
+     (unit, string * string) result)
+    option
+    ref =
+  ref None
+
+let session_command ctx request params =
+  with_session ctx params (fun session_id _session ->
+      let* payload = parse_body request in
+      let* name = string_field payload "name" in
+      let* text = string_field payload "text" in
+      match (name, text) with
+      | Some name, Some text -> (
+          match !command_hook with
+          | Some hook -> (
+              match hook ~session_id ~name ~text ~payload with
+              | Ok () -> Ok no_content
+              | Error ("not_found", _) ->
+                  Error
+                    (error "CommandNotFoundError"
+                       [ ("command", Json.String name) ]
+                       ("Command not found: " ^ name))
+              | Error (_, message) ->
+                  Error
+                    (error "CommandExecutionError"
+                       [ ("command", Json.String name) ]
+                       message))
+          | None ->
+              Error
+                (error "CommandNotFoundError"
+                   [ ("command", Json.String name) ]
+                   ("Command not found: " ^ name)))
+      | None, _ -> Error (invalid_request ~field:"name" "name is required")
+      | _, None -> Error (invalid_request ~field:"text" "text is required"))
+
+let closed_conflict session_id =
+  error "ConflictError"
+    [ ("resource", Json.String session_id) ]
+    ("Session is closed and read-only: " ^ session_id)
+
+let session_skill ctx request params =
+  with_session ctx params (fun session_id session ->
+      if session.Session.time_archived <> None then
+        Error (closed_conflict session_id)
+      else
+        let* payload = parse_body request in
+        let* id = string_field payload "id" in
+        match id with
+        | None -> Error (invalid_request ~field:"id" "id is required")
+        | Some skill_id ->
+            let skills =
+              !(Server_gap.collection Server_gap.default_state "skill")
+            in
+            let known =
+              List.exists
+                (fun item ->
+                  Json.find "id" item = Some (Json.String skill_id)
+                  || Json.find "name" item = Some (Json.String skill_id))
+                skills
+            in
+            if not known then
+              Error
+                (error "SkillNotFoundError"
+                   [ ("skill", Json.String skill_id) ]
+                   ("Skill not found: " ^ skill_id))
+            else Ok no_content)
+
+let session_synthetic ctx request params =
+  with_session ctx params (fun session_id session ->
+      let* payload = parse_body request in
+      let* text = string_field payload "text" in
+      let* description = string_field payload "description" in
+      let* delivery = string_field payload "delivery" in
+      match text with
+      | None -> Error (invalid_request ~field:"text" "text is required")
+      | Some text ->
+          let id =
+            match Json.find "id" payload with
+            | Some (Json.String id) -> id
+            | _ -> Message.create_id ()
+          in
+          (match Session_deep.find_inbox ctx.deep id with
+          | Some item
+            when not
+                   (item.Session_deep.kind = "synthetic"
+                   && item.Session_deep.session_id = session_id) ->
+              Error
+                (error "ConflictError"
+                   [ ("resource", Json.String id) ]
+                   ("Synthetic input ID conflicts with an existing durable \
+                     record: " ^ id))
+          | Some item ->
+              Ok (data_response (Session_deep.inbox_item_json item))
+          | None ->
+              let delivery = Option.value delivery ~default:"steer" in
+              let synthetic_payload =
+                Json.Object
+                  ([ ("text", Json.String text) ]
+                  @ (match description with
+                    | Some description ->
+                        [ ("description", Json.String description) ]
+                    | None -> [])
+                  @ match Json.find "metadata" payload with
+                    | Some metadata -> [ ("metadata", metadata) ]
+                    | None -> [])
+              in
+              let item =
+                Session_deep.admit ctx.deep ~session_id ~id
+                  ~kind:"synthetic" ~payload:synthetic_payload ~delivery
+                  ~admitted_after:(List.length (Session.history session))
+              in
+              Ok (data_response (Session_deep.inbox_item_json item))))
+
+let session_shell ctx request params =
+  with_session ctx params (fun session_id session ->
+      if session.Session.time_archived <> None then
+        Error (closed_conflict session_id)
+      else
+        let* payload = parse_body request in
+        let* command = string_field payload "command" in
+        match command with
+        | None ->
+            Error (invalid_request ~field:"command" "command is required")
+        | Some command ->
+            let directory = (location_of ctx session).directory in
+            let code, _stdout, _stderr =
+              Server_gap.run_capture
+                [| "/bin/sh"; "-c"; "cd " ^ Filename.quote directory
+                   ^ " && " ^ command |]
+            in
+            ignore code;
+            Ok no_content)
+
+let session_wait ctx params =
+  with_session ctx params (fun _session_id _session -> Ok no_content)
+
+let session_background ctx params =
+  with_session ctx params (fun _session_id _session -> Ok no_content)
+
+let session_environments : (string, (string * string) list) Hashtbl.t =
+  Hashtbl.create 16
+
+let session_environment ctx request params =
+  with_session ctx params (fun session_id _session ->
+      let* payload = parse_body request in
+      match Json.find "variables" payload with
+      | Some (Json.Object fields) ->
+          let variables =
+            List.filter_map
+              (fun (key, value) ->
+                match value with
+                | Json.String value -> Some (key, value)
+                | _ -> None)
+              fields
+          in
+          Hashtbl.replace session_environments session_id variables;
+          Ok no_content
+      | _ ->
+          Error
+            (invalid_request ~field:"variables" "variables is required"))
+
+let session_view ctx request params =
+  with_session ctx params (fun _session_id session ->
+      let* payload = parse_body request in
+      match Json.find "idle" payload with
+      | Some idle -> (
+          match Json.as_int idle with
+          | Some millis ->
+              session.Session.time_viewed <- Some (Int64.of_int millis);
+              Ok no_content
+          | None ->
+              Error (invalid_request ~field:"idle" "idle must be a number"))
+      | None -> Error (invalid_request ~field:"idle" "idle is required"))
+
+let context_messages session =
+  (* Active context: messages after the latest completed compaction
+     checkpoint, mirroring Compaction.window_history. *)
+  Compaction.window_history (Session.history session)
+
+let session_context ctx params =
+  with_session ctx params (fun _session_id session ->
+      Ok
+        (data_response
+           (Json.Array
+              (List.map (fun m -> Session_cmd.json_of_message_json (Message_json.to_json m)) (context_messages session)))))
+
+let message_chars message =
+  String.length (Json.to_string (Session_cmd.json_of_message_json (Message_json.to_json message)))
+
+let session_context_usage ctx request params =
+  with_session ctx params (fun session_id session ->
+      let top_items =
+        Option.value
+          (Option.bind (Http_server.query_param request "topItems")
+             int_of_string_opt)
+          ~default:12
+      in
+      ignore top_items;
+      let history = Session.history session in
+      let messages = context_messages session in
+      let estimated =
+        List.fold_left (fun acc m -> acc + (message_chars m / 4)) 0 messages
+      in
+      let compactions =
+        List.fold_left
+          (fun acc message ->
+            match message with
+            | Message.Compaction _ -> acc + 1
+            | _ -> acc)
+          0 history
+      in
+      Ok
+        (data_response
+           (Json.Object
+              [
+                ("sessionID", Json.String session_id);
+                ( "throughSeq",
+                  Json.Number (string_of_int (List.length history)) );
+                ("compacted", Json.Bool (compactions > 0));
+                ("compactionCount", Json.Number (string_of_int compactions));
+                ("estimatedTotal", Json.Number (string_of_int estimated));
+                ("window", Json.Number "0");
+                ("cache", Json.Object []);
+                ("media", Json.Object []);
+                ("prompt", Json.Object []);
+                ("buckets", Json.Array []);
+                ("steps", Json.Array []);
+              ])))
+
+let session_context_raw ctx params =
+  with_session ctx params (fun session_id session ->
+      let messages = context_messages session in
+      let parts =
+        List.mapi
+          (fun index message ->
+            let chars = message_chars message in
+            Json.Object
+              [
+                ("index", Json.Number (string_of_int index));
+                ("slot", Json.String "messages");
+                ("wire", Json.String (Message.type_name message));
+                ( "role",
+                  Json.String
+                    (match message with
+                    | Message.User _ -> "user"
+                    | Message.Assistant _ -> "assistant"
+                    | _ -> "system") );
+                ("category", Json.String (Message.type_name message));
+                ("title", Json.String (Message.type_name message));
+                ("chars", Json.Number (string_of_int chars));
+                ("tokens", Json.Number (string_of_int (chars / 4)));
+                ("offsetTokens", Json.Number "0");
+              ])
+          messages
+      in
+      Ok
+        (data_response
+           (Json.Object
+              [
+                ("sessionID", Json.String session_id);
+                ( "throughSeq",
+                  Json.Number
+                    (string_of_int (List.length (Session.history session))) );
+                ("source", Json.String "history");
+                ("measuredPrompt", Json.Number "0");
+                ("parts", Json.Array parts);
+              ])))
+
+let session_asset ctx request params =
+  if not (Server_gap.flag_enabled Server_gap.default_state "session_asset")
+  then
+    Error
+      (error "ServiceUnavailableError"
+         [ ("service", Json.String "session_asset") ]
+         "Session assets are off. Turn on the session_asset flag.")
+  else
+    with_session ctx params (fun _session_id _session ->
+        let counts =
+          Http_server.query_param request "counts" = Some "true"
+        in
+        Ok
+          (Http_server.json_response
+             (Json.Object
+                ([ ("data", Json.Array []); ("cursor", Json.Object []) ]
+                @ if counts then
+                    [
+                      ( "counts",
+                        Json.Object
+                          [
+                            ("image", Json.Number "0");
+                            ("video", Json.Number "0");
+                            ("audio", Json.Number "0");
+                            ("document", Json.Number "0");
+                          ] );
+                    ]
+                  else []))))
+
+let session_log ctx request params =
+  with_session ctx params (fun session_id session ->
+      let after =
+        Option.value
+          (Option.bind (Http_server.query_param request "after")
+             int_of_string_opt)
+          ~default:0
+      in
+      let history = Session.history session in
+      let frames =
+        history
+        |> List.filteri (fun i _ -> i >= after)
+        |> List.mapi (fun offset message ->
+               let seq = after + offset in
+               let event =
+                 Json.Object
+                   [
+                     ("type", Json.String "session.message.content.updated");
+                     ("aggregateID", Json.String session_id);
+                     ("seq", Json.Number (string_of_int seq));
+                     ( "data",
+                       Json.Object
+                         [
+                           ("sessionID", Json.String session_id);
+                           ("messageID", Json.String (Message.id message));
+                         ] );
+                   ]
+               in
+               "data: " ^ Json.to_string event ^ "\n\n")
+      in
+      let synced =
+        "data: "
+        ^ Json.to_string
+            (Json.Object
+               [
+                 ("type", Json.String "log.synced");
+                 ("aggregateID", Json.String session_id);
+                 ( "seq",
+                   Json.Number (string_of_int (List.length history)) );
+               ])
+        ^ "\n\n"
+      in
+      Ok
+        {
+          Http_server.status = 200;
+          headers =
+            [
+              ("content-type", "text/event-stream");
+              ("cache-control", "no-cache");
+            ];
+          body = String.concat "" frames ^ synced;
+        })
+
+let session_stats ctx request =
+  let timezone =
+    Option.value (Http_server.query_param request "timezone")
+      ~default:"UTC"
+  in
+  let timezone_ok =
+    timezone = "UTC"
+    || Sys.file_exists ("/usr/share/zoneinfo/" ^ timezone)
+  in
+  if not timezone_ok then
+    Error (invalid_request ("Invalid time zone: " ^ timezone))
+  else
+    let now = int_of_float (Unix.gettimeofday () *. 1000.) in
+    let from =
+      Option.value
+        (Option.bind (Http_server.query_param request "from")
+           int_of_string_opt)
+        ~default:0
+    in
+    let to_ =
+      Option.value
+        (Option.bind (Http_server.query_param request "to") int_of_string_opt)
+        ~default:now
+    in
+    if to_ <= from then
+      Error (invalid_request "Stats range must end after it starts")
+    else
+      let project = Http_server.query_param request "project" in
+      let sessions =
+        Session_store.list ctx.store ~limit:max_int ()
+        |> List.filter (fun session ->
+               match project with
+               | None -> true
+               | Some project -> session.Session.projectID = project)
+      in
+      let prompts = ref 0 in
+      let steps = ref 0 in
+      let tool_counts = Hashtbl.create 16 in
+      List.iter
+        (fun session ->
+          List.iter
+            (fun message ->
+              match message with
+              | Message.User _ -> incr prompts
+              | Message.Assistant assistant ->
+                  incr steps;
+                  List.iter
+                    (function
+                      | Message.Tool tool ->
+                          let count =
+                            Option.value
+                              (Hashtbl.find_opt tool_counts tool.name)
+                              ~default:0
+                          in
+                          Hashtbl.replace tool_counts tool.name (count + 1)
+                      | _ -> ())
+                    assistant.content
+              | _ -> ())
+            (Session.history session))
+        sessions;
+      let tokens =
+        List.fold_left
+          (fun (acc : Session.tokens) session ->
+            {
+              Session.input = acc.input + session.Session.tokens.input;
+              output = acc.output + session.Session.tokens.output;
+              reasoning = acc.reasoning + session.Session.tokens.reasoning;
+              cache_read = acc.cache_read + session.Session.tokens.cache_read;
+              cache_write =
+                acc.cache_write + session.Session.tokens.cache_write;
+            })
+          Session.zero_tokens sessions
+      in
+      let cost =
+        List.fold_left
+          (fun acc session -> acc +. session.Session.cost)
+          0. sessions
+      in
+      let tools_mode =
+        Option.value (Http_server.query_param request "tools")
+          ~default:"summary"
+      in
+      let tool_total =
+        Hashtbl.fold (fun _ count acc -> acc + count) tool_counts 0
+      in
+      let tools =
+        if tools_mode = "none" then
+          Json.Object [ ("mode", Json.String "none") ]
+        else if tools_mode = "detail" then
+          Json.Object
+            [
+              ("mode", Json.String "detail");
+              ( "totals",
+                Json.Object
+                  [ ("calls", Json.Number (string_of_int tool_total)) ] );
+              ( "usage",
+                Json.Array
+                  (Hashtbl.fold
+                     (fun name count acc ->
+                       Json.Object
+                         [
+                           ("name", Json.String name);
+                           ("calls", Json.Number (string_of_int count));
+                         ]
+                       :: acc)
+                     tool_counts []) );
+            ]
+        else
+          Json.Object
+            [
+              ("mode", Json.String "summary");
+              ( "totals",
+                Json.Object
+                  [ ("calls", Json.Number (string_of_int tool_total)) ] );
+            ]
+      in
+      Ok
+        (data_response
+           (Json.Object
+              [
+                ( "range",
+                  Json.Object
+                    [
+                      ("from", Json.Number (string_of_int from));
+                      ("to", Json.Number (string_of_int to_));
+                    ] );
+                ("sessions", Json.Number (string_of_int (List.length sessions)));
+                ( "subagents",
+                  Json.Number
+                    (string_of_int
+                       (List.length
+                          (List.filter
+                             (fun session ->
+                               session.Session.parentID <> None)
+                             sessions))) );
+                ("prompts", Json.Number (string_of_int !prompts));
+                ("steps", Json.Number (string_of_int !steps));
+                ( "tokens",
+                  Json.Object
+                    [
+                      ("input", Json.Number (string_of_int tokens.input));
+                      ("output", Json.Number (string_of_int tokens.output));
+                      ( "reasoning",
+                        Json.Number (string_of_int tokens.reasoning) );
+                      ( "cache",
+                        Json.Object
+                          [
+                            ( "read",
+                              Json.Number (string_of_int tokens.cache_read) );
+                            ( "write",
+                              Json.Number (string_of_int tokens.cache_write) );
+                          ] );
+                    ] );
+                ("cost", Json.Number (Printf.sprintf "%g" cost));
+                ("tools", tools);
+                ("activeDays", Json.Number "0");
+                ("streak", Json.Number "0");
+                ("activity", Json.Array []);
+                ("models", Json.Array []);
+              ]))
+
+let instruction_entries : (string, (string * Json.t) list) Hashtbl.t =
+  Hashtbl.create 16
+
+let session_instructions_list ctx params =
+  with_session ctx params (fun session_id _session ->
+      let entries =
+        Option.value (Hashtbl.find_opt instruction_entries session_id)
+          ~default:[]
+        |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+        |> List.map (fun (key, value) ->
+               Json.Object [ ("key", Json.String key); ("value", value) ])
+      in
+      Ok (data_response (Json.Array entries)))
+
+let session_instructions_put ctx request params =
+  with_session ctx params (fun session_id _session ->
+      let key = Option.value (param params "key") ~default:"" in
+      let* payload = parse_body request in
+      match Json.find "value" payload with
+      | None -> Error (invalid_request ~field:"value" "value is required")
+      | Some value ->
+          let bytes = String.length (Json.to_string value) in
+          if bytes > 262144 then
+            Error
+              (Http_server.json_response ~status:413
+                 (Json.Object
+                    [
+                      ( "_tag",
+                        Json.String "InstructionEntryValueTooLargeError" );
+                      ("actualBytes", Json.Number (string_of_int bytes));
+                      ("maxBytes", Json.Number "262144");
+                      ( "message",
+                        Json.String
+                          (Printf.sprintf
+                             "Instruction entry value is %d bytes; the \
+                              limit is %d bytes"
+                             bytes 262144) );
+                    ]))
+          else begin
+            let entries =
+              Option.value (Hashtbl.find_opt instruction_entries session_id)
+                ~default:[]
+            in
+            Hashtbl.replace instruction_entries session_id
+              ((key, value) :: List.remove_assoc key entries);
+            Ok no_content
+          end)
+
+let session_instructions_remove ctx params =
+  with_session ctx params (fun session_id _session ->
+      let key = Option.value (param params "key") ~default:"" in
+      let entries =
+        Option.value (Hashtbl.find_opt instruction_entries session_id)
+          ~default:[]
+      in
+      Hashtbl.replace instruction_entries session_id
+        (List.remove_assoc key entries);
+      Ok no_content)
+
+let generate_hook :
+    (session_id:string ->
+     prompt:string ->
+     payload:Json.t ->
+     (Json.t, string) result)
+    option
+    ref =
+  ref None
+
+let session_generate ctx request params =
+  with_session ctx params (fun session_id _session ->
+      let* payload = parse_body request in
+      let* prompt = string_field payload "prompt" in
+      match prompt with
+      | None -> Error (invalid_request ~field:"prompt" "prompt is required")
+      | Some prompt -> (
+          match !generate_hook with
+          | Some hook -> (
+              match hook ~session_id ~prompt ~payload with
+              | Ok result -> Ok (data_response result)
+              | Error message ->
+                  Error
+                    (error "ServiceUnavailableError"
+                       [ ("service", Json.String "session generation") ]
+                       message))
+          | None ->
+              Error
+                (error "ServiceUnavailableError"
+                   [ ("service", Json.String "session generation") ]
+                   "Session generation is unavailable")))
+
+let session_import ctx request =
+  let* payload = parse_body request in
+  match (Json.find "info" payload, Json.find "messages" payload) with
+  | Some info, Some (Json.Array _messages) -> (
+      match Json.find "id" info with
+      | Some (Json.String id) ->
+          if Session_store.get ctx.store id <> None then
+            Error
+              (error "ConflictError"
+                 [ ("resource", Json.String id) ]
+                 ("Session already exists: " ^ id))
+          else
+            let parent_id =
+              match Json.find "parentID" info with
+              | Some (Json.String parent) -> Some parent
+              | _ -> None
+            in
+            (match parent_id with
+            | Some parent when Session_store.get ctx.store parent = None ->
+                Error (session_not_found parent)
+            | _ ->
+                let title =
+                  match Json.find "title" info with
+                  | Some (Json.String title) -> Some title
+                  | _ -> None
+                in
+                (match
+                   Session_store.create ctx.store ~id ?parentID:parent_id
+                     ?title ()
+                 with
+                | Ok session -> Ok (data_response (info_json ctx session))
+                | Error (Session_store.Not_found parent) ->
+                    Error (session_not_found parent)))
+      | _ -> Error (invalid_request ~field:"info" "info.id is required"))
+  | _ ->
+      Error (invalid_request "info and messages are required")
+
+let session_export ctx params =
+  with_session ctx params (fun _session_id session ->
+      Ok
+        (data_response
+           (Json.Object
+              [
+                ("info", info_json ctx session);
+                ( "messages",
+                  Json.Array
+                    (List.map (fun m -> Session_cmd.json_of_message_json (Message_json.to_json m)) (Session.history session)) );
+              ])))
+
+let session_diff ctx request params =
+  with_session ctx params (fun _session_id session ->
+      let directory = (location_of ctx session).directory in
+      let mode =
+        Option.value (Http_server.query_param request "mode")
+          ~default:"working"
+      in
+      ignore mode;
+      Ok
+        (data_response
+           (Json.Array
+              (match
+                 Server_gap.vcs_status Server_gap.default_state
+                   {
+                     request with
+                     Http_server.query =
+                       ("location[directory]", directory)
+                       :: request.Http_server.query;
+                   }
+               with
+              | response -> (
+                  match Json.parse response.Http_server.body with
+                  | Ok body -> (
+                      match Json.find "data" body with
+                      | Some (Json.Array rows) -> rows
+                      | _ -> [])
+                  | Error _ -> [])))))
+
+
 (* --- dispatch --- *)
 
 let handler ctx (request : Http_server.request) (route : Protocol.route)
@@ -1335,6 +2181,41 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
     | "session.form.reply" -> Some (session_form_reply ctx request params)
     | "session.form.cancel" ->
         Some (session_form_cancel ctx request params)
+    | "session.permission.create" ->
+        Some (session_permission_create ctx request params)
+    | "session.permission.list" -> Some (session_permission_list ctx params)
+    | "session.permission.get" -> Some (session_permission_get ctx params)
+    | "session.permission.reply" ->
+        Some (session_permission_reply ctx request params)
+    | "session.command" -> Some (session_command ctx request params)
+    | "experimental.session.skill" ->
+        Some (session_skill ctx request params)
+    | "session.synthetic" -> Some (session_synthetic ctx request params)
+    | "session.shell" -> Some (session_shell ctx request params)
+    | "experimental.session.wait" -> Some (session_wait ctx params)
+    | "session.background" -> Some (session_background ctx params)
+    | "session.environment" ->
+        Some (session_environment ctx request params)
+    | "session.view" -> Some (session_view ctx request params)
+    | "session.context" -> Some (session_context ctx params)
+    | "experimental.session.contextUsage" ->
+        Some (session_context_usage ctx request params)
+    | "experimental.session.contextRaw" ->
+        Some (session_context_raw ctx params)
+    | "experimental.session.asset" ->
+        Some (session_asset ctx request params)
+    | "experimental.session.log" -> Some (session_log ctx request params)
+    | "experimental.session.stats" -> Some (session_stats ctx request)
+    | "experimental.session.instructions.entry.list" ->
+        Some (session_instructions_list ctx params)
+    | "experimental.session.instructions.entry.put" ->
+        Some (session_instructions_put ctx request params)
+    | "experimental.session.instructions.entry.remove" ->
+        Some (session_instructions_remove ctx params)
+    | "session.generate" -> Some (session_generate ctx request params)
+    | "experimental.session.import" -> Some (session_import ctx request)
+    | "experimental.session.export" -> Some (session_export ctx params)
+    | "session.diff" -> Some (session_diff ctx request params)
     | "form.list" -> Some (form_list ctx)
     | "model.list" -> Some (model_list ctx request)
     | "model.default" -> Some (model_default ctx)

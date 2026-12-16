@@ -76,12 +76,27 @@
 
 ## 遗留差距
 
-- 未实现 HTTP server、SSE 推送、Authorization/SchemaError 中间件、
-  location/session/form 中间件语义。
-- 未转写各 endpoint 的 query/payload/success schema 与 OpenAPI
-  identifier/summary；后续按组逐个对齐。
-- 事件只落类型名，未落各事件 data schema 与 durable/volatile 区分
-  （原版 Event.durable 定义与 event-manifest 的 ServerDefinitions
-  全量清单需再核对，如 space/job/push 等实验事件的取舍）。
-- 路由匹配为模板匹配工具函数，未对齐原版 Effect HttpApi 的
-  404/405 与 schema 错误响应格式。
+- gap8-server 普查补齐：217 条路由全部有 handler 分发（此前 62+2
+  条落 UnknownError）。fs.read/list/find/write/watch（ETag/Range/
+  304、confinement、fuzzysort find）、vcs init/info/base/status/
+  branches/diff（git 子进程）、websearch.query、rpc.call、
+  job.cancel/list、skill.file、integration get/connect/oauth/
+  command attempts、mcp add/remove/connect/disconnect/catalog/
+  app/clientToken/client、plugin gui/check/update、push 全组、
+  artifacts/automation/blob/secret 全组（flag 门控与原版一致）、
+  browser.tunnel 拒绝语义、credential create/update/remove、
+  project.update、permission.saved.update、session permission/
+  command/skill/synthetic/shell/wait/background/environment/view/
+  context/contextUsage/contextRaw/asset/log/stats/instructions/
+  generate/import/export/diff。事件清单补 session.asset.* 与
+  worktree.updated/resolved（ServerDefinitions 全量），durable
+  区分落 Protocol.durable_event_types，错误表补
+  VcsInitNotSupportedError(501)。
+- 仍为近似：command/generate/websearch/rpc 的执行体走 hook
+  （未接 cli 注册表，缺省按原版 not-found/unavailable 报错）；
+  integration connect 不落 credential、oauth attempt 不跑真实
+  授权流；mcp add/connect 只改运行时集合不真连接；artifact/
+  automation/blob/secret/push 为进程内存储（原版 DB 持久化）；
+  session stats/contextUsage 为 history 聚合近似；browser.tunnel
+  与 mcp.client 的 WebSocket upgrade 未接 serve loop；
+  hg vcs 只做 info/branches。

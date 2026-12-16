@@ -425,7 +425,37 @@ let other_event_types =
     "experimental.space.updated";
     "experimental.space.deleted";
     "experimental.space.resync";
+    (* schema/session-asset.ts Event.Definitions and
+       schema/worktree.ts Event.Definitions, both in
+       event-manifest ServerDefinitions. *)
+    "session.asset.added";
+    "session.asset.updated";
+    "session.asset.removed";
+    "worktree.updated";
+    "worktree.resolved";
   ]
+
+(* schema/durable-event-manifest.ts: SessionEvent durable definitions
+   plus Worktree.Event.Resolved. Session durable set is the
+   session_event_types above minus the ephemeral delta/progress
+   family; see schema/session-event.ts DurableDefinitions. *)
+let durable_event_types =
+  List.filter
+    (fun type_ ->
+      not
+        (List.mem type_
+           [
+             "session.usage.updated";
+             "session.text.delta";
+             "session.reasoning.delta";
+             "session.tool.input.delta";
+             "session.tool.progress";
+             "session.compaction.delta";
+           ]))
+    session_event_types
+  @ [ "worktree.resolved" ]
+
+let is_durable_event_type type_ = List.mem type_ durable_event_types
 
 let event_types = session_event_types @ other_event_types
 
@@ -481,6 +511,8 @@ let errors =
     ("MachineNotFoundError", 404);
     ("PushDeviceNotFoundError", 404);
     ("WorktreeError", 400);
+    (* groups/vcs.ts *)
+    ("VcsInitNotSupportedError", 501);
   ]
 
 let error_status name = List.assoc_opt name errors
