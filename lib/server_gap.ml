@@ -18,6 +18,22 @@ type machine = {
   mutable online : bool;
 }
 
+type push_device = {
+  id : string;
+  name : string;
+  platform : string;
+  callback_url : string;
+  phone_key : string;
+  server_key : string;
+  secret : string;
+  expires_at : int;
+  mutable default_level : string;
+  mutable paused : bool;
+  mutable sessions : (string * Json.t) list;
+  created : int;
+  mutable updated : int;
+}
+
 type state = {
   mutable auth : Server_auth.config;
   mutable machines_enabled : bool;
@@ -48,6 +64,15 @@ type state = {
   (* OPENCODE_PTY_HANDOFF inherited from the replaced server
      (cli/server-process.ts), fed to Persistent.make. *)
   mutable pty_handoff : Json.t option;
+  (* PushList state (push/list.ts): kv-backed when a database is
+     attached, process tables otherwise. Callback URL and keys are
+     stored, never echoed in device JSON. *)
+  mutable push_settings : Json.t;
+  push_devices : (string, push_device) Hashtbl.t;
+  push_session_bells : (string, Json.t) Hashtbl.t;
+  (* Blob bytes by id; with a database they live in
+     <data>/blobs/<sha256> and this is the loaded cache. *)
+  blob_bytes : (string, string) Hashtbl.t;
 }
 
 let record_event state type_ data =
@@ -134,6 +159,10 @@ let make_state ?(password = None) ?(machines_enabled = false)
     db = None;
     machine_relays = None;
     pty_handoff = None;
+    push_settings = Json.Object [ ("paused", Json.Bool false) ];
+    push_devices = Hashtbl.create 8;
+    push_session_bells = Hashtbl.create 8;
+    blob_bytes = Hashtbl.create 16;
   }
 
 let default_state = make_state ()
@@ -141,8 +170,14 @@ let default_state = make_state ()
 (* Space rows/epoch and machine registry/invitations persist in the
    shared database (space + machine + kv tables), as in the
    original Database-backed services. Attach before serving. *)
+(* Filled by the persistence section below (artifact/automation/
+   blob/secret/credential/push load on attach). *)
+let load_persisted_hook : (state -> Sqlite_store.t -> unit) ref =
+  ref (fun _ _ -> ())
+
 let attach_db state db =
   state.db <- Some db;
+  !load_persisted_hook state db;
   Server_media.attach_db Server_media.default_state db;
   match state.registry with
   | Some registry -> Machine_link.attach_db registry db
@@ -402,7 +437,7 @@ let machine_not_found name =
     [ ("machine", Json.String name) ]
     (Printf.sprintf "No machine named %s." (Json.to_string (Json.String name)))
 
-let machine_info machine =
+let machine_info (machine : machine) =
   Json.Object
     [
       ("id", Json.String machine.name);
@@ -798,6 +833,871 @@ let merge payload item =
             (fun (key, _) -> not (List.mem_assoc key fields))
             updates)
   | _ -> item
+
+(* --- DB persistence (artifact/automation/blob/secret/credential/
+   push) ---
+   Original storage: artifact + automation + blob_v2 + env_secret +
+   credential tables (core/src/{artifact,automation,blob-store,
+   env-secret,credential}/sql.ts), artifact file snapshots under
+   <data>/artifacts/<id> (artifact.ts saveSnapshot), blob bytes at
+   <data>/blobs/<sha256> (blob-store/sql.ts), push devices/bells/
+   settings in kv under push:device:/push:session:/push:settings
+   (push/list.ts). attach_db loads them into the collections;
+   handlers write through on every mutation. Without a database
+   the collections stay process-local, as before. *)
+
+let int_field payload name =
+  Option.bind (Json.find name payload) Json.as_int
+
+let exec_db state script =
+  match state.db with
+  | Some db -> ignore (Sqlite_store.exec db script)
+  | None -> ()
+
+let data_dir state =
+  match state.db with
+  | Some db when db.Sqlite_store.path <> ":memory:" ->
+      Filename.dirname db.Sqlite_store.path
+  | _ -> (Global_paths.current ()).Global_paths.data
+
+let sql_text_opt = Sqlite_store.sql_text_opt
+let sql_int_opt = function None -> "NULL" | Some n -> string_of_int n
+
+let sql_json_opt = function
+  | None -> "NULL"
+  | Some value -> Sqlite_store.sql_text (Json.to_string value)
+
+let parse_json_opt = function
+  | None -> None
+  | Some text -> (
+      match Json.parse text with Ok value -> Some value | Error _ -> None)
+
+let rec mkdir_p dir =
+  if dir <> "/" && dir <> "." && dir <> "" && not (Sys.file_exists dir)
+  then begin
+    mkdir_p (Filename.dirname dir);
+    try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ()
+  end
+
+let write_file path contents =
+  mkdir_p (Filename.dirname path);
+  let channel = open_out_bin path in
+  output_string channel contents;
+  close_out channel
+
+let read_file_opt path =
+  try
+    let channel = open_in_bin path in
+    let contents = really_input_string channel (in_channel_length channel) in
+    close_in channel;
+    Some contents
+  with Sys_error _ | End_of_file -> None
+
+let rec remove_tree path =
+  if Sys.file_exists path then
+    if Sys.is_directory path then begin
+      Array.iter
+        (fun entry -> remove_tree (Filename.concat path entry))
+        (Sys.readdir path);
+      try Unix.rmdir path with Unix.Unix_error _ -> ()
+    end
+    else try Sys.remove path with Sys_error _ -> ()
+
+(* Ids become directory names (artifact snapshots); refuse anything
+   that could escape the artifacts root, as the original ID schema
+   does. *)
+let safe_id id =
+  id <> "" && id <> "." && id <> ".."
+  && not (String.contains id '/')
+  && not (String.contains id '\x00')
+
+let ensure_project state project_id directory =
+  if project_id <> "" then
+    exec_db state
+      ("INSERT OR IGNORE INTO project (id, worktree, sandboxes, \
+        time_created, time_updated) VALUES ("
+      ^ String.concat ", "
+          [
+            Sqlite_store.sql_text project_id;
+            Sqlite_store.sql_text directory;
+            Sqlite_store.sql_text "[]";
+            string_of_int (now_ms ());
+            string_of_int (now_ms ());
+          ]
+      ^ ");")
+
+let time_field item name =
+  match Json.find "time" item with
+  | Some time -> int_field time name
+  | None -> None
+
+(* --- artifact --- *)
+
+let artifact_snapshot_dir state id =
+  Filename.concat (Filename.concat (data_dir state) "artifacts") id
+
+let persist_artifact state item =
+  match state.db with
+  | None -> ()
+  | Some _ -> (
+      let info =
+        match Json.find "info" item with Some info -> info | None -> item
+      in
+      match string_field info "id" with
+      | None -> ()
+      | Some id ->
+          let project_id =
+            Option.value (string_field item "projectID")
+              ~default:state.project_id
+          in
+          let directory =
+            Option.value (string_field item "directory")
+              ~default:state.directory
+          in
+          ensure_project state project_id directory;
+          let now = now_ms () in
+          exec_db state
+            ("INSERT OR REPLACE INTO artifact (id, project_id, \
+              session_id, directory, provider, title, entry, url, \
+              visibility, destination, manifest, receipt, \
+              time_created, time_updated) VALUES ("
+            ^ String.concat ", "
+                [
+                  Sqlite_store.sql_text id;
+                  Sqlite_store.sql_text project_id;
+                  sql_text_opt (string_field info "sessionID");
+                  Sqlite_store.sql_text directory;
+                  Sqlite_store.sql_text
+                    (Option.value (string_field info "provider")
+                       ~default:"local");
+                  Sqlite_store.sql_text
+                    (Option.value (string_field info "title") ~default:"");
+                  Sqlite_store.sql_text
+                    (Option.value (string_field info "entry") ~default:"");
+                  Sqlite_store.sql_text
+                    (Option.value (string_field info "url") ~default:"");
+                  sql_text_opt (string_field info "visibility");
+                  sql_text_opt (string_field item "destination");
+                  sql_json_opt
+                    (Some
+                       (Option.value (Json.find "manifest" item)
+                          ~default:
+                            (Json.Object
+                               [
+                                 ("spa", Json.Bool false);
+                                 ("bindings", Json.Array []);
+                                 ("crons", Json.Array []);
+                               ])));
+                  sql_json_opt (Json.find "receipt" item);
+                  string_of_int
+                    (Option.value (time_field info "created") ~default:now);
+                  string_of_int
+                    (Option.value (time_field info "updated") ~default:now);
+                ]
+            ^ ");");
+          if safe_id id then begin
+            let dir = artifact_snapshot_dir state id in
+            remove_tree dir;
+            match Json.find "files" item with
+            | Some (Json.Object files) ->
+                List.iter
+                  (fun (path, value) ->
+                    match value with
+                    | Json.String contents
+                      when not
+                             (List.exists
+                                (fun part -> part = ".." || part = "")
+                                (String.split_on_char '/' path)) ->
+                        write_file (Filename.concat dir path) contents
+                    | _ -> ())
+                  files
+            | _ -> ()
+          end)
+
+let delete_artifact state id =
+  exec_db state
+    ("DELETE FROM artifact WHERE id = " ^ Sqlite_store.sql_text id ^ ";");
+  if state.db <> None && safe_id id then
+    remove_tree (artifact_snapshot_dir state id)
+
+let load_artifacts state db =
+  match
+    Sqlite_store.query db
+      [
+        "id"; "project_id"; "session_id"; "directory"; "provider";
+        "title"; "entry"; "url"; "visibility"; "destination";
+        "manifest"; "receipt"; "time_created"; "time_updated";
+      ]
+      "FROM artifact ORDER BY time_updated DESC, id ASC"
+  with
+  | Error _ -> ()
+  | Ok rows ->
+      let items =
+        List.filter_map
+          (function
+            | [
+                Some id; Some project_id; session_id; Some directory;
+                Some provider; Some title; Some entry; Some url;
+                visibility; destination; manifest; receipt;
+                Some created; Some updated;
+              ] ->
+                let info =
+                  Json.Object
+                    ([ ("id", Json.String id);
+                       ("provider", Json.String provider) ]
+                    @ (match session_id with
+                      | Some session_id ->
+                          [ ("sessionID", Json.String session_id) ]
+                      | None -> [])
+                    @ [
+                        ("title", Json.String title);
+                        ("entry", Json.String entry);
+                        ("url", Json.String url);
+                      ]
+                    @ (match visibility with
+                      | Some visibility ->
+                          [ ("visibility", Json.String visibility) ]
+                      | None -> [])
+                    @ [
+                        ( "time",
+                          Json.Object
+                            [
+                              ("created", Json.Number created);
+                              ("updated", Json.Number updated);
+                            ] );
+                      ])
+                in
+                let files =
+                  if not (safe_id id) then []
+                  else
+                    let root = artifact_snapshot_dir state id in
+                    let rec walk dir relative acc =
+                      let entries =
+                        try Array.to_list (Sys.readdir dir)
+                        with Sys_error _ -> []
+                      in
+                      List.fold_left
+                        (fun acc entry ->
+                          let path = Filename.concat dir entry in
+                          let relative =
+                            if relative = "" then entry
+                            else relative ^ "/" ^ entry
+                          in
+                          if
+                            try (Unix.stat path).Unix.st_kind = Unix.S_DIR
+                            with _ -> false
+                          then walk path relative acc
+                          else
+                            match read_file_opt path with
+                            | Some contents ->
+                                (relative, Json.String contents) :: acc
+                            | None -> acc)
+                        acc entries
+                    in
+                    walk root "" [] |> List.sort compare
+                in
+                Some
+                  (Json.Object
+                     ([
+                        ("info", info);
+                        ("files", Json.Object files);
+                        ("projectID", Json.String project_id);
+                        ("directory", Json.String directory);
+                      ]
+                     @ (match destination with
+                       | Some destination ->
+                           [ ("destination", Json.String destination) ]
+                       | None -> [])
+                     @ (match parse_json_opt manifest with
+                       | Some manifest -> [ ("manifest", manifest) ]
+                       | None -> [])
+                     @ match parse_json_opt receipt with
+                       | Some receipt -> [ ("receipt", receipt) ]
+                       | None -> []))
+            | _ -> None)
+          rows
+      in
+      seed state "artifact" items
+
+(* --- automation --- *)
+
+let persist_automation state item =
+  match state.db with
+  | None -> ()
+  | Some _ -> (
+      match string_field item "id" with
+      | None -> ()
+      | Some id ->
+          let project_id =
+            Option.value (string_field item "projectID")
+              ~default:state.project_id
+          in
+          let directory =
+            Option.value (string_field item "directory")
+              ~default:state.directory
+          in
+          ensure_project state project_id directory;
+          let now = now_ms () in
+          exec_db state
+            ("INSERT OR REPLACE INTO automation (id, project_id, \
+              session_id, directory, name, trigger, tz, action, \
+              status, next_due_at, expires_at, run_count, failures, \
+              last_run_at, last_message_id, last_outcome, \
+              last_output, timeout, retry_at, state, event_position, \
+              time_created, time_updated) VALUES ("
+            ^ String.concat ", "
+                [
+                  Sqlite_store.sql_text id;
+                  Sqlite_store.sql_text project_id;
+                  sql_text_opt (string_field item "sessionID");
+                  Sqlite_store.sql_text directory;
+                  Sqlite_store.sql_text
+                    (Option.value (string_field item "name") ~default:"");
+                  sql_json_opt (Json.find "trigger" item);
+                  Sqlite_store.sql_text
+                    (Option.value (string_field item "tz") ~default:"UTC");
+                  sql_json_opt (Json.find "action" item);
+                  Sqlite_store.sql_text
+                    (Option.value (string_field item "status")
+                       ~default:"active");
+                  sql_int_opt (int_field item "nextDueAt");
+                  sql_int_opt (int_field item "expiresAt");
+                  string_of_int
+                    (Option.value (int_field item "runCount") ~default:0);
+                  string_of_int
+                    (Option.value (int_field item "failures") ~default:0);
+                  sql_int_opt (int_field item "lastRunAt");
+                  sql_text_opt (string_field item "lastMessageID");
+                  sql_text_opt (string_field item "lastOutcome");
+                  sql_text_opt (string_field item "lastOutput");
+                  sql_text_opt (string_field item "timeout");
+                  sql_int_opt (int_field item "retryAt");
+                  sql_json_opt (Json.find "state" item);
+                  sql_json_opt (Json.find "eventPosition" item);
+                  string_of_int
+                    (Option.value (time_field item "created") ~default:now);
+                  string_of_int
+                    (Option.value (time_field item "updated") ~default:now);
+                ]
+            ^ ");"))
+
+let delete_automation state id =
+  exec_db state
+    ("DELETE FROM automation WHERE id = " ^ Sqlite_store.sql_text id ^ ";")
+
+let load_automations state db =
+  match
+    Sqlite_store.query db
+      [
+        "id"; "project_id"; "session_id"; "directory"; "name";
+        "trigger"; "tz"; "action"; "status"; "next_due_at";
+        "expires_at"; "run_count"; "failures"; "last_run_at";
+        "last_message_id"; "last_outcome"; "last_output"; "timeout";
+        "retry_at"; "state"; "event_position"; "time_created";
+        "time_updated";
+      ]
+      "FROM automation ORDER BY time_created ASC, id ASC"
+  with
+  | Error _ -> ()
+  | Ok rows ->
+      let opt_string name = function
+        | Some value -> [ (name, Json.String value) ]
+        | None -> []
+      in
+      let opt_number name = function
+        | Some value -> [ (name, Json.Number value) ]
+        | None -> []
+      in
+      let opt_json name value =
+        match parse_json_opt value with
+        | Some value -> [ (name, value) ]
+        | None -> []
+      in
+      let items =
+        List.filter_map
+          (function
+            | [
+                Some id; Some project_id; session_id; Some directory;
+                Some name; trigger; Some tz; action; Some status;
+                next_due_at; expires_at; Some run_count; failures;
+                last_run_at; last_message_id; last_outcome;
+                last_output; timeout; retry_at; state_json;
+                event_position; Some created; Some updated;
+              ] ->
+                Some
+                  (Json.Object
+                     ([
+                        ("id", Json.String id);
+                        ("name", Json.String name);
+                        ("projectID", Json.String project_id);
+                      ]
+                     @ opt_string "sessionID" session_id
+                     @ [
+                         ("directory", Json.String directory);
+                       ]
+                     @ opt_json "trigger" trigger
+                     @ [ ("tz", Json.String tz) ]
+                     @ opt_json "action" action
+                     @ [
+                         ("status", Json.String status);
+                         ("runCount", Json.Number run_count);
+                       ]
+                     @ (match failures with
+                       | Some ("0" | "") | None -> []
+                       | Some failures ->
+                           [ ("failures", Json.Number failures) ])
+                     @ opt_number "nextDueAt" next_due_at
+                     @ opt_number "expiresAt" expires_at
+                     @ opt_number "lastRunAt" last_run_at
+                     @ opt_string "lastMessageID" last_message_id
+                     @ opt_string "lastOutcome" last_outcome
+                     @ opt_string "lastOutput" last_output
+                     @ opt_string "timeout" timeout
+                     @ opt_number "retryAt" retry_at
+                     @ opt_json "state" state_json
+                     @ opt_json "eventPosition" event_position
+                     @ [
+                         ( "time",
+                           Json.Object
+                             [
+                               ("created", Json.Number created);
+                               ("updated", Json.Number updated);
+                             ] );
+                       ]))
+            | _ -> None)
+          rows
+      in
+      seed state "automation" items
+
+(* --- blob --- *)
+
+let blob_kind_of_mime mime =
+  if String.length mime >= 6 && String.sub mime 0 6 = "image/" then "image"
+  else if String.length mime >= 6 && String.sub mime 0 6 = "video/" then
+    "video"
+  else if String.length mime >= 6 && String.sub mime 0 6 = "audio/" then
+    "audio"
+  else "file"
+
+let blob_file state hash =
+  Filename.concat (Filename.concat (data_dir state) "blobs") hash
+
+let persist_blob state item =
+  match (state.db, string_field item "id") with
+  | None, _ | _, None -> ()
+  | Some _, Some id -> (
+      match Hashtbl.find_opt state.blob_bytes id with
+      | None -> ()
+      | Some bytes ->
+          let hash = Provider_bedrock.sha256_hex bytes in
+          let path = blob_file state hash in
+          if not (Sys.file_exists path) then write_file path bytes;
+          let size = Json.find "size" item in
+          let now = now_ms () in
+          exec_db state
+            ("INSERT OR REPLACE INTO blob_v2 (id, session_id, hash, \
+              mime, bytes, name, width, height, duration_ms, \
+              metadata, time_created, time_updated) VALUES ("
+            ^ String.concat ", "
+                [
+                  Sqlite_store.sql_text id;
+                  sql_text_opt (string_field item "sessionID");
+                  Sqlite_store.sql_text hash;
+                  Sqlite_store.sql_text
+                    (Option.value (string_field item "mime")
+                       ~default:"application/octet-stream");
+                  string_of_int (String.length bytes);
+                  sql_text_opt (string_field item "name");
+                  sql_int_opt
+                    (Option.bind size (fun size -> int_field size "width"));
+                  sql_int_opt
+                    (Option.bind size (fun size -> int_field size "height"));
+                  sql_int_opt (int_field item "durationMs");
+                  sql_json_opt (Json.find "metadata" item);
+                  string_of_int
+                    (Option.value (time_field item "created") ~default:now);
+                  string_of_int
+                    (Option.value (time_field item "updated") ~default:now);
+                ]
+            ^ ");"))
+
+let delete_blob state id =
+  match state.db with
+  | None -> ()
+  | Some db -> (
+      let hash =
+        match
+          Sqlite_store.query_one db [ "hash" ]
+            ("FROM blob_v2 WHERE id = " ^ Sqlite_store.sql_text id)
+        with
+        | Ok (Some [ Some hash ]) -> Some hash
+        | _ -> None
+      in
+      exec_db state
+        ("DELETE FROM blob_v2 WHERE id = " ^ Sqlite_store.sql_text id
+       ^ ";");
+      (* Bytes are shared by hash; drop the file only when no row
+         references it any more. *)
+      match hash with
+      | Some hash -> (
+          match
+            Sqlite_store.query_one db [ "count(*)" ]
+              ("FROM blob_v2 WHERE hash = " ^ Sqlite_store.sql_text hash)
+          with
+          | Ok (Some [ Some "0" ]) ->
+              (try Sys.remove (blob_file state hash)
+               with Sys_error _ -> ())
+          | _ -> ())
+      | None -> ())
+
+let load_blobs state db =
+  match
+    Sqlite_store.query db
+      [
+        "id"; "session_id"; "hash"; "mime"; "bytes"; "name"; "width";
+        "height"; "duration_ms"; "metadata"; "time_created";
+        "time_updated";
+      ]
+      "FROM blob_v2 ORDER BY time_created DESC, id ASC"
+  with
+  | Error _ -> ()
+  | Ok rows ->
+      let items =
+        List.filter_map
+          (function
+            | [
+                Some id; session_id; Some hash; Some mime; Some bytes;
+                name; width; height; duration_ms; metadata;
+                Some created; Some updated;
+              ] -> (
+                match read_file_opt (blob_file state hash) with
+                | None -> None
+                | Some contents ->
+                    Hashtbl.replace state.blob_bytes id contents;
+                    Some
+                      (Json.Object
+                         ([
+                            ("id", Json.String id);
+                            ("type", Json.String (blob_kind_of_mime mime));
+                          ]
+                         @ (match session_id with
+                           | Some session_id ->
+                               [ ("sessionID", Json.String session_id) ]
+                           | None -> [])
+                         @ [
+                             ("mime", Json.String mime);
+                             ("bytes", Json.Number bytes);
+                           ]
+                         @ (match name with
+                           | Some name -> [ ("name", Json.String name) ]
+                           | None -> [])
+                         @ (match (width, height) with
+                           | Some width, Some height ->
+                               [
+                                 ( "size",
+                                   Json.Object
+                                     [
+                                       ("width", Json.Number width);
+                                       ("height", Json.Number height);
+                                     ] );
+                               ]
+                           | _ -> [])
+                         @ (match duration_ms with
+                           | Some duration ->
+                               [ ("durationMs", Json.Number duration) ]
+                           | None -> [])
+                         @ (match parse_json_opt metadata with
+                           | Some metadata -> [ ("metadata", metadata) ]
+                           | None -> [])
+                         @ [
+                             ( "time",
+                               Json.Object
+                                 [
+                                   ("created", Json.Number created);
+                                   ("updated", Json.Number updated);
+                                 ] );
+                           ])))
+            | _ -> None)
+          rows
+      in
+      seed state "blob" items
+
+(* --- env secret --- *)
+
+let secret_scope_key scope project_id =
+  if scope = "global" then "global"
+  else "project:" ^ Option.value project_id ~default:""
+
+let persist_secret state item =
+  match state.db with
+  | None -> ()
+  | Some _ -> (
+      match
+        ( string_field item "id", string_field item "name",
+          string_field item "scope", string_field item "value" )
+      with
+      | Some id, Some name, Some scope, Some value ->
+          let project_id = string_field item "projectID" in
+          (match project_id with
+          | Some project_id ->
+              ensure_project state project_id state.directory
+          | None -> ());
+          let now = now_ms () in
+          exec_db state
+            ("INSERT INTO env_secret (id, name, scope, scope_key, \
+              project_id, value, time_created, time_updated) VALUES ("
+            ^ String.concat ", "
+                [
+                  Sqlite_store.sql_text id;
+                  Sqlite_store.sql_text name;
+                  Sqlite_store.sql_text scope;
+                  Sqlite_store.sql_text (secret_scope_key scope project_id);
+                  sql_text_opt project_id;
+                  Sqlite_store.sql_text value;
+                  string_of_int
+                    (Option.value (int_field item "timeCreated")
+                       ~default:now);
+                  string_of_int
+                    (Option.value (int_field item "timeUpdated")
+                       ~default:now);
+                ]
+            ^ ") ON CONFLICT(scope_key, name) DO UPDATE SET id = \
+               excluded.id, scope = excluded.scope, project_id = \
+               excluded.project_id, value = excluded.value, \
+               time_created = excluded.time_created, time_updated = \
+               excluded.time_updated;")
+      | _ -> ())
+
+let delete_secret state ~name ~scope ~project_id =
+  match (name, scope) with
+  | Some name, Some scope ->
+      exec_db state
+        ("DELETE FROM env_secret WHERE scope_key = "
+        ^ Sqlite_store.sql_text (secret_scope_key scope project_id)
+        ^ " AND name = " ^ Sqlite_store.sql_text name ^ ";")
+  | _ -> ()
+
+let load_secrets state db =
+  match
+    Sqlite_store.query db
+      [
+        "id"; "name"; "scope"; "project_id"; "value"; "time_created";
+        "time_updated";
+      ]
+      "FROM env_secret ORDER BY name ASC, scope ASC"
+  with
+  | Error _ -> ()
+  | Ok rows ->
+      let items =
+        List.filter_map
+          (function
+            | [
+                Some id; Some name; Some scope; project_id; Some value;
+                Some created; Some updated;
+              ] ->
+                Some
+                  (Json.Object
+                     ([
+                        ("id", Json.String id);
+                        ("name", Json.String name);
+                        ("scope", Json.String scope);
+                      ]
+                     @ (match project_id with
+                       | Some project_id ->
+                           [ ("projectID", Json.String project_id) ]
+                       | None -> [])
+                     @ [
+                         ("value", Json.String value);
+                         ("timeCreated", Json.Number created);
+                         ("timeUpdated", Json.Number updated);
+                       ]))
+            | _ -> None)
+          rows
+      in
+      seed state "secret" items
+
+(* --- credential ---
+   The credential collection mirrors the credential table; with a
+   database the Sqlite_store credential service is authoritative
+   (active selection, replacement promotion) and the collection is
+   re-read after each mutation. *)
+
+let credential_entry_json (entry : Credential.entry) =
+  Credential.entry_to_json entry
+
+let load_credentials state db =
+  match Sqlite_store.credential_all db with
+  | Ok entries ->
+      seed state "credential" (List.map credential_entry_json entries)
+  | Error _ -> ()
+
+let sync_credentials state =
+  match state.db with
+  | Some db -> load_credentials state db
+  | None -> ()
+
+(* Integration connect stores a credential (integration.ts
+   connection.key / connection.external): key value with form
+   answers as metadata, or an external reference by methodID. *)
+let store_connect_credential state ~integration_id ~label value =
+  match state.db with
+  | Some db -> (
+      match
+        Sqlite_store.credential_create db ?label ~integration_id value
+      with
+      | Ok _entry ->
+          sync_credentials state;
+          Ok ()
+      | Error error -> Error (Sqlite_store.error_to_string error))
+  | None ->
+      let credentials = collection state "credential" in
+      let entry =
+        Json.Object
+          [
+            ("id", Json.String (Credential.create_id ()));
+            ("integrationID", Json.String integration_id);
+            ( "label",
+              Json.String (Option.value label ~default:"default") );
+            ("active", Json.Bool true);
+            ("value", Credential.value_to_json value);
+          ]
+      in
+      credentials :=
+        List.map
+          (fun item ->
+            if string_field item "integrationID" = Some integration_id then
+              merge (Json.Object [ ("active", Json.Bool false) ]) item
+            else item)
+          !credentials
+        @ [ entry ];
+      Ok ()
+
+(* --- push (kv) --- *)
+
+let push_device_stored_json (device : push_device) =
+  Json.Object
+    [
+      ("id", Json.String device.id);
+      ("name", Json.String device.name);
+      ("platform", Json.String device.platform);
+      ("callbackURL", Json.String device.callback_url);
+      ("expiresAt", Json.Number (string_of_int device.expires_at));
+      ("phoneKey", Json.String device.phone_key);
+      ("serverKey", Json.String device.server_key);
+      ("secret", Json.String device.secret);
+      ( "settings",
+        Json.Object [ ("default", Json.String device.default_level) ] );
+      ("sessions", Json.Object device.sessions);
+      ("paused", Json.Bool device.paused);
+      ("createdAt", Json.Number (string_of_int device.created));
+      ("updatedAt", Json.Number (string_of_int device.updated));
+    ]
+
+let persist_push state =
+  match state.db with
+  | None -> ()
+  | Some db ->
+      Kv.set db "push:settings" state.push_settings;
+      let live =
+        Hashtbl.fold
+          (fun id device acc -> (id, device) :: acc)
+          state.push_devices []
+      in
+      List.iter
+        (fun (id, device) ->
+          Kv.set db ("push:device:" ^ id) (push_device_stored_json device))
+        live;
+      List.iter
+        (fun (entry : Kv.entry) ->
+          let id =
+            String.sub entry.key 12 (String.length entry.key - 12)
+          in
+          if not (Hashtbl.mem state.push_devices id) then
+            Kv.remove db entry.key)
+        (Kv.scan_all db "push:device:");
+      Hashtbl.iter
+        (fun session_id bell ->
+          Kv.set db ("push:session:" ^ session_id) bell)
+        state.push_session_bells;
+      List.iter
+        (fun (entry : Kv.entry) ->
+          let session_id =
+            String.sub entry.key 13 (String.length entry.key - 13)
+          in
+          if not (Hashtbl.mem state.push_session_bells session_id) then
+            Kv.remove db entry.key)
+        (Kv.scan_all db "push:session:")
+
+let load_push state db =
+  (match Kv.get db "push:settings" with
+  | Some settings -> state.push_settings <- settings
+  | None -> ());
+  Hashtbl.clear state.push_devices;
+  List.iter
+    (fun (entry : Kv.entry) ->
+      let value = entry.value in
+      match
+        ( string_field value "id", string_field value "name",
+          string_field value "platform" )
+      with
+      | Some id, Some name, Some platform ->
+          let sessions =
+            match Json.find "sessions" value with
+            | Some (Json.Object fields) -> fields
+            | _ -> []
+          in
+          Hashtbl.replace state.push_devices id
+            {
+              id;
+              name;
+              platform;
+              callback_url =
+                Option.value (string_field value "callbackURL") ~default:"";
+              phone_key =
+                Option.value (string_field value "phoneKey") ~default:"";
+              server_key =
+                Option.value (string_field value "serverKey") ~default:"";
+              secret =
+                Option.value (string_field value "secret") ~default:"";
+              expires_at =
+                Option.value (int_field value "expiresAt") ~default:0;
+              default_level =
+                (match Json.find "settings" value with
+                | Some settings ->
+                    Option.value (string_field settings "default")
+                      ~default:"all"
+                | None -> "all");
+              paused =
+                (match Json.find "paused" value with
+                | Some (Json.Bool paused) -> paused
+                | _ -> false);
+              sessions;
+              created =
+                Option.value (int_field value "createdAt") ~default:0;
+              updated =
+                Option.value (int_field value "updatedAt") ~default:0;
+            }
+      | _ -> ())
+    (Kv.scan_all db "push:device:");
+  Hashtbl.clear state.push_session_bells;
+  List.iter
+    (fun (entry : Kv.entry) ->
+      let session_id =
+        String.sub entry.key 13 (String.length entry.key - 13)
+      in
+      Hashtbl.replace state.push_session_bells session_id entry.value)
+    (Kv.scan_all db "push:session:")
+
+let load_persisted state db =
+  load_artifacts state db;
+  load_automations state db;
+  load_blobs state db;
+  load_secrets state db;
+  load_credentials state db;
+  load_push state db
+
+let () = load_persisted_hook := load_persisted
+
 
 (* Not-found tags/messages per group (errors.ts + handlers). *)
 let strip_experimental operation =
@@ -2869,9 +3769,41 @@ let integration_handler state request operation params =
                 && string_field payload "methodID" = None
               then Some (invalid ~field:"methodID" "methodID is required")
               else
-                (* Credential persistence joins the credential store;
-                   admission succeeds for a known integration. *)
-                Some no_content))
+                (* connection.key / connection.external: store the
+                   credential (credential table when attached). *)
+                let metadata =
+                  match Json.find "answer" payload with
+                  | Some (Json.Object fields) when fields <> [] ->
+                      Some fields
+                  | _ -> None
+                in
+                let value =
+                  if operation = "integration.connect.key" then
+                    Credential.Key
+                      {
+                        key =
+                          Option.value (string_field payload "key")
+                            ~default:"";
+                        metadata;
+                      }
+                  else
+                    Credential.External
+                      {
+                        method_id =
+                          Option.value (string_field payload "methodID")
+                            ~default:"";
+                        metadata;
+                      }
+                in
+                (match
+                   store_connect_credential state
+                     ~integration_id
+                     ~label:(string_field payload "label") value
+                 with
+                | Ok () -> Some no_content
+                | Error message ->
+                    Some
+                      (invalid ~kind:"integration_authorization" message))))
   | "integration.oauth.connect" -> (
       match parse_body request with
       | Error response -> Some response
@@ -3215,17 +4147,6 @@ let plugin_handler state request operation params =
 
 (* --- push (handlers/push.ts + schema/push.ts) --- *)
 
-type push_device = {
-  id : string;
-  name : string;
-  platform : string;
-  expires_at : int;
-  mutable default_level : string;
-  mutable paused : bool;
-  mutable sessions : (string * Json.t) list;
-  created : int;
-  mutable updated : int;
-}
 
 
 let push_base64_encode data =
@@ -3251,12 +4172,8 @@ let push_base64_encode data =
   go 0;
   Buffer.contents buf
 
-let push_settings = ref (Json.Object [ ("paused", Json.Bool false) ])
-let push_devices : (string, push_device) Hashtbl.t = Hashtbl.create 8
-let push_session_bells : (string, Json.t) Hashtbl.t = Hashtbl.create 8
-let push_public_key = ref ""
 
-let push_device_json device =
+let push_device_json (device : push_device) =
   Json.Object
     [
       ("id", Json.String device.id);
@@ -3292,7 +4209,6 @@ let bell_of payload =
   | _ -> Error (invalid "level must be one of all, attention, none")
 
 let push_handler state request operation params =
-  ignore state;
   let device_id =
     Option.value (List.assoc_opt "deviceID" params) ~default:""
   in
@@ -3302,20 +4218,20 @@ let push_handler state request operation params =
   match operation with
   | "experimental.push.get" ->
       let devices =
-        Hashtbl.fold (fun _ device acc -> device :: acc) push_devices []
+        Hashtbl.fold (fun _ device acc -> device :: acc) state.push_devices []
         |> List.sort (fun a b -> String.compare a.id b.id)
         |> List.map push_device_json
       in
       let sessions =
         Hashtbl.fold
           (fun id bell acc -> (id, bell) :: acc)
-          push_session_bells []
+          state.push_session_bells []
       in
       Some
         (data
            (Json.Object
               [
-                ("settings", !push_settings);
+                ("settings", state.push_settings);
                 ("devices", Json.Array devices);
                 ("sessions", Json.Object sessions);
               ]))
@@ -3329,12 +4245,13 @@ let push_handler state request operation params =
               string_field payload "platform",
               string_field payload "name" )
           with
-          | Some _, Some _, Some platform, Some name ->
+          | Some callback_url, Some phone_key, Some platform, Some name ->
               if platform <> "android" && platform <> "ios" then
                 Some (invalid "platform must be android or ios")
               else
                 let now = now_ms () in
-                let existing = Hashtbl.find_opt push_devices device_id in
+                let existing : push_device option =
+                  Hashtbl.find_opt state.push_devices device_id in
                 let default_level =
                   match Json.find "settings" payload with
                   | Some settings -> (
@@ -3347,11 +4264,23 @@ let push_handler state request operation params =
                       Option.fold existing ~none:"all"
                         ~some:(fun d -> d.default_level)
                 in
-                let device =
+                let server_key, secret =
+                  match existing with
+                  | Some device when device.phone_key = phone_key ->
+                      (device.server_key, device.secret)
+                  | _ ->
+                      ( push_base64_encode (random_bytes 65),
+                        push_base64_encode (random_bytes 32) )
+                in
+                let device : push_device =
                   {
                     id = device_id;
                     name;
                     platform;
+                    callback_url;
+                    phone_key;
+                    server_key;
+                    secret;
                     expires_at =
                       Option.value
                         (Option.bind (Json.find "expiresAt" payload)
@@ -3363,27 +4292,27 @@ let push_handler state request operation params =
                     sessions =
                       Option.fold existing ~none:[] ~some:(fun d -> d.sessions);
                     created =
-                      Option.fold existing ~none:now ~some:(fun d -> d.created);
+                      Option.fold existing ~none:now
+                        ~some:(fun (d : push_device) -> d.created);
                     updated = now;
                   }
                 in
-                Hashtbl.replace push_devices device_id device;
-                if !push_public_key = "" then
-                  push_public_key :=
-                    push_base64_encode (random_bytes 32);
+                Hashtbl.replace state.push_devices device_id device;
+                persist_push state;
                 Some
                   (data
                      (Json.Object
-                        [ ("publicKey", Json.String !push_public_key) ]))
+                        [ ("publicKey", Json.String device.server_key) ]))
           | _ ->
               Some
                 (invalid
                    "callbackURL, publicKey, platform and name are required")))
   | "experimental.push.device.remove" ->
-      Hashtbl.remove push_devices device_id;
+      Hashtbl.remove state.push_devices device_id;
+      persist_push state;
       Some no_content
   | "experimental.push.device.update" -> (
-      match Hashtbl.find_opt push_devices device_id with
+      match Hashtbl.find_opt state.push_devices device_id with
       | None -> Some (push_device_not_found device_id)
       | Some device -> (
           match parse_body request with
@@ -3399,9 +4328,10 @@ let push_handler state request operation params =
                   | None -> ())
               | None -> ());
               device.updated <- now_ms ();
+              persist_push state;
               Some (data (push_device_json device))))
   | "experimental.push.device.session.set" -> (
-      match Hashtbl.find_opt push_devices device_id with
+      match Hashtbl.find_opt state.push_devices device_id with
       | None -> Some (push_device_not_found device_id)
       | Some device -> (
           match parse_body request with
@@ -3414,13 +4344,15 @@ let push_handler state request operation params =
                     (session_id, bell)
                     :: List.remove_assoc session_id device.sessions;
                   device.updated <- now_ms ();
+                  persist_push state;
                   Some (data bell))))
   | "experimental.push.device.session.remove" -> (
-      match Hashtbl.find_opt push_devices device_id with
+      match Hashtbl.find_opt state.push_devices device_id with
       | None -> Some (push_device_not_found device_id)
       | Some device ->
           device.sessions <- List.remove_assoc session_id device.sessions;
           device.updated <- now_ms ();
+          persist_push state;
           Some no_content)
   | "experimental.push.session.set" -> (
       match parse_body request with
@@ -3429,10 +4361,12 @@ let push_handler state request operation params =
           match bell_of payload with
           | Error response -> Some response
           | Ok bell ->
-              Hashtbl.replace push_session_bells session_id bell;
+              Hashtbl.replace state.push_session_bells session_id bell;
+              persist_push state;
               Some (data bell)))
   | "experimental.push.session.remove" ->
-      Hashtbl.remove push_session_bells session_id;
+      Hashtbl.remove state.push_session_bells session_id;
+      persist_push state;
       Some no_content
   | "experimental.push.settings.set" -> (
       match parse_body request with
@@ -3447,7 +4381,8 @@ let push_handler state request operation params =
                     | Some until -> [ ("until", until) ]
                     | None -> [])
               in
-              push_settings := settings;
+              state.push_settings <- settings;
+              persist_push state;
               Some (data settings)
           | _ -> Some (invalid "paused is required")))
   | _ -> None
@@ -3666,9 +4601,12 @@ let artifact_handler state request operation params =
                                      (fun (path, content) ->
                                        (path, Json.String content))
                                      files) );
+                              ("projectID", Json.String state.project_id);
+                              ("directory", Json.String directory);
                             ]
                         in
                         artifacts := item :: !artifacts;
+                        persist_artifact state item;
                         Some (loc info))))
       | "experimental.artifacts.get" -> (
           match find () with
@@ -3754,15 +4692,26 @@ let artifact_handler state request operation params =
                           in
                           let updated =
                             Json.Object
-                              [
-                                ("info", info);
-                                ( "files",
-                                  Json.Object
-                                    (List.map
-                                       (fun (path, content) ->
-                                         (path, Json.String content))
-                                       files) );
-                              ]
+                              ([
+                                 ("info", info);
+                                 ( "files",
+                                   Json.Object
+                                     (List.map
+                                        (fun (path, content) ->
+                                          (path, Json.String content))
+                                        files) );
+                               ]
+                              @ List.filter
+                                  (fun (key, _) ->
+                                    List.mem key
+                                      [
+                                        "projectID"; "directory";
+                                        "destination"; "manifest";
+                                        "receipt";
+                                      ])
+                                  (match item with
+                                  | Json.Object fields -> fields
+                                  | _ -> []))
                           in
                           artifacts :=
                             List.map
@@ -3775,6 +4724,7 @@ let artifact_handler state request operation params =
                                 then updated
                                 else candidate)
                               !artifacts;
+                          persist_artifact state updated;
                           Some (loc info)))))
       | "experimental.artifacts.delete" ->
           if find () = None then Some (artifact_not_found artifact_id)
@@ -3785,6 +4735,7 @@ let artifact_handler state request operation params =
                   string_field (artifact_info_json item) "id"
                   <> Some artifact_id)
                 !artifacts;
+            delete_artifact state artifact_id;
             Some no_content
           end
       | "experimental.artifacts.view" -> (
@@ -3927,7 +4878,8 @@ let automation_handler state request operation params =
             (fun item ->
               if string_field item "id" = Some automation_id then updated
               else item)
-            !automations
+            !automations;
+        persist_automation state updated
       in
       match operation with
       | "experimental.automation.create" -> (
@@ -3990,6 +4942,7 @@ let automation_handler state request operation params =
                           ])
                     in
                     automations := !automations @ [ info ];
+                    persist_automation state info;
                     Some (data info)
               | _ ->
                   Some
@@ -4090,6 +5043,7 @@ let automation_handler state request operation params =
               List.filter
                 (fun item -> string_field item "id" <> Some automation_id)
                 !automations;
+            delete_automation state automation_id;
             Some no_content
           end
       | _ -> None)
@@ -4100,8 +5054,6 @@ let blob_not_found id =
   error "BlobNotFoundError"
     [ ("blobID", Json.String id) ]
     ("Blob not found: " ^ id)
-
-let blob_bytes : (string, string) Hashtbl.t = Hashtbl.create 16
 
 let blob_handler state request operation params =
   let blobs = collection state "blob" in
@@ -4188,15 +5140,16 @@ let blob_handler state request operation params =
                   ] );
             ])
       in
-      Hashtbl.replace blob_bytes id body;
+      Hashtbl.replace state.blob_bytes id body;
       blobs := info :: !blobs;
+      persist_blob state info;
       Some (data info)
   | "experimental.blob.get" -> (
       match find () with
       | Some item -> Some (data item)
       | None -> Some (blob_not_found blob_id))
   | "experimental.blob.content" -> (
-      match (find (), Hashtbl.find_opt blob_bytes blob_id) with
+      match (find (), Hashtbl.find_opt state.blob_bytes blob_id) with
       | Some item, Some body ->
           let mime =
             Option.value (string_field item "mime")
@@ -4350,15 +5303,17 @@ let blob_handler state request operation params =
                         updated
                       else candidate)
                     !blobs;
+                persist_blob state updated;
                 Some (data updated)))
   | "experimental.blob.remove" ->
       if find () = None then Some (blob_not_found blob_id)
       else begin
-        Hashtbl.remove blob_bytes blob_id;
+        Hashtbl.remove state.blob_bytes blob_id;
         blobs :=
           List.filter
             (fun item -> string_field item "id" <> Some blob_id)
             !blobs;
+        delete_blob state blob_id;
         Some no_content
       end
   | _ -> None
@@ -4541,6 +5496,7 @@ let secret_handler state request operation =
                                    && string_field candidate "projectID"
                                       = project_id))
                                !secrets;
+                        persist_secret state item;
                         record_event state "env_secret.updated"
                           (Json.Object
                              ([ ("name", Json.String name);
@@ -4569,14 +5525,16 @@ let secret_handler state request operation =
                       && string_field item "scope" = scope
                       && string_field item "projectID" = project_id))
                   !secrets;
-              if List.length !secrets <> before then
+              if List.length !secrets <> before then begin
+                delete_secret state ~name ~scope ~project_id;
                 record_event state "env_secret.updated"
                   (Json.Object
                      ([ ("name", Json.String (Option.value name ~default:""));
                         ("scope", Json.String (Option.value scope ~default:"")) ]
                      @ match project_id with
                        | Some id -> [ ("projectID", Json.String id) ]
-                       | None -> []));
+                       | None -> []))
+              end;
               Some no_content)
       | _ -> None)
 
@@ -4626,7 +5584,40 @@ let credential_handler state request operation params =
           match
             (string_field payload "integrationID", Json.find "value" payload)
           with
-          | Some integration_id, Some value ->
+          | Some integration_id, Some value -> (
+              match state.db with
+              | Some db -> (
+                  match Credential.value_of_json_public value with
+                  | Error message -> Some (invalid message)
+                  | Ok parsed -> (
+                      let activate =
+                        match Json.find "activate" payload with
+                        | Some (Json.Bool flag) -> Some flag
+                        | _ -> None
+                      in
+                      match
+                        Sqlite_store.credential_create db
+                          ?id:(string_field payload "id")
+                          ?label:(string_field payload "label") ?activate
+                          ~integration_id parsed
+                      with
+                      | Ok entry ->
+                          sync_credentials state;
+                          Some (data (credential_entry_json entry))
+                      | Error (Sqlite_store.Invalid _) ->
+                          let id =
+                            Option.value (string_field payload "id")
+                              ~default:""
+                          in
+                          Some
+                            (error "ConflictError"
+                               [ ("resource", Json.String id) ]
+                               ("Credential already exists: " ^ id))
+                      | Error error ->
+                          Some
+                            (invalid
+                               (Sqlite_store.error_to_string error))))
+              | None ->
               let id =
                 Option.value (string_field payload "id")
                   ~default:(next_id state "cred")
@@ -4680,7 +5671,7 @@ let credential_handler state request operation params =
                     ]
                 in
                 credentials := !credentials @ [ entry ];
-                Some (data entry)
+                Some (data entry))
           | _ ->
               Some
                 (invalid "integrationID and value are required")))
@@ -4690,24 +5681,79 @@ let credential_handler state request operation params =
       in
       match parse_body request with
       | Error response -> Some response
-      | Ok payload ->
-          (match string_field payload "label" with
-          | Some label ->
-              credentials :=
-                List.map
-                  (fun item ->
-                    if string_field item "id" = Some credential_id then
-                      merge
-                        (Json.Object [ ("label", Json.String label) ])
-                        item
-                    else item)
-                  !credentials
-          | None -> ());
-          Some no_content)
+      | Ok payload -> (
+          match state.db with
+          | Some db ->
+              let value =
+                match Json.find "value" payload with
+                | Some raw -> (
+                    match Credential.value_of_json_public raw with
+                    | Ok parsed -> Some parsed
+                    | Error _ -> None)
+                | None -> None
+              in
+              ignore
+                (Sqlite_store.credential_update db credential_id
+                   ?label:(string_field payload "label") ?value ());
+              sync_credentials state;
+              Some no_content
+          | None ->
+              (match string_field payload "label" with
+              | Some label ->
+                  credentials :=
+                    List.map
+                      (fun item ->
+                        if string_field item "id" = Some credential_id then
+                          merge
+                            (Json.Object [ ("label", Json.String label) ])
+                            item
+                        else item)
+                      !credentials
+              | None -> ());
+              Some no_content))
+  | "credential.activate" ->
+      let credential_id =
+        Option.value (List.assoc_opt "credentialID" params) ~default:""
+      in
+      (match state.db with
+      | Some db ->
+          ignore (Sqlite_store.credential_activate db credential_id);
+          sync_credentials state
+      | None ->
+          let integration_id =
+            List.find_map
+              (fun item ->
+                if string_field item "id" = Some credential_id then
+                  string_field item "integrationID"
+                else None)
+              !credentials
+          in
+          credentials :=
+            List.map
+              (fun item ->
+                if string_field item "integrationID" = integration_id then
+                  merge
+                    (Json.Object
+                       [
+                         ( "active",
+                           Json.Bool
+                             (string_field item "id" = Some credential_id)
+                         );
+                       ])
+                    item
+                else item)
+              !credentials);
+      Some no_content
   | "credential.remove" ->
       let credential_id =
         Option.value (List.assoc_opt "credentialID" params) ~default:""
       in
+      (match state.db with
+      | Some db ->
+          ignore (Sqlite_store.credential_remove db credential_id);
+          sync_credentials state;
+          Some no_content
+      | None ->
       let removed =
         List.find_opt
           (fun item -> string_field item "id" = Some credential_id)
@@ -4734,7 +5780,7 @@ let credential_handler state request operation params =
                 else candidate)
               !credentials
       | _ -> ());
-      Some no_content
+      Some no_content)
   | _ -> None
 
 let project_update state request params =
@@ -4962,7 +6008,8 @@ let handler state (request : Http_server.request)
       secret_handler state request operation
   | "experimental.browser.tunnel" ->
       Some (browser_tunnel state request)
-  | "credential.create" | "credential.update" | "credential.remove" ->
+  | "credential.create" | "credential.update" | "credential.activate"
+  | "credential.remove" ->
       credential_handler state request operation params
   | "project.update" -> Some (project_update state request params)
   | "permission.saved.update" ->

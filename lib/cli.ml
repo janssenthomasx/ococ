@@ -6680,7 +6680,540 @@ let seed_server_lists ctx paths directory =
     }
     (Mcp_wiring.prompts mcp_registry);
   Server_gap.set_migration_status Server_gap.default_state (fun () ->
-      Cli_wire.v1_status_json ~db_path:paths.db)
+      Cli_wire.v1_status_json ~db_path:paths.db);
+  mcp_registry
+
+
+(* --- server hook wiring (session.command / session.generate /
+   websearch.query / rpc.call registries) --- *)
+
+(* plugin/command.ts builtin templates (initialize.txt/review.txt). *)
+let command_initialize_template = "Create or update `AGENTS.md` for this repository.\n\nThe goal is a compact instruction file that helps future OpenCode sessions avoid mistakes and ramp up quickly. Every line should answer: \"Would an agent likely miss this without help?\" If not, leave it out.\n\nUser-provided focus or constraints (honor these):\n$ARGUMENTS\n\n## How to investigate\n\nRead the highest-value sources first:\n- `README*`, root manifests, workspace config, lockfiles\n- build, test, lint, formatter, typecheck, and codegen config\n- CI workflows and pre-commit / task runner config\n- existing instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`, `.cursorrules`, `.github/copilot-instructions.md`)\n- repo-local OpenCode config such as `opencode.json`\n\nIf architecture is still unclear after reading config and docs, inspect a small number of representative code files to find the real entrypoints, package boundaries, and execution flow. Prefer reading the files that explain how the system is wired together over random leaf files.\n\nPrefer executable sources of truth over prose. If docs conflict with config or scripts, trust the executable source and only keep what you can verify.\n\n## What to extract\n\nLook for the highest-signal facts for an agent working in this repo:\n- exact developer commands, especially non-obvious ones\n- how to run a single test, a single package, or a focused verification step\n- required command order when it matters, such as `lint -> typecheck -> test`\n- monorepo or multi-package boundaries, ownership of major directories, and the real app/library entrypoints\n- framework or toolchain quirks: generated code, migrations, codegen, build artifacts, special env loading, dev servers, infra deploy flow\n- testing quirks: fixtures, integration test prerequisites, snapshot workflows, required services, flaky or expensive suites\n- important constraints from existing instruction files worth preserving\n\nGood `AGENTS.md` content is usually hard-earned context that took reading multiple files to infer.\n\n## Questions\n\nOnly ask the user questions if the repo cannot answer something important. Use the `question` tool for one short batch at most.\n\nGood questions:\n- undocumented team conventions\n- branch / PR / release expectations\n- missing setup or test prerequisites that are known but not written down\n\nDo not ask about anything the repo already makes clear.\n\n## Writing rules\n\nInclude only high-signal, repo-specific guidance such as:\n- exact commands and shortcuts the agent would otherwise guess wrong\n- architecture notes that are not obvious from filenames\n- conventions that differ from language or framework defaults\n- setup requirements, environment quirks, and operational gotchas\n- references to existing instruction sources that matter\n\nExclude:\n- generic software advice\n- long tutorials or exhaustive file trees\n- obvious language conventions\n- speculative claims or anything you could not verify\n- content better stored in another file referenced via `opencode.json` `instructions`\n\nWhen in doubt, omit.\n\nPrefer short sections and bullets. If the repo is simple, keep the file simple. If the repo is large, summarize the few structural facts that actually change how an agent should work.\n\nIf `AGENTS.md` already exists at `${path}`, improve it in place rather than rewriting blindly. Preserve verified useful guidance, delete fluff or stale claims, and reconcile it with the current codebase.\n"
+
+let command_review_template = "You are a code reviewer. Your job is to review code changes and provide actionable feedback.\n\n---\n\nInput: $ARGUMENTS\n\n---\n\n## Determining What to Review\n\nBased on the input provided, determine which type of review to perform:\n\n1. **No arguments (default)**: Review all uncommitted changes\n   - Run: `git diff` for unstaged changes\n   - Run: `git diff --cached` for staged changes\n   - Run: `git status --short` to identify untracked (net new) files\n\n2. **Commit hash** (40-char SHA or short hash): Review that specific commit\n   - Run: `git show $ARGUMENTS`\n\n3. **Branch name**: Compare current branch to the specified branch\n   - Run: `git diff $ARGUMENTS...HEAD`\n\n4. **PR URL or number** (contains \"github.com\" or \"pull\" or looks like a PR number): Review the pull request\n   - Run: `gh pr view $ARGUMENTS` to get PR context\n   - Run: `gh pr diff $ARGUMENTS` to get the diff\n\nUse best judgement when processing input.\n\n---\n\n## Gathering Context\n\n**Diffs alone are not enough.** After getting the diff, read the entire file(s) being modified to understand the full context. Code that looks wrong in isolation may be correct given surrounding logic—and vice versa.\n\n- Use the diff to identify which files changed\n- Use `git status --short` to identify untracked files, then read their full contents\n- Read the full file to understand existing patterns, control flow, and error handling\n- Check for existing style guide or conventions files (CONVENTIONS.md, AGENTS.md, .editorconfig, etc.)\n\n---\n\n## What to Look For\n\n**Bugs** - Your primary focus.\n- Logic errors, off-by-one mistakes, incorrect conditionals\n- If-else guards: missing guards, incorrect branching, unreachable code paths\n- Edge cases: null/empty/undefined inputs, error conditions, race conditions\n- Security issues: injection, auth bypass, data exposure\n- Broken error handling that swallows failures, throws unexpectedly or returns error types that are not caught.\n\n**Structure** - Does the code fit the codebase?\n- Does it follow existing patterns and conventions?\n- Are there established abstractions it should use but doesn't?\n- Excessive nesting that could be flattened with early returns or extraction\n\n**Performance** - Only flag if obviously problematic.\n- O(n²) on unbounded data, N+1 queries, blocking I/O on hot paths\n\n**Behavior Changes** - If a behavioral change is introduced, raise it (especially if it's possibly unintentional).\n\n---\n\n## Before You Flag Something\n\n**Be certain.** If you're going to call something a bug, you need to be confident it actually is one.\n\n- Only review the changes - do not review pre-existing code that wasn't modified\n- Don't flag something as a bug if you're unsure - investigate first\n- Don't invent hypothetical problems - if an edge case matters, explain the realistic scenario where it breaks\n- If you need more context to be sure, use the tools below to get it\n\n**Don't be a zealot about style.** When checking code against conventions:\n\n- Verify the code is *actually* in violation. Don't complain about else statements if early returns are already being used correctly.\n- Some \"violations\" are acceptable when they're the simplest option. A `let` statement is fine if the alternative is convoluted.\n- Excessive nesting is a legitimate concern regardless of other style choices.\n\n---\n\n## Tools\n\nUse these to inform your review:\n\n- **Explore agent** - Find how existing code handles similar problems. Check patterns, conventions, and prior art before claiming something doesn't fit.\n- **Available documentation and code-search tools** - Verify correct usage of libraries/APIs before flagging something as wrong.\n- **Web Search** - Research best practices if you're unsure about a pattern.\n\nIf you're uncertain about something and can't verify it with these tools, say \"I'm not sure about X\" rather than flagging it as a definite issue.\n\n---\n\n## Output\n\n1. If there is a bug, be direct and clear about why it is a bug.\n2. Clearly communicate severity of issues. Do not overstate severity.\n3. Critiques should clearly and explicitly communicate the scenarios, environments, or inputs that are necessary for the bug to arise. The comment should immediately indicate that the issue's severity depends on these factors.\n4. Your tone should be matter-of-fact and not accusatory or overly positive. It should read as a helpful AI assistant suggestion without sounding too much like a human reviewer.\n5. Write so the reader can quickly understand the issue without reading too closely.\n6. AVOID flattery, do not give any comments that are not helpful to the reader.\n"
+
+let json_string_field json key =
+  match Json.find key json with
+  | Some (Json.String value) -> Some value
+  | _ -> None
+
+let replace_all_text text needle replacement =
+  let length = String.length text and needle_length = String.length needle in
+  if needle_length = 0 then text
+  else
+    let buffer = Buffer.create length in
+    let rec go index =
+      if index >= length then ()
+      else if
+        index + needle_length <= length
+        && String.sub text index needle_length = needle
+      then begin
+        Buffer.add_string buffer replacement;
+        go (index + needle_length)
+      end
+      else begin
+        Buffer.add_char buffer text.[index];
+        go (index + 1)
+      end
+    in
+    go 0;
+    Buffer.contents buffer
+
+type server_command =
+  | Command_template of {
+      template : string;
+      agent : string option;
+      model : Message.model_ref option;
+      subagent : bool option;
+      description : string option;
+    }
+  | Command_mcp_prompt of Mcp.prompt
+  | Command_plugin
+
+let command_model_of_json value =
+  match value with
+  | Some (Json.String text) -> (
+      match Model_ref.parse text with
+      | Ok ref ->
+          Some
+            {
+              Message.providerID = ref.provider_id;
+              id = ref.model_id;
+              variant = ref.variant;
+            }
+      | Error _ -> None)
+  | Some (Json.Object _ as object_) -> (
+      match (json_string_field object_ "providerID", json_string_field object_ "model") with
+      | Some provider_id, Some model_id ->
+          Some
+            {
+              Message.providerID = provider_id;
+              id = model_id;
+              variant = json_string_field object_ "variant";
+            }
+      | _ -> None)
+  | _ -> None
+
+let command_model_of_string text =
+  Option.bind text (fun text -> command_model_of_json (Some (Json.String text)))
+
+(* Command registry in registration order: config documents and
+   markdown directories in entry order, then builtins init/review,
+   MCP prompts, and plugin transform commands. Later registrations
+   replace earlier ones (State editor map set). *)
+let server_command_registry ctx ~directory ~mcp_registry =
+  let registry = ref [] in
+  let add name command =
+    registry :=
+      (name, command)
+      :: List.remove_assoc name !registry
+  in
+  add "init"
+    (Command_template
+       {
+         template =
+           replace_all_text command_initialize_template "${path}"
+             directory;
+         agent = None;
+         model = None;
+         subagent = None;
+         description = Some "guided AGENTS.md setup";
+       });
+  add "review"
+    (Command_template
+       {
+         template = command_review_template;
+         agent = None;
+         model = None;
+         subagent = None;
+         description =
+           Some "review changes [commit|branch|pr], defaults to uncommitted";
+       });
+  List.iter
+    (fun prompt ->
+      add (Mcp_wiring.prompt_command_name prompt) (Command_mcp_prompt prompt))
+    (Mcp_wiring.prompts mcp_registry);
+  List.iter
+    (function
+      | Config_load.Document { info; _ } ->
+          List.iter
+            (fun (name, command) ->
+              match json_string_field command "template" with
+              | None -> ()
+              | Some template ->
+                  add name
+                    (Command_template
+                       {
+                         template;
+                         agent = json_string_field command "agent";
+                         model =
+                           command_model_of_json (Json.find "model" command);
+                         subagent =
+                           (match Json.find "subagent" command with
+                           | Some (Json.Bool flag) -> Some flag
+                           | _ -> (
+                               match Json.find "subtask" command with
+                               | Some (Json.Bool flag) -> Some flag
+                               | _ -> None));
+                         description = json_string_field command "description";
+                       }))
+            (Option.value info.Config.commands ~default:[])
+      | Config_load.Directory path ->
+          List.iter
+            (fun (command : Server_seed.markdown_command) ->
+              add command.name
+                (Command_template
+                   {
+                     template = command.template;
+                     agent = command.agent;
+                     model = command_model_of_string command.model;
+                     subagent = command.subagent;
+                     description = command.description;
+                   }))
+            (Server_seed.scan_markdown_commands path))
+    ctx.config_entries;
+  List.iter
+    (fun (name, _description) -> add name Command_plugin)
+    ctx.plugin_commands;
+  !registry
+
+let admit_command_prompt ctx ~session_id ~text ~payload =
+  match Session_store.get ctx.store session_id with
+  | None -> Error ("execution", "Session not found: " ^ session_id)
+  | Some session ->
+      let delivery =
+        Option.value (json_string_field payload "delivery") ~default:"steer"
+      in
+      let message =
+        Message.User
+          {
+            base =
+              {
+                Message.id =
+                  Option.value (json_string_field payload "id")
+                    ~default:(Message.create_id ());
+                metadata = None;
+                time_created = Message.now_ms ();
+              };
+            text;
+            files = None;
+            agents = None;
+            skills = None;
+          }
+      in
+      ignore
+        (Session_deep.commit_revert ctx.deep ctx.store ~session_id);
+      if Json.find "resume" payload = Some (Json.Bool false) then
+        ignore
+          (Session_deep.admit ctx.deep ~session_id
+             ~id:(Message.id message) ~kind:"user"
+             ~payload:(Json.Object [ ("text", Json.String text) ])
+             ~delivery ~admitted_after:(Session.count session))
+      else ignore (Session.add_message session message);
+      Ok ()
+
+let execute_server_command ctx ~directory ~mcp_registry ~session_id ~name
+    ~text ~payload =
+  let registry = server_command_registry ctx ~directory ~mcp_registry in
+  match List.assoc_opt name registry with
+  | None -> Error ("not_found", "Command not found: " ^ name)
+  | Some Command_plugin ->
+      (* Plugin transform commands carry no execute definition in the
+         host registry snapshot; admission is the observable part. *)
+      admit_command_prompt ctx ~session_id ~text ~payload
+  | Some (Command_mcp_prompt prompt) -> (
+      let args = Mcp_wiring.parse_arguments text in
+      let missing =
+        List.filteri
+          (fun index (argument : Mcp.prompt_argument) ->
+            argument.required = Some true
+            && List.nth_opt args index = None)
+          prompt.arguments
+      in
+      if missing <> [] then
+        Error
+          ( "execution",
+            Printf.sprintf "/%s needs %s. Usage: /%s %s" name
+              (String.concat ", "
+                 (List.map
+                    (fun (argument : Mcp.prompt_argument) -> argument.name)
+                    missing))
+              name
+              (String.concat " "
+                 (List.map
+                    (fun (argument : Mcp.prompt_argument) ->
+                      if argument.required = Some true then
+                        "<" ^ argument.name ^ ">"
+                      else "[" ^ argument.name ^ "]")
+                    prompt.arguments)) )
+      else
+        let supplied =
+          List.filter_map
+            (fun (index, (argument : Mcp.prompt_argument)) ->
+              Option.map
+                (fun value -> (argument.name, value))
+                (List.nth_opt args index))
+            (List.mapi (fun index argument -> (index, argument))
+               prompt.arguments)
+        in
+        match
+          Mcp_wiring.prompt mcp_registry ~server:prompt.server
+            ~name:prompt.name ~args:supplied
+        with
+        | Error error ->
+            Error
+              ( "execution",
+                Printf.sprintf "MCP prompt %s:%s failed: %s" prompt.server
+                  prompt.name error )
+        | Ok None ->
+            Error
+              ( "execution",
+                Printf.sprintf "MCP prompt not found: %s:%s" prompt.server
+                  prompt.name )
+        | Ok (Some result) ->
+            let text =
+              result.messages
+              |> List.map (fun (message : Mcp.prompt_message) ->
+                     match Json.find "type" message.content with
+                     | Some (Json.String "text") ->
+                         Option.value
+                           (json_string_field message.content "text")
+                           ~default:""
+                     | Some (Json.String "resource") -> (
+                         match Json.find "resource" message.content with
+                         | Some resource ->
+                             Option.value
+                               (json_string_field resource "text")
+                               ~default:""
+                         | None -> "")
+                     | _ -> "")
+              |> String.concat "\n" |> String.trim
+            in
+            admit_command_prompt ctx ~session_id ~text ~payload)
+  | Some (Command_template { template; agent; model; subagent; description })
+    -> (
+      match Session_store.get ctx.store session_id with
+      | None -> Error ("execution", "Session not found: " ^ session_id)
+      | Some session -> (
+          let run_shell command =
+            try
+              let channel =
+                Unix.open_process_in
+                  (Printf.sprintf "cd %s && %s 2>/dev/null"
+                     (Filename.quote directory) command)
+              in
+              let buffer = Buffer.create 256 in
+              (try
+                 while true do
+                   Buffer.add_channel buffer channel 4096
+                 done
+               with End_of_file -> ());
+              match Unix.close_process_in channel with
+              | Unix.WEXITED 0 -> Ok (String.trim (Buffer.contents buffer))
+              | Unix.WEXITED code ->
+                  Error (Printf.sprintf "exit code %d" code)
+              | _ -> Error "shell terminated abnormally"
+            with error -> Error (Printexc.to_string error)
+          in
+          match
+            Server_seed.evaluate_template ~run_shell template text
+          with
+          | Error message -> Error ("execution", message)
+          | Ok evaluated ->
+              let agent_mode_subagent =
+                match agent with
+                | Some agent_id -> (
+                    match Agent.resolve ctx.agents (Some agent_id) with
+                    | Some info -> info.Agent.mode = Agent.Subagent
+                    | None -> false)
+                | None -> false
+              in
+              if Option.value subagent ~default:agent_mode_subagent then begin
+                let child_agent =
+                  Option.value agent
+                    ~default:
+                      (Option.value session.agent
+                         ~default:Session.default_agent)
+                in
+                let child =
+                  Session_store.create ctx.store ~parentID:session_id
+                    ~agent:child_agent
+                    ?model:
+                      (match model with
+                      | Some _ as model -> model
+                      | None -> session.model)
+                    ?title:description ()
+                in
+                match child with
+                | Error (Session_store.Not_found id) ->
+                    Error ("execution", "Session not found: " ^ id)
+                | Ok child ->
+                    admit_command_prompt ctx ~session_id:child.id
+                      ~text:
+                        ("You are a subagent spawned by another session.\n"
+                        ^ evaluated)
+                      ~payload:
+                        (Json.Object [ ("resume", Json.Bool false) ])
+              end
+              else begin
+                (match agent with
+                | Some agent_id -> session.agent <- Some agent_id
+                | None -> ());
+                (match model with
+                | Some model -> session.model <- Some model
+                | None -> ());
+                admit_command_prompt ctx ~session_id ~text:evaluated
+                  ~payload
+              end))
+
+let generate_for_session ctx ~session_id ~prompt ~payload =
+  match Session_store.get ctx.store session_id with
+  | None -> Error ("Session not found: " ^ session_id)
+  | Some session -> (
+      let model =
+        match command_model_of_json (Json.find "model" payload) with
+        | Some model -> model
+        | None -> (
+            match session.model with
+            | Some model -> model
+            | None -> (
+                match default_model_ref ctx with
+                | Some model -> model
+                | None ->
+                    { Message.id = ""; providerID = ""; variant = None }))
+      in
+      let agent_id =
+        Option.value session.agent ~default:Session.default_agent
+      in
+      let history =
+        Json.find "history" payload <> Some (Json.Bool false)
+      in
+      let system_extra = json_string_field payload "system" in
+      let output_schema = Json.find "output" payload in
+      let prompt_text =
+        match output_schema with
+        | Some schema ->
+            prompt
+            ^ "\n\nRespond with a single JSON object matching this JSON \
+               Schema:\n"
+            ^ Json.to_string schema
+        | None -> prompt
+      in
+      let request : Session_runner.request =
+        {
+          session_id;
+          agent = agent_info ctx agent_id;
+          model;
+          step = 1;
+          attempt = 1;
+          last_step = false;
+          system =
+            (match system_extra with
+            | Some extra -> [ extra ]
+            | None -> []);
+          history =
+            (if history then Session.history session else [])
+            @ [ Message.user prompt_text ];
+        }
+      in
+      let text = Buffer.create 256 in
+      let usage = ref None in
+      match
+        Runner_routing.stream
+          ~on_event:(function
+            | Turn.Text_delta { text = delta; _ } ->
+                Buffer.add_string text delta
+            | Turn.Step_finish { usage = step_usage; _ }
+            | Turn.Finish { usage = step_usage; _ } ->
+                if step_usage <> None then usage := step_usage
+            | _ -> ())
+          (runner_config ~session ctx) request
+      with
+      | Error error -> Error error.Session_runner.error.message
+      | Ok _ ->
+          let text = Buffer.contents text in
+          let tokens = Turn.tokens_of_usage !usage in
+          let number value =
+            Json.Number (Printf.sprintf "%g" value)
+          in
+          let fields =
+            [
+              ("text", Json.String text);
+              ( "tokens",
+                Json.Object
+                  [
+                    ("input", number tokens.input);
+                    ("output", number tokens.output);
+                    ("reasoning", number tokens.reasoning);
+                    ( "cache",
+                      Json.Object
+                        [
+                          ("read", number tokens.cache_read);
+                          ("write", number tokens.cache_write);
+                        ] );
+                  ] );
+              ("cost", Json.Number "0");
+            ]
+          in
+          let fields =
+            match output_schema with
+            | None -> fields
+            | Some _ -> (
+                match Json.parse (String.trim text) with
+                | Ok output -> fields @ [ ("output", output) ]
+                | Error _ -> fields)
+          in
+          Ok (Json.Object fields))
+
+let configure_server_hooks ctx ~directory ~mcp_registry =
+  Server_handlers.command_hook :=
+    Some
+      (fun ~session_id ~name ~text ~payload ->
+        execute_server_command ctx ~directory ~mcp_registry ~session_id
+          ~name ~text ~payload);
+  Server_handlers.generate_hook :=
+    Some
+      (fun ~session_id ~prompt ~payload ->
+        generate_for_session ctx ~session_id ~prompt ~payload);
+  Server_gap.websearch_executor_hook :=
+    Some
+      (fun payload ->
+        match json_string_field payload "query" with
+        | None -> Error "query is required"
+        | Some query -> (
+            let service = websearch_service_of ctx in
+            match
+              Tool_hooks.Websearch.query service
+                ?provider_id:(json_string_field payload "providerID")
+                ~query ()
+            with
+            | Ok response ->
+                Ok
+                  (Json.Object
+                     [
+                       ("providerID", Json.String response.provider_id);
+                       ( "results",
+                         Json.Array
+                           (List.map
+                              (fun (result : Tool_web.Websearch.search_result) ->
+                                Json.Object
+                                  ([ ("url", Json.String result.url) ]
+                                  @ (match result.title with
+                                     | Some title ->
+                                         [ ("title", Json.String title) ]
+                                     | None -> [])
+                                  @ (match result.content with
+                                     | Some content ->
+                                         [ ("content", Json.String content) ]
+                                     | None -> [])
+                                  @ [
+                                      ( "time",
+                                        Json.Object
+                                          (match result.published with
+                                          | Some published ->
+                                              [
+                                                ( "published",
+                                                  Json.Number
+                                                    (Printf.sprintf "%g"
+                                                       published) );
+                                              ]
+                                          | None -> []) );
+                                    ]))
+                              response.results) );
+                     ])
+            | Error error ->
+                Error
+                  (Tool_web.Websearch.request_error_message
+                     { Tool_web.Websearch.query }
+                     error)));
+  Server_gap.seed Server_gap.default_state "websearch"
+    (List.map
+       (fun (provider : Tool_hooks.Websearch.provider) ->
+         Json.Object
+           [
+             ("id", Json.String provider.id);
+             ("name", Json.String provider.name);
+           ])
+       Tool_hooks.Websearch.providers_sorted);
+  Server_gap.rpc_handler_hook :=
+    Some
+      (fun ~rpc_id ~method_ ~input ->
+        match ctx.plugin_wiring with
+        | Some { Plugin_wiring.host = Some host; _ } -> (
+            match
+              Plugin_js.rpc_call host ~rpc_id ~method_name:method_
+                ~input:(Option.value input ~default:Json.Null)
+            with
+            | Ok Json.Null -> Ok None
+            | Ok output -> Ok (Some output)
+            | Error failure ->
+                Error (failure.type_, failure.message, failure.data))
+        | _ ->
+            Error
+              ( "rpc.unavailable",
+                "RPC is unavailable: " ^ rpc_id,
+                None ))
+
 
 let serve_command args =
   form_client_attached := true;
@@ -6769,7 +7302,8 @@ let serve_command args =
                    ~data_dir:paths.data;
                  ignore (goal_of ctx);
                  configure_generate_ops ctx;
-                 seed_server_lists ctx paths directory;
+                 let mcp_registry = seed_server_lists ctx paths directory in
+                 configure_server_hooks ctx ~directory ~mcp_registry;
                  let worktree, _project =
                    worktree_wiring ctx ~directory
                  in
