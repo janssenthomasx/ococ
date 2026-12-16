@@ -60,3 +60,13 @@ let to_string ref =
 let equal a b =
   a.provider_id = b.provider_id && a.model_id = b.model_id
   && a.variant = b.variant
+
+(* Model.parse in packages/core/src/model.ts: split at the first
+   slash; no slash means the whole input is the provider and the
+   model id is empty. Distinct from Ref.parse above. *)
+let parse_model input =
+  match String.index_opt input '/' with
+  | None -> (input, "")
+  | Some index ->
+      ( String.sub input 0 index,
+        String.sub input (index + 1) (String.length input - index - 1) )

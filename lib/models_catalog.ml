@@ -61,6 +61,9 @@ type model_info = {
   cost : cost list;
   status : string;
   enabled : bool;
+  (* experimental.speed (schema/model.ts Speed): base model id, speed
+     name, faster flag. *)
+  speed : (string * string * bool) option;
   limit_context : int;
   limit_input : int option;
   limit_output : int;
@@ -130,7 +133,7 @@ let empty_provider id =
   }
 
 (* Model.Info.default in packages/schema/src/model.ts. *)
-let default_model provider_id id =
+let empty_model provider_id id =
   {
     id;
     model_id = id;
@@ -150,6 +153,7 @@ let default_model provider_id id =
     cost = [];
     status = "active";
     enabled = true;
+    speed = None;
     limit_context = 200_000;
     limit_input = None;
     limit_output = 32_000;
@@ -472,6 +476,21 @@ let decode_source_model ~provider_id value =
                      cost = decode_cost (field "cost" value);
                      status;
                      enabled = true;
+                     speed =
+                       (match
+                          Option.bind (field "experimental" value)
+                            (field "speed")
+                        with
+                        | Some speed -> (
+                            match
+                              ( field_string "base" speed,
+                                field_string "id" speed,
+                                field_bool "faster" speed )
+                            with
+                            | Some base, Some speed_id, Some faster ->
+                                Some (base, speed_id, faster)
+                            | _ -> None)
+                        | None -> None);
                      limit_context =
                        Option.value
                          (Option.bind limit (field_int "context"))
@@ -824,7 +843,7 @@ let overlay_cost value =
   | entry -> Option.to_list (one entry)
 
 let overlay_model provider_id id base (config : Json.t) =
-  let model = Option.value base ~default:(default_model provider_id id) in
+  let model = Option.value base ~default:(empty_model provider_id id) in
   let capabilities =
     match field "capabilities" config with
     | Some caps ->
@@ -1110,10 +1129,84 @@ let prefer_free models =
     picks
     @ List.filter (fun (model : model_info) -> not (List.mem model picks)) models
 
+(* Provider.Settings keys (schema/provider.ts) and the settings a
+   model inherits (schema/model.ts picks compaction/cache/encoding).
+   nativeSettings drops every key OpenCode reads itself;
+   modelSettings drops provider-only keys (core/provider.ts). *)
+let provider_settings_keys =
+  [
+    "timeout";
+    "headerTimeout";
+    "chunkTimeout";
+    "compaction";
+    "cache";
+    "transport";
+    "encoding";
+    "tls";
+  ]
+
+let model_settings_keys = [ "compaction"; "cache"; "encoding" ]
+
+let omit_settings keys = function
+  | Some (Json.Object fields) ->
+      Some
+        (Json.Object
+           (List.filter (fun (name, _) -> not (List.mem name keys)) fields))
+  | other -> other
+
+let native_settings settings = omit_settings provider_settings_keys settings
+
+let model_settings settings =
+  omit_settings
+    (List.filter
+       (fun key -> not (List.mem key model_settings_keys))
+       provider_settings_keys)
+    settings
+
+(* Provider.timeouts (core/provider.ts): invalid values dropped,
+   header default 300s (600s for gemini/deepseek families), chunk
+   default 900s, total timeout has no default. False disables. *)
+let timeout_value settings name =
+  match Option.bind settings (field name) with
+  | Some (Json.Bool false) -> Some None
+  | Some value -> (
+      match Json.as_int value with
+      | Some ms when ms >= 0 -> Some (Some ms)
+      | _ -> None)
+  | None -> None
+
+let provider_timeouts settings family =
+  let long_header =
+    match family with
+    | Some family ->
+        let starts prefix =
+          String.length family >= String.length prefix
+          && String.sub family 0 (String.length prefix) = prefix
+        in
+        starts "gemini" || starts "deepseek"
+    | None -> false
+  in
+  ( Option.value (timeout_value settings "timeout") ~default:None,
+    Option.value (timeout_value settings "headerTimeout")
+      ~default:(Some (if long_header then 600_000 else 300_000)),
+    Option.value (timeout_value settings "chunkTimeout")
+      ~default:(Some 900_000) )
+
+(* A model's speeds are offered only while the base model is enabled
+   in the same provider (core/model.ts). *)
+let speed_offered catalog (model : model_info) =
+  match model.speed with
+  | None -> true
+  | Some (base, _, _) -> (
+      match find_model catalog model.provider_id base with
+      | Some base_model -> base_model.enabled
+      | None -> false)
+
 (* Model.available: enabled chat models, newest release first. *)
 let available_models catalog =
   all_models catalog
-  |> List.filter (fun (model : model_info) -> model.enabled && model.type_ = "chat")
+  |> List.filter (fun (model : model_info) ->
+         model.enabled && model.type_ = "chat" && speed_offered catalog model)
   |> List.sort (fun (left : model_info) (right : model_info) -> compare right.released left.released)
   |> prefer_free
 
@@ -1316,7 +1409,20 @@ let model_to_json (model : model_info) =
      @ opt_field "package" (fun s -> Json.String s) model.package
      @ opt_field "settings" Fun.id model.settings
      @ opt_field "headers" headers_to_json model.headers
-     @ opt_field "body" Fun.id model.body)
+     @ opt_field "body" Fun.id model.body
+     @ opt_field "experimental"
+         (fun (base, speed_id, faster) ->
+           Json.Object
+             [
+               ( "speed",
+                 Json.Object
+                   [
+                     ("base", Json.String base);
+                     ("id", Json.String speed_id);
+                     ("faster", Json.Bool faster);
+                   ] );
+             ])
+         model.speed)
 
 let provider_to_json (provider : provider_info) =
   Json.Object
@@ -1428,6 +1534,18 @@ let model_of_json value =
           status =
             Option.value (field_string "status" value) ~default:"active";
           enabled = Option.value (field_bool "enabled" value) ~default:true;
+          speed =
+            (match Option.bind (field "experimental" value) (field "speed") with
+             | Some speed -> (
+                 match
+                   ( field_string "base" speed,
+                     field_string "id" speed,
+                     field_bool "faster" speed )
+                 with
+                 | Some base, Some speed_id, Some faster ->
+                     Some (base, speed_id, faster)
+                 | _ -> None)
+             | None -> None);
           limit_context =
             Option.value (Option.bind limit (field_int "context")) ~default:0;
           limit_input = Option.bind limit (field_int "input");

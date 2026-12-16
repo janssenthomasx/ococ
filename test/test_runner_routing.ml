@@ -222,6 +222,7 @@ let make_model ~provider_id ~id ?model_id ?package ?settings () =
     enabled = true;
     limit_context = 200_000;
     limit_input = None;
+    speed = None;
     limit_output = 4096;
   }
 
