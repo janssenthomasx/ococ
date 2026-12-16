@@ -67,16 +67,74 @@
   自创的 REPL 斜杠命令界面不作为产品界面，后续由原版
   `mini`/TUI 行为替代，`run` 按原版非交互语义实现。
 
-## 后续小节顺序（对齐版）
+## 当前状态（2026-12-16，批次 1–9 已集成）
 
-1. CLI 命令面与 help/version 与原版一致（本小节）。
-2. 全局路径与配置发现（XDG、OPENCODE_CONFIG_DIR、
-   opencode.json/jsonc、.opencode 目录）。
-3. service/server 协议与 session/message/part 存储模型。
-4. auth/provider/model：`auth list/login`、`models`、
-   model 格式 provider/model#variant、原版凭据与环境变量。
-5. `run` 一轮流式对话：原版输出格式（default/json）、
-   thinking、file、title、continue/session/fork 语义。
-6. 只读工具：原版工具名、schema、permission 语义。
-7. `mini` 最小交互界面，再到 TUI。
-8. 对照测量：启动、RSS、冷编译、产物大小（原版二进制 262M）。
+72 个 lib 模块、64 个测试全部通过。工作方式：8 线并发小节、
+串行集成/测试/提交/推送/汇报，自动开下一批。
+
+- [x] 基础：脚手架、定价、会话循环、CLI 命令面、本规范
+- [x] 批次 1：路径/配置发现、session schema、model/auth、
+  read 工具、TUI shell
+- [x] 批次 2：protocol（210 路由/事件表）、permission 引擎、
+  config JSONC 解析、session store、run 流式事件、glob/grep、
+  mini、TUI theme token
+- [x] 批次 3：notty 验证（采用为渲染/输入后端）、HTTP server、
+  OpenAI/Anthropic 适配器、auth/models、session 命令、
+  TUI 对话框、edit/write/patch、shell 工具
+- [x] 批次 4：config 加载合并、notty 适配层、server handlers、
+  agent 系统、bench 对照、run 接线、SQLite 持久化、工具循环
+- [x] 批次 5：plugin 系统、MCP stdio client、mini service、
+  models catalog、TUI 消息渲染、service 生命周期、
+  provider curl transport、CLI 接线
+- [x] 批次 6：session runner、TUI live、instructions/skills、
+  subagent/question/todowrite、ACP、webfetch/websearch、
+  context compaction、stats/debug/upgrade/uninstall
+- [x] 批次 7：server SSE、auth login/logout/export/import/switch、
+  SQLite 接线与迁移日志检查、TUI sidebar/tabs/composer、
+  free 模型路径、CLI 接线 2、TUI 输入编辑、runner provider
+- [x] 批次 8：CLI 接线 3、Responses/Gemini/Bedrock+Vertex 适配器、
+  MCP remote HTTP/OAuth、JS plugin 宿主、35 个内置主题、
+  release 打包与 install.sh
+- [x] 批次 9：run 静默 stdin 修复、catalog 拉取/cache、
+  多步 runner、协议路由、OAuth refresh、TUI 组件整合、
+  mini live、一致性对照 harness；free 模型 catalog 接入 CLI
+  （public key 注入、free 过滤、默认模型、配套请求头）
+
+一致性对照（`conformance/run.sh`，与原版 v2.5.1 二进制逐字
+比较 stdout+stderr+退出码）：73 例中 46 PASS / 27 FAIL，
+差异清单见 `docs/CONFORMANCE.md`（completions 未实现、
+upgrade/api/machine 等顶层 help、嵌套 help、未知子命令
+`--help` 语义等）。
+
+对照测量见 `docs/BENCH.md`（`bench/compare.sh` 可复现）。
+
+## 已知差距（摘要，细节见各小节 docs）
+
+- 一致性 27 例差异（见上）；machine/pair/api/reload 命令族
+  未完整接线，shell completions 未实现。
+- 官方 free 模型：接线与配套请求已齐；真实推理验证受当前
+  出口 free 限额影响（原版同出口同样被限），待限额恢复后
+  以指定 free 模型实测为准。
+- JS/TS plugin：宿主与 hook/tool 往返已通；Effect 形态插件、
+  context 其余域反向 RPC、npm 安装/热重载未完。
+- MCP remote：transport/OAuth 状态机已备；discovery/注册/
+  token 的真实 HTTP 调用与 cli 接线未完；prompts/resources、
+  elicitation 未做。
+- 数据库：78 个迁移 id 已转录并做日志检查，旧库拒绝而非
+  升级；迁移体未逐个移植。
+- 协议细节：Responses hosted tools、Gemini continuation、
+  Bedrock Mantle、Vertex chat/mistral、媒体内容块 lowering
+  未完；附件/hosted tool 结果回放不完整。
+- TUI/mini：组件已整合；主题预览回滚、鼠标、图片预览、
+  grapheme 精确光标、form 多字段确认页未完。
+- 单线程 server/runner（无 fiber 并发）；fuzzy 为子序列近似；
+  markdown/HTML 转换为子集。
+- 发布：只构建当前机器 target，无交叉编译/签名；未发布到
+  原版 npm/opencode.ai 更新接口。
+
+## 后续顺序
+
+1. 一致性差异清零（help/completions/未知子命令语义）。
+2. free 模型真实推理验证（限额恢复后，指定模型优先，
+   不行换下一个）。
+3. 上述差距逐段补齐，每段以原版源码/二进制核对为准。
