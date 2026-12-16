@@ -770,9 +770,12 @@ let gemini_messages (request : Session_runner.request) =
   let names = tool_names request in
   List.concat_map
     (function
-      | Message.User _ as message ->
-          let text = RP.user_text message in
-          if text = "" then [] else [ Provider_gemini.User text ]
+      | Message.User _ as message -> (
+          match RP.user_parts message with
+          | Some parts -> [ Provider_gemini.User_content parts ]
+          | None ->
+              let text = RP.user_text message in
+              if text = "" then [] else [ Provider_gemini.User text ])
       | Message.Synthetic { text; _ } -> [ Provider_gemini.User text ]
       | Message.System { text; _ } -> [ Provider_gemini.System text ]
       | Message.Assistant { content; _ } ->
@@ -804,13 +807,16 @@ let gemini_messages (request : Session_runner.request) =
           in
           assistant
           @ List.map
-              (fun (id, content, _is_error) ->
-                Provider_gemini.Tool_result
-                  {
-                    id;
-                    name = Option.value (List.assoc_opt id names) ~default:id;
-                    content;
-                  })
+              (fun (id, content, _is_error, parts) ->
+                let name =
+                  Option.value (List.assoc_opt id names) ~default:id
+                in
+                match parts with
+                | Some parts ->
+                    Provider_gemini.Tool_result_content
+                      { id; name; content = parts }
+                | None ->
+                    Provider_gemini.Tool_result { id; name; content })
               results
       | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
           [])
@@ -819,9 +825,12 @@ let gemini_messages (request : Session_runner.request) =
 let bedrock_messages (request : Session_runner.request) =
   List.concat_map
     (function
-      | Message.User _ as message ->
-          let text = RP.user_text message in
-          if text = "" then [] else [ Provider_bedrock.User text ]
+      | Message.User _ as message -> (
+          match RP.user_parts message with
+          | Some parts -> [ Provider_bedrock.User_content parts ]
+          | None ->
+              let text = RP.user_text message in
+              if text = "" then [] else [ Provider_bedrock.User text ])
       | Message.Synthetic { text; _ } -> [ Provider_bedrock.User text ]
       | Message.System _ -> []
       | Message.Assistant { content; _ } ->
@@ -838,9 +847,14 @@ let bedrock_messages (request : Session_runner.request) =
           in
           assistant
           @ List.map
-              (fun (id, content, is_error) ->
-                Provider_bedrock.Tool_result
-                  { id; content; json = None; is_error })
+              (fun (id, content, is_error, parts) ->
+                match parts with
+                | Some parts ->
+                    Provider_bedrock.Tool_result_content
+                      { id; content = parts; is_error }
+                | None ->
+                    Provider_bedrock.Tool_result
+                      { id; content; json = None; is_error })
               results
       | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
           [])
@@ -1097,13 +1111,27 @@ let datetime_now () =
 
 let prepare_extended config (request : Session_runner.request) resolved =
   let request = RP.optimize_system config request resolved.model in
-  (* model-request.ts prepare: boundMedia with learned caps. *)
+  (* model-request.ts prepare: unsupportedParts, then boundMedia
+     with learned caps. *)
+  let history =
+    Media_lowering.unsupported_history
+      ~capabilities_input:resolved.model.capabilities.input
+      ~provider:(Some resolved.model.provider_id)
+      ~api:
+        (Some
+           (match resolved.route with
+            | Openai_responses | Vertex_responses -> "responses"
+            | Gemini | Vertex_gemini -> "generate-content"
+            | Bedrock_converse -> "converse"
+            | Vertex_messages -> "messages"))
+      request.history
+  in
   let history, _sent =
     Media_limit_wire.bound_history ~session_id:request.session_id
       ~route:
         (Media_limit_wire.route ~provider_id:resolved.model.provider_id
            ~model_id:resolved.model.model_id ~base_url:resolved.base_url)
-      request.history
+      history
   in
   let request = { request with history } in
   let body = Provider_openai.json_to_string (body_of config request resolved) in
@@ -1140,7 +1168,7 @@ let prepare_extended config (request : Session_runner.request) resolved =
   in
   (resolved, transport_request)
 
-let prepare config (request : Session_runner.request) =
+let prepare_inner config (request : Session_runner.request) =
   let extended =
     match select_model config request with
     | Ok (snapshot, model, _) -> (
@@ -1321,6 +1349,14 @@ let stream_vertex_messages transport_request ~on_event =
     | Error e -> Error (RP.error_of_transport e)
     | Ok _ -> Ok ()
   with Provider_failure e -> Error (error_of_provider e)
+
+(* Adapter media lowering raises Failure with the original
+   invalidRequest wording. *)
+let prepare config request =
+  try prepare_inner config request
+  with Failure message ->
+    Error
+      (RP.make_provider_error ~type_:"provider.invalid-request" ~message ())
 
 let stream ?on_event config request =
   (* runner/{llm,step}.ts recoverMedia, as in Runner_provider. *)

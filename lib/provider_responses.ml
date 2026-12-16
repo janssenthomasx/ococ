@@ -138,6 +138,68 @@ let lower_system system =
         ];
     ]
 
+
+(* lowerMedia (open-responses.ts). *)
+let lower_media_part (asset : Ai_core.Media.asset) filename =
+  let media_type = Mime.essence asset.media_type in
+  let starts prefix =
+    String.length media_type >= String.length prefix
+    && String.sub media_type 0 (String.length prefix) = prefix
+  in
+  let url_or_data () =
+    match asset.source with
+    | Ai_core.Media.Url { url; _ } -> url
+    | _ -> (
+        match Ai_core.Media.inline asset with
+        | Some (_, _, data_url) -> data_url
+        | None ->
+            failwith
+              "OpenAI Responses requires inline media (bytes or base64);                ref sources must be materialized first")
+  in
+  if starts "image/" then
+    obj
+      [
+        ("type", str "input_image");
+        ("image_url", str (url_or_data ()));
+        ("detail", str "auto");
+      ]
+  else if starts "video/" then
+    obj [ ("type", str "input_video"); ("video_url", str (url_or_data ())) ]
+  else
+    match asset.source with
+    | Ai_core.Media.Url { url; _ } ->
+        obj
+          [
+            ("type", str "input_file");
+            ("file_url", str url);
+            ("detail", str "auto");
+          ]
+    | _ -> (
+        match Ai_core.Media.inline asset with
+        | Some (_, _, data_url) ->
+            obj
+              [
+                ("type", str "input_file");
+                ( "filename",
+                  str
+                    (Option.value filename
+                       ~default:
+                         (if media_type = "application/pdf" then
+                            "document.pdf"
+                          else "file")) );
+                ("detail", str "auto");
+                ("file_data", str data_url);
+              ]
+        | None ->
+            failwith
+              "OpenAI Responses requires inline media (bytes or base64);                ref sources must be materialized first")
+
+let lower_content_part = function
+  | Ai_core.Content_part.Text text ->
+      obj [ ("type", str "input_text"); ("text", str text) ]
+  | Ai_core.Content_part.Media { asset; filename } ->
+      lower_media_part asset filename
+
 let lower_message = function
   | Provider_openai.System text ->
       [
@@ -215,6 +277,18 @@ let lower_message = function
           tool_calls
       in
       reasoning_items @ text_items @ call_items
+  | Provider_openai.User_content parts ->
+      if parts = [] then []
+      else
+        [
+          obj
+            [
+              ("type", str "message");
+              ("role", str "user");
+              ( "content",
+                Message.Array (List.map lower_content_part parts) );
+            ];
+        ]
   | Provider_openai.Tool_result { id; content } ->
       [
         obj
@@ -222,6 +296,16 @@ let lower_message = function
             ("type", str "function_call_output");
             ("call_id", str id);
             ("output", str content);
+          ];
+      ]
+  | Provider_openai.Tool_result_content { id; content } ->
+      [
+        obj
+          [
+            ("type", str "function_call_output");
+            ("call_id", str id);
+            ( "output",
+              Message.Array (List.map lower_content_part content) );
           ];
       ]
 

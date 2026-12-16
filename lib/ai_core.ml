@@ -1811,6 +1811,14 @@ module Media = struct
     | Url _ | Ref _ -> None
 end
 
+(* Canonical message content parts routed by this replica
+   (schema/messages.ts TextPart / MediaPart). *)
+module Content_part = struct
+  type t =
+    | Text of string
+    | Media of { asset : Media.asset; filename : string option }
+end
+
 (* --- Cache policy (cache-policy.ts) ---
    Pure placement over a provider-neutral request shape: tools
    (with namespaces), system parts, messages of typed parts.

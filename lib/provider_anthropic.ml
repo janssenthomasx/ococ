@@ -18,8 +18,11 @@ let headers =
 
 type tool = Provider_openai.tool
 
+type part = Ai_core.Content_part.t
+
 type message =
   | User of string
+  | User_content of part list
   | Assistant of {
       text : string;
       thinking : string option;
@@ -27,6 +30,11 @@ type message =
       tool_calls : Provider_openai.tool_call list;
     }
   | Tool_result of { id : string; content : string; is_error : bool }
+  | Tool_result_content of {
+      id : string;
+      content : part list;
+      is_error : bool;
+    }
 
 type tool_choice = Auto | Any | None_choice | Tool of string
 
@@ -90,6 +98,73 @@ let int_field = Provider_openai.int_field
 
 let text_block text = obj [ ("type", str "text"); ("text", str text) ]
 
+
+(* lowerMedia (anthropic-messages.ts). *)
+let lower_media_part (asset : Ai_core.Media.asset) filename =
+  let media_type = Mime.essence asset.media_type in
+  let starts prefix =
+    String.length media_type >= String.length prefix
+    && String.sub media_type 0 (String.length prefix) = prefix
+  in
+  let source () =
+    match asset.source with
+    | Ai_core.Media.Url { url; _ } ->
+        obj [ ("type", str "url"); ("url", str url) ]
+    | Ai_core.Media.Ref { id; _ } ->
+        obj [ ("type", str "file"); ("file_id", str id) ]
+    | _ -> (
+        match Ai_core.Media.inline asset with
+        | Some (inline_type, data, _) ->
+            obj
+              [
+                ("type", str "base64");
+                ("media_type", str inline_type);
+                ("data", str data);
+              ]
+        | None ->
+            failwith
+              "Anthropic Messages requires inline media (bytes or base64);                ref sources must be materialized first")
+  in
+  if starts "video/" then
+    obj [ ("type", str "video"); ("source", source ()) ]
+  else if starts "image/" then
+    obj [ ("type", str "image"); ("source", source ()) ]
+  else if media_type = "application/pdf" || media_type = "text/plain" then
+    let document_source =
+      if media_type = "text/plain" then
+        match Ai_core.Media.inline asset with
+        | Some (_, data, _) ->
+            obj
+              [
+                ("type", str "text");
+                ("media_type", str "text/plain");
+                ("data", str (Mime.base64_decode data));
+              ]
+        | None ->
+            failwith
+              "Anthropic Messages requires inline media (bytes or base64);                url sources must be materialized first"
+      else source ()
+    in
+    obj
+      ([ ("type", str "document"); ("source", document_source) ]
+      @
+      match filename with
+      | Some filename -> [ ("title", str filename) ]
+      | None -> [])
+  else
+    failwith ("Anthropic Messages does not support media type " ^ media_type)
+
+let lower_content_block = function
+  | Ai_core.Content_part.Text text -> text_block text
+  | Ai_core.Content_part.Media { asset; filename } ->
+      lower_media_part asset filename
+
+let with_marker marker block =
+  match (marker, block) with
+  | Some marker, Message.Object fields ->
+      Message.Object (fields @ [ ("cache_control", marker) ])
+  | _ -> block
+
 let lower_message = function
   | User text ->
       obj
@@ -128,12 +203,36 @@ let lower_message = function
           ("role", str "assistant");
           ("content", Message.Array (List.rev !blocks));
         ]
+  | User_content parts ->
+      obj
+        [
+          ("role", str "user");
+          ("content", Message.Array (List.map lower_content_block parts));
+        ]
   | Tool_result { id; content; is_error } ->
       let block =
         [
           ("type", str "tool_result");
           ("tool_use_id", str id);
           ("content", str content);
+        ]
+      in
+      let block =
+        if is_error then block @ [ ("is_error", Message.Bool true) ]
+        else block
+      in
+      obj
+        [
+          ("role", str "user");
+          ("content", Message.Array [ obj block ]);
+        ]
+  | Tool_result_content { id; content; is_error } ->
+      let block =
+        [
+          ("type", str "tool_result");
+          ("tool_use_id", str id);
+          ( "content",
+            Message.Array (List.map lower_content_block content) );
         ]
       in
       let block =
@@ -162,6 +261,17 @@ let lower_message_cached marker_of = function
         | None -> block
       in
       obj [ ("role", str "user"); ("content", Message.Array [ block ]) ]
+  | User_content parts ->
+      obj
+        [
+          ("role", str "user");
+          ( "content",
+            Message.Array
+              (List.mapi
+                 (fun index part ->
+                   with_marker (marker_of index) (lower_content_block part))
+                 parts) );
+        ]
   | Assistant { text; thinking; signature; tool_calls } ->
       let blocks = ref [] in
       let part = ref 0 in
@@ -235,6 +345,29 @@ let lower_message_cached marker_of = function
           ("role", str "user");
           ("content", Message.Array [ obj block ]);
         ]
+  | Tool_result_content { id; content; is_error } ->
+      let block =
+        [
+          ("type", str "tool_result");
+          ("tool_use_id", str id);
+          ( "content",
+            Message.Array (List.map lower_content_block content) );
+        ]
+      in
+      let block =
+        if is_error then block @ [ ("is_error", Message.Bool true) ]
+        else block
+      in
+      let block =
+        match marker_of 0 with
+        | Some marker -> block @ [ ("cache_control", marker) ]
+        | None -> block
+      in
+      obj
+        [
+          ("role", str "user");
+          ("content", Message.Array [ obj block ]);
+        ]
 
 let fit_thinking_budget budget max_tokens =
   (* fitThinking: explicit budget below max_tokens, at or above the
@@ -256,6 +389,17 @@ let abstract_part kind : Cache.part = { kind; cache = None }
 let abstract_message = function
   | User _ ->
       { Cache.role = "user"; content = [ abstract_part "text" ]; marker = false }
+  | User_content parts ->
+      {
+        Cache.role = "user";
+        content =
+          List.map
+            (function
+              | Ai_core.Content_part.Text _ -> abstract_part "text"
+              | Ai_core.Content_part.Media _ -> abstract_part "media")
+            parts;
+        marker = false;
+      }
   | Assistant { text; thinking; tool_calls; _ } ->
       {
         Cache.role = "assistant";
@@ -267,7 +411,7 @@ let abstract_message = function
           @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
         marker = false;
       }
-  | Tool_result _ ->
+  | Tool_result _ | Tool_result_content _ ->
       {
         Cache.role = "tool";
         content = [ abstract_part "tool-result" ];

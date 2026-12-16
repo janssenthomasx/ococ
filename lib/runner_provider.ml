@@ -1066,6 +1066,16 @@ let tool_input_of_state = function
   | Message.Error { input; _ } ->
       Message.Object input
 
+(* Tool result: text form plus canonical parts when the content
+   carries media files (toolFileMedia lowering). *)
+let tool_parts_of_content content =
+  if
+    List.exists
+      (function Message.ToolFile _ -> true | _ -> false)
+      content
+  then Some (Media_lowering.tool_content_parts content)
+  else None
+
 let tool_result_of_content = function
   | Message.Tool
       {
@@ -1073,7 +1083,7 @@ let tool_result_of_content = function
         state = Message.Completed { content; _ };
         _;
       } ->
-      Some (id, text_of_tool_content content, false)
+      Some (id, text_of_tool_content content, false, tool_parts_of_content content)
   | Message.Tool
       {
         id;
@@ -1085,7 +1095,12 @@ let tool_result_of_content = function
         | Some content when content <> [] -> text_of_tool_content content
         | _ -> error.message
       in
-      Some (id, text, true)
+      let parts =
+        match content with
+        | Some content -> tool_parts_of_content content
+        | None -> None
+      in
+      Some (id, text, true, parts)
   | _ -> None
 
 let assistant_parts content =
@@ -1145,6 +1160,24 @@ let user_text (message : Message.t) =
       String.concat "\n\n" (skill_text @ if text = "" then [] else [ text ])
   | _ -> ""
 
+(* userContent parts: prompt text (with skills) then attachment
+   content; [None] when there is nothing beyond plain text. *)
+let user_parts (message : Message.t) =
+  match message with
+  | Message.User { files; _ } ->
+      let attachments =
+        Media_lowering.user_attachment_content
+          (Media_lowering.attachments_of_files files)
+      in
+      if attachments = [] then None
+      else
+        let text = user_text message in
+        Some
+          ((if text = "" then []
+            else [ Ai_core.Content_part.Text text ])
+           @ attachments)
+  | _ -> None
+
 let openai_messages (request : Session_runner.request) =
   let system =
     List.filter (fun text -> text <> "") request.system
@@ -1153,9 +1186,12 @@ let openai_messages (request : Session_runner.request) =
   let history =
     List.concat_map
       (function
-        | Message.User _ as message ->
-            let text = user_text message in
-            if text = "" then [] else [ Provider_openai.User text ]
+        | Message.User _ as message -> (
+            match user_parts message with
+            | Some parts -> [ Provider_openai.User_content parts ]
+            | None ->
+                let text = user_text message in
+                if text = "" then [] else [ Provider_openai.User text ])
         | Message.Synthetic { text; _ } -> [ Provider_openai.User text ]
         | Message.System { text; _ } -> [ Provider_openai.System text ]
         | Message.Assistant { content; _ } ->
@@ -1172,8 +1208,12 @@ let openai_messages (request : Session_runner.request) =
             in
             assistant
             @ List.map
-                (fun (id, content, _is_error) ->
-                  Provider_openai.Tool_result { id; content })
+                (fun (id, content, _is_error, parts) ->
+                  match parts with
+                  | Some parts ->
+                      Provider_openai.Tool_result_content
+                        { id; content = parts }
+                  | None -> Provider_openai.Tool_result { id; content })
                 results
         | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
             [])
@@ -1184,9 +1224,12 @@ let openai_messages (request : Session_runner.request) =
 let anthropic_messages (request : Session_runner.request) =
   List.concat_map
     (function
-      | Message.User _ as message ->
-          let text = user_text message in
-          if text = "" then [] else [ Provider_anthropic.User text ]
+      | Message.User _ as message -> (
+          match user_parts message with
+          | Some parts -> [ Provider_anthropic.User_content parts ]
+          | None ->
+              let text = user_text message in
+              if text = "" then [] else [ Provider_anthropic.User text ])
       | Message.Synthetic { text; _ } -> [ Provider_anthropic.User text ]
       | Message.System _ -> []
       | Message.Assistant { content; _ } ->
@@ -1203,8 +1246,13 @@ let anthropic_messages (request : Session_runner.request) =
           in
           assistant
           @ List.map
-              (fun (id, content, is_error) ->
-                Provider_anthropic.Tool_result { id; content; is_error })
+              (fun (id, content, is_error, parts) ->
+                match parts with
+                | Some parts ->
+                    Provider_anthropic.Tool_result_content
+                      { id; content = parts; is_error }
+                | None ->
+                    Provider_anthropic.Tool_result { id; content; is_error })
               results
       | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ ->
           [])
@@ -1387,12 +1435,24 @@ let optimize_system config (request : Session_runner.request)
             :: rest;
         }
 
-let prepare config (request : Session_runner.request) =
+let prepare_inner config (request : Session_runner.request) =
   match resolve config request with
   | Error _ as error -> error
   | Ok resolved ->
       let request = optimize_system config request resolved.model in
-      (* model-request.ts prepare: boundMedia with learned caps. *)
+      (* model-request.ts prepare: unsupportedParts, then
+         boundMedia with learned caps. *)
+      let history =
+        Media_lowering.unsupported_history
+          ~capabilities_input:resolved.model.capabilities.input
+          ~provider:(Some resolved.model.provider_id)
+          ~api:
+            (Some
+               (match resolved.route with
+                | Openai_chat -> "chat-completions"
+                | Anthropic_messages -> "messages"))
+          request.history
+      in
       let history, _sent =
         Media_limit_wire.bound_history ~session_id:request.session_id
           ~route:
@@ -1400,7 +1460,7 @@ let prepare config (request : Session_runner.request) =
                ~provider_id:resolved.model.provider_id
                ~model_id:resolved.model.model_id
                ~base_url:resolved.base_url)
-          request.history
+          history
       in
       let request = { request with history } in
       let settings = resolved.settings in
@@ -1579,6 +1639,14 @@ let prepare config (request : Session_runner.request) =
           ~curl_path:config.curl_path ()
       in
       Ok (resolved, transport_request)
+
+(* Adapter media lowering raises Failure with the original
+   invalidRequest wording. *)
+let prepare config request =
+  try prepare_inner config request
+  with Failure message ->
+    Error
+      (make_provider_error ~type_:"provider.invalid-request" ~message ())
 
 let stream ?on_event config request =
   (* runner/{llm,step}.ts recoverMedia: a MediaLimit /

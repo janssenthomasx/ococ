@@ -82,10 +82,13 @@ type tool_call = {
   signature : string option;
 }
 
+type part = Ai_core.Content_part.t
+
 type message =
   | System of string
       (* chronological system update, wrapped as user text *)
   | User of string
+  | User_content of part list
   | Assistant of {
       text : string;
       text_signature : string option;
@@ -94,6 +97,7 @@ type message =
       tool_calls : tool_call list;
     }
   | Tool_result of { id : string; name : string; content : string }
+  | Tool_result_content of { id : string; name : string; content : part list }
 
 type tool_choice = Auto | None_choice | Required | Function of string
 
@@ -218,6 +222,58 @@ let lower_tool_config = function
               ] );
         ]
 
+
+(* GeminiGenerateContent.mediaPart: video http(s) urls and google
+   refs lower as fileData, everything else must be inline. *)
+let media_part (asset : Ai_core.Media.asset) =
+  let media_type = asset.media_type in
+  let starts prefix =
+    String.length media_type >= String.length prefix
+    && String.sub media_type 0 (String.length prefix) = prefix
+  in
+  let file_uri =
+    match asset.source with
+    | Ai_core.Media.Url { url; _ }
+      when starts "video/"
+           && (starts_with "http://" (lower url)
+               || starts_with "https://" (lower url)
+               || starts_with "gs://" (lower url)) ->
+        Some url
+    | Ai_core.Media.Ref { provider; id; _ } when provider = "google" ->
+        Some id
+    | _ -> None
+  in
+  match file_uri with
+  | Some file_uri ->
+      obj
+        [
+          ( "fileData",
+            obj [ ("mimeType", str media_type); ("fileUri", str file_uri) ] );
+        ]
+  | None -> (
+      match Ai_core.Media.inline asset with
+      | Some (inline_type, data, _) ->
+          obj
+            [
+              ( "inlineData",
+                obj [ ("mimeType", str inline_type); ("data", str data) ] );
+            ]
+      | None ->
+          let source =
+            match asset.source with
+            | Ai_core.Media.Url _ -> "url"
+            | Ai_core.Media.Ref _ -> "ref"
+            | _ -> "url"
+          in
+          failwith
+            (Printf.sprintf
+               "Gemini requires inline media (bytes or base64); %s sources                 must be materialized first"
+               source))
+
+let lower_content_part = function
+  | Ai_core.Content_part.Text text -> text_part text
+  | Ai_core.Content_part.Media { asset; _ } -> media_part asset
+
 (* Contents lowering. A content is (role, parts); consecutive tool
    results join the open function-response user turn, and a system
    update merges into the previous user turn unless that turn carries
@@ -229,6 +285,16 @@ let lower_contents request =
   let has_function_response parts =
     List.exists (fun part -> field "functionResponse" part <> None) parts
   in
+  let legacy_tool_media = routes_legacy_tool_media request.model in
+  let pending_media = ref [] in
+  let flush_media () =
+    if !pending_media <> [] then begin
+      push "user"
+        (text_part "Attached media from tool result:"
+         :: List.rev !pending_media);
+      pending_media := []
+    end
+  in
   let merge_or_push parts =
     match !contents with
     | ("user", previous) :: rest when has_function_response previous ->
@@ -237,15 +303,20 @@ let lower_contents request =
   in
   List.iter
     (function
-      | System text -> (
+      | (System _ | User _ | User_content _ | Assistant _) as message ->
+          flush_media ();
+          (match message with
+           | System text -> (
           let part = text_part (wrap_system_update text) in
           match !contents with
           | ("user", previous) :: rest
             when not (has_function_response previous) ->
               contents := ("user", previous @ [ part ]) :: rest
           | _ -> push "user" [ part ])
-      | User text -> push "user" [ text_part text ]
-      | Assistant { text; text_signature; reasoning; reasoning_signature; tool_calls } ->
+           | User text -> push "user" [ text_part text ]
+           | User_content parts ->
+               push "user" (List.map lower_content_part parts)
+           | Assistant { text; text_signature; reasoning; reasoning_signature; tool_calls } ->
           let parts = ref [] in
           (match reasoning with
            | Some reasoning_text ->
@@ -284,7 +355,8 @@ let lower_contents request =
                      [ ("functionCall", function_call) ])
                 :: !parts)
             tool_calls;
-          push "model" (List.rev !parts)
+               push "model" (List.rev !parts)
+           | Tool_result _ | Tool_result_content _ -> assert false)
       | Tool_result { id; name; content } ->
           let function_response =
             obj
@@ -295,8 +367,42 @@ let lower_contents request =
                     obj [ ("name", str name); ("content", str content) ] );
                 ])
           in
+          merge_or_push [ obj [ ("functionResponse", function_response) ] ]
+      | Tool_result_content { id; name; content } ->
+          let texts =
+            List.filter_map
+              (function Ai_core.Content_part.Text text -> Some text | _ -> None)
+              content
+          in
+          let media = ref [] in
+          List.iter
+            (function
+              | Ai_core.Content_part.Text _ -> ()
+              | Ai_core.Content_part.Media { asset; _ } ->
+                  let value = media_part asset in
+                  if legacy_tool_media || field "fileData" value <> None then
+                    pending_media := value :: !pending_media
+                  else media := value :: !media)
+            content;
+          let function_response =
+            obj
+              ((if omit_ids then [] else [ ("id", str id) ])
+              @ [
+                  ("name", str name);
+                  ( "response",
+                    obj
+                      [
+                        ("name", str name);
+                        ("content", str (String.concat "\n" texts));
+                      ] );
+                ]
+              @
+              if !media = [] then []
+              else [ ("parts", Message.Array (List.rev !media)) ])
+          in
           merge_or_push [ obj [ ("functionResponse", function_response) ] ])
     request.messages;
+  flush_media ();
   List.rev !contents
   |> List.map (fun (role, parts) ->
          obj [ ("role", str role); ("parts", Message.Array parts) ])

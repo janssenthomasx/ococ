@@ -16,15 +16,19 @@ type tool = {
 
 type tool_call = { id : string; name : string; input : Message.json }
 
+type part = Ai_core.Content_part.t
+
 type message =
   | System of string
   | User of string
+  | User_content of part list
   | Assistant of {
       text : string;
       reasoning : string option;
       tool_calls : tool_call list;
     }
   | Tool_result of { id : string; content : string }
+  | Tool_result_content of { id : string; content : part list }
 
 type tool_choice = Auto | None_choice | Required | Function of string
 
@@ -139,6 +143,133 @@ let int_field name json =
 
 (* --- request body (fromRequest) --- *)
 
+
+(* lowerMedia (openai-chat.ts). Invalid media raises Failure with
+   the original invalidRequest wording; the runner maps it to
+   provider.invalid-request. *)
+let audio_format media_type =
+  let subtype =
+    match String.split_on_char '/' media_type with
+    | [ _; format ] -> format
+    | _ -> media_type
+  in
+  let subtype =
+    if String.length subtype >= 2 && String.sub subtype 0 2 = "x-" then
+      String.sub subtype 2 (String.length subtype - 2)
+    else subtype
+  in
+  match subtype with
+  | "mpeg" -> "mp3"
+  | "wave" | "vnd.wave" -> "wav"
+  | other -> other
+
+let lower_media_part (asset : Ai_core.Media.asset) filename =
+  let media_type = Mime.essence asset.media_type in
+  let starts prefix =
+    String.length media_type >= String.length prefix
+    && String.sub media_type 0 (String.length prefix) = prefix
+  in
+  if starts "audio/" then
+    match Ai_core.Media.inline asset with
+    | Some (_, data, _) ->
+        obj
+          [
+            ("type", str "input_audio");
+            ( "input_audio",
+              obj
+                [
+                  ("data", str data);
+                  ("format", str (audio_format media_type));
+                ] );
+          ]
+    | None ->
+        failwith
+          "OpenAI Chat requires inline media (bytes or base64); url sources            must be materialized first"
+  else if media_type = "application/pdf" then
+    match Ai_core.Media.inline asset with
+    | Some (_, _, data_url) ->
+        obj
+          [
+            ("type", str "file");
+            ( "file",
+              obj
+                [
+                  ( "filename",
+                    str (Option.value filename ~default:"document.pdf") );
+                  ("file_data", str data_url);
+                ] );
+          ]
+    | None ->
+        failwith
+          "OpenAI Chat requires inline media (bytes or base64); url sources            must be materialized first"
+  else if starts "video/" then
+    let url =
+      match asset.source with
+      | Ai_core.Media.Url { url; _ } -> url
+      | _ -> (
+          match Ai_core.Media.inline asset with
+          | Some (_, _, data_url) -> data_url
+          | None ->
+              failwith
+                "OpenAI Chat requires inline media (bytes or base64); ref                  sources must be materialized first")
+    in
+    obj
+      [
+        ("type", str "video_url");
+        ("video_url", obj [ ("url", str url) ]);
+      ]
+  else if starts "image/" then
+    let url =
+      match asset.source with
+      | Ai_core.Media.Url { url; _ } -> url
+      | _ -> (
+          match Ai_core.Media.inline asset with
+          | Some (_, _, data_url) -> data_url
+          | None ->
+              failwith
+                "OpenAI Chat requires inline media (bytes or base64); ref                  sources must be materialized first")
+    in
+    obj
+      [
+        ("type", str "image_url");
+        ("image_url", obj [ ("url", str url) ]);
+      ]
+  else
+    failwith ("OpenAI Chat does not support media type " ^ media_type)
+
+(* lowerUser: all-text content collapses to one string unless a
+   cache marker forces text parts. *)
+let lower_user_content marker parts =
+  let text_only =
+    List.for_all (function Ai_core.Content_part.Text _ -> true | _ -> false) parts
+  in
+  if text_only && marker = None then
+    str
+      (String.concat ""
+         (List.map
+            (function Ai_core.Content_part.Text text -> text | _ -> "")
+            parts))
+  else
+    let marked = ref false in
+    Message.Array
+      (List.map
+         (function
+           | Ai_core.Content_part.Text text ->
+               let fields =
+                 [ ("type", str "text"); ("text", str text) ]
+               in
+               let fields =
+                 match marker with
+                 | Some cache_control when not !marked ->
+                     marked := true;
+                     fields @ [ ("cache_control", cache_control) ]
+                 | _ -> fields
+               in
+               obj fields
+           | Ai_core.Content_part.Media { asset; filename } ->
+               lower_media_part asset filename)
+         parts)
+
 let lower_message = function
   | System text -> obj [ ("role", str "system"); ("content", str text) ]
   | User text -> obj [ ("role", str "user"); ("content", str text) ]
@@ -179,12 +310,30 @@ let lower_message = function
             ]
       in
       obj fields
+  | User_content parts ->
+      obj [ ("role", str "user"); ("content", lower_user_content None parts) ]
   | Tool_result { id; content } ->
       obj
         [
           ("role", str "tool");
           ("tool_call_id", str id);
           ("content", str content);
+        ]
+  | Tool_result_content { id; content } ->
+      (* lowerToolMessages: text joined with newlines in the tool
+         message; media hoists into a following user message
+         (lower_messages_cached), so the singular lowering is the
+         tool message alone. *)
+      let texts =
+        List.filter_map
+          (function Ai_core.Content_part.Text text -> Some text | _ -> None)
+          content
+      in
+      obj
+        [
+          ("role", str "tool");
+          ("tool_call_id", str id);
+          ("content", str (String.concat "\n" texts));
         ]
 
 (* Chat cache breakpoints belong on text content parts: a marked
@@ -240,6 +389,9 @@ let lower_message_cached marker = function
             ]
       in
       obj fields
+  | User_content parts ->
+      obj
+        [ ("role", str "user"); ("content", lower_user_content marker parts) ]
   | Tool_result { id; content } ->
       obj
         [
@@ -247,11 +399,49 @@ let lower_message_cached marker = function
           ("tool_call_id", str id);
           ("content", text_content content marker);
         ]
+  | Tool_result_content _ as message ->
+      (* The cache marker belongs to the tool-result part; with
+         hoisted media it stays on the tool message text. *)
+      let base = lower_message message in
+      (match (marker, base) with
+       | Some _, Message.Object fields ->
+           obj
+             (List.map
+                (fun (key, value) ->
+                  if key = "content" then
+                    match value with
+                    | Message.String content ->
+                        (key, text_content content marker)
+                    | other -> (key, other)
+                  else (key, value))
+                fields)
+       | _ -> base)
+
+(* lowerMessages: a tool result with media emits the tool message
+   then a user message carrying the media parts. *)
+let lower_messages_cached marker = function
+  | Tool_result_content { content; _ } as message ->
+      let media =
+        List.filter
+          (function Ai_core.Content_part.Media _ -> true | _ -> false)
+          content
+      in
+      lower_message_cached marker message
+      :: (if media = [] then []
+          else
+            [
+              obj
+                [
+                  ("role", str "user");
+                  ("content", lower_user_content None media);
+                ];
+            ])
+  | message -> [ lower_message_cached marker message ]
 
 let has_tool_history messages =
   List.exists
     (function
-      | Tool_result _ -> true
+      | Tool_result _ | Tool_result_content _ -> true
       | Assistant { tool_calls; _ } -> tool_calls <> []
       | _ -> false)
     messages
@@ -332,6 +522,17 @@ let abstract_part kind : Cache.part = { kind; cache = None }
 let abstract_message = function
   | System _ -> { Cache.role = "system"; content = [ abstract_part "text" ]; marker = false }
   | User _ -> { Cache.role = "user"; content = [ abstract_part "text" ]; marker = false }
+  | User_content parts ->
+      {
+        Cache.role = "user";
+        content =
+          List.map
+            (function
+              | Ai_core.Content_part.Text _ -> abstract_part "text"
+              | Ai_core.Content_part.Media _ -> abstract_part "media")
+            parts;
+        marker = false;
+      }
   | Assistant { text; reasoning; tool_calls } ->
       {
         Cache.role = "assistant";
@@ -343,7 +544,7 @@ let abstract_message = function
           @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
         marker = false;
       }
-  | Tool_result _ ->
+  | Tool_result _ | Tool_result_content _ ->
       { Cache.role = "tool"; content = [ abstract_part "tool-result" ]; marker = false }
 
 (* applyCachePolicy over the simplified request; returned manual
@@ -414,7 +615,16 @@ let cache_markers request =
                 | Assistant { text; reasoning; _ } ->
                     if text = "" then None
                     else Some (if reasoning = None then 0 else 1)
-                | System _ | User _ | Tool_result _ -> Some 0
+                | System _ | User _ | Tool_result _
+                | Tool_result_content _ ->
+                    Some 0
+                | User_content parts ->
+                    let rec first_text index = function
+                      | [] -> None
+                      | Ai_core.Content_part.Text _ :: _ -> Some index
+                      | _ :: rest -> first_text (index + 1) rest
+                    in
+                    first_text 0 parts
               in
               Option.bind part_index (fun part ->
                   List.assoc_opt (index, part) placed.message_hints)
@@ -438,12 +648,13 @@ let body request =
       ("model", str request.model);
       ( "messages",
         Message.Array
-          (List.mapi
-             (fun index message ->
-               lower_message_cached
-                 (Option.join (List.assoc_opt index message_markers))
-                 message)
-             request.messages) );
+          (List.concat
+             (List.mapi
+                (fun index message ->
+                  lower_messages_cached
+                    (Option.join (List.assoc_opt index message_markers))
+                    message)
+                request.messages)) );
     ]
   in
   let fields =

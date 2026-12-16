@@ -387,9 +387,12 @@ let sigv4_headers ?(service = "bedrock") ?(name = "Bedrock Converse") ~url
 
 type tool = Provider_openai.tool
 
+type part = Ai_core.Content_part.t
+
 type message =
   | System of string
   | User of string
+  | User_content of part list
   | Assistant of {
       text : string;
       reasoning : string option;
@@ -401,6 +404,11 @@ type message =
       id : string;
       content : string;
       json : Message.json option;
+      is_error : bool;
+    }
+  | Tool_result_content of {
+      id : string;
+      content : part list;
       is_error : bool;
     }
 
@@ -483,7 +491,286 @@ let truncate_name name =
 
 let text_block text = obj [ ("text", str text) ]
 
-let lower_message = function
+
+(* BedrockMedia.lower (protocols/utils/bedrock-media.ts). *)
+type media_state = {
+  document_names : (string, unit) Hashtbl.t;
+  mutable pending_media : Message.json list;
+  hoist_images : bool;
+}
+
+let make_media_state model =
+  {
+    document_names = Hashtbl.create 8;
+    pending_media = [];
+    hoist_images =
+      not
+        (contains model "anthropic.claude-"
+         || contains model "amazon.nova-");
+  }
+
+let image_formats =
+  [
+    ("image/png", "png");
+    ("image/jpeg", "jpeg");
+    ("image/jpg", "jpeg");
+    ("image/gif", "gif");
+    ("image/webp", "webp");
+  ]
+
+let audio_formats =
+  [
+    ("audio/mpeg", "mp3");
+    ("audio/mp3", "mp3");
+    ("audio/wav", "wav");
+    ("audio/x-wav", "wav");
+    ("audio/wave", "wav");
+    ("audio/vnd.wave", "wav");
+    ("audio/opus", "opus");
+    ("audio/aac", "aac");
+    ("audio/x-aac", "x-aac");
+    ("audio/flac", "flac");
+    ("audio/x-flac", "flac");
+    ("audio/mp4", "mp4");
+    ("audio/ogg", "ogg");
+    ("audio/mkv", "mkv");
+    ("audio/mka", "mka");
+    ("audio/x-matroska", "mka");
+    ("audio/m4a", "m4a");
+    ("audio/x-m4a", "m4a");
+    ("audio/mpga", "mpga");
+    ("audio/pcm", "pcm");
+    ("audio/webm", "webm");
+  ]
+
+let video_formats =
+  [
+    ("video/x-matroska", "mkv");
+    ("video/quicktime", "mov");
+    ("video/mp4", "mp4");
+    ("video/webm", "webm");
+    ("video/x-flv", "flv");
+    ("video/mpeg", "mpeg");
+    ("video/mpg", "mpg");
+    ("video/x-ms-wmv", "wmv");
+    ("video/3gpp", "three_gp");
+  ]
+
+let document_formats =
+  [
+    ("application/pdf", "pdf");
+    ("text/csv", "csv");
+    ("application/msword", "doc");
+    ( "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "docx" );
+    ("application/vnd.ms-excel", "xls");
+    ( "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "xlsx" );
+    ("text/html", "html");
+    ("text/plain", "txt");
+    ("text/markdown", "md");
+  ]
+
+let trim_end s =
+  let rec go i =
+    if i > 0 && (s.[i - 1] = ' ' || s.[i - 1] = '\t') then go (i - 1)
+    else i
+  in
+  String.sub s 0 (go (String.length s))
+
+let document_name state filename =
+  let base =
+    let name = Option.value filename ~default:"" in
+    let name =
+      (* replace(/\.[^.]*$/, "") *)
+      match String.rindex_opt name '.' with
+      | Some i
+        when not
+               (String.contains_from name (i + 1) '/') ->
+          String.sub name 0 i
+      | _ -> name
+    in
+    let mapped =
+      String.map
+        (fun c ->
+          if
+            (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c = ' ' || c = '(' || c = ')' || c = '[' || c = ']'
+            || c = '-'
+          then c
+          else ' ')
+        name
+    in
+    let collapsed =
+      let buf = Buffer.create (String.length mapped) in
+      let space = ref false in
+      String.iter
+        (fun c ->
+          if c = ' ' || c = '\t' || c = '\n' || c = '\r' then begin
+            if not !space then Buffer.add_char buf ' ';
+            space := true
+          end
+          else begin
+            Buffer.add_char buf c;
+            space := false
+          end)
+        mapped;
+      Buffer.contents buf
+    in
+    let trimmed = String.trim collapsed in
+    let sliced =
+      if String.length trimmed > 200 then String.sub trimmed 0 200
+      else trimmed
+    in
+    let trimmed = String.trim sliced in
+    if trimmed = "" then "document" else trimmed
+  in
+  let rec unique index =
+    if index = 1 then
+      if Hashtbl.mem state.document_names base then unique 2 else base
+    else
+      let suffix = Printf.sprintf " %d" index in
+      let head =
+        let limit = 200 - String.length suffix in
+        if String.length base > limit then
+          trim_end (String.sub base 0 limit)
+        else base
+      in
+      let name = head ^ suffix in
+      if Hashtbl.mem state.document_names name then unique (index + 1)
+      else name
+  in
+  let name = unique 1 in
+  Hashtbl.replace state.document_names name ();
+  name
+
+let media_base64 (asset : Ai_core.Media.asset) =
+  match Ai_core.Media.inline asset with
+  | Some (_, data, _) ->
+      if Mime.is_valid_base64 data then
+        (* decode + re-encode normalizes, as Base64.decode/encode *)
+        Ai_core.Media.base64_encode (Mime.base64_decode data)
+      else
+        failwith "Bedrock Converse media data must be valid base64"
+  | None ->
+      let source =
+        match asset.source with
+        | Ai_core.Media.Url _ -> "url"
+        | Ai_core.Media.Ref _ -> "ref"
+        | _ -> "url"
+      in
+      failwith
+        (Printf.sprintf
+           "Bedrock Converse requires inline media (bytes or base64); %s             sources must be materialized first"
+           source)
+
+let media_source (asset : Ai_core.Media.asset) =
+  match asset.source with
+  | Ai_core.Media.Url { url; _ }
+    when String.length url >= 5 && String.sub url 0 5 = "s3://" ->
+      obj [ ("s3Location", obj [ ("uri", str url) ]) ]
+  | _ -> obj [ ("bytes", str (media_base64 asset)) ]
+
+let lower_media_part state (asset : Ai_core.Media.asset) filename =
+  let mime = String.lowercase_ascii asset.media_type in
+  let essence = Mime.essence mime in
+  match List.assoc_opt mime image_formats with
+  | Some format ->
+      [
+        obj
+          [
+            ( "image",
+              obj
+                [
+                  ("format", str format);
+                  ("source", obj [ ("bytes", str (media_base64 asset)) ]);
+                ] );
+          ];
+      ]
+  | None ->
+      if
+        String.length mime >= 6 && String.sub mime 0 6 = "image/"
+      then
+        failwith
+          ("Bedrock Converse does not support image media type "
+           ^ asset.media_type)
+      else
+        match List.assoc_opt essence audio_formats with
+        | Some format ->
+            [
+              obj
+                [
+                  ( "audio",
+                    obj
+                      [
+                        ("format", str format);
+                        ("source", media_source asset);
+                      ] );
+                ];
+            ]
+        | None -> (
+            match List.assoc_opt mime video_formats with
+            | Some format ->
+                [
+                  obj
+                    [
+                      ( "video",
+                        obj
+                          [
+                            ("format", str format);
+                            ("source", media_source asset);
+                          ] );
+                    ];
+                ]
+            | None -> (
+                match List.assoc_opt mime document_formats with
+                | Some format ->
+                    let name = document_name state filename in
+                    let block =
+                      obj
+                        [
+                          ( "document",
+                            obj
+                              [
+                                ("format", str format);
+                                ("name", str name);
+                                ( "source",
+                                  obj
+                                    [
+                                      ( "bytes",
+                                        str (media_base64 asset) );
+                                    ] );
+                              ] );
+                        ]
+                    in
+                    (match filename with
+                     | Some filename when filename <> name ->
+                         [
+                           text_block
+                             (Printf.sprintf
+                                "Attached file %s has document label %s."
+                                (Json.to_string (Json.String filename))
+                                (Json.to_string (Json.String name)));
+                           block;
+                         ]
+                     | _ -> [ block ])
+                | None ->
+                    failwith
+                      ("Bedrock Converse does not support media type "
+                       ^ asset.media_type)))
+
+let lower_content_blocks state parts =
+  List.concat_map
+    (function
+      | Ai_core.Content_part.Text text ->
+          if String.trim text = "" then [] else [ text_block text ]
+      | Ai_core.Content_part.Media { asset; filename } ->
+          lower_media_part state asset filename)
+    parts
+
+let lower_message_with state = function
   | System _ -> None
   | User text ->
       if String.trim text = "" then None
@@ -494,6 +781,13 @@ let lower_message = function
                ("role", str "user");
                ("content", Message.Array [ text_block text ]);
              ])
+  | User_content parts ->
+      let blocks = lower_content_blocks state parts in
+      if blocks = [] then None
+      else
+        Some
+          (obj
+             [ ("role", str "user"); ("content", Message.Array blocks) ])
   | Assistant { text; reasoning; signature; redacted; tool_calls } ->
       let blocks = ref [] in
       (match (signature, redacted) with
@@ -573,6 +867,65 @@ let lower_message = function
                  ] );
            ])
 
+  | Tool_result_content { id; content; is_error } ->
+      let items =
+        List.concat_map
+          (function
+            | Ai_core.Content_part.Text text -> [ text_block text ]
+            | Ai_core.Content_part.Media { asset; filename } ->
+                lower_media_part state asset filename)
+          content
+      in
+      let kind item =
+        match item with
+        | Message.Object ((key, _) :: _) -> key
+        | _ -> ""
+      in
+      let kept, hoisted =
+        List.partition
+          (fun item ->
+            let k = kind item in
+            not
+              (k = "audio" || k = "video"
+               || (state.hoist_images && k = "image")))
+          items
+      in
+      state.pending_media <- state.pending_media @ hoisted;
+      let kept =
+        if kept = [] && items <> [] then
+          [
+            text_block
+              (if List.exists (fun i -> kind i = "audio") items then
+                 "Audio retrieved."
+               else if List.exists (fun i -> kind i = "video") items then
+                 "Video retrieved."
+               else "See attached image.");
+          ]
+        else kept
+      in
+      Some
+        (obj
+           [
+             ("role", str "user");
+             ( "content",
+               Message.Array
+                 [
+                   obj
+                     [
+                       ( "toolResult",
+                         obj
+                           [
+                             ("toolUseId", str id);
+                             ("content", Message.Array kept);
+                             ( "status",
+                               str (if is_error then "error" else "success") );
+                           ] );
+                     ];
+                 ] );
+           ])
+
+let lower_message message = lower_message_with (make_media_state "") message
+
 module Cache = Ai_core.Cache_policy
 
 (* bedrock-cache.ts: positional cachePoint blocks, Claude support
@@ -642,6 +995,17 @@ let abstract_message = function
       { Cache.role = "system"; content = [ abstract_part "text" ]; marker = false }
   | User _ ->
       { Cache.role = "user"; content = [ abstract_part "text" ]; marker = false }
+  | User_content parts ->
+      {
+        Cache.role = "user";
+        content =
+          List.map
+            (function
+              | Ai_core.Content_part.Text _ -> abstract_part "text"
+              | Ai_core.Content_part.Media _ -> abstract_part "media")
+            parts;
+        marker = false;
+      }
   | Assistant { text; reasoning; signature; redacted; tool_calls } ->
       {
         Cache.role = "assistant";
@@ -653,7 +1017,7 @@ let abstract_message = function
           @ List.map (fun _ -> abstract_part "tool-call") tool_calls;
         marker = false;
       }
-  | Tool_result _ ->
+  | Tool_result _ | Tool_result_content _ ->
       {
         Cache.role = "tool";
         content = [ abstract_part "tool-result" ];
@@ -718,7 +1082,7 @@ let cache_markers request =
 let with_cache_point marker blocks =
   match marker with Some block -> blocks @ [ block ] | None -> blocks
 
-let lower_message_cached marker_of = function
+let lower_message_cached state marker_of = function
   | System text ->
       if String.trim text = "" then None
       else
@@ -739,6 +1103,27 @@ let lower_message_cached marker_of = function
                ( "content",
                  Message.Array (with_cache_point (marker_of 0) [ text_block text ]) );
              ])
+  | User_content parts ->
+      let blocks =
+        List.concat
+          (List.mapi
+             (fun index part ->
+               let blocks =
+                 match part with
+                 | Ai_core.Content_part.Text text ->
+                     if String.trim text = "" then []
+                     else [ text_block text ]
+                 | Ai_core.Content_part.Media { asset; filename } ->
+                     lower_media_part state asset filename
+               in
+               with_cache_point (marker_of index) blocks)
+             parts)
+      in
+      if blocks = [] then None
+      else
+        Some
+          (obj
+             [ ("role", str "user"); ("content", Message.Array blocks) ])
   | Assistant { text; reasoning; signature; redacted; tool_calls } ->
       let blocks = ref [] in
       let part = ref 0 in
@@ -829,9 +1214,28 @@ let lower_message_cached marker_of = function
              ( "content",
                Message.Array (with_cache_point (marker_of 0) [ block ]) );
            ])
+  | Tool_result_content _ as message -> (
+      match lower_message_with state message with
+      | None -> None
+      | Some (Message.Object fields) ->
+          Some
+            (obj
+               (List.map
+                  (fun (key, value) ->
+                    if key = "content" then
+                      match value with
+                      | Message.Array items ->
+                          (key, Message.Array (with_cache_point (marker_of 0) items))
+                      | other -> (key, other)
+                    else (key, value))
+                  fields))
+      | Some other -> Some other)
 
-(* Consecutive user turns merge, as in lowerMessages. *)
-let lower_messages messages =
+(* Consecutive user turns merge, as in lowerMessages. Hoisted tool
+   media flushes into the previous user turn before the next
+   non-tool message and at the end. *)
+let lower_messages_gen ?(model = "") lower messages =
+  let state = make_media_state model in
   let role_of = function
     | Message.Object fields -> (
         match List.assoc_opt "role" fields with
@@ -846,64 +1250,65 @@ let lower_messages messages =
         | _ -> [])
     | _ -> []
   in
-  List.fold_left
-    (fun acc message ->
-      match lower_message message with
-      | None -> acc
-      | Some lowered -> (
-          match acc with
-          | previous :: rest
-            when role_of previous = "user" && role_of lowered = "user" ->
-              obj
-                [
-                  ("role", str "user");
-                  ( "content",
-                    Message.Array (content_of previous @ content_of lowered) );
-                ]
-              :: rest
-          | _ -> lowered :: acc))
-    [] messages
-  |> List.rev
+  let merge acc lowered =
+    match acc with
+    | previous :: rest
+      when role_of previous = "user" && role_of lowered = "user" ->
+        obj
+          [
+            ("role", str "user");
+            ( "content",
+              Message.Array (content_of previous @ content_of lowered) );
+          ]
+        :: rest
+    | _ -> lowered :: acc
+  in
+  let flush acc =
+    if state.pending_media = [] then acc
+    else
+      let pending = state.pending_media in
+      state.pending_media <- [];
+      match acc with
+      | previous :: rest when role_of previous = "user" ->
+          obj
+            [
+              ("role", str "user");
+              ("content", Message.Array (content_of previous @ pending));
+            ]
+          :: rest
+      | _ -> acc
+  in
+  let acc =
+    List.fold_left
+      (fun acc (index, message) ->
+        let acc =
+          match message with
+          | Tool_result _ | Tool_result_content _ -> acc
+          | _ -> flush acc
+        in
+        match lower state index message with
+        | None -> acc
+        | Some lowered -> merge acc lowered)
+      []
+      (List.mapi (fun index message -> (index, message)) messages)
+  in
+  flush acc |> List.rev
 
-let lower_messages_cached message_markers messages =
-  let role_of = function
-    | Message.Object fields -> (
-        match List.assoc_opt "role" fields with
-        | Some (Message.String r) -> r
-        | _ -> "")
-    | _ -> ""
-  in
-  let content_of = function
-    | Message.Object fields -> (
-        match List.assoc_opt "content" fields with
-        | Some (Message.Array items) -> items
-        | _ -> [])
-    | _ -> []
-  in
-  List.fold_left
-    (fun acc (index, message) ->
+let lower_messages ?model messages =
+  lower_messages_gen ?model
+    (fun state _index message -> lower_message_with state message)
+    messages
+
+let lower_messages_cached ?model message_markers messages =
+  lower_messages_gen ?model
+    (fun state index message ->
       let marker_of part =
         match List.nth_opt message_markers index with
         | Some markers -> Option.join (List.nth_opt markers part)
         | None -> None
       in
-      match lower_message_cached marker_of message with
-      | None -> acc
-      | Some lowered -> (
-          match acc with
-          | previous :: rest
-            when role_of previous = "user" && role_of lowered = "user" ->
-              obj
-                [
-                  ("role", str "user");
-                  ( "content",
-                    Message.Array (content_of previous @ content_of lowered) );
-                ]
-              :: rest
-          | _ -> lowered :: acc))
-    []
-    (List.mapi (fun index message -> (index, message)) messages)
-  |> List.rev
+      lower_message_cached state marker_of message)
+    messages
 
 let lower_tool_spec (tool : tool) =
   let fields = [ ("name", str tool.name) ] in
@@ -1073,7 +1478,7 @@ let body (request : request) =
     ([ ("modelId", str request.model);
        ( "messages",
          Message.Array
-           (lower_messages_cached message_markers request.messages) ) ]
+           (lower_messages_cached ~model:request.model message_markers request.messages) ) ]
     |> opt_field "system"
          (if system = [] then None else Some (Message.Array system))
     |> opt_field "inferenceConfig" inference
