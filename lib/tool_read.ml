@@ -346,7 +346,7 @@ let directory_output absolute (input : input) resource =
            "A negative offset only works for files, and %s is a directory"
            resource)
   | _ ->
-      let offset = Option.value input.offset ~default:1 in
+      let offset = max 1 (Option.value input.offset ~default:1) in
       let limit =
         min (Option.value input.limit ~default:max_read_lines) max_read_lines
       in

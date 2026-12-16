@@ -507,7 +507,7 @@ module Webfetch = struct
           Buffer.add_char buf c
         end)
       text;
-    if !pending && Buffer.length buf > 0 then Buffer.add_char buf ' ';
+    if !pending then Buffer.add_char buf ' ';
     Buffer.contents buf
 
   let escape_markdown text =
