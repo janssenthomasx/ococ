@@ -1086,44 +1086,24 @@ let session_move ctx request params =
               Ok no_content))
 
 let session_compact ctx request params =
-  with_session ctx params (fun session_id session ->
+  with_session ctx params (fun session_id _session ->
       let* payload = parse_body request in
       let* id = string_field payload "id" in
       let* delivery = delivery_field payload in
-      (* A staged revert commits before compaction admission. *)
-      ignore (Session_deep.commit_revert ctx.deep ctx.store ~session_id);
-      let input_id = Option.value id ~default:(Message.create_id ()) in
-      let conflict () =
-        Error
-          (error "ConflictError"
-             [ ("resource", Json.String input_id) ]
-             ("Compaction input ID conflicts with an existing durable \
-               record: " ^ input_id))
-      in
-      match Session_deep.find_inbox ctx.deep input_id with
-      | Some item when item.Session_deep.kind = "compaction" && item.session_id = session_id
-        ->
+      match
+        Session_deep.admit_compaction ctx.deep ctx.store ~session_id ?id
+          ~delivery ()
+      with
+      | Session_deep.Compaction_admitted item ->
           Ok (data_response (Session_deep.inbox_item_json item))
-      | Some _ -> conflict ()
-      | None -> (
-          match find_message_owner ctx input_id with
-          | Some _ -> conflict ()
-          | None -> (
-              (* One pending compaction per session: a second request
-                 returns the pending item. *)
-              match
-                Session_deep.inbox_list ctx.deep session_id
-                |> List.find_opt (fun (item : Session_deep.inbox_item) -> item.kind = "compaction")
-              with
-              | Some pending ->
-                  Ok (data_response (Session_deep.inbox_item_json pending))
-              | None ->
-                  let item =
-                    Session_deep.admit ctx.deep ~session_id ~id:input_id
-                      ~kind:"compaction" ~payload:(Json.Object []) ~delivery
-                      ~admitted_after:(Session.count session)
-                  in
-                  Ok (data_response (Session_deep.inbox_item_json item)))))
+      | Session_deep.Compaction_conflict input_id ->
+          Error
+            (error "ConflictError"
+               [ ("resource", Json.String input_id) ]
+               ("Compaction input ID conflicts with an existing durable \
+                 record: " ^ input_id))
+      | Session_deep.Compaction_session_not_found ->
+          Error (session_not_found session_id))
 
 let session_revert_stage ctx request params =
   with_session ctx params (fun session_id _ ->

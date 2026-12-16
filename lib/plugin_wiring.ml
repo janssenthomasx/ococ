@@ -215,7 +215,11 @@ let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
         Plugin_transform.create_registry ?seed:registry_seed
           ?on_event:on_registry_event ()
   in
-  let state =
+  (* Explicit [state] wins for every plugin; otherwise each plugin
+     loads over the registry as merged so far (seeded from
+     [registry_seed], then each transform snapshot applied), as
+     core/state.ts replay presents the live registries. *)
+  let state_of () =
     if state = Json.Object [] then
       Plugin_transform.registry_seed_json registry
     else state
@@ -278,7 +282,7 @@ let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
             | Error message -> failed message
             | Ok host -> (
                 match
-                  Plugin_js.load ?timeout_ms ~state
+                  Plugin_js.load ?timeout_ms ~state:(state_of ())
                     ~options:(Json.Object item.options) ~location host ~path
                 with
                 | Error message -> failed message

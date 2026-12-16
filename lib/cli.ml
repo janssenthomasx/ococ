@@ -1053,6 +1053,10 @@ type context = {
   plugin_commands : (string * string option) list;
   plugin_default_model : Model_ref.t option;
   plugin_wiring : Plugin_wiring.t option;
+  (* Session deep state (inbox/fork/move/revert/form), shared by
+     the server handlers and the goal plugin's compact admission,
+     attached to the database when wired. *)
+  deep : Session_deep.state;
 }
 
 (* App identity for the companion request headers the gateway
@@ -1144,6 +1148,10 @@ let load_context () =
     | Some wired -> (Store_wiring.sessions wired, Store_wiring.credentials wired)
     | None -> (Session_store.create_store (), Credential.create_store ())
   in
+  let deep = Session_deep.make_state () in
+  (match wired with
+   | Some wired -> Session_deep.attach_db deep (Store_wiring.db wired)
+   | None -> ());
   let connected_ids =
     List.sort_uniq String.compare
       (List.map
@@ -1210,6 +1218,7 @@ let load_context () =
     plugin_commands;
     plugin_default_model;
     plugin_wiring;
+    deep;
   }
 
 let close_context ctx =
@@ -1504,12 +1513,14 @@ let build_goal ctx =
       | None -> ())
     ~persist:(persist_session ctx)
     ~compact:(fun ~session_id ->
+      (* ctx.session.compact admission: one pending compaction
+         inbox item (staged revert commits first), shared with
+         the session.compact handler over ctx.deep. *)
+      ignore
+        (Cli_wire.compact_admission ~deep:ctx.deep ~store:ctx.store
+           ~session_id);
       match Session_store.get ctx.store session_id with
-      | Some session ->
-          ignore
-            (Session.add_message session
-               (Message.synthetic ~description:"compaction" ""));
-          persist_session ctx session
+      | Some session -> persist_session ctx session
       | None -> ())
 
 let () = goal_hook := Some build_goal
@@ -4286,8 +4297,7 @@ let seed_server_lists ctx paths directory =
     }
     (Mcp_wiring.prompts mcp_registry);
   Server_gap.set_migration_status Server_gap.default_state (fun () ->
-      Cli_wire.v1_status_json ~db_path:paths.db);
-  Server_gap.configure ~directory ()
+      Cli_wire.v1_status_json ~db_path:paths.db)
 
 let serve_command args =
   if has_help args then begin
@@ -4341,6 +4351,12 @@ let serve_command args =
                  let ctx = load_context () in
                  let paths = Global_paths.current () in
                  let directory = Sys.getcwd () in
+                 (* Database-backed services attach before serving:
+                    space rows/epoch, machine registry/invitations
+                    and session deep inbox/location/fork/revert. *)
+                 Cli_wire.attach_serve_db ~deep:ctx.deep
+                   ~db:(Option.map Store_wiring.db ctx.wired)
+                   ~directory ~project_id:(project_id_of directory);
                  (* V1Migration.layer fork + goal plugin load
                     (startup sweep) beside the server. *)
                  Cli_wire.start_v1_migration ~db_path:paths.db
@@ -4354,7 +4370,7 @@ let serve_command args =
                  let server_ctx =
                    Server_handlers.make_context ~directory
                      ~project_id:(project_id_of directory) ~version
-                     ~tmp:paths.tmp ~worktree
+                     ~tmp:paths.tmp ~worktree ~deep:ctx.deep
                      ~config_entries:
                        (Server_seed.entries_json ctx.config_entries)
                      ctx.store

@@ -23,6 +23,36 @@ let flag_enabled ?(channel = "latest") entries key =
   |> Option.map (fun (state : Server_seed.flag_state) -> state.enabled)
   |> Option.value ~default:false
 
+(* ---------- serve database attach (Database-backed services) ---------- *)
+
+(* Server start attaches the shared database to the space store,
+   machine registry/invitations (Server_gap.configure ~db, which
+   attaches Server_media + Machine_link) and the session deep
+   state (session_inbox + session_v2 location/fork/revert), as the
+   original layers read their tables at startup. Idempotent for
+   the deep state already attached to the same database handle in
+   load_context. *)
+let attach_serve_db ~deep ~db ~directory ~project_id =
+  Server_gap.configure ~directory ~project_id ?db ();
+  match db with
+  | None -> ()
+  | Some db -> (
+      match Session_deep.db_of deep with
+      | Some attached when attached == db -> ()
+      | _ -> Session_deep.attach_db deep db)
+
+(* Goal ctx.session.compact: the same compaction inbox admission
+   as session.compact (staged revert commits first, one pending
+   compaction per session), not a synthetic message. Returns the
+   admitted/pending item; conflict and unknown session admit
+   nothing. *)
+let compact_admission ~deep ~store ~session_id =
+  match Session_deep.admit_compaction deep store ~session_id () with
+  | Session_deep.Compaction_admitted item -> Some item
+  | Session_deep.Compaction_conflict _
+  | Session_deep.Compaction_session_not_found ->
+      None
+
 (* ---------- identity service (core/src/identity.ts) ---------- *)
 
 (* Latest saved credential value for an integration (credentials.list
@@ -601,8 +631,12 @@ let load_plugins ~config_directories ~config_directory ~entries ~agents
   in
   if plan.items = [] then (agents, catalog, commands, None, None)
   else
-    let state = plugin_seed_state ~agents ~catalog ~commands in
-    let wiring = Plugin_wiring.load ~state plan in
+    (* Feed the seeded registries as the transform registry seed
+       (core/state.ts initial state), so apply_snapshot merges over
+       the real agent/command/provider/model state and later
+       plugins load over the merged registry. *)
+    let registry_seed = plugin_seed_state ~agents ~catalog ~commands in
+    let wiring = Plugin_wiring.load ~registry_seed plan in
     let agents, catalog, commands, default_model =
       List.fold_left
         (fun (agents, catalog, commands, default_model)

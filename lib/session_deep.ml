@@ -58,6 +58,8 @@ type state = {
   active : (string, bool) Hashtbl.t;
 }
 
+let db_of state = !(state.db)
+
 let make_state () =
   {
     db = ref None;
@@ -684,6 +686,51 @@ let commit_revert state store ~session_id =
             session.Session.revert <- None;
             Session.touch session;
             Ok ())
+
+(* Compaction admission (session/session.ts compact over
+   session/inbox.ts): a staged revert commits first, one pending
+   compaction per session (a second request returns the pending
+   item), the same input id is idempotent, and an id owned by
+   another inbox item or a durable message conflicts. Shared by
+   the session.compact handler and the goal plugin's
+   ctx.session.compact, which admits exactly this item. *)
+type compaction_admission =
+  | Compaction_admitted of inbox_item
+  | Compaction_conflict of string
+  | Compaction_session_not_found
+
+let admit_compaction state store ~session_id ?id ?(delivery = "steer") () =
+  match Session_store.get store session_id with
+  | None -> Compaction_session_not_found
+  | Some session ->
+      ignore (commit_revert state store ~session_id);
+      let input_id = Option.value id ~default:(Message.create_id ()) in
+      (match find_inbox state input_id with
+       | Some item
+         when item.kind = "compaction" && item.session_id = session_id ->
+           Compaction_admitted item
+       | Some _ -> Compaction_conflict input_id
+       | None ->
+           let message_owner =
+             Session_store.list store ~limit:max_int ()
+             |> List.exists (fun other ->
+                    Session.history other
+                    |> List.exists (fun message ->
+                           Message.id message = input_id))
+           in
+           if message_owner then Compaction_conflict input_id
+           else
+             match
+               inbox_list state session_id
+               |> List.find_opt (fun (item : inbox_item) ->
+                      item.kind = "compaction")
+             with
+             | Some pending -> Compaction_admitted pending
+             | None ->
+                 Compaction_admitted
+                   (admit state ~session_id ~id:input_id
+                      ~kind:"compaction" ~payload:(Json.Object []) ~delivery
+                      ~admitted_after:(Session.count session)))
 
 (* --- form (core/src/form.ts) --- *)
 
