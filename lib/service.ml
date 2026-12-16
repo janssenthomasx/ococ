@@ -1124,19 +1124,65 @@ let service_get paths ?channel ?key ?name () =
               | Some name -> Ok (Option.value (List.assoc_opt name env) ~default:""))
          | _ -> Error ("Unknown service config key: " ^ key))
 
+(* service-config.ts: URL.parse(origin) with http/https protocol and
+   url.origin === origin (no path, query, fragment, userinfo, or
+   default port). *)
 let valid_cors_origin origin =
-  match parse_http_url origin with
-  | Some (host, port, path) ->
-      path = ""
-      && origin
-         = Printf.sprintf "http://%s:%d"
-             (if String.contains host ':' then "[" ^ host ^ "]" else host)
-             port
-      || origin = "http://" ^ host
-  | None ->
-      starts_with "https://" origin
-      && (let rest = String.sub origin 8 (String.length origin - 8) in
-          rest <> "" && not (String.contains rest '/'))
+  let scheme, rest =
+    if starts_with "http://" origin then
+      ("http", String.sub origin 7 (String.length origin - 7))
+    else if starts_with "https://" origin then
+      ("https", String.sub origin 8 (String.length origin - 8))
+    else ("", "")
+  in
+  if scheme = "" || rest = "" then false
+  else if
+    String.exists
+      (fun c -> c = '/' || c = '?' || c = '#' || c = '@' || c = ' ')
+      rest
+  then false
+  else
+    let host, port =
+      if starts_with "[" rest then
+        match String.index_opt rest ']' with
+        | Some i ->
+            let tail =
+              String.sub rest (i + 1) (String.length rest - i - 1)
+            in
+            if tail = "" then (String.sub rest 0 (i + 1), None)
+            else if starts_with ":" tail then
+              ( String.sub rest 0 (i + 1),
+                int_of_string_opt
+                  (String.sub tail 1 (String.length tail - 1)) )
+            else ("", None)
+        | None -> ("", None)
+      else
+        match String.rindex_opt rest ':' with
+        | Some i ->
+            ( String.sub rest 0 i,
+              int_of_string_opt
+                (String.sub rest (i + 1) (String.length rest - i - 1)) )
+        | None -> (rest, None)
+    in
+    let host_ok =
+      host <> ""
+      && (starts_with "[" host
+          || String.for_all
+               (fun c ->
+                 (c >= 'a' && c <= 'z')
+                 || (c >= '0' && c <= '9')
+                 || c = '-' || c = '.')
+               host)
+    in
+    let port_ok =
+      match port with
+      | None -> rest = host
+      | Some port ->
+          port >= 1 && port <= 65535
+          && port <> (if scheme = "https" then 443 else 80)
+          && rest = host ^ ":" ^ string_of_int port
+    in
+    host_ok && port_ok
 
 let service_set paths ?channel ?(stop_service = fun () -> ()) ~key ~value
     ?nested_value () =

@@ -636,7 +636,23 @@ let reasoning_summary text =
         if after = "" || starts_with "\n\n" after || starts_with "\r\n\r\n" after
         then
           ( Some (trim (String.sub content 2 (j - 2))),
-            trim (String.sub after 0 (String.length after)) )
+            (* body is trimEnd only: leading indentation is markdown *)
+            let body =
+              if starts_with "\r\n\r\n" after then
+                String.sub after 4 (String.length after - 4)
+              else if starts_with "\n\n" after then
+                String.sub after 2 (String.length after - 2)
+              else after
+            in
+            let len = ref (String.length body) in
+            while
+              !len > 0
+              && (body.[!len - 1] = ' ' || body.[!len - 1] = '\t'
+                 || body.[!len - 1] = '\n' || body.[!len - 1] = '\r')
+            do
+              decr len
+            done;
+            String.sub body 0 !len )
         else (None, content)
     | _ -> (None, content)
   else (None, content)
