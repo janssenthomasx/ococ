@@ -1,7 +1,6 @@
 (library
  (name ocaml_opencode_lib)
- (libraries unix threads notty notty.unix))
- 
+ (libraries unix threads notty notty.unix)
  (foreign_stubs
   (language c)
   (names pty_stubs)
