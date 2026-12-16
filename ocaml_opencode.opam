@@ -4,9 +4,13 @@ maintainer: "lion"
 authors: ["lion"]
 license: "MIT"
 depends: [
-  "ocaml" {>= "4.14"}
-  "dune" {build}
+  "ocaml" {>= "4.14" & < "5.4"}
+  "dune" {build & >= "3.0"}
+  "notty" {>= "0.2.3"}
 ]
 build: [
   ["dune" "build" "-p" name "-j" jobs]
+]
+install: [
+  ["dune" "install" "-p" name "--prefix" prefix]
 ]
