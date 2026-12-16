@@ -65,11 +65,16 @@ type request = {
   auth : auth;
   timeouts : timeouts;
   curl_path : string;
+  (* Media / realtime negotiation: non-POST methods and non-JSON
+     bodies (multipart form, SDP). Defaults keep the chat shape. *)
+  method_ : string;
+  content_type : string;
 }
 
 let make_request ~url ~body ?(headers = []) ?(auth = No_auth)
-    ?(timeouts = default_timeouts) ?(curl_path = "curl") () =
-  { url; body; headers; auth; timeouts; curl_path }
+    ?(timeouts = default_timeouts) ?(curl_path = "curl")
+    ?(method_ = "POST") ?(content_type = "application/json") () =
+  { url; body; headers; auth; timeouts; curl_path; method_; content_type }
 
 type error = {
   message : string;
@@ -377,7 +382,7 @@ let request_headers (request : request) =
   match auth_headers request with
   | Error e -> Error e
   | Ok headers ->
-      let headers = set_header headers ("content-type", "application/json") in
+      let headers = set_header headers ("content-type", request.content_type) in
       let headers =
         set_header headers
           ("content-length", string_of_int (String.length request.body))
@@ -457,7 +462,7 @@ let send_stream (request : request) ~on_chunk =
               "-K";
               Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
               "-X";
-              "POST";
+              request.method_;
               "--data-binary";
               "@-";
               request.url;
@@ -856,3 +861,11 @@ let stream_anthropic ?metadata_key request ~on_event =
   try
     send_sse ~events:Provider_anthropic.sse_events request ~on_payload:step
   with Provider_error e -> Error (of_provider_error e)
+
+(* Whole-body collect for media / realtime negotiation: status,
+   headers and body bytes (audio, SDP, JSON). *)
+let send_collect request =
+  let buf = Buffer.create 4096 in
+  match send_stream request ~on_chunk:(Buffer.add_string buf) with
+  | Ok info -> Ok (info, Buffer.contents buf)
+  | Error e -> Error e

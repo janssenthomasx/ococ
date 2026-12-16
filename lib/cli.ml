@@ -4114,6 +4114,83 @@ let serve_with_events paths options server_ctx =
         with Unix.Unix_error (error, _, _) ->
           Error (Unix.error_message error))
 
+(* Generate / voice real ops (core/generate.ts + voice.ts): the
+   runner serves text (fresh session id for gateway attribution, no
+   Session stored), catalog + credentials resolve media and voice
+   models, Realtime.connect negotiates over the same transport. *)
+let configure_generate_ops ctx =
+  let text_generate ~prompt ~model =
+    let model_ref =
+      match model with
+      | Some (ref : Server_media.model_ref) ->
+          Some
+            {
+              Message.id = ref.id;
+              providerID = ref.provider;
+              variant = ref.variant;
+            }
+      | None -> default_model_ref ctx
+    in
+    match model_ref with
+    | None ->
+        Error
+          (Server_media.Unavailable
+             {
+               message =
+                 "No model specified and no supported model is available";
+               service = None;
+             })
+    | Some model_ref ->
+        let text = Buffer.create 256 in
+        let request : Session_runner.request =
+          {
+            session_id = Message.create_session_id ();
+            agent = agent_info ctx Session.default_agent;
+            model = model_ref;
+            step = 1;
+            attempt = 1;
+            last_step = false;
+            system = [];
+            history = [ Message.user prompt ];
+          }
+        in
+        (match
+           Runner_routing.stream
+             ~on_event:(function
+               | Turn.Text_delta { text = delta; _ } ->
+                   Buffer.add_string text delta
+               | _ -> ())
+             (runner_config ctx) request
+         with
+         | Ok _ -> Ok (Buffer.contents text)
+         | Error error ->
+             let message = error.Session_runner.error.message in
+             if
+               error.Session_runner.error.type_ = "provider.auth"
+               || error.Session_runner.error.type_ = "auth"
+             then
+               Error
+                 (Server_media.Unavailable
+                    {
+                      message = "Generation credentials are unavailable";
+                      service = None;
+                    })
+             else
+               Error
+                 (Server_media.Provider_request
+                    {
+                      provider = model_ref.providerID;
+                      reason = "provider";
+                      message;
+                      status = None;
+                      retry_after_ms = None;
+                    }))
+  in
+  Generate_ops.configure
+    (Generate_ops.make_env ~catalog:ctx.catalog
+       ~credentials:ctx.credentials ~connected_ids:ctx.connected_ids
+       ~text_generate ~user_agent:(user_agent ()) ())
+
 (* Seed the location list endpoints with real data (command /
    reference / skill / form / mcp / plugin / shell / pty /
    worktree / permission / integration, config policies and
@@ -4269,6 +4346,7 @@ let serve_command args =
                  Cli_wire.start_v1_migration ~db_path:paths.db
                    ~data_dir:paths.data;
                  ignore (goal_of ctx);
+                 configure_generate_ops ctx;
                  seed_server_lists ctx paths directory;
                  let worktree, _project =
                    worktree_wiring ctx ~directory

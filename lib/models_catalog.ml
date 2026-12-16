@@ -839,9 +839,12 @@ let decode_route ~provider_id ~type_ ~recommended model =
         | Some _ as value -> value
       in
       if type_ = "realtime" then
+        (* models-dev.ts voices: the first api key is the voice api
+           (live / realtime / bidi-generate-content); keep it in
+           package so voice offered() can match engines. *)
         match entries with
-        | (_, entry) :: _ ->
-            Some { package = None; base_url = base_url entry }
+        | (protocol, entry) :: _ ->
+            Some { package = Some protocol; base_url = base_url entry }
         | [] -> None
       else
         let suffix = if type_ = "speech" then "/speech" else "/" ^ type_ ^ "s" in
@@ -1419,7 +1422,12 @@ let overlay_model provider_id id base (config : Json.t) =
     headers =
       merge_headers model.headers
         (Option.bind (field "headers" config) headers_of_json);
-    body = merge_overlay model.body (field "body" config);
+    body =
+      merge_overlay
+        (merge_overlay model.body (field "body" config))
+        (match field "realtime" config with
+         | Some realtime -> Some (Json.Object [ ("realtime", realtime) ])
+         | None -> None);
     capabilities;
     variants;
     released =

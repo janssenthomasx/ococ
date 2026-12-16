@@ -1,0 +1,1924 @@
+(* Real generate / voice ops: 1:1 semantic replica of opencode
+   packages/core/src/{generate,voice}.ts over
+   packages/ai/src/experimental/realtime.ts and the media protocols
+   (lib/provider_media.ml shapes), fed by cli with the runner /
+   catalog / credentials. Server_media owns handler validation and
+   envelopes; this module is the Generate.Service / Voice.Service
+   layer: model resolution by type, credential resolution, provider
+   request execution, error mapping (resolutionError / providerError),
+   voice offered() and Realtime.connect negotiation.
+
+   Transport is injectable so tests run against a mock and never
+   touch the network; the default is Provider_transport.send_collect
+   (curl, secret in config pipe, never argv). *)
+
+module SM = Server_media
+module MC = Models_catalog
+module PM = Provider_media
+
+type http =
+  Provider_transport.request ->
+  (Provider_transport.response_info * string, Provider_transport.error) result
+
+type env = {
+  catalog : MC.catalog;
+  credentials : Credential.store;
+  getenv : string -> string option;
+  connected_ids : string list;
+  http : http;
+  (* Generate.text: cli feeds Runner_routing with a fresh session id
+     for gateway attribution; no Session is stored. *)
+  text_generate :
+    prompt:string ->
+    model:SM.model_ref option ->
+    (string, SM.gen_error) result;
+  user_agent : string;
+  now_ms : unit -> int;
+  video_jobs : (string, SM.model_ref * string) Hashtbl.t;
+}
+
+let make_env ~catalog ~credentials ?(getenv = Sys.getenv_opt)
+    ?(connected_ids = []) ?(http = Provider_transport.send_collect)
+    ~text_generate ?(user_agent = "opencode/latest/2.5.1/cli")
+    ?(now_ms = fun () -> int_of_float (Unix.gettimeofday () *. 1000.)) () =
+  {
+    catalog;
+    credentials;
+    getenv;
+    connected_ids;
+    http;
+    text_generate;
+    user_agent;
+    now_ms;
+    video_jobs = Hashtbl.create 16;
+  }
+
+(* ---------- helpers ---------- *)
+
+let string_field payload name =
+  match Json.find name payload with
+  | Some (Json.String value) -> Some value
+  | _ -> None
+
+let int_field payload name =
+  match Json.find name payload with
+  | Some value -> Option.map int_of_float (Json.as_float value)
+  | None -> None
+
+let float_field payload name =
+  match Json.find name payload with
+  | Some value -> Json.as_float value
+  | None -> None
+
+let trim_slashes url =
+  let rec go s =
+    if s <> "" && s.[String.length s - 1] = '/' then
+      go (String.sub s 0 (String.length s - 1))
+    else s
+  in
+  go url
+
+let join_url base path =
+  if path = "" then trim_slashes base
+  else if path.[0] = '/' then trim_slashes base ^ path
+  else trim_slashes base ^ "/" ^ path
+
+let url_encode value =
+  let buf = Buffer.create (String.length value) in
+  String.iter
+    (fun c ->
+      match c with
+      | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '~' ->
+          Buffer.add_char buf c
+      | c -> Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
+    value;
+  Buffer.contents buf
+
+let base64_encode data =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let buf = Buffer.create (((String.length data + 2) / 3) * 4) in
+  let n = String.length data in
+  let rec go i =
+    if i < n then begin
+      let a = Char.code data.[i] in
+      let b = if i + 1 < n then Char.code data.[i + 1] else 0 in
+      let c = if i + 2 < n then Char.code data.[i + 2] else 0 in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      Buffer.add_char buf
+        (if i + 1 < n then alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+         else '=');
+      Buffer.add_char buf (if i + 2 < n then alphabet.[c land 63] else '=');
+      go (i + 3)
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+(* ---------- credential resolution ---------- *)
+
+type connection = {
+  method_name : string; (* key | oauth | external | env *)
+  value : Credential.value option;
+  env_name : string option;
+}
+
+let setting_string settings name =
+  match settings with
+  | Some json -> string_field json name
+  | None -> None
+
+let snapshot_of env provider =
+  List.find_opt
+    (fun (snapshot : MC.snapshot) -> snapshot.provider.id = provider)
+    env.catalog
+
+let env_names env provider =
+  match snapshot_of env provider with
+  | Some snapshot -> snapshot.environment
+  | None -> (
+      match provider with
+      | "openai" -> [ "OPENAI_API_KEY" ]
+      | "xai" -> [ "XAI_API_KEY" ]
+      | "google" ->
+          [ "GEMINI_API_KEY"; "GOOGLE_GENERATIVE_AI_API_KEY"; "GOOGLE_API_KEY" ]
+      | "opencode" -> [ "OPENCODE_API_KEY" ]
+      | _ -> [])
+
+(* Integration connections order: active credential first, then newer
+   stored credentials, then non-empty env vars (voice.ts). *)
+let connections env provider =
+  let stored =
+    Credential.list env.credentials provider
+    |> List.map (fun (entry : Credential.entry) ->
+           {
+             method_name = Credential.method_name entry.value;
+             value = Some entry.value;
+             env_name = None;
+           })
+  in
+  let envs =
+    List.filter_map
+      (fun name ->
+        match env.getenv name with
+        | Some value when value <> "" ->
+            Some { method_name = "env"; value = None; env_name = Some name }
+        | _ -> None)
+      (env_names env provider)
+  in
+  stored @ envs
+
+let find_connection env provider ?(methods = [ "key" ]) () =
+  List.find_opt
+    (fun connection ->
+      connection.method_name = "env"
+      || List.mem connection.method_name methods)
+    (connections env provider)
+
+let connection_secret env connection =
+  match connection.value with
+  | Some (Credential.Key { key; _ }) when key <> "" -> Some key
+  | Some (Credential.OAuth { access; _ }) when access <> "" -> Some access
+  | Some _ -> None
+  | None -> (
+      match connection.env_name with
+      | Some name -> (
+          match env.getenv name with
+          | Some value when value <> "" -> Some value
+          | _ -> None)
+      | None -> None)
+
+let connection_org_id connection =
+  match connection.value with
+  | Some (Credential.Key { metadata = Some metadata; _ })
+  | Some (Credential.OAuth { metadata = Some metadata; _ }) -> (
+      match List.assoc_opt "orgID" metadata with
+      | Some (Json.String org) -> Some org
+      | _ -> None)
+  | _ -> None
+
+(* ---------- model resolution (ModelResolver + missing()) ---------- *)
+
+type resolved = {
+  snapshot : MC.snapshot;
+  model : MC.model_info;
+  secret : string option;
+  connection : connection option;
+}
+
+let missing env (ref : SM.model_ref) type_ =
+  let other =
+    List.find_map
+      (fun (snapshot : MC.snapshot) ->
+        if snapshot.provider.id <> ref.provider then None
+        else
+          List.find_opt
+            (fun (model : MC.model_info) ->
+              model.id = ref.id
+              && List.mem model.type_
+                   [ "chat"; "image"; "video"; "decision"; "transcription"; "speech" ])
+            snapshot.models)
+      env.catalog
+  in
+  match other with
+  | Some model ->
+      SM.Unsupported_model
+        {
+          provider = ref.provider;
+          model = ref.id;
+          capability = type_;
+          message =
+            Printf.sprintf "%s/%s is a %s model, not a %s model" ref.provider
+              ref.id
+              (if model.type_ = "" then "chat" else model.type_)
+              type_;
+        }
+  | None ->
+      SM.Model_not_found
+        {
+          provider = ref.provider;
+          model = ref.id;
+          message = Printf.sprintf "Model not found: %s/%s" ref.provider ref.id;
+        }
+
+let resolve env (ref : SM.model_ref) type_ =
+  match snapshot_of env ref.provider with
+  | None -> Error (missing env ref type_)
+  | Some snapshot -> (
+      match
+        List.find_opt
+          (fun (model : MC.model_info) -> model.id = ref.id)
+          snapshot.models
+      with
+      | None -> Error (missing env ref type_)
+      | Some model ->
+          if model.type_ <> type_ then Error (missing env ref type_)
+          else if
+            ref.variant <> None
+            && not
+                 (List.exists
+                    (fun (variant : MC.variant) ->
+                      Some variant.id = ref.variant)
+                    model.variants)
+          then
+            Error
+              (SM.Invalid_request
+                 {
+                   message =
+                     Printf.sprintf "Variant not found: %s"
+                       (Option.value ref.variant ~default:"");
+                   field = Some "model.variant";
+                 })
+          else
+            let connection = find_connection env ref.provider () in
+            let secret =
+              match setting_string model.settings "apiKey" with
+              | Some key when key <> "" -> Some key
+              | _ -> (
+                  match
+                    setting_string snapshot.provider.settings "apiKey"
+                  with
+                  | Some key when key <> "" -> Some key
+                  | _ ->
+                      Option.bind connection (connection_secret env))
+            in
+            Ok { snapshot; model; secret; connection })
+
+let require_secret resolved =
+  match resolved.secret with
+  | Some secret -> Ok secret
+  | None ->
+      (* Integration.AuthorizationError -> UnavailableError *)
+      Error
+        (SM.Unavailable
+           {
+             message = "Generation credentials are unavailable";
+             service = None;
+           })
+
+(* ---------- provider request execution ---------- *)
+
+let auth_for provider secret =
+  match provider with
+  | "google" -> Provider_transport.api_key ~header:"x-goog-api-key" secret
+  | "elevenlabs" -> Provider_transport.api_key ~header:"xi-api-key" secret
+  | "cartesia" -> Provider_transport.api_key ~header:"X-API-Key" secret
+  | "deepgram" ->
+      Provider_transport.Api_key
+        { header = "authorization"; prefix = "Token "; key = secret }
+  | "assemblyai" ->
+      Provider_transport.Api_key
+        { header = "authorization"; prefix = ""; key = secret }
+  | _ -> Provider_transport.api_key secret
+
+let provider_error provider (error : Provider_transport.error) =
+  let reason =
+    match error.status with
+    | Some (401 | 403) -> "authentication"
+    | Some 429 -> "rate_limit"
+    | Some (503 | 529) -> "overloaded"
+    | Some status when status >= 400 && status < 500 -> "invalid_request"
+    | _ -> (
+        match error.problem with
+        | "authentication" -> "authentication"
+        | "rate_limit" -> "rate_limit"
+        | "content_filter" -> "content_filter"
+        | "invalid_request" -> "invalid_request"
+        | _ -> "provider")
+  in
+  (* A request rejected before it was sent is the caller's mistake. *)
+  if reason = "invalid_request" && error.status = None then
+    SM.Invalid_request { message = error.message; field = None }
+  else
+    SM.Provider_request
+      {
+        provider;
+        reason;
+        message = error.message;
+        status = error.status;
+        retry_after_ms = error.retry_after_ms;
+      }
+
+let media_error provider (error : PM.error) =
+  if error.operation = "media.content_policy" then
+    SM.Provider_request
+      {
+        provider;
+        reason = "content_filter";
+        message = error.message;
+        status = None;
+        retry_after_ms = None;
+      }
+  else SM.Invalid_request { message = error.message; field = None }
+
+let base_url_of resolved route =
+  match setting_string resolved.model.settings "baseURL" with
+  | Some url when url <> "" -> Some url
+  | _ -> (
+      match setting_string resolved.snapshot.provider.settings "baseURL" with
+      | Some url when url <> "" -> Some url
+      | _ -> route.PM.base_url)
+
+let post env resolved route ~path ~body ?(content_type = "application/json")
+    ?(headers = []) secret =
+  match base_url_of resolved route with
+  | None ->
+      Error
+        (SM.Unsupported_model
+           {
+             provider = resolved.model.provider_id;
+             model = resolved.model.id;
+             capability = PM.kind_name route.PM.kind;
+             message =
+               Printf.sprintf
+                 "%s/%s has no %s API opencode can call (package %s)"
+                 resolved.model.provider_id resolved.model.id
+                 (PM.kind_name route.PM.kind)
+                 (Option.value resolved.model.package
+                    ~default:resolved.snapshot.provider.package);
+           })
+  | Some base ->
+      let request =
+        Provider_transport.make_request ~url:(join_url base path) ~body
+          ~headers:(("User-Agent", env.user_agent) :: headers)
+          ~auth:(auth_for resolved.model.provider_id secret) ~content_type ()
+      in
+      (match env.http request with
+       | Ok (info, body) -> Ok (info, body)
+       | Error error -> Error (provider_error resolved.model.provider_id error))
+
+let get env resolved route ~path secret =
+  match base_url_of resolved route with
+  | None ->
+      Error
+        (SM.Unavailable
+           { message = "Generation credentials are unavailable"; service = None })
+  | Some base ->
+      let request =
+        Provider_transport.make_request ~url:(join_url base path) ~body:""
+          ~headers:[ ("User-Agent", env.user_agent) ]
+          ~auth:(auth_for resolved.model.provider_id secret) ~method_:"GET"
+          ()
+      in
+      (match env.http request with
+       | Ok (info, body) -> Ok (info, body)
+       | Error error -> Error (provider_error resolved.model.provider_id error))
+
+let route_for resolved kind =
+  List.find_opt
+    (fun (route : PM.route) ->
+      route.kind = kind && route.provider = resolved.model.provider_id)
+    PM.routes
+
+let unsupported_route resolved kind =
+  SM.Unsupported_model
+    {
+      provider = resolved.model.provider_id;
+      model = resolved.model.id;
+      capability = PM.kind_name kind;
+      message =
+        Printf.sprintf "%s/%s has no %s API opencode can call (package %s)"
+          resolved.model.provider_id resolved.model.id (PM.kind_name kind)
+          (Option.value resolved.model.package
+             ~default:resolved.snapshot.provider.package);
+    }
+
+let parse_json_body provider body =
+  match Json.parse body with
+  | Ok json -> Ok json
+  | Error _ ->
+      Error
+        (SM.Provider_request
+           {
+             provider;
+             reason = "provider";
+             message = "Provider returned an invalid response";
+             status = None;
+             retry_after_ms = None;
+           })
+
+let usage_fields body =
+  let usage = Json.find "usage" body in
+  let tokens =
+    match usage with
+    | Some usage -> (
+        let input =
+          match Json.find "input_tokens" usage with
+          | Some v -> Json.as_float v
+          | None -> (
+              match Json.find "prompt_tokens" usage with
+              | Some v -> Json.as_float v
+              | None -> None)
+        in
+        let output =
+          match Json.find "output_tokens" usage with
+          | Some v -> Json.as_float v
+          | None -> (
+              match Json.find "completion_tokens" usage with
+              | Some v -> Json.as_float v
+              | None -> None)
+        in
+        if input = None && output = None then []
+        else
+          [
+            ( "tokens",
+              Json.Object
+                ((match input with
+                  | Some n -> [ ("input", Json.Number (Printf.sprintf "%g" n)) ]
+                  | None -> [])
+                @
+                match output with
+                | Some n -> [ ("output", Json.Number (Printf.sprintf "%g" n)) ]
+                | None -> []) );
+          ])
+    | None -> []
+  in
+  tokens
+
+let ( let* ) = Result.bind
+
+(* ---------- generate.image ---------- *)
+
+let image_body route (request : PM.image_request) =
+  match route.PM.id with
+  | "openai-images" -> Ok (PM.openai_images_body request)
+  | "meta-images" -> Ok (PM.meta_images_body request)
+  | "xai-images" -> Ok (PM.xai_images_body request)
+  | "zai-images" -> PM.zai_images_body request
+  | "google-images" -> PM.google_images_body request
+  | "minimax-images" -> Ok (PM.minimax_images_body request)
+  | "alibaba-images" -> PM.alibaba_images_body request
+  | "cloudflare-workers-ai-images" -> PM.cloudflare_images_body request
+  | _ -> Ok (PM.openai_images_body request)
+
+let generate_image env payload =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "image" in
+  let* secret = require_secret resolved in
+  match route_for resolved PM.Image with
+  | None -> Error (unsupported_route resolved PM.Image)
+  | Some route ->
+      let images =
+        match Json.find "images" payload with
+        | Some (Json.Array items) ->
+            List.filter_map
+              (fun item ->
+                match (string_field item "data", string_field item "mime") with
+                | Some data, Some mime ->
+                    Some (Printf.sprintf "data:%s;base64,%s" mime data)
+                | _ -> None)
+              items
+        | _ -> []
+      in
+      let request =
+        PM.image_request ~model:resolved.model.model_id
+          ~prompt:(Option.value (string_field payload "prompt") ~default:"")
+          ?n:(int_field payload "n") ?aspect:(string_field payload "aspect")
+          ?resolution:(string_field payload "resolution") ~images
+          ?native:(Json.find "native" payload) ()
+      in
+      (match image_body route request with
+       | Error error -> Error (media_error ref.provider error)
+       | Ok body ->
+           let path =
+             PM.path_of route ~model:resolved.model.model_id ~voice:""
+               ~edit:(images <> [])
+           in
+           let* _info, text =
+             post env resolved route ~path ~body:(Json.to_string body) secret
+           in
+           let* json = parse_json_body ref.provider text in
+           (match PM.decode_images route json with
+            | Error error -> Error (media_error ref.provider error)
+            | Ok result ->
+                (* URL results are downloaded so every image comes
+                   back inline. *)
+                let outputs =
+                  List.map
+                    (fun (kind, value) ->
+                      if kind = "b64" then
+                        Ok
+                          (Json.Object
+                             [
+                               ("type", Json.String "image");
+                               ("data", Json.String value);
+                               ("mime", Json.String "image/png");
+                             ])
+                      else
+                        let request =
+                          Provider_transport.make_request ~url:value ~body:""
+                            ~method_:"GET" ()
+                        in
+                        (match env.http request with
+                         | Ok (info, bytes) ->
+                             let mime =
+                               Option.value
+                                 (Provider_transport.header_value
+                                    "content-type" info.headers)
+                                 ~default:"image/png"
+                             in
+                             Ok
+                               (Json.Object
+                                  [
+                                    ("type", Json.String "image");
+                                    ( "data",
+                                      Json.String (base64_encode bytes) );
+                                    ("mime", Json.String mime);
+                                  ])
+                         | Error error ->
+                             Error (provider_error ref.provider error)))
+                    result.images
+                in
+                (match
+                   List.find_map
+                     (function Error e -> Some e | Ok _ -> None)
+                     outputs
+                 with
+                 | Some error -> Error error
+                 | None ->
+                     Ok
+                       (Json.Object
+                          ([ ( "images",
+                               Json.Array
+                                 (List.filter_map
+                                    (function Ok v -> Some v | Error _ -> None)
+                                    outputs) ) ]
+                          @ usage_fields json
+                          @ (match Json.find "native" json with
+                             | Some native -> [ ("native", native) ]
+                             | None -> [])
+                          @
+                          if result.warnings = [] then []
+                          else
+                            [
+                              ( "warnings",
+                                Json.Array
+                                  (List.map
+                                     (fun w -> Json.String w)
+                                     result.warnings) );
+                            ])))))
+
+(* ---------- generate.decisions ---------- *)
+
+let questions_of payload =
+  match Json.find "questions" payload with
+  | Some (Json.Array items) ->
+      List.filter_map
+        (fun item ->
+          match
+            ( string_field item "type",
+              string_field item "name",
+              string_field item "instructions" )
+          with
+          | Some "predicate", Some name, Some instructions ->
+              let criteria = Json.find "criteria" item in
+              Some
+                (PM.Predicate
+                   {
+                     name;
+                     instructions;
+                     criteria_true =
+                       Option.bind criteria (fun c -> string_field c "true");
+                     criteria_false =
+                       Option.bind criteria (fun c -> string_field c "false");
+                   })
+          | Some "choice", Some name, Some instructions ->
+              let choices =
+                match Json.find "choices" item with
+                | Some (Json.Array choices) ->
+                    List.filter_map
+                      (fun choice ->
+                        match choice with
+                        | Json.String value -> Some (value, None)
+                        | Json.Object _ ->
+                            Option.map
+                              (fun value ->
+                                (value, string_field choice "description"))
+                              (string_field choice "value")
+                        | _ -> None)
+                      choices
+                | _ -> []
+              in
+              Some (PM.Choice { name; instructions; choices })
+          | Some "score", Some name, Some instructions ->
+              let labels =
+                match Json.find "labels" item with
+                | Some (Json.Array labels) ->
+                    List.filter_map
+                      (function Json.String s -> Some s | _ -> None)
+                      labels
+                | _ -> []
+              in
+              Some (PM.Score { name; instructions; labels })
+          | _ -> None)
+        items
+  | _ -> []
+
+let decision_parts payload =
+  match Json.find "input" payload with
+  | Some (Json.Array items) ->
+      List.map
+        (fun item ->
+          match string_field item "type" with
+          | Some "file" -> (
+              match (string_field item "data", string_field item "mime") with
+              | Some data, Some mime ->
+                  PM.Image_part (Printf.sprintf "data:%s;base64,%s" mime data)
+              | _ -> PM.Text_part "")
+          | Some "text" ->
+              PM.Text_part (Option.value (string_field item "text") ~default:"")
+          | _ -> PM.Json_part item)
+        items
+  | _ -> []
+
+let answer_json = function
+  | PM.Predicate_answer { name; probability } ->
+      Json.Object
+        [
+          ("type", Json.String "predicate");
+          ("name", Json.String name);
+          ("probability", Json.Number (Printf.sprintf "%g" probability));
+        ]
+  | PM.Choice_answer { name; choice; probabilities; confidence } ->
+      Json.Object
+        [
+          ("type", Json.String "choice");
+          ("name", Json.String name);
+          ("choice", Json.String choice);
+          ( "probabilities",
+            Json.Object
+              (List.map
+                 (fun (k, v) -> (k, Json.Number (Printf.sprintf "%g" v)))
+                 probabilities) );
+          ("confidence", Json.Number (Printf.sprintf "%g" confidence));
+        ]
+  | PM.Score_answer { name; score; probabilities; confidence } ->
+      Json.Object
+        [
+          ("type", Json.String "score");
+          ("name", Json.String name);
+          ("score", Json.Number (Printf.sprintf "%g" score));
+          ( "probabilities",
+            Json.Array
+              (List.map
+                 (fun (index, label, p) ->
+                   Json.Object
+                     [
+                       ("index", Json.Number (string_of_int index));
+                       ("label", Json.String label);
+                       ("probability", Json.Number (Printf.sprintf "%g" p));
+                     ])
+                 probabilities) );
+          ("confidence", Json.Number (Printf.sprintf "%g" confidence));
+        ]
+  | PM.Refusal_answer { name; message } ->
+      Json.Object
+        ([ ("type", Json.String "refusal"); ("name", Json.String name) ]
+        @
+        match message with
+        | Some message -> [ ("message", Json.String message) ]
+        | None -> [])
+
+let generate_decisions env payload =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "decision" in
+  let* secret = require_secret resolved in
+  match route_for resolved PM.Decision with
+  | None -> Error (unsupported_route resolved PM.Decision)
+  | Some route ->
+      let questions = questions_of payload in
+      let body =
+        match route.PM.id with
+        | "cloudflare-run-decisions" ->
+            PM.cloudflare_decisions_body ~model:resolved.model.model_id
+              ~input_json:payload
+        | _ ->
+            PM.openai_decisions_body ~model:resolved.model.model_id
+              ~input:(decision_parts payload) ~questions
+              ?native:(Json.find "native" payload) ()
+      in
+      let path =
+        if route.PM.path = "" then "/" ^ resolved.model.model_id
+        else
+          PM.path_of route ~model:resolved.model.model_id ~voice:""
+            ~edit:false
+      in
+      let* _info, text =
+        post env resolved route ~path ~body:(Json.to_string body) secret
+      in
+      let* json = parse_json_body ref.provider text in
+      let json =
+        if route.PM.id = "cloudflare-run-decisions" then
+          Option.value (PM.cloudflare_decisions_unwrap json) ~default:json
+        else json
+      in
+      (match PM.decode_decisions route ~questions json with
+       | Error error -> Error (media_error ref.provider error)
+       | Ok answers ->
+           Ok
+             (Json.Object
+                ([ ( "answers",
+                     Json.Array (List.map answer_json answers) ) ]
+                @ usage_fields json
+                @
+                match Json.find "native" json with
+                | Some native -> [ ("native", native) ]
+                | None -> [])))
+
+(* ---------- generate.transcription ---------- *)
+
+let multipart_body fields file =
+  let boundary = "----opencode" ^ string_of_int (Random.int 1_000_000_000) in
+  let buf = Buffer.create 1024 in
+  List.iter
+    (fun (name, value) ->
+      Buffer.add_string buf
+        (Printf.sprintf
+           "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+           boundary name value))
+    fields;
+  (match file with
+   | Some (name, filename, mime, bytes) ->
+       Buffer.add_string buf
+         (Printf.sprintf
+            "--%s\r\nContent-Disposition: form-data; name=\"%s\"; \
+             filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+            boundary name filename mime);
+       Buffer.add_string buf bytes;
+       Buffer.add_string buf "\r\n"
+   | None -> ());
+  Buffer.add_string buf (Printf.sprintf "--%s--\r\n" boundary);
+  (boundary, Buffer.contents buf)
+
+let generate_transcription env payload =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "transcription" in
+  let* secret = require_secret resolved in
+  match route_for resolved PM.Transcription with
+  | None -> Error (unsupported_route resolved PM.Transcription)
+  | Some route ->
+      let audio = Json.find "audio" payload in
+      let audio_data =
+        Option.bind audio (fun a -> string_field a "data")
+        |> Option.value ~default:""
+      in
+      let audio_mime =
+        Option.bind audio (fun a -> string_field a "mime")
+        |> Option.value ~default:"audio/mpeg"
+      in
+      let audio_bytes = PM.base64_decode audio_data in
+      let request =
+        PM.transcription_request ~model:resolved.model.model_id
+          ?language:(string_field payload "language")
+          ?prompt:(string_field payload "prompt")
+          ?native:(Json.find "native" payload) ()
+      in
+      let path =
+        PM.path_of route ~model:resolved.model.model_id ~voice:"" ~edit:false
+      in
+      let finish text =
+        let* json = parse_json_body ref.provider text in
+        match PM.decode_transcription route json with
+        | Error error -> Error (media_error ref.provider error)
+        | Ok result ->
+            Ok
+              (Json.Object
+                 ([ ("text", Json.String result.text) ]
+                 @ (match result.language with
+                    | Some language -> [ ("language", Json.String language) ]
+                    | None -> [])
+                 @ (match result.duration with
+                    | Some duration ->
+                        [ ("duration", Json.Number (Printf.sprintf "%g" duration)) ]
+                    | None -> [])
+                 @ usage_fields json
+                 @
+                 match Json.find "native" json with
+                 | Some native -> [ ("native", native) ]
+                 | None -> []))
+      in
+      (match route.PM.id with
+       | "openai-transcription" | "elevenlabs-transcription" ->
+           let fields =
+             if route.PM.id = "openai-transcription" then
+               PM.openai_transcription_fields request
+             else PM.elevenlabs_transcription_fields request
+           in
+           let boundary, body =
+             multipart_body fields
+               (Some ("file", "audio", audio_mime, audio_bytes))
+           in
+           let* _info, text =
+             post env resolved route ~path ~body
+               ~content_type:("multipart/form-data; boundary=" ^ boundary)
+               secret
+           in
+           finish text
+       | "google-transcription" ->
+           let body =
+             PM.google_transcription_body
+               {
+                 request with
+                 audio_url =
+                   Some
+                     (Printf.sprintf "data:%s;base64,%s" audio_mime
+                        audio_data);
+               }
+           in
+           let* _info, text =
+             post env resolved route ~path ~body:(Json.to_string body) secret
+           in
+           finish text
+       | "deepgram-transcription" ->
+           let query = PM.deepgram_transcription_query request in
+           let path = if query = "" then path else path ^ "?" ^ query in
+           let* _info, text =
+             post env resolved route ~path ~body:audio_bytes
+               ~content_type:audio_mime secret
+           in
+           finish text
+       | "assemblyai-transcription" ->
+           (* Queued: upload, submit, poll once per second until the
+              job settles (retryBeforeSecondRequest: never resubmit). *)
+           let* _info, upload_text =
+             post env resolved route ~path:"/v2/upload" ~body:audio_bytes
+               ~content_type:"application/octet-stream" secret
+           in
+           let* upload_json = parse_json_body ref.provider upload_text in
+           let audio_url =
+             Option.value (string_field upload_json "upload_url") ~default:""
+           in
+           let body =
+             PM.assemblyai_transcription_body
+               { request with audio_url = Some audio_url }
+           in
+           let* _info, submit_text =
+             post env resolved route ~path ~body:(Json.to_string body) secret
+           in
+           let* submit_json = parse_json_body ref.provider submit_text in
+           let id = Option.value (string_field submit_json "id") ~default:"" in
+           let rec poll attempts =
+             let* _info, text =
+               get env resolved route ~path:(path ^ "/" ^ url_encode id) secret
+             in
+             let* json = parse_json_body ref.provider text in
+             match PM.assemblyai_job_status json with
+             | `Completed -> finish text
+             | `Failed | `Unknown ->
+                 Error
+                   (SM.Provider_request
+                      {
+                        provider = ref.provider;
+                        reason = "provider";
+                        message =
+                          Option.value (string_field json "error")
+                            ~default:"Transcription failed";
+                        status = None;
+                        retry_after_ms = None;
+                      })
+             | `Pending ->
+                 if attempts <= 0 then
+                   Error
+                     (SM.Provider_request
+                        {
+                          provider = ref.provider;
+                          reason = "provider";
+                          message = "Transcription timed out";
+                          status = None;
+                          retry_after_ms = None;
+                        })
+                 else begin
+                   Unix.sleepf 1.0;
+                   poll (attempts - 1)
+                 end
+           in
+           poll 600
+       | _ ->
+           Error (unsupported_route resolved PM.Transcription))
+
+(* ---------- generate.speech ---------- *)
+
+let speech_body route (request : PM.speech_request) =
+  match route.PM.id with
+  | "openai-speech" -> PM.openai_speech_body request
+  | "cartesia-speech" -> Ok (PM.cartesia_speech_body request)
+  | "deepgram-speech" -> Ok (PM.deepgram_speech_body request)
+  | "elevenlabs-speech" -> Ok (PM.elevenlabs_speech_body request)
+  | "xai-speech" -> Ok (PM.xai_speech_body request)
+  | "google-speech" -> Ok (PM.google_speech_body request)
+  | _ -> PM.openai_speech_body request
+
+let generate_speech env payload =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "speech" in
+  let* secret = require_secret resolved in
+  match route_for resolved PM.Speech with
+  | None -> Error (unsupported_route resolved PM.Speech)
+  | Some route ->
+      let format = string_field payload "format" in
+      let request =
+        PM.speech_request ~model:resolved.model.model_id
+          ~text:(Option.value (string_field payload "text") ~default:"")
+          ?voice:(string_field payload "voice")
+          ?instructions:(string_field payload "instructions") ?format
+          ?speed:(float_field payload "speed")
+          ?language:(string_field payload "language")
+          ?native:(Json.find "native" payload) ()
+      in
+      (match speech_body route request with
+       | Error error -> Error (media_error ref.provider error)
+       | Ok body ->
+           let path =
+             PM.path_of route ~model:resolved.model.model_id
+               ~voice:(Option.value request.voice ~default:"") ~edit:false
+           in
+           let path =
+             if route.PM.id = "deepgram-speech" then
+               let query = PM.deepgram_speech_query request in
+               if query = "" then path else path ^ "?" ^ query
+             else path
+           in
+           let headers =
+             if route.PM.id = "cartesia-speech" then
+               [ ("Cartesia-Version", "2025-04-16") ]
+             else []
+           in
+           let* info, bytes =
+             post env resolved route ~path ~body:(Json.to_string body)
+               ~headers secret
+           in
+           (* Google returns base64 audio in JSON. *)
+           let bytes =
+             if route.PM.id = "google-speech" then
+               match Json.parse bytes with
+               | Ok json -> (
+                   match
+                     Option.bind (Json.find "candidates" json) (function
+                       | Json.Array (first :: _) ->
+                           Option.bind (Json.find "content" first) (fun c ->
+                               Json.find "parts" c)
+                       | _ -> None)
+                   with
+                   | Some (Json.Array parts) ->
+                       List.fold_left
+                         (fun acc part ->
+                           match Json.find "inlineData" part with
+                           | Some inline ->
+                               acc
+                               ^ PM.base64_decode
+                                   (Option.value
+                                      (string_field inline "data")
+                                      ~default:"")
+                           | None -> acc)
+                         "" parts
+                   | _ -> bytes)
+               | Error _ -> bytes
+             else bytes
+           in
+           let mime =
+             match
+               Provider_transport.header_value "content-type" info.headers
+             with
+             | Some mime when route.PM.id <> "google-speech" -> mime
+             | _ -> SM.speech_mime format
+           in
+           Ok (mime, bytes))
+
+(* ---------- generate.video ---------- *)
+
+(* Video protocols (xai/openrouter/minimax/seedance/google
+   interactions): start submits a job, get polls it. The public job
+   id is ours; the provider job id stays server-side. *)
+let video_route provider =
+  match provider with
+  | "xai" -> Some ("https://api.x.ai/v1", "/videos/generations", "/videos")
+  | "openrouter" -> Some ("https://openrouter.ai/api/v1", "/videos", "/videos")
+  | "minimax" ->
+      Some ("https://api.minimax.io/v1", "/video_generation", "/query/video_generation")
+  | "google" ->
+      Some
+        ( "https://generativelanguage.googleapis.com/v1beta",
+          "/interactions",
+          "/interactions" )
+  | _ -> None
+
+let video_create env payload =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "video" in
+  let* secret = require_secret resolved in
+  match video_route ref.provider with
+  | None -> Error (unsupported_route resolved PM.Image)
+  | Some (default_base, start_path, _status_path) ->
+      let base =
+        match setting_string resolved.model.settings "baseURL" with
+        | Some url when url <> "" -> url
+        | _ -> (
+            match setting_string resolved.snapshot.provider.settings "baseURL" with
+            | Some url when url <> "" -> url
+            | _ -> default_base)
+      in
+      let body =
+        Json.Object
+          ([
+             ("model", Json.String resolved.model.model_id);
+             ( "prompt",
+               Json.String
+                 (Option.value (string_field payload "prompt") ~default:"") );
+           ]
+          @ (match float_field payload "duration" with
+             | Some duration ->
+                 [ ("duration", Json.Number (Printf.sprintf "%g" duration)) ]
+             | None -> [])
+          @ (match string_field payload "aspect" with
+             | Some aspect -> [ ("aspect_ratio", Json.String aspect) ]
+             | None -> [])
+          @ (match string_field payload "resolution" with
+             | Some resolution -> [ ("resolution", Json.String resolution) ]
+             | None -> [])
+          @
+          match Json.find "sound" payload with
+          | Some (Json.Bool sound) -> [ ("sound", Json.Bool sound) ]
+          | _ -> [])
+      in
+      let request =
+        Provider_transport.make_request ~url:(join_url base start_path)
+          ~body:(Json.to_string body)
+          ~headers:[ ("User-Agent", env.user_agent) ]
+          ~auth:(auth_for ref.provider secret) ()
+      in
+      (match env.http request with
+       | Error error -> Error (provider_error ref.provider error)
+       | Ok (_info, text) ->
+           let* json = parse_json_body ref.provider text in
+           let provider_id =
+             match string_field json "id" with
+             | Some id -> Some id
+             | None -> string_field json "task_id"
+           in
+           (match provider_id with
+            | None ->
+                Error
+                  (SM.Provider_request
+                     {
+                       provider = ref.provider;
+                       reason = "provider";
+                       message =
+                         Printf.sprintf "%s/%s returned no video job"
+                           ref.provider ref.id;
+                       status = None;
+                       retry_after_ms = None;
+                     })
+            | Some provider_id ->
+                let id = "vid_" ^ Message.Identifier.ascending () in
+                Hashtbl.replace env.video_jobs id (ref, provider_id);
+                Ok
+                  (Json.Object
+                     [
+                       ("id", Json.String id);
+                       ("status", Json.String "running");
+                     ])))
+
+let video_get env id =
+  match Hashtbl.find_opt env.video_jobs id with
+  | None ->
+      Error
+        (SM.Video_not_found
+           { id; message = Printf.sprintf "Video not found: %s" id })
+  | Some (ref, provider_id) -> (
+      let* resolved = resolve env ref "video" in
+      let* secret = require_secret resolved in
+      match video_route ref.provider with
+      | None ->
+          Error
+            (SM.Video_not_found
+               { id; message = Printf.sprintf "Video not found: %s" id })
+      | Some (default_base, _start_path, status_path) ->
+          let base =
+            match setting_string resolved.model.settings "baseURL" with
+            | Some url when url <> "" -> url
+            | _ -> default_base
+          in
+          let url =
+            if ref.provider = "minimax" then
+              join_url base status_path ^ "?task_id=" ^ url_encode provider_id
+            else join_url base (status_path ^ "/" ^ url_encode provider_id)
+          in
+          let request =
+            Provider_transport.make_request ~url ~body:""
+              ~headers:[ ("User-Agent", env.user_agent) ]
+              ~auth:(auth_for ref.provider secret) ~method_:"GET" ()
+          in
+          (match env.http request with
+           | Error error ->
+               (* A read the provider refuses fails the same way on
+                  the next poll: report failed, not an error. *)
+               if error.status <> None then
+                 Ok
+                   (Json.Object
+                      [
+                        ("id", Json.String id);
+                        ("status", Json.String "error");
+                        ("error", Json.String error.message);
+                      ])
+               else Error (provider_error ref.provider error)
+           | Ok (_info, text) ->
+               let* json = parse_json_body ref.provider text in
+               let status =
+                 Option.value (string_field json "status") ~default:"running"
+                 |> String.lowercase_ascii
+               in
+               let url =
+                 match Json.find "video" json with
+                 | Some video -> string_field video "url"
+                 | None -> (
+                     match Json.find "unsigned_urls" json with
+                     | Some (Json.Array (Json.String url :: _)) -> Some url
+                     | _ -> string_field json "url")
+               in
+               if
+                 List.mem status
+                   [ "completed"; "succeeded"; "success"; "done" ]
+               then
+                 match url with
+                 | Some url ->
+                     Ok
+                       (Json.Object
+                          [
+                            ("id", Json.String id);
+                            ("status", Json.String "completed");
+                            ( "videos",
+                              Json.Array
+                                [
+                                  Json.Object
+                                    [
+                                      ("url", Json.String url);
+                                      ("mime", Json.String "video/mp4");
+                                    ];
+                                ] );
+                          ])
+                 | None ->
+                     Ok
+                       (Json.Object
+                          [
+                            ("id", Json.String id);
+                            ("status", Json.String "error");
+                            ( "error",
+                              Json.String
+                                (Printf.sprintf
+                                   "%s/%s returned no video" ref.provider
+                                   ref.id) );
+                          ])
+               else if
+                 List.mem status [ "failed"; "error"; "cancelled"; "canceled" ]
+               then
+                 Ok
+                   (Json.Object
+                      [
+                        ("id", Json.String id);
+                        ("status", Json.String "error");
+                        ( "error",
+                          Json.String
+                            (Option.value (string_field json "error")
+                               ~default:"Video generation failed") );
+                      ])
+               else
+                 Ok
+                   (Json.Object
+                      [
+                        ("id", Json.String id);
+                        ("status", Json.String "running");
+                      ])))
+
+let generate_ops env : SM.generate_ops =
+  {
+    text =
+      (fun ~prompt ~model ->
+        (* Resolution first: a named model of another type is
+           unsupported, an unknown one not found, before the runner
+           is asked. *)
+        match model with
+        | Some ref -> (
+            match resolve env ref "chat" with
+            | Error error -> Error error
+            | Ok _ -> env.text_generate ~prompt ~model)
+        | None -> env.text_generate ~prompt ~model);
+    image = generate_image env;
+    decisions = generate_decisions env;
+    transcription = generate_transcription env;
+    speech = generate_speech env;
+    video_create = video_create env;
+    video_get = video_get env;
+  }
+
+(* ---------- voice offered() ---------- *)
+
+type offer = {
+  info : SM.voice_model;
+  connection : connection option;
+  model_info : MC.model_info option;
+  custom : bool;
+}
+
+let realtime_config (model : MC.model_info) =
+  match model.body with
+  | Some body -> Json.find "realtime" body
+  | None -> None
+
+let non_empty = function Some "" | None -> None | Some _ as v -> v
+
+let configured_base_url (model : MC.model_info option) =
+  non_empty
+    (Option.bind model (fun model -> setting_string model.settings "baseURL"))
+
+let configured_key (model : MC.model_info option) =
+  non_empty
+    (Option.bind model (fun model -> setting_string model.settings "apiKey"))
+
+let has_direct_access (model : MC.model_info) =
+  (match realtime_config model with
+   | Some config -> string_field config "auth" = Some "none"
+   | None -> false)
+  || configured_key (Some model) <> None
+
+let resolve_transports (engine : SM.voice_engine) (model : MC.model_info option) =
+  let configured =
+    Option.bind model (fun model ->
+        Option.bind (realtime_config model) (fun config ->
+            match Json.find "transports" config with
+            | Some (Json.Array items) ->
+                Some
+                  (List.filter_map
+                     (function Json.String s -> Some s | _ -> None)
+                     items)
+            | _ -> None))
+  in
+  match configured with
+  | None | Some [] -> engine.SM.transports
+  | Some transports ->
+      List.filter (fun t -> List.mem t engine.SM.transports) transports
+
+let voices_of env provider api =
+  match snapshot_of env provider with
+  | None -> []
+  | Some snapshot ->
+      snapshot.models
+      |> List.filter (fun (model : MC.model_info) ->
+             model.type_ = "realtime" && model.package = Some api
+             && model.status <> "deprecated"
+             && model.capabilities.tools
+             && List.exists
+                  (fun output ->
+                    String.length output >= 5
+                    && String.sub output 0 5 = "audio")
+                  model.capabilities.output)
+      |> List.sort (fun a b -> compare b.MC.released a.MC.released)
+
+let realtime_models env =
+  List.concat_map
+    (fun (snapshot : MC.snapshot) ->
+      List.filter
+        (fun (model : MC.model_info) ->
+          model.type_ = "realtime" && model.enabled
+          && model.status <> "deprecated")
+        snapshot.models)
+    env.catalog
+
+let offered env =
+  let realtime = realtime_models env in
+  let offered_ids = Hashtbl.create 16 in
+  let source (engine : SM.voice_engine) =
+    match find_connection env engine.SM.provider () with
+    | Some connection -> Some (engine.SM.provider, connection)
+    | None ->
+        if engine.SM.engine_id <> "openai-live" then None
+        else
+          Option.map
+            (fun connection -> ("opencode", connection))
+            (find_connection env "opencode" ~methods:[ "key"; "oauth" ] ())
+  in
+  let built_ins =
+    List.concat_map
+      (fun (engine : SM.voice_engine) ->
+        let found = source engine in
+        let provider =
+          match found with Some (provider, _) -> provider | None -> engine.SM.provider
+        in
+        let voices = voices_of env provider engine.SM.api in
+        let matched =
+          List.filter
+            (fun (model : MC.model_info) ->
+              model.provider_id = provider
+              && List.exists
+                   (fun (voice : MC.model_info) -> voice.id = model.model_id)
+                   voices)
+            realtime
+        in
+        let configured = List.exists has_direct_access matched in
+        let offer ~model_id ~name ?model ?override () =
+          (match model with
+           | Some (model : MC.model_info) ->
+               Hashtbl.replace offered_ids
+                 (model.provider_id ^ "/" ^ model.id) ()
+           | None -> ());
+          let target_provider, target_connection =
+            match override with
+            | Some (provider, connection) -> (provider, Some connection)
+            | None ->
+                ( provider,
+                  Option.map snd found )
+          in
+          let transports = resolve_transports engine model in
+          let available =
+            transports <> []
+            && (target_connection <> None
+               || (match model with
+                   | Some model -> has_direct_access model
+                   | None -> false))
+          in
+          {
+            info =
+              {
+                SM.model = model_id;
+                name;
+                engine;
+                provider = target_provider;
+                transports;
+                available;
+              };
+            connection = target_connection;
+            model_info = model;
+            custom = false;
+          }
+        in
+        let primary =
+          if found = None && not configured then
+            List.map
+              (fun (voice : MC.model_info) ->
+                offer ~model_id:voice.id ~name:voice.name ())
+              voices
+          else
+            List.map
+              (fun (model : MC.model_info) ->
+                offer ~model_id:model.id ~name:model.name ~model ())
+              matched
+        in
+        if engine.SM.engine_id <> "openai-live" || provider = "opencode" then
+          primary
+        else
+          match find_connection env "opencode" ~methods:[ "key"; "oauth" ] () with
+          | None -> primary
+          | Some hosted ->
+              let hosted_voices = voices_of env "opencode" engine.SM.api in
+              let hosted_matched =
+                List.filter
+                  (fun (model : MC.model_info) ->
+                    model.provider_id = "opencode"
+                    && realtime_config model = None
+                    && List.exists
+                         (fun (voice : MC.model_info) ->
+                           voice.id = model.model_id)
+                         hosted_voices)
+                  realtime
+              in
+              primary
+              @ List.map
+                  (fun (model : MC.model_info) ->
+                    offer
+                      ~model_id:("opencode/" ^ model.id)
+                      ~name:model.name ~model
+                      ~override:("opencode", hosted) ())
+                  hosted_matched)
+      SM.voice_engines
+  in
+  let custom =
+    List.filter_map
+      (fun (model : MC.model_info) ->
+        if
+          Hashtbl.mem offered_ids (model.provider_id ^ "/" ^ model.id)
+          || realtime_config model = None
+        then None
+        else
+          let config = Option.get (realtime_config model) in
+          match
+            List.find_opt
+              (fun engine ->
+                Some engine.SM.engine_id = string_field config "protocol")
+              SM.voice_engines
+          with
+          | None -> None
+          | Some engine ->
+              let transports = resolve_transports engine (Some model) in
+              if transports = [] then None
+              else
+                let methods =
+                  if model.provider_id = "opencode" then [ "key"; "oauth" ]
+                  else [ "key" ]
+                in
+                let connection =
+                  find_connection env model.provider_id ~methods ()
+                in
+                let auth =
+                  Option.value (string_field config "auth")
+                    ~default:"ephemeral"
+                in
+                let has_endpoint =
+                  model.provider_id = engine.SM.provider
+                  || configured_base_url (Some model) <> None
+                in
+                let has_credential =
+                  auth = "none" || configured_key (Some model) <> None
+                  ||
+                  match connection with
+                  | Some connection ->
+                      auth <> "direct"
+                      || connection.method_name = "env"
+                      || connection.method_name = "key"
+                  | None -> false
+                in
+                Some
+                  {
+                    info =
+                      {
+                        SM.model = model.provider_id ^ "/" ^ model.id;
+                        name = model.name;
+                        engine;
+                        provider = model.provider_id;
+                        transports;
+                        available = has_endpoint && has_credential;
+                      };
+                    connection;
+                    model_info = Some model;
+                    custom = true;
+                  })
+      realtime
+  in
+  let available_custom = List.filter (fun o -> o.info.available) custom in
+  let unavailable_custom =
+    List.filter (fun o -> not o.info.available) custom
+  in
+  available_custom @ built_ins @ unavailable_custom
+
+(* ---------- Realtime.connect ---------- *)
+
+let iso8601_of_ms ms =
+  let seconds = float_of_int ms /. 1000. in
+  let tm = Unix.gmtime seconds in
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.000Z" (tm.tm_year + 1900)
+    (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min tm.tm_sec
+
+let realtime_error provider (error : Provider_transport.error) =
+  (* REJECTED tags -> InvalidRequestError, else UnavailableError. *)
+  match error.status with
+  | Some (400 | 404 | 413 | 422) ->
+      SM.Invalid_request { message = error.message; field = None }
+  | _ ->
+      SM.Unavailable { message = error.message; service = Some provider }
+
+let realtime_post env ~route ~url ~secret ~body ~content_type ~headers =
+  let auth =
+    match secret with
+    | Some secret when secret <> "" ->
+        if route = "gemini-live" then
+          Provider_transport.api_key ~header:"x-goog-api-key" secret
+        else Provider_transport.api_key secret
+    | _ -> Provider_transport.No_auth
+  in
+  let request =
+    Provider_transport.make_request ~url ~body ~headers ~auth ~content_type ()
+  in
+  match env.http request with
+  | Ok (_info, text) -> Ok text
+  | Error error -> Error error
+
+let direct_websocket env ~route ~url ~auth ~secret =
+  let token =
+    if auth = "none" then "" else Option.value secret ~default:""
+  in
+  if auth = "direct" && token = "" then
+    Error
+      (SM.Invalid_request
+         {
+           message = Printf.sprintf "%s direct auth requires an API key" route;
+           field = None;
+         })
+  else
+    Ok
+      (Json.Object
+         [
+           ("type", Json.String "websocket");
+           ("url", Json.String url);
+           ("token", Json.String token);
+           ( "expiresAt",
+             Json.Number
+               (string_of_int ((env.now_ms () + 3_600_000) / 1000)) );
+         ])
+
+let ws_url base =
+  let base = trim_slashes base in
+  if String.length base >= 5 && String.sub base 0 5 = "https" then
+    "wss" ^ String.sub base 5 (String.length base - 5)
+  else if String.length base >= 4 && String.sub base 0 4 = "http" then
+    "ws" ^ String.sub base 4 (String.length base - 4)
+  else base
+
+let strip_version_suffix url =
+  List.fold_left
+    (fun url suffix ->
+      let len = String.length url and slen = String.length suffix in
+      if len >= slen && String.sub url (len - slen) slen = suffix then
+        String.sub url 0 (len - slen)
+      else url)
+    url [ "/v1alpha"; "/v1beta" ]
+
+let realtime_connect env ~(engine : SM.voice_engine) ~model ~session ~transport ~secret ~base_url
+    ~headers ~auth =
+  let transport_type =
+    Option.value (string_field transport "type") ~default:""
+  in
+  if not (List.mem transport_type engine.SM.transports) then
+    Error
+      (SM.Invalid_request
+         {
+           message =
+             Printf.sprintf "%s only supports %s transport" model
+               (String.concat ", " engine.SM.transports);
+           field = None;
+         })
+  else
+    let session_json =
+      let fields =
+        match session with
+        | Some (Json.Object fields) ->
+            List.filter (fun (k, _) -> k <> "model") fields
+        | _ -> []
+      in
+      Json.Object (fields @ [ ("model", Json.String model) ])
+    in
+    let invalid_response route =
+      SM.Unavailable
+        {
+          message = Printf.sprintf "%s returned an invalid response" route;
+          service = Some engine.SM.provider;
+        }
+    in
+    let client_secret base body =
+      match
+        realtime_post env ~route:engine.SM.engine_id
+          ~url:(join_url base "/realtime/client_secrets") ~secret
+          ~body:(Json.to_string body) ~content_type:"application/json"
+          ~headers
+      with
+      | Error error -> Error (realtime_error engine.SM.provider error)
+      | Ok text -> (
+          match Json.parse text with
+          | Ok json -> (
+              match
+                (string_field json "value", float_field json "expires_at")
+              with
+              | Some value, Some expires ->
+                  Ok
+                    (Json.Object
+                       [
+                         ("type", Json.String "websocket");
+                         ( "url",
+                           Json.String
+                             (ws_url base ^ "/realtime?model="
+                             ^ url_encode model) );
+                         ("token", Json.String value);
+                         ( "expiresAt",
+                           Json.Number
+                             (Printf.sprintf "%g" expires) );
+                       ])
+              | _ -> Error (invalid_response engine.SM.engine_id))
+          | Error _ -> Error (invalid_response engine.SM.engine_id))
+    in
+    match engine.SM.engine_id with
+    | "openai-live" ->
+        let base = Option.value base_url ~default:"https://api.openai.com/v1" in
+        let body =
+          Json.Object
+            [ ("session", session_json); ("transport", transport) ]
+        in
+        (match
+           realtime_post env ~route:"openai-live"
+             ~url:(join_url base "/live/sessions") ~secret
+             ~body:(Json.to_string body) ~content_type:"application/json"
+             ~headers
+         with
+         | Error error -> Error (realtime_error engine.SM.provider error)
+         | Ok text -> (
+             match Json.parse text with
+             | Ok json -> (
+                 match
+                   Option.bind (Json.find "transport" json) (fun t ->
+                       string_field t "sdp")
+                 with
+                 | Some sdp ->
+                     Ok
+                       (Json.Object
+                          [
+                            ("type", Json.String "webrtc");
+                            ("sdp", Json.String sdp);
+                          ])
+                 | None -> Error (invalid_response "openai-live"))
+             | Error _ -> Error (invalid_response "openai-live")))
+    | "openai-realtime" ->
+        let base = Option.value base_url ~default:"https://api.openai.com/v1" in
+        if transport_type = "websocket" then
+          if auth <> "ephemeral" then
+            direct_websocket env ~route:"openai-realtime"
+              ~url:(ws_url base ^ "/realtime?model=" ^ url_encode model)
+              ~auth ~secret
+          else
+            client_secret base
+              (Json.Object
+                 [
+                   ( "expires_after",
+                     Json.Object
+                       [
+                         ("anchor", Json.String "created_at");
+                         ("seconds", Json.Number "60");
+                       ] );
+                   ("session", session_json);
+                 ])
+        else
+          let sdp =
+            Option.value (string_field transport "sdp") ~default:""
+          in
+          let boundary, body =
+            multipart_body
+              [ ("sdp", sdp); ("session", Json.to_string session_json) ]
+              None
+          in
+          let query =
+            match int_field transport "dcid" with
+            | Some dcid -> "?dcid=" ^ string_of_int dcid
+            | None -> ""
+          in
+          (match
+             realtime_post env ~route:"openai-realtime"
+               ~url:(join_url base "/realtime/calls" ^ query) ~secret ~body
+               ~content_type:("multipart/form-data; boundary=" ^ boundary)
+               ~headers
+           with
+           | Error error -> Error (realtime_error engine.SM.provider error)
+           | Ok sdp ->
+               Ok
+                 (Json.Object
+                    [
+                      ("type", Json.String "webrtc");
+                      ("sdp", Json.String sdp);
+                    ]))
+    | "xai-realtime" ->
+        let base = Option.value base_url ~default:"https://api.x.ai/v1" in
+        if auth <> "ephemeral" then
+          direct_websocket env ~route:"xai-realtime"
+            ~url:(ws_url base ^ "/realtime?model=" ^ url_encode model) ~auth
+            ~secret
+        else
+          client_secret base
+            (Json.Object
+               [
+                 ( "expires_after",
+                   Json.Object [ ("seconds", Json.Number "60") ] );
+               ])
+    | "gemini-live" ->
+        let base =
+          Option.value base_url
+            ~default:"https://generativelanguage.googleapis.com/v1beta"
+        in
+        let ws_base = strip_version_suffix (ws_url base) in
+        let ws_path =
+          "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        in
+        if auth <> "ephemeral" then
+          direct_websocket env ~route:"gemini-live" ~url:(ws_base ^ ws_path)
+            ~auth ~secret
+        else
+          let now = env.now_ms () in
+          let expires_at = now + 60_000 in
+          let setup_fields =
+            match session with
+            | Some (Json.Object fields) ->
+                List.filter (fun (k, _) -> k <> "model") fields
+            | _ -> []
+          in
+          let body =
+            Json.Object
+              [
+                ("uses", Json.Number "1");
+                ( "expireTime",
+                  Json.String (iso8601_of_ms (now + (30 * 60_000))) );
+                ( "newSessionExpireTime",
+                  Json.String (iso8601_of_ms expires_at) );
+                ( "bidiGenerateContentSetup",
+                  Json.Object
+                    (setup_fields
+                    @ [ ("model", Json.String ("models/" ^ model)) ]) );
+              ]
+          in
+          (match
+             realtime_post env ~route:"gemini-live"
+               ~url:(join_url base "/auth_tokens") ~secret
+               ~body:(Json.to_string body) ~content_type:"application/json"
+               ~headers
+           with
+           | Error error -> Error (realtime_error engine.SM.provider error)
+           | Ok text -> (
+               match Json.parse text with
+               | Ok json -> (
+                   match string_field json "name" with
+                   | Some name ->
+                       Ok
+                         (Json.Object
+                            [
+                              ("type", Json.String "websocket");
+                              ( "url",
+                                Json.String (ws_base ^ ws_path ^ "Constrained") );
+                              ("token", Json.String name);
+                              ( "expiresAt",
+                                Json.Number
+                                  (string_of_int (expires_at / 1000)) );
+                            ])
+                   | None -> Error (invalid_response "gemini-live"))
+               | Error _ -> Error (invalid_response "gemini-live")))
+    | _ ->
+        Error
+          (SM.Invalid_request
+             {
+               message =
+                 Printf.sprintf "Unsupported voice engine: %s"
+                   engine.SM.engine_id;
+               field = None;
+             })
+
+(* ---------- voice session (voice.ts session) ---------- *)
+
+let voice_connect env (offer_info : SM.voice_model) ~session ~transport =
+  let offers = offered env in
+  match
+    List.find_opt (fun offer -> offer.info.model = offer_info.model) offers
+  with
+  | None ->
+      Error
+        (SM.Invalid_request
+           {
+             message =
+               Printf.sprintf "Unsupported voice model: %s. This server lists %s."
+                 offer_info.model
+                 (match offers with
+                  | [] -> "none"
+                  | _ ->
+                      String.concat ", "
+                        (List.map (fun o -> o.info.model) offers));
+             field = None;
+           })
+  | Some offer ->
+      let engine = offer.info.engine in
+      let base_url = configured_base_url offer.model_info in
+      if offer.custom && offer.info.provider <> engine.SM.provider && base_url = None
+      then
+        Error
+          (SM.Unavailable
+             {
+               service = Some offer.info.provider;
+               message =
+                 Printf.sprintf
+                   "Voice model %s requires settings.baseURL on provider %s."
+                   offer.info.model offer.info.provider;
+             })
+      else
+        let auth =
+          match Option.bind offer.model_info realtime_config with
+          | Some config ->
+              Option.value (string_field config "auth") ~default:"ephemeral"
+          | None -> "ephemeral"
+        in
+        let model_headers =
+          match Option.bind offer.model_info (fun m -> m.MC.headers) with
+          | Some headers -> headers
+          | None -> []
+        in
+        let access =
+          if auth = "none" then
+            Some (None, base_url, model_headers, auth)
+          else
+            let resolved =
+              Option.bind offer.connection (connection_secret env)
+            in
+            let secret =
+              match resolved with
+              | Some _ as secret -> secret
+              | None -> configured_key offer.model_info
+            in
+            (match secret with
+             | None -> None
+             | Some secret ->
+                 if offer.info.provider <> "opencode" then
+                   (* Non-console: key credentials only. *)
+                   (match offer.connection with
+                    | Some { method_name = "oauth"; _ }
+                      when configured_key offer.model_info = None ->
+                        None
+                    | _ -> Some (Some secret, base_url, model_headers, auth))
+                 else if base_url = None then None
+                 else if
+                   auth = "direct"
+                   &&
+                   match offer.connection with
+                   | Some { method_name = "oauth"; _ } -> true
+                   | _ -> false
+                 then None
+                 else
+                   let headers =
+                     match
+                       Option.bind offer.connection connection_org_id
+                     with
+                     | Some org ->
+                         ("x-opencode-org-id", org)
+                         :: List.filter
+                              (fun (k, _) -> k <> "x-opencode-org-id")
+                              model_headers
+                     | None -> model_headers
+                   in
+                   Some (Some secret, base_url, headers, auth))
+        in
+        (match access with
+         | None ->
+             Error
+               (SM.Unavailable
+                  {
+                    service =
+                      Some
+                        (if offer.custom then offer.info.provider
+                         else engine.SM.provider);
+                    message =
+                      (if offer.custom then
+                         Printf.sprintf
+                           "Voice needs an API key on the server for \
+                            provider %s (or realtime.auth: \"none\" for \
+                            keyless local endpoints)."
+                           offer.info.provider
+                       else if engine.SM.engine_id = "openai-live" then
+                         SM.missing_live_key_message
+                       else SM.missing_key_message engine.SM.provider);
+                  })
+         | Some (secret, base_url, headers, auth) ->
+             let model =
+               match offer.model_info with
+               | Some model -> model.model_id
+               | None -> offer.info.model
+             in
+             realtime_connect env ~engine ~model ~session ~transport ~secret
+               ~base_url ~headers ~auth)
+
+let voice_ops env : SM.voice_ops =
+  {
+    models = (fun () -> List.map (fun offer -> offer.info) (offered env));
+    connect = voice_connect env;
+  }
+
+let configure env =
+  SM.configure ~generate_ops:(generate_ops env) ~voice_ops:(voice_ops env) ()
