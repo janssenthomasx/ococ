@@ -1,0 +1,300 @@
+(* Session message model aligned with opencode packages/schema:
+   session-message.ts (Session.Message.Info), session-id.ts,
+   identifier.ts, model.ts (Model.Ref), tool.ts (Tool.Content),
+   token-usage.ts, session-error.ts.
+
+   Current opencode has no separate "part" records in the current
+   contract: an assistant message carries [content], an array of
+   AssistantContent tagged [text] / [reasoning] / [tool]. The old
+   message.part.* surface is V1-only. Field names below follow the
+   original JSON naming (providerID, credentialID, rawFinish, ...).
+   Times are DateTimeUtcFromMillis: milliseconds since epoch. *)
+
+module Identifier = struct
+  (* identifier.ts: 26 chars, 12 hex chars of time/counter then
+     14 base62 random chars. ascending for msg_, descending for ses_. *)
+  let chars =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+  let last_timestamp = ref 0L
+  let counter = ref 0
+
+  let create ~descending =
+    let timestamp =
+      Int64.of_float (Unix.gettimeofday () *. 1000.)
+    in
+    if timestamp <> !last_timestamp then begin
+      last_timestamp := timestamp;
+      counter := 0
+    end;
+    incr counter;
+    let current =
+      Int64.add (Int64.shift_left timestamp 12) (Int64.of_int !counter)
+    in
+    let value = if descending then Int64.lognot current else current in
+    let time =
+      String.init 12 (fun i ->
+          let byte_index = i / 2 in
+          let byte =
+            Int64.to_int
+              (Int64.logand
+                 (Int64.shift_right_logical value (40 - (8 * byte_index)))
+                 0xffL)
+          in
+          let nibble = if i mod 2 = 0 then byte lsr 4 else byte land 0xf in
+          "0123456789abcdef".[nibble])
+    in
+    let random =
+      String.init 14 (fun _ -> chars.[Random.int 62])
+    in
+    time ^ random
+
+  let ascending () = create ~descending:false
+  let descending () = create ~descending:true
+end
+
+let () = Random.self_init ()
+
+(* Session.Message.ID: "msg_" ^ ascending() *)
+let create_id () = "msg_" ^ Identifier.ascending ()
+
+(* Session.ID: "ses_" ^ descending() *)
+let create_session_id () = "ses_" ^ Identifier.descending ()
+
+type json =
+  | Null
+  | Bool of bool
+  | Int of int
+  | Float of float
+  | String of string
+  | Array of json list
+  | Object of (string * json) list
+
+(* Model.Ref *)
+type model_ref = { id : string; providerID : string; variant : string option }
+
+let parse_model_ref input =
+  match String.index_opt input '/' with
+  | None | Some 0 -> invalid_arg ("Invalid model reference: " ^ input)
+  | Some provider_end ->
+      let providerID = String.sub input 0 provider_end in
+      let rest =
+        String.sub input (provider_end + 1)
+          (String.length input - provider_end - 1)
+      in
+      let id, variant =
+        match String.index_opt rest '#' with
+        | None -> (rest, None)
+        | Some i ->
+            ( String.sub rest 0 i,
+              Some (String.sub rest (i + 1) (String.length rest - i - 1)) )
+      in
+      if
+        id = "" || String.contains providerID '#'
+        || (match variant with
+            | Some v -> v = "" || String.contains v '#'
+            | None -> false)
+      then invalid_arg ("Invalid model reference: " ^ input);
+      { id; providerID; variant }
+
+let model_ref_to_string ref =
+  ref.providerID ^ "/" ^ ref.id
+  ^ (match ref.variant with None -> "" | Some v -> "#" ^ v)
+
+(* SessionError.Error *)
+type error = {
+  type_ : string;
+  message : string;
+  status : int option;
+  retryAfterMs : int option;
+}
+
+(* TokenUsage.Info *)
+type tokens = {
+  input : float;
+  output : float;
+  reasoning : float;
+  cache_read : float;
+  cache_write : float;
+}
+
+(* Tool.Content *)
+type tool_content =
+  | ToolText of { text : string }
+  | ToolFile of { uri : string; mime : string; name : string option }
+
+(* Session.Message.ToolState, tagged by status *)
+type tool_state =
+  | Streaming of { input : string }
+  | Running of {
+      input : (string * json) list;
+      metadata : (string * json) list;
+      data : json option;
+    }
+  | Completed of {
+      input : (string * json) list;
+      content : tool_content list;
+      metadata : (string * json) list option;
+    }
+  | Error of {
+      input : (string * json) list;
+      error : error;
+      content : tool_content list option;
+      metadata : (string * json) list option;
+    }
+
+let tool_state_status = function
+  | Streaming _ -> "streaming"
+  | Running _ -> "running"
+  | Completed _ -> "completed"
+  | Error _ -> "error"
+
+(* Session.Message.AssistantContent, tagged by type.
+   This is the current-contract equivalent of message parts. *)
+type assistant_content =
+  | Text of { text : string; native : (string * json) list option }
+  | Reasoning of {
+      text : string;
+      native : (string * json) list option;
+      time_created : int64 option;
+      time_completed : int64 option;
+    }
+  | Tool of {
+      id : string;
+      name : string;
+      executed : bool option;
+      native : (string * json) list option;
+      state : tool_state;
+      time_created : int64;
+      time_ran : int64 option;
+      time_completed : int64 option;
+    }
+
+let assistant_content_type = function
+  | Text _ -> "text"
+  | Reasoning _ -> "reasoning"
+  | Tool _ -> "tool"
+
+type base = {
+  id : string;
+  metadata : (string * json) list option;
+  time_created : int64;
+}
+
+let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
+
+let base ?metadata () =
+  { id = create_id (); metadata; time_created = now_ms () }
+
+(* Session.Message.Info variants used by the core chain so far.
+   Remaining original variants (location-switched, skill, shell,
+   compaction) join when their segments land; see report gaps. *)
+type t =
+  | User of {
+      base : base;
+      text : string;
+      files : json list option;
+      agents : json list option;
+      skills : json list option;
+    }
+  | Assistant of {
+      base : base;
+      agent : string;
+      model : model_ref;
+      credentialID : string option;
+      content : assistant_content list;
+      finish : string option;
+      rawFinish : string option;
+      cost : float option;
+      tokens : tokens option;
+      error : error option;
+      time_first_token : int64 option;
+      time_streamed : int64 option;
+      time_completed : int64 option;
+    }
+  | System of { base : base; text : string; description : string option }
+  | Synthetic of { base : base; text : string; description : string option }
+  | AgentSelected of {
+      base : base;
+      agent : string;
+      previous : string option;
+    }
+  | ModelSelected of {
+      base : base;
+      model : model_ref;
+      previous : model_ref option;
+    }
+  | Idle of { base : base; outcome : string; error : error option }
+
+let type_name = function
+  | User _ -> "user"
+  | Assistant _ -> "assistant"
+  | System _ -> "system"
+  | Synthetic _ -> "synthetic"
+  | AgentSelected _ -> "agent-switched"
+  | ModelSelected _ -> "model-switched"
+  | Idle _ -> "idle"
+
+let base_of = function
+  | User m -> m.base
+  | Assistant m -> m.base
+  | System m -> m.base
+  | Synthetic m -> m.base
+  | AgentSelected m -> m.base
+  | ModelSelected m -> m.base
+  | Idle m -> m.base
+
+let id message = (base_of message).id
+
+let time_created message = (base_of message).time_created
+
+let user ?metadata ?files ?agents ?skills text =
+  User { base = base ?metadata (); text; files; agents; skills }
+
+let system ?metadata ?description text =
+  System { base = base ?metadata (); text; description }
+
+let synthetic ?metadata ?description text =
+  Synthetic { base = base ?metadata (); text; description }
+
+let assistant ?metadata ?credentialID ?finish ?rawFinish ?cost ?tokens
+    ?error ~agent ~model content =
+  Assistant
+    {
+      base = base ?metadata ();
+      agent;
+      model;
+      credentialID;
+      content;
+      finish;
+      rawFinish;
+      cost;
+      tokens;
+      error;
+      time_first_token = None;
+      time_streamed = None;
+      time_completed = None;
+    }
+
+let assistant_text ?metadata ?credentialID ?finish ?cost ?tokens ~agent
+    ~model text =
+  assistant ?metadata ?credentialID ?finish ?cost ?tokens ~agent ~model
+    [ Text { text; native = None } ]
+
+let idle ?metadata ?error outcome =
+  Idle { base = base ?metadata (); outcome; error }
+
+(* Display/search text: user/system/synthetic text, or the assistant
+   text content joined in order. Reasoning and tool content excluded,
+   matching the original search index reading assistant text. *)
+let text_of = function
+  | User m -> m.text
+  | System m -> m.text
+  | Synthetic m -> m.text
+  | Assistant m ->
+      m.content
+      |> List.filter_map (function
+           | Text t -> Some t.text
+           | Reasoning _ | Tool _ -> None)
+      |> String.concat ""
+  | AgentSelected _ | ModelSelected _ | Idle _ -> ""

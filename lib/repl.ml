@@ -8,9 +8,9 @@ let print_history output session =
   | [] -> output_string output "(history empty)\n"
   | messages ->
       List.iter
-        (fun (m : Session.message) ->
-          Printf.fprintf output "%s: %s\n"
-            (Session.role_to_string m.role) m.content)
+        (fun m ->
+          Printf.fprintf output "%s: %s\n" (Message.type_name m)
+            (Message.text_of m))
         messages
 
 let help_text =
@@ -58,9 +58,9 @@ let run_with ~input ~output ?(responder = default_responder) session =
             Printf.fprintf output "unknown command: %s\n" text;
             loop ()
         | _ ->
-            Session.add_user session text;
+            ignore (Session.add_user session text);
             let reply = responder session text in
-            Session.add_assistant session reply;
+            ignore (Session.add_assistant session reply);
             Printf.fprintf output "%s\n" reply;
             flush output;
             loop ())

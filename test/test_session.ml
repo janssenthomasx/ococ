@@ -23,13 +23,15 @@ let read_all path =
 let () =
   (* Session history order and clear *)
   let s = Session.create "ses_test" in
-  Session.add_user s "hello";
-  Session.add_assistant s "hi";
+  ignore (Session.add_user s "hello");
+  ignore (Session.add_assistant s "hi");
   assert (Session.count s = 2);
   (match Session.history s with
    | [ a; b ] ->
-       assert (a.Session.content = "hello");
-       assert (b.Session.content = "hi")
+       assert (Message.type_name a = "user");
+       assert (Message.text_of a = "hello");
+       assert (Message.type_name b = "assistant");
+       assert (Message.text_of b = "hi")
    | _ -> assert false);
   Session.clear s;
   assert (Session.count s = 0);
