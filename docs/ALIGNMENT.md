@@ -177,9 +177,11 @@ stdout/stderr/退出码全部一致。
   按钮、image 真实像素、hover/鼠标未完）；open 数据来自本地
   store 而非 server 同步；usage Console limits 真实拉取未接；
   connect 子视图未逐屏渲染。
-- server：machine mux pty/mcp/forward 通道类、iroh 载体、
-  persist/hibernate/resume 未做；pty 无外部 daemon（重启丢失、
-  handoff null、VT 模拟为物理行模型）；space/machine 持久化
+- server：machine mux pty/mcp/forward 通道类未做；iroh 载体/relay
+  策略与 link persist/hibernate/resume 已做（无原生 @number0/iroh
+  QUIC binding，listen 报 no Iroh build、link 走 WebSocket）；pty
+  外部 daemon 已做（协议 v9、ownership、handoff ticket、pipe
+  进程，VT 模拟为物理行模型）；space/machine 持久化
   attach_db 需 cli serve 调用；generate speech 非流式、video
   专有字段/blob 未完；单线程 server/runner。
 - plugin Effect：Schema 子集、interrupt 为 Promise race 近似、

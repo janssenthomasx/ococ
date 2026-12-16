@@ -978,6 +978,11 @@ type ciphers = {
   mutable received : int;
   send_mutex : Mutex.t;
   receive_mutex : Mutex.t;
+  (* Hibernation persist hooks (link.ts open): called in the same
+     synchronous step as the cipher change, with the plaintext, so a
+     saved state never holds a nonce already used. *)
+  mutable on_encrypt : (string -> unit) option;
+  mutable on_decrypt : (string -> unit) option;
 }
 
 let make_ciphers ?(interval = rekey_interval) ?(sent = 0) ?(received = 0) transport =
@@ -988,6 +993,8 @@ let make_ciphers ?(interval = rekey_interval) ?(sent = 0) ?(received = 0) transp
     received;
     send_mutex = Mutex.create ();
     receive_mutex = Mutex.create ();
+    on_encrypt = None;
+    on_decrypt = None;
   }
 
 let cipher_encrypt ciphers plaintext =
@@ -996,6 +1003,9 @@ let cipher_encrypt ciphers plaintext =
       ciphers.sent <- ciphers.sent + 1;
       if ciphers.sent mod ciphers.interval = 0 then
         Noise.transport_rekey_send ciphers.transport;
+      (match ciphers.on_encrypt with
+       | Some hook -> (try hook plaintext with _ -> ())
+       | None -> ());
       Ok ciphertext
   | Error _ as error -> error
 
@@ -1005,6 +1015,9 @@ let cipher_decrypt ciphers ciphertext =
       ciphers.received <- ciphers.received + 1;
       if ciphers.received mod ciphers.interval = 0 then
         Noise.transport_rekey_receive ciphers.transport;
+      (match ciphers.on_decrypt with
+       | Some hook -> (try hook plaintext with _ -> ())
+       | None -> ());
       Ok plaintext
   | Error _ as error -> error
 
@@ -1830,6 +1843,7 @@ module Mux = struct
     on_control : string -> unit;
     on_open : (incoming -> unit) option;
     on_close : unit -> unit;
+    on_state_change : (unit -> unit) option;
     mutex : Mutex.t;
     condition : Condition.t;
     mutable closed : bool;
@@ -2202,7 +2216,13 @@ module Mux = struct
                 with _ -> false
               in
               Mutex.unlock session.ciphers.send_mutex;
-              if sent then go () else close_session session))
+              if sent then begin
+                (match session.on_state_change with
+                 | Some hook -> (try hook () with _ -> ())
+                 | None -> ());
+                go ()
+              end
+              else close_session session))
     in
     go ()
 
@@ -2509,6 +2529,9 @@ module Mux = struct
               | Ok frame -> (
                   try
                     handle_frame session frame;
+                    (match session.on_state_change with
+                     | Some hook -> (try hook () with _ -> ())
+                     | None -> ());
                     if session.closed then () else go ()
                   with _ -> close_session session)))
     in
@@ -2517,7 +2540,7 @@ module Mux = struct
   let open_session carrier ciphers ~role ?(budgets = default_budgets)
       ?(relayed = false) ?(send_settings = true)
       ?(supported = [ "bulk-read"; "bulk-write" ]) ?initial_state ~on_control
-      ?on_open ?(on_close = fun () -> ()) () =
+      ?on_open ?(on_close = fun () -> ()) ?on_state_change () =
     let session =
       {
         carrier;
@@ -2529,6 +2552,7 @@ module Mux = struct
         on_control;
         on_open;
         on_close;
+        on_state_change;
         mutex = Mutex.create ();
         condition = Condition.create ();
         closed = false;
@@ -2746,12 +2770,17 @@ type machine_entry = {
   mutable refused : refusal option;
 }
 
+(* machines.ts RelayMode: whether this home's Iroh endpoint uses n0's
+   public relays or custom relay servers. *)
+type relay_mode = Public_relays | Custom_relays
+
 type registry = {
   identity : identity;
   machines : (string, machine_entry) Hashtbl.t;
   mutex : Mutex.t;
   db : Sqlite_store.t option ref;
   drivers : (string, driver) Hashtbl.t;
+  mutable relay_mode : relay_mode;
 }
 
 and driver = {
@@ -2781,7 +2810,41 @@ let make_registry identity =
     mutex = Mutex.create ();
     db = ref None;
     drivers = Hashtbl.create 4;
+    relay_mode = Public_relays;
   }
+
+let configure_relays registry mode = registry.relay_mode <- mode
+
+(* machines.ts relayPolicy: direct Iroh and WebSocket links stay
+   unthrottled at 4 MiB chunks; n0 public relays use 64 KiB chunks and
+   1 home-global bulk permit per direction; custom relays 256 KiB
+   chunks and 4 permits. *)
+let relay_policy ~relayed mode =
+  if not relayed then (4 * 1024 * 1024, None)
+  else
+    match mode with
+    | Custom_relays -> (256 * 1024, Some 4)
+    | Public_relays -> (64 * 1024, Some 1)
+
+let connection_relayed connection =
+  match connection.carrier.describe with
+  | None -> false
+  | Some describe -> (
+      match describe () with
+      | Json.Object fields -> (
+          match List.assoc_opt "type" fields with
+          | Some (Json.String "iroh") -> (
+              match List.assoc_opt "route" fields with
+              | Some (Json.Object route) ->
+                  List.assoc_opt "path" route = Some (Json.String "relayed")
+              | _ -> false)
+          | _ -> false)
+      | _ -> false)
+
+let transfer_chunk_bytes registry connection =
+  fst
+    (relay_policy ~relayed:(connection_relayed connection)
+       registry.relay_mode)
 
 let _registry_identity registry = registry.identity
 
@@ -3177,11 +3240,11 @@ let cleanup_connection registry connection =
     Mutex.lock registry.mutex;
     (match Hashtbl.find_opt registry.machines connection.machine with
      | Some entry ->
-         if entry.connection = Some connection then entry.connection <- None
+         if entry.connection == Some connection then entry.connection <- None
      | None -> ());
     (match Hashtbl.find_opt registry.drivers connection.machine with
      | Some driver ->
-         if driver.driver_connection = Some connection then
+         if driver.driver_connection == Some connection then
            driver.driver_connection <- None
      | None -> ());
     Mutex.unlock registry.mutex
@@ -3730,7 +3793,327 @@ let driver_output driver id =
 (* Full home-side serve: handshake + hello within the deadline, then
    register the connection and start its reader. Protocol-mismatch
    hellos get the hello-refused hint before refusal (link.ts). *)
-let serve registry carrier =
+(* --- hibernation persist/resume (link.ts Resumable + resume,
+   workerd-machine-link.ts attachment) ---
+
+   What [resume] needs to carry on a link [serve] was serving, with no
+   handshake and no hello: the machine the handshake proved, the hello
+   the driver is given, and both ciphers as they stand. Its JSON form
+   fits a Durable Object WebSocket attachment (2,048-byte limit). The
+   transport inside is a live key and nonce: whoever holds it must
+   keep a single copy in use. Cipher keys are base64url and nonces
+   decimal strings, so a nonce past 2^53 keeps every digit. *)
+
+type resumable = {
+  res_machine : string;
+  res_hello : hello;
+  (* The worker key the handshake proved, base64url. Absent in a state
+     saved before it was carried. *)
+  res_key : string option;
+  res_transport : Noise.snapshot;
+  (* Present on protocol 4 (mux-v1) links so a hibernating socket
+     restores channel 1 credits and IDs. *)
+  mux_state : Mux.resumable_state option;
+}
+
+let cipher_state_json key nonce =
+  Json.Object
+    [
+      ("key", Json.String (base64url_encode key));
+      ("nonce", Json.String (Int64.to_string nonce));
+    ]
+
+let resumable_json state =
+  Json.Object
+    ([
+       ("machine", Json.String state.res_machine);
+       ("hello", state.res_hello.raw);
+     ]
+    @ (match state.res_key with
+       | Some key -> [ ("key", Json.String key) ]
+       | None -> [])
+    @ [
+        ( "transport",
+          Json.Object
+            [
+              ( "send",
+                cipher_state_json state.res_transport.Noise.send_key
+                  state.res_transport.Noise.send_nonce );
+              ( "receive",
+                cipher_state_json state.res_transport.Noise.receive_key
+                  state.res_transport.Noise.receive_nonce );
+            ] );
+      ]
+    @
+    match state.mux_state with
+    | None -> []
+    | Some mux ->
+        [
+          ( "mux",
+            Json.Object
+              [
+                ("cs", Json.Number (string_of_int mux.Mux.cs));
+                ("cr", Json.Number (string_of_int mux.Mux.cr));
+                ("cc", Json.Number (string_of_int mux.Mux.cc));
+                ("cw", Json.Number (string_of_int mux.Mux.cw));
+                ("nc", Json.Number (string_of_int mux.Mux.nc));
+                ("lr", Json.Number (string_of_int mux.Mux.lr));
+                ("mb", Json.Number (string_of_int mux.Mux.mb));
+                ("ps", Json.Bool mux.Mux.ps);
+              ] );
+        ])
+
+let int_in_range json name low high =
+  match Json.find name json with
+  | Some value -> (
+      match Json.as_int value with
+      | Some n when n >= low && n <= high -> Some n
+      | _ -> None)
+  | None -> None
+
+let parse_cipher_state json =
+  match (string_field json "key", string_field json "nonce") with
+  | Some key, Some nonce -> (
+      match (base64url_decode key, Int64.of_string_opt nonce) with
+      | Some key, Some nonce when String.length key = 32 && nonce >= 0L ->
+          Some (key, nonce)
+      | _ -> None)
+  | _ -> None
+
+let parse_resumable json =
+  match
+    ( string_field json "machine",
+      Json.find "hello" json,
+      Json.find "transport" json )
+  with
+  | Some machine, Some hello_json, Some transport -> (
+      match parse_hello (Json.to_string hello_json) with
+      | Error _ -> None
+      | Ok hello -> (
+          match
+            ( Json.find "send" transport,
+              Json.find "receive" transport )
+          with
+          | Some send, Some receive -> (
+              match (parse_cipher_state send, parse_cipher_state receive) with
+              | Some (send_key, send_nonce), Some (receive_key, receive_nonce)
+                ->
+                  let mux =
+                    match Json.find "mux" json with
+                    | None -> Some None
+                    | Some mux_json -> (
+                        match
+                          ( int_in_range mux_json "cs" 0 Mux.max_window,
+                            int_in_range mux_json "cr" 0 Mux.max_window,
+                            int_in_range mux_json "cc" 0 Mux.max_window,
+                            int_in_range mux_json "cw"
+                              Mux.initial_control_credit Mux.max_window,
+                            int_in_range mux_json "nc" 2 Mux.max_window,
+                            int_in_range mux_json "lr" 0 Mux.max_window,
+                            int_in_range mux_json "mb" 1024 Mux.max_payload,
+                            Json.find "ps" mux_json )
+                        with
+                        | ( Some cs,
+                            Some cr,
+                            Some cc,
+                            Some cw,
+                            Some nc,
+                            Some lr,
+                            Some mb,
+                            Some (Json.Bool ps) ) ->
+                            Some
+                              (Some
+                                 { Mux.cs; cr; cc; cw; nc; lr; mb; ps })
+                        | _ -> None)
+                  in
+                  Option.map
+                    (fun mux_state ->
+                      {
+                        res_machine = machine;
+                        res_hello = hello;
+                        res_key = string_field json "key";
+                        res_transport =
+                          {
+                            Noise.send_key;
+                            send_nonce;
+                            receive_key;
+                            receive_nonce;
+                          };
+                        mux_state;
+                      })
+                    mux
+              | _ -> None)
+          | _ -> None))
+  | _ -> None
+
+(* A link's state in a socket's attachment, with its version, so an
+   attachment from another version is not resumed. *)
+let attachment_json state =
+  match resumable_json state with
+  | Json.Object fields -> Json.Object (("v", Json.Number "1") :: fields)
+  | json -> json
+
+let parse_attachment json =
+  match Json.find "v" json with
+  | Some value when Json.as_int value = Some 1 -> parse_resumable json
+  | _ -> None
+
+(* The sockets some live holder claims, so a second holder over the
+   same state leaves them alone: two copies of one link's ciphers
+   would encrypt under the same key and nonce. Keyed by the state id
+   the caller supplies (a Durable Object's ctx on workerd). *)
+let claimed_sockets : (string, (string, unit) Hashtbl.t) Hashtbl.t =
+  Hashtbl.create 4
+
+let claim_socket ~state_id ~socket_id =
+  let sockets =
+    match Hashtbl.find_opt claimed_sockets state_id with
+    | Some sockets -> sockets
+    | None ->
+        let sockets = Hashtbl.create 4 in
+        Hashtbl.replace claimed_sockets state_id sockets;
+        sockets
+  in
+  if Hashtbl.mem sockets socket_id then false
+  else begin
+    Hashtbl.replace sockets socket_id ();
+    true
+  end
+
+let release_socket ~state_id ~socket_id =
+  match Hashtbl.find_opt claimed_sockets state_id with
+  | Some sockets -> Hashtbl.remove sockets socket_id
+  | None -> ()
+
+(* A link past its hello: its frames or mux session, and [persist]
+   told of every cipher change from now on. [persist] is called with
+   the state once its hello is read, then after every transport
+   message it encrypts or decrypts; [None] while a message is half
+   across in either direction. *)
+let open_connection registry carrier ~machine ~key ~hello ~ciphers
+    ?mux_state ?(send_settings = true) ?persist ?budgets () =
+  let is_mux = hello.protocol = 4 in
+  let sending = ref false in
+  let receiving = ref false in
+  let cleared = ref false in
+  let connection =
+    {
+      machine;
+      key = Option.value key ~default:"";
+      hello;
+      carrier;
+      ciphers;
+      alive = true;
+      pending = Hashtbl.create 16;
+      pending_mutex = Mutex.create ();
+      next_req = 0;
+      inbox = Queue.create ();
+      mux = None;
+      handler = None;
+    }
+  in
+  let clear () =
+    match persist with
+    | None -> ()
+    | Some persist ->
+        if not !cleared then begin
+          cleared := true;
+          persist None
+        end
+  in
+  let save () =
+    match persist with
+    | None -> ()
+    | Some persist ->
+        if !sending || !receiving then clear ()
+        else
+          let mux_snapshot =
+            if is_mux then
+              match connection.mux with
+              | Some mux -> Mux.snapshot mux
+              | None -> None
+            else None
+          in
+          if is_mux && mux_snapshot = None then clear ()
+          else
+            (* A failed cipher ends the link: nothing is resumable. *)
+            match Noise.transport_snapshot ciphers.transport with
+            | Error _ -> clear ()
+            | Ok transport ->
+                cleared := false;
+                persist
+                  (Some
+                     {
+                       res_machine = machine;
+                       res_hello = hello;
+                       res_key = key;
+                       res_transport = transport;
+                       mux_state = mux_snapshot;
+                     })
+  in
+  (match persist with
+   | None -> ()
+   | Some _ ->
+       ciphers.on_encrypt <-
+         Some
+           (fun plaintext ->
+             sending :=
+               (if is_mux then Mux.continues plaintext
+                else frame_continues plaintext);
+             (* On mux links, clear immediately so a mid-turn state
+                never persists an un-applied frame; the mux session
+                calls save again after applying it. *)
+             if is_mux then clear () else save ());
+       ciphers.on_decrypt <-
+         Some
+           (fun plaintext ->
+             receiving :=
+               (if is_mux then Mux.continues plaintext
+                else frame_continues plaintext);
+             if is_mux then clear () else save ()));
+  if is_mux then begin
+    let relayed = connection_relayed connection in
+    connection.mux <-
+      Some
+        (Mux.open_session carrier ciphers ~role:Mux.Home
+           ?budgets ~relayed ~send_settings ?initial_state:mux_state
+           ~on_control:(fun bytes ->
+             match Json.parse bytes with
+             | Ok json ->
+                 if string_field json "type" = Some "hello" then
+                   raise Refused;
+                 dispatch_message connection json
+             | Error _ -> raise Refused)
+           ~on_close:(fun () -> cleanup_connection registry connection)
+           ~on_state_change:save ())
+  end;
+  Mutex.lock registry.mutex;
+  (match Hashtbl.find_opt registry.machines machine with
+   | Some entry ->
+       (match entry.connection with
+        | Some old -> old.alive <- false
+        | None -> ());
+       entry.connection <- Some connection;
+       entry.refused <- None
+   | None ->
+       Mutex.unlock registry.mutex;
+       raise Refused);
+  Mutex.unlock registry.mutex;
+  (match connection.mux with
+   | Some _ -> ()
+   | None -> ignore (Thread.create (reader_loop registry) connection));
+  (match Hashtbl.find_opt registry.drivers machine with
+   | Some driver -> driver_connect driver connection
+   | None -> ());
+  save ();
+  connection
+
+(* The home's side of a connection to a worker. Runs the handshake,
+   then requires the worker's first message to be a valid hello.
+   [hello_refused] is called once a hello-refused hint has been handed
+   to the carrier, so an endpoint that drops refused handshakes at
+   once can close gracefully and let the hint reach the worker. *)
+let serve ?persist ?hello_refused ?budgets registry carrier =
   let machine, key, ciphers =
     accept_handshake carrier ~identity:registry.identity
       ~authenticate:(authenticate registry) ()
@@ -3758,58 +4141,45 @@ let serve registry carrier =
                  [ ("recommendedVersion", Json.String worker_version) ]
                else [])
            in
-           (try write_frames carrier ciphers (Json.to_string hint) with _ -> ())
+           (try write_frames carrier ciphers (Json.to_string hint) with _ -> ());
+           (match hello_refused with
+            | Some hook -> (try hook () with _ -> ())
+            | None -> ())
        | Protocol_error -> ());
       raise Refused
   | Ok hello ->
-      let connection =
-        {
-          machine;
-          key;
-          hello;
-          carrier;
-          ciphers;
-          alive = true;
-          pending = Hashtbl.create 16;
-          pending_mutex = Mutex.create ();
-          next_req = 0;
-          inbox = Queue.create ();
-          mux = None;
-          handler = None;
-        }
+      open_connection registry carrier ~machine ~key:(Some key) ~hello
+        ~ciphers ?persist ?budgets ()
+
+(* Carries on a link [serve] was serving, from the state [persist]
+   last saved, over the same carrier: no handshake and no hello, so
+   the worker sees nothing happen. [Refused] when the state holds no
+   usable cipher, or a protocol 4 hello without mux state. The caller
+   must have stopped the copy it resumes from, and [interval] must be
+   the one the link was served with. *)
+let resume ?persist ?budgets ?(interval = rekey_interval) registry carrier
+    state =
+  match Noise.restore_transport state.res_transport with
+  | Error _ -> raise Refused
+  | Ok transport ->
+      if state.res_hello.protocol = 4 && state.mux_state = None then raise Refused;
+      (* Only the count since the last rekey matters, and it stays
+         exact however large the nonce. *)
+      let ciphers =
+        make_ciphers ~interval
+          ~sent:
+            (Int64.to_int
+               (Int64.rem state.res_transport.Noise.send_nonce
+                  (Int64.of_int interval)))
+          ~received:
+            (Int64.to_int
+               (Int64.rem state.res_transport.Noise.receive_nonce
+                  (Int64.of_int interval)))
+          transport
       in
-      if hello.protocol = 4 then
-        connection.mux <-
-          Some
-            (Mux.open_session carrier ciphers ~role:Mux.Home
-               ~on_control:(fun bytes ->
-                 match Json.parse bytes with
-                 | Ok json ->
-                     if string_field json "type" = Some "hello" then
-                       raise Refused;
-                     dispatch_message connection json
-                 | Error _ -> raise Refused)
-               ~on_close:(fun () -> cleanup_connection registry connection)
-               ());
-      Mutex.lock registry.mutex;
-      (match Hashtbl.find_opt registry.machines machine with
-       | Some entry ->
-           (match entry.connection with
-            | Some old -> old.alive <- false
-            | None -> ());
-           entry.connection <- Some connection;
-           entry.refused <- None
-       | None ->
-           Mutex.unlock registry.mutex;
-           raise Refused);
-      Mutex.unlock registry.mutex;
-      (match connection.mux with
-       | Some _ -> ()
-       | None -> ignore (Thread.create (reader_loop registry) connection));
-      (match Hashtbl.find_opt registry.drivers machine with
-       | Some driver -> driver_connect driver connection
-       | None -> ());
-      connection
+      open_connection registry carrier ~machine:state.res_machine
+        ~key:state.res_key ~hello:state.res_hello ~ciphers ?mux_state:state.mux_state
+        ~send_settings:false ?persist ?budgets ()
 
 let connection_of registry name =
   match entry_of registry name with

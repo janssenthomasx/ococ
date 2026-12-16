@@ -78,10 +78,13 @@ vs the original v2.5.1 binary: 73/73; all 46 help entries identical.
   buttons, real image pixels, hover/mouse unfinished); open data
   comes from the local store, not server sync; usage Console limits
   not fetched live; connect sub-views not rendered per screen.
-- Server/machine/pty: mux pty/mcp/forward channel classes, iroh
-  carrier, persist/hibernate/resume not done; persistent pty has
-  no external daemon (restart loses terminals, handoff null, VT
-  model is physical lines); space/machine `attach_db` still needs
+- Server/machine/pty: mux pty/mcp/forward channel classes not done;
+  iroh carrier/relay policy and link persist/hibernate/resume done
+  (no native @number0/iroh QUIC binding, so listen answers "no Iroh
+  build for this platform" and links stay on WebSockets);
+  persistent pty runs in the external daemon (protocol v9,
+  ownership, handoff ticket, pipe processes; VT model is physical
+  lines); space/machine `attach_db` still needs
   the cli serve call; generate speech is non-streaming, video
   provider-specific fields/blob storage unfinished; single-threaded
   server/runner.

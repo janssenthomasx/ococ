@@ -67,7 +67,11 @@ let persistent_registry state =
   | Some registry -> registry
   | None ->
       let registry =
-        Pty.Persistent.make ~on_event:(record_event state) ()
+        Pty.Persistent.make ~on_event:(record_event state)
+          ~root:
+            (Filename.concat (Global_paths.current ()).Global_paths.state
+               "pty")
+          ()
       in
       state.persistent_pty <- Some registry;
       registry
@@ -1165,10 +1169,17 @@ let persistent_handler state request operation params =
   | "experimental.persistentPty.shutdown" ->
       Pty.Persistent.shutdown registry;
       Some no_content
-  | "experimental.persistentPty.handoff" ->
-      (* No external daemon to hand off to; the original answers
-         {handoff: null} when none is prepared. *)
-      Some (json (Json.Object [ ("handoff", Json.Null) ]))
+  | "experimental.persistentPty.handoff" -> (
+      (* Prepare the daemon's ticket for the next server; {handoff:
+         null} when no daemon is running. *)
+      match
+        try Ok (Pty.Persistent.handoff registry)
+        with Pty.Persistent.Daemon_error error -> Error error
+      with
+      | Ok (Some handoff) ->
+          Some (json (Json.Object [ ("handoff", handoff) ]))
+      | Ok None -> Some (json (Json.Object [ ("handoff", Json.Null) ]))
+      | Error error -> Some (unavailable "opencode-pty" error.message))
   | "experimental.persistentPty.get" -> (
       match Pty.Persistent.get registry pty_id with
       | Some info -> Some (data info)
