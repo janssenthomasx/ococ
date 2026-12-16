@@ -1359,14 +1359,159 @@ type registry = {
   identity : identity;
   machines : (string, machine_entry) Hashtbl.t;
   mutex : Mutex.t;
+  db : Sqlite_store.t option ref;
 }
 
 let make_registry identity =
-  { identity; machines = Hashtbl.create 16; mutex = Mutex.create () }
-
-let registry_identity registry = registry.identity
+  {
+    identity;
+    machines = Hashtbl.create 16;
+    mutex = Mutex.create ();
+    db = ref None;
+  }
 
 let now_ms () = int_of_float (Unix.gettimeofday () *. 1000.)
+
+(* --- persistence (machines.ts: machine rows + kv invitations) ---
+   Known machines and their paired keys live in the [machine] table
+   (key base64url, null until joined); a pending invitation lives in
+   kv under [machine.invite:<id>] holding only the secret's hash, so
+   a restart between printing a join string and receiving its worker
+   still honours it. Live connections stay process-local. *)
+
+let invite_prefix = "machine.invite:"
+
+let persist registry script =
+  match !(registry.db) with
+  | None -> ()
+  | Some db -> ignore (Sqlite_store.exec db script)
+
+let persist_machine_row registry name =
+  persist registry
+    ("INSERT INTO machine (id, key, time_created) VALUES ("
+    ^ String.concat ", "
+        [
+          Sqlite_store.sql_text name;
+          "NULL";
+          string_of_int (now_ms ());
+        ]
+    ^ ") ON CONFLICT(id) DO NOTHING;")
+
+let persist_invitation registry name (hash, expires, replace) =
+  let at = now_ms () in
+  let value =
+    Json.to_string
+      (Json.Object
+         [
+           ("hash", Json.String hash);
+           ("expires", Json.Number (string_of_int expires));
+           ("replace", Json.Bool replace);
+         ])
+  in
+  persist registry
+    ("INSERT INTO kv (key, value, time_created, time_updated) VALUES ("
+    ^ String.concat ", "
+        [
+          Sqlite_store.sql_text (invite_prefix ^ name);
+          Sqlite_store.sql_text value;
+          string_of_int at;
+          string_of_int at;
+        ]
+    ^ ") ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+       time_updated = excluded.time_updated;")
+
+let persist_invitation_remove registry name =
+  persist registry
+    ("DELETE FROM kv WHERE key = "
+    ^ Sqlite_store.sql_text (invite_prefix ^ name)
+    ^ ";")
+
+let persist_key registry name key =
+  persist registry
+    ("UPDATE machine SET key = "
+    ^ Sqlite_store.sql_text (base64url_encode key)
+    ^ " WHERE id = " ^ Sqlite_store.sql_text name ^ ";")
+
+(* Load durable machines/keys/invitations; write-through starts for
+   every later invite/join/remove. Corrupt invitation entries are
+   ignored and expired ones forgotten, as in findInvitation. *)
+let attach_db registry db =
+  registry.db := Some db;
+  Mutex.lock registry.mutex;
+  (match Sqlite_store.query db [ "id"; "key" ] "FROM machine" with
+   | Ok rows ->
+       List.iter
+         (function
+           | [ Some name; key ] ->
+               let key =
+                 match key with
+                 | Some encoded -> (
+                     match base64url_decode encoded with
+                     | Some raw when String.length raw = 32 -> Some raw
+                     | _ -> None)
+                 | None -> None
+               in
+               (match Hashtbl.find_opt registry.machines name with
+                | Some entry -> if entry.key = None then entry.key <- key
+                | None ->
+                    Hashtbl.replace registry.machines name
+                      {
+                        name;
+                        key;
+                        invitation = None;
+                        connection = None;
+                        refused = None;
+                      })
+           | _ -> ())
+         rows
+   | Error _ -> ());
+  (match
+     Sqlite_store.query db [ "key"; "value" ]
+       ("FROM kv WHERE key >= " ^ Sqlite_store.sql_text invite_prefix
+       ^ " AND key < "
+       ^ Sqlite_store.sql_text (invite_prefix ^ "\xff")
+       ^ " ORDER BY key")
+   with
+   | Ok rows ->
+       let now = now_ms () in
+       List.iter
+         (function
+           | [ Some key; Some value ] -> (
+               let name =
+                 String.sub key (String.length invite_prefix)
+                   (String.length key - String.length invite_prefix)
+               in
+               match Json.parse value with
+               | Ok json -> (
+                   match
+                     ( (match Json.find "hash" json with
+                        | Some (Json.String hash) -> Some hash
+                        | _ -> None),
+                       (match Json.find "expires" json with
+                        | Some (Json.Number text) -> int_of_string_opt text
+                        | _ -> None),
+                       (match Json.find "replace" json with
+                        | Some (Json.Bool replace) -> Some replace
+                        | _ -> None) )
+                   with
+                   | Some hash, Some expires, Some replace ->
+                       if expires <= now then
+                         persist_invitation_remove registry name
+                       else
+                         (match Hashtbl.find_opt registry.machines name with
+                          | Some entry ->
+                              if entry.invitation = None then
+                                entry.invitation <-
+                                  Some (hash, expires, replace)
+                          | None -> ())
+                   | _ -> ())
+               | Error _ -> ())
+           | _ -> ())
+         rows
+   | Error _ -> ());
+  Mutex.unlock registry.mutex
+
+let registry_identity registry = registry.identity
 
 let secret_digest secret = base64url_encode (sha256 secret)
 
@@ -1403,7 +1548,10 @@ let invite registry ~name ~reach ~replace =
         if entry.key <> None && not replace then Error (Already_paired name)
         else begin
           let secret = random_bytes 32 in
-          entry.invitation <- Some (secret_digest secret, expires, replace);
+          let invitation = (secret_digest secret, expires, replace) in
+          entry.invitation <- Some invitation;
+          persist_machine_row registry name;
+          persist_invitation registry name invitation;
           Ok
             ( Join.encode
                 {
@@ -1435,26 +1583,51 @@ let identify registry key =
   found
 
 (* Spends the secret either way it matches an invitation; returns the
-   machine paired with [key]. *)
+   machine paired with [key]. Only a 32-byte Ed25519 public key is
+   ever stored, and the secret is not spent on a malformed call
+   (machines.ts join). *)
 let join registry ~secret ~key =
-  let digest = secret_digest secret in
-  Mutex.lock registry.mutex;
-  let now = now_ms () in
-  let found = ref None in
-  Hashtbl.iter
-    (fun name entry ->
-      match entry.invitation with
-      | Some (hash, expires, _replace) ->
-          if expires <= now then entry.invitation <- None
-          else if constant_time_equal hash digest && !found = None then begin
-            entry.invitation <- None;
-            entry.key <- Some key;
-            found := Some name
-          end
-      | None -> ())
-    registry.machines;
-  Mutex.unlock registry.mutex;
-  !found
+  if String.length key <> 32 then None
+  else begin
+    let digest = secret_digest secret in
+    Mutex.lock registry.mutex;
+    let now = now_ms () in
+    let found = ref None in
+    Hashtbl.iter
+      (fun name entry ->
+        match entry.invitation with
+        | Some (hash, expires, replace) ->
+            if expires <= now then begin
+              entry.invitation <- None;
+              persist_invitation_remove registry name
+            end
+            else if constant_time_equal hash digest && !found = None then begin
+              (* Spent on the try, not on success. *)
+              entry.invitation <- None;
+              persist_invitation_remove registry name;
+              let duplicate =
+                Hashtbl.fold
+                  (fun other other_entry acc ->
+                    acc
+                    || (other <> name
+                       &&
+                       match other_entry.key with
+                       | Some paired -> constant_time_equal paired key
+                       | None -> false))
+                  registry.machines false
+              in
+              if (entry.key = None || replace) && not duplicate then begin
+                entry.key <- Some key;
+                persist_machine_row registry name;
+                persist_key registry name key;
+                found := Some name
+              end
+            end
+        | None -> ())
+      registry.machines;
+    Mutex.unlock registry.mutex;
+    !found
+  end
 
 let authenticate registry ~key ~has_secret ~secret =
   match identify registry key with
@@ -1471,6 +1644,11 @@ let remove registry name =
        | None -> ())
    | None -> ());
   Hashtbl.remove registry.machines name;
+  if existed then begin
+    persist registry
+      ("DELETE FROM machine WHERE id = " ^ Sqlite_store.sql_text name ^ ";");
+    persist_invitation_remove registry name
+  end;
   Mutex.unlock registry.mutex;
   existed
 

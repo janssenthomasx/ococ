@@ -40,6 +40,7 @@ type state = {
   mutable shell : Shell_registry.registry option;
   tickets : Pty.Ticket.t;
   mutable migration_status : (unit -> Json.t) option;
+  mutable db : Sqlite_store.t option;
 }
 
 let record_event state type_ data =
@@ -119,12 +120,23 @@ let make_state ?(password = None) ?(machines_enabled = false)
     shell = None;
     tickets = Pty.Ticket.make ();
     migration_status = None;
+    db = None;
   }
 
 let default_state = make_state ()
 
+(* Space rows/epoch and machine registry/invitations persist in the
+   shared database (space + machine + kv tables), as in the
+   original Database-backed services. Attach before serving. *)
+let attach_db state db =
+  state.db <- Some db;
+  Server_media.attach_db Server_media.default_state db;
+  match state.registry with
+  | Some registry -> Machine_link.attach_db registry db
+  | None -> ()
+
 let configure ?password ?machines_enabled ?pair_denied ?directory
-    ?project_id () =
+    ?project_id ?db () =
   (match password with
    | Some password ->
        default_state.auth <-
@@ -139,9 +151,10 @@ let configure ?password ?machines_enabled ?pair_denied ?directory
   (match directory with
    | Some directory -> default_state.directory <- directory
    | None -> ());
-  match project_id with
-  | Some project_id -> default_state.project_id <- project_id
-  | None -> ()
+  (match project_id with
+   | Some project_id -> default_state.project_id <- project_id
+   | None -> ());
+  match db with Some db -> attach_db default_state db | None -> ()
 
 (* --- envelopes / errors (same shapes as Server_handlers) --- *)
 
@@ -255,10 +268,17 @@ let registry_of state =
   | Some registry -> registry
   | None ->
       let registry = Machine_link.make_registry (load_home_identity ()) in
+      (match state.db with
+       | Some db -> Machine_link.attach_db registry db
+       | None -> ());
       state.registry <- Some registry;
       registry
 
-let set_registry state registry = state.registry <- Some registry
+let set_registry state registry =
+  (match state.db with
+   | Some db -> Machine_link.attach_db registry db
+   | None -> ());
+  state.registry <- Some registry
 
 (* --- server.pair / server.connect (pairing.ts: 16 random bytes
    base64url, 5 minute TTL, single use, capacity 1000) --- *)

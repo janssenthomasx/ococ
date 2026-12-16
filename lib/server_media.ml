@@ -6,7 +6,10 @@
 
    Space is a real store here (rows, revisions, tombstones, epoch,
    sync pages, subscribe catch-up + live delivery to attached event
-   streams). Generate and voice run through injected ops: the
+   streams). With [attach_db] rows persist in the [space] table
+   (core/src/space.ts SpaceRows: meta rows for the epoch and each
+   space's floor live in the empty space, revision 0), reloaded on
+   attach so cursors and revisions survive a restart. Generate and voice run through injected ops: the
    handler layer owns payload validation, model-ref checks, error
    mapping and envelopes exactly like the original; the ops are the
    seam where cli feeds the runner / catalog / credentials (the
@@ -92,6 +95,7 @@ type space_stream = {
 }
 
 type space_state = {
+  db : Sqlite_store.t option ref;
   mutable epoch : string;
   rows : (string * string, space_row) Hashtbl.t;
   heads : (string, int) Hashtbl.t;
@@ -103,6 +107,7 @@ type space_state = {
 
 let make_space_state () =
   {
+    db = ref None;
     epoch = random_uuid ();
     rows = Hashtbl.create 64;
     heads = Hashtbl.create 16;
@@ -117,6 +122,95 @@ let space_head state space =
 
 let space_floor state space =
   Option.value (Hashtbl.find_opt state.floors space) ~default:0
+
+(* --- persistence (core/src/space.ts SpaceRows) --- *)
+
+let space_meta = ""
+
+let space_floor_key space = "floor:" ^ space
+
+let space_persist state script =
+  match !(state.db) with
+  | None -> ()
+  | Some db -> ignore (Sqlite_store.exec db script)
+
+let space_persist_epoch state =
+  space_persist state
+    ("INSERT INTO space (space, key, value, revision) VALUES ("
+    ^ String.concat ", "
+        [
+          Sqlite_store.sql_text space_meta;
+          Sqlite_store.sql_text "epoch";
+          Sqlite_store.sql_text state.epoch;
+          "0";
+        ]
+    ^ ") ON CONFLICT(space, key) DO UPDATE SET value = excluded.value;")
+
+(* SpaceRows.epoch + row/floor reload: the stored epoch wins (created
+   once, then kept); a database that cannot be read keeps this
+   process's epoch, so cursors only fall back to snapshots. Attach
+   before serving, as the original layer reads the epoch at startup. *)
+let space_attach_db state db =
+  state.db := Some db;
+  (match
+     Sqlite_store.exec db
+       ("INSERT INTO space (space, key, value, revision) VALUES ("
+       ^ String.concat ", "
+           [
+             Sqlite_store.sql_text space_meta;
+             Sqlite_store.sql_text "epoch";
+             Sqlite_store.sql_text state.epoch;
+             "0";
+           ]
+       ^ ") ON CONFLICT(space, key) DO NOTHING;")
+   with
+   | Ok _ -> (
+       match
+         Sqlite_store.query_one db [ "value" ]
+           ("FROM space WHERE space = " ^ Sqlite_store.sql_text space_meta
+           ^ " AND key = " ^ Sqlite_store.sql_text "epoch")
+       with
+       | Ok (Some [ Some epoch ]) -> state.epoch <- epoch
+       | _ -> ())
+   | Error _ -> ());
+  (match
+     Sqlite_store.query db [ "key"; "value" ]
+       ("FROM space WHERE space = " ^ Sqlite_store.sql_text space_meta)
+   with
+   | Ok rows ->
+       List.iter
+         (function
+           | [ Some key; Some value ]
+             when String.length key > 6 && String.sub key 0 6 = "floor:" -> (
+               match int_of_string_opt value with
+               | Some floor ->
+                   Hashtbl.replace state.floors
+                     (String.sub key 6 (String.length key - 6))
+                     floor
+               | None -> ())
+           | _ -> ())
+         rows
+   | Error _ -> ());
+  match
+    Sqlite_store.query db [ "space"; "key"; "value"; "revision" ]
+      ("FROM space WHERE space <> " ^ Sqlite_store.sql_text space_meta
+      ^ " ORDER BY space, revision")
+  with
+  | Ok rows ->
+      List.iter
+        (function
+          | [ Some space; Some key; value; Some revision ] -> (
+              match int_of_string_opt revision with
+              | Some revision ->
+                  Hashtbl.replace state.rows (space, key)
+                    { stored = value; revision };
+                  if revision > space_head state space then
+                    Hashtbl.replace state.heads space revision
+              | None -> ())
+          | _ -> ())
+        rows
+  | Error _ -> ()
+
 
 let space_event ~type_ data =
   Json.Object
@@ -167,7 +261,21 @@ let space_purge state space =
     let purged = List.filteri (fun i _ -> i < stored - space_tombstone_limit) tombstones in
     List.iter (fun (key, _) -> Hashtbl.remove state.rows (space, key)) purged;
     match List.rev purged with
-    | (_, highest) :: _ -> Hashtbl.replace state.floors space highest
+    | (_, highest) :: _ ->
+        Hashtbl.replace state.floors space highest;
+        space_persist state
+          ("DELETE FROM space WHERE space = " ^ Sqlite_store.sql_text space
+          ^ " AND value IS NULL AND revision <= " ^ string_of_int highest
+          ^ "; INSERT INTO space (space, key, value, revision) VALUES ("
+          ^ String.concat ", "
+              [
+                Sqlite_store.sql_text space_meta;
+                Sqlite_store.sql_text (space_floor_key space);
+                Sqlite_store.sql_text (string_of_int highest);
+                "0";
+              ]
+          ^ ") ON CONFLICT(space, key) DO UPDATE SET value = \
+             excluded.value;")
     | [] -> ()
   end
 
@@ -191,6 +299,30 @@ let space_write state changes =
           written := (change.space, change.key, row) :: !written)
     changes;
   let written = List.rev !written in
+  (* SpaceRows.write commits in one transaction before listeners and
+     streams hear the changes. *)
+  (match !(state.db) with
+   | None -> ()
+   | Some db ->
+       let script =
+         "BEGIN IMMEDIATE;\n"
+         ^ String.concat "\n"
+             (List.map
+                (fun (space, key, row) ->
+                  "INSERT INTO space (space, key, value, revision) VALUES ("
+                  ^ String.concat ", "
+                      [
+                        Sqlite_store.sql_text space;
+                        Sqlite_store.sql_text key;
+                        Sqlite_store.sql_text_opt row.stored;
+                        string_of_int row.revision;
+                      ]
+                  ^ ") ON CONFLICT(space, key) DO UPDATE SET value = "
+                  ^ "excluded.value, revision = excluded.revision;")
+                written)
+         ^ "\nCOMMIT;"
+       in
+       ignore (Sqlite_store.exec db script));
   (* tombstone purge checks, PurgeInterval cadence per space *)
   let delete_counts =
     List.fold_left
@@ -452,7 +584,9 @@ let space_unsubscribe state stream spaces =
       List.iter (Hashtbl.remove attached.covered) spaces;
       true
 
-let space_reset state = state.epoch <- random_uuid ()
+let space_reset state =
+  state.epoch <- random_uuid ();
+  space_persist_epoch state
 
 (* --- space handler validation (handlers/space.ts + schema) --- *)
 
@@ -1114,7 +1248,10 @@ let make_state () =
 
 let default_state = make_state ()
 
-let configure ?generate_ops ?voice_ops () =
+let attach_db state db = space_attach_db state.space db
+
+let configure ?generate_ops ?voice_ops ?db () =
+  (match db with Some db -> attach_db default_state db | None -> ());
   (match generate_ops with
    | Some ops -> default_state.generate_ops <- ops
    | None -> ());
