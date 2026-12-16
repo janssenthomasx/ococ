@@ -23,6 +23,7 @@ let model_info ~id ~cost ~enabled ~type_ : Models_catalog.model_info =
     limit_context = 200000;
     limit_input = None;
     speed = None;
+    promotion = None;
     limit_output = 32000;
   }
 

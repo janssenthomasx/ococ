@@ -61,7 +61,7 @@ let default_options ~app_version ~user_agent ~cache_dir =
 
 type t = {
   options : options;
-  mutable pending : Models_catalog.catalog option;
+  mutable pending : (Models_catalog.catalog * Models_catalog.date_cost list) option;
   mutable memory_meta : Models_catalog.cache_meta option;
   mutable cached : Models_catalog.catalog option;
   mutable bundled_cache : (string * Models_catalog.catalog) option;
@@ -360,14 +360,19 @@ let load_from_cache t =
         end
         else
           match decode_base entry.base with
-          | Some catalog -> Some catalog
+          | Some catalog ->
+              Some
+                (match Models_catalog.date_costs_of_json entry.date_costs with
+                 | Some overrides ->
+                     Models_catalog.apply_date_costs catalog overrides
+                 | None -> catalog)
           | None ->
               evict_cache t;
               None
 
 (* writeCache is best-effort: failure keeps metadata in memory so
    refresh TTL/ETag logic still works, and never kills population. *)
-let write_cache t ~now_ms catalog ~etag ~digest =
+let write_cache ?(date_costs = []) t ~now_ms catalog ~etag ~digest =
   let meta : Models_catalog.cache_meta =
     {
       updated_at = now_ms;
@@ -381,7 +386,7 @@ let write_cache t ~now_ms catalog ~etag ~digest =
       meta;
       version = t.options.app_version;
       base = encode_base catalog;
-      date_costs = Json.Array [];
+      date_costs = Models_catalog.date_costs_to_json date_costs;
     }
   in
   let ok =
@@ -579,7 +584,14 @@ let decode_bundled = function
       | Ok (Json.Object _ as value) ->
           Some (Models_catalog.decode_catalog value)
       | _ -> None)
-  | Compiled { base; date_costs = _ } -> decode_base base
+  | Compiled { base; date_costs } ->
+      Option.map
+        (fun catalog ->
+          match Models_catalog.date_costs_of_json date_costs with
+          | Some overrides ->
+              Models_catalog.apply_date_costs catalog overrides
+          | None -> catalog)
+        (decode_base base)
 
 let bundled_of_json value =
   match
@@ -628,10 +640,36 @@ let read_file_catalog path =
         | _ -> None)
   with Sys_error _ -> None
 
+(* consumePending: apply the pending date costs for today. *)
 let consume_pending t =
   let pending = t.pending in
   t.pending <- None;
-  pending
+  Option.map
+    (fun (catalog, date_costs) ->
+      Models_catalog.apply_date_costs catalog date_costs)
+    pending
+
+(* decodeSnapshotForCompile + gzipJson: the production bundled
+   payload. [None] when the raw text is not a catalog object. *)
+let compile_snapshot text =
+  match Json.parse text with
+  | Ok (Json.Object _ as value) ->
+      let catalog, date_costs =
+        Models_catalog.decode_catalog_for_compile value
+      in
+      Some
+        (Compiled
+           {
+             base = encode_base catalog;
+             date_costs = Models_catalog.date_costs_to_json date_costs;
+           })
+  | _ -> None
+
+let decode_compiled_snapshot ?today (compiled : Models_catalog.compiled_snapshot) =
+  Option.map
+    (fun catalog ->
+      Models_catalog.apply_date_costs ?today catalog compiled.date_costs)
+    (decode_base compiled.base)
 
 let populate ?(now_ms = now_ms ()) t =
   let first_some options =
@@ -672,9 +710,14 @@ let populate ?(now_ms = now_ms ()) t =
                  | Error message -> Error { message; status = None }
                  | Ok Free_models.Empty_catalog -> Ok []
                  | Ok Free_models.Not_modified -> Ok []
-                 | Ok (Free_models.Updated { catalog; etag; digest }) ->
-                     ignore (write_cache t ~now_ms catalog ~etag ~digest);
-                     Ok catalog)))
+                 | Ok
+                     (Free_models.Updated
+                        { catalog; date_costs; etag; digest }) ->
+                     ignore
+                       (write_cache ~date_costs t ~now_ms catalog ~etag
+                          ~digest);
+                     Ok
+                       (Models_catalog.apply_date_costs catalog date_costs))))
 
 let get ?now_ms t =
   match t.cached with
@@ -766,9 +809,12 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
               | Error message -> Failed { message; status = None }
               | Ok Free_models.Empty_catalog -> Ignored_empty
               | Ok Free_models.Not_modified -> Unchanged
-              | Ok (Free_models.Updated { catalog; etag; digest = _ }) ->
-                  ignore (write_cache t ~now_ms catalog ~etag ~digest);
-                  t.pending <- Some catalog;
+              | Ok
+                  (Free_models.Updated
+                     { catalog; date_costs; etag; digest = _ }) ->
+                  ignore
+                    (write_cache ~date_costs t ~now_ms catalog ~etag ~digest);
+                  t.pending <- Some (catalog, date_costs);
                   invalidate t;
                   (match on_event with
                    | Some publish -> publish Refreshed

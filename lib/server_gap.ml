@@ -805,7 +805,7 @@ let handler state (request : Http_server.request)
   | "debug.location" -> Some (bare (Json.Array []))
   | "experimental.debug.location.evict" -> Some no_content
   | "experimental.migration.v1.status" ->
-      Some (bare (Json.Object [ ("status", Json.String "complete") ]))
+      Some (bare (Json.Object [ ("status", Json.String "completed") ]))
   | "project.list" -> crud state request route params ~wrap:plain
   | "credential.list" -> crud state request route params ~wrap:plain
   | _ -> (

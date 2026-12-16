@@ -181,6 +181,7 @@ let make_model ~provider_id ~id ?model_id ?package ?settings ?(variants = [])
     limit_context = 200_000;
     limit_input = None;
     speed = None;
+    promotion = None;
     limit_output;
   }
 

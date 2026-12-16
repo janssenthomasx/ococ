@@ -257,7 +257,7 @@ let () =
     match
       Free_models.decode_fetch_response (response 200 (Some "\"e1\"") fixture)
     with
-    | Ok (Free_models.Updated { catalog; etag; digest }) ->
+    | Ok (Free_models.Updated { catalog; etag; digest; _ }) ->
         (catalog, etag, digest)
     | _ -> failwith "expected updated catalog"
   in
@@ -302,7 +302,7 @@ let () =
     Free_models.apply_refresh ~now_ms:2_000_000. ~app_version:"2.5.1"
       ~stored:None
       (Free_models.Updated
-         { catalog = updated_catalog; etag = updated_etag; digest = updated_digest })
+         { catalog = updated_catalog; date_costs = []; etag = updated_etag; digest = updated_digest })
   in
   assert first.refreshed;
   let entry =
@@ -314,7 +314,7 @@ let () =
     Free_models.apply_refresh ~now_ms:3_000_000. ~app_version:"2.5.1"
       ~stored:(Some entry)
       (Free_models.Updated
-         { catalog = updated_catalog; etag = Some "\"e2\""; digest = updated_digest })
+         { catalog = updated_catalog; date_costs = []; etag = Some "\"e2\""; digest = updated_digest })
   in
   assert (not identical.refreshed);
   assert (

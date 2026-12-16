@@ -420,6 +420,7 @@ type fetch_outcome =
   | Not_modified
   | Updated of {
       catalog : Models_catalog.catalog;
+      date_costs : Models_catalog.date_cost list;
       etag : string option;
       digest : string;
     }
@@ -436,10 +437,14 @@ let decode_fetch_response (response : fetch_response) =
     | Error error -> Error (Json.error_to_string error)
     | Ok (Json.Object []) -> Ok Empty_catalog
     | Ok value ->
+        let catalog, date_costs =
+          Models_catalog.decode_catalog_for_compile value
+        in
         Ok
           (Updated
              {
-               catalog = Models_catalog.decode_catalog value;
+               catalog;
+               date_costs;
                etag = response.etag;
                digest = body_digest response.body;
              })
@@ -489,7 +494,7 @@ let apply_refresh ~now_ms ~app_version
           in
           { catalog = stored_catalog; entry = Some entry; refreshed = false }
       | None -> { catalog = None; entry = None; refreshed = false })
-  | Updated { catalog; etag; digest } -> (
+  | Updated { catalog; date_costs; etag; digest } -> (
       match stored with
       | Some entry when entry.meta.digest = Some digest ->
           let entry =
@@ -507,10 +512,15 @@ let apply_refresh ~now_ms ~app_version
           { catalog = stored_catalog; entry = Some entry; refreshed = false }
       | _ ->
           let entry =
-            Models_catalog.make_cache_entry ~updated_at:now_ms
+            Models_catalog.make_cache_entry ~date_costs ~updated_at:now_ms
               ~version:app_version ~digest:(Some digest) ~etag catalog
           in
-          { catalog = Some catalog; entry = Some entry; refreshed = true })
+          {
+            catalog =
+              Some (Models_catalog.apply_date_costs catalog date_costs);
+            entry = Some entry;
+            refreshed = true;
+          })
 
 type populate_source =
   | File_catalog
