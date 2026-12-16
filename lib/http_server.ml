@@ -1,0 +1,417 @@
+(* HTTP server skeleton, 1:1 semantic replica of opencode server.
+   Routing uses Protocol.routes (packages/protocol groups). Error bodies
+   use the original TaggedError envelope {_tag, message} from
+   packages/protocol/src/errors.ts. Authorization mirrors
+   packages/server/src/middleware/authorization.ts and auth.ts:
+   Basic credentials with username "opencode", or the auth_token query
+   parameter carrying the same base64 credential. The event endpoint
+   mirrors packages/server/src/handlers/event.ts and event-feed.ts:
+   SSE frames are "data: <json>\n\n", the first frame is
+   server.connected with data.stream, heartbeat is ": heartbeat\n\n"
+   every 15 seconds in the original long-lived stream. *)
+
+type request = {
+  method_ : string;
+  path : string;
+  query : (string * string) list;
+  headers : (string * string) list;
+  body : string;
+}
+
+type response = {
+  status : int;
+  headers : (string * string) list;
+  body : string;
+}
+
+type handler =
+  request -> Protocol.route -> (string * string) list -> response option
+
+let header (request : request) name =
+  List.assoc_opt (String.lowercase_ascii name) request.headers
+
+let query_param (request : request) name = List.assoc_opt name request.query
+
+let percent_decode s =
+  let buf = Buffer.create (String.length s) in
+  let hex c =
+    match c with
+    | '0' .. '9' -> Char.code c - Char.code '0'
+    | 'a' .. 'f' -> Char.code c - Char.code 'a' + 10
+    | 'A' .. 'F' -> Char.code c - Char.code 'A' + 10
+    | _ -> -1
+  in
+  let rec go i =
+    if i < String.length s then
+      if s.[i] = '%' && i + 2 < String.length s then begin
+        let hi = hex s.[i + 1] and lo = hex s.[i + 2] in
+        if hi >= 0 && lo >= 0 then begin
+          Buffer.add_char buf (Char.chr ((hi * 16) + lo));
+          go (i + 3)
+        end
+        else begin
+          Buffer.add_char buf s.[i];
+          go (i + 1)
+        end
+      end
+      else if s.[i] = '+' then begin
+        Buffer.add_char buf ' ';
+        go (i + 1)
+      end
+      else begin
+        Buffer.add_char buf s.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents buf
+
+let parse_query qs =
+  if qs = "" then []
+  else
+    String.split_on_char '&' qs
+    |> List.filter (fun part -> part <> "")
+    |> List.map (fun part ->
+           match String.index_opt part '=' with
+           | Some i ->
+               ( percent_decode (String.sub part 0 i),
+                 percent_decode
+                   (String.sub part (i + 1) (String.length part - i - 1)) )
+           | None -> (percent_decode part, ""))
+
+let split_target target =
+  match String.index_opt target '?' with
+  | Some i ->
+      ( String.sub target 0 i,
+        parse_query (String.sub target (i + 1) (String.length target - i - 1))
+      )
+  | None -> (target, [])
+
+let trim s =
+  let len = String.length s in
+  let rec start i = if i < len && (s.[i] = ' ' || s.[i] = '\t') then start (i + 1) else i in
+  let rec stop i =
+    if i > 0 && (s.[i - 1] = ' ' || s.[i - 1] = '\t' || s.[i - 1] = '\r')
+    then stop (i - 1)
+    else i
+  in
+  let a = start 0 and b = stop len in
+  if b <= a then "" else String.sub s a (b - a)
+
+let parse_request raw =
+  let header_end =
+    let rec find i =
+      if i + 4 <= String.length raw && String.sub raw i 4 = "\r\n\r\n" then
+        Some (i, i + 4)
+      else if i + 2 <= String.length raw && String.sub raw i 2 = "\n\n" then
+        Some (i, i + 2)
+      else if i < String.length raw then find (i + 1)
+      else None
+    in
+    find 0
+  in
+  match header_end with
+  | None -> Error "incomplete request headers"
+  | Some (head_len, body_start) -> (
+      let head = String.sub raw 0 head_len in
+      let body =
+        String.sub raw body_start (String.length raw - body_start)
+      in
+      let lines =
+        String.split_on_char '\n' head
+        |> List.map (fun line ->
+               if
+                 String.length line > 0
+                 && line.[String.length line - 1] = '\r'
+               then String.sub line 0 (String.length line - 1)
+               else line)
+      in
+      match lines with
+      | [] -> Error "empty request"
+      | request_line :: header_lines -> (
+          match String.split_on_char ' ' (trim request_line) with
+          | [ method_; target; _version ] ->
+              let path, query = split_target target in
+              let headers =
+                header_lines
+                |> List.filter_map (fun line ->
+                       match String.index_opt line ':' with
+                       | Some i ->
+                           Some
+                             ( String.lowercase_ascii
+                                 (trim (String.sub line 0 i)),
+                               trim
+                                 (String.sub line (i + 1)
+                                    (String.length line - i - 1)) )
+                       | None -> None)
+              in
+              Ok { method_; path; query; headers; body }
+          | _ -> Error "malformed request line"))
+
+let json_response ?(status = 200) value =
+  {
+    status;
+    headers = [ ("content-type", "application/json") ];
+    body = Json.to_string value;
+  }
+
+let error_response tag message =
+  let status = Option.value (Protocol.error_status tag) ~default:500 in
+  json_response ~status
+    (Json.Object [ ("_tag", Json.String tag); ("message", Json.String message) ])
+
+let base64_decode s =
+  let table =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let value c =
+    match String.index_opt table c with Some i -> i | None -> -1
+  in
+  let clean =
+    String.to_seq s
+    |> Seq.filter (fun c -> c <> '=' && c <> '\n' && c <> '\r' && c <> ' ')
+    |> String.of_seq
+  in
+  let buf = Buffer.create (String.length clean * 3 / 4 + 3) in
+  let rec go i acc bits =
+    if i >= String.length clean then Some (Buffer.contents buf)
+    else
+      let v = value clean.[i] in
+      if v < 0 then None
+      else begin
+        let acc = (acc lsl 6) lor v and bits = bits + 6 in
+        if bits >= 8 then begin
+          let bits = bits - 8 in
+          Buffer.add_char buf (Char.chr ((acc lsr bits) land 0xff));
+          go (i + 1) (acc land ((1 lsl bits) - 1)) bits
+        end
+        else go (i + 1) acc bits
+      end
+  in
+  go 0 0 0
+
+let credential_of_request request =
+  let decode encoded =
+    match base64_decode encoded with
+    | Some decoded -> (
+        match String.index_opt decoded ':' with
+        | Some i ->
+            ( String.sub decoded 0 i,
+              String.sub decoded (i + 1) (String.length decoded - i - 1) )
+        | None -> ("", ""))
+    | None -> ("", "")
+  in
+  match query_param request "auth_token" with
+  | Some token when token <> "" -> decode token
+  | _ -> (
+      match header request "authorization" with
+      | Some value ->
+          let len = String.length value in
+          if len > 6 && String.lowercase_ascii (String.sub value 0 6) = "basic "
+          then decode (trim (String.sub value 6 (len - 6)))
+          else ("", "")
+      | None -> ("", ""))
+
+let unauthorized request =
+  let challenge =
+    match header request "sec-fetch-mode" with
+    | None | Some "navigate" -> true
+    | Some _ -> false
+  in
+  let base = error_response "UnauthorizedError" "Authentication required" in
+  if challenge then
+    {
+      base with
+      headers =
+        ("www-authenticate", "Basic realm=\"Secure Area\"") :: base.headers;
+    }
+  else base
+
+let authorized ?password request =
+  match password with
+  | None | Some "" -> true
+  | Some expected ->
+      let username, password = credential_of_request request in
+      username = "opencode" && password = expected
+
+let event_frame event = "data: " ^ Json.to_string event ^ "\n\n"
+
+let heartbeat_frame = ": heartbeat\n\n"
+
+let sse_headers =
+  [
+    ("content-type", "text/event-stream");
+    ("cache-control", "no-cache, no-transform");
+    ("x-accel-buffering", "no");
+    ("x-content-type-options", "nosniff");
+  ]
+
+let stream_counter = ref 0
+
+let event_response request =
+  incr stream_counter;
+  let stream = Printf.sprintf "stream_%d" !stream_counter in
+  let _types = query_param request "types" in
+  let event =
+    Json.Object
+      [
+        ("id", Json.String (Printf.sprintf "evt_%d" !stream_counter));
+        ("type", Json.String "server.connected");
+        ("data", Json.Object [ ("stream", Json.String stream) ]);
+      ]
+  in
+  { status = 200; headers = sse_headers; body = event_frame event }
+
+let allowed_methods path =
+  Protocol.routes
+  |> List.filter_map (fun route ->
+         match Protocol.match_template route.Protocol.path path with
+         | Some _ -> Some route.Protocol.method_
+         | None -> None)
+  |> List.sort_uniq String.compare
+
+let handle ?password ~(handler : handler) request =
+  if not (authorized ?password request) then unauthorized request
+  else
+    match Protocol.match_route ~method_:request.method_ ~path:request.path with
+    | Some (route, params) -> (
+        let params =
+          List.map (fun (k, v) -> (k, percent_decode v)) params
+        in
+        match handler request route params with
+        | Some response -> response
+        | None ->
+            if route.Protocol.operation = "event.subscribe" then
+              event_response request
+            else
+              error_response "UnknownError"
+                ("No handler for " ^ route.Protocol.operation))
+    | None -> (
+        match allowed_methods request.path with
+        | [] -> { status = 404; headers = []; body = "" }
+        | methods ->
+            let base = error_response "UnknownError" "Method Not Allowed" in
+            {
+              base with
+              status = 405;
+              headers =
+                ("allow", String.concat ", " methods) :: base.headers;
+            })
+
+let reason = function
+  | 200 -> "OK"
+  | 201 -> "Created"
+  | 204 -> "No Content"
+  | 400 -> "Bad Request"
+  | 401 -> "Unauthorized"
+  | 403 -> "Forbidden"
+  | 404 -> "Not Found"
+  | 405 -> "Method Not Allowed"
+  | 409 -> "Conflict"
+  | 422 -> "Unprocessable Entity"
+  | 500 -> "Internal Server Error"
+  | 501 -> "Not Implemented"
+  | 502 -> "Bad Gateway"
+  | 503 -> "Service Unavailable"
+  | _ -> "Unknown"
+
+let render_response response =
+  let buf = Buffer.create 256 in
+  Printf.bprintf buf "HTTP/1.1 %d %s\r\n" response.status
+    (reason response.status);
+  List.iter
+    (fun (name, value) -> Printf.bprintf buf "%s: %s\r\n" name value)
+    response.headers;
+  Printf.bprintf buf "content-length: %d\r\n" (String.length response.body);
+  Buffer.add_string buf "connection: close\r\n\r\n";
+  Buffer.add_string buf response.body;
+  Buffer.contents buf
+
+let read_request fd =
+  let buf = Buffer.create 4096 in
+  let chunk = Bytes.create 4096 in
+  let headers_complete () =
+    let raw = Buffer.contents buf in
+    let rec find i =
+      if i + 4 <= String.length raw && String.sub raw i 4 = "\r\n\r\n" then
+        Some (i + 4)
+      else if i < String.length raw then find (i + 1)
+      else None
+    in
+    find 0
+  in
+  let rec loop () =
+    match headers_complete () with
+    | Some head_len -> (
+        let raw = Buffer.contents buf in
+        match parse_request raw with
+        | Ok request ->
+            let needed =
+              match header request "content-length" with
+              | Some value -> (
+                  match int_of_string_opt (trim value) with
+                  | Some n -> head_len + n
+                  | None -> head_len)
+              | None -> head_len
+            in
+            if String.length raw >= needed then raw
+            else begin
+              let n = Unix.read fd chunk 0 (Bytes.length chunk) in
+              if n = 0 then raw
+              else begin
+                Buffer.add_subbytes buf chunk 0 n;
+                loop ()
+              end
+            end
+        | Error _ -> raw)
+    | None ->
+        let n = Unix.read fd chunk 0 (Bytes.length chunk) in
+        if n = 0 then Buffer.contents buf
+        else begin
+          Buffer.add_subbytes buf chunk 0 n;
+          loop ()
+        end
+  in
+  loop ()
+
+let write_all fd s =
+  let bytes = Bytes.of_string s in
+  let rec go offset =
+    if offset < Bytes.length bytes then
+      let n = Unix.write fd bytes offset (Bytes.length bytes - offset) in
+      go (offset + n)
+  in
+  go 0
+
+let listen ?(host = "127.0.0.1") ~port () =
+  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.setsockopt fd Unix.SO_REUSEADDR true;
+  Unix.bind fd (Unix.ADDR_INET (Unix.inet_addr_of_string host, port));
+  Unix.listen fd 128;
+  fd
+
+let port_of_socket fd =
+  match Unix.getsockname fd with
+  | Unix.ADDR_INET (_, port) -> port
+  | _ -> 0
+
+let serve_n ?password ~(handler : handler) fd count =
+  for _ = 1 to count do
+    let client, _ = Unix.accept fd in
+    (try
+       let raw = read_request client in
+       let response =
+         match parse_request raw with
+         | Ok request -> handle ?password ~handler request
+         | Error message -> error_response "InvalidRequestError" message
+       in
+       write_all client (render_response response)
+     with _ -> ());
+    Unix.close client
+  done
+
+let serve ?password ~(handler : handler) ?host ~port () =
+  let fd = listen ?host ~port () in
+  while true do
+    serve_n ?password ~handler fd 1
+  done
