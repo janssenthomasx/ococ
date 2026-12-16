@@ -1331,6 +1331,1395 @@ let hello_json ~protocol ~os ~arch ~home ?shell ~instance ?version
           Json.Array (List.map (fun c -> Json.String c) capabilities) );
       ])
 
+(* --- mux-v1 (mux.ts): binary channel multiplexer inside Noise
+   transport messages, wire protocol 4. Header is 5 bytes: kind<<4 |
+   flags, then channel_id u32 BE. Channel 0 link frames, channel 1
+   pre-opened control JSON with MSG_END, dynamic >= 2 (odd home,
+   even worker) bulk-read/bulk-write with receiver credits. --- *)
+
+module Mux = struct
+  let header_len = 5
+  let max_payload = max_frame - min_frame - header_len
+  let control_channel = 1
+  let max_control_message = 16 * 1024 * 1024
+  let initial_control_credit = 256 * 1024
+  let default_control_credit = 512 * 1024
+  let default_bulk_credit = 4 * 1024 * 1024
+  let per_channel_bulk_credit = 1024 * 1024
+  let relayed_bulk_credit = 256 * 1024
+  let relayed_per_channel_bulk_credit = 128 * 1024
+  let relayed_bulk_payload = 16 * 1024
+  let min_channel_window = 64 * 1024
+  let max_concurrent_channels = 256
+  let reset_tombstone_cap = 512
+  let max_window = 0xffff_ffff
+  let max_reason_bytes = 512
+
+  module Kind = struct
+    let settings = 1
+    let open_ = 2
+    let open_ack = 3
+    let data = 4
+    let window_update = 5
+    let reset = 6
+    let go_away = 7
+  end
+
+  module Flag = struct
+    let fin = 0x01
+    let msg_end = 0x02
+  end
+
+  module Reset_code = struct
+    let cancel = 0
+    let protocol_error = 1
+    let flow_control = 2
+    let unsupported = 3
+    let io_error = 4
+    let denied = 5
+    let superseded = 6
+  end
+
+  type budgets = { control : int; pty : int; mcp : int; bulk : int }
+
+  let default_budgets =
+    {
+      control = default_control_credit;
+      pty = 512 * 1024;
+      mcp = 2 * 1024 * 1024;
+      bulk = default_bulk_credit;
+    }
+
+  let workerd_budgets =
+    {
+      control = initial_control_credit;
+      pty = 256 * 1024;
+      mcp = 1024 * 1024;
+      bulk = 2 * 1024 * 1024;
+    }
+
+  type settings = {
+    control_credit : int;
+    max_bulk_payload : int option;
+    channels : string list;
+  }
+
+  type open_payload =
+    | Bulk_read of {
+        path : string;
+        range : (int * int) option;
+        initial_credit : int;
+      }
+    | Bulk_write of { path : string; mode : string; initial_credit : int }
+
+  let open_kind = function Bulk_read _ -> "bulk-read" | Bulk_write _ -> "bulk-write"
+
+  let open_initial_credit = function
+    | Bulk_read { initial_credit; _ } -> initial_credit
+    | Bulk_write { initial_credit; _ } -> initial_credit
+
+  type fs_error_json = Json.t
+
+  type open_ack =
+    | Ack_ok of { initial_credit : int; info : Json.t option }
+    | Ack_error of { code : int; message : string; fs_error : Json.t option }
+
+  type frame =
+    | Settings of settings
+    | Open of int * open_payload
+    | Open_ack of int * open_ack
+    | Data of { channel : int; fin : bool; msg_end : bool; payload : string }
+    | Window_update of int * int
+    | Reset of int * int * string option
+    | Go_away of int * int * string option
+
+  type frame_error = Bad_frame | Too_long | Flow_control
+
+  exception Channel_error of { code : int; message : string; fs_error : Json.t option }
+
+  let channel_error code message = Channel_error { code; message; fs_error = None }
+
+  let is_uint32 v = v >= 0 && v <= max_window
+  let is_reset_code v = v >= 0 && v <= 6
+
+  let settings_json settings =
+    Json.Object
+      ([
+         ("version", Json.Number "1");
+         ("controlCredit", Json.Number (string_of_int settings.control_credit));
+       ]
+      @ (match settings.max_bulk_payload with
+         | Some value -> [ ("maxBulkPayload", Json.Number (string_of_int value)) ]
+         | None -> [])
+      @ [
+          ( "channels",
+            Json.Array (List.map (fun c -> Json.String c) settings.channels) );
+        ])
+
+  let open_json = function
+    | Bulk_read { path; range; initial_credit } ->
+        Json.Object
+          ([
+             ("kind", Json.String "bulk-read");
+             ("path", Json.String path);
+           ]
+          @ (match range with
+             | Some (offset, length) ->
+                 [
+                   ( "range",
+                     Json.Object
+                       [
+                         ("offset", Json.Number (string_of_int offset));
+                         ("length", Json.Number (string_of_int length));
+                       ] );
+                 ]
+             | None -> [])
+          @ [ ("initialCredit", Json.Number (string_of_int initial_credit)) ])
+    | Bulk_write { path; mode; initial_credit } ->
+        Json.Object
+          [
+            ("kind", Json.String "bulk-write");
+            ("path", Json.String path);
+            ("mode", Json.String mode);
+            ("initialCredit", Json.Number (string_of_int initial_credit));
+          ]
+
+  let ack_json = function
+    | Ack_ok { initial_credit; info } ->
+        Json.Object
+          ([
+             ("ok", Json.Bool true);
+             ("initialCredit", Json.Number (string_of_int initial_credit));
+           ]
+          @ (match info with Some info -> [ ("info", info) ] | None -> []))
+    | Ack_error { code; message; fs_error } ->
+        Json.Object
+          ([
+             ("ok", Json.Bool false);
+             ("code", Json.Number (string_of_int code));
+             ("message", Json.String message);
+           ]
+          @ (match fs_error with
+             | Some error -> [ ("fsError", error) ]
+             | None -> []))
+
+  let int_field json name =
+    match Json.find name json with Some value -> Json.as_int value | None -> None
+
+  let parse_settings json =
+    match
+      ( int_field json "version",
+        int_field json "controlCredit",
+        Json.find "channels" json )
+    with
+    | Some 1, Some credit, Some (Json.Array channels)
+      when credit >= initial_control_credit && credit <= max_window ->
+        let channels =
+          List.filter_map (function Json.String s -> Some s | _ -> None) channels
+        in
+        if List.length channels <> List.length (match Json.find "channels" json with Some (Json.Array l) -> l | _ -> [])
+        then None
+        else
+          let max_bulk_payload = int_field json "maxBulkPayload" in
+          (match max_bulk_payload with
+           | Some value when value < 1024 || value > max_payload -> None
+           | _ -> Some { control_credit = credit; max_bulk_payload; channels })
+    | _ -> None
+
+  let parse_open json =
+    match (string_field json "kind", string_field json "path", int_field json "initialCredit") with
+    | Some "bulk-read", Some path, Some credit when is_uint32 credit ->
+        let range =
+          match Json.find "range" json with
+          | None -> Some None
+          | Some range -> (
+              match (int_field range "offset", int_field range "length") with
+              | Some offset, Some length when offset >= 0 && length >= 0 ->
+                  Some (Some (offset, length))
+              | _ -> None)
+        in
+        (match range with
+         | Some range -> Some (Bulk_read { path; range; initial_credit = credit })
+         | None -> None)
+    | Some "bulk-write", Some path, Some credit when is_uint32 credit -> (
+        match string_field json "mode" with
+        | Some (("write" | "append") as mode) ->
+            Some (Bulk_write { path; mode; initial_credit = credit })
+        | _ -> None)
+    | _ -> None
+
+  let parse_ack json =
+    match Json.find "ok" json with
+    | Some (Json.Bool true) -> (
+        match int_field json "initialCredit" with
+        | Some credit when is_uint32 credit ->
+            Some (Ack_ok { initial_credit = credit; info = Json.find "info" json })
+        | _ -> None)
+    | Some (Json.Bool false) -> (
+        match (int_field json "code", string_field json "message") with
+        | Some code, Some message when is_reset_code code ->
+            Some (Ack_error { code; message; fs_error = Json.find "fsError" json })
+        | _ -> None)
+    | _ -> None
+
+  let pack kind flags channel payload =
+    if not (is_uint32 channel) then Error Bad_frame
+    else if String.length payload > max_payload then Error Too_long
+    else begin
+      let out = Bytes.create (header_len + String.length payload) in
+      Bytes.set out 0 (Char.chr (((kind land 0x0f) lsl 4) lor (flags land 0x0f)));
+      for i = 0 to 3 do
+        Bytes.set out (1 + i)
+          (Char.chr ((channel lsr ((3 - i) * 8)) land 0xff))
+      done;
+      Bytes.blit_string payload 0 out header_len (String.length payload);
+      Ok (Bytes.to_string out)
+    end
+
+  let truncate_reason = function
+    | None -> None
+    | Some "" -> None
+    | Some reason ->
+        if String.length reason <= max_reason_bytes then Some reason
+        else begin
+          let end_ = ref max_reason_bytes in
+          while !end_ > 0 && Char.code reason.[!end_] land 0xc0 = 0x80 do
+            decr end_
+          done;
+          Some (String.sub reason 0 !end_)
+        end
+
+  let encode_reason = function
+    | None -> Ok ""
+    | Some "" -> Ok ""
+    | Some reason ->
+        if String.length reason > max_reason_bytes then Error Too_long else Ok reason
+
+  let is_mux_frame plaintext =
+    String.length plaintext >= header_len
+    &&
+    let kind = Char.code plaintext.[0] lsr 4 in
+    kind >= Kind.settings && kind <= Kind.go_away
+
+  let continues plaintext =
+    if String.length plaintext < header_len then true
+    else
+      let kind = Char.code plaintext.[0] lsr 4 in
+      let flags = Char.code plaintext.[0] land 0x0f in
+      let channel =
+        (Char.code plaintext.[1] lsl 24)
+        lor (Char.code plaintext.[2] lsl 16)
+        lor (Char.code plaintext.[3] lsl 8)
+        lor Char.code plaintext.[4]
+      in
+      kind = Kind.data && channel = control_channel && flags land Flag.msg_end = 0
+
+  let encode_frame = function
+    | Settings settings ->
+        pack Kind.settings 0 0 (Json.to_string (settings_json settings))
+    | Open (channel, open_) ->
+        if channel < 2 then Error Bad_frame
+        else pack Kind.open_ 0 channel (Json.to_string (open_json open_))
+    | Open_ack (channel, ack) ->
+        if channel < 2 then Error Bad_frame
+        else pack Kind.open_ack 0 channel (Json.to_string (ack_json ack))
+    | Data { channel; fin; msg_end; payload } ->
+        if channel < 1 || (channel = control_channel && fin) then Error Bad_frame
+        else
+          pack Kind.data
+            ((if fin then Flag.fin else 0) lor if msg_end then Flag.msg_end else 0)
+            channel payload
+    | Window_update (channel, increment) ->
+        if channel < 1 || not (is_uint32 increment) || increment = 0 then
+          Error Bad_frame
+        else begin
+          let payload = Bytes.create 4 in
+          for i = 0 to 3 do
+            Bytes.set payload i
+              (Char.chr ((increment lsr ((3 - i) * 8)) land 0xff))
+          done;
+          pack Kind.window_update 0 channel (Bytes.to_string payload)
+        end
+    | Reset (channel, code, reason) ->
+        if channel < 2 || not (is_reset_code code) then Error Bad_frame
+        else (
+          match encode_reason reason with
+          | Error _ as error -> error
+          | Ok reason -> pack Kind.reset 0 channel (String.make 1 (Char.chr code) ^ reason))
+    | Go_away (last, code, reason) ->
+        if not (is_uint32 last) || not (is_reset_code code) then Error Bad_frame
+        else (
+          match encode_reason reason with
+          | Error _ as error -> error
+          | Ok reason ->
+              let payload = Bytes.create (5 + String.length reason) in
+              for i = 0 to 3 do
+                Bytes.set payload i (Char.chr ((last lsr ((3 - i) * 8)) land 0xff))
+              done;
+              Bytes.set payload 4 (Char.chr code);
+              Bytes.blit_string reason 0 payload 5 (String.length reason);
+              pack Kind.go_away 0 0 (Bytes.to_string payload))
+
+  let decode_frame plaintext =
+    let length = String.length plaintext in
+    if length < header_len || length > header_len + max_payload then Error Bad_frame
+    else
+      let kind = Char.code plaintext.[0] lsr 4 in
+      let flags = Char.code plaintext.[0] land 0x0f in
+      let channel =
+        (Char.code plaintext.[1] lsl 24)
+        lor (Char.code plaintext.[2] lsl 16)
+        lor (Char.code plaintext.[3] lsl 8)
+        lor Char.code plaintext.[4]
+      in
+      let payload = String.sub plaintext header_len (length - header_len) in
+      let parse_json parse =
+        match Json.parse payload with
+        | Ok json -> (match parse json with Some value -> Ok value | None -> Error Bad_frame)
+        | Error _ -> Error Bad_frame
+      in
+      if kind = Kind.settings then
+        if flags <> 0 || channel <> 0 then Error Bad_frame
+        else
+          match parse_json parse_settings with
+          | Ok settings -> Ok (Settings settings)
+          | Error _ as error -> error
+      else if kind = Kind.open_ then
+        if flags <> 0 || channel < 2 then Error Bad_frame
+        else
+          match parse_json parse_open with
+          | Ok open_ -> Ok (Open (channel, open_))
+          | Error _ as error -> error
+      else if kind = Kind.open_ack then
+        if flags <> 0 || channel < 2 then Error Bad_frame
+        else
+          match parse_json parse_ack with
+          | Ok ack -> Ok (Open_ack (channel, ack))
+          | Error _ as error -> error
+      else if kind = Kind.data then
+        if channel < 1 || flags land lnot (Flag.fin lor Flag.msg_end) <> 0 then
+          Error Bad_frame
+        else
+          let fin = flags land Flag.fin <> 0 in
+          if channel = control_channel && fin then Error Bad_frame
+          else
+            Ok
+              (Data
+                 { channel; fin; msg_end = flags land Flag.msg_end <> 0; payload })
+      else if kind = Kind.window_update then
+        if flags <> 0 || channel < 1 || String.length payload <> 4 then
+          Error Bad_frame
+        else
+          let increment =
+            (Char.code payload.[0] lsl 24)
+            lor (Char.code payload.[1] lsl 16)
+            lor (Char.code payload.[2] lsl 8)
+            lor Char.code payload.[3]
+          in
+          if increment = 0 then Error Bad_frame
+          else Ok (Window_update (channel, increment))
+      else if kind = Kind.reset then
+        if
+          flags <> 0 || channel < 2 || String.length payload < 1
+          || String.length payload - 1 > max_reason_bytes
+        then Error Bad_frame
+        else
+          let code = Char.code payload.[0] in
+          if not (is_reset_code code) then Error Bad_frame
+          else
+            let reason =
+              if String.length payload = 1 then None
+              else Some (String.sub payload 1 (String.length payload - 1))
+            in
+            Ok (Reset (channel, code, reason))
+      else if kind = Kind.go_away then
+        if
+          flags <> 0 || channel <> 0 || String.length payload < 5
+          || String.length payload - 5 > max_reason_bytes
+        then Error Bad_frame
+        else
+          let last =
+            (Char.code payload.[0] lsl 24)
+            lor (Char.code payload.[1] lsl 16)
+            lor (Char.code payload.[2] lsl 8)
+            lor Char.code payload.[3]
+          in
+          let code = Char.code payload.[4] in
+          if not (is_reset_code code) then Error Bad_frame
+          else
+            let reason =
+              if String.length payload = 5 then None
+              else Some (String.sub payload 5 (String.length payload - 5))
+            in
+            Ok (Go_away (last, code, reason))
+      else Error Bad_frame
+
+  let encode_bulk_write_outcome = function
+    | Ok () -> Json.to_string (Json.Object [ ("ok", Json.Bool true) ])
+    | Error error ->
+        Json.to_string
+          (Json.Object [ ("ok", Json.Bool false); ("error", error) ])
+
+  let decode_bulk_write_outcome text =
+    match Json.parse text with
+    | Ok json -> (
+        match Json.find "ok" json with
+        | Some (Json.Bool true) -> Some (Ok ())
+        | Some (Json.Bool false) -> (
+            match Json.find "error" json with
+            | Some error -> Some (Error error)
+            | None -> None)
+        | _ -> None)
+    | Error _ -> None
+
+  type resumable_state = {
+    cs : int;
+    cr : int;
+    cc : int;
+    cw : int;
+    nc : int;
+    lr : int;
+    mb : int;
+    ps : bool;
+  }
+
+  type role = Home | Worker
+
+  type channel = {
+    channel_id : int;
+    ack : open_ack;
+    session : session;
+    state : channel_state;
+  }
+
+  and channel_state = {
+    cs_id : int;
+    recv_window : int;
+    mutable reserved : int;
+    mutable send_credit : int;
+    mutable send_window : int;
+    mutable recv_credit : int;
+    mutable consumed_since_update : int;
+    mutable local_fin_queued : bool;
+    mutable local_fin_sent : bool;
+    mutable remote_fin : bool;
+    mutable cs_closed : bool;
+    mutable deficit : int;
+    outbound : (string * int ref * bool) Queue.t;
+    mutable outbound_bytes : int;
+    inbound : string Queue.t;
+    mutable inbound_error : exn option;
+    mutable ack_result : (open_ack, exn) result option;
+    mutable ack_waiting : bool;
+  }
+
+  and incoming = {
+    incoming_id : int;
+    incoming_open : open_payload;
+    accept : initial_credit:int -> info:Json.t option -> channel option;
+    reject : code:int -> message:string -> fs_error:Json.t option -> unit;
+  }
+
+  and session = {
+    carrier : carrier;
+    ciphers : ciphers;
+    role : role;
+    budgets : budgets;
+    relayed : bool;
+    supported : string list;
+    on_control : string -> unit;
+    on_open : (incoming -> unit) option;
+    on_close : unit -> unit;
+    mutex : Mutex.t;
+    condition : Condition.t;
+    mutable closed : bool;
+    mutable peer_settings_received : bool;
+    mutable peer_max_bulk_payload : int;
+    mutable next_channel_id : int;
+    mutable last_remote_channel_id : int;
+    mutable peer_go_away : int option;
+    mutable local_go_away : bool;
+    mutable bulk_available : int;
+    mutable control_send_credit : int;
+    mutable control_recv_credit : int;
+    mutable control_consumed : int;
+    control_window : int;
+    control_outbound : (string * int ref * bool) Queue.t;
+    mutable control_pending_in : string list;
+    mutable control_pending_bytes : int;
+    tier0 : frame Queue.t;
+    channels : (int, channel_state) Hashtbl.t;
+    pending_incoming : (int, unit) Hashtbl.t;
+    mutable order : int list;
+    tombstones : (int, unit) Hashtbl.t;
+    mutable tombstone_order : int list;
+    mutable listeners : (int -> unit) list;
+  }
+
+  let notify session = Condition.broadcast session.condition
+
+  let record_tombstone session id =
+    if not (Hashtbl.mem session.tombstones id) then begin
+      Hashtbl.replace session.tombstones id ();
+      session.tombstone_order <- session.tombstone_order @ [ id ];
+      if List.length session.tombstone_order > reset_tombstone_cap then
+        match session.tombstone_order with
+        | oldest :: rest ->
+            Hashtbl.remove session.tombstones oldest;
+            session.tombstone_order <- rest
+        | [] -> ()
+    end
+
+  let is_closed_channel session id =
+    if Hashtbl.mem session.tombstones id then true
+    else if id < 2 || Hashtbl.mem session.channels id || Hashtbl.mem session.pending_incoming id
+    then false
+    else if (id mod 2 = 1) = (session.role = Home) then id < session.next_channel_id
+    else id <= session.last_remote_channel_id
+
+  let notify_busy session =
+    let open_count = Hashtbl.length session.channels in
+    List.iter (fun listener -> try listener open_count with _ -> ()) session.listeners
+
+  let enqueue_tier0 session frame =
+    if not session.closed then begin
+      Queue.add frame session.tier0;
+      notify session
+    end
+
+  let return_budget session ch =
+    if ch.reserved <> 0 then begin
+      session.bulk_available <- session.bulk_available + ch.reserved;
+      ch.reserved <- 0;
+      notify session
+    end
+
+  let release_channel session ch error =
+    if not ch.cs_closed then begin
+      ch.cs_closed <- true;
+      record_tombstone session ch.cs_id;
+      Hashtbl.remove session.channels ch.cs_id;
+      session.order <- List.filter (fun id -> id <> ch.cs_id) session.order;
+      return_budget session ch;
+      Queue.clear ch.outbound;
+      ch.outbound_bytes <- 0;
+      (match error with
+       | Some exn ->
+           if ch.inbound_error = None then ch.inbound_error <- Some exn;
+           if ch.ack_waiting && ch.ack_result = None then
+             ch.ack_result <- Some (Error exn)
+       | None -> ());
+      notify session;
+      notify_busy session
+    end
+
+  let maybe_finalize session ch =
+    if ch.local_fin_sent && ch.remote_fin then release_channel session ch None
+
+  let close_session session =
+    Mutex.lock session.mutex;
+    let was_closed = session.closed in
+    if not was_closed then begin
+      session.closed <- true;
+      let error = channel_error Reset_code.cancel "Link closed" in
+      Hashtbl.iter (fun _ ch -> release_channel session ch (Some error)) session.channels;
+      notify session
+    end;
+    Mutex.unlock session.mutex;
+    if not was_closed then (try session.on_close () with _ -> ())
+
+  let send_control_window session =
+    if session.closed || session.control_consumed = 0 then ()
+    else if
+      session.control_consumed < session.control_window / 2
+      && session.control_recv_credit >= max_payload
+    then ()
+    else begin
+      let increment = session.control_consumed in
+      session.control_consumed <- 0;
+      session.control_recv_credit <- session.control_recv_credit + increment;
+      enqueue_tier0 session (Window_update (control_channel, increment))
+    end
+
+  let send_channel_window session ch consumed =
+    if ch.cs_closed || ch.remote_fin || consumed <= 0 || ch.recv_window = 0 then ()
+    else begin
+      ch.consumed_since_update <- ch.consumed_since_update + consumed;
+      if ch.consumed_since_update >= ch.recv_window / 2 then begin
+        let increment = ch.consumed_since_update in
+        ch.consumed_since_update <- 0;
+        ch.recv_credit <- ch.recv_credit + increment;
+        enqueue_tier0 session (Window_update (ch.cs_id, increment))
+      end
+    end
+
+  let per_channel_cap session requested =
+    min requested
+      (if session.relayed then relayed_per_channel_bulk_credit
+       else
+         min per_channel_bulk_credit
+           (max min_channel_window (session.budgets.bulk / 2)))
+
+  (* Caller holds session.mutex; waits release it via Condition. *)
+  let reserve_budget session requested =
+    let requested = per_channel_cap session requested in
+    let min_required =
+      if requested > 0 then min requested min_channel_window else 0
+    in
+    let rec wait () =
+      if session.closed then
+        raise (channel_error Reset_code.cancel "Link closed")
+      else if session.peer_go_away <> None || session.local_go_away then
+        raise (channel_error Reset_code.superseded "Link superseded")
+      else if requested = 0 then 0
+      else if session.bulk_available >= min_required then begin
+        let take = min requested session.bulk_available in
+        session.bulk_available <- session.bulk_available - take;
+        take
+      end
+      else begin
+        Condition.wait session.condition session.mutex;
+        wait ()
+      end
+    in
+    wait ()
+
+  let make_channel session ch ack = { channel_id = ch.cs_id; ack; session; state = ch }
+
+  let channel_send channel ?(msg_end = false) bytes =
+    let session = channel.session and ch = channel.state in
+    Mutex.lock session.mutex;
+    let result =
+      try
+        if ch.cs_closed || ch.local_fin_queued then
+          raise (channel_error Reset_code.cancel "Channel closed for writing");
+        if bytes <> "" || msg_end then begin
+          Queue.add (bytes, ref 0, msg_end) ch.outbound;
+          ch.outbound_bytes <- ch.outbound_bytes + String.length bytes;
+          notify session;
+          let high_water = max ch.send_window (256 * 1024) in
+          while ch.outbound_bytes >= high_water && not ch.cs_closed do
+            Condition.wait session.condition session.mutex
+          done;
+          if ch.cs_closed && ch.outbound_bytes >= high_water then
+            raise (channel_error Reset_code.cancel "Channel closed")
+        end;
+        Ok ()
+      with exn -> Error exn
+    in
+    Mutex.unlock session.mutex;
+    match result with Ok () -> () | Error exn -> raise exn
+
+  let channel_finish channel =
+    let session = channel.session and ch = channel.state in
+    Mutex.lock session.mutex;
+    let result =
+      try
+        if not ch.local_fin_sent then begin
+          if ch.cs_closed then
+            raise (channel_error Reset_code.cancel "Channel closed before finish");
+          ch.local_fin_queued <- true;
+          notify session;
+          while not ch.local_fin_sent && not ch.cs_closed do
+            Condition.wait session.condition session.mutex
+          done;
+          if not ch.local_fin_sent then
+            raise (channel_error Reset_code.cancel "Channel closed before finish")
+        end;
+        Ok ()
+      with exn -> Error exn
+    in
+    Mutex.unlock session.mutex;
+    match result with Ok () -> () | Error exn -> raise exn
+
+  let channel_reset channel code reason =
+    let session = channel.session and ch = channel.state in
+    Mutex.lock session.mutex;
+    if not ch.cs_closed then begin
+      let reason = truncate_reason reason in
+      record_tombstone session ch.cs_id;
+      enqueue_tier0 session (Reset (ch.cs_id, code, reason));
+      release_channel session ch
+        (Some
+           (channel_error code
+              (match reason with Some reason -> reason | None -> "Channel reset")))
+    end;
+    Mutex.unlock session.mutex
+
+  (* Next inbound chunk, None at remote FIN; raises Channel_error. *)
+  let channel_receive channel =
+    let session = channel.session and ch = channel.state in
+    Mutex.lock session.mutex;
+    let rec wait () =
+      if not (Queue.is_empty ch.inbound) then begin
+        let chunk = Queue.take ch.inbound in
+        send_channel_window session ch (String.length chunk);
+        Some chunk
+      end
+      else if ch.remote_fin then None
+      else
+        match ch.inbound_error with
+        | Some exn -> raise exn
+        | None ->
+            Condition.wait session.condition session.mutex;
+            wait ()
+    in
+    let result = try Ok (wait ()) with exn -> Error exn in
+    Mutex.unlock session.mutex;
+    match result with Ok value -> value | Error exn -> raise exn
+
+  let channel_collect channel =
+    let buf = Buffer.create 65536 in
+    let rec go () =
+      match channel_receive channel with
+      | Some chunk ->
+          Buffer.add_string buf chunk;
+          go ()
+      | None -> Buffer.contents buf
+    in
+    go ()
+
+  let pick_frame session =
+    if not (Queue.is_empty session.tier0) then Some (Queue.take session.tier0)
+    else if
+      (not (Queue.is_empty session.control_outbound))
+      && session.control_send_credit > 0
+    then begin
+      let bytes, offset, msg_end = Queue.peek session.control_outbound in
+      let remaining = String.length bytes - !offset in
+      let take = min remaining (min max_payload session.control_send_credit) in
+      let slice = String.sub bytes !offset take in
+      offset := !offset + take;
+      session.control_send_credit <- session.control_send_credit - take;
+      let done_ = !offset >= String.length bytes in
+      if done_ then ignore (Queue.take session.control_outbound);
+      Some
+        (Data
+           {
+             channel = control_channel;
+             fin = false;
+             msg_end = done_ && msg_end;
+             payload = slice;
+           })
+    end
+    else begin
+      (* Tier 3 DRR over dynamic channels. *)
+      let count = List.length session.order in
+      let rec visit visited =
+        if visited >= count then None
+        else
+          match session.order with
+          | [] -> None
+          | id :: rest ->
+              session.order <- rest @ [ id ];
+              (match Hashtbl.find_opt session.channels id with
+               | None -> visit (visited + 1)
+               | Some ch ->
+                   if ch.cs_closed then visit (visited + 1)
+                   else if Queue.is_empty ch.outbound then
+                     if ch.local_fin_queued && not ch.local_fin_sent then begin
+                       ch.local_fin_sent <- true;
+                       notify session;
+                       maybe_finalize session ch;
+                       Some
+                         (Data { channel = id; fin = true; msg_end = false; payload = "" })
+                     end
+                     else begin
+                       ch.deficit <- 0;
+                       visit (visited + 1)
+                     end
+                   else if ch.send_credit = 0 then visit (visited + 1)
+                   else begin
+                     let quantum =
+                       if session.relayed then relayed_bulk_payload else max_payload
+                     in
+                     if ch.deficit <= 0 then ch.deficit <- ch.deficit + quantum;
+                     let bytes, offset, msg_end = Queue.peek ch.outbound in
+                     let remaining = String.length bytes - !offset in
+                     let cap =
+                       min remaining
+                         (min session.peer_max_bulk_payload
+                            (min ch.send_credit (max ch.deficit 1)))
+                     in
+                     let slice = String.sub bytes !offset cap in
+                     offset := !offset + cap;
+                     ch.outbound_bytes <- ch.outbound_bytes - cap;
+                     ch.send_credit <- ch.send_credit - cap;
+                     ch.deficit <- max 0 (ch.deficit - cap);
+                     let piece_done = !offset >= String.length bytes in
+                     if piece_done then ignore (Queue.take ch.outbound);
+                     let send_fin =
+                       Queue.is_empty ch.outbound && ch.local_fin_queued
+                       && not ch.local_fin_sent
+                     in
+                     if send_fin then ch.local_fin_sent <- true;
+                     notify session;
+                     if send_fin then maybe_finalize session ch;
+                     Some
+                       (Data
+                          {
+                            channel = id;
+                            fin = send_fin;
+                            msg_end = piece_done && msg_end;
+                            payload = slice;
+                          })
+                   end)
+      in
+      visit 0
+    end
+
+  let writer_loop session =
+    let rec go () =
+      Mutex.lock session.mutex;
+      let frame =
+        let rec wait () =
+          match pick_frame session with
+          | Some frame -> Some frame
+          | None ->
+              if session.closed then None
+              else begin
+                Condition.wait session.condition session.mutex;
+                wait ()
+              end
+        in
+        wait ()
+      in
+      Mutex.unlock session.mutex;
+      match frame with
+      | None -> ()
+      | Some frame -> (
+          match encode_frame frame with
+          | Error _ -> close_session session
+          | Ok plaintext -> (
+              Mutex.lock session.ciphers.send_mutex;
+              let sent =
+                try
+                  match cipher_encrypt session.ciphers plaintext with
+                  | Ok ciphertext ->
+                      session.carrier.send ciphertext;
+                      true
+                  | Error _ -> false
+                with _ -> false
+              in
+              Mutex.unlock session.ciphers.send_mutex;
+              if sent then go () else close_session session))
+    in
+    go ()
+
+  let handle_frame session frame =
+    Mutex.lock session.mutex;
+    let result =
+      try
+        (match frame with
+         | Settings settings ->
+             (match settings.max_bulk_payload with
+              | Some value -> session.peer_max_bulk_payload <- value
+              | None -> ());
+             if not session.peer_settings_received then begin
+               session.peer_settings_received <- true;
+               let delta = settings.control_credit - initial_control_credit in
+               if delta > 0 then begin
+                 if session.control_send_credit + delta > max_window then
+                   raise Refused;
+                 session.control_send_credit <-
+                   session.control_send_credit + delta;
+                 notify session
+               end
+             end
+         | Window_update (channel, increment) ->
+             if channel = control_channel then begin
+               if session.control_send_credit + increment > max_window then
+                 raise Refused;
+               session.control_send_credit <-
+                 session.control_send_credit + increment;
+               notify session
+             end
+             else if is_closed_channel session channel then ()
+             else (
+               match Hashtbl.find_opt session.channels channel with
+               | None -> raise Refused
+               | Some ch ->
+                   if ch.send_credit + increment > max_window then raise Refused;
+                   ch.send_credit <- ch.send_credit + increment;
+                   if ch.send_credit > ch.send_window then
+                     ch.send_window <- ch.send_credit;
+                   notify session)
+         | Open (channel, open_) ->
+             let expected_even = session.role = Home in
+             if
+               (channel mod 2 = 0) <> expected_even
+               || channel <= session.last_remote_channel_id
+             then raise Refused;
+             session.last_remote_channel_id <- channel;
+             if session.local_go_away then begin
+               record_tombstone session channel;
+               enqueue_tier0 session
+                 (Open_ack
+                    ( channel,
+                      Ack_error
+                        {
+                          code = Reset_code.superseded;
+                          message = "Link draining";
+                          fs_error = None;
+                        } ))
+             end
+             else if
+               Hashtbl.length session.channels
+               + Hashtbl.length session.pending_incoming
+               >= max_concurrent_channels
+             then begin
+               record_tombstone session channel;
+               enqueue_tier0 session
+                 (Open_ack
+                    ( channel,
+                      Ack_error
+                        {
+                          code = Reset_code.flow_control;
+                          message = "Too many concurrent channels";
+                          fs_error = None;
+                        } ))
+             end
+             else if session.on_open = None then begin
+               record_tombstone session channel;
+               enqueue_tier0 session
+                 (Open_ack
+                    ( channel,
+                      Ack_error
+                        {
+                          code = Reset_code.unsupported;
+                          message =
+                            "Unsupported channel kind: " ^ open_kind open_;
+                          fs_error = None;
+                        } ))
+             end
+             else begin
+               Hashtbl.replace session.pending_incoming channel ();
+               let settled = ref false in
+               let incoming =
+                 {
+                   incoming_id = channel;
+                   incoming_open = open_;
+                   accept =
+                     (fun ~initial_credit ~info ->
+                       Mutex.lock session.mutex;
+                       let result =
+                         try
+                           if
+                             !settled || session.closed || session.local_go_away
+                             || Hashtbl.mem session.tombstones channel
+                           then None
+                           else begin
+                             settled := true;
+                             let reserved = reserve_budget session initial_credit in
+                             Hashtbl.remove session.pending_incoming channel;
+                             if
+                               session.closed || session.local_go_away
+                               || Hashtbl.mem session.tombstones channel
+                             then begin
+                               session.bulk_available <-
+                                 session.bulk_available + reserved;
+                               notify session;
+                               None
+                             end
+                             else begin
+                               let ch =
+                                 {
+                                   cs_id = channel;
+                                   recv_window = reserved;
+                                   reserved;
+                                   send_credit = open_initial_credit open_;
+                                   send_window = open_initial_credit open_;
+                                   recv_credit = reserved;
+                                   consumed_since_update = 0;
+                                   local_fin_queued = false;
+                                   local_fin_sent = false;
+                                   remote_fin =
+                                     (match open_ with
+                                      | Bulk_read _ -> true
+                                      | Bulk_write _ -> false);
+                                   cs_closed = false;
+                                   deficit = 0;
+                                   outbound = Queue.create ();
+                                   outbound_bytes = 0;
+                                   inbound = Queue.create ();
+                                   inbound_error = None;
+                                   ack_result = None;
+                                   ack_waiting = false;
+                                 }
+                               in
+                               Hashtbl.replace session.channels channel ch;
+                               session.order <- session.order @ [ channel ];
+                               notify_busy session;
+                               let ack =
+                                 Ack_ok { initial_credit = reserved; info }
+                               in
+                               enqueue_tier0 session (Open_ack (channel, ack));
+                               Some (make_channel session ch ack)
+                             end
+                           end
+                         with _ -> None
+                       in
+                       Mutex.unlock session.mutex;
+                       result);
+                   reject =
+                     (fun ~code ~message ~fs_error ->
+                       Mutex.lock session.mutex;
+                       if
+                         (not !settled) && (not session.closed)
+                         && not (Hashtbl.mem session.tombstones channel)
+                       then begin
+                         settled := true;
+                         Hashtbl.remove session.pending_incoming channel;
+                         record_tombstone session channel;
+                         enqueue_tier0 session
+                           (Open_ack
+                              (channel, Ack_error { code; message; fs_error }))
+                       end;
+                       Mutex.unlock session.mutex);
+                 }
+               in
+               let on_open = Option.get session.on_open in
+               ignore
+                 (Thread.create
+                    (fun () ->
+                      (try on_open incoming with _ -> ());
+                      Mutex.lock session.mutex;
+                      Hashtbl.remove session.pending_incoming channel;
+                      Mutex.unlock session.mutex)
+                    ())
+             end
+         | Open_ack (channel, ack) ->
+             if is_closed_channel session channel then ()
+             else (
+               match Hashtbl.find_opt session.channels channel with
+               | Some ch when ch.ack_waiting -> (
+                   match ack with
+                   | Ack_error { code; message; fs_error } ->
+                       record_tombstone session channel;
+                       release_channel session ch
+                         (Some (Channel_error { code; message; fs_error }))
+                   | Ack_ok { initial_credit; _ } ->
+                       ch.send_credit <- initial_credit;
+                       ch.send_window <- initial_credit;
+                       ch.ack_result <- Some (Ok ack);
+                       notify session)
+               | _ -> raise Refused)
+         | Data { channel; fin; msg_end; payload } ->
+             if channel = control_channel then begin
+               if String.length payload > session.control_recv_credit then
+                 raise Refused;
+               session.control_recv_credit <-
+                 session.control_recv_credit - String.length payload;
+               session.control_pending_bytes <-
+                 session.control_pending_bytes + String.length payload;
+               if session.control_pending_bytes > max_control_message then
+                 raise Refused;
+               session.control_pending_in <- payload :: session.control_pending_in;
+               if msg_end then begin
+                 let assembled =
+                   String.concat "" (List.rev session.control_pending_in)
+                 in
+                 let bytes = session.control_pending_bytes in
+                 session.control_pending_in <- [];
+                 session.control_pending_bytes <- 0;
+                 Mutex.unlock session.mutex;
+                 (try session.on_control assembled with _ -> ());
+                 Mutex.lock session.mutex;
+                 session.control_consumed <- session.control_consumed + bytes;
+                 send_control_window session
+               end
+               else begin
+                 session.control_consumed <-
+                   session.control_consumed + String.length payload;
+                 send_control_window session
+               end
+             end
+             else if is_closed_channel session channel then ()
+             else (
+               match Hashtbl.find_opt session.channels channel with
+               | None -> raise Refused
+               | Some ch ->
+                   if ch.remote_fin then raise Refused;
+                   if String.length payload > ch.recv_credit then raise Refused;
+                   ch.recv_credit <- ch.recv_credit - String.length payload;
+                   if payload <> "" then Queue.add payload ch.inbound;
+                   if fin then begin
+                     ch.remote_fin <- true;
+                     return_budget session ch;
+                     maybe_finalize session ch
+                   end;
+                   notify session)
+         | Reset (channel, code, reason) ->
+             if is_closed_channel session channel then ()
+             else if Hashtbl.mem session.pending_incoming channel then begin
+               Hashtbl.remove session.pending_incoming channel;
+               record_tombstone session channel
+             end
+             else (
+               match Hashtbl.find_opt session.channels channel with
+               | None -> raise Refused
+               | Some ch ->
+                   record_tombstone session channel;
+                   release_channel session ch
+                     (Some
+                        (channel_error code
+                           (match reason with
+                            | Some reason -> reason
+                            | None ->
+                                Printf.sprintf "Channel reset (%d)" code))))
+         | Go_away (last, code, reason) ->
+             session.peer_go_away <- Some last;
+             let error =
+               channel_error code
+                 (match reason with
+                  | Some reason -> reason
+                  | None -> "Link going away")
+             in
+             let doomed =
+               Hashtbl.fold
+                 (fun _ ch acc ->
+                   let local = (ch.cs_id mod 2 = 1) = (session.role = Home) in
+                   if local && ch.cs_id > last then ch :: acc else acc)
+                 session.channels []
+             in
+             List.iter
+               (fun ch ->
+                 record_tombstone session ch.cs_id;
+                 release_channel session ch (Some error))
+               doomed);
+        Ok ()
+      with exn -> Error exn
+    in
+    Mutex.unlock session.mutex;
+    match result with Ok () -> () | Error exn -> raise exn
+
+  let reader_loop session =
+    let rec go () =
+      match session.carrier.receive () with
+      | None -> close_session session
+      | Some ciphertext -> (
+          Mutex.lock session.ciphers.receive_mutex;
+          let plaintext = cipher_decrypt session.ciphers ciphertext in
+          Mutex.unlock session.ciphers.receive_mutex;
+          match plaintext with
+          | Error _ -> close_session session
+          | Ok plaintext -> (
+              match decode_frame plaintext with
+              | Error _ -> close_session session
+              | Ok frame -> (
+                  try
+                    handle_frame session frame;
+                    if session.closed then () else go ()
+                  with _ -> close_session session)))
+    in
+    go ()
+
+  let open_session carrier ciphers ~role ?(budgets = default_budgets)
+      ?(relayed = false) ?(send_settings = true)
+      ?(supported = [ "bulk-read"; "bulk-write" ]) ?initial_state ~on_control
+      ?on_open ?(on_close = fun () -> ()) () =
+    let session =
+      {
+        carrier;
+        ciphers;
+        role;
+        budgets;
+        relayed;
+        supported;
+        on_control;
+        on_open;
+        on_close;
+        mutex = Mutex.create ();
+        condition = Condition.create ();
+        closed = false;
+        peer_settings_received =
+          (match initial_state with Some state -> state.ps | None -> false);
+        peer_max_bulk_payload =
+          (match initial_state with
+           | Some state -> state.mb
+           | None -> if relayed then relayed_bulk_payload else max_payload);
+        next_channel_id =
+          (match initial_state with
+           | Some state -> state.nc
+           | None -> if role = Home then 3 else 2);
+        last_remote_channel_id =
+          (match initial_state with Some state -> state.lr | None -> 0);
+        peer_go_away = None;
+        local_go_away = false;
+        bulk_available = budgets.bulk;
+        control_send_credit =
+          (match initial_state with
+           | Some state -> state.cs
+           | None -> initial_control_credit);
+        control_recv_credit =
+          (match initial_state with Some state -> state.cr | None -> budgets.control);
+        control_consumed =
+          (match initial_state with Some state -> state.cc | None -> 0);
+        control_window =
+          (match initial_state with Some state -> state.cw | None -> budgets.control);
+        control_outbound = Queue.create ();
+        control_pending_in = [];
+        control_pending_bytes = 0;
+        tier0 = Queue.create ();
+        channels = Hashtbl.create 16;
+        pending_incoming = Hashtbl.create 16;
+        order = [];
+        tombstones = Hashtbl.create 16;
+        tombstone_order = [];
+        listeners = [];
+      }
+    in
+    if send_settings then
+      enqueue_tier0 session
+        (Settings
+           {
+             control_credit = budgets.control;
+             max_bulk_payload =
+               Some (if relayed then relayed_bulk_payload else max_payload);
+             channels = supported;
+           });
+    ignore (Thread.create writer_loop session);
+    ignore (Thread.create reader_loop session);
+    session
+
+  let send_control session message =
+    if String.length message > max_control_message then raise Refused;
+    Mutex.lock session.mutex;
+    if not session.closed then begin
+      Queue.add (message, ref 0, true) session.control_outbound;
+      notify session
+    end;
+    Mutex.unlock session.mutex
+
+  let open_channel session open_ =
+    Mutex.lock session.mutex;
+    let result =
+      try
+        if session.closed then
+          raise (channel_error Reset_code.cancel "Link closed");
+        if session.peer_go_away <> None || session.local_go_away then
+          raise (channel_error Reset_code.superseded "Link superseded");
+        if Hashtbl.length session.channels >= max_concurrent_channels then
+          raise
+            (channel_error Reset_code.flow_control "Too many open channels");
+        if session.next_channel_id > max_window - 2 then
+          raise
+            (channel_error Reset_code.flow_control "Channel ID space exhausted");
+        let reserved = reserve_budget session (open_initial_credit open_) in
+        let open_with_budget =
+          match open_ with
+          | Bulk_read ({ path; range; _ }) ->
+              Bulk_read { path; range; initial_credit = reserved }
+          | Bulk_write { path; mode; _ } ->
+              Bulk_write { path; mode; initial_credit = reserved }
+        in
+        let id = session.next_channel_id in
+        (match encode_frame (Open (id, open_with_budget)) with
+         | Error error ->
+             session.bulk_available <- session.bulk_available + reserved;
+             notify session;
+             raise
+               (channel_error Reset_code.protocol_error
+                  (Printf.sprintf "Invalid OPEN frame: %s"
+                     (match error with
+                      | Bad_frame -> "BadFrame"
+                      | Too_long -> "TooLong"
+                      | Flow_control -> "FlowControl")))
+         | Ok _ -> ());
+        session.next_channel_id <- id + 2;
+        let is_read = match open_ with Bulk_read _ -> true | Bulk_write _ -> false in
+        let ch =
+          {
+            cs_id = id;
+            recv_window = reserved;
+            reserved;
+            send_credit = 0;
+            send_window = 0;
+            recv_credit = reserved;
+            consumed_since_update = 0;
+            local_fin_queued = is_read;
+            local_fin_sent = is_read;
+            remote_fin = false;
+            cs_closed = false;
+            deficit = 0;
+            outbound = Queue.create ();
+            outbound_bytes = 0;
+            inbound = Queue.create ();
+            inbound_error = None;
+            ack_result = None;
+            ack_waiting = true;
+          }
+        in
+        Hashtbl.replace session.channels id ch;
+        session.order <- session.order @ [ id ];
+        notify_busy session;
+        enqueue_tier0 session (Open (id, open_with_budget));
+        while ch.ack_result = None && not ch.cs_closed do
+          Condition.wait session.condition session.mutex
+        done;
+        (match ch.ack_result with
+         | Some (Ok ack) -> Ok (make_channel session ch ack)
+         | Some (Error exn) -> raise exn
+         | None ->
+             raise
+               (match ch.inbound_error with
+                | Some exn -> exn
+                | None -> channel_error Reset_code.cancel "Channel closed"))
+      with exn -> Error exn
+    in
+    Mutex.unlock session.mutex;
+    match result with Ok channel -> channel | Error exn -> raise exn
+
+  let go_away session code reason =
+    Mutex.lock session.mutex;
+    session.local_go_away <- true;
+    enqueue_tier0 session
+      (Go_away (session.last_remote_channel_id, code, truncate_reason reason));
+    notify session;
+    Mutex.unlock session.mutex
+
+  let snapshot session =
+    Mutex.lock session.mutex;
+    let result =
+      if
+        session.closed || session.local_go_away || session.peer_go_away <> None
+        || Hashtbl.length session.channels > 0
+        || Hashtbl.length session.pending_incoming > 0
+        || (not (Queue.is_empty session.tier0))
+        || (not (Queue.is_empty session.control_outbound))
+        || session.control_pending_bytes > 0
+      then None
+      else
+        Some
+          {
+            cs = session.control_send_credit;
+            cr = session.control_recv_credit;
+            cc = session.control_consumed;
+            cw = session.control_window;
+            nc = session.next_channel_id;
+            lr = session.last_remote_channel_id;
+            mb = session.peer_max_bulk_payload;
+            ps = session.peer_settings_received;
+          }
+    in
+    Mutex.unlock session.mutex;
+    result
+
+  let open_channels session = Hashtbl.length session.channels
+  let bulk_budget session = session.budgets.bulk
+  let is_closed session = session.closed
+
+  let on_channels_change session listener =
+    Mutex.lock session.mutex;
+    session.listeners <- listener :: session.listeners;
+    Mutex.unlock session.mutex;
+    fun () ->
+      Mutex.lock session.mutex;
+      session.listeners <-
+        List.filter (fun other -> other != listener) session.listeners;
+      Mutex.unlock session.mutex
+end
+
 (* --- registry (machines.ts) --- *)
 
 type connection = {
@@ -1344,6 +2733,8 @@ type connection = {
   pending_mutex : Mutex.t;
   mutable next_req : int;
   inbox : Json.t Queue.t;
+  mutable mux : Mux.session option;
+  mutable handler : (Json.t -> unit) option;
 }
 
 type machine_entry = {
@@ -1360,6 +2751,28 @@ type registry = {
   machines : (string, machine_entry) Hashtbl.t;
   mutex : Mutex.t;
   db : Sqlite_store.t option ref;
+  drivers : (string, driver) Hashtbl.t;
+}
+
+and driver = {
+  driver_registry : registry;
+  driver_machine : string;
+  processes : (string, driver_process) Hashtbl.t;
+  driver_mutex : Mutex.t;
+  mutable driver_connection : connection option;
+  mutable driver_instance : string option;
+  mutable on_output : (string -> string -> string -> unit) option;
+  mutable on_lost : (string -> string -> unit) option;
+}
+
+and driver_process = {
+  process_id : string;
+  mutable pid : int option;
+  mutable started_error : string option;
+  mutable exit : Json.t option;
+  mutable delivered : int;
+  output : Buffer.t;
+>>>>>>> 1df4099 (feat(machine): mux-v1 channels credits bulk and driver processes)
 }
 
 let make_registry identity =
@@ -1368,7 +2781,10 @@ let make_registry identity =
     machines = Hashtbl.create 16;
     mutex = Mutex.create ();
     db = ref None;
+    drivers = Hashtbl.create 4;
   }
+
+let registry_identity registry = registry.identity
 
 let now_ms () = int_of_float (Unix.gettimeofday () *. 1000.)
 
@@ -1719,7 +3135,9 @@ let list_json registry =
   json
 
 let send_message connection json =
-  write_frames connection.carrier connection.ciphers (Json.to_string json)
+  match connection.mux with
+  | Some mux -> Mux.send_control mux (Json.to_string json)
+  | None -> write_frames connection.carrier connection.ciphers (Json.to_string json)
 
 let dispatch_message connection json =
   let req =
@@ -1733,12 +3151,42 @@ let dispatch_message connection json =
     | Some req -> Hashtbl.find_opt connection.pending req
     | None -> None
   in
-  (match waiter with
-   | Some (slot, condition) ->
-       slot := Some json;
-       Condition.signal condition
-   | None -> Queue.add json connection.inbox);
-  Mutex.unlock connection.pending_mutex
+  let handler =
+    match waiter with
+    | Some (slot, condition) ->
+        slot := Some json;
+        Condition.signal condition;
+        None
+    | None -> (
+        match connection.handler with
+        | Some handler -> Some handler
+        | None ->
+            Queue.add json connection.inbox;
+            None)
+  in
+  Mutex.unlock connection.pending_mutex;
+  match handler with Some handler -> (try handler json with _ -> ()) | None -> ()
+
+let cleanup_connection registry connection =
+  if connection.alive then begin
+    connection.alive <- false;
+    Mutex.lock connection.pending_mutex;
+    Hashtbl.iter
+      (fun _ (_, condition) -> Condition.broadcast condition)
+      connection.pending;
+    Mutex.unlock connection.pending_mutex;
+    Mutex.lock registry.mutex;
+    (match Hashtbl.find_opt registry.machines connection.machine with
+     | Some entry ->
+         if entry.connection = Some connection then entry.connection <- None
+     | None -> ());
+    (match Hashtbl.find_opt registry.drivers connection.machine with
+     | Some driver ->
+         if driver.driver_connection = Some connection then
+           driver.driver_connection <- None
+     | None -> ());
+    Mutex.unlock registry.mutex
+  end
 
 let reader_loop registry connection =
   (try
@@ -1752,90 +3200,7 @@ let reader_loop registry connection =
        | Error _ -> raise Refused
      done
    with _ -> ());
-  connection.alive <- false;
-  Mutex.lock connection.pending_mutex;
-  Hashtbl.iter (fun _ (_, condition) -> Condition.signal condition) connection.pending;
-  Mutex.unlock connection.pending_mutex;
-  Mutex.lock registry.mutex;
-  (match Hashtbl.find_opt registry.machines connection.machine with
-   | Some entry ->
-       if entry.connection = Some connection then entry.connection <- None
-   | None -> ());
-  Mutex.unlock registry.mutex
-
-(* Full home-side serve: handshake + hello within the deadline, then
-   register the connection and start its reader. Protocol-mismatch
-   hellos get the hello-refused hint before refusal (link.ts). *)
-let serve registry carrier =
-  let machine, key, ciphers =
-    accept_handshake carrier ~identity:registry.identity
-      ~authenticate:(authenticate registry) ()
-  in
-  let first = read_frames carrier ciphers in
-  match parse_hello first with
-  | Error refusal ->
-      Mutex.lock registry.mutex;
-      (match Hashtbl.find_opt registry.machines machine with
-       | Some entry -> entry.refused <- Some refusal
-       | None -> ());
-      Mutex.unlock registry.mutex;
-      (match refusal with
-       | Protocol_mismatch { worker; _ } ->
-           let hint =
-             Json.Object
-               ([
-                  ("type", Json.String "hello-refused");
-                  ("reason", Json.String "protocol-mismatch");
-                  ("minProtocol", Json.Number (string_of_int protocol_min));
-                  ("maxProtocol", Json.Number (string_of_int protocol_max));
-                ]
-               @
-               if worker < protocol_min then
-                 [ ("recommendedVersion", Json.String worker_version) ]
-               else [])
-           in
-           (try write_frames carrier ciphers (Json.to_string hint) with _ -> ())
-       | Protocol_error -> ());
-      raise Refused
-  | Ok hello ->
-      if hello.protocol = 4 then
-        (* mux-v1 framing is not spoken here; refuse rather than
-           misread the stream. Protocol 3 workers are served. *)
-        raise Refused;
-      let connection =
-        {
-          machine;
-          key;
-          hello;
-          carrier;
-          ciphers;
-          alive = true;
-          pending = Hashtbl.create 16;
-          pending_mutex = Mutex.create ();
-          next_req = 0;
-          inbox = Queue.create ();
-        }
-      in
-      Mutex.lock registry.mutex;
-      (match Hashtbl.find_opt registry.machines machine with
-       | Some entry ->
-           (match entry.connection with
-            | Some old -> old.alive <- false
-            | None -> ());
-           entry.connection <- Some connection;
-           entry.refused <- None
-       | None ->
-           Mutex.unlock registry.mutex;
-           raise Refused);
-      Mutex.unlock registry.mutex;
-      ignore (Thread.create (reader_loop registry) connection);
-      connection
-
-let connection_of registry name =
-  match entry_of registry name with
-  | Some { connection = Some connection; _ } when connection.alive ->
-      Some connection
-  | _ -> None
+  cleanup_connection registry connection
 
 (* One RPC to the worker, awaiting the reply carrying the same req.
    [build] receives the req id. *)
@@ -1872,6 +3237,586 @@ let rpc connection build =
       result
     end
   end
+
+(* --- driver (driver.ts): process start/attach/kill over a served
+   connection, reconciled against each hello's process list. --- *)
+
+let int_field json name =
+  match Json.find name json with Some value -> Json.as_int value | None -> None
+
+let uuid () =
+  let bytes = random_bytes 16 in
+  let hex = Buffer.create 36 in
+  String.iteri
+    (fun i c ->
+      if i = 4 || i = 6 || i = 8 || i = 10 then Buffer.add_char hex '-';
+      let c =
+        if i = 6 then Char.chr ((Char.code c land 0x0f) lor 0x40)
+        else if i = 8 then Char.chr ((Char.code c land 0x3f) lor 0x80)
+        else c
+      in
+      Printf.bprintf hex "%02x" (Char.code c))
+    bytes;
+  Buffer.contents hex
+
+let rec driver_create registry machine =
+  Mutex.lock registry.mutex;
+  let driver =
+    match Hashtbl.find_opt registry.drivers machine with
+    | Some driver -> driver
+    | None ->
+        let driver =
+          {
+            driver_registry = registry;
+            driver_machine = machine;
+            processes = Hashtbl.create 16;
+            driver_mutex = Mutex.create ();
+            driver_connection = None;
+            driver_instance = None;
+            on_output = None;
+            on_lost = None;
+          }
+        in
+        Hashtbl.replace registry.drivers machine driver;
+        driver
+  in
+  Mutex.unlock registry.mutex;
+  (match entry_of registry machine with
+   | Some { connection = Some connection; _ } when connection.alive ->
+       driver_connect driver connection
+   | _ -> ());
+  driver
+
+and driver_connect driver connection =
+  Mutex.lock driver.driver_mutex;
+  let restarted =
+    match driver.driver_instance with
+    | Some instance -> instance <> connection.hello.instance
+    | None -> false
+  in
+  driver.driver_instance <- Some connection.hello.instance;
+  driver.driver_connection <- Some connection;
+  let listed =
+    match Json.find "processes" connection.hello.raw with
+    | Some (Json.Array items) -> items
+    | _ -> []
+  in
+  let listed_ids =
+    List.filter_map (fun item -> string_field item "id") listed
+  in
+  (* Unknown processes are stopped and forgotten. *)
+  List.iter
+    (fun item ->
+      match string_field item "id" with
+      | Some id when not (Hashtbl.mem driver.processes id) ->
+          if string_field item "state" = Some "running" then
+            (try
+               send_message connection
+                 (Json.Object
+                    [
+                      ("type", Json.String "kill");
+                      ("id", Json.String id);
+                      ("signal", Json.String "SIGKILL");
+                    ])
+             with _ -> ());
+          (try
+             send_message connection
+               (Json.Object
+                  [ ("type", Json.String "release"); ("id", Json.String id) ])
+           with _ -> ())
+      | _ -> ())
+    listed;
+  let lost = ref [] in
+  Hashtbl.iter
+    (fun id process ->
+      if List.mem id listed_ids && not restarted then begin
+        (match
+           List.find_opt (fun item -> string_field item "id" = Some id) listed
+         with
+         | Some item ->
+             (match int_field item "pid" with
+              | Some pid -> process.pid <- Some pid
+              | None -> ())
+         | None -> ());
+        try
+          send_message connection
+            (Json.Object
+               [
+                 ("type", Json.String "attach");
+                 ("id", Json.String id);
+                 ("from", Json.Number (string_of_int process.delivered));
+               ])
+        with _ -> ()
+      end
+      else begin
+        let reason =
+          if process.pid = None && not restarted then "not-sent"
+          else if restarted then "restarted"
+          else "missing"
+        in
+        lost := (id, process, reason) :: !lost
+      end)
+    driver.processes;
+  List.iter
+    (fun (id, process, reason) ->
+      Hashtbl.remove driver.processes id;
+      let message =
+        match reason with
+        | "restarted" ->
+            Printf.sprintf "%s's worker restarted, the process was lost"
+              driver.driver_machine
+        | "missing" ->
+            Printf.sprintf "%s's worker no longer has the process"
+              driver.driver_machine
+        | _ ->
+            Printf.sprintf "%s is offline, command not sent"
+              driver.driver_machine
+      in
+      if process.started_error = None then
+        process.started_error <- Some message;
+      if process.exit = None then
+        process.exit <-
+          Some
+            (Json.Object
+               [
+                 ("type", Json.String "exit");
+                 ("id", Json.String id);
+                 ("code", Json.Null);
+                 ("signal", Json.String "SIGKILL");
+                 ("bytes", Json.Number (string_of_int process.delivered));
+               ]);
+      match driver.on_lost with
+      | Some on_lost -> (try on_lost id message with _ -> ())
+      | None -> ())
+    !lost;
+  Mutex.unlock driver.driver_mutex;
+  connection.handler <-
+    Some
+      (fun json ->
+        match (string_field json "type", string_field json "id") with
+        | Some "started", Some id ->
+            Mutex.lock driver.driver_mutex;
+            (match Hashtbl.find_opt driver.processes id with
+             | Some process -> process.pid <- int_field json "pid"
+             | None -> ());
+            Mutex.unlock driver.driver_mutex
+        | Some "failed", Some id -> (
+            match string_field json "request" with
+            | Some "start" ->
+                Mutex.lock driver.driver_mutex;
+                (match Hashtbl.find_opt driver.processes id with
+                 | Some process ->
+                     process.started_error <-
+                       Some
+                         (Option.value (string_field json "message")
+                            ~default:"start failed");
+                     Hashtbl.remove driver.processes id
+                 | None -> ());
+                Mutex.unlock driver.driver_mutex
+            | Some "kill" ->
+                let from =
+                  Mutex.lock driver.driver_mutex;
+                  let from =
+                    match Hashtbl.find_opt driver.processes id with
+                    | Some process -> process.delivered
+                    | None -> 0
+                  in
+                  Mutex.unlock driver.driver_mutex;
+                  from
+                in
+                (try
+                   send_message connection
+                     (Json.Object
+                        [
+                          ("type", Json.String "attach");
+                          ("id", Json.String id);
+                          ("from", Json.Number (string_of_int from));
+                        ])
+                 with _ -> ())
+            | Some "attach" ->
+                (try
+                   send_message connection
+                     (Json.Object
+                        [
+                          ("type", Json.String "kill");
+                          ("id", Json.String id);
+                          ("signal", Json.String "SIGKILL");
+                        ]);
+                   send_message connection
+                     (Json.Object
+                        [
+                          ("type", Json.String "release");
+                          ("id", Json.String id);
+                        ])
+                 with _ -> ());
+                Mutex.lock driver.driver_mutex;
+                (match Hashtbl.find_opt driver.processes id with
+                 | Some process ->
+                     let message =
+                       Printf.sprintf
+                         "%s's worker refused to resume the process: %s"
+                         driver.driver_machine
+                         (Option.value (string_field json "message")
+                            ~default:"")
+                     in
+                     process.started_error <- Some message;
+                     Hashtbl.remove driver.processes id;
+                     (match driver.on_lost with
+                      | Some on_lost -> (try on_lost id message with _ -> ())
+                      | None -> ())
+                 | None -> ());
+                Mutex.unlock driver.driver_mutex
+            | _ -> ())
+        | Some "output", Some id ->
+            Mutex.lock driver.driver_mutex;
+            (match Hashtbl.find_opt driver.processes id with
+             | Some process ->
+                 let offset = Option.value (int_field json "offset") ~default:0 in
+                 let data =
+                   match Json.find "data" json with
+                   | Some (Json.String encoded) ->
+                       Option.value (base64_decode encoded) ~default:""
+                   | _ -> ""
+                 in
+                 if offset <= process.delivered then begin
+                   let skip = process.delivered - offset in
+                   if skip < String.length data then begin
+                     let fresh =
+                       String.sub data skip (String.length data - skip)
+                     in
+                     process.delivered <- process.delivered + String.length fresh;
+                     Buffer.add_string process.output fresh;
+                     match driver.on_output with
+                     | Some on_output ->
+                         (try
+                            on_output id
+                              (Option.value (string_field json "stream")
+                                 ~default:"stdout")
+                              fresh
+                          with _ -> ())
+                     | None -> ()
+                   end
+                 end
+             | None -> ());
+            Mutex.unlock driver.driver_mutex
+        | Some "exit", Some id ->
+            Mutex.lock driver.driver_mutex;
+            let process = Hashtbl.find_opt driver.processes id in
+            let bytes = Option.value (int_field json "bytes") ~default:0 in
+            let need_attach =
+              match process with
+              | Some process -> bytes > process.delivered
+              | None -> false
+            in
+            let from =
+              match process with Some process -> process.delivered | None -> 0
+            in
+            if not need_attach then
+              (match process with
+               | Some process -> process.exit <- Some json
+               | None -> ());
+            Mutex.unlock driver.driver_mutex;
+            if need_attach then
+              (try
+                 send_message connection
+                   (Json.Object
+                      [
+                        ("type", Json.String "attach");
+                        ("id", Json.String id);
+                        ("from", Json.Number (string_of_int from));
+                      ])
+               with _ -> ())
+            else
+              (try
+                 send_message connection
+                   (Json.Object
+                      [
+                        ("type", Json.String "release");
+                        ("id", Json.String id);
+                      ])
+               with _ -> ())
+        | _ -> ())
+
+let driver_start driver ~argv ~cwd ?(env = []) ?(stdin = false) ?output_file () =
+  match driver.driver_connection with
+  | Some connection when connection.alive ->
+      if
+        output_file <> None
+        && not (List.mem "output-file" connection.hello.capabilities)
+      then
+        Error
+          (Printf.sprintf
+             "%s's worker does not support output-file; update \
+              opencode-worker on that machine"
+             driver.driver_machine)
+      else begin
+        let id = uuid () in
+        let process =
+          {
+            process_id = id;
+            pid = None;
+            started_error = None;
+            exit = None;
+            delivered = 0;
+            output = Buffer.create 4096;
+          }
+        in
+        Mutex.lock driver.driver_mutex;
+        Hashtbl.replace driver.processes id process;
+        Mutex.unlock driver.driver_mutex;
+        let message =
+          Json.Object
+            ([
+               ("type", Json.String "start");
+               ("id", Json.String id);
+               ( "argv",
+                 Json.Array (List.map (fun arg -> Json.String arg) argv) );
+               ("cwd", Json.String cwd);
+               ( "env",
+                 Json.Object
+                   (List.map (fun (k, v) -> (k, Json.String v)) env) );
+               ("stdin", Json.Bool stdin);
+             ]
+            @
+            match output_file with
+            | Some path -> [ ("outputFile", Json.String path) ]
+            | None -> [])
+        in
+        (try send_message connection message
+         with _ ->
+           Mutex.lock driver.driver_mutex;
+           Hashtbl.remove driver.processes id;
+           Mutex.unlock driver.driver_mutex;
+           raise Refused);
+        (* Wait for started/failed; connection loss keeps waiting for a
+           reconnect hello to settle it (START_GRACE in driver.ts is
+           bounded by the caller's timeout here). *)
+        let deadline = Unix.gettimeofday () +. 15.0 in
+        let rec wait () =
+          Mutex.lock driver.driver_mutex;
+          let state = (process.pid, process.started_error) in
+          Mutex.unlock driver.driver_mutex;
+          match state with
+          | Some pid, _ -> Ok (id, pid)
+          | None, Some message -> Error message
+          | None, None ->
+              if Unix.gettimeofday () > deadline then
+                Error
+                  (Printf.sprintf
+                     "Lost connection to %s. The command may or may not \
+                      have started."
+                     driver.driver_machine)
+              else begin
+                Thread.delay 0.005;
+                wait ()
+              end
+        in
+        wait ()
+      end
+  | _ ->
+      Error
+        (Printf.sprintf "%s is offline, command not sent" driver.driver_machine)
+
+let driver_attach driver id =
+  match driver.driver_connection with
+  | Some connection when connection.alive ->
+      Mutex.lock driver.driver_mutex;
+      let from =
+        match Hashtbl.find_opt driver.processes id with
+        | Some process -> process.delivered
+        | None -> 0
+      in
+      Mutex.unlock driver.driver_mutex;
+      (try
+         send_message connection
+           (Json.Object
+              [
+                ("type", Json.String "attach");
+                ("id", Json.String id);
+                ("from", Json.Number (string_of_int from));
+              ]);
+         true
+       with _ -> false)
+  | _ -> false
+
+let driver_kill driver id signal =
+  if not (List.mem signal [ "SIGTERM"; "SIGKILL"; "SIGINT" ]) then false
+  else
+    match driver.driver_connection with
+    | Some connection when connection.alive ->
+        (try
+           send_message connection
+             (Json.Object
+                [
+                  ("type", Json.String "kill");
+                  ("id", Json.String id);
+                  ("signal", Json.String signal);
+                ]);
+           true
+         with _ -> false)
+    | _ -> false
+
+let driver_release driver id =
+  Mutex.lock driver.driver_mutex;
+  Hashtbl.remove driver.processes id;
+  Mutex.unlock driver.driver_mutex;
+  match driver.driver_connection with
+  | Some connection when connection.alive ->
+      (try
+         send_message connection
+           (Json.Object
+              [ ("type", Json.String "release"); ("id", Json.String id) ])
+       with _ -> ())
+  | _ -> ()
+
+let driver_stdin driver id data =
+  match driver.driver_connection with
+  | Some connection when connection.alive -> (
+      match
+        rpc connection (fun req ->
+            Json.Object
+              [
+                ("type", Json.String "stdin");
+                ("id", Json.String id);
+                ("req", Json.Number (string_of_int req));
+                ( "data",
+                  match data with
+                  | Some bytes -> Json.String (base64_encode bytes)
+                  | None -> Json.Null );
+              ])
+      with
+      | Some reply -> (
+          match Json.find "ok" reply with
+          | Some (Json.Bool true) -> Ok ()
+          | _ ->
+              Error
+                (Option.value (string_field reply "message")
+                   ~default:"stdin failed"))
+      | None ->
+          Error
+            (Printf.sprintf
+               "Lost connection to %s. The stdin operation's outcome is \
+                unknown."
+               driver.driver_machine))
+  | _ ->
+      Error
+        (Printf.sprintf "%s is offline, command not sent" driver.driver_machine)
+
+let driver_wait_exit driver id =
+  let rec wait () =
+    Mutex.lock driver.driver_mutex;
+    let process = Hashtbl.find_opt driver.processes id in
+    Mutex.unlock driver.driver_mutex;
+    match process with
+    | None -> None
+    | Some process -> (
+        match process.exit with
+        | Some exit -> Some exit
+        | None ->
+            Thread.delay 0.005;
+            wait ())
+  in
+  wait ()
+
+let driver_output driver id =
+  Mutex.lock driver.driver_mutex;
+  let output =
+    match Hashtbl.find_opt driver.processes id with
+    | Some process -> Buffer.contents process.output
+    | None -> ""
+  in
+  Mutex.unlock driver.driver_mutex;
+  output
+
+(* Full home-side serve: handshake + hello within the deadline, then
+   register the connection and start its reader. Protocol-mismatch
+   hellos get the hello-refused hint before refusal (link.ts). *)
+let serve registry carrier =
+  let machine, key, ciphers =
+    accept_handshake carrier ~identity:registry.identity
+      ~authenticate:(authenticate registry) ()
+  in
+  let first = read_frames carrier ciphers in
+  match parse_hello first with
+  | Error refusal ->
+      Mutex.lock registry.mutex;
+      (match Hashtbl.find_opt registry.machines machine with
+       | Some entry -> entry.refused <- Some refusal
+       | None -> ());
+      Mutex.unlock registry.mutex;
+      (match refusal with
+       | Protocol_mismatch { worker; _ } ->
+           let hint =
+             Json.Object
+               ([
+                  ("type", Json.String "hello-refused");
+                  ("reason", Json.String "protocol-mismatch");
+                  ("minProtocol", Json.Number (string_of_int protocol_min));
+                  ("maxProtocol", Json.Number (string_of_int protocol_max));
+                ]
+               @
+               if worker < protocol_min then
+                 [ ("recommendedVersion", Json.String worker_version) ]
+               else [])
+           in
+           (try write_frames carrier ciphers (Json.to_string hint) with _ -> ())
+       | Protocol_error -> ());
+      raise Refused
+  | Ok hello ->
+      let connection =
+        {
+          machine;
+          key;
+          hello;
+          carrier;
+          ciphers;
+          alive = true;
+          pending = Hashtbl.create 16;
+          pending_mutex = Mutex.create ();
+          next_req = 0;
+          inbox = Queue.create ();
+          mux = None;
+          handler = None;
+        }
+      in
+      if hello.protocol = 4 then
+        connection.mux <-
+          Some
+            (Mux.open_session carrier ciphers ~role:Mux.Home
+               ~on_control:(fun bytes ->
+                 match Json.parse bytes with
+                 | Ok json ->
+                     if string_field json "type" = Some "hello" then
+                       raise Refused;
+                     dispatch_message connection json
+                 | Error _ -> raise Refused)
+               ~on_close:(fun () -> cleanup_connection registry connection)
+               ());
+      Mutex.lock registry.mutex;
+      (match Hashtbl.find_opt registry.machines machine with
+       | Some entry ->
+           (match entry.connection with
+            | Some old -> old.alive <- false
+            | None -> ());
+           entry.connection <- Some connection;
+           entry.refused <- None
+       | None ->
+           Mutex.unlock registry.mutex;
+           raise Refused);
+      Mutex.unlock registry.mutex;
+      (match connection.mux with
+       | Some _ -> ()
+       | None -> ignore (Thread.create (reader_loop registry) connection));
+      (match Hashtbl.find_opt registry.drivers machine with
+       | Some driver -> driver_connect driver connection
+       | None -> ());
+      connection
+
+let connection_of registry name =
+  match entry_of registry name with
+  | Some { connection = Some connection; _ } when connection.alive ->
+      Some connection
+  | _ -> None
 
 type fs_error = { kind : string; message : string; actual : string option }
 
@@ -1947,9 +3892,160 @@ let fs_read connection path ?range () =
           Error
             { kind = "failed"; message = "invalid read result"; actual = None })
 
+(* --- bulk over mux (driver.ts openBulkRead/bulkWriteStream) --- *)
+
+let bulk_threshold = 64 * 1024
+let max_buffered_bulk_read = 64 * 1024 * 1024
+
+let mux_fs_error error =
+  match error with
+  | Mux.Channel_error { fs_error = Some fs; _ } ->
+      {
+        kind = Option.value (string_field fs "kind") ~default:"failed";
+        message = Option.value (string_field fs "message") ~default:"failed";
+        actual = string_field fs "actual";
+      }
+  | Mux.Channel_error { message; _ } ->
+      { kind = "failed"; message; actual = None }
+  | _ -> { kind = "failed"; message = "channel error"; actual = None }
+
+let bulk_read connection path ?range () =
+  match connection.mux with
+  | None ->
+      Error { kind = "failed"; message = "Link does not support mux bulk"; actual = None }
+  | Some mux -> (
+      try
+        let channel =
+          Mux.open_channel mux
+            (Mux.Bulk_read
+               { path; range; initial_credit = Mux.per_channel_bulk_credit })
+        in
+        let info =
+          match channel.Mux.ack with
+          | Mux.Ack_ok { info = Some info; _ } -> info
+          | _ ->
+              Mux.channel_reset channel Mux.Reset_code.protocol_error
+                (Some "missing FileInfo on bulk-read ack");
+              raise
+                (Mux.channel_error Mux.Reset_code.protocol_error
+                   "Worker omitted FileInfo on bulk-read")
+        in
+        let size =
+          match Json.find "size" info with
+          | Some value -> Option.value (Json.as_int value) ~default:0
+          | None -> 0
+        in
+        let expected =
+          match range with
+          | None -> size
+          | Some (offset, length) -> min (max 0 (size - offset)) length
+        in
+        if expected > max_buffered_bulk_read then begin
+          Mux.channel_reset channel Mux.Reset_code.cancel (Some "Read finished");
+          Error
+            {
+              kind = "failed";
+              message =
+                Printf.sprintf
+                  "File read exceeds maximum buffered size (%d bytes); use stream"
+                  max_buffered_bulk_read;
+              actual = None;
+            }
+        end
+        else begin
+          let bytes =
+            try Mux.channel_collect channel
+            with exn ->
+              Mux.channel_reset channel Mux.Reset_code.cancel
+                (Some "Read finished");
+              raise exn
+          in
+          Mux.channel_reset channel Mux.Reset_code.cancel (Some "Read finished");
+          Ok (info, bytes)
+        end
+      with
+      | Mux.Channel_error _ as error -> Error (mux_fs_error error)
+      | Refused | Closed ->
+          Error { kind = "failed"; message = "machine is offline"; actual = None })
+
+let bulk_write connection path ~mode bytes =
+  match connection.mux with
+  | None ->
+      Error { kind = "failed"; message = "Link does not support mux bulk"; actual = None }
+  | Some mux -> (
+      try
+        let channel =
+          Mux.open_channel mux
+            (Mux.Bulk_write { path; mode; initial_credit = 4096 })
+        in
+        let outcome = ref None in
+        let reader =
+          Thread.create
+            (fun () ->
+              outcome :=
+                Some
+                  (try Ok (Mux.channel_collect channel)
+                   with exn -> Error exn))
+            ()
+        in
+        (try
+           Mux.channel_send channel bytes;
+           Mux.channel_finish channel
+         with exn ->
+           Mux.channel_reset channel Mux.Reset_code.cancel
+             (Some "Write aborted");
+           raise exn);
+        Thread.join reader;
+        match !outcome with
+        | Some (Ok reply) -> (
+            match Mux.decode_bulk_write_outcome reply with
+            | Some (Ok ()) -> Ok ()
+            | Some (Error error) ->
+                Error
+                  {
+                    kind =
+                      Option.value (string_field error "kind") ~default:"failed";
+                    message =
+                      Option.value (string_field error "message")
+                        ~default:"bulk write failed";
+                    actual = string_field error "actual";
+                  }
+            | None ->
+                Error
+                  {
+                    kind = "failed";
+                    message = "Worker returned unreadable bulk-write outcome";
+                    actual = None;
+                  })
+        | Some (Error (Mux.Channel_error _ as error)) ->
+            Error (mux_fs_error error)
+        | _ ->
+            Error { kind = "failed"; message = "bulk write failed"; actual = None }
+      with
+      | Mux.Channel_error _ as error -> Error (mux_fs_error error)
+      | Refused | Closed ->
+          Error { kind = "failed"; message = "machine is offline"; actual = None })
+
+let remote_write connection path ~mode bytes =
+  if connection.mux <> None && String.length bytes > bulk_threshold then
+    bulk_write connection path ~mode bytes
+  else
+    match
+      fs_call connection
+        [
+          ("call", Json.String mode);
+          ("path", Json.String path);
+          ("bytes", Json.String (base64_encode bytes));
+        ]
+    with
+    | Ok _ -> Ok ()
+    | Error _ as error -> error
+
 (* Remote file read in chunks (handlers/machine.ts fileRead probe +
    readAhead): probe one byte, then read the rest. *)
 let remote_read connection path =
+  if connection.mux <> None then bulk_read connection path ()
+  else
   match fs_read connection path ~range:(0, 1) () with
   | Error _ as error -> error
   | Ok (info, _probe) ->
@@ -2260,19 +4356,440 @@ type worker = {
   machine : string;
   carrier : carrier;
   ciphers : ciphers;
+  mutable worker_mux : Mux.session option;
+  control_inbox : string Queue.t;
+  control_mutex : Mutex.t;
+  control_condition : Condition.t;
 }
+
+let make_worker machine carrier ciphers =
+  {
+    machine;
+    carrier;
+    ciphers;
+    worker_mux = None;
+    control_inbox = Queue.create ();
+    control_mutex = Mutex.create ();
+    control_condition = Condition.create ();
+  }
 
 let worker_connect carrier ~home ~identity ?secret ~hello () =
   let machine, ciphers = dial_handshake carrier ~home ~identity ?secret () in
   write_frames carrier ciphers (Json.to_string hello);
-  { machine; carrier; ciphers }
+  make_worker machine carrier ciphers
 
 let worker_send worker json =
-  write_frames worker.carrier worker.ciphers (Json.to_string json)
+  match worker.worker_mux with
+  | Some mux -> Mux.send_control mux (Json.to_string json)
+  | None -> write_frames worker.carrier worker.ciphers (Json.to_string json)
 
 let worker_receive worker =
-  let bytes = read_frames worker.carrier worker.ciphers in
+  let bytes =
+    match worker.worker_mux with
+    | Some _ ->
+        Mutex.lock worker.control_mutex;
+        while Queue.is_empty worker.control_inbox do
+          Condition.wait worker.control_condition worker.control_mutex
+        done;
+        let bytes = Queue.take worker.control_inbox in
+        Mutex.unlock worker.control_mutex;
+        bytes
+    | None -> read_frames worker.carrier worker.ciphers
+  in
   match Json.parse bytes with Ok json -> json | Error _ -> raise Refused
+
+(* Bulk channel handler against the local filesystem (worker side). *)
+let worker_bulk_open incoming =
+  let file_info path =
+    let stat = Unix.stat path in
+    let kind =
+      match stat.Unix.st_kind with
+      | Unix.S_REG -> "file"
+      | Unix.S_DIR -> "directory"
+      | Unix.S_LNK -> "symlink"
+      | _ -> "other"
+    in
+    Json.Object
+      [
+        ("type", Json.String kind);
+        ("size", Json.Number (string_of_int stat.Unix.st_size));
+        ( "mtimeMs",
+          Json.Number (Printf.sprintf "%.0f" (stat.Unix.st_mtime *. 1000.)) );
+      ]
+  in
+  let fs_error kind message =
+    Json.Object
+      [ ("kind", Json.String kind); ("message", Json.String message) ]
+  in
+  match incoming.Mux.incoming_open with
+  | Mux.Bulk_read { path; range; _ } -> (
+      try
+        let info = file_info path in
+        let size =
+          match Json.find "size" info with
+          | Some value -> Option.value (Json.as_int value) ~default:0
+          | None -> 0
+        in
+        let offset, length =
+          match range with
+          | Some (offset, length) -> (offset, length)
+          | None -> (0, size)
+        in
+        let ic = open_in_bin path in
+        seek_in ic offset;
+        let bytes = Bytes.create length in
+        let rec fill offset =
+          if offset >= length then offset
+          else
+            let read = input ic bytes offset (length - offset) in
+            if read = 0 then offset else fill (offset + read)
+        in
+        let read = fill 0 in
+        close_in ic;
+        match
+          incoming.Mux.accept ~initial_credit:0 ~info:(Some info)
+        with
+        | None -> ()
+        | Some channel ->
+            (try
+               Mux.channel_send channel (Bytes.sub_string bytes 0 read);
+               Mux.channel_finish channel
+             with _ -> ())
+      with
+      | Unix.Unix_error (Unix.ENOENT, _, _) ->
+          incoming.Mux.reject ~code:Mux.Reset_code.io_error
+            ~message:("not found: " ^ path)
+            ~fs_error:(Some (fs_error "not_found" ("not found: " ^ path)))
+      | Unix.Unix_error (error, _, _) ->
+          incoming.Mux.reject ~code:Mux.Reset_code.io_error
+            ~message:(Unix.error_message error)
+            ~fs_error:(Some (fs_error "failed" (Unix.error_message error)))
+      | Sys_error message ->
+          incoming.Mux.reject ~code:Mux.Reset_code.io_error ~message
+            ~fs_error:(Some (fs_error "failed" message)))
+  | Mux.Bulk_write { path; mode; _ } -> (
+      match incoming.Mux.accept ~initial_credit:(256 * 1024) ~info:None with
+      | None -> ()
+      | Some channel -> (
+          try
+            let body = Mux.channel_collect channel in
+            let outcome =
+              try
+                let oc =
+                  open_out_gen
+                    ([ Open_wronly; Open_creat; Open_binary ]
+                    @ if mode = "append" then [ Open_append ] else [ Open_trunc ])
+                    0o644 path
+                in
+                output_string oc body;
+                close_out oc;
+                Ok ()
+              with Sys_error message -> Error (fs_error "failed" message)
+            in
+            (try
+               Mux.channel_send channel ~msg_end:true
+                 (Mux.encode_bulk_write_outcome outcome);
+               Mux.channel_finish channel
+             with _ -> ())
+          with _ -> ()))
+
+(* Worker process table: start/attach/kill/release/stdin (wire.ts). *)
+type worker_process = {
+  wp_id : string;
+  wp_pid : int;
+  wp_stdin : Unix.file_descr option;
+  wp_output : Buffer.t;
+  wp_mutex : Mutex.t;
+  mutable wp_attached : bool;
+  mutable wp_exit : Json.t option;
+}
+
+let worker_processes : (string, worker_process) Hashtbl.t = Hashtbl.create 16
+let worker_processes_mutex = Mutex.create ()
+
+let worker_handle_process worker json =
+  let send = worker_send worker in
+  match (string_field json "type", string_field json "id") with
+  | Some "start", Some id -> (
+      let argv =
+        match Json.find "argv" json with
+        | Some (Json.Array items) ->
+            List.filter_map
+              (function Json.String s -> Some s | _ -> None)
+              items
+        | _ -> []
+      in
+      let cwd = Option.value (string_field json "cwd") ~default:"/" in
+      let want_stdin =
+        match Json.find "stdin" json with
+        | Some (Json.Bool value) -> value
+        | _ -> false
+      in
+      let output_file = string_field json "outputFile" in
+      try
+        let stdin_read, stdin_write =
+          if want_stdin then Unix.pipe () else (Unix.stdin, Unix.stdin)
+        in
+        let stdout_read, stdout_write = Unix.pipe () in
+        let stderr_read, stderr_write = Unix.pipe () in
+        let env =
+          let base = Unix.environment () in
+          match Json.find "env" json with
+          | Some (Json.Object fields) ->
+              Array.append base
+                (Array.of_list
+                   (List.filter_map
+                      (fun (key, value) ->
+                        match value with
+                        | Json.String value -> Some (key ^ "=" ^ value)
+                        | _ -> None)
+                      fields))
+          | _ -> base
+        in
+        let pid =
+          match argv with
+          | [] -> raise (Sys_error "empty argv")
+          | program :: _ ->
+              let previous = Sys.getcwd () in
+              Sys.chdir cwd;
+              let pid =
+                try
+                  Unix.create_process_env program (Array.of_list argv) env
+                    stdin_read stdout_write stderr_write
+                with exn ->
+                  Sys.chdir previous;
+                  raise exn
+              in
+              Sys.chdir previous;
+              pid
+        in
+        if want_stdin then Unix.close stdin_read;
+        Unix.close stdout_write;
+        Unix.close stderr_write;
+        let process =
+          {
+            wp_id = id;
+            wp_pid = pid;
+            wp_stdin = (if want_stdin then Some stdin_write else None);
+            wp_output = Buffer.create 4096;
+            wp_mutex = Mutex.create ();
+            wp_attached = true;
+            wp_exit = None;
+          }
+        in
+        Mutex.lock worker_processes_mutex;
+        Hashtbl.replace worker_processes id process;
+        Mutex.unlock worker_processes_mutex;
+        send
+          (Json.Object
+             [
+               ("type", Json.String "started");
+               ("id", Json.String id);
+               ("pid", Json.Number (string_of_int pid));
+             ]);
+        let pump fd stream =
+          let chunk = Bytes.create 65536 in
+          let rec go () =
+            match Unix.read fd chunk 0 (Bytes.length chunk) with
+            | 0 -> ()
+            | n ->
+                let data = Bytes.sub_string chunk 0 n in
+                Mutex.lock process.wp_mutex;
+                let offset = Buffer.length process.wp_output in
+                Buffer.add_string process.wp_output data;
+                let attached = process.wp_attached in
+                Mutex.unlock process.wp_mutex;
+                (match output_file with
+                 | Some path ->
+                     let oc =
+                       open_out_gen
+                         [ Open_wronly; Open_creat; Open_append; Open_binary ]
+                         0o644 path
+                     in
+                     output_string oc data;
+                     close_out oc
+                 | None -> ());
+                if attached then
+                  (try
+                     send
+                       (Json.Object
+                          [
+                            ("type", Json.String "output");
+                            ("id", Json.String id);
+                            ("offset", Json.Number (string_of_int offset));
+                            ("stream", Json.String stream);
+                            ("data", Json.String (base64_encode data));
+                          ])
+                   with _ -> ());
+                go ()
+            | exception Unix.Unix_error _ -> ()
+          in
+          go ();
+          (try Unix.close fd with _ -> ())
+        in
+        let out_thread = Thread.create (fun () -> pump stdout_read "stdout") () in
+        let err_thread = Thread.create (fun () -> pump stderr_read "stderr") () in
+        ignore
+          (Thread.create
+             (fun () ->
+               let _, status = Unix.waitpid [] pid in
+               Thread.join out_thread;
+               Thread.join err_thread;
+               Mutex.lock process.wp_mutex;
+               let bytes = Buffer.length process.wp_output in
+               let exit =
+                 Json.Object
+                   ([
+                      ("type", Json.String "exit");
+                      ("id", Json.String id);
+                      ("bytes", Json.Number (string_of_int bytes));
+                    ]
+                   @
+                   match status with
+                   | Unix.WEXITED code ->
+                       [ ("code", Json.Number (string_of_int code)) ]
+                   | Unix.WSIGNALED signal ->
+                       [
+                         ("code", Json.Null);
+                         ( "signal",
+                           Json.String
+                             (if signal = Sys.sigkill then "SIGKILL"
+                              else if signal = Sys.sigterm then "SIGTERM"
+                              else if signal = Sys.sigint then "SIGINT"
+                              else Printf.sprintf "SIG%d" signal) );
+                       ]
+                   | Unix.WSTOPPED _ -> [ ("code", Json.Number "0") ])
+               in
+               process.wp_exit <- Some exit;
+               let attached = process.wp_attached in
+               Mutex.unlock process.wp_mutex;
+               if attached then (try send exit with _ -> ()))
+             ());
+        true
+      with
+      | Unix.Unix_error (error, _, _) ->
+          send
+            (Json.Object
+               [
+                 ("type", Json.String "failed");
+                 ("id", Json.String id);
+                 ("request", Json.String "start");
+                 ("message", Json.String (Unix.error_message error));
+               ]);
+          true
+      | Sys_error message ->
+          send
+            (Json.Object
+               [
+                 ("type", Json.String "failed");
+                 ("id", Json.String id);
+                 ("request", Json.String "start");
+                 ("message", Json.String message);
+               ]);
+          true)
+  | Some "attach", Some id ->
+      Mutex.lock worker_processes_mutex;
+      let process = Hashtbl.find_opt worker_processes id in
+      Mutex.unlock worker_processes_mutex;
+      (match process with
+       | None ->
+           send
+             (Json.Object
+                [
+                  ("type", Json.String "failed");
+                  ("id", Json.String id);
+                  ("request", Json.String "attach");
+                  ("message", Json.String "unknown process");
+                ])
+       | Some process ->
+           let from = Option.value (int_field json "from") ~default:0 in
+           Mutex.lock process.wp_mutex;
+           process.wp_attached <- true;
+           let output = Buffer.contents process.wp_output in
+           let exit = process.wp_exit in
+           Mutex.unlock process.wp_mutex;
+           if from < String.length output then
+             send
+               (Json.Object
+                  [
+                    ("type", Json.String "output");
+                    ("id", Json.String id);
+                    ("offset", Json.Number (string_of_int from));
+                    ("stream", Json.String "stdout");
+                    ( "data",
+                      Json.String
+                        (base64_encode
+                           (String.sub output from
+                              (String.length output - from))) );
+                  ]);
+           (match exit with Some exit -> send exit | None -> ()));
+      true
+  | Some "kill", Some id ->
+      Mutex.lock worker_processes_mutex;
+      let process = Hashtbl.find_opt worker_processes id in
+      Mutex.unlock worker_processes_mutex;
+      (match process with
+       | None ->
+           send
+             (Json.Object
+                [
+                  ("type", Json.String "failed");
+                  ("id", Json.String id);
+                  ("request", Json.String "kill");
+                  ("message", Json.String "unknown process");
+                ])
+       | Some process ->
+           let signal =
+             match string_field json "signal" with
+             | Some "SIGKILL" -> Sys.sigkill
+             | Some "SIGINT" -> Sys.sigint
+             | _ -> Sys.sigterm
+           in
+           (try Unix.kill process.wp_pid signal with _ -> ()));
+      true
+  | Some "release", Some id ->
+      Mutex.lock worker_processes_mutex;
+      Hashtbl.remove worker_processes id;
+      Mutex.unlock worker_processes_mutex;
+      true
+  | Some "stdin", Some id ->
+      let req = Json.find "req" json in
+      Mutex.lock worker_processes_mutex;
+      let process = Hashtbl.find_opt worker_processes id in
+      Mutex.unlock worker_processes_mutex;
+      let reply ok message =
+        send
+          (Json.Object
+             (([ ("type", Json.String "stdin"); ("id", Json.String id) ]
+              @ (match req with Some req -> [ ("req", req) ] | None -> []))
+             @ [ ("ok", Json.Bool ok) ]
+             @
+             match message with
+             | Some message -> [ ("message", Json.String message) ]
+             | None -> []))
+      in
+      (match process with
+       | Some { wp_stdin = Some fd; _ } -> (
+           try
+             (match Json.find "data" json with
+              | Some (Json.String encoded) ->
+                  let bytes =
+                    Option.value (base64_decode encoded) ~default:""
+                  in
+                  if String.length bytes > 64 * 1024 then
+                    raise (Sys_error "stdin write too large");
+                  ignore
+                    (Unix.write fd (Bytes.of_string bytes) 0
+                       (String.length bytes))
+              | _ -> (try Unix.close fd with _ -> ()));
+             reply true None
+           with
+           | Unix.Unix_error (error, _, _) ->
+               reply false (Some (Unix.error_message error))
+           | Sys_error message -> reply false (Some message))
+       | _ -> reply false (Some "stdin not open"));
+      true
+  | _ -> false
 
 (* Serves fs calls from the home against the local filesystem until
    the link ends; other messages go to [on_message]. *)
@@ -2408,8 +4925,55 @@ let worker_serve_fs worker ~on_message =
   try
     while true do
       let json = worker_receive worker in
-      if string_field json "type" = Some "fs" then
+      if worker_handle_process worker json then ()
+      else if string_field json "type" = Some "fs" then
         worker_send worker (handle_fs json)
       else on_message json
     done
   with Closed | Refused -> ()
+
+(* Worker protocol 4: hello in wire-v3 framing, first frame back must
+   be mux SETTINGS, then a worker-role mux session (link.ts
+   connectMux). *)
+let worker_connect_mux carrier ~home ~identity ?secret ~hello () =
+  let machine, ciphers = dial_handshake carrier ~home ~identity ?secret () in
+  write_frames carrier ciphers (Json.to_string hello);
+  let first =
+    match carrier.receive () with
+    | None -> raise Refused
+    | Some ciphertext -> (
+        match cipher_decrypt ciphers ciphertext with
+        | Ok plaintext -> plaintext
+        | Error _ -> raise Refused)
+  in
+  if not (Mux.is_mux_frame first) then raise Refused;
+  let settings =
+    match Mux.decode_frame first with
+    | Ok (Mux.Settings settings) -> settings
+    | _ -> raise Refused
+  in
+  let worker = make_worker machine carrier ciphers in
+  let mux =
+    Mux.open_session carrier ciphers ~role:Mux.Worker
+      ~initial_state:
+        {
+          Mux.cs = settings.Mux.control_credit;
+          cr = Mux.default_budgets.control;
+          cc = 0;
+          cw = Mux.default_budgets.control;
+          nc = 2;
+          lr = 0;
+          mb =
+            Option.value settings.Mux.max_bulk_payload
+              ~default:Mux.max_payload;
+          ps = true;
+        }
+      ~on_control:(fun bytes ->
+        Mutex.lock worker.control_mutex;
+        Queue.add bytes worker.control_inbox;
+        Condition.signal worker.control_condition;
+        Mutex.unlock worker.control_mutex)
+      ~on_open:worker_bulk_open ()
+  in
+  worker.worker_mux <- Some mux;
+  worker
