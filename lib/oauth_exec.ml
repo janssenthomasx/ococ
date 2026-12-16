@@ -3649,3 +3649,514 @@ let create env =
     command_status;
     command_cancel;
   }
+
+(* --- generic OAuth refresh/revoke (integration.ts connection.resolve
+   / connection.remove implementationFor dispatch) ---
+   Registered implementations, mirroring each provider plugin:
+   xai (device method; browser credentials were migrated to device),
+   gitlab pkce, openai chatgpt-token-sharing, litellm browser,
+   google-ai-plan google, opencode console device. github-copilot
+   registers neither (its token has expires 0, never expiring).
+   Revoke is best-effort on removal: failures are swallowed and the
+   local credential is still removed (5s timeout in the original;
+   transport timeout is the caller's). *)
+
+let metadata_string metadata key =
+  match metadata with
+  | Some fields -> (
+      match List.assoc_opt key fields with
+      | Some (Json.String value) -> Some value
+      | _ -> None)
+  | None -> None
+
+let xai_refresh env value =
+  match value with
+  | Credential.OAuth { method_id; refresh; metadata; _ } -> (
+      match
+        post_form env
+          ~url:(Provider_plugins.Xai.issuer ^ "/token")
+          ~headers:(form_headers env)
+          [
+            ("grant_type", "refresh_token");
+            ("refresh_token", refresh);
+            ("client_id", Provider_plugins.Xai.client_id);
+          ]
+      with
+      | Error _ as error -> error
+      | Ok response ->
+          if response.status < 200 || response.status >= 300 then
+            Error
+              (Printf.sprintf "xAI request failed (%d)%s" response.status
+                 (if response.body = "" then "" else ": " ^ response.body))
+          else
+            match json_of_body response.body with
+            | Some json ->
+                xai_credential env ~method_id json
+                  ~current_refresh:(Some refresh) ~metadata
+            | None -> Error "xAI token response is missing access_token")
+  | _ -> Error "credential is not an OAuth credential"
+
+let revoke_post env ~url ~headers fields ~failure =
+  match post_form env ~url ~headers fields with
+  | Error _ as error -> error
+  | Ok response ->
+      if response.status >= 200 && response.status < 300 then Ok ()
+      else Error (failure response.status)
+
+let xai_revoke env value =
+  match value with
+  | Credential.OAuth { refresh; _ } ->
+      revoke_post env
+        ~url:(Provider_plugins.Xai.issuer ^ "/revoke")
+        ~headers:(form_headers env)
+        [
+          ("token", refresh);
+          ("token_type_hint", "refresh_token");
+          ("client_id", Provider_plugins.Xai.client_id);
+        ]
+        ~failure:(fun status ->
+          Printf.sprintf "xAI revocation failed (%d)" status)
+  | _ -> Ok ()
+
+let gitlab_instance_url env metadata =
+  match metadata_string metadata "instanceUrl" with
+  | Some url -> url
+  | None -> (
+      match env.getenv "GITLAB_INSTANCE_URL" with
+      | Some url when trim url <> "" -> trim url
+      | _ -> "https://gitlab.com")
+
+let gitlab_client_id env metadata =
+  match metadata_string metadata "clientID" with
+  | Some client_id -> client_id
+  | None -> (
+      match env.getenv "GITLAB_OAUTH_CLIENT_ID" with
+      | Some client_id when trim client_id <> "" -> trim client_id
+      | _ -> Provider_plugins.Gitlab.legacy_client_id)
+
+let gitlab_refresh_failure detail client_id =
+  Printf.sprintf
+    "%s\n\nThe GitLab refresh token was revoked, expired, or issued to a \
+     different OAuth application (%s). Sign in to GitLab again."
+    detail (gitlab_describe_client client_id)
+
+(* GitLab rotates the refresh token on every refresh; successes are
+   retained 60s so a caller holding the pre-rotation credential joins
+   the same exchange instead of spending the used token again
+   (gitlab.ts singleFlight). *)
+let gitlab_refresh_cache :
+    (string, Credential.value * int) Hashtbl.t =
+  Hashtbl.create 4
+
+let gitlab_refresh env value =
+  match value with
+  | Credential.OAuth { refresh; metadata; _ } ->
+      let instance_url = gitlab_instance_url env metadata in
+      let client_id = gitlab_client_id env metadata in
+      let key = instance_url ^ "\000" ^ refresh in
+      (match Hashtbl.find_opt gitlab_refresh_cache key with
+      | Some (cached, until) when env.now_ms () < until -> Ok cached
+      | _ -> (
+          match
+            gitlab_exchange env ~instance_url ~client_id
+              ~describe:gitlab_refresh_failure
+              [
+                ("grant_type", "refresh_token");
+                ("refresh_token", refresh);
+                ("redirect_uri", Provider_plugins.Gitlab.redirect_uri);
+              ]
+          with
+          | Ok (_, credential) ->
+              Hashtbl.replace gitlab_refresh_cache key
+                (credential, env.now_ms () + 60_000);
+              Ok credential
+          | Error _ as error -> error))
+  | _ -> Error "credential is not an OAuth credential"
+
+let gitlab_revoke env value =
+  match value with
+  | Credential.OAuth { refresh; metadata; _ } ->
+      revoke_post env
+        ~url:(gitlab_instance_url env metadata ^ "/oauth/revoke")
+        ~headers:
+          [ ("Content-Type", "application/x-www-form-urlencoded") ]
+        [
+          ("token", refresh);
+          ("token_type_hint", "refresh_token");
+          ("client_id", gitlab_client_id env metadata);
+        ]
+        ~failure:(fun status ->
+          Printf.sprintf "GitLab revocation failed: HTTP %d" status)
+  | _ -> Ok ()
+
+let chatgpt_refresh env value =
+  match chatgpt_metadata (Some value) with
+  | None ->
+      Error
+        "This ChatGPT connection has no registered client ID. Connect \
+         again."
+  | Some (client_id, _email) -> (
+      match value with
+      | Credential.OAuth { refresh; metadata; _ } -> (
+          let headers =
+            [
+              ("Content-Type", "application/x-www-form-urlencoded");
+              ("User-Agent", env.user_agent);
+            ]
+          in
+          match
+            post_form env ~url:Provider_plugins.Chatgpt.token_url ~headers
+              [
+                ("grant_type", "refresh_token");
+                ("client_id", client_id);
+                ("refresh_token", refresh);
+                ("resource", Provider_plugins.Chatgpt.resource);
+              ]
+          with
+          | Error _ as error -> error
+          | Ok response ->
+              if response.status < 200 || response.status >= 300 then
+                let error, _ = oauth_error_fields response.body in
+                if error = Some "invalid_grant" then begin
+                  (* Remember the rejected client so a later sign-in
+                     reconnects it (chatgpt.ts expiredClients). *)
+                  let expired =
+                    match
+                      env.storage_get
+                        Provider_plugins.Chatgpt.expired_storage_key
+                    with
+                    | Some (Json.Array items) ->
+                        List.filter_map Json.as_string items
+                    | _ -> []
+                  in
+                  if not (List.mem client_id expired) then
+                    env.storage_set
+                      Provider_plugins.Chatgpt.expired_storage_key
+                      (Json.Array
+                         (List.map
+                            (fun id -> Json.String id)
+                            (expired @ [ client_id ])));
+                  Error
+                    "This ChatGPT sign-in has expired or was revoked. \
+                     Connect again."
+                end
+                else
+                  Error (Printf.sprintf "Request failed: %d" response.status)
+              else
+                match json_of_body response.body with
+                | Some json -> (
+                    match
+                      ( jstring json "access_token",
+                        jstring json "refresh_token" )
+                    with
+                    | Some access, Some refresh ->
+                        let expires =
+                          env.now_ms ()
+                          + ((Option.value (jint json "expires_in")
+                                ~default:3600)
+                             * 1000)
+                        in
+                        let metadata =
+                          match (metadata, jstring json "scope") with
+                          | Some fields, Some scope ->
+                              let scopes =
+                                scope |> String.split_on_char ' '
+                                |> List.filter (fun s -> s <> "")
+                                |> List.map (fun s -> Json.String s)
+                              in
+                              Some
+                                (List.filter
+                                   (fun (name, _) -> name <> "scopes")
+                                   fields
+                                @ [ ("scopes", Json.Array scopes) ])
+                          | _ -> metadata
+                        in
+                        Ok
+                          (oauth_credential
+                             ~method_id:"chatgpt-token-sharing" ~refresh
+                             ~access ~expires ~metadata)
+                    | _ ->
+                        Error
+                          (Printf.sprintf "Request failed: %d"
+                             response.status))
+                | None ->
+                    Error
+                      (Printf.sprintf "Request failed: %d" response.status))
+      | _ -> Error "credential is not an OAuth credential")
+
+let chatgpt_revoke env value =
+  match chatgpt_metadata (Some value) with
+  | None -> Error "This ChatGPT connection has no registered client ID."
+  | Some (client_id, _email) -> (
+      match value with
+      | Credential.OAuth { refresh; _ } ->
+          revoke_post env ~url:Provider_plugins.Chatgpt.revoke_url
+            ~headers:
+              [
+                ("Content-Type", "application/x-www-form-urlencoded");
+                ("User-Agent", env.user_agent);
+              ]
+            [
+              ("token", refresh);
+              ("token_type_hint", "refresh_token");
+              ("client_id", client_id);
+            ]
+            ~failure:(fun status ->
+              Printf.sprintf "Revocation failed: %d" status)
+      | _ -> Ok ())
+
+let litellm_sign metadata =
+  match
+    ( metadata_string metadata "clientID",
+      metadata_string metadata "tokenEndpoint",
+      metadata_string metadata "revocationEndpoint",
+      metadata_string metadata "resource" )
+  with
+  | Some client_id, Some token_endpoint, Some revocation_endpoint, Some resource
+    ->
+      Some (client_id, token_endpoint, revocation_endpoint, resource)
+  | _ -> None
+
+let litellm_refresh env value =
+  match value with
+  | Credential.OAuth { refresh; metadata; _ } -> (
+      match litellm_sign metadata with
+      | None ->
+          Error
+            "LiteLLM sign-in renewal refused: the sign-in is missing its \
+             LiteLLM details"
+      | Some (client_id, token_endpoint, _revocation, resource) -> (
+          match
+            litellm_post env ~url:token_endpoint ~json:None
+              ~form:
+                (Some
+                   [
+                     ("grant_type", "refresh_token");
+                     ("refresh_token", refresh);
+                     ("client_id", client_id);
+                     ("resource", resource);
+                   ])
+          with
+          | Error _ as error -> error
+          | Ok response -> (
+              match json_of_body response.body with
+              | Some json -> (
+                  match
+                    ( jstring json "access_token",
+                      jstring json "refresh_token",
+                      jint json "expires_in" )
+                  with
+                  | Some access, Some refresh, Some expires_in ->
+                      let fields =
+                        Option.value metadata ~default:[]
+                      in
+                      let fields =
+                        match jstring json "user_id" with
+                        | Some user_id ->
+                            List.filter
+                              (fun (name, _) -> name <> "userID")
+                              fields
+                            @ [ ("userID", Json.String user_id) ]
+                        | None -> fields
+                      in
+                      let fields =
+                        match jstring json "team_id" with
+                        | Some team_id ->
+                            List.filter
+                              (fun (name, _) -> name <> "teamID")
+                              fields
+                            @ [ ("teamID", Json.String team_id) ]
+                        | None -> fields
+                      in
+                      Ok
+                        (oauth_credential ~method_id:"browser" ~refresh
+                           ~access
+                           ~expires:(env.now_ms () + (expires_in * 1000))
+                           ~metadata:(Some fields))
+                  | _ ->
+                      Error
+                        "LiteLLM refused the sign-in: invalid token \
+                         response")
+              | None ->
+                  Error
+                    "LiteLLM refused the sign-in: invalid token response")))
+  | _ -> Error "credential is not an OAuth credential"
+
+let litellm_revoke env value =
+  match value with
+  | Credential.OAuth { refresh; metadata; _ } -> (
+      match litellm_sign metadata with
+      | None -> Ok ()
+      | Some (client_id, _token, revocation_endpoint, _resource) -> (
+          match
+            litellm_post env ~url:revocation_endpoint ~json:None
+              ~form:
+                (Some
+                   [
+                     ("token", refresh);
+                     ("token_type_hint", "refresh_token");
+                     ("client_id", client_id);
+                   ])
+          with
+          | Ok _ -> Ok ()
+          | Error _ as error -> error))
+  | _ -> Ok ()
+
+let google_revoke env value =
+  match value with
+  | Credential.OAuth { refresh; _ } -> (
+      match
+        post_form env ~url:"https://oauth2.googleapis.com/revoke"
+          ~headers:
+            [ ("Content-Type", "application/x-www-form-urlencoded") ]
+          [ ("token", refresh) ]
+      with
+      | Error _ as error -> error
+      | Ok response ->
+          if response.status = 200 then Ok ()
+          else
+            Error
+              (Printf.sprintf "Google revoke failed: HTTP %d"
+                 response.status))
+  | _ -> Ok ()
+
+let console_refresh env value =
+  match value with
+  | Credential.OAuth { method_id; refresh; metadata; _ } -> (
+      let server =
+        Connect.console_server (Option.value metadata ~default:[])
+      in
+      let url, body =
+        Connect.console_refresh_request ~server ~refresh
+      in
+      match post_json env ~url ~headers:(json_headers env) body with
+      | Error _ as error -> error
+      | Ok response ->
+          if response.status = 400 then
+            let error, _ = oauth_error_fields response.body in
+            if error = Some "invalid_grant" then
+              Error (Connect.console_signed_out_message ^ ".")
+            else
+              Error (Printf.sprintf "Request failed: %d" response.status)
+          else if response.status < 200 || response.status >= 300 then
+            Error (Printf.sprintf "Request failed: %d" response.status)
+          else
+            match json_of_body response.body with
+            | Some json -> (
+                match
+                  ( jstring json "access_token",
+                    jstring json "refresh_token",
+                    jint json "expires_in" )
+                with
+                | Some access, Some refresh, Some expires_in ->
+                    let metadata =
+                      Connect.console_refresh_metadata
+                        ~metadata:(Option.value metadata ~default:[])
+                        ~org_id:(jstring json "org_id")
+                    in
+                    Ok
+                      (oauth_credential ~method_id ~refresh ~access
+                         ~expires:(env.now_ms () + (expires_in * 1000))
+                         ~metadata:(metadata_of metadata))
+                | _ ->
+                    Error
+                      (Printf.sprintf "Request failed: %d" response.status))
+            | None ->
+                Error (Printf.sprintf "Request failed: %d" response.status))
+  | _ -> Error "credential is not an OAuth credential"
+
+let console_revoke env value =
+  match value with
+  | Credential.OAuth { refresh; metadata; _ } ->
+      let server =
+        Connect.console_server (Option.value metadata ~default:[])
+      in
+      let url, fields = Connect.console_revoke_request ~server ~refresh in
+      revoke_post env ~url
+        ~headers:[ ("Content-Type", "application/x-www-form-urlencoded") ]
+        fields
+        ~failure:(fun status ->
+          Printf.sprintf "Request failed: %d" status)
+  | _ -> Ok ()
+
+(* implementationFor: refresh/revoke by (integrationID, methodID).
+   None means no implementation registered, as in the original. *)
+let refresh_impl env ~integration_id value =
+  match (integration_id, value) with
+  | "xai", Credential.OAuth { method_id = "device" | "browser"; _ } ->
+      Some (xai_refresh env value)
+  | "gitlab", Credential.OAuth { method_id = "pkce"; _ } ->
+      Some (gitlab_refresh env value)
+  | "openai", Credential.OAuth { method_id = "chatgpt-token-sharing"; _ } ->
+      Some (chatgpt_refresh env value)
+  | "litellm", Credential.OAuth { method_id = "browser"; _ } ->
+      Some (litellm_refresh env value)
+  | "google-ai-plan", Credential.OAuth { method_id = "google"; _ } ->
+      Some (google_refresh env value)
+  | "opencode", Credential.OAuth { method_id = "device"; _ } ->
+      Some (console_refresh env value)
+  | _ -> None
+
+let revoke_impl env ~integration_id value =
+  match (integration_id, value) with
+  | "xai", Credential.OAuth { method_id = "device" | "browser"; _ } ->
+      Some (xai_revoke env value)
+  | "gitlab", Credential.OAuth { method_id = "pkce"; _ } ->
+      Some (gitlab_revoke env value)
+  | "openai", Credential.OAuth { method_id = "chatgpt-token-sharing"; _ } ->
+      Some (chatgpt_revoke env value)
+  | "litellm", Credential.OAuth { method_id = "browser"; _ } ->
+      Some (litellm_revoke env value)
+  | "google-ai-plan", Credential.OAuth { method_id = "google"; _ } ->
+      Some (google_revoke env value)
+  | "opencode", Credential.OAuth { method_id = "device"; _ } ->
+      Some (console_revoke env value)
+  | _ -> None
+
+(* connection.resolve: refresh only when an implementation exists and
+   the token is expiring, through the credential refresh lock. *)
+let resolve_credential env store ?lock_dir ~id () =
+  match Credential.get store id with
+  | None -> Ok None
+  | Some entry ->
+      Oauth_refresh.resolve store ?lock_dir
+        ~now_ms:(fun () -> env.now_ms ())
+        ~id
+        ~refresh_impl:
+          (match entry.Credential.value with
+          | Credential.OAuth { method_id; _ } ->
+              if
+                not
+                  (List.mem (entry.integration_id, method_id)
+                     [
+                       ("xai", "device");
+                       ("xai", "browser");
+                       ("gitlab", "pkce");
+                       ("openai", "chatgpt-token-sharing");
+                       ("litellm", "browser");
+                       ("google-ai-plan", "google");
+                       ("opencode", "device");
+                     ])
+              then None
+              else
+                Some
+                  (fun current ->
+                    match
+                      refresh_impl env
+                        ~integration_id:entry.integration_id current
+                    with
+                    | Some result -> result
+                    | None -> Ok current)
+          | _ -> None)
+        ()
+
+(* connection.remove: revoke first (best-effort), then remove local. *)
+let remove_credential env store ~id =
+  (match Credential.get store id with
+  | Some entry -> (
+      match entry.Credential.value with
+      | Credential.OAuth _ as value ->
+          ignore (revoke_impl env ~integration_id:entry.integration_id value)
+      | _ -> ())
+  | None -> ());
+  Credential.remove store id
