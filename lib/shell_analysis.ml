@@ -9,14 +9,15 @@
    and any directory without saving, or refuses outright when a shell
    deny rule could be bypassed.
 
-   This is the POSIX/bash/zsh surface. PowerShell scanning
-   (scanPowerShell) is not ported; see the gap note in the test file. *)
+   POSIX/bash/zsh plus PowerShell (scanPowerShell) below. *)
 
 type command = {
   resource : string;
   words : string list;
   raw_words : string list;
   declaration : bool;
+  word_ends : int list;
+  statement_head : bool;
   redirect_word_count : int option;
   redirect_prefix_end : int option;
 }
@@ -565,6 +566,8 @@ and scan_simple st ~depth ~stop =
           words = drop !command_index words;
           raw_words = drop !command_index raw_words;
           declaration;
+          word_ends = [];
+          statement_head = false;
           redirect_word_count =
             (match !redirect_word_count with
              | Some c when c - !command_index > 0 && c < List.length words ->
@@ -588,6 +591,8 @@ and scan_simple st ~depth ~stop =
             words = [ token ];
             raw_words = [ token ];
             declaration = false;
+            word_ends = [];
+            statement_head = false;
             redirect_word_count = None;
             redirect_prefix_end = Some prefix_end;
           }
@@ -762,6 +767,8 @@ and scan_statement st ~depth ~stop =
         words = [ resource ];
         raw_words = [ resource ];
         declaration = false;
+        word_ends = [];
+        statement_head = false;
         redirect_word_count = None;
         redirect_prefix_end = None;
       }
@@ -1089,6 +1096,1446 @@ and check_dynamic _st words =
 
 let scan input = scan_string ~depth:0 input
 
+(* ---------- PowerShell scanner (scan.ts scanPowerShell) ---------- *)
+
+type ps_clause =
+  | Ps_member
+  | Ps_block
+  | Ps_if
+  | Ps_try
+  | Ps_clause
+  | Ps_switch
+  | Ps_paren
+  | Ps_do
+
+type ps_hash = Ps_hash_no | Ps_hash_yes | Ps_hash_clause | Ps_hash_switch
+
+exception Ps_opaque of string
+exception Ps_continue
+exception Ps_break
+
+let ps_opaque reason = raise (Ps_opaque reason)
+
+let ps_is_space c =
+  c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\011' || c = '\012'
+
+let ps_is_letter c =
+  (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || Char.code c >= 0x80
+
+let ps_is_digit c = c >= '0' && c <= '9'
+let ps_is_word c = ps_is_letter c || ps_is_digit c || c = '_'
+let ps_is_name c = ps_is_word c
+let ps_is_name_q c = ps_is_name c || c = '?'
+
+let ps_at input i = if i >= 0 && i < String.length input then Some input.[i] else None
+
+let ps_sub input start len =
+  let n = String.length input in
+  let start = max 0 (min n start) in
+  let len = max 0 (min (n - start) len) in
+  String.sub input start len
+
+let ps_starts input i s =
+  let m = String.length s in
+  i + m <= String.length input && String.sub input i m = s
+
+let ps_starts_ci input i s =
+  ps_starts (String.lowercase_ascii input) i (String.lowercase_ascii s)
+
+let ps_trim_end s =
+  let j = ref (String.length s) in
+  while !j > 0 && ps_is_space s.[!j - 1] do
+    decr j
+  done;
+  String.sub s 0 !j
+
+let ps_trim s = ps_trim_end (trim s)
+
+let ps_ends_with s suffix =
+  let n = String.length s and m = String.length suffix in
+  n >= m && String.sub s (n - m) m = suffix
+
+let ps_utf8_of_codepoint cp =
+  let b = Buffer.create 4 in
+  if cp < 0x80 then Buffer.add_char b (Char.chr cp)
+  else if cp < 0x800 then begin
+    Buffer.add_char b (Char.chr (0xc0 lor (cp lsr 6)));
+    Buffer.add_char b (Char.chr (0x80 lor (cp land 0x3f)))
+  end
+  else if cp < 0x10000 then begin
+    Buffer.add_char b (Char.chr (0xe0 lor (cp lsr 12)));
+    Buffer.add_char b (Char.chr (0x80 lor ((cp lsr 6) land 0x3f)));
+    Buffer.add_char b (Char.chr (0x80 lor (cp land 0x3f)))
+  end
+  else begin
+    Buffer.add_char b (Char.chr (0xf0 lor (cp lsr 18)));
+    Buffer.add_char b (Char.chr (0x80 lor ((cp lsr 12) land 0x3f)));
+    Buffer.add_char b (Char.chr (0x80 lor ((cp lsr 6) land 0x3f)));
+    Buffer.add_char b (Char.chr (0x80 lor (cp land 0x3f)))
+  end;
+  Buffer.contents b
+
+(* powerShellEscape: returns (value, end_index) *)
+let ps_escape input start line_continuation skipped =
+  let next = ref (start + 1) in
+  while Hashtbl.mem skipped !next do
+    incr next
+  done;
+  match ps_at input !next with
+  | None -> None
+  | Some c when c = '\r' || c = '\n' ->
+      if line_continuation && c = '\r' && ps_at input (!next + 1) = Some '\n'
+      then Some ("\r\n", !next + 1)
+      else Some (String.make 1 c, !next)
+  | Some 'u' when ps_at input (!next + 1) = Some '{' ->
+      let i = ref (!next + 2) in
+      let hex = Buffer.create 6 in
+      while
+        !i < String.length input
+        && Buffer.length hex < 6
+        &&
+        let c = input.[!i] in
+        ps_is_digit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+      do
+        Buffer.add_char hex input.[!i];
+        incr i
+      done;
+      if
+        Buffer.length hex = 0
+        || ps_at input !i <> Some '}'
+      then None
+      else
+        let cp = int_of_string ("0x" ^ Buffer.contents hex) in
+        if cp > 0x10ffff then None
+        else Some (ps_utf8_of_codepoint cp, !i)
+  | Some c ->
+      let value =
+        match c with
+        | '0' -> "\000"
+        | 'a' -> "\007"
+        | 'b' -> "\008"
+        | 'e' -> "\027"
+        | 'f' -> "\012"
+        | 'n' -> "\n"
+        | 'r' -> "\r"
+        | 't' -> "\t"
+        | 'v' -> "\011"
+        | other -> String.make 1 other
+      in
+      Some (value, !next)
+
+let ps_braced_variable input start skipped =
+  let rec go index =
+    if index >= String.length input then None
+    else if Hashtbl.mem skipped index then go (index + 1)
+    else if input.[index] = '`' then
+      match ps_escape input index false skipped with
+      | None -> None
+      | Some (_, e) -> go (e + 1)
+    else if input.[index] = '}' then
+      if index > start + 2 then Some index else None
+    else go (index + 1)
+  in
+  go (start + 2)
+
+(* powerShellSubExpression: skipped set + rawEnd *)
+let ps_sub_expression input start here_string budget skipped =
+  let next_skipped = Hashtbl.copy skipped in
+  let depth = ref 1 in
+  let raw_end = ref None in
+  let index = ref start in
+  let ok = ref true in
+  while !ok && !index < String.length input do
+    decr budget;
+    if !budget < 0 then ok := false
+    else if Hashtbl.mem next_skipped !index then incr index
+    else begin
+      let char = input.[!index] in
+      if char = '(' then incr depth
+      else if char = ')' then begin
+        decr depth;
+        if !depth = 0 && !raw_end = None then raw_end := Some !index
+      end
+      else if (not here_string) && (char = '"' || char = '`') then begin
+        let next = ref (!index + 1) in
+        while Hashtbl.mem next_skipped !next do
+          incr next
+        done;
+        if ps_at input !next = Some '"' then begin
+          Hashtbl.replace next_skipped !index ();
+          index := !next
+        end
+      end;
+      incr index
+    end
+  done;
+  if not !ok then None else Some (next_skipped, !raw_end)
+
+let ps_stop_parsing_end input start skipped =
+  let quoted = ref false in
+  let rec go index =
+    if index >= String.length input then String.length input
+    else if Hashtbl.mem skipped index then go (index + 1)
+    else begin
+      if input.[index] = '"' then quoted := not !quoted;
+      if
+        input.[index] = '\r' || input.[index] = '\n'
+        || ((input.[index] = '|'
+             || (input.[index] = '&' && ps_at input (index + 1) = Some '&'))
+            && not !quoted)
+      then index
+      else go (index + 1)
+    end
+  in
+  go start
+
+(* powerShellRedirect: Some redirect | None not-a-redirect | raise via
+   [Invalid] marker *)
+let ps_redirect input index =
+  let cursor = ref index in
+  if ps_at input !cursor = Some '*' then incr cursor
+  else
+    while
+      match ps_at input !cursor with Some c -> ps_is_digit c | None -> false
+    do
+      incr cursor
+    done;
+  if ps_at input !cursor <> Some '>' then `None
+  else begin
+    incr cursor;
+    if ps_at input !cursor = Some '>' then incr cursor;
+    if ps_at input !cursor = Some '&' then begin
+      incr cursor;
+      while
+        match ps_at input !cursor with Some c -> ps_is_digit c | None -> false
+      do
+        incr cursor
+      done
+    end;
+    let redirect = ps_sub input index (!cursor - index) in
+    (* redirect shape check *)
+    let valid =
+      let n = String.length redirect in
+      let stream_ok c = (c >= '1' && c <= '6') || c = '*' in
+      if n >= 1 && redirect.[n - 1] = '>' then
+        let body = ps_trim_end redirect in
+        ignore body;
+        (n = 1)
+        || (n = 2 && (redirect = ">>" || stream_ok redirect.[0]))
+        || (n = 3 && stream_ok redirect.[0] && redirect.[1] = '>')
+      else
+        n = 4
+        && ((redirect.[0] >= '2' && redirect.[0] <= '6') || redirect.[0] = '*')
+        && String.sub redirect 1 3 = ">&1"
+    in
+    if valid then `Some redirect else `Invalid
+  end
+
+(* regex helpers *)
+let ps_boundary_after input i =
+  match ps_at input i with
+  | None -> true
+  | Some c ->
+      ps_is_space c || List.mem c [ '&'; '('; ')'; ','; ';'; '{'; '|'; '}' ]
+
+let ps_keyword_at input index =
+  let i = ref index in
+  while
+    match ps_at input !i with
+    | Some c -> (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    | None -> false
+  do
+    incr i
+  done;
+  if !i = index || not (ps_boundary_after input !i) then None
+  else Some (String.lowercase_ascii (ps_sub input index (!i - index)))
+
+let ps_word_paren_at input index word =
+  if not (ps_starts_ci input index word) then false
+  else
+    let i = ref (index + String.length word) in
+    while match ps_at input !i with Some c -> ps_is_space c | None -> false do
+      incr i
+    done;
+    ps_at input !i = Some '('
+
+let ps_label_at input index =
+  if ps_at input index <> Some ':' then None
+  else
+    match ps_at input (index + 1) with
+    | Some c when ps_is_letter c && Char.code c < 0x80 || c = '_' ->
+        let i = ref (index + 2) in
+        while
+          match ps_at input !i with
+          | Some c -> ps_is_word c && Char.code c < 0x80
+          | None -> false
+        do
+          incr i
+        done;
+        let j = ref !i in
+        while match ps_at input !j with Some c -> ps_is_space c | None -> false do
+          incr j
+        done;
+        let kws = [ "while"; "foreach"; "for"; "do"; "switch" ] in
+        if
+          List.exists
+            (fun kw ->
+              ps_starts_ci input !j kw
+              && ps_boundary_after input (!j + String.length kw))
+            kws
+        then Some (!i - index)
+        else None
+    | _ -> None
+
+let ps_parameter_colon raw =
+  let n = String.length raw in
+  n >= 3 && raw.[0] = '-' && raw.[n - 1] = ':'
+  && (ps_is_letter raw.[1] || raw.[1] = '_' || raw.[1] = '?')
+  &&
+  let rec go i =
+    i >= n - 1 || ((ps_is_name_q raw.[i] || raw.[i] = '-') && go (i + 1))
+  in
+  go 2
+
+let ps_stop_parsing_at input index =
+  ps_starts input index "--%"
+  &&
+  match ps_at input (index + 3) with
+  | None -> true
+  | Some c -> ps_is_space c || List.mem c [ ';'; '|'; '&'; '('; ')'; '{'; '}' ]
+
+let ps_at_opener input index =
+  match ps_at input index with
+  | Some c ->
+      List.mem c [ '('; '{'; '\''; '"' ] || ps_is_name_q c
+  | None -> false
+
+let ps_indexable_var_at input index =
+  match ps_at input index with
+  | Some ':' -> (
+      match ps_at input (index + 1) with
+      | Some c -> ps_is_name_q c
+      | None -> false)
+  | Some c -> ps_is_name c
+  | None -> false
+
+(* POWERSHELL_EXPRESSION_RE approximation, faithful alternatives *)
+let ps_expression_at input index =
+  let n = String.length input in
+  let at i = ps_at input i in
+  let scan_name i =
+    let j = ref i in
+    while match at !j with Some c -> ps_is_name_q c | None -> false do
+      incr j
+    done;
+    !j
+  in
+  let dollar_var i =
+    (* at '$' *)
+    match at (i + 1) with
+    | Some '{' -> true
+    | Some c when c = '?' || c = '$' || c = '^' ->
+        (match at (i + 2) with
+         | None -> true
+         | Some d ->
+             ps_is_space d
+             || List.mem d [ ';'; '|'; '&'; '('; ')'; '{'; '}'; ','; '#'; '>' ])
+    | Some ':' -> (
+        match at (i + 2) with Some c -> ps_is_name_q c | None -> false)
+    | Some c when ps_is_name c ->
+        let j = scan_name (i + 1) in
+        if at j = Some ':' then
+          match at (j + 1) with Some c -> ps_is_name_q c | None -> true
+        else true
+    | _ -> false
+  in
+  let number i =
+    let j = ref i in
+    let ok =
+      if ps_starts_ci input i "0x" then begin
+        j := i + 2;
+        let s = !j in
+        while
+          match at !j with
+          | Some c ->
+              ps_is_digit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+          | None -> false
+        do
+          incr j
+        done;
+        !j > s
+      end
+      else if ps_starts_ci input i "0b" then begin
+        j := i + 2;
+        let s = !j in
+        while at !j = Some '0' || at !j = Some '1' do
+          incr j
+        done;
+        !j > s
+      end
+      else begin
+        let int_digits = ref 0 in
+        while match at !j with Some c -> ps_is_digit c | None -> false do
+          incr j;
+          incr int_digits
+        done;
+        if at !j = Some '.' && at (!j + 1) <> Some '.' then begin
+          incr j;
+          while match at !j with Some c -> ps_is_digit c | None -> false do
+            incr j
+          done
+        end;
+        if !int_digits = 0 then false
+        else begin
+          (match at !j with
+           | Some ('e' | 'E') ->
+               let k = ref (!j + 1) in
+               if at !k = Some '+' || at !k = Some '-' then incr k;
+               let s = !k in
+               while match at !k with Some c -> ps_is_digit c | None -> false do
+                 incr k
+               done;
+               if !k > s then j := !k
+           | _ -> ());
+          true
+        end
+      end
+    in
+    if not ok then false
+    else begin
+      (* suffixes [dDlLnN]|[uU][sSyYlL]?|[sSyY] then [kKmMgGtTpP][bB] *)
+      (match at !j with
+       | Some c when List.mem c [ 'd'; 'D'; 'l'; 'L'; 'n'; 'N'; 's'; 'S'; 'y'; 'Y' ] ->
+           incr j
+       | Some ('u' | 'U') ->
+           incr j;
+           (match at !j with
+            | Some c when List.mem c [ 's'; 'S'; 'y'; 'Y'; 'l'; 'L' ] -> incr j
+            | _ -> ())
+       | _ -> ());
+      (match (at !j, at (!j + 1)) with
+       | Some c, Some ('b' | 'B')
+         when List.mem c [ 'k'; 'K'; 'm'; 'M'; 'g'; 'G'; 't'; 'T'; 'p'; 'P' ] ->
+           j := !j + 2
+       | _ -> ());
+      match at !j with
+      | None -> true
+      | Some c ->
+          ps_is_space c
+          || List.mem c
+               [ '!'; '#'; '%'; '&'; '('; ')'; '*'; '+'; ','; '-'; '/'; '.';
+                 ';'; '<'; '='; '>'; ']'; '|'; '{'; '}' ]
+    end
+  in
+  let i = ref index in
+  while at !i = Some '!' do
+    incr i
+  done;
+  let bangs = !i - index in
+  if at !i = Some '$' then begin
+    (* optional ++/--/[+-] before $ handled below via prefix scan *)
+    dollar_var !i
+  end
+  else if
+    (ps_starts input !i "++" || ps_starts input !i "--"
+    || at !i = Some '+' || at !i = Some '-')
+    && at (if ps_starts input !i "++" || ps_starts input !i "--" then !i + 2 else !i + 1)
+       = Some '$'
+  then
+    dollar_var
+      (if ps_starts input !i "++" || ps_starts input !i "--" then !i + 2
+       else !i + 1)
+  else if bangs > 0 then
+    (* !(?![letters_.digit]) already consumed; also !*[+-]?number *)
+    let j = if at !i = Some '+' || at !i = Some '-' then !i + 1 else !i in
+    (match at !i with
+     | Some c -> not (ps_is_letter c || c = '_' || c = '.' || ps_is_digit c)
+     | None -> true)
+    || number j
+  else
+    match at index with
+    | Some '!' ->
+        (match at (index + 1) with
+         | Some c -> not (ps_is_letter c || c = '_' || c = '.' || ps_is_digit c)
+         | None -> true)
+    | Some '+' ->
+        (match at (index + 1) with
+         | Some c ->
+             not (c = '=' || ps_is_letter c || c = '_' || c = '.' || ps_is_digit c)
+         | None -> true)
+        || number (index + 1)
+    | Some '-' ->
+        if ps_starts input index "--" then at (index + 2) <> Some '='
+        else if
+          List.exists
+            (fun kw ->
+              ps_starts_ci input (index + 1) kw
+              &&
+              match at (index + 1 + String.length kw) with
+              | Some c -> not (ps_is_letter c)
+              | None -> true)
+            [ "not"; "bnot"; "join"; "split"; "isplit"; "csplit" ]
+        then true
+        else
+          (match at (index + 1) with
+           | Some c ->
+               not
+                 (c = '=' || ps_is_letter c || ps_is_digit c || c = '_'
+                 || c = '?' || c = '.')
+           | None -> true)
+          || number (index + 1)
+    | Some ',' ->
+        (* comma not trailing *)
+        let rest = ps_sub input (index + 1) (n - index - 1) in
+        ps_trim rest <> ""
+    | Some c when ps_is_digit c -> number index
+    | Some '.' -> (
+        match at (index + 1) with Some c -> ps_is_digit c && number index | None -> false)
+    | _ -> false
+
+let rec ps_scan_list input start depth budget close hash skipped =
+  (* returns (commands, end_index) or raises Ps_opaque *)
+  if depth >= max_depth || !budget < 0 then ps_opaque "invalid-structure";
+  let commands = ref [] in
+  let nested = ref [] in
+  let words = ref [] in
+  let raw_words = ref [] in
+  let word_ends = ref [] in
+  let initial_expression = hash = Ps_hash_yes || hash = Ps_hash_clause in
+  let initial_clause =
+    if hash = Ps_hash_clause || hash = Ps_hash_switch then Some Ps_member
+    else None
+  in
+  let segment = ref start in
+  let word = ref "" in
+  let started = ref false in
+  let word_start = ref start in
+  let quote = ref None in
+  let standalone = ref false in
+  let expression = ref initial_expression in
+  let clause = ref initial_clause in
+  let after = ref None in
+  (* "do" | "if" | "try" *)
+  let indexable = ref `No in
+  (* `No | `Variable | `Closed | `Member *)
+  let member_chain_start = ref None in
+  let has_member_access = ref false in
+  let has_file_redirect = ref false in
+  let stop_parsing = ref false in
+  let command_end = ref start in
+  let statement_head = ref true in
+  let invalid = ref false in
+  let redirect_target = ref false in
+  let dangling = ref false in
+  let invocation = ref false in
+  let index = ref start in
+  let previous_word () =
+    if !started then !word
+    else match List.rev !words with last :: _ -> last | [] -> ""
+  in
+  let after_member_operator () =
+    !indexable = `Member
+    &&
+    let prev = previous_word () in
+    ps_ends_with prev "." || ps_ends_with prev ":"
+  in
+  let reset_member () =
+    indexable := `No;
+    member_chain_start := None;
+    has_member_access := false
+  in
+  let finish_word end_ =
+    if !started then begin
+      if
+        !word = "--%" && !words <> [] && not !expression && !clause = None
+        && not !redirect_target
+        && (match ps_at input !word_start with
+            | Some c -> c <> '\'' && c <> '"'
+            | None -> true)
+        && not
+             (match List.rev !raw_words with
+              | last :: _ -> ps_ends_with last ","
+              | [] -> false)
+        && not
+             (ps_parameter_colon
+                (match List.rev !raw_words with last :: _ -> last | [] -> ""))
+      then stop_parsing := true;
+      if not !redirect_target then begin
+        if !words = [] && not !invocation then segment := !word_start;
+        words := !words @ [ !word ];
+        raw_words := !raw_words @ [ ps_sub input !word_start (end_ - !word_start) ];
+        word_ends := !word_ends @ [ end_ ];
+        dangling := false
+      end;
+      command_end := end_;
+      redirect_target := false;
+      word := "";
+      started := false
+    end
+  in
+  let finish_command ?(required = false) end_ =
+    finish_word end_;
+    if !words <> [] && ((not !expression && !clause = None) || !has_file_redirect)
+    then
+      commands :=
+        !commands
+        @ [
+            {
+              resource =
+                ps_trim_end (ps_sub input !segment (!command_end - !segment));
+              words = !words;
+              raw_words = !raw_words;
+              declaration = false;
+              word_ends = List.map (fun v -> v - !segment) !word_ends;
+              statement_head =
+                !statement_head && not !invocation && not !expression
+                && !clause = None;
+              redirect_word_count = None;
+              redirect_prefix_end = None;
+            };
+          ]
+    else if
+      ((not !expression) && !clause = None && !invocation)
+      || (required && !words = [] && !nested = [])
+      || (match !clause with Some c -> c <> Ps_member | None -> false)
+    then invalid := true;
+    if !redirect_target then invalid := true;
+    commands := !commands @ !nested;
+    nested := [];
+    words := [];
+    raw_words := [];
+    word_ends := [];
+    redirect_target := false;
+    has_file_redirect := false;
+    invocation := false;
+    expression := initial_expression;
+    clause := initial_clause;
+    after := None;
+    reset_member ();
+    stop_parsing := false
+  in
+  let n = String.length input in
+  (try
+     while !index < n do
+       (try
+          decr budget;
+          if !budget < 0 then ps_opaque "invalid-structure";
+          if Hashtbl.mem skipped !index then raise Ps_continue;
+          let char = input.[!index] in
+          let in_expression = !expression && not !redirect_target in
+          let at_boundary =
+            (not !started) || ((not in_expression) && ps_ends_with !word ",")
+          in
+          if not !started then word_start := !index;
+          if !stop_parsing then begin
+            let stop = ps_stop_parsing_end input !index skipped in
+            let slice = ps_sub input !index (stop - !index) in
+            let text = ps_trim slice in
+            if text <> "" then begin
+              let lead =
+                let i = ref 0 in
+                while !i < String.length slice && ps_is_space slice.[!i] do
+                  incr i
+                done;
+                !i
+              in
+              word_start := !index + lead;
+              word := text;
+              started := true;
+              finish_word (!word_start + String.length text)
+            end;
+            stop_parsing := false;
+            index := stop - 1;
+            raise Ps_continue
+          end;
+          (match !quote with
+           | Some q ->
+               let next_quote = ref (!index + 1) in
+               while Hashtbl.mem skipped !next_quote do
+                 incr next_quote
+               done;
+               if char = q && ps_at input !next_quote = Some q then begin
+                 word := !word ^ String.make 1 q;
+                 index := !next_quote
+               end
+               else if char = q then begin
+                 quote := None;
+                 if !standalone then begin
+                   finish_word (!index + 1);
+                   indexable := `Closed
+                 end
+               end
+               else if q = '"' && char = '`' then begin
+                 match ps_escape input !index false skipped with
+                 | None -> ps_opaque "unterminated-escape"
+                 | Some (value, e) ->
+                     word := !word ^ value;
+                     index := e
+               end
+               else if q = '"' && char = '$' && ps_at input (!index + 1) = Some '{'
+               then begin
+                 match ps_braced_variable input !index skipped with
+                 | None -> ps_opaque "invalid-structure"
+                 | Some e ->
+                     word := !word ^ ps_sub input !index (e + 1 - !index);
+                     index := e
+               end
+               else if q = '"' && char = '$' && ps_at input (!index + 1) = Some '('
+               then begin
+                 match ps_sub_expression input (!index + 2) false budget skipped with
+                 | None -> ps_opaque "invalid-structure"
+                 | Some (sub_skipped, raw_end) ->
+                     let sub_commands, sub_end =
+                       ps_scan_list input (!index + 2) (depth + 1) budget
+                         (Some ')') Ps_hash_no sub_skipped
+                     in
+                     nested := !nested @ sub_commands;
+                     let e =
+                       match raw_end with
+                       | Some r when r > sub_end -> r
+                       | _ -> sub_end
+                     in
+                     word := !word ^ ps_sub input !index (e + 1 - !index);
+                     index := e
+               end
+               else word := !word ^ String.make 1 char;
+               raise Ps_continue
+           | None -> ());
+          if char = '\'' || char = '"' then begin
+            if (not !started) && !words = [] && not !invocation then
+              expression := true;
+            quote := Some char;
+            let dynamic_member = after_member_operator () in
+            standalone :=
+              at_boundary || (!expression && not !redirect_target)
+              || dynamic_member;
+            if dynamic_member then has_member_access := true
+            else if !standalone then begin
+              member_chain_start := Some !index;
+              has_member_access := false
+            end
+            else reset_member ();
+            started := true;
+            raise Ps_continue
+          end;
+          if char = '`' then begin
+            match ps_escape input !index (at_boundary || in_expression) skipped with
+            | None -> ps_opaque "unterminated-escape"
+            | Some (value, e) ->
+                let raw_space =
+                  match ps_at input (!index + 1) with
+                  | Some c -> ps_is_space c
+                  | None -> false
+                in
+                if (in_expression || at_boundary) && !started && raw_space then
+                  finish_word !index
+                else if (not at_boundary) || not raw_space then begin
+                  started := true;
+                  if
+                    not
+                      (!indexable = `Member
+                      && String.length value > 0
+                      && ps_is_name value.[0])
+                  then reset_member ();
+                  word := !word ^ value
+                end;
+                index := e;
+                raise Ps_continue
+            end;
+          if
+            (not !started) && !words <> [] && not !expression
+            && !clause = None && not !redirect_target
+            && ps_stop_parsing_at input !index
+          then begin
+            word := "--%";
+            started := true;
+            finish_word (!index + 3);
+            index := !index + 2;
+            raise Ps_continue
+          end;
+          if
+            char = '<' && ps_at input (!index + 1) = Some '#'
+            && (at_boundary || in_expression || !indexable = `Member)
+          then begin
+            let member_operator = after_member_operator () in
+            if !started then finish_word !index;
+            let rec find i =
+              if i + 1 >= n then None
+              else if input.[i] = '#' && input.[i + 1] = '>' then Some i
+              else find (i + 1)
+            in
+            match find (!index + 2) with
+            | None -> ps_opaque "invalid-structure"
+            | Some e ->
+                if not member_operator then reset_member ();
+                index := e + 1;
+                raise Ps_continue
+          end;
+          if
+            char = '#'
+            && (at_boundary || !indexable = `Member
+               || (in_expression
+                  && not
+                       (close = Some ']'
+                       && String.length !word > 0
+                       && (ps_is_letter !word.[0] || !word.[0] = '_')
+                       && String.for_all
+                            (fun c ->
+                              ps_is_name c || List.mem c [ '.'; '#'; '+'; '`'; '\\' ])
+                            !word)))
+          then begin
+            let prev = previous_word () in
+            let member_operator = after_member_operator () in
+            if
+              (match !clause with Some c -> c <> Ps_member | None -> false)
+              || ps_ends_with prev "," || member_operator
+            then finish_word !index
+            else if !words <> [] || !started || !invocation then
+              finish_command !index;
+            statement_head := not !dangling;
+            let newline =
+              let rec find i =
+                if i >= n then -1
+                else if input.[i] = '\n' || input.[i] = '\r' then i
+                else find (i + 1)
+              in
+              find !index
+            in
+            if newline = -1 then begin
+              index := n;
+              raise Ps_break
+            end;
+            index :=
+              if input.[newline] = '\r' && ps_at input (newline + 1) = Some '\n'
+              then newline + 1
+              else newline;
+            raise Ps_continue
+          end;
+          if
+            in_expression && !started
+            && (char = '>' || (char = '*' && ps_at input (!index + 1) = Some '>'))
+          then finish_word !index;
+          let redirect =
+            if
+              (not !started)
+              && (char = '>' || char = '*'
+                 || (ps_is_digit char
+                    && (!words <> []
+                       || (ps_at input (!index + 1) = Some '>'
+                          && ps_at input (!index + 2) = Some '&'))))
+            then ps_redirect input !index
+            else `None
+          in
+          (match redirect with
+           | `Invalid -> ps_opaque "invalid-redirect"
+           | `Some r ->
+               if
+                 !redirect_target || !words = []
+                 || (match !clause with Some c -> c <> Ps_member | None -> false)
+               then ps_opaque "invalid-redirect";
+               redirect_target := not (String.contains r '&');
+               if !redirect_target then has_file_redirect := true;
+               reset_member ();
+               index := !index + String.length r - 1;
+               command_end := !index + 1;
+               raise Ps_continue
+           | `None -> ());
+          if
+            (not !started) && !words = [] && not !invocation
+            && not !expression && !clause = None && char = ':'
+          then begin
+            match ps_label_at input !index with
+            | Some len ->
+                index := !index + len - 1;
+                raise Ps_continue
+            | None -> ()
+          end;
+          if
+            (not !started) && not !invocation && !clause = None
+            && (if !words = [] then not !expression
+                else List.for_all (fun w -> ps_starts w 0 "[") !words)
+            && ((char >= 'A' && char <= 'Z') || (char >= 'a' && char <= 'z'))
+          then begin
+            match ps_keyword_at input !index with
+            | Some keyword ->
+                let is_keyword =
+                  if !words <> [] then
+                    (keyword = "param" && ps_word_paren_at input !index "param")
+                    || keyword = "class" || keyword = "enum"
+                  else
+                    (keyword = "param" && ps_word_paren_at input !index "param")
+                    || (keyword = "foreach"
+                       && ps_word_paren_at input !index "foreach")
+                    || (keyword = "until" && !after = Some "do")
+                    || ((keyword = "else" || keyword = "elseif")
+                       && !after = Some "if")
+                    || ((keyword = "catch" || keyword = "finally")
+                       && !after = Some "try")
+                    || List.mem keyword
+                         [
+                           "if"; "for"; "while"; "do"; "switch"; "function";
+                           "filter"; "workflow"; "parallel"; "sequence";
+                           "configuration"; "try"; "begin"; "process"; "end";
+                           "clean"; "trap"; "class"; "enum"; "data";
+                           "dynamicparam"; "using"; "break"; "continue";
+                         ]
+                in
+                if is_keyword then begin
+                  expression :=
+                    List.mem keyword [ "class"; "enum"; "break"; "continue" ];
+                  clause :=
+                    Some
+                      (if List.mem keyword [ "using"; "break"; "continue" ]
+                       then Ps_member
+                       else if
+                         keyword = "param" || keyword = "until"
+                         || (keyword = "while" && !after = Some "do")
+                       then Ps_paren
+                       else if keyword = "do" then Ps_do
+                       else if keyword = "if" || keyword = "elseif" then Ps_if
+                       else if keyword = "try" || keyword = "catch" then Ps_try
+                       else if keyword = "switch" then Ps_switch
+                       else if keyword = "class" || keyword = "enum" then
+                         Ps_clause
+                       else Ps_block);
+                  after := None;
+                  index := !index + String.length keyword - 1;
+                  raise Ps_continue
+                end;
+                if
+                  !words = []
+                  && List.mem keyword [ "return"; "throw"; "exit" ]
+                then begin
+                  after := None;
+                  index := !index + String.length keyword - 1;
+                  raise Ps_continue
+                end
+            | None -> ()
+          end;
+          let assign =
+            in_expression && !clause = None
+            && (char = '='
+               || (List.mem char [ '-'; '+'; '*'; '/'; '%' ]
+                  && ps_at input (!index + 1) = Some '='))
+          in
+          if
+            assign
+            || (in_expression && close = Some ')' && not !started
+               && ps_starts_ci input !index "in"
+               && ps_boundary_after input (!index + 2))
+          then begin
+            if assign then finish_word !index;
+            words := [];
+            raw_words := [];
+            word_ends := [];
+            expression := false;
+            has_file_redirect := false;
+            reset_member ();
+            if (not assign) || char <> '=' then incr index;
+            raise Ps_continue
+          end;
+          if at_boundary && char = '@' && not (ps_at_opener input (!index + 1))
+          then ps_opaque "invalid-structure";
+          if
+            at_boundary && char = '@'
+            && (ps_at input (!index + 1) = Some '\''
+               || ps_at input (!index + 1) = Some '"')
+          then begin
+            if !started then finish_word !index;
+            word_start := !index;
+            let source, e, here_commands =
+              ps_here_string input !index depth budget skipped
+            in
+            if !words = [] && not !invocation then expression := true;
+            nested := !nested @ here_commands;
+            word := source;
+            started := true;
+            index := e;
+            finish_word (!index + 1);
+            member_chain_start := Some !word_start;
+            has_member_access := false;
+            indexable := `Closed;
+            raise Ps_continue
+          end;
+          if char = '$' && ps_at input (!index + 1) = Some '{' then begin
+            match ps_braced_variable input !index skipped with
+            | None -> ps_opaque "invalid-structure"
+            | Some e ->
+                if
+                  (not !started) && !words = [] && not !invocation
+                  && hash <> Ps_hash_switch
+                then expression := true;
+                let dynamic_member = after_member_operator () in
+                if dynamic_member then begin
+                  indexable := `Closed;
+                  has_member_access := true
+                end
+                else if at_boundary then begin
+                  member_chain_start := Some !index;
+                  has_member_access := false;
+                  indexable := `Closed
+                end
+                else reset_member ();
+                word := !word ^ ps_sub input !index (e + 1 - !index);
+                started := true;
+                index := e;
+                if
+                  !expression && not !redirect_target
+                  && ps_at input (!index + 1) <> Some '['
+                then finish_word (!index + 1);
+                raise Ps_continue
+          end;
+          let opener =
+            if
+              (char = '$' || (at_boundary && char = '@'))
+              && ps_at input (!index + 1) = Some '('
+            then Some (!index + 1)
+            else if at_boundary && char = '@' && ps_at input (!index + 1) = Some '{'
+            then Some (!index + 1)
+            else if
+              char = '(' || char = '{'
+              || (char = '['
+                 && (in_expression || !indexable <> `No
+                    || ((not !started) && not !invocation
+                       && (!words = [] || !clause = Some Ps_block
+                          || !clause = Some Ps_try))))
+            then Some !index
+            else None
+          in
+          (match opener with
+           | Some opener ->
+               let token_index = !index in
+               let open_char = input.[opener] in
+               let dynamic_member_opener = after_member_operator () in
+               let prior_indexable = !indexable <> `No in
+               let is_method_call =
+                 char = '(' && opener = token_index
+                 && !member_chain_start <> None
+                 && ((!indexable = `Member && !started
+                     && not (ps_ends_with !word "." || ps_ends_with !word ":"))
+                    || (!indexable = `Closed && not !started
+                       && !has_member_access))
+               in
+               let standalone_block =
+                 at_boundary || in_expression || char = '(' || open_char = '{'
+               in
+               let block_close =
+                 if open_char = '(' then ')'
+                 else if open_char = '[' then ']'
+                 else '}'
+               in
+               let block_hash =
+                 if open_char = '[' then Ps_hash_yes
+                 else if char = '@' && open_char = '{' then Ps_hash_yes
+                 else if !clause = Some Ps_switch && open_char = '{' then
+                   Ps_hash_switch
+                 else if !clause = Some Ps_clause && open_char = '{' then
+                   Ps_hash_clause
+                 else if close = Some ']' && char = '(' && !started then
+                   Ps_hash_clause
+                 else Ps_hash_no
+               in
+               if
+                 !started
+                 && (char = '{' || char = '(' || (char = '@' && at_boundary))
+               then begin
+                 finish_word !index;
+                 if !stop_parsing then begin
+                   decr index;
+                   raise Ps_continue
+                 end;
+                 word_start := !index
+               end;
+               if (not !started) && !words = [] && not !invocation then
+                 expression := true;
+               let sub_commands, sub_end =
+                 ps_scan_list input (opener + 1) (depth + 1) budget
+                   (Some block_close) block_hash skipped
+               in
+               nested := !nested @ sub_commands;
+               started := true;
+               word := !word ^ ps_sub input !index (sub_end + 1 - !index);
+               index := sub_end;
+               if is_method_call then begin
+                 match !member_chain_start with
+                 | Some chain_start ->
+                     finish_word (!index + 1);
+                     let call_resource =
+                       ps_sub input chain_start (sub_end + 1 - chain_start)
+                     in
+                     let head = ps_sub input chain_start (opener - chain_start) in
+                     let args = ps_sub input opener (sub_end + 1 - opener) in
+                     nested :=
+                       !nested
+                       @ [
+                           {
+                             resource = call_resource;
+                             words = [ head; args ];
+                             raw_words = [ head; args ];
+                             declaration = false;
+                             word_ends =
+                               [ String.length head; String.length call_resource ];
+                             statement_head = false;
+                             redirect_word_count = None;
+                             redirect_prefix_end = None;
+                           };
+                         ];
+                     indexable := `Closed;
+                     has_member_access := false
+                 | None -> ()
+               end
+               else if open_char = '[' then begin
+                 indexable := `Closed;
+                 if not prior_indexable then
+                   member_chain_start := Some token_index;
+                 if ps_at input (!index + 1) <> Some '[' then
+                   finish_word (!index + 1)
+               end
+               else if standalone_block then begin
+                 finish_word (!index + 1);
+                 indexable := `Closed;
+                 if not dynamic_member_opener then
+                   member_chain_start := Some token_index;
+                 has_member_access := dynamic_member_opener
+               end;
+               if
+                 (!clause = Some Ps_paren && char = '(')
+                 || (match !clause with
+                     | Some c -> c <> Ps_paren && char = '{'
+                     | None -> false)
+               then begin
+                 let completed =
+                   match !clause with
+                   | Some Ps_do -> Some "do"
+                   | Some Ps_if -> Some "if"
+                   | Some Ps_try -> Some "try"
+                   | _ -> None
+                 in
+                 clause := Some Ps_member;
+                 finish_command (!index + 1);
+                 after := completed
+               end;
+               raise Ps_continue
+           | None -> ());
+          if Some char = close then raise Ps_break;
+          if char = '}' || char = ')' || (char = ']' && in_expression) then
+            ps_opaque "invalid-structure";
+          if
+            (not !started) && !words = []
+            && ((char = '&' && ps_at input (!index + 1) <> Some '&')
+               || (char = '.'
+                  && (match ps_at input (!index + 1) with
+                      | None -> true
+                      | Some c ->
+                          ps_is_space c
+                          || List.mem c
+                               [ '"'; '\''; '$'; '('; ')'; ','; ';'; '{'; '|';
+                                 '}'; '&' ])))
+          then begin
+            if !invocation then ps_opaque "invalid-structure";
+            segment := !index;
+            invocation := true;
+            after := None;
+            raise Ps_continue
+          end;
+          if ps_is_space char && char <> '\n' && char <> '\r' then begin
+            let member_operator = after_member_operator () in
+            finish_word !index;
+            if not member_operator then reset_member ();
+            raise Ps_continue
+          end;
+          let next = ps_at input (!index + 1) in
+          let separator =
+            if char = '\r' && next = Some '\n' then Some "\r\n"
+            else if (char = '&' && next = Some '&') || (char = '|' && next = Some '|')
+            then Some (String.make 2 char)
+            else if List.mem char [ ';'; '|'; '&'; '\n'; '\r' ] then
+              Some (String.make 1 char)
+            else None
+          in
+          (match separator with
+           | Some separator ->
+               if
+                 close = Some ']'
+                 && List.mem separator [ ";"; "|"; "||"; "&&"; "&" ]
+               then ps_opaque "invalid-structure";
+               if List.mem separator [ "\n"; "\r"; "\r\n" ] then begin
+                 let prev = previous_word () in
+                 let member_operator = after_member_operator () in
+                 if
+                   (match !clause with Some c -> c <> Ps_member | None -> false)
+                   || ps_ends_with prev "," || member_operator
+                 then begin
+                   finish_word !index;
+                   index := !index + String.length separator - 1;
+                   if not member_operator then reset_member ();
+                   raise Ps_continue
+                 end;
+                 if (not !started) && !words = [] && not !invocation then begin
+                   index := !index + String.length separator - 1;
+                   reset_member ();
+                   raise Ps_continue
+                 end
+               end;
+               finish_command
+                 ~required:
+                   (!dangling
+                   || not (List.mem separator [ ";"; "\n"; "\r"; "\r\n" ]))
+                 !index;
+               dangling :=
+                 not (List.mem separator [ ";"; "&"; "\n"; "\r"; "\r\n" ]);
+               statement_head := not !dangling;
+               index := !index + String.length separator - 1;
+               raise Ps_continue
+           | None -> ());
+          if
+            (not !started) && !words = [] && not !invocation
+            && hash <> Ps_hash_switch && ps_expression_at input !index
+          then expression := true;
+          if (at_boundary || after_member_operator ()) && char = '$' then begin
+            if ps_indexable_var_at input (!index + 1) then begin
+              if after_member_operator () then has_member_access := true
+              else begin
+                member_chain_start := Some !index;
+                has_member_access := false
+              end;
+              indexable := `Variable
+            end
+            else reset_member ()
+          end
+          else if !indexable = `Closed then begin
+            indexable :=
+              if
+                (char = '.' && next <> Some '.'
+                && ((match next with
+                     | Some c -> not (ps_is_space c)
+                     | None -> true)
+                   || in_expression))
+                || ((not !started) && char = ':' && next = Some ':')
+                || ((not !started) && char = '?' && next = Some '.'
+                   && ps_at input (!index + 2) <> Some '.'
+                   && ((match ps_at input (!index + 2) with
+                        | Some c -> not (ps_is_space c)
+                        | None -> true)
+                      || in_expression))
+              then `Member
+              else if (not !started) && char = '?' && next = Some '[' then
+                `Closed
+              else `No;
+            if !indexable = `Member then has_member_access := true
+            else if !indexable = `No then reset_member ()
+          end
+          else if !indexable = `Variable then begin
+            indexable :=
+              if
+                (char = '.' && next <> Some '.'
+                && ((match next with
+                     | Some c -> not (ps_is_space c)
+                     | None -> true)
+                   || in_expression))
+                || (char = ':' && next = Some ':')
+              then `Member
+              else if
+                (char = '.' && next = Some '.')
+                || not (ps_is_name_q char || char = ':')
+              then `No
+              else `Variable;
+            if !indexable = `Member then has_member_access := true
+            else if !indexable = `No then reset_member ()
+          end
+          else if !indexable = `Member then begin
+            indexable :=
+              if char = '.' && next = Some '.' then `No
+              else if
+                (char = '.'
+                && ((match next with
+                     | Some c -> not (ps_is_space c)
+                     | None -> true)
+                   || in_expression))
+                || (char = ':'
+                   && (next = Some ':' || ps_at input (!index - 1) = Some ':'))
+                || (char = '?' && next = Some '.'
+                   && ps_at input (!index + 2) <> Some '.')
+                || ps_is_name char
+              then `Member
+              else `No;
+            if !indexable = `No then reset_member ()
+          end;
+          after := None;
+          started := true;
+          dangling := false;
+          word := !word ^ String.make 1 char
+        with Ps_continue -> ());
+       incr index
+     done
+   with Ps_break -> ());
+  if close <> None && ps_at input !index <> close then
+    ps_opaque "invalid-structure";
+  if !quote <> None then ps_opaque "unterminated-quote";
+  finish_command !index;
+  if !redirect_target || !invalid || !dangling then
+    ps_opaque "invalid-structure";
+  if
+    List.exists
+      (fun (c : command) -> match c.words with [] | "" :: _ -> true | _ -> false)
+      !commands
+  then ps_opaque "dynamic-command-name";
+  (!commands, !index)
+
+and ps_here_string input start depth budget skipped =
+  (* returns (source, end, commands) *)
+  let header_end =
+    if
+      ps_at input start = Some '@'
+      && (ps_at input (start + 1) = Some '\''
+         || ps_at input (start + 1) = Some '"')
+    then
+      let i = ref (start + 2) in
+      while
+        match ps_at input !i with
+        | Some c -> ps_is_space c && c <> '\r' && c <> '\n'
+        | None -> false
+      do
+        incr i
+      done;
+      match ps_at input !i with
+      | Some '\r' ->
+          Some (if ps_at input (!i + 1) = Some '\n' then !i + 2 else !i + 1)
+      | Some '\n' -> Some (!i + 1)
+      | _ -> None
+    else None
+  in
+  match header_end with
+  | None -> ps_opaque "unterminated-quote"
+  | Some body ->
+      let quote = input.[start + 1] in
+      let commands = ref [] in
+      let line_start = ref true in
+      let index = ref body in
+      let result = ref None in
+      while !result = None && !index < String.length input do
+        decr budget;
+        if !budget < 0 then ps_opaque "invalid-structure";
+        if Hashtbl.mem skipped !index then incr index
+        else if
+          !line_start && input.[!index] = quote
+          && ps_at input (!index + 1) = Some '@'
+        then begin
+          let e =
+            if
+              !index > body && input.[!index - 1] = '\n'
+              && !index >= 2 && input.[!index - 2] = '\r'
+            then !index - 2
+            else if !index > body then !index - 1
+            else !index
+          in
+          result :=
+            Some (ps_sub input body (e - body), !index + 1, !commands)
+        end
+        else if quote = '"' && input.[!index] = '`' then begin
+          match ps_escape input !index false skipped with
+          | None -> ps_opaque "unterminated-escape"
+          | Some (_, e) ->
+              index := e + 1;
+              line_start := false
+        end
+        else if
+          quote = '"' && input.[!index] = '$'
+          && ps_at input (!index + 1) = Some '{'
+        then begin
+          match ps_braced_variable input !index skipped with
+          | None -> ps_opaque "invalid-structure"
+          | Some e ->
+              index := e + 1;
+              line_start := false
+        end
+        else if
+          quote = '"' && input.[!index] = '$'
+          && ps_at input (!index + 1) = Some '('
+        then begin
+          match ps_sub_expression input (!index + 2) true budget skipped with
+          | None -> ps_opaque "invalid-structure"
+          | Some (sub_skipped, raw_end) ->
+              let sub_commands, sub_end =
+                ps_scan_list input (!index + 2) (depth + 1) budget (Some ')')
+                  Ps_hash_no sub_skipped
+              in
+              commands := !commands @ sub_commands;
+              index :=
+                (match raw_end with
+                 | Some r when r > sub_end -> r
+                 | _ -> sub_end)
+                + 1;
+              line_start := false
+        end
+        else begin
+          line_start := input.[!index] = '\r' || input.[!index] = '\n';
+          incr index
+        end
+      done;
+      (match !result with
+       | Some r -> r
+       | None -> ps_opaque "unterminated-quote")
+
+let scan_powershell input =
+  if String.length input > max_input_length then Opaque "invalid-structure"
+  else if
+    let bad =
+      [ "\000"; "\194\133"; "\226\128\147"; "\226\128\148"; "\226\128\149";
+        "\226\128\152"; "\226\128\153"; "\226\128\154"; "\226\128\155";
+        "\226\128\156"; "\226\128\157"; "\226\128\158"; "\239\187\191" ]
+    in
+    List.exists
+      (fun pat ->
+        let m = String.length pat in
+        let rec find i =
+          i + m <= String.length input
+          && (String.sub input i m = pat || find (i + 1))
+        in
+        find 0)
+      bad
+  then Opaque "invalid-structure"
+  else
+    let budget = ref (max_input_length * max_depth) in
+    try
+      let commands, _ =
+        ps_scan_list input 0 0 budget None Ps_hash_no (Hashtbl.create 16)
+      in
+      Scanned commands
+    with Ps_opaque reason -> Opaque reason
+
+(* select.ts name/ps *)
+let shell_name file =
+  let windows =
+    String.contains file '\\'
+    || ps_ends_with (String.lowercase_ascii file) ".exe"
+    || (String.length file >= 3
+       && ps_is_letter file.[0] && file.[1] = ':'
+       && (file.[2] = '\\' || file.[2] = '/'))
+  in
+  let base =
+    let parts =
+      String.split_on_char (if windows then '\\' else '/') file
+    in
+    let parts =
+      if windows then
+        List.concat_map (String.split_on_char '/') parts
+      else parts
+    in
+    match List.rev (List.filter (fun p -> p <> "") parts) with
+    | last :: _ -> last
+    | [] -> file
+  in
+  let base = String.lowercase_ascii base in
+  if windows && ps_ends_with base ".exe" then
+    String.sub base 0 (String.length base - 4)
+  else base
+
+let is_powershell_shell shell =
+  let name = shell_name shell in
+  name = "powershell" || name = "pwsh"
+
+
 (* ---------- parse: prefixes and directories (parse.ts) ---------- *)
 
 let two_word =
@@ -1406,7 +2853,517 @@ let unwrap_directory_command raw_words (parts : (string * string) list) =
       in
       go 0 raw_words parts
 
-let parse ?home ~cwd command =
+
+(* ---------- PowerShell parse (parse.ts powershell branch) ---------- *)
+
+type ps_part = { part_type : string; part_text : string; part_raw : string }
+
+let ps_replace_all s pat repl =
+  let m = String.length pat in
+  let b = Buffer.create (String.length s) in
+  let i = ref 0 in
+  while !i < String.length s do
+    if !i + m <= String.length s && String.sub s !i m = pat then begin
+      Buffer.add_string b repl;
+      i := !i + m
+    end
+    else begin
+      Buffer.add_char b s.[!i];
+      incr i
+    end
+  done;
+  Buffer.contents b
+
+let ps_contains_sub s pat =
+  let m = String.length pat in
+  let rec find i =
+    i + m <= String.length s && (String.sub s i m = pat || find (i + 1))
+  in
+  find 0
+
+let ps_parts (item : command) words =
+  List.mapi
+    (fun index raw ->
+      let text =
+        if
+          (not (ps_contains_sub raw "`$"))
+          && (String.contains raw '\'' || String.contains raw '"'
+             || String.contains raw '`')
+        then
+          match List.nth_opt item.words index with Some w -> w | None -> raw
+        else ps_replace_all raw "`$" "\000"
+      in
+      let is_param =
+        String.length raw >= 2 && raw.[0] = '-'
+        && (ps_is_letter raw.[1] && Char.code raw.[1] < 0x80
+           || raw.[1] = '_' || raw.[1] = '?')
+        &&
+        let rec go i =
+          i >= String.length raw
+          || raw.[i] = ':'
+          || ((ps_is_word raw.[i] && Char.code raw.[i] < 0x80
+              || raw.[i] = '?' || raw.[i] = '-')
+             && go (i + 1))
+        in
+        go 2
+      in
+      if not is_param then
+        [ { part_type = "word"; part_text = text; part_raw = raw } ]
+      else
+        match String.index_opt text ':' with
+        | Some colon when colon + 1 < String.length text ->
+            let raw_colon = String.index_opt raw ':' in
+            [
+              {
+                part_type = "command_parameter";
+                part_text = String.sub text 0 colon;
+                part_raw =
+                  (match raw_colon with
+                   | Some rc -> String.sub raw 0 rc
+                   | None -> raw);
+              };
+              {
+                part_type = "word";
+                part_text =
+                  String.sub text (colon + 1) (String.length text - colon - 1);
+                part_raw =
+                  (match raw_colon with
+                   | Some rc ->
+                       String.sub raw (rc + 1) (String.length raw - rc - 1)
+                   | None -> raw);
+              };
+            ]
+        | Some colon ->
+            [
+              {
+                part_type = "command_parameter";
+                part_text = String.sub text 0 colon;
+                part_raw = raw;
+              };
+            ]
+        | None ->
+            [ { part_type = "command_parameter"; part_text = text; part_raw = raw } ])
+    words
+  |> List.concat
+
+let ps_has_dot_wildcard raw =
+  let quote = ref None in
+  let segment_started = ref false in
+  let segment_leading_dot = ref false in
+  let segment_glob = ref false in
+  let has_quote_escape = ref false in
+  let has_unquoted_glob = ref false in
+  let record char unquoted_glob =
+    if unquoted_glob then has_unquoted_glob := true;
+    if !has_quote_escape && !has_unquoted_glob then true
+    else if char = '/' || char = '\\' then begin
+      segment_started := false;
+      segment_leading_dot := false;
+      segment_glob := false;
+      false
+    end
+    else begin
+      if not !segment_started then begin
+        segment_started := true;
+        segment_leading_dot := char = '.'
+      end;
+      if unquoted_glob then segment_glob := true;
+      !segment_leading_dot && !segment_glob
+    end
+  in
+  let n = String.length raw in
+  let rec go i =
+    if i >= n then false
+    else
+      let c = raw.[i] in
+      let next = if i + 1 < n then raw.[i + 1] else '\000' in
+      match !quote with
+      | Some '\'' ->
+          if c = '\'' && next = '\'' then record '\'' false || go (i + 2)
+          else if c = '\'' then begin
+            quote := None;
+            go (i + 1)
+          end
+          else record c false || go (i + 1)
+      | Some '"' ->
+          if c = '`' then begin
+            has_quote_escape := true;
+            if !has_unquoted_glob then true else go (i + 2)
+          end
+          else if c = '"' && next = '"' then record '"' false || go (i + 2)
+          else if c = '"' then begin
+            quote := None;
+            go (i + 1)
+          end
+          else record c false || go (i + 1)
+      | _ ->
+          if c = '`' then record next false || go (i + 2)
+          else if c = '\'' || c = '"' then begin
+            quote := Some c;
+            go (i + 1)
+          end
+          else record c (c = '*' || c = '?' || c = '[') || go (i + 1)
+  in
+  go 0
+
+let ps_flag_body text =
+  (* strip leading - and trailing : , lowercase *)
+  let s = String.lowercase_ascii text in
+  let s =
+    if String.length s > 0 && s.[0] = '-' then
+      String.sub s 1 (String.length s - 1)
+    else s
+  in
+  if String.length s > 0 && s.[String.length s - 1] = ':' then
+    String.sub s 0 (String.length s - 1)
+  else s
+
+let ps_is_prefix_of body full =
+  String.length body <= String.length full
+  && String.sub full 0 (String.length body) = body
+
+let ps_literal_flag text =
+  let body = ps_flag_body text in
+  body = "lp"
+  || (String.length body >= 1 && ps_is_prefix_of body "literalpath")
+  || (String.length body >= 3 && ps_is_prefix_of body "pspath")
+
+let ps_stack_flag text =
+  let body = ps_flag_body text in
+  body = "st" || body = "stack"
+  || (String.length body > 5 && ps_is_prefix_of body "stackname")
+
+let ps_path_flag text =
+  let body = ps_flag_body text in
+  List.mem body [ "p"; "pa"; "pat"; "path" ]
+
+let ps_dirname shell =
+  let rec last_sep i =
+    if i < 0 then None
+    else if shell.[i] = '/' || shell.[i] = '\\' then Some i
+    else last_sep (i - 1)
+  in
+  match last_sep (String.length shell - 1) with
+  | Some 0 -> String.sub shell 0 1
+  | Some i -> String.sub shell 0 i
+  | None -> "."
+
+let ps_expand_known ~home value =
+  if String.contains value '$' || String.contains value '`' || ps_starts value 0 "("
+  then None
+  else
+    let resolved = String.map (fun c -> if c = '\000' then '$' else c) value in
+    if ps_starts resolved 0 "~" then
+      match home with
+      | None -> Some resolved
+      | Some home ->
+          if resolved = "~" then Some home
+          else if ps_starts resolved 0 "~/" || ps_starts resolved 0 "~\\" then
+            Some (home ^ String.sub resolved 1 (String.length resolved - 1))
+          else Some resolved
+    else Some resolved
+
+let ps_replace_env ~cwd ~home ~shell text =
+  (* $env:NAME / ${env:NAME} / $HOME $PWD $PSHOME (braced or bare) *)
+  let n = String.length text in
+  let b = Buffer.create n in
+  let i = ref 0 in
+  let name_at j =
+    let k = ref j in
+    while
+      !k < n
+      && (ps_is_word text.[!k] && Char.code text.[!k] < 0x80)
+    do
+      incr k
+    done;
+    (String.sub text j (!k - j), !k)
+  in
+  while !i < n do
+    if text.[!i] = '$' && !i + 1 < n then begin
+      if text.[!i + 1] = '{' then begin
+        match String.index_from_opt text (!i + 2) '}' with
+        | Some close ->
+            let inner = String.sub text (!i + 2) (close - !i - 2) in
+            let lower = String.lowercase_ascii inner in
+            if ps_starts lower 0 "env:" && String.length inner > 4 then begin
+              if home <> None then begin
+                let key = String.sub inner 4 (String.length inner - 4) in
+                Buffer.add_string b
+                  (match Sys.getenv_opt key with Some v -> v | None -> "")
+              end
+              else Buffer.add_substring b text !i (close + 1 - !i);
+              i := close + 1
+            end
+            else if List.mem lower [ "home"; "pwd"; "pshome" ] then begin
+              (match (lower, home) with
+               | "pwd", _ -> Buffer.add_string b cwd
+               | "home", Some h -> Buffer.add_string b h
+               | "pshome", Some _ -> Buffer.add_string b (ps_dirname shell)
+               | _ -> Buffer.add_substring b text !i (close + 1 - !i));
+              i := close + 1
+            end
+            else begin
+              Buffer.add_char b text.[!i];
+              incr i
+            end
+        | None ->
+            Buffer.add_char b text.[!i];
+            incr i
+      end
+      else begin
+        let name, j = name_at (!i + 1) in
+        let lower = String.lowercase_ascii name in
+        if lower = "env" && j < n && text.[j] = ':' then begin
+          let key, k = name_at (j + 1) in
+          if key <> "" && (ps_is_letter key.[0] || key.[0] = '_') then begin
+            if home <> None then
+              Buffer.add_string b
+                (match Sys.getenv_opt key with Some v -> v | None -> "")
+            else Buffer.add_substring b text !i (k - !i);
+            i := k
+          end
+          else begin
+            Buffer.add_char b text.[!i];
+            incr i
+          end
+        end
+        else if List.mem lower [ "home"; "pwd"; "pshome" ] then begin
+          let boundary =
+            j >= n || text.[j] = '\\' || text.[j] = '/'
+          in
+          if boundary then begin
+            (match (lower, home) with
+             | "pwd", _ -> Buffer.add_string b cwd
+             | "home", Some h -> Buffer.add_string b h
+             | "pshome", Some _ -> Buffer.add_string b (ps_dirname shell)
+             | _ -> Buffer.add_substring b text !i (j - !i));
+            i := j
+          end
+          else begin
+            Buffer.add_char b text.[!i];
+            incr i
+          end
+        end
+        else begin
+          Buffer.add_char b text.[!i];
+          incr i
+        end
+      end
+    end
+    else begin
+      Buffer.add_char b text.[!i];
+      incr i
+    end
+  done;
+  Buffer.contents b
+
+let ps_directory_argument ~cwd ~home ~shell value =
+  let text =
+    let n = String.length value in
+    if
+      n >= 2
+      && (value.[0] = '"' || value.[0] = '\'')
+      && value.[n - 1] = value.[0]
+    then String.sub value 1 (n - 2)
+    else value
+  in
+  ps_expand_known ~home (ps_replace_env ~cwd ~home ~shell text)
+
+let ps_directory_args ~cwd ~home ~shell parts =
+  match parts with
+  | [] -> ([], false)
+  | head :: rest ->
+      if
+        List.mem (String.lowercase_ascii head.part_text)
+          [ "popd"; "pop-location" ]
+      then ([], false)
+      else
+        let directories = ref [] in
+        let path_flag = ref false in
+        let literal_flag = ref false in
+        let end_of_parameters = ref false in
+        let saw_operand = ref false in
+        let complete = ref true in
+        let stopped = ref false in
+        List.iter
+          (fun part ->
+            if not !stopped then
+              if (not !end_of_parameters) && part.part_text = "--" then
+                end_of_parameters := true
+              else if !path_flag then begin
+                saw_operand := true;
+                let value =
+                  if
+                    (not !literal_flag)
+                    && (ps_has_dot_wildcard part.part_raw
+                       || part.part_text = "-" || part.part_text = "+")
+                  then None
+                  else ps_directory_argument ~cwd ~home ~shell part.part_text
+                in
+                (match value with
+                 | Some v -> directories := !directories @ [ v ]
+                 | None -> complete := false);
+                path_flag := false;
+                literal_flag := false
+              end
+              else if
+                (not !end_of_parameters)
+                && part.part_type = "command_parameter"
+              then begin
+                if ps_stack_flag part.part_text then begin
+                  complete := false;
+                  stopped := true
+                end
+                else begin
+                  literal_flag := ps_literal_flag part.part_text;
+                  path_flag := !literal_flag || ps_path_flag part.part_text
+                end
+              end
+              else begin
+                saw_operand := true;
+                let value =
+                  if
+                    ps_has_dot_wildcard part.part_raw
+                    || ((not !end_of_parameters)
+                       && (part.part_raw = "-" || part.part_raw = "+"))
+                  then None
+                  else ps_directory_argument ~cwd ~home ~shell part.part_text
+                in
+                match value with
+                | Some v -> directories := !directories @ [ v ]
+                | None -> complete := false
+              end)
+          rest;
+        (!directories, !saw_operand && !complete)
+
+let parse_powershell ?home ~cwd ~shell command =
+  match scan_powershell command with
+  | Opaque reason -> Opaque_parse reason
+  | Scanned scanned ->
+      let commands = ref [] in
+      let directories = ref [] in
+      List.iter
+        (fun (item : command) ->
+          if item.declaration then ()
+          else
+            let words =
+              match item.redirect_word_count with
+              | Some count -> take count item.raw_words
+              | None -> item.raw_words
+            in
+            let foreach_block =
+              item.statement_head
+              &&
+              (match words with
+               | head :: _ ->
+                   let lower = String.lowercase_ascii head in
+                   lower = "foreach" || ps_starts lower 0 "foreach-"
+               | [] -> false)
+              && List.length words > 1
+              && List.for_all
+                   (fun w -> ps_starts w 0 "{")
+                   (match words with _ :: rest -> rest | [] -> [])
+            in
+            if foreach_block then ()
+            else begin
+              let parts = ps_parts item words in
+              let directory_command =
+                match words with
+                | head :: _
+                  when List.mem (String.lowercase_ascii head) cwd_commands ->
+                    Some parts
+                | _ -> None
+              in
+              let complete =
+                match directory_command with
+                | Some dc ->
+                    let dirs, complete =
+                      ps_directory_args ~cwd ~home ~shell dc
+                    in
+                    directories := !directories @ dirs;
+                    complete
+                | None -> false
+              in
+              if not complete then begin
+                let selected = prefix words in
+                let conventional = String.concat " " selected ^ " *" in
+                let end_ =
+                  List.nth_opt item.word_ends (List.length selected - 1)
+                in
+                let save =
+                  match end_ with
+                  | None -> conventional
+                  | Some e ->
+                      if Permission.wildcard_match item.resource conventional
+                      then conventional
+                      else if
+                        e < String.length item.resource
+                        && item.resource.[e] = '('
+                      then String.sub item.resource 0 e ^ "(*"
+                      else
+                        let boundary =
+                          match
+                            List.find_opt
+                              (fun v ->
+                                v >= e
+                                && (v >= String.length item.resource
+                                   || ps_is_space item.resource.[v]))
+                              item.word_ends
+                          with
+                          | Some v -> v
+                          | None -> e
+                        in
+                        let separator =
+                          let i = ref boundary in
+                          while
+                            !i < String.length item.resource
+                            && ps_is_space item.resource.[!i]
+                          do
+                            incr i
+                          done;
+                          if !i = boundary then " "
+                          else begin
+                            let j = ref !i in
+                            if
+                              !j < String.length item.resource
+                              && item.resource.[!j] = '`'
+                            then begin
+                              let k = ref (!j + 1) in
+                              if
+                                !k < String.length item.resource
+                                && (item.resource.[!k] = '\r'
+                                   || item.resource.[!k] = '\n')
+                              then begin
+                                if
+                                  item.resource.[!k] = '\r'
+                                  && !k + 1 < String.length item.resource
+                                  && item.resource.[!k + 1] = '\n'
+                                then k := !k + 2
+                                else incr k;
+                                while
+                                  !k < String.length item.resource
+                                  && ps_is_space item.resource.[!k]
+                                do
+                                  incr k
+                                done;
+                                j := !k
+                              end
+                            end;
+                            String.sub item.resource boundary (!j - boundary)
+                          end
+                        in
+                        String.sub item.resource 0 boundary ^ separator ^ "*"
+                in
+                commands :=
+                  !commands @ [ { resource = item.resource; save } ]
+              end
+            end)
+        scanned;
+      Parsed { commands = !commands; directories = !directories }
+
+let parse ?home ?(shell = "bash") ~cwd command =
+  if is_powershell_shell shell then parse_powershell ?home ~cwd ~shell command
+  else
   match scan command with
   | Opaque reason -> Opaque_parse reason
   | Scanned scanned ->
@@ -1496,8 +3453,8 @@ let unverifiable_message reason =
     "Portable shell scanner cannot analyze command: %s. A shell deny rule is configured and the command cannot be checked against it; rewrite it without eval or other dynamic execution."
     reason
 
-let requests ?home ?(once = false) ~cwd ~has_shell_deny command =
-  match parse ?home ~cwd command with
+let requests ?home ?shell ?(once = false) ~cwd ~has_shell_deny command =
+  match parse ?home ?shell ~cwd command with
   | Opaque_parse reason ->
       if has_shell_deny then Unverifiable (unverifiable_message reason)
       else
