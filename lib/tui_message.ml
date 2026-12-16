@@ -1,0 +1,1408 @@
+(* TUI message rendering mirroring opencode's session transcript.
+   Evidence (original source read as plain text only):
+   - routes/session/message-parts.tsx: ReasoningPart/TextPart/
+     InlineToolRow (paddingLeft 3, INLINE_TOOL_ICON_WIDTH 2),
+     reasoning header Thinking/Thought, [REDACTED] stripping.
+   - routes/session/index.tsx: UserMessage (left SplitBorder "┃",
+     background.raised.base, padding 1/2, skill/file chips),
+     AssistantFooter (Titlecase agent, " · model", " · duration",
+     " · interrupted", "Error: ..."), SessionSwitchMessageV2,
+     SessionNoticeMessageV2, ToolPart dispatch and per-tool
+     icon/pending/label wording, BlockTool, Shell/Write/Edit blocks.
+   - component/spinner.tsx + spinner-frames.ts: braille frames,
+     80ms interval, animations-off fallback "⋯".
+   - component/patch-diff.tsx + Edit: unified/split (auto split
+     when width > 120), hunk headers, diff theme tokens.
+   - component/prompt/index.tsx: esc interrupt hint, armed state
+     "again to interrupt" (second esc within 5s interrupts).
+   - context/local.tsx: agent color = categorical scale step 400
+     (new designs) by visible-agent index; context/thinking.ts
+     reasoningSummary; util/duration.ts Locale.duration.
+   Rendering is pure lines so it is testable without a terminal;
+   [color:false] yields the plain visible text. *)
+
+type thinking_mode = Show | Hide
+type markdown_mode = Rendered | Source
+type diff_view = Auto | Unified | Split
+
+(* component/spinner-frames.ts, verbatim; interval 80ms. *)
+let spinner_frames =
+  [ "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" ]
+
+let spinner_interval_ms = 80
+
+let spinner_frame frame =
+  List.nth spinner_frames
+    (((frame mod List.length spinner_frames) + List.length spinner_frames)
+    mod List.length spinner_frames)
+
+(* --- small helpers --- *)
+
+let trim = String.trim
+
+let starts_with prefix s =
+  let n = String.length prefix in
+  String.length s >= n && String.sub s 0 n = prefix
+
+let contains haystack needle =
+  let h = String.length haystack and n = String.length needle in
+  let rec go i =
+    if i + n > h then false
+    else if String.sub haystack i n = needle then true
+    else go (i + 1)
+  in
+  n = 0 || go 0
+
+let replace_all ~pattern ~with_ s =
+  let n = String.length pattern in
+  if n = 0 then s
+  else
+    let buf = Buffer.create (String.length s) in
+    let rec go i =
+      if i >= String.length s then ()
+      else if i + n <= String.length s && String.sub s i n = pattern then begin
+        Buffer.add_string buf with_;
+        go (i + n)
+      end
+      else begin
+        Buffer.add_char buf s.[i];
+        go (i + 1)
+      end
+    in
+    go 0;
+    Buffer.contents buf
+
+(* util/locale.ts titlecase: /\b\w/g upper-cased. *)
+let titlecase s =
+  let buf = Bytes.of_string s in
+  let word = ref false in
+  for i = 0 to Bytes.length buf - 1 do
+    let c = Bytes.get buf i in
+    let is_word =
+      (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+      || (c >= '0' && c <= '9') || c = '_'
+    in
+    if is_word && not !word then Bytes.set buf i (Char.uppercase_ascii c);
+    word := is_word
+  done;
+  Bytes.to_string buf
+
+(* @opencode/util duration, verbatim thresholds/formats. *)
+let duration_ms input =
+  if input < 1000 then Printf.sprintf "%dms" input
+  else if input < 60000 then Printf.sprintf "%.1fs" (float_of_int input /. 1000.)
+  else if input < 3600000 then
+    Printf.sprintf "%dm %ds" (input / 60000) (input mod 60000 / 1000)
+  else if input < 86400000 then
+    Printf.sprintf "%dh %dm" (input / 3600000) (input mod 3600000 / 60000)
+  else Printf.sprintf "%dd %dh" (input / 86400000) (input mod 86400000 / 3600000)
+
+let styled ~color theme = Tui_theme.style ~enabled:color ~fg:theme
+
+(* Word-wrap plain text to [width] code points, preserving explicit
+   newlines; over-long words are hard-split. *)
+let wrap width text =
+  let width = max 1 width in
+  let split_long word =
+    let rec go s acc =
+      if Tui.text_width s <= width then List.rev (s :: acc)
+      else go (String.sub s (String.length (Tui.truncate width s))
+                 (String.length s - String.length (Tui.truncate width s)))
+             (Tui.truncate width s :: acc)
+    in
+    if word = "" then [ "" ] else go word []
+  in
+  String.split_on_char '\n' text
+  |> List.concat_map (fun line ->
+         if line = "" then [ "" ]
+         else
+           let words = String.split_on_char ' ' line in
+           let rec build current acc = function
+             | [] -> List.rev (current :: acc)
+             | word :: rest ->
+                 let candidate =
+                   if current = "" then word else current ^ " " ^ word
+                 in
+                 if Tui.text_width candidate <= width then
+                   build candidate acc rest
+                 else if Tui.text_width word > width then
+                   let chunks = split_long word in
+                   let head = List.rev (List.tl (List.rev chunks)) in
+                   build (List.nth chunks (List.length chunks - 1))
+                     (List.rev_append head (current :: acc))
+                     rest
+                 else build word (current :: acc) rest
+           in
+           build "" [] words |> List.filter (fun l -> l <> "" || line = ""))
+
+let pad_to width visible rendered =
+  rendered ^ String.make (max 0 (width - Tui.text_width visible)) ' '
+
+(* context/local.tsx agent color: categorical[step 400] by index. *)
+let agent_color theme index =
+  let scales = theme.Tui_theme.categorical in
+  let scale = List.nth scales (abs index mod List.length scales) in
+  Tui_theme.hue_get scale 400
+
+(* --- spinner / interrupt hint --- *)
+
+let spinner_line ?(color = true) ?(theme = Tui_theme.default)
+    ?(animations = true) ?(frame = 0) ?fg label =
+  let fg = Option.value fg ~default:theme.Tui_theme.text_muted in
+  let glyph = if animations then spinner_frame frame else "⋯" in
+  let text = if label = "" then glyph else glyph ^ " " ^ label in
+  styled ~color fg text
+
+(* component/prompt/index.tsx InterruptHint: "esc interrupt",
+   armed (first esc, 5s window) "esc again to interrupt". *)
+let interrupt_hint ?(color = true) ?(theme = Tui_theme.default) ~armed () =
+  let warning = theme.Tui_theme.text_feedback_warning.base in
+  if armed then
+    styled ~color warning "esc"
+    ^ " " ^ styled ~color warning "again to interrupt"
+  else
+    styled ~color theme.Tui_theme.text_base "esc"
+    ^ " " ^ styled ~color theme.Tui_theme.text_muted "interrupt"
+
+(* --- markdown (basic styles, markdown theme tokens) --- *)
+
+(* Inline spans: **strong**, *emphasis* / _emphasis_, `code`,
+   [text](url). In rendered mode markers are concealed, as the
+   original <markdown conceal> does; source mode keeps them. *)
+let inline_markdown ~color ~theme ~mode ~base_fg text =
+  let md = theme.Tui_theme.markdown in
+  let render_span fg bold s =
+    Tui_theme.style ~enabled:color ~fg ~bold s
+  in
+  let buf = Buffer.create (String.length text * 2) in
+  let n = String.length text in
+  let find_from pat start =
+    let m = String.length pat in
+    let rec go i =
+      if i + m > n then None
+      else if String.sub text i m = pat then Some i
+      else go (i + 1)
+    in
+    go start
+  in
+  let plain start stop =
+    if stop > start then
+      Buffer.add_string buf
+        (render_span base_fg false (String.sub text start (stop - start)))
+  in
+  let rec go i =
+    if i >= n then ()
+    else if starts_with "**" (String.sub text i (n - i)) then
+      match find_from "**" (i + 2) with
+      | Some j when j > i + 2 ->
+          let inner = String.sub text (i + 2) (j - i - 2) in
+          Buffer.add_string buf
+            (render_span md.strong true
+               (match mode with Rendered -> inner | Source -> "**" ^ inner ^ "**"));
+          go (j + 2)
+      | _ ->
+          plain i (i + 1);
+          go (i + 1)
+    else if text.[i] = '*' || text.[i] = '_' then
+      let marker = String.make 1 text.[i] in
+      match find_from marker (i + 1) with
+      | Some j when j > i + 1 ->
+          let inner = String.sub text (i + 1) (j - i - 1) in
+          Buffer.add_string buf
+            (render_span md.emphasis false
+               (match mode with
+                | Rendered -> inner
+                | Source -> marker ^ inner ^ marker));
+          go (j + 1)
+      | _ ->
+          plain i (i + 1);
+          go (i + 1)
+    else if text.[i] = '`' then
+      match find_from "`" (i + 1) with
+      | Some j when j > i + 1 ->
+          let inner = String.sub text (i + 1) (j - i - 1) in
+          Buffer.add_string buf
+            (render_span md.code false
+               (match mode with Rendered -> inner | Source -> "`" ^ inner ^ "`"));
+          go (j + 1)
+      | _ ->
+          plain i (i + 1);
+          go (i + 1)
+    else if text.[i] = '[' then
+      match (find_from "](" i, find_from ")" i) with
+      | Some j, Some k when k > j + 2 ->
+          let label = String.sub text (i + 1) (j - i - 1) in
+          let url = String.sub text (j + 2) (k - j - 2) in
+          (match mode with
+           | Rendered ->
+               Buffer.add_string buf (render_span md.link_text false label);
+               Buffer.add_string buf
+                 (render_span md.link false (" (" ^ url ^ ")"))
+           | Source ->
+               Buffer.add_string buf
+                 (render_span md.link_text false ("[" ^ label ^ "]"));
+               Buffer.add_string buf
+                 (render_span md.link false ("(" ^ url ^ ")")));
+          go (k + 1)
+      | _ ->
+          plain i (i + 1);
+          go (i + 1)
+    else begin
+      (* consume a plain run up to the next marker *)
+      let rec stop j =
+        if j >= n then j
+        else
+          match text.[j] with
+          | '*' | '_' | '`' | '[' -> j
+          | _ -> stop (j + 1)
+      in
+      let j = max (i + 1) (stop i) in
+      plain i j;
+      go j
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+let heading_level line =
+  let rec count i =
+    if i < String.length line && line.[i] = '#' then count (i + 1) else i
+  in
+  let level = count 0 in
+  if level >= 1 && level <= 6 && String.length line > level && line.[level] = ' '
+  then Some (level, trim (String.sub line level (String.length line - level)))
+  else None
+
+let is_hr line =
+  let t = trim line in
+  t = "---" || t = "***" || t = "___"
+  || (String.length t > 3
+      && (starts_with "---" t || starts_with "***" t))
+
+let list_item line =
+  let t = line in
+  let indent =
+    let rec go i =
+      if i < String.length t && t.[i] = ' ' then go (i + 1) else i
+    in
+    go 0
+  in
+  let rest = String.sub t indent (String.length t - indent) in
+  if starts_with "- " rest || starts_with "* " rest || starts_with "+ " rest
+  then Some (indent, `Bullet, String.sub rest 2 (String.length rest - 2))
+  else
+    let rec digits i =
+      if i < String.length rest && rest.[i] >= '0' && rest.[i] <= '9' then
+        digits (i + 1)
+      else i
+    in
+    let d = digits 0 in
+    if
+      d > 0 && d + 1 < String.length rest
+      && (rest.[d] = '.' || rest.[d] = ')') && rest.[d + 1] = ' '
+    then
+      Some
+        ( indent,
+          `Number (String.sub rest 0 (d + 1)),
+          String.sub rest (d + 2) (String.length rest - d - 2) )
+    else None
+
+(* Block markdown: headings, blockquote, hr, lists, fenced code,
+   paragraphs. [fg] overrides the base text color (reasoning body
+   renders in text.muted). *)
+let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
+    ?(mode = Rendered) ?fg ~width text =
+  let md = theme.Tui_theme.markdown in
+  let base_fg = Option.value fg ~default:md.text in
+  let width = max 1 width in
+  let lines = String.split_on_char '\n' text in
+  let rec go in_fence acc = function
+    | [] -> List.rev acc
+    | line :: rest ->
+        let t = trim line in
+        if starts_with "```" t then
+          (* fence line itself is concealed in rendered mode *)
+          let acc =
+            match mode with
+            | Rendered -> acc
+            | Source -> styled ~color md.code line :: acc
+          in
+          go (not in_fence) acc rest
+        else if in_fence then
+          go in_fence
+            (styled ~color md.code_block (Tui.truncate width line) :: acc)
+            rest
+        else if t = "" then go false ("" :: acc) rest
+        else
+          match heading_level line with
+          | Some (_, heading) ->
+              let shown =
+                match mode with Rendered -> heading | Source -> line
+              in
+              let wrapped = wrap width shown in
+              go false
+                (List.rev_append
+                   (List.map
+                      (fun l ->
+                        Tui_theme.style ~enabled:color ~fg:md.heading
+                          ~bold:true l)
+                      wrapped)
+                   acc)
+                rest
+          | None ->
+              if is_hr line then
+                go false
+                  (styled ~color md.horizontal_rule
+                     (String.concat "" (List.init (min width 3) (fun _ -> "─")))
+                   :: acc)
+                  rest
+              else if starts_with "> " t || t = ">" then
+                let inner =
+                  if t = ">" then ""
+                  else String.sub t 2 (String.length t - 2)
+                in
+                let shown =
+                  match mode with Rendered -> inner | Source -> t
+                in
+                let wrapped = wrap (max 1 (width - 2)) shown in
+                go false
+                  (List.rev_append
+                     (List.map
+                        (fun l ->
+                          styled ~color md.block_quote "│ "
+                          ^ inline_markdown ~color ~theme ~mode
+                              ~base_fg:md.block_quote l)
+                        wrapped)
+                     acc)
+                  rest
+              else
+                match list_item line with
+                | Some (indent, kind, item) ->
+                    let marker, marker_fg =
+                      match kind with
+                      | `Bullet -> ("- ", md.list_item)
+                      | `Number label -> (label ^ " ", md.list_enumeration)
+                    in
+                    let prefix = String.make indent ' ' in
+                    let avail =
+                      max 1 (width - indent - Tui.text_width marker)
+                    in
+                    let wrapped = wrap avail item in
+                    let rendered =
+                      List.mapi
+                        (fun i l ->
+                          if i = 0 then
+                            prefix ^ styled ~color marker_fg marker
+                            ^ inline_markdown ~color ~theme ~mode ~base_fg l
+                          else
+                            prefix
+                            ^ String.make (Tui.text_width marker) ' '
+                            ^ inline_markdown ~color ~theme ~mode ~base_fg l)
+                        wrapped
+                    in
+                    go false (List.rev_append rendered acc) rest
+                | None ->
+                    let wrapped = wrap width line in
+                    go false
+                      (List.rev_append
+                         (List.map
+                            (inline_markdown ~color ~theme ~mode ~base_fg)
+                            wrapped)
+                         acc)
+                      rest
+  in
+  go false [] lines
+
+(* --- diff (component/patch-diff.tsx, Edit view rules) --- *)
+
+type diff_row =
+  | Hunk of string
+  | Added of int * string
+  | Removed of int * string
+  | Context of int * int * string
+  | Meta of string
+
+let parse_diff patch =
+  let old_no = ref 0 and new_no = ref 0 in
+  String.split_on_char '\n' patch
+  |> List.filter_map (fun line ->
+         if starts_with "@@ " line || starts_with "@@-" line then begin
+           (* @@ -a,b +c,d @@ *)
+           let scan marker =
+             match String.index_opt line marker with
+             | None -> 0
+             | Some i ->
+                 let rec digits j acc =
+                   if j < String.length line && line.[j] >= '0'
+                      && line.[j] <= '9'
+                   then digits (j + 1) ((acc * 10) + Char.code line.[j] - 48)
+                   else acc
+                 in
+                 digits (i + 1) 0
+           in
+           old_no := scan '-';
+           new_no := scan '+';
+           Some (Hunk line)
+         end
+         else if starts_with "+++ " line || starts_with "--- " line
+                 || starts_with "diff --git " line
+                 || starts_with "index " line
+                 || starts_with "\\ " line
+         then Some (Meta line)
+         else if starts_with "+" line then begin
+           let row = Added (!new_no, String.sub line 1 (String.length line - 1)) in
+           incr new_no;
+           Some row
+         end
+         else if starts_with "-" line then begin
+           let row =
+             Removed (!old_no, String.sub line 1 (String.length line - 1))
+           in
+           incr old_no;
+           Some row
+         end
+         else if line = "" then None
+         else begin
+           let text =
+             if starts_with " " line then
+               String.sub line 1 (String.length line - 1)
+             else line
+           in
+           let row = Context (!old_no, !new_no, text) in
+           incr old_no;
+           incr new_no;
+           Some row
+         end)
+
+let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
+    ~width patch =
+  let d = theme.Tui_theme.diff in
+  let view =
+    match view with
+    | Auto -> if width > 120 then Split else Unified
+    | v -> v
+  in
+  let rows = parse_diff patch in
+  let max_no =
+    List.fold_left
+      (fun acc row ->
+        match row with
+        | Added (n, _) | Removed (n, _) -> max acc n
+        | Context (a, b, _) -> max acc (max a b)
+        | Hunk _ | Meta _ -> acc)
+      1 rows
+  in
+  let digits = String.length (string_of_int max_no) in
+  let gutter no bg =
+    let label =
+      if no <= 0 then String.make digits ' '
+      else Printf.sprintf "%*d" digits no
+    in
+    Tui_theme.style ~enabled:color ~fg:d.line_number_text ~bg
+      (" " ^ label ^ " ")
+  in
+  let unified_row row =
+    match row with
+    | Hunk header ->
+        (* patch-diff: hunk header row on lineNumberBg, " " prefix;
+           the first hunk header is part of the diff body. *)
+        let visible = Tui.truncate width (" " ^ header) in
+        pad_to width visible
+          (Tui_theme.style ~enabled:color ~fg:d.text_hunk_header
+             ~bg:d.background_context visible)
+    | Meta line ->
+        styled ~color d.text_context (Tui.truncate width line)
+    | Added (no, text) ->
+        let sign =
+          Tui_theme.style ~enabled:color ~fg:d.highlight_added
+            ~bg:d.background_added "+"
+        in
+        let avail = max 0 (width - digits - 3) in
+        let visible = Tui.truncate avail text in
+        gutter no d.line_number_background_added ^ sign
+        ^ pad_to avail visible
+            (Tui_theme.style ~enabled:color ~fg:d.text_added
+               ~bg:d.background_added visible)
+    | Removed (no, text) ->
+        let sign =
+          Tui_theme.style ~enabled:color ~fg:d.highlight_removed
+            ~bg:d.background_removed "-"
+        in
+        let avail = max 0 (width - digits - 3) in
+        let visible = Tui.truncate avail text in
+        gutter no d.line_number_background_removed ^ sign
+        ^ pad_to avail visible
+            (Tui_theme.style ~enabled:color ~fg:d.text_removed
+               ~bg:d.background_removed visible)
+    | Context (_, no, text) ->
+        let avail = max 0 (width - digits - 3) in
+        let visible = Tui.truncate avail text in
+        gutter no d.background_context
+        ^ Tui_theme.style ~enabled:color ~fg:d.text_context
+            ~bg:d.background_context " "
+        ^ pad_to avail visible
+            (Tui_theme.style ~enabled:color ~fg:d.text_context
+               ~bg:d.background_context visible)
+  in
+  match view with
+  | Unified | Auto -> List.map unified_row rows
+  | Split ->
+      (* Pair consecutive removed/added runs side by side. *)
+      let half = max 10 (width / 2) in
+      let cell sign text fg bg sign_fg no line_bg =
+        let avail = max 0 (half - digits - 3) in
+        let visible = Tui.truncate avail text in
+        pad_to half
+          (String.make (digits + 2) ' ' ^ sign ^ visible)
+          (gutter no line_bg
+           ^ Tui_theme.style ~enabled:color ~fg:sign_fg ~bg sign
+           ^ pad_to avail visible
+               (Tui_theme.style ~enabled:color ~fg ~bg visible))
+      in
+      let empty_cell =
+        pad_to half (String.make half ' ')
+          (Tui_theme.style ~enabled:color ~bg:d.background_context
+             (String.make half ' '))
+      in
+      let rec go acc = function
+        | [] -> List.rev acc
+        | Removed _ :: _ as rows ->
+            let rec take_removed acc = function
+              | Removed (no, text) :: rest ->
+                  take_removed ((no, text) :: acc) rest
+              | rest -> (List.rev acc, rest)
+            in
+            let removed, rest = take_removed [] rows in
+            let rec take_added acc = function
+              | Added (no, text) :: rest -> take_added ((no, text) :: acc) rest
+              | rest -> (List.rev acc, rest)
+            in
+            let added, rest = take_added [] rest in
+            let count = max (List.length removed) (List.length added) in
+            let paired =
+              List.init count (fun i ->
+                  let left =
+                    match List.nth_opt removed i with
+                    | Some (no, text) ->
+                        cell "-" text d.text_removed d.background_removed
+                          d.highlight_removed no
+                          d.line_number_background_removed
+                    | None -> empty_cell
+                  in
+                  let right =
+                    match List.nth_opt added i with
+                    | Some (no, text) ->
+                        cell "+" text d.text_added d.background_added
+                          d.highlight_added no d.line_number_background_added
+                    | None -> empty_cell
+                  in
+                  left ^ right)
+            in
+            go (List.rev_append paired acc) rest
+        | row :: rest -> go (unified_row row :: acc) rest
+      in
+      go [] rows
+
+(* --- message parts --- *)
+
+let indent3 lines = List.map (fun l -> "   " ^ l) lines
+
+let text_part_lines ?(color = true) ?(theme = Tui_theme.default)
+    ?(mode = Rendered) ~width text =
+  let text = trim text in
+  if text = "" then []
+  else
+    indent3
+      (markdown_lines ~color ~theme ~mode ~width:(max 1 (width - 3)) text)
+
+(* message-parts.tsx reasoningContent *)
+let reasoning_content text = trim (replace_all ~pattern:"[REDACTED]" ~with_:"" text)
+
+(* context/thinking.ts reasoningSummary *)
+let reasoning_summary text =
+  let content = trim text in
+  if starts_with "**" content then
+    match
+      let rec find i =
+        if i + 1 >= String.length content then None
+        else if content.[i] = '*' && content.[i + 1] = '*' then Some i
+        else if content.[i] = '\n' then None
+        else find (i + 1)
+      in
+      find 2
+    with
+    | Some j when j > 2 ->
+        let after = String.sub content (j + 2) (String.length content - j - 2) in
+        if after = "" || starts_with "\n\n" after || starts_with "\r\n\r\n" after
+        then
+          ( Some (trim (String.sub content 2 (j - 2))),
+            trim (String.sub after 0 (String.length after)) )
+        else (None, content)
+    | _ -> (None, content)
+  else (None, content)
+
+let reasoning_part_lines ?(color = true) ?(theme = Tui_theme.default)
+    ?(thinking = Show) ?(expanded = false) ?(markdown = Rendered)
+    ?(animations = true) ?(frame = 0) ?message_completed ?message_created
+    ~width (part : Message.assistant_content) =
+  match part with
+  | Message.Reasoning { text; time_created; time_completed; _ } ->
+      let content = reasoning_content text in
+      if content = "" then []
+      else
+        let done_ = time_completed <> None || message_completed <> None in
+        let duration =
+          let end_ =
+            match time_completed with
+            | Some _ as v -> v
+            | None -> message_completed
+          in
+          let start =
+            match time_created with
+            | Some _ as v -> v
+            | None -> message_created
+          in
+          match (end_, start) with
+          | Some e, Some s -> Some (max 0 (Int64.to_int (Int64.sub e s)))
+          | _ -> None
+        in
+        let title, _body = reasoning_summary content in
+        let minimal = thinking = Hide in
+        let open_ = (not minimal) || expanded in
+        let warning = theme.Tui_theme.text_feedback_warning.base in
+        (* open header fg is warning at 0.6 alpha *)
+        let header_fg =
+          if open_ then
+            Tui_theme.tint theme.Tui_theme.background_base warning 0.6
+          else warning
+        in
+        let header =
+          if not done_ then
+            spinner_line ~color ~theme ~animations ~frame ~fg:header_fg
+              (match (minimal && not expanded, title) with
+               | true, Some t -> "Thinking: " ^ t
+               | _ -> "Thinking")
+          else
+            let toggle = if minimal then if open_ then "- " else "+ " else "" in
+            let shown_title = if minimal && not expanded then title else None in
+            let suffix =
+              match (shown_title, duration) with
+              | None, None -> ""
+              | Some t, None -> ": " ^ t
+              | None, Some d -> ": " ^ duration_ms d
+              | Some t, Some d -> ": " ^ t ^ " · " ^ duration_ms d
+            in
+            styled ~color header_fg (toggle ^ "Thought" ^ suffix)
+        in
+        let border_fg =
+          Tui_theme.decrease theme theme.Tui_theme.background_base 1
+        in
+        let header_line =
+          if open_ then
+            "   " ^ styled ~color border_fg "┃" ^ " " ^ header
+          else "   " ^ header
+        in
+        if not open_ then [ header_line ]
+        else
+          let body_pad = if minimal then 3 else 1 in
+          let body_width = max 1 (width - 3 - 1 - body_pad) in
+          let body =
+            markdown_lines ~color ~theme ~mode:markdown
+              ~fg:theme.Tui_theme.text_muted ~width:body_width content
+            |> List.map (fun l ->
+                   "   " ^ styled ~color border_fg "┃"
+                   ^ String.make body_pad ' ' ^ l)
+          in
+          header_line :: "" :: body
+  | _ -> []
+
+(* --- tool parts --- *)
+
+let json_string fields key =
+  match List.assoc_opt key fields with
+  | Some (Message.String s) -> Some s
+  | _ -> None
+
+let json_number fields key =
+  match List.assoc_opt key fields with
+  | Some (Message.Int i) -> Some (float_of_int i)
+  | Some (Message.Float f) -> Some f
+  | _ -> None
+
+let tool_input = function
+  | Message.Streaming _ -> []
+  | Message.Running { input; _ } -> input
+  | Message.Completed { input; _ } -> input
+  | Message.Error { input; _ } -> input
+
+let tool_metadata = function
+  | Message.Streaming _ -> []
+  | Message.Running { metadata; _ } -> metadata
+  | Message.Completed { metadata; _ } -> Option.value metadata ~default:[]
+  | Message.Error { metadata; _ } -> Option.value metadata ~default:[]
+
+let tool_output = function
+  | Message.Streaming _ -> None
+  | Message.Running _ -> Some ""
+  | Message.Completed { content; _ } ->
+      Some
+        (content
+        |> List.map (function
+             | Message.ToolText { text } -> text
+             | Message.ToolFile { uri; name; _ } ->
+                 Option.value name ~default:uri)
+        |> String.concat "\n")
+  | Message.Error { content; _ } ->
+      Some
+        (Option.value content ~default:[]
+        |> List.map (function
+             | Message.ToolText { text } -> text
+             | Message.ToolFile { uri; name; _ } ->
+                 Option.value name ~default:uri)
+        |> String.concat "\n")
+
+(* util/tool-display.ts canonicalToolName + toolDisplay set *)
+let canonical_tool_name = function
+  | "bash" -> "shell"
+  | "task" -> "subagent"
+  | "apply_patch" -> "patch"
+  | name -> name
+
+let tool_display name =
+  match canonical_tool_name name with
+  | ("shell" | "glob" | "read" | "grep" | "webfetch" | "websearch" | "write"
+    | "edit" | "subagent" | "execute" | "patch" | "todowrite" | "question"
+    | "skill") as display ->
+      display
+  | _ -> "generic"
+
+let denied_error message =
+  contains message "QuestionRejectedError"
+  || contains message "rejected permission"
+  || contains message "specified a rule"
+  || contains message "user dismissed"
+
+let strikethrough ~color text =
+  if color then "\027[9m" ^ text ^ Tui_theme.reset else text
+
+(* InlineToolRow: paddingLeft 3, icon in a 2-cell column, pending
+   spinner until complete/failed, expanded error indented by the
+   icon width. *)
+let inline_tool_row ?(color = true) ?(theme = Tui_theme.default)
+    ?(animations = true) ?(frame = 0) ?(spinner = false) ?(failed = false)
+    ?(denied = false) ?error ?(error_expanded = false) ~icon ~pending
+    ~complete label =
+  let muted = theme.Tui_theme.text_muted in
+  let error_fg = theme.Tui_theme.text_feedback_error.base in
+  let fg = if failed then error_fg else muted in
+  let decorate text =
+    let text = styled ~color fg text in
+    if denied then strikethrough ~color text else text
+  in
+  let row =
+    if spinner then
+      "   "
+      ^ spinner_line ~color ~theme ~animations ~frame ~fg label
+    else if complete || failed then
+      "   " ^ decorate icon ^ " " ^ decorate label
+    else
+      "   "
+      ^ spinner_line ~color ~theme ~animations ~frame ~fg pending
+  in
+  match (failed, error_expanded, error) with
+  | true, true, Some message ->
+      row
+      :: (String.split_on_char '\n' message
+         |> List.map (fun l -> "     " ^ styled ~color error_fg l))
+  | _ -> [ row ]
+
+(* BlockTool: left border, raised background, padding 1 vertical /
+   2 horizontal, optional "# Title" or "label path" header. *)
+let block_tool_lines ?(color = true) ?(theme = Tui_theme.default) ~width
+    ?header ?(header_fg) body =
+  let bg = theme.Tui_theme.background_raised_base in
+  let inner = max 1 (width - 1 - 4) in
+  let line visible rendered =
+    styled ~color theme.Tui_theme.background_base "┃"
+    ^ Tui_theme.style ~enabled:color ~bg
+        ("  " ^ rendered
+        ^ String.make (max 0 (inner - Tui.text_width visible)) ' ' ^ "  ")
+  in
+  let blank = line "" "" in
+  let header_lines =
+    match header with
+    | None -> []
+    | Some text ->
+        let fg = Option.value header_fg ~default:theme.Tui_theme.text_muted in
+        [ line (Tui.truncate inner text)
+            (Tui_theme.style ~enabled:color ~fg ~bg (Tui.truncate inner text)) ]
+  in
+  let body_lines =
+    List.map
+      (fun (visible, rendered) -> line visible rendered)
+      body
+  in
+  blank :: header_lines @ body_lines @ [ blank ]
+
+let plain_body ~color ~theme ?fg lines =
+  let fg = Option.value fg ~default:theme.Tui_theme.text_base in
+  List.map (fun l -> (l, styled ~color fg l)) lines
+
+let collapse_output output max_lines =
+  let lines = String.split_on_char '\n' output in
+  if List.length lines <= max_lines then lines
+  else
+    let visible = List.filteri (fun i _ -> i < max_lines) lines in
+    List.mapi
+      (fun i l -> if i = max_lines - 1 then l ^ "…" else l)
+      visible
+
+let metadata_files metadata =
+  match List.assoc_opt "files" metadata with
+  | Some (Message.Array items) ->
+      items
+      |> List.filter_map (function
+           | Message.Object fields ->
+               let patch = json_string fields "patch" in
+               let path =
+                 match json_string fields "relativePath" with
+                 | Some _ as v -> v
+                 | None -> json_string fields "path"
+               in
+               (match (patch, path) with
+                | Some p, path -> Some (path, p)
+                | None, _ -> None)
+           | _ -> None)
+  | _ -> []
+
+let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
+    ?(animations = true) ?(frame = 0) ?(error_expanded = false) ~width
+    (part : Message.assistant_content) =
+  match part with
+  | Message.Tool { name; state; _ } ->
+      let input = tool_input state in
+      let metadata = tool_metadata state in
+      let status = Message.tool_state_status state in
+      let error_message =
+        match state with
+        | Message.Error { error; _ } -> Some error.message
+        | _ -> None
+      in
+      let denied =
+        match error_message with Some m -> denied_error m | None -> false
+      in
+      let failed = error_message <> None && not denied in
+      let output = Option.value (tool_output state) ~default:"" in
+      let row ~icon ~pending ~complete ?(spinner = false) label =
+        inline_tool_row ~color ~theme ~animations ~frame ~spinner ~failed
+          ~denied ?error:error_message ~error_expanded ~icon ~pending
+          ~complete label
+      in
+      let str key = json_string input key in
+      let opt = Option.value ~default:"" in
+      (match tool_display name with
+       | "shell" ->
+           let command = str "command" in
+           let workdir = str "workdir" in
+           let running = status = "running" in
+           let body =
+             match command with
+             | None ->
+                 [
+                   ( "Writing command…",
+                     if running || status = "streaming" then
+                       spinner_line ~color ~theme ~animations ~frame
+                         ~fg:theme.Tui_theme.text_base "Writing command…"
+                     else
+                       styled ~color theme.Tui_theme.text_muted
+                         "Writing command…" );
+                 ]
+             | Some command ->
+                 let prefix =
+                   match workdir with
+                   | Some dir when dir <> "" && dir <> "." ->
+                       "cd " ^ dir ^ " && "
+                   | _ -> ""
+                 in
+                 let shown =
+                   (if running then "" else "$ ") ^ prefix ^ command
+                 in
+                 let command_lines =
+                   wrap (max 1 (width - 7)) shown
+                   |> List.filteri (fun i _ -> i < 2)
+                   |> List.mapi (fun i l ->
+                          ( l,
+                            if running && i = 0 then
+                              spinner_line ~color ~theme ~animations ~frame
+                                ~fg:theme.Tui_theme.text_base l
+                            else styled ~color theme.Tui_theme.text_base l ))
+                 in
+                 let out = trim output in
+                 let output_lines =
+                   if out = "" then []
+                   else
+                     collapse_output out 10
+                     |> plain_body ~color ~theme
+                          ~fg:theme.Tui_theme.text_muted
+                 in
+                 command_lines @ output_lines
+           in
+           let body =
+             match (failed, error_message) with
+             | true, Some message ->
+                 body
+                 @ plain_body ~color ~theme
+                     ~fg:theme.Tui_theme.text_feedback_error.base
+                     (String.split_on_char '\n' message)
+             | _ -> body
+           in
+           block_tool_lines ~color ~theme ~width body
+       | "read" ->
+           let path = str "path" in
+           let range =
+             match (json_number input "offset", json_number input "limit") with
+             | None, None -> ""
+             | offset, limit ->
+                 let start =
+                   match offset with Some o when o <> 0. -> int_of_float o | _ -> 1
+                 in
+                 Printf.sprintf ":%d-%s" start
+                   (match limit with
+                    | Some l when l <> 0. ->
+                        string_of_int (start + int_of_float l - 1)
+                    | _ -> "")
+           in
+           row ~icon:"→" ~pending:"Reading file…" ~complete:(path <> None)
+             ~spinner:(status = "running")
+             ("Read " ^ opt path ^ range)
+       | "glob" ->
+           let pattern = str "pattern" in
+           let count = json_number metadata "count" in
+           row ~icon:"✱" ~pending:"Finding files…"
+             ~complete:(pattern <> None)
+             (Printf.sprintf "Glob \"%s\" %s%s" (opt pattern)
+                (match str "path" with
+                 | Some p -> "in " ^ p ^ " "
+                 | None -> "")
+                (match count with
+                 | Some c ->
+                     Printf.sprintf "(%d %s)" (int_of_float c)
+                       (if c = 1. then "match" else "matches")
+                 | None -> ""))
+       | "grep" ->
+           let pattern = str "pattern" in
+           let matches = json_number metadata "matches" in
+           row ~icon:"✱" ~pending:"Searching content…"
+             ~complete:(pattern <> None)
+             (Printf.sprintf "Grep \"%s\" %s%s" (opt pattern)
+                (match str "path" with
+                 | Some p -> "in " ^ p ^ " "
+                 | None -> "")
+                (match matches with
+                 | Some c ->
+                     Printf.sprintf "(%d %s)" (int_of_float c)
+                       (if c = 1. then "match" else "matches")
+                 | None -> ""))
+       | "webfetch" ->
+           row ~icon:"%" ~pending:"Fetching from the web…"
+             ~complete:(str "url" <> None)
+             ("WebFetch " ^ opt (str "url"))
+       | "websearch" ->
+           let provider = json_string metadata "provider" in
+           row ~icon:"◈" ~pending:"Searching web…"
+             ~complete:(str "query" <> None)
+             (Printf.sprintf "%s \"%s\""
+                (match provider with
+                 | Some p -> "Web Search via " ^ p
+                 | None -> "Web Search")
+                (opt (str "query")))
+       | "write" ->
+           if status = "completed" then
+             let code = opt (str "content") in
+             let code_lines =
+               String.split_on_char '\n' code
+               |> List.mapi (fun i l ->
+                      let no = Printf.sprintf "%3d " (i + 1) in
+                      ( no ^ l,
+                        styled ~color theme.Tui_theme.text_muted no
+                        ^ styled ~color theme.Tui_theme.text_base l ))
+             in
+             block_tool_lines ~color ~theme ~width
+               ~header:("# Wrote " ^ opt (str "path"))
+               code_lines
+           else
+             row ~icon:"←" ~pending:"Preparing write…"
+               ~complete:(str "path" <> None)
+               ("Write " ^ opt (str "path"))
+       | "edit" -> (
+           match metadata_files metadata with
+           | (path, patch) :: _ ->
+               let shown_path =
+                 match path with Some p -> p | None -> opt (str "path")
+               in
+               let diff =
+                 diff_lines ~color ~theme ~width:(max 1 (width - 7)) patch
+                 |> List.map (fun l -> ("", l))
+               in
+               (* visible width already accounted inside diff_lines *)
+               let diff =
+                 List.map
+                   (fun (_, l) ->
+                     ( String.make (min (width - 5) (width - 5)) ' ', l ))
+                   diff
+               in
+               block_tool_lines ~color ~theme ~width
+                 ~header:("← Edit " ^ shown_path)
+                 diff
+           | [] ->
+               let header =
+                 match str "path" with
+                 | Some p -> "← Edit " ^ p
+                 | None -> "# Preparing edit…"
+               in
+               block_tool_lines ~color ~theme ~width ~header [])
+       | "patch" -> (
+           match metadata_files metadata with
+           | [] ->
+               let header =
+                 if status = "error" then "# Patch failed" else "Patching"
+               in
+               block_tool_lines ~color ~theme ~width ~header
+                 ~header_fg:
+                   (if status = "error" then
+                      theme.Tui_theme.text_feedback_error.base
+                    else theme.Tui_theme.text_muted)
+                 []
+           | files ->
+               files
+               |> List.concat_map (fun (path, patch) ->
+                      let diff =
+                        diff_lines ~color ~theme
+                          ~width:(max 1 (width - 7)) patch
+                        |> List.map (fun l ->
+                               (String.make (max 0 (width - 5)) ' ', l))
+                      in
+                      block_tool_lines ~color ~theme ~width
+                        ~header:("← Patched " ^ opt path)
+                        diff))
+       | "subagent" ->
+           let description = str "description" in
+           let continuation = str "sessionID" <> None in
+           let running = status = "running" in
+           let icon =
+             if running then "│"
+             else if continuation then "↳"
+             else if status = "completed" then "✓"
+             else "│"
+           in
+           let agent =
+             match str "agent" with
+             | Some _ as v -> v
+             | None -> str "subagent_type"
+           in
+           row ~icon ~pending:"Delegating…" ~complete:(description <> None)
+             ~spinner:running
+             (Printf.sprintf "%s — %s"
+                (if continuation then "Continue subagent"
+                 else titlecase (Option.value agent ~default:"General")
+                      ^ " Subagent")
+                (Option.value description ~default:"Subagent"))
+       | "execute" ->
+           let icon =
+             if failed then "✗" else if status = "completed" then "✓" else "│"
+           in
+           row ~icon ~pending:"execute" ~complete:true
+             ~spinner:(status = "streaming" || status = "running")
+             "execute"
+       | "todowrite" -> (
+           let todos =
+             match List.assoc_opt "todos" input with
+             | Some (Message.Array items) ->
+                 items
+                 |> List.filter_map (function
+                      | Message.Object fields ->
+                          (match json_string fields "content" with
+                           | Some content ->
+                               Some
+                                 ( content,
+                                   Option.value
+                                     (json_string fields "status")
+                                     ~default:"pending" )
+                           | None -> None)
+                      | _ -> None)
+             | _ -> []
+           in
+           if status = "completed" && todos <> [] then
+             (* util/todo.ts todoMarker *)
+             let marker = function
+               | "completed" -> "[✓]"
+               | "in_progress" -> "[•]"
+               | "cancelled" -> "[-]"
+               | _ -> "[ ]"
+             in
+             block_tool_lines ~color ~theme ~width ~header:"# Todos"
+               (todos
+               |> List.map (fun (content, todo_status) ->
+                      let fg =
+                        match todo_status with
+                        | "in_progress" ->
+                            theme.Tui_theme.text_feedback_warning.base
+                        | "cancelled" -> theme.Tui_theme.text_faint
+                        | _ -> theme.Tui_theme.text_muted
+                      in
+                      let label = marker todo_status ^ " " ^ content in
+                      ( label,
+                        let rendered = styled ~color fg label in
+                        if todo_status = "cancelled" then
+                          strikethrough ~color rendered
+                        else rendered )))
+           else
+             row ~icon:"⚙" ~pending:"Updating todos…"
+               ~complete:(status = "completed" || status = "error")
+               (if status = "error" then "Todo update failed"
+                else "Cleared todos"))
+       | "question" ->
+           let count =
+             match List.assoc_opt "questions" input with
+             | Some (Message.Array items) -> List.length items
+             | _ -> 0
+           in
+           row ~icon:"→" ~pending:"Asking questions…"
+             ~complete:(count > 0)
+             (Printf.sprintf "Asked %d question%s" count
+                (if count <> 1 then "s" else ""))
+       | "skill" ->
+           let name =
+             match json_string metadata "name" with
+             | Some _ as v -> v
+             | None -> str "id"
+           in
+           row ~icon:"→" ~pending:"Loading skill…" ~complete:(name <> None)
+             (Printf.sprintf "Skill \"%s\"" (opt name))
+       | _ ->
+           (* GenericTool: summary tool [k=v, ...], pending is the
+              tool name, spinner while streaming/running. *)
+           let args =
+             input
+             |> List.filter_map (fun (key, value) ->
+                    match value with
+                    | Message.String s -> Some (key ^ "=" ^ s)
+                    | Message.Int i -> Some (key ^ "=" ^ string_of_int i)
+                    | Message.Float f ->
+                        Some
+                          (key ^ "="
+                          ^ (if f = Float.round f then
+                               string_of_int (int_of_float f)
+                             else string_of_float f))
+                    | Message.Bool b -> Some (key ^ "=" ^ string_of_bool b)
+                    | _ -> None)
+           in
+           let summary =
+             name
+             ^ (if args = [] then ""
+                else " [" ^ String.concat ", " args ^ "]")
+           in
+           let summary =
+             replace_all ~pattern:"\n" ~with_:" " summary
+           in
+           row
+             ~icon:(if status = "error" then "✗" else "✓")
+             ~pending:name ~complete:(status = "completed")
+             ~spinner:(status = "streaming" || status = "running")
+             summary)
+  | _ -> []
+
+(* --- whole messages --- *)
+
+let chip ~color ~theme ~label ~value =
+  let accent =
+    Tui_theme.hue_get theme.Tui_theme.hue.accent
+      (match theme.Tui_theme.mode with Tui_theme.Light -> 300 | Dark -> 200)
+  in
+  Tui_theme.style ~enabled:color ~fg:theme.Tui_theme.background_raised_base
+    ~bg:accent ~bold:true (" " ^ label ^ " ")
+  ^ Tui_theme.style ~enabled:color ~fg:theme.Tui_theme.text_muted
+      ~bg:
+        (Tui_theme.decrease theme theme.Tui_theme.background_raised_base 1)
+      (" " ^ value ^ " ")
+
+let user_lines ?(color = true) ?(theme = Tui_theme.default)
+    ?(agent_index = 0) ?(pending = false) ~width (message : Message.t) =
+  match message with
+  | Message.User { text; files; skills; _ } ->
+      let files = Option.value files ~default:[] in
+      let skills = Option.value skills ~default:[] in
+      if trim text = "" && files = [] && skills = [] then []
+      else
+        let bg = theme.Tui_theme.background_raised_base in
+        let border_fg =
+          if pending then theme.Tui_theme.border_base
+          else agent_color theme agent_index
+        in
+        let inner = max 1 (width - 1 - 4) in
+        let line visible rendered =
+          styled ~color border_fg "┃"
+          ^ Tui_theme.style ~enabled:color ~bg
+              ("  " ^ rendered
+              ^ String.make (max 0 (inner - Tui.text_width visible)) ' '
+              ^ "  ")
+        in
+        let text_lines =
+          if trim text = "" then []
+          else
+            wrap inner text
+            |> List.map (fun l ->
+                   line l
+                     (Tui_theme.style ~enabled:color
+                        ~fg:theme.Tui_theme.text_base ~bg l))
+        in
+        let skill_chips =
+          skills
+          |> List.filter_map (function
+               | Message.Object fields -> json_string fields "name"
+               | _ -> None)
+          |> List.map (fun name ->
+                 let visible = " skill  " ^ name ^ " " in
+                 line visible
+                   (chip ~color ~theme ~label:"skill" ~value:name))
+        in
+        let file_chips =
+          files
+          |> List.filter_map (function
+               | Message.Object fields ->
+                   let mime = Option.value (json_string fields "mime") ~default:"" in
+                   let label =
+                     if mime = "application/x-directory" then "dir" else "file"
+                   in
+                   let name =
+                     match json_string fields "name" with
+                     | Some _ as v -> v
+                     | None -> (
+                         match List.assoc_opt "source" fields with
+                         | Some (Message.Object source) ->
+                             json_string source "uri"
+                         | _ -> Some "attachment")
+                   in
+                   Option.map (fun name -> (label, name)) name
+               | _ -> None)
+          |> List.map (fun (label, name) ->
+                 let visible = " " ^ label ^ "  " ^ name ^ " " in
+                 line visible (chip ~color ~theme ~label ~value:name))
+        in
+        let blank = line "" "" in
+        blank :: text_lines @ skill_chips @ file_chips @ [ blank ]
+  | _ -> []
+
+let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
+    ?(agent_index = 0) ?model_name ?duration ~width (message : Message.t) =
+  match message with
+  | Message.Assistant { agent; model; error; _ } ->
+      let interrupted =
+        match error with
+        | Some e -> e.message = "Step interrupted"
+        | None -> false
+      in
+      let error_lines =
+        match error with
+        | Some e when not interrupted ->
+            [ "   "
+              ^ styled ~color theme.Tui_theme.text_feedback_error.base
+                  ("Error: " ^ e.message) ]
+        | _ -> []
+      in
+      let agent_fg =
+        if error <> None then theme.Tui_theme.text_muted
+        else agent_color theme agent_index
+      in
+      let model_label =
+        Option.value model_name
+          ~default:(model.providerID ^ "/" ^ model.id)
+      in
+      let muted = styled ~color theme.Tui_theme.text_muted in
+      let footer =
+        "   " ^ styled ~color agent_fg (titlecase agent)
+        ^ (if width >= 28 then muted (" · " ^ model_label) else "")
+        ^ (match duration with
+           | Some d when width < 28 || width >= 36 ->
+               muted (" · " ^ duration_ms d)
+           | _ -> "")
+        ^ (if interrupted then muted " · interrupted" else "")
+      in
+      error_lines @ [ footer ]
+  | _ -> []
+
+let message_lines ?(color = true) ?(theme = Tui_theme.default)
+    ?(thinking = Show) ?(expanded_reasoning = false) ?(markdown = Rendered)
+    ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
+    ?duration ~width (message : Message.t) =
+  match message with
+  | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
+  | Message.Assistant { content; base; time_completed; _ } ->
+      let parts =
+        content
+        |> List.concat_map (function
+             | Message.Text { text; _ } ->
+                 text_part_lines ~color ~theme ~mode:markdown ~width text
+             | Message.Reasoning _ as part ->
+                 reasoning_part_lines ~color ~theme ~thinking
+                   ~expanded:expanded_reasoning ~markdown ~animations ~frame
+                   ?message_completed:time_completed
+                   ~message_created:base.time_created ~width part
+             | Message.Tool _ as part ->
+                 tool_part_lines ~color ~theme ~animations ~frame ~width part)
+      in
+      parts
+      @ assistant_footer_lines ~color ~theme ~agent_index ?model_name
+          ?duration ~width message
+  | Message.AgentSelected { agent; previous; _ } ->
+      let text =
+        match previous with
+        | Some prev when prev <> agent ->
+            Printf.sprintf "Switched agent from %s to %s" (titlecase prev)
+              (titlecase agent)
+        | _ -> "Switched agent to " ^ titlecase agent
+      in
+      [ "   " ^ styled ~color theme.Tui_theme.text_muted text ]
+  | Message.ModelSelected { model; previous; _ } ->
+      (* util/model.ts switchLabel (no catalog name available here) *)
+      let text =
+        match previous with
+        | Some prev
+          when prev.Message.providerID = model.Message.providerID
+               && prev.Message.id = model.Message.id ->
+            "Switched variant to "
+            ^ Option.value model.Message.variant ~default:"default"
+        | _ ->
+            "Switched model to " ^ model.Message.providerID ^ "/"
+            ^ model.Message.id
+            ^ (match model.Message.variant with
+               | Some v -> "/" ^ v
+               | None -> "")
+      in
+      [ "   " ^ styled ~color theme.Tui_theme.text_muted text ]
+  | Message.System { description; _ } ->
+      let text = Option.value description ~default:"Instructions updated" in
+      inline_tool_row ~color ~theme ~icon:"◈" ~pending:"Notice"
+        ~complete:true text
+  | Message.Synthetic { description; _ } ->
+      let text = Option.value description ~default:"" in
+      if text = "" then []
+      else
+        inline_tool_row ~color ~theme ~icon:"◈" ~pending:"Notice"
+          ~complete:true text
+  | Message.Idle { error; _ } -> (
+      match error with
+      | Some e ->
+          [ "   "
+            ^ styled ~color theme.Tui_theme.text_feedback_error.base
+                ("Error: " ^ e.message) ]
+      | None -> [])
+
+let render_messages ?color ?theme ?thinking ?expanded_reasoning ?markdown
+    ?animations ?frame ?agent_index ?model_name ?duration ~width messages =
+  messages
+  |> List.concat_map (fun message ->
+         message_lines ?color ?theme ?thinking ?expanded_reasoning ?markdown
+           ?animations ?frame ?agent_index ?model_name ?duration ~width
+           message
+         @ [ "" ])
