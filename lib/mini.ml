@@ -1,0 +1,840 @@
+(* Mini (direct interactive mode) mirroring opencode's mini frontend.
+   See docs/MINI.md for original-source evidence. The original is a
+   split-footer UI: immutable append-only scrollback above, a repainting
+   footer (prompt + statusline) below. Rendering and key stepping are
+   pure so they can be tested without a terminal; [run] is the loop. *)
+
+type mode = Normal | Shell
+
+type phase = Idle | Running
+
+type entry_kind = User | Assistant | Reasoning | Tool | System | Error_entry
+
+type entry = { kind : entry_kind; text : string }
+
+(* packages/cli/src/mini.ts MiniCommandInput + handler defaults:
+   replay defaults true (config mini.replay, then true), replay-limit
+   defaults to config mini.replay_limit, else 200 at the transport. *)
+type options = {
+  continue_ : bool;
+  session_id : string option;
+  fork : bool;
+  replay : bool;
+  replay_limit : int option;
+  model : string option;
+  agent : string option;
+  prompt : string option;
+  directory : string;
+  version : string;
+  mono : bool;
+  footer_show : bool;
+  splash_show : bool;
+}
+
+let default_options =
+  {
+    continue_ = false;
+    session_id = None;
+    fork = false;
+    replay = true;
+    replay_limit = None;
+    model = None;
+    agent = None;
+    prompt = None;
+    directory = "";
+    version = "";
+    mono = false;
+    footer_show = true;
+    splash_show = true;
+  }
+
+let default_replay_limit = 200
+let history_limit = 200
+let textarea_max_rows = 6
+let footer_menu_rows = 8
+
+(* packages/cli/src/mini.ts validate() + parseModel() error messages. *)
+let validate_options options =
+  match options.replay_limit with
+  | Some limit when limit <= 0 ->
+      Error "--replay-limit must be a positive integer"
+  | _ ->
+      if options.fork && not options.continue_ && options.session_id = None
+      then Error "--fork requires --continue or --session"
+      else
+        match options.model with
+        | None -> Ok ()
+        | Some model -> (
+            match Model_ref.parse model with
+            | Ok _ -> Ok ()
+            | Error _ ->
+                Error "--model must use the format provider/model[#variant]")
+
+(* packages/cli/src/mini.ts mergeInput: piped stdin, then --prompt. *)
+let merge_input piped prompt =
+  match (prompt, piped) with
+  | None, piped -> (match piped with Some "" -> None | other -> other)
+  | Some prompt, None -> Some prompt
+  | Some prompt, Some "" -> Some prompt
+  | Some prompt, Some piped -> Some (piped ^ "\n" ^ prompt)
+
+type state = {
+  session : Session.t;
+  options : options;
+  input : string;
+  cursor : int; (* code-point offset into input *)
+  mode : mode;
+  phase : phase;
+  first : bool;
+  agent : string;
+  model : string;
+  provider : string;
+  variant : string option;
+  status : string;
+  notice : string;
+  interrupt_armed : bool;
+  exit_armed : bool;
+  entries : entry list; (* scrollback, chronological *)
+  history : string list; (* prompt history, chronological *)
+  history_index : int option;
+  history_draft : string;
+}
+
+let trim = String.trim
+let lower = String.lowercase_ascii
+
+(* prompt.shared.ts EXIT_COMMANDS / isExitCommand / isNewCommand /
+   isCompactCommand *)
+let is_exit_command input =
+  let text = lower (trim input) in
+  text = ":q" || List.mem text [ "/exit"; "/quit"; "/q" ]
+
+let is_new_command input = lower (trim input) = "/new"
+let is_compact_command input = lower (trim input) = "/compact"
+let is_settings_command input = lower (trim input) = "/settings"
+
+let take_last limit list =
+  let len = List.length list in
+  if len <= limit then list
+  else List.filteri (fun i _ -> i >= len - limit) list
+
+let entry_of_message message =
+  let kind =
+    match Message.type_name message with
+    | "user" -> User
+    | "assistant" -> Assistant
+    | "system" | "synthetic" -> System
+    | _ -> System
+  in
+  { kind; text = Message.text_of message }
+
+(* Replay restores session history into scrollback on resume/resize,
+   limited to the newest replay-limit messages (default 200). With
+   --no-replay the scrollback starts empty. *)
+let replay_entries options session =
+  if not options.replay then []
+  else
+    let limit =
+      Option.value options.replay_limit ~default:default_replay_limit
+    in
+    Session.history session |> take_last limit |> List.map entry_of_message
+
+let prompt_history_of_session session =
+  Session.history session
+  |> List.filter_map (fun message ->
+         if Message.type_name message = "user" then
+           let text = Message.text_of message in
+           if trim text = "" then None else Some text
+         else None)
+  |> List.fold_left
+       (fun acc text ->
+         match List.rev acc with
+         | last :: _ when last = text -> acc
+         | _ -> acc @ [ text ])
+       []
+  |> take_last history_limit
+
+let create ?(options = default_options) session =
+  let model, provider, variant =
+    match options.model with
+    | Some value -> (
+        match Model_ref.parse value with
+        | Ok ref -> (ref.Model_ref.model_id, ref.provider_id, ref.variant)
+        | Error _ -> ("", "", None))
+    | None -> ("", "", None)
+  in
+  {
+    session;
+    options;
+    input = "";
+    cursor = 0;
+    mode = Normal;
+    phase = Idle;
+    first = Session.count session = 0;
+    agent = Option.value options.agent ~default:Session.default_agent;
+    model;
+    provider;
+    variant;
+    status = "";
+    notice = "";
+    interrupt_armed = false;
+    exit_armed = false;
+    entries = replay_entries options session;
+    history = prompt_history_of_session session;
+    history_index = None;
+    history_draft = "";
+  }
+
+(* --- pure rendering --- *)
+
+let text_width = Tui.text_width
+let truncate = Tui.truncate
+let pad = Tui.pad
+
+let clean_text text =
+  let buf = Buffer.create (String.length text) in
+  let rec go i =
+    if i < String.length text then begin
+      if text.[i] = '\r' then begin
+        Buffer.add_char buf '\n';
+        go (if i + 1 < String.length text && text.[i + 1] = '\n' then i + 2 else i + 1)
+      end
+      else begin
+        Buffer.add_char buf text.[i];
+        go (i + 1)
+      end
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+(* splash.ts entrySplashLayout: "▪ oc mini v<version> · <directory>",
+   metadata stages dropped from the right when they do not fit. *)
+let entry_splash_lines ~width state =
+  if not state.options.splash_show then []
+  else
+    let label = if state.options.mono then "[O] oc mini" else "▪ oc mini" in
+    let separator = if state.options.mono then " - " else " · " in
+    let directory = state.options.directory in
+    let leaf =
+      match List.rev (String.split_on_char '/' directory) with
+      | last :: _ -> last
+      | [] -> directory
+    in
+    let candidates =
+      [
+        label
+        ^ (if state.options.version = "" then ""
+           else " v" ^ state.options.version)
+        ^ (if directory = "" then "" else separator ^ directory);
+        label
+        ^ (if state.options.version = "" then ""
+           else " v" ^ state.options.version)
+        ^ (if leaf = "" then "" else separator ^ leaf);
+        label
+        ^ (if state.options.version = "" then ""
+           else " v" ^ state.options.version);
+        label;
+      ]
+    in
+    let line =
+      match List.find_opt (fun s -> text_width s <= width) candidates with
+      | Some s -> s
+      | None -> truncate width label
+    in
+    [ pad width ""; pad width line ]
+
+(* splash.ts exitSplash: Session title + Continue command. *)
+let exit_splash_lines ~width state =
+  let title =
+    match state.session.Session.title with
+    | Some title when trim title <> "" -> trim title
+    | _ -> (
+        match
+          List.find_opt
+            (fun text -> trim text <> "")
+            state.history
+        with
+        | Some text -> trim text
+        | None -> "Untitled session")
+  in
+  let title = truncate 50 title in
+  let command = "opencode mini -s " ^ Session.id state.session in
+  let wide = text_width ("Continue " ^ command) + 6 <= width in
+  if wide then
+    [
+      pad width "";
+      pad width ("      Session  " ^ title);
+      pad width ("      Continue " ^ command);
+    ]
+  else [ pad width ""; pad width command ]
+
+(* entry.body.ts: user "› text" (mono "> text"), assistant markdown
+   as-is, reasoning "Thinking:" mark, system trimmed. *)
+let entry_lines ~width ~mono entry =
+  let raw = clean_text entry.text in
+  let body =
+    match entry.kind with
+    | User ->
+        if trim raw = "" then ""
+        else (if mono then "> " else "› ") ^ raw
+    | Reasoning ->
+        let clean =
+          let needle = "[REDACTED]" in
+          let rec strip s =
+            let h = String.length s and n = String.length needle in
+            let rec find i =
+              if i + n > h then None
+              else if String.sub s i n = needle then Some i
+              else find (i + 1)
+            in
+            match find 0 with
+            | None -> s
+            | Some i ->
+                strip (String.sub s 0 i ^ String.sub s (i + n) (h - i - n))
+          in
+          strip raw
+        in
+        if clean = "" then ""
+        else if String.length clean >= 9 && String.sub clean 0 9 = "Thinking:"
+        then clean
+        else clean
+    | System -> trim raw
+    | Assistant | Tool | Error_entry -> raw
+  in
+  if body = "" then []
+  else
+    String.split_on_char '\n' body
+    |> List.map (fun line -> pad width (truncate width line))
+
+let scrollback_lines ~width state =
+  entry_splash_lines ~width state
+  @ List.concat_map
+      (entry_lines ~width ~mono:state.options.mono)
+      state.entries
+
+(* footer.prompt.tsx placeholder *)
+let placeholder_text state =
+  match state.mode with
+  | Shell -> "Run a command… \"git status\""
+  | Normal ->
+      if not state.first then ""
+      else
+        "Ask anything, / for commands, @ for context"
+        ^ if state.options.mono then "..." else "…"
+
+(* footerPromptLayout: padding 1 when height >= max rows + 4,
+   textarea 1..6 rows. *)
+let prompt_padding ~height =
+  if height >= textarea_max_rows + footer_menu_rows + 4 then 1 else 0
+
+let prompt_lines ~width ~height state =
+  let padding = prompt_padding ~height in
+  let rail = if state.options.mono then "|" else "┃" in
+  let shown =
+    if state.input = "" then placeholder_text state else state.input
+  in
+  let lines = String.split_on_char '\n' shown in
+  let lines = take_last textarea_max_rows lines in
+  let body =
+    List.map
+      (fun line -> pad width (rail ^ " " ^ truncate (max 0 (width - 2)) line))
+      lines
+  in
+  let blank = pad width "" in
+  (if padding = 1 then [ blank ] else [])
+  @ body
+  @ if padding = 1 then [ blank ] else []
+
+(* footer.view.tsx statusText + footer.width.ts statusline policy:
+   status, esc escape, agent, model [variant], provider, ctrl+p menu,
+   lower-priority groups dropped when they do not fit. *)
+let status_text state =
+  if state.exit_armed then "Press ctrl+c again to exit"
+  else if state.phase = Running && state.interrupt_armed then
+    "Press esc again to interrupt"
+  else if trim state.notice <> "" then trim state.notice
+  else if not state.options.footer_show then
+    if state.mode = Shell then "Shell" else ""
+  else if state.phase = Running then "esc stop"
+  else if trim state.status <> "" then trim state.status
+  else if state.mode = Shell then "Shell"
+  else ""
+
+let statusline ~width state =
+  let separator = if state.options.mono then " - " else " · " in
+  let status = status_text state in
+  let takeover =
+    state.exit_armed
+    || (state.phase = Running && state.interrupt_armed)
+    || trim state.notice <> ""
+  in
+  let details = state.options.footer_show && not takeover in
+  let groups =
+    (if status = "" then [] else [ status ])
+    @ (if state.mode = Shell && not takeover then [ "esc normal" ] else [])
+    @ (if details && state.mode = Normal then [ state.agent ] else [])
+    @ (if details && state.mode = Normal && state.model <> "" then
+         [
+           state.model
+           ^ match state.variant with
+             | Some variant -> " [" ^ variant ^ "]"
+             | None -> "";
+         ]
+       else [])
+    @ (if details && state.mode = Normal && state.provider <> "" then
+         [ state.provider ]
+       else [])
+    @ if (not takeover) && state.mode = Normal then [ "ctrl+p menu" ] else []
+  in
+  let rec fit groups =
+    let text = String.concat separator groups in
+    if text_width text <= width || List.length groups <= 1 then text
+    else fit (List.rev (List.tl (List.rev groups)))
+  in
+  pad width (fit groups)
+
+let footer_lines ~width ~height state =
+  prompt_lines ~width ~height state @ [ statusline ~width state ]
+
+let render_lines ~width ~height state =
+  let width = max 1 width and height = max 1 height in
+  let footer = footer_lines ~width ~height state in
+  let body_height = max 0 (height - List.length footer) in
+  let body = take_last body_height (scrollback_lines ~width state) in
+  let blanks =
+    List.init (body_height - List.length body) (fun _ -> pad width "")
+  in
+  blanks @ body @ footer
+
+let render ~width ~height state =
+  String.concat "\r\n" (render_lines ~width ~height state)
+
+(* Resize replay: with replay on, scrollback is repainted from the
+   newest replay-limit entries; with --no-replay it is left as-is. *)
+let replay_on_resize state =
+  if not state.options.replay then state
+  else
+    let limit =
+      Option.value state.options.replay_limit ~default:default_replay_limit
+    in
+    { state with entries = take_last limit state.entries }
+
+(* --- key handling (pure step) --- *)
+
+type key =
+  | Char of string
+  | Enter
+  | Newline
+  | Backspace
+  | Delete
+  | Ctrl_c
+  | Ctrl_d
+  | Ctrl_l
+  | Ctrl_p
+  | Ctrl_t
+  | Escape
+  | Up
+  | Down
+  | Left
+  | Right
+  | Home
+  | End
+  | Shift_tab
+  | Other
+
+type action =
+  | Continue
+  | Exit
+  | Submit of string
+  | Shell_submit of string
+  | New_session
+  | Compact
+  | Settings
+  | Interrupt
+  | Clear_screen
+  | Command_palette
+  | Agent_cycle
+  | Variant_cycle
+  | Status of string
+
+let codepoints s =
+  let rec go i acc =
+    if i >= String.length s then List.rev acc
+    else
+      let c = Char.code s.[i] in
+      let step =
+        if c < 0x80 then 1 else if c < 0xE0 then 2 else if c < 0xF0 then 3 else 4
+      in
+      let step = min step (String.length s - i) in
+      go (i + step) (String.sub s i step :: acc)
+  in
+  go 0 []
+
+let insert_at_cursor state text =
+  let chars = codepoints state.input in
+  let before = List.filteri (fun i _ -> i < state.cursor) chars in
+  let after = List.filteri (fun i _ -> i >= state.cursor) chars in
+  {
+    state with
+    input = String.concat "" before ^ text ^ String.concat "" after;
+    cursor = state.cursor + List.length (codepoints text);
+    exit_armed = false;
+    interrupt_armed = false;
+  }
+
+let push_history state text =
+  if trim text = "" then state
+  else
+    match List.rev state.history with
+    | last :: _ when last = text ->
+        { state with history_index = None; history_draft = "" }
+    | _ ->
+        {
+          state with
+          history = take_last history_limit (state.history @ [ text ]);
+          history_index = None;
+          history_draft = "";
+        }
+
+let submit state =
+  let text = state.input in
+  if trim text = "" then
+    let message =
+      if state.phase = Running then "waiting for current response"
+      else "empty prompt ignored"
+    in
+    ({ state with notice = message }, Status message)
+  else if state.mode <> Shell && is_exit_command text then (state, Exit)
+  else if state.mode <> Shell && is_settings_command text then
+    ({ state with input = ""; cursor = 0 }, Settings)
+  else if state.mode <> Shell && is_new_command text then begin
+    Session.clear state.session;
+    ( {
+        state with
+        input = "";
+        cursor = 0;
+        first = true;
+        entries = [];
+        history = [];
+        history_index = None;
+        history_draft = "";
+        notice = "";
+      },
+      New_session )
+  end
+  else if state.mode <> Shell && is_compact_command text then
+    ( push_history { state with input = ""; cursor = 0 } text,
+      Compact )
+  else begin
+    Session.add_user state.session text;
+    let state =
+      push_history
+        {
+          state with
+          input = "";
+          cursor = 0;
+          first = false;
+          notice = "";
+          entries = state.entries @ [ { kind = User; text } ];
+        }
+        text
+    in
+    if state.mode = Shell then
+      ({ state with mode = Normal }, Shell_submit text)
+    else (state, Submit text)
+  end
+
+let request_exit state =
+  (* prompt.clear: ctrl+c clears a live draft first; otherwise the
+     two-press exit pattern (5s window in the terminal loop). *)
+  if state.input <> "" then
+    ({ state with input = ""; cursor = 0; exit_armed = false }, Continue)
+  else if state.exit_armed then (state, Exit)
+  else ({ state with exit_armed = true; interrupt_armed = false }, Continue)
+
+let step state key =
+  match key with
+  | Ctrl_c -> request_exit state
+  | Ctrl_d ->
+      if state.input <> "" && state.cursor < List.length (codepoints state.input)
+      then
+        let chars = codepoints state.input in
+        let kept = List.filteri (fun i _ -> i <> state.cursor) chars in
+        ({ state with input = String.concat "" kept }, Continue)
+      else request_exit state
+  | Ctrl_l -> (state, Clear_screen)
+  | Ctrl_p -> (state, Command_palette)
+  | Ctrl_t -> (state, Variant_cycle)
+  | Shift_tab -> (state, Agent_cycle)
+  | Escape ->
+      if state.mode = Shell then
+        ({ state with mode = Normal; exit_armed = false }, Continue)
+      else if state.phase = Running then
+        if state.interrupt_armed then
+          ( { state with interrupt_armed = false; notice = "interrupting" },
+            Interrupt )
+        else ({ state with interrupt_armed = true }, Continue)
+      else
+        (* idle escape clears armed interrupt/exit hints *)
+        ({ state with interrupt_armed = false; exit_armed = false }, Continue)
+  | Enter -> submit state
+  | Newline -> (insert_at_cursor state "\n", Continue)
+  | Backspace ->
+      if state.mode = Shell && state.cursor = 0 then
+        ({ state with mode = Normal }, Continue)
+      else if state.cursor = 0 then (state, Continue)
+      else
+        let chars = codepoints state.input in
+        let kept =
+          List.filteri (fun i _ -> i <> state.cursor - 1) chars
+        in
+        ( { state with input = String.concat "" kept; cursor = state.cursor - 1 },
+          Continue )
+  | Delete ->
+      let chars = codepoints state.input in
+      if state.cursor >= List.length chars then (state, Continue)
+      else
+        let kept = List.filteri (fun i _ -> i <> state.cursor) chars in
+        ({ state with input = String.concat "" kept }, Continue)
+  | Left -> ({ state with cursor = max 0 (state.cursor - 1) }, Continue)
+  | Right ->
+      ( {
+          state with
+          cursor =
+            min (List.length (codepoints state.input)) (state.cursor + 1);
+        },
+        Continue )
+  | Home -> ({ state with cursor = 0 }, Continue)
+  | End ->
+      ({ state with cursor = List.length (codepoints state.input) }, Continue)
+  | Up ->
+      (* prompt.history.previous: only from cursor offset 0 *)
+      if state.cursor <> 0 || state.history = [] then
+        ({ state with cursor = 0 }, Continue)
+      else
+        let index =
+          match state.history_index with
+          | None -> List.length state.history - 1
+          | Some i -> max 0 (i - 1)
+        in
+        let draft =
+          match state.history_index with
+          | None -> state.input
+          | Some _ -> state.history_draft
+        in
+        ( {
+            state with
+            input = List.nth state.history index;
+            cursor = 0;
+            history_index = Some index;
+            history_draft = draft;
+          },
+          Continue )
+  | Down ->
+      let len = List.length (codepoints state.input) in
+      if state.cursor <> len then ({ state with cursor = len }, Continue)
+      else
+        (match state.history_index with
+         | None -> (state, Continue)
+         | Some i when i + 1 >= List.length state.history ->
+             ( {
+                 state with
+                 input = state.history_draft;
+                 cursor = List.length (codepoints state.history_draft);
+                 history_index = None;
+               },
+               Continue )
+         | Some i ->
+             let text = List.nth state.history (i + 1) in
+             ( {
+                 state with
+                 input = text;
+                 cursor = List.length (codepoints text);
+                 history_index = Some (i + 1);
+               },
+               Continue ))
+  | Char "!" when state.mode = Normal && state.cursor = 0 ->
+      ({ state with mode = Shell }, Continue)
+  | Char text -> (insert_at_cursor state text, Continue)
+  | Other -> (state, Continue)
+
+(* --- terminal loop --- *)
+
+let terminal_size = Tui.terminal_size
+
+let read_key fd =
+  let buf = Bytes.create 1 in
+  match Unix.read fd buf 0 1 with
+  | 0 -> Ctrl_d
+  | _ -> (
+      match Bytes.get buf 0 with
+      | '\003' -> Ctrl_c
+      | '\004' -> Ctrl_d
+      | '\012' -> Newline (* ctrl+j: input.newline *)
+      | '\020' -> Ctrl_p
+      | '\024' -> Ctrl_t
+      | '\r' | '\n' -> Enter
+      | '\127' | '\008' -> Backspace
+      | '\027' -> (
+          let seq = Bytes.create 2 in
+          Unix.set_nonblock fd;
+          let got =
+            try Unix.read fd seq 0 2 with Unix.Unix_error _ -> 0
+          in
+          Unix.clear_nonblock fd;
+          if got < 2 || Bytes.get seq 0 <> '[' then Escape
+          else
+            match Bytes.get seq 1 with
+            | 'A' -> Up
+            | 'B' -> Down
+            | 'C' -> Right
+            | 'D' -> Left
+            | 'H' -> Home
+            | 'F' -> End
+            | 'Z' -> Shift_tab
+            | '3' ->
+                let tail = Bytes.create 1 in
+                ignore (Unix.read fd tail 0 1);
+                Delete
+            | _ -> Escape)
+      | c when Char.code c < 0x80 -> Char (String.make 1 c)
+      | c ->
+          let need =
+            if Char.code c < 0xE0 then 1 else if Char.code c < 0xF0 then 2 else 3
+          in
+          let rest = Bytes.create need in
+          let got = Unix.read fd rest 0 need in
+          Char (String.make 1 c ^ Bytes.sub_string rest 0 got))
+
+let fail message =
+  Printf.eprintf "\027[91m\027[1mError: \027[0m%s\n" message;
+  1
+
+let read_all_stdin () =
+  let buf = Buffer.create 256 in
+  (try
+     while true do
+       Buffer.add_channel buf stdin 256
+     done
+   with End_of_file -> ());
+  Buffer.contents buf
+
+(* Split-footer loop skeleton: scrollback is printed once and only
+   appended to; the footer region is repainted in place. No alternate
+   screen, so terminal scrollback keeps the transcript. *)
+let run ?(options = default_options) session =
+  match validate_options options with
+  | Error message -> fail message
+  | Ok () ->
+      if not (Unix.isatty Unix.stdout) then
+        fail "opencode mini requires a TTY stdout"
+      else
+        let piped =
+          if Unix.isatty Unix.stdin then None else Some (read_all_stdin ())
+        in
+        let initial = merge_input piped options.prompt in
+        let input_fd, close_input =
+          if Unix.isatty Unix.stdin then (Unix.stdin, fun () -> ())
+          else
+            try
+              let fd = Unix.openfile "/dev/tty" [ Unix.O_RDONLY ] 0 in
+              (fd, fun () -> Unix.close fd)
+            with Unix.Unix_error _ -> (Unix.stdin, fun () -> ())
+        in
+        if (not (Unix.isatty Unix.stdin)) && input_fd = Unix.stdin then
+          fail "opencode mini requires a controlling terminal for input"
+        else begin
+          let options =
+            if options.directory = "" then
+              { options with directory = Sys.getcwd () }
+            else options
+          in
+          let state = ref (create ~options session) in
+          (match initial with
+           | Some text when trim text <> "" ->
+               state := { !state with input = text; cursor = 0 };
+               let next, _ = submit !state in
+               state := next
+           | _ -> ());
+          let original = Unix.tcgetattr input_fd in
+          let raw =
+            {
+              original with
+              Unix.c_icanon = false;
+              c_echo = false;
+              c_isig = false;
+              c_ixon = false;
+              c_icrnl = false;
+              c_vmin = 1;
+              c_vtime = 0;
+            }
+          in
+          let footer_height = ref 0 in
+          let paint_footer () =
+            let width, height = terminal_size () in
+            if !footer_height > 0 then
+              Printf.printf "\027[%dA" !footer_height;
+            let lines = footer_lines ~width ~height !state in
+            List.iter
+              (fun line -> print_string ("\r\027[2K" ^ line ^ "\r\n"))
+              lines;
+            footer_height := List.length lines;
+            flush stdout
+          in
+          let append_scrollback lines =
+            if !footer_height > 0 then
+              Printf.printf "\027[%dA" !footer_height;
+            List.iter
+              (fun line -> print_string ("\r\027[2K" ^ line ^ "\r\n"))
+              lines;
+            footer_height := 0;
+            paint_footer ()
+          in
+          Unix.tcsetattr input_fd Unix.TCSANOW raw;
+          let restore () =
+            Unix.tcsetattr input_fd Unix.TCSANOW original;
+            close_input ()
+          in
+          (try
+             let width, _ = terminal_size () in
+             List.iter print_endline (scrollback_lines ~width !state);
+             paint_footer ();
+             let rec loop () =
+               let next, action = step !state (read_key input_fd) in
+               let submitted =
+                 match action with
+                 | Submit text | Shell_submit text -> Some text
+                 | _ -> None
+               in
+               state := next;
+               match action with
+               | Exit -> ()
+               | Clear_screen ->
+                   print_string "\027[H\027[2J";
+                   footer_height := 0;
+                   let width, _ = terminal_size () in
+                   List.iter print_endline (scrollback_lines ~width !state);
+                   paint_footer ();
+                   loop ()
+               | _ ->
+                   (match submitted with
+                    | Some text ->
+                        let width, _ = terminal_size () in
+                        append_scrollback
+                          (entry_lines ~width ~mono:options.mono
+                             { kind = User; text })
+                    | None -> paint_footer ());
+                   loop ()
+             in
+             loop ()
+           with e ->
+             restore ();
+             raise e);
+          restore ();
+          if (not !state.first) && options.splash_show then begin
+            let width, _ = terminal_size () in
+            List.iter print_endline (exit_splash_lines ~width !state)
+          end;
+          0
+        end
