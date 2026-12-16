@@ -104,6 +104,7 @@ let is_encoded_row line =
 type t = {
   path : string;
   sqlite3 : string;
+  schema : bool;
   mutable pid : int option;
   mutable stdin_fd : Unix.file_descr option;
   mutable stdout_fd : Unix.file_descr option;
@@ -393,7 +394,20 @@ let restrict_to_owner path =
 
 let connect store =
   spawn store;
-  match run_script store bootstrap_sql with
+  let script =
+    if store.schema then bootstrap_sql
+    else
+      (* Pragmas only: migrations own the schema on an existing
+         database, and pre-creating subset tables would collide
+         with their CREATE TABLE statements. *)
+      ".bail on\n.mode list\n.headers off\n"
+      ^ "PRAGMA journal_mode = WAL;\n"
+      ^ "PRAGMA synchronous = NORMAL;\n"
+      ^ "PRAGMA busy_timeout = 5000;\n"
+      ^ "PRAGMA cache_size = -64000;\n"
+      ^ "PRAGMA foreign_keys = ON;\n"
+  in
+  match run_script store script with
   | Ok _ ->
       restrict_to_owner store.path;
       Ok ()
@@ -401,13 +415,14 @@ let connect store =
       mark_dead store;
       Error error
 
-let open_store ?(sqlite3 = "sqlite3") path =
+let open_store ?(sqlite3 = "sqlite3") ?(schema = true) path =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   restrict_to_owner path;
   let store =
     {
       path;
       sqlite3;
+      schema;
       pid = None;
       stdin_fd = None;
       stdout_fd = None;

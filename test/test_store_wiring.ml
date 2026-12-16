@@ -114,18 +114,19 @@ let () =
     Credential.get (Store_wiring.credentials store) "cred_persist" <> None);
   Store_wiring.close store;
 
-  (* A journal missing known migrations is refused, not marked. *)
+  (* A journal missing known migrations upgrades in place: the
+     pending migration body runs and the journal is completed. *)
   let raw = match Sqlite_store.open_store path with Ok db -> db | Error e -> failwith (Sqlite_store.error_to_string e) in
   ignore
     (Sqlite_store.exec raw
        "DELETE FROM migration WHERE id = \
         '20261211112203_session_asset';");
   Sqlite_store.close raw;
-  (match Store_wiring.open_store path with
-   | Error (Store_wiring.Migration_pending [ "20261211112203_session_asset" ]) ->
-       ()
-   | Error error -> failwith (Store_wiring.error_to_string error)
-   | Ok _ -> assert false);
+  let store = get_ok (Store_wiring.open_store path) in
+  let status = Store_wiring.migration_status store in
+  assert (status.Store_wiring.pending = []);
+  assert (List.length status.Store_wiring.completed = 78);
+  Store_wiring.close store;
   (* Restore the journal and add an unknown future id: reported, not
      fatal, mirroring applyOnly. *)
   let raw = match Sqlite_store.open_store path with Ok db -> db | Error e -> failwith (Sqlite_store.error_to_string e) in

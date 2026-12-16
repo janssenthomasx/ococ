@@ -16,13 +16,14 @@
      time_completed INTEGER NOT NULL) against the known migration
      ids from database/migration.gen.ts. A fresh database (or one
      created by this replica's subset schema) is bootstrapped the
-     original way: the journal is created and every known migration
-     is marked completed. A database whose journal already exists
-     but is missing known migrations is refused with
-     [Migration_pending] instead of being silently marked current:
-     the migration bodies themselves are not ported yet, so failing
-     closed keeps an older original database intact for the original
-     binary. Completed ids unknown to this build are reported in
+     original way: the journal is created, every known migration
+     is marked completed, and legacy auth.json credentials are
+     imported. Any other existing database is upgraded in place by
+     [Migrations.apply] (migration.ts applyOnly: Drizzle journal
+     seeding, then each pending migration body in its own
+     transaction) before the subset schema is opened, so an older
+     original database upgrades instead of being refused.
+     Completed ids unknown to this build are reported in
      [migration_status.unknown] and otherwise ignored, as applyOnly
      ignores them;
    - loads sessions (with history) and credentials into the
@@ -51,88 +52,8 @@ let ( let* ) = Result.bind
 let lift result = Result.map_error (fun e -> Store e) result
 
 (* Migration ids from packages/core/src/database/migration.gen.ts, in
-   apply order. *)
-let known_migrations =
-  [
-    "20260127222353_familiar_lady_ursula";
-    "20260211171708_add_project_commands";
-    "20260213144116_wakeful_the_professor";
-    "20260225215848_workspace";
-    "20260227213759_add_session_workspace_id";
-    "20260228203230_blue_harpoon";
-    "20260303231226_add_workspace_fields";
-    "20260309230000_move_org_to_state";
-    "20260312043431_session_message_cursor";
-    "20260323234822_events";
-    "20260410174513_workspace-name";
-    "20260413175956_chief_energizer";
-    "20260423070820_add_icon_url_override";
-    "20260427172553_slow_nightmare";
-    "20260428004200_add_session_path";
-    "20260501142318_next_venus";
-    "20260504145000_add_sync_owner";
-    "20260507164347_add_workspace_time";
-    "20260510033149_session_usage";
-    "20260511000411_data_migration_state";
-    "20260511173437_session-metadata";
-    "20260601010001_normalize_storage_paths";
-    "20260601202201_amazing_prowler";
-    "20260602002951_lowly_union_jack";
-    "20260602182828_add_project_directories";
-    "20260603001617_session_message_projection_indexes";
-    "20260603040000_session_message_projection_order";
-    "20260603141458_session_input_inbox";
-    "20260603160727_jittery_ezekiel_stane";
-    "20260604172448_event_sourced_session_input";
-    "20260605003541_add_session_context_snapshot";
-    "20260605042240_add_context_epoch_agent";
-    "20260611035744_credential";
-    "20260611192811_lush_chimera";
-    "20260612174303_project_dir_strategy";
-    "20260622142730_simplify_session_context_epoch";
-    "20260622170816_reset_v2_session_state";
-    "20260622202450_simplify_session_input";
-    "20260804233008_loose_psylocke";
-    "20260805200742_import_legacy_credentials";
-    "20260808023530_workspace_domain";
-    "20260811161259_execution_claim_attempts";
-    "20260812181746_session_inbox";
-    "20260812213948_worktree";
-    "20260819222447_session_viewed_state";
-    "20260823191254_nullable_workspace_binding";
-    "20260910120000_clear_v1_session_permission";
-    "20260923013825_project_time_active";
-    "20261007190000_azure_cli_external_credential";
-    "20261010180456_project_time_archived";
-    "20261024002554_session_allowance";
-    "20261024175301_drop_session_allowance";
-    "20261025123711_blob";
-    "20261025154125_drop_session_pending";
-    "20261026223005_schedule";
-    "20261029002625_session_part";
-    "20261029073502_session_time_busy";
-    "20261029165540_schedule_checks";
-    "20261030054400_job";
-    "20261116043204_automation";
-    "20261116181958_automation_event_position";
-    "20261116213417_automation_active_index";
-    "20261119211416_machine";
-    "20261120004954_machine-key";
-    "20261123115523_space";
-    "20261125001949_artifact";
-    "20261125002931_artifact-provider";
-    "20261130201611_blob_catalog";
-    "20261201211559_inbox_wake_on_restart";
-    "20261202041631_blob_hash";
-    "20261202051500_blob_hash_cleanup";
-    "20261203211648_session_parent_time_updated";
-    "20261206024613_codemode_repl";
-    "20261206082423_codemode_repl_metadata";
-    "20261209143635_add_env_secret";
-    "20261209191917_session_media_blobs";
-    "20261210063519_automation_timeout";
-    "20261211112203_session_asset";
-  ]
+   apply order (lib/migrations.ml). *)
+let known_migrations = Migrations.ids
 
 type migration_status = {
   known : int;
@@ -225,62 +146,75 @@ let probe ~sqlite3 path =
         Ok (tables, Some completed)
       else Ok (tables, None)
 
-let check_migrations db ~pre_tables ~pre_completed =
+let subset_only tables =
+  List.for_all (fun table -> List.mem table subset_tables) tables
+
+let status_of completed bootstrapped =
+  {
+    known = List.length known_migrations;
+    completed;
+    pending =
+      List.filter
+        (fun id -> not (List.mem id completed))
+        known_migrations;
+    unknown =
+      List.filter (fun id -> not (List.mem id known_migrations)) completed;
+    bootstrapped;
+  }
+
+(* Fresh database (or this replica's subset schema without a
+   journal): bootstrap as migration.ts apply does for an empty
+   database -- journal created, every known migration marked
+   completed, legacy auth.json credentials imported. The original
+   creates the full current schema here; this replica creates its
+   subset plus [kv], which the credential import writes. *)
+let bootstrap db ~data_dir =
   let* _ =
     lift
       (Sqlite_store.exec db
-         "CREATE TABLE IF NOT EXISTS \"migration\" (id TEXT PRIMARY KEY, \
-          time_completed INTEGER NOT NULL);")
+         "CREATE TABLE IF NOT EXISTS \"migration\" (id TEXT PRIMARY           KEY, time_completed INTEGER NOT NULL);")
   in
+  let now = Message.now_ms () in
+  let script =
+    "BEGIN IMMEDIATE;\n"
+    ^ String.concat "\n"
+        (List.map
+           (fun id ->
+             "INSERT OR IGNORE INTO \"migration\" (id, \
+              time_completed) VALUES ("
+             ^ Sqlite_store.sql_text id ^ ", " ^ Int64.to_string now
+             ^ ");")
+           known_migrations)
+    ^ "\nCOMMIT;"
+  in
+  let* _ = lift (Sqlite_store.exec db script) in
+  let* _ =
+    lift
+      (Sqlite_store.exec db
+         "CREATE TABLE IF NOT EXISTS `kv` (`key` text PRIMARY KEY, \
+          `value` text NOT NULL, `time_created` integer NOT NULL, \
+          `time_updated` integer NOT NULL);")
+  in
+  let* () =
+    lift
+      (Migrations.import_legacy_credentials
+         { Migrations.db; data_dir }
+         (Filename.concat data_dir "auth.json"))
+  in
+  Ok (status_of known_migrations true)
+
+(* Existing database: run pending migration bodies in place
+   (migration.ts applyOnly), on a connection without the subset
+   schema pre-created. *)
+let upgrade db ~data_dir =
+  let* _applied = lift (Migrations.apply ~data_dir db) in
   let* rows =
     lift (Sqlite_store.query db [ "id" ] "FROM migration ORDER BY id ASC")
   in
   let completed =
     List.filter_map (function [ Some id ] -> Some id | _ -> None) rows
   in
-  let pending =
-    List.filter (fun id -> not (List.mem id completed)) known_migrations
-  in
-  let unknown =
-    List.filter (fun id -> not (List.mem id known_migrations)) completed
-  in
-  let status bootstrapped completed pending =
-    {
-      known = List.length known_migrations;
-      completed;
-      pending;
-      unknown;
-      bootstrapped;
-    }
-  in
-  match pre_completed with
-  | Some _ when pending <> [] -> Error (Migration_pending pending)
-  | Some _ -> Ok (status false completed [])
-  | None ->
-      let ours =
-        List.for_all
-          (fun table -> List.mem table subset_tables)
-          pre_tables
-      in
-      if not ours && pending <> [] then Error (Migration_pending pending)
-      else
-        (* Bootstrap, as migration.ts does for a fresh database: mark
-           every known migration completed in the journal. *)
-        let now = Message.now_ms () in
-        let script =
-          "BEGIN IMMEDIATE;\n"
-          ^ String.concat "\n"
-              (List.map
-                 (fun id ->
-                   "INSERT OR IGNORE INTO \"migration\" (id, \
-                    time_completed) VALUES ("
-                   ^ Sqlite_store.sql_text id ^ ", "
-                   ^ Int64.to_string now ^ ");")
-                 known_migrations)
-          ^ "\nCOMMIT;"
-        in
-        let* _ = lift (Sqlite_store.exec db script) in
-        Ok (status true known_migrations [])
+  Ok (status_of completed false)
 
 (* --- cache loading -------------------------------------------------------- *)
 
@@ -341,7 +275,11 @@ let sync store =
 
 (* --- open / close --------------------------------------------------------- *)
 
-let open_store ?(sqlite3 = "sqlite3") ?location path =
+let open_store ?(sqlite3 = "sqlite3") ?location ?data_dir path =
+  let data_dir =
+    Option.value data_dir
+      ~default:(Global_paths.current ()).Global_paths.data
+  in
   let* pre_tables, pre_completed = probe ~sqlite3 path in
   if
     pre_tables <> []
@@ -349,37 +287,52 @@ let open_store ?(sqlite3 = "sqlite3") ?location path =
     && not (List.mem "session_v2" pre_tables)
   then Error Database_not_empty
   else
-    let* db = lift (Sqlite_store.open_store ~sqlite3 path) in
-    match check_migrations db ~pre_tables ~pre_completed with
+    let fresh = pre_completed = None && subset_only pre_tables in
+    let* db, status =
+      if fresh then
+        let* db = lift (Sqlite_store.open_store ~sqlite3 path) in
+        match bootstrap db ~data_dir with
+        | Ok status -> Ok (db, status)
+        | Error error ->
+            Sqlite_store.close db;
+            Error error
+      else
+        (* Upgrade first, without subset tables pre-created, then
+           reopen with the subset schema. *)
+        let* raw =
+          lift (Sqlite_store.open_store ~sqlite3 ~schema:false path)
+        in
+        let upgraded = upgrade raw ~data_dir in
+        Sqlite_store.close raw;
+        let* status = upgraded in
+        let* db = lift (Sqlite_store.open_store ~sqlite3 path) in
+        Ok (db, status)
+    in
+    let location =
+      Option.value location ~default:(default_location (Sys.getcwd ()))
+    in
+    let store =
+      {
+        db;
+        path;
+        location;
+        sessions = Session_store.create_store ();
+        credentials = Credential.create_store ();
+        status;
+        closed = false;
+      }
+    in
+    match sync store with
+    | Ok () -> Ok store
     | Error error ->
         Sqlite_store.close db;
         Error error
-    | Ok status -> (
-        let location =
-          Option.value location
-            ~default:(default_location (Sys.getcwd ()))
-        in
-        let store =
-          {
-            db;
-            path;
-            location;
-            sessions = Session_store.create_store ();
-            credentials = Credential.create_store ();
-            status;
-            closed = false;
-          }
-        in
-        match sync store with
-        | Ok () -> Ok store
-        | Error error ->
-            Sqlite_store.close db;
-            Error error)
 
 (* Global_paths.db already applies OPENCODE_DB / XDG rules, including
    the [:memory:] value passing through unchanged. *)
-let open_default ?sqlite3 ?location () =
-  open_store ?sqlite3 ?location (Global_paths.current ()).Global_paths.db
+let open_default ?sqlite3 ?location ?data_dir () =
+  open_store ?sqlite3 ?location ?data_dir
+    (Global_paths.current ()).Global_paths.db
 
 let close store =
   if not store.closed then begin
