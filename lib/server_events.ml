@@ -1,0 +1,759 @@
+(* Server event producers, 1:1 semantic replica of opencode.
+   Publishes session/permission/message events onto the Server_sse
+   bus with the data shapes of packages/schema/src/session-event.ts,
+   session-status-event.ts and permission.ts (every session event
+   carries sessionID first; optional fields are omitted, never null).
+
+   Producers:
+   - direct publishers for each event family (session lifecycle,
+     inbox, execution, step/text/reasoning/tool streaming, retry,
+     compaction, usage, status/idle, permission asked/replied);
+   - [publish_runner_event] / [publish_multistep_event] adapters so
+     Session_runner / Runner_multistep on_event callbacks feed the
+     bus (prompt admission -> session.inbox.enqueued, promotion ->
+     session.inbox.delivered, title -> session.renamed, idle ->
+     execution succeeded/failed/interrupted + session.status idle +
+     deprecated session.idle, permission ask -> permission.asked);
+   - [handler] wraps Server_handlers.handler and publishes the
+     lifecycle event for each successful mutating operation
+     (create/remove/update/switchAgent/switchModel/prompt), the way
+     the original handlers emit through the bus while answering;
+   - [serve]/[serve_fd] mount that wrapped handler plus the
+     event.subscribe stream (Server_sse subscription machinery:
+     server.connected first frame, types filter, heartbeat), so a
+     mutation over HTTP is observed on the stream. *)
+
+type t = {
+  bus : Server_sse.bus;
+  directory : string;
+  project_id : string;
+  version : string;
+}
+
+let create ?(directory = Sys.getcwd ()) ?(project_id = "")
+    ?(version = "unknown") bus =
+  { bus; directory; project_id; version }
+
+let of_context (ctx : Server_handlers.context) bus =
+  create ~directory:ctx.directory ~project_id:ctx.project_id
+    ~version:ctx.version bus
+
+let bus producer = producer.bus
+
+let publish producer ~type_ ~data =
+  Server_sse.publish producer.bus (Server_sse.make_event ~type_ ~data ())
+
+let opt name value fields =
+  match value with Some value -> fields @ [ (name, value) ] | None -> fields
+
+let opt_string name value =
+  opt name (Option.map (fun v -> Json.String v) value)
+
+let model_json (ref : Message.model_ref) =
+  Json.Object
+    ([ ("id", Json.String ref.id); ("providerID", Json.String ref.providerID) ]
+    |> opt_string "variant" ref.variant)
+
+let base session_id = [ ("sessionID", Json.String session_id) ]
+
+(* --- session lifecycle --- *)
+
+let session_created producer ?slug ?metadata ?permissions (session : Session.t) =
+  let fields =
+    base session.Session.id
+    @ [
+        ("projectID", Json.String producer.project_id);
+        ( "location",
+          Json.Object [ ("directory", Json.String producer.directory) ] );
+      ]
+    |> opt_string "parentID" session.parentID
+    |> opt_string "slug" slug
+    |> opt_string "title" session.title
+    |> opt_string "agent" session.agent
+    |> opt "model" (Option.map model_json session.model)
+    |> opt "metadata" metadata
+    |> opt "permissions" permissions
+  in
+  publish producer ~type_:"session.created"
+    ~data:(Json.Object (fields @ [ ("version", Json.String producer.version) ]))
+
+let session_agent_selected producer ~session_id ~agent ?previous () =
+  publish producer ~type_:"session.agent.selected"
+    ~data:
+      (Json.Object
+         (base session_id @ [ ("agent", Json.String agent) ]
+         |> opt_string "previous" previous))
+
+let session_model_selected producer ~session_id ~model ?previous () =
+  publish producer ~type_:"session.model.selected"
+    ~data:
+      (Json.Object
+         (base session_id @ [ ("model", model_json model) ]
+         |> opt "previous" (Option.map model_json previous)))
+
+let session_renamed producer ~session_id ~title =
+  publish producer ~type_:"session.renamed"
+    ~data:
+      (Json.Object (base session_id @ [ ("title", Json.String title) ]))
+
+let session_deleted producer ~session_id =
+  publish producer ~type_:"session.deleted" ~data:(Json.Object (base session_id))
+
+let session_archived producer ~session_id =
+  publish producer ~type_:"session.archived"
+    ~data:(Json.Object (base session_id))
+
+let session_unarchived producer ~session_id =
+  publish producer ~type_:"session.unarchived"
+    ~data:(Json.Object (base session_id))
+
+let session_metadata_updated producer ~session_id ~metadata =
+  publish producer ~type_:"session.metadata.updated"
+    ~data:(Json.Object (base session_id @ [ ("metadata", metadata) ]))
+
+let session_permissions producer ~session_id ~permissions =
+  publish producer ~type_:"session.permissions"
+    ~data:(Json.Object (base session_id @ [ ("permissions", permissions) ]))
+
+(* --- inbox --- *)
+
+let inbox_enqueued producer ~session_id ~inbox_id ~item =
+  publish producer ~type_:"session.inbox.enqueued"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [ ("inboxID", Json.String inbox_id); ("item", item) ]))
+
+let inbox_delivered producer ~session_id ~inbox_id =
+  publish producer ~type_:"session.inbox.delivered"
+    ~data:
+      (Json.Object (base session_id @ [ ("inboxID", Json.String inbox_id) ]))
+
+let inbox_cancelled producer ~session_id ~inbox_id =
+  publish producer ~type_:"session.inbox.cancelled"
+    ~data:
+      (Json.Object (base session_id @ [ ("inboxID", Json.String inbox_id) ]))
+
+let inbox_delivery_changed producer ~session_id ~inbox_id ~delivery =
+  publish producer ~type_:"session.inbox.delivery.changed"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("inboxID", Json.String inbox_id);
+             ("delivery", Json.String delivery);
+           ]))
+
+(* --- execution / status --- *)
+
+let execution_started producer ~session_id =
+  publish producer ~type_:"session.execution.started"
+    ~data:(Json.Object (base session_id))
+
+let execution_succeeded producer ~session_id =
+  publish producer ~type_:"session.execution.succeeded"
+    ~data:(Json.Object (base session_id))
+
+let execution_failed producer ~session_id ~error =
+  publish producer ~type_:"session.execution.failed"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [ ("error", Session_cmd.json_of_message_json (Message_json.error_to_json error)) ]))
+
+let execution_interrupted producer ~session_id ?(reason = "user") () =
+  publish producer ~type_:"session.execution.interrupted"
+    ~data:
+      (Json.Object (base session_id @ [ ("reason", Json.String reason) ]))
+
+let session_status producer ~session_id ~status =
+  publish producer ~type_:"session.status"
+    ~data:(Json.Object (base session_id @ [ ("status", status) ]))
+
+let status_idle producer ~session_id =
+  session_status producer ~session_id
+    ~status:(Json.Object [ ("type", Json.String "idle") ]);
+  (* session.idle is the deprecated twin of the idle status. *)
+  publish producer ~type_:"session.idle" ~data:(Json.Object (base session_id))
+
+let status_busy producer ~session_id =
+  session_status producer ~session_id
+    ~status:(Json.Object [ ("type", Json.String "busy") ])
+
+(* --- message / streaming --- *)
+
+let message_content_updated producer ~session_id ~message_id ~content =
+  publish producer ~type_:"session.message.content.updated"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("messageID", Json.String message_id);
+             ("content", Json.Array content);
+           ]))
+
+let step_started producer ~session_id ~assistant_message_id ~agent ~model
+    ?credential_id ?snapshot ~started () =
+  publish producer ~type_:"session.step.started"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("agent", Json.String agent);
+             ("model", model_json model);
+           ]
+         |> opt_string "credentialID" credential_id
+         |> opt_string "snapshot" snapshot
+         |> fun fields ->
+         fields
+         @ [ ("started", Json.Number (Int64.to_string started)) ]))
+
+let step_first_token producer ~session_id ~assistant_message_id =
+  publish producer ~type_:"session.step.first-token"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [ ("assistantMessageID", Json.String assistant_message_id) ]))
+
+let step_streamed producer ~session_id ~assistant_message_id =
+  publish producer ~type_:"session.step.streamed"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [ ("assistantMessageID", Json.String assistant_message_id) ]))
+
+let step_ended producer ~session_id ~assistant_message_id ~finish ?raw_finish
+    ?native ~cost ~tokens ?snapshot ?files () =
+  publish producer ~type_:"session.step.ended"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("finish", Json.String finish);
+           ]
+         |> opt_string "rawFinish" raw_finish
+         |> opt "native" native
+         |> fun fields ->
+         fields
+         @ [ ("cost", Json.Number (string_of_float cost)); ("tokens", tokens) ]
+         |> opt_string "snapshot" snapshot
+         |> opt "files"
+              (Option.map
+                 (fun files ->
+                   Json.Array (List.map (fun f -> Json.String f) files))
+                 files)))
+
+let step_failed producer ~session_id ~assistant_message_id ~error ?finish
+    ?raw_finish ?native ?cost ?tokens ?snapshot ?files () =
+  publish producer ~type_:"session.step.failed"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("error", Session_cmd.json_of_message_json (Message_json.error_to_json error));
+           ]
+         |> opt_string "finish" finish
+         |> opt_string "rawFinish" raw_finish
+         |> opt "native" native
+         |> opt "cost"
+              (Option.map (fun c -> Json.Number (string_of_float c)) cost)
+         |> opt "tokens" tokens
+         |> opt_string "snapshot" snapshot
+         |> opt "files"
+              (Option.map
+                 (fun files ->
+                   Json.Array (List.map (fun f -> Json.String f) files))
+                 files)))
+
+let text_started producer ~session_id ~assistant_message_id ~ordinal =
+  publish producer ~type_:"session.text.started"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("ordinal", Json.Number (string_of_int ordinal));
+           ]))
+
+let text_delta producer ~session_id ~assistant_message_id ~ordinal ~delta =
+  publish producer ~type_:"session.text.delta"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("ordinal", Json.Number (string_of_int ordinal));
+             ("delta", Json.String delta);
+           ]))
+
+let text_ended producer ~session_id ~assistant_message_id ~ordinal ~text
+    ?native () =
+  publish producer ~type_:"session.text.ended"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("ordinal", Json.Number (string_of_int ordinal));
+             ("text", Json.String text);
+           ]
+         |> opt "native" native))
+
+let reasoning_started producer ~session_id ~assistant_message_id ~ordinal
+    ?native () =
+  publish producer ~type_:"session.reasoning.started"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("ordinal", Json.Number (string_of_int ordinal));
+           ]
+         |> opt "native" native))
+
+let reasoning_delta producer ~session_id ~assistant_message_id ~ordinal ~delta
+    =
+  publish producer ~type_:"session.reasoning.delta"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("ordinal", Json.Number (string_of_int ordinal));
+             ("delta", Json.String delta);
+           ]))
+
+let reasoning_ended producer ~session_id ~assistant_message_id ~ordinal ~text
+    ?native () =
+  publish producer ~type_:"session.reasoning.ended"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("ordinal", Json.Number (string_of_int ordinal));
+             ("text", Json.String text);
+           ]
+         |> opt "native" native))
+
+let tool_base session_id assistant_message_id id =
+  base session_id
+  @ [
+      ("assistantMessageID", Json.String assistant_message_id);
+      ("id", Json.String id);
+    ]
+
+let tool_input_started producer ~session_id ~assistant_message_id ~id ~name =
+  publish producer ~type_:"session.tool.input.started"
+    ~data:
+      (Json.Object
+         (tool_base session_id assistant_message_id id
+         @ [ ("name", Json.String name) ]))
+
+let tool_input_delta producer ~session_id ~assistant_message_id ~id ~delta =
+  publish producer ~type_:"session.tool.input.delta"
+    ~data:
+      (Json.Object
+         (tool_base session_id assistant_message_id id
+         @ [ ("delta", Json.String delta) ]))
+
+let tool_input_ended producer ~session_id ~assistant_message_id ~id ~text =
+  publish producer ~type_:"session.tool.input.ended"
+    ~data:
+      (Json.Object
+         (tool_base session_id assistant_message_id id
+         @ [ ("text", Json.String text) ]))
+
+let tool_called producer ~session_id ~assistant_message_id ~id ~input
+    ~executed ?native () =
+  publish producer ~type_:"session.tool.called"
+    ~data:
+      (Json.Object
+         (tool_base session_id assistant_message_id id
+         @ [ ("input", input); ("executed", Json.Bool executed) ]
+         |> opt "native" native))
+
+let tool_progress producer ~session_id ~assistant_message_id ~id ~metadata =
+  publish producer ~type_:"session.tool.progress"
+    ~data:
+      (Json.Object
+         (tool_base session_id assistant_message_id id
+         @ [ ("metadata", metadata) ]))
+
+let tool_success producer ~session_id ~assistant_message_id ~id ~content
+    ?metadata ~executed ?native () =
+  publish producer ~type_:"session.tool.success"
+    ~data:
+      (Json.Object
+         (tool_base session_id assistant_message_id id
+         @ [ ("content", Json.Array content) ]
+         |> opt "metadata" metadata
+         |> fun fields ->
+         fields @ [ ("executed", Json.Bool executed) ]
+         |> opt "native" native))
+
+let tool_failed producer ~session_id ~assistant_message_id ~id ~error ?content
+    ?metadata ~executed ?native () =
+  publish producer ~type_:"session.tool.failed"
+    ~data:
+      (Json.Object
+         (tool_base session_id assistant_message_id id
+         @ [ ("error", Session_cmd.json_of_message_json (Message_json.error_to_json error)) ]
+         |> opt "content"
+              (Option.map (fun c -> Json.Array c) content)
+         |> opt "metadata" metadata
+         |> fun fields ->
+         fields @ [ ("executed", Json.Bool executed) ]
+         |> opt "native" native))
+
+let retry_scheduled producer ~session_id ~assistant_message_id ~attempt ~at
+    ~error =
+  publish producer ~type_:"session.retry.scheduled"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [
+             ("assistantMessageID", Json.String assistant_message_id);
+             ("attempt", Json.Number (string_of_int attempt));
+             ("at", Json.Number (Int64.to_string at));
+             ("error", Session_cmd.json_of_message_json (Message_json.error_to_json error));
+           ]))
+
+let compaction_started producer ~session_id ~reason ?input_id () =
+  publish producer ~type_:"session.compaction.started"
+    ~data:
+      (Json.Object
+         (base session_id @ [ ("reason", Json.String reason) ]
+         |> opt_string "inputID" input_id))
+
+let compaction_ended producer ~session_id ~summary =
+  publish producer ~type_:"session.compaction.ended"
+    ~data:
+      (Json.Object (base session_id @ [ ("summary", Json.String summary) ]))
+
+let usage_updated producer ~session_id ~cost ~tokens =
+  publish producer ~type_:"session.usage.updated"
+    ~data:
+      (Json.Object
+         (base session_id
+         @ [ ("cost", Json.Number (string_of_float cost)); ("tokens", tokens) ]))
+
+(* --- permission --- *)
+
+let permission_request_json (request : Permission.request) =
+  Json.Object
+    ([
+       ("id", Json.String request.id);
+       ("sessionID", Json.String request.session_id);
+       ("action", Json.String request.action);
+       ( "resources",
+         Json.Array (List.map (fun r -> Json.String r) request.resources) );
+     ]
+    |> opt "save"
+         (Option.map
+            (fun save -> Json.Array (List.map (fun s -> Json.String s) save))
+            request.save)
+    |> opt "source"
+         (Option.map
+            (fun (source : Permission.source) ->
+              Json.Object
+                [
+                  ("type", Json.String "tool");
+                  ("messageID", Json.String source.message_id);
+                  ("id", Json.String source.id);
+                ])
+            request.source)
+    |> opt_string "message" request.message)
+
+let permission_asked producer request =
+  publish producer ~type_:"permission.asked"
+    ~data:(permission_request_json request)
+
+let permission_replied producer ~session_id ~request_id ~reply =
+  publish producer ~type_:"permission.replied"
+    ~data:
+      (Json.Object
+         [
+           ("sessionID", Json.String session_id);
+           ("requestID", Json.String request_id);
+           ("reply", Json.String (Permission.reply_to_string reply));
+         ])
+
+(* --- runner / multistep adapters --- *)
+
+let inbox_item_json (item : Session_runner.inbox_item) =
+  Json.Object
+    [
+      ("id", Json.String item.id);
+      ("sessionID", Json.String item.session_id);
+      ( "time",
+        Json.Object
+          [ ("created", Json.Number (Int64.to_string item.time_created)) ] );
+      ("type", Json.String "user");
+      ("payload", Json.Object [ ("text", Json.String item.text) ]);
+      ( "delivery",
+        Json.String (Session_runner.delivery_to_string item.delivery) );
+    ]
+
+let publish_runner_event producer (event : Session_runner.event) =
+  match event with
+  | Session_runner.Prompt_admitted item ->
+      inbox_enqueued producer ~session_id:item.session_id ~inbox_id:item.id
+        ~item:(inbox_item_json item)
+  | Session_runner.Prompt_promoted item ->
+      inbox_delivered producer ~session_id:item.session_id ~inbox_id:item.id;
+      execution_started producer ~session_id:item.session_id;
+      status_busy producer ~session_id:item.session_id
+  | Session_runner.Step_started _ -> ()
+  | Session_runner.Retry_scheduled { session_id; attempt; delay_ms; error } ->
+      retry_scheduled producer ~session_id ~assistant_message_id:"" ~attempt
+        ~at:(Int64.add (Message.now_ms ()) (Int64.of_int delay_ms))
+        ~error
+  | Session_runner.Assistant_message { session_id; message } ->
+      let content =
+        match
+          Json.find "content"
+            (Session_cmd.json_of_message_json (Message_json.to_json message))
+        with
+        | Some (Json.Array items) -> items
+        | _ -> []
+      in
+      message_content_updated producer ~session_id
+        ~message_id:(Message.id message) ~content
+  | Session_runner.Title_generated { session_id; title } ->
+      session_renamed producer ~session_id ~title
+  | Session_runner.Idle { session_id; outcome; error } -> (
+      (match (outcome, error) with
+       | "succeeded", _ -> execution_succeeded producer ~session_id
+       | "failed", Some error -> execution_failed producer ~session_id ~error
+       | "interrupted", _ -> execution_interrupted producer ~session_id ()
+       | _ -> ());
+      status_idle producer ~session_id)
+
+let publish_multistep_event producer (event : Runner_multistep.event) =
+  match event with
+  | Runner_multistep.Runner runner_event ->
+      publish_runner_event producer runner_event
+  | Runner_multistep.Permission_asked request ->
+      permission_asked producer request
+  | Runner_multistep.Compaction_started { session_id; reason } ->
+      compaction_started producer ~session_id ~reason ()
+  | Runner_multistep.Compaction_completed { session_id; summary } ->
+      compaction_ended producer ~session_id ~summary
+  | Runner_multistep.Compaction_skipped _ -> ()
+
+(* --- handler wrapper --- *)
+
+let response_data response =
+  match Json.parse response.Http_server.body with
+  | Ok json -> Json.find "data" json
+  | Error _ -> None
+
+let handler ctx producer (request : Http_server.request)
+    (route : Protocol.route) params =
+  let session_id = List.assoc_opt "sessionID" params in
+  let before =
+    match session_id with
+    | Some id -> Session_store.get ctx.Server_handlers.store id
+    | None -> None
+  in
+  let previous_agent = Option.bind before (fun s -> s.Session.agent) in
+  let previous_model = Option.bind before (fun s -> s.Session.model) in
+  let previous_title = Option.bind before (fun s -> s.Session.title) in
+  let response = Server_handlers.handler ctx request route params in
+  (match response with
+   | Some response when response.Http_server.status < 300 -> (
+       match (route.operation, session_id) with
+       | "session.create", _ -> (
+           match response_data response with
+           | Some data -> (
+               match Json.find "id" data with
+               | Some (Json.String id) -> (
+                   match Session_store.get ctx.store id with
+                   | Some session -> session_created producer session
+                   | None -> ())
+               | _ -> ())
+           | None -> ())
+       | "session.remove", Some id -> session_deleted producer ~session_id:id
+       | "session.update", Some id -> (
+           match Session_store.get ctx.store id with
+           | Some session -> (
+               match session.title with
+               | Some title when Some title <> previous_title ->
+                   session_renamed producer ~session_id:id ~title
+               | _ -> ())
+           | None -> ())
+       | "session.switchAgent", Some id -> (
+           match Session_store.get ctx.store id with
+           | Some { Session.agent = Some agent; _ } ->
+               session_agent_selected producer ~session_id:id ~agent
+                 ?previous:previous_agent ()
+           | _ -> ())
+       | "session.switchModel", Some id -> (
+           match Session_store.get ctx.store id with
+           | Some { Session.model = Some model; _ } ->
+               session_model_selected producer ~session_id:id ~model
+                 ?previous:previous_model ()
+           | _ -> ())
+       | "session.prompt", Some id -> (
+           match response_data response with
+           | Some item -> (
+               match Json.find "id" item with
+               | Some (Json.String inbox_id) ->
+                   inbox_enqueued producer ~session_id:id ~inbox_id ~item
+               | _ -> ())
+           | None -> ())
+       | _ -> ())
+   | _ -> ());
+  response
+
+(* --- serve --- *)
+
+type connection = {
+  fd : Unix.file_descr;
+  sub : Server_sse.subscription;
+  mutable out : string;
+  mutable out_offset : int;
+  mutable next_heartbeat : float;
+  mutable done_ : bool;
+}
+
+let queue_out conn text =
+  if conn.out_offset > 0 then begin
+    conn.out <-
+      String.sub conn.out conn.out_offset
+        (String.length conn.out - conn.out_offset)
+      ^ text;
+    conn.out_offset <- 0
+  end
+  else conn.out <- conn.out ^ text
+
+let flush conn =
+  let remaining = String.length conn.out - conn.out_offset in
+  if remaining > 0 then
+    match
+      Unix.write conn.fd (Bytes.of_string conn.out) conn.out_offset remaining
+    with
+    | n -> conn.out_offset <- conn.out_offset + n
+    | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> ()
+    | exception Unix.Unix_error (Unix.EWOULDBLOCK, _, _) -> ()
+    | exception _ -> conn.done_ <- true
+
+let pump conn =
+  let rec go () =
+    match Server_sse.poll conn.sub with
+    | Some (Ok text) ->
+        queue_out conn text;
+        go ()
+    | Some (Error _) -> conn.done_ <- true
+    | None -> ()
+  in
+  go ()
+
+let client_gone conn =
+  let chunk = Bytes.create 1 in
+  match Unix.recv conn.fd chunk 0 1 [ Unix.MSG_PEEK ] with
+  | 0 -> true
+  | _ -> false
+  | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> false
+  | exception Unix.Unix_error (Unix.EWOULDBLOCK, _, _) -> false
+  | exception _ -> true
+
+(* Accept loop mounting the event-producing handlers plus the
+   event.subscribe stream on one bus: ordinary requests are answered
+   inline through [handler] (publishing their lifecycle events),
+   subscriptions stay registered and are pumped between accepts, so
+   a long-lived stream never blocks the handlers and a mutation is
+   observed on already-open streams. Same single-threaded select
+   discipline as Server_sse.serve_fd. *)
+let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
+    ?should_stop ~ctx producer fd =
+  let stopped () = match should_stop with Some f -> f () | None -> false in
+  let connections = ref [] in
+  let drop conn =
+    Server_sse.close producer.bus conn.sub;
+    (try Unix.close conn.fd with _ -> ());
+    connections := List.filter (fun other -> other != conn) !connections
+  in
+  while not (stopped ()) do
+    let fds = fd :: List.map (fun conn -> conn.fd) !connections in
+    let readable, _, _ = Unix.select fds [] [] 0.02 in
+    if List.mem fd readable then begin
+      let client, _ = Unix.accept fd in
+      try
+        let raw = Http_server.read_request client in
+        match Http_server.parse_request raw with
+        | Ok request -> (
+            let is_event =
+              match
+                Protocol.match_route ~method_:request.method_
+                  ~path:request.path
+              with
+              | Some (route, _) -> route.operation = "event.subscribe"
+              | None -> false
+            in
+            if is_event && Http_server.authorized ?password request then
+              match Server_sse.types_of_request request with
+              | Some types when Server_sse.invalid_types types <> [] ->
+                  Http_server.write_all client
+                    (Http_server.render_response
+                       (Http_server.error_response "InvalidRequestError"
+                          ("Unknown event type: "
+                          ^ String.concat ", "
+                              (Server_sse.invalid_types types))));
+                  Unix.close client
+              | types ->
+                  let sub = Server_sse.subscribe producer.bus ?types () in
+                  Unix.set_nonblock client;
+                  let conn =
+                    {
+                      fd = client;
+                      sub;
+                      out = "";
+                      out_offset = 0;
+                      next_heartbeat = Unix.gettimeofday () +. heartbeat;
+                      done_ = false;
+                    }
+                  in
+                  queue_out conn Server_sse.response_head;
+                  queue_out conn (Server_sse.connected_frame sub);
+                  connections := conn :: !connections
+            else begin
+              let response =
+                Http_server.handle ?password ~handler:(handler ctx producer)
+                  request
+              in
+              Http_server.write_all client
+                (Http_server.render_response response);
+              Unix.close client
+            end)
+        | Error message ->
+            Http_server.write_all client
+              (Http_server.render_response
+                 (Http_server.error_response "InvalidRequestError" message));
+            Unix.close client
+      with _ -> (try Unix.close client with _ -> ())
+    end;
+    let now = Unix.gettimeofday () in
+    List.iter
+      (fun conn ->
+        if now >= conn.next_heartbeat && not conn.done_ then begin
+          queue_out conn Server_sse.heartbeat_frame;
+          conn.next_heartbeat <- now +. heartbeat
+        end;
+        pump conn;
+        flush conn;
+        if
+          (conn.done_ && conn.out_offset >= String.length conn.out)
+          || (List.mem conn.fd readable && client_gone conn)
+        then drop conn)
+      !connections
+  done;
+  List.iter drop !connections
+
+let serve ?password ?heartbeat ?should_stop ~ctx producer ?host ~port () =
+  let fd = Http_server.listen ?host ~port () in
+  serve_fd ?password ?heartbeat ?should_stop ~ctx producer fd
