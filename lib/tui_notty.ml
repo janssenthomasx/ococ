@@ -154,6 +154,8 @@ let dialog_key_of_event (event : Notty.Unescape.event) : Tui_dialog.key =
     | `Key (`Escape, _) -> Tui_dialog.Escape
     | `Key (`Arrow `Up, _) -> Tui_dialog.Up
     | `Key (`Arrow `Down, _) -> Tui_dialog.Down
+    | `Key (`Arrow `Left, _) -> Tui_dialog.Left
+    | `Key (`Arrow `Right, _) -> Tui_dialog.Right
     | `Key (`Page `Up, _) -> Tui_dialog.Page_up
     | `Key (`Page `Down, _) -> Tui_dialog.Page_down
     | `Key (`Home, _) -> Tui_dialog.Home

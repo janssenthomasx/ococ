@@ -342,6 +342,8 @@ type key =
   | Escape
   | Up
   | Down
+  | Left
+  | Right
   | Ctrl_p
   | Ctrl_n
   | Page_up
@@ -401,7 +403,7 @@ let step (state : state) key =
       ({ state with filter = drop_last_char state.filter; selected = 0 }, Continue)
   | Char text ->
       ({ state with filter = state.filter ^ text; selected = 0 }, Continue)
-  | Other -> (state, Continue)
+  | Left | Right | Other -> (state, Continue)
 
 (* Outside a dialog: ctrl+p opens the palette; leader ctrl+x then a
    key runs the bound command (config/keybind.ts). *)

@@ -247,6 +247,11 @@ type hooks = {
   on_theme_selected : string -> unit;
   on_shell : string -> (unit, string) result;
   on_connect_selected : string -> unit;
+  on_setting_changed : string -> Tui_dialogs.setting_value -> unit;
+  on_mcp_toggle : string -> unit;
+  on_mcp_sign_in : string -> unit;
+  on_debug_copy : string -> bool;
+  on_rename_submit : string -> string -> (unit, string) result;
 }
 
 let default_hooks =
@@ -258,6 +263,11 @@ let default_hooks =
     on_theme_selected = (fun _ -> ());
     on_shell = (fun _ -> Ok ());
     on_connect_selected = (fun _ -> ());
+    on_setting_changed = (fun _ _ -> ());
+    on_mcp_toggle = (fun _ -> ());
+    on_mcp_sign_in = (fun _ -> ());
+    on_debug_copy = (fun text -> Tui_effects.copy_to_clipboard text);
+    on_rename_submit = (fun _ _ -> Ok ());
   }
 
 (* Drop-in for Tui_live.run: same transport, same non-tty line
@@ -358,7 +368,31 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              loop ()
          | Composer_select _ | Composer_interrupt _ -> loop ()
          | Variant_selected _ | Mcp_selected _ | Skill_selected _
-         | Setting_changed _ | Setting_open_picker _ -> loop ()
+         | Setting_open_picker _ -> loop ()
+         | Setting_changed (id, value) ->
+             hooks.on_setting_changed id value;
+             loop ()
+         | Mcp_toggle name ->
+             hooks.on_mcp_toggle name;
+             state := Tui_app.mcp_settled !state name;
+             loop ()
+         | Mcp_sign_in integration ->
+             hooks.on_mcp_sign_in integration;
+             loop ()
+         | Debug_copy text ->
+             if not (hooks.on_debug_copy text) then
+               state :=
+                 Tui_app.set_toast !state
+                   (Some "Failed to copy debug info");
+             loop ()
+         | Rename_submit (session_id, title) ->
+             (match hooks.on_rename_submit session_id title with
+              | Ok () -> ()
+              | Error message ->
+                  state :=
+                    Tui_app.set_toast !state
+                      (Some (Tui_dialogs.rename_error message)));
+             loop ()
          | Open_editor text ->
              let result =
                Tui_input.open_editor ~cwd:directory

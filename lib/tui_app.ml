@@ -26,7 +26,7 @@ type dialog_kind =
   | Palette | Models | Agents | Sessions | Themes | Connect
   | Variants | Mcps | Skills | Settings
 
-type panel_kind = Help | Status | Debug | Usage
+type panel_kind = Help | Status | Debug | Usage | Rename | Mcp_detail
 
 type state = {
   live : Tui_live.state;
@@ -55,6 +55,10 @@ type state = {
   theme_error : string option;
   queued : string list;
   paste_buffer : string;
+  debug_copied : bool;
+  mcp_loading : string list;
+  rename_text : string;
+  toast : string option;
 }
 
 type action =
@@ -78,6 +82,10 @@ type action =
   | Skill_selected of string
   | Setting_changed of string * Tui_dialogs.setting_value
   | Setting_open_picker of string
+  | Mcp_toggle of string
+  | Mcp_sign_in of string
+  | Debug_copy of string
+  | Rename_submit of string * string (* session id, title *)
 
 let tui state = state.live.app.tui
 let width state = state.live.app.width
@@ -250,6 +258,10 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       theme_error = None;
       queued = [];
       paste_buffer = "";
+      debug_copied = false;
+      mcp_loading = [];
+      rename_text = "";
+      toast = None;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -273,6 +285,9 @@ let set_mcp_servers state mcp_servers = { state with mcp_servers }
 let set_skills state skills = { state with skills }
 let set_settings_stored state settings_stored = { state with settings_stored }
 let set_usage_lines state usage_lines = { state with usage_lines }
+let set_toast state toast = { state with toast }
+let mcp_settled state name =
+  { state with mcp_loading = Tui_effects.mcp_settle state.mcp_loading name }
 let set_debug_entries state debug_entries = { state with debug_entries }
 let set_themes state themes = { state with themes }
 let update_sidebar state update = { state with sidebar = update state.sidebar }
@@ -305,6 +320,8 @@ let switch_session state session =
       dialog = None;
       panel = None;
       queued = [];
+      debug_copied = false;
+      rename_text = "";
     }
   in
   let state =
@@ -346,7 +363,8 @@ let open_dialog state kind =
         Tui_dialogs.variant_dialog ~theme ~color_enabled
           ?current:state.variant_current state.variants
     | Mcps ->
-        Tui_dialogs.mcp_dialog ~theme ~color_enabled state.mcp_servers
+        Tui_dialogs.mcp_dialog ~theme ~color_enabled
+          ~loading:state.mcp_loading state.mcp_servers
     | Skills -> Tui_dialogs.skill_dialog ~theme ~color_enabled state.skills
     | Settings ->
         Tui_dialogs.config_dialog ~theme ~color_enabled
@@ -375,8 +393,15 @@ let open_panel state kind =
     | Status -> Tui_dialogs.status_panel ~theme ~color_enabled state.mcp_servers
     | Debug ->
         Tui_dialogs.debug_panel ~theme ~color_enabled ~new_designs:true
-          ~copied:false state.debug_entries
+          ~copied:state.debug_copied state.debug_entries
     | Usage -> Tui_dialogs.usage_panel ~theme ~color_enabled state.usage_lines
+    | Rename ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:Tui_dialogs.rename_title
+          ~footer_actions:[ ("rename", "enter") ]
+          [ state.rename_text ]
+    | Mcp_detail ->
+        Tui_dialogs.make_panel ~theme ~color_enabled ~title:"MCP server" []
   in
   { state with panel = Some (kind, panel); dialog = None }
 
@@ -421,6 +446,15 @@ let rec dispatch_command state command =
   | "opencode.status" -> (open_panel state Status, Continue)
   | "opencode.debug" -> (open_panel state Debug, Continue)
   | "usage.show" -> (open_panel state Usage, Continue)
+  | "session.rename" ->
+      let state =
+        {
+          state with
+          rename_text =
+            Option.value (tui state).Tui.session.title ~default:"";
+        }
+      in
+      (open_panel state Rename, Continue)
   | "theme.mode" -> toggle_theme_mode state
   | "session.sidebar.toggle" ->
       ( update_sidebar state (fun sidebar ->
@@ -443,6 +477,61 @@ and dispatch_slash state name =
   match Tui_slash.resolve name with
   | Some command -> dispatch_command state command.Tui_slash.id
   | None -> (state, Command name)
+
+
+(* Settings change(direction): cycle/step the focused setting in
+   place, selection and filter preserved (dialog-config.tsx
+   preserveSelection); the caller persists via Setting_changed.
+   Local stored view updates immediately so the footer re-renders
+   with the new value before the save settles. *)
+let change_setting state dialog direction =
+  match Tui_dialog.selected_option dialog with
+  | None -> (state, Continue)
+  | Some item -> (
+      match int_of_string_opt item.Tui_dialog.value with
+      | Some index when index < List.length Tui_dialogs.settings ->
+          let setting = List.nth Tui_dialogs.settings index in
+          if setting.Tui_dialogs.opens_picker && direction = 0 then
+            ( open_dialog state Themes,
+              Setting_open_picker (Tui_dialogs.setting_id setting) )
+          else
+            let theme_names =
+              if Tui_dialogs.setting_id setting = "theme.name" then
+                Some (Tui_themes.theme_list state.themes)
+              else None
+            in
+            (match
+               Tui_dialogs.setting_change ?theme_names
+                 (state.settings_stored setting) setting
+                 (if direction = 0 then 1 else direction)
+             with
+             | None -> (state, Continue)
+             | Some next ->
+                 let previous = state.settings_stored in
+                 let settings_stored candidate =
+                   if
+                     Tui_dialogs.setting_id candidate
+                     = Tui_dialogs.setting_id setting
+                   then Some next
+                   else previous candidate
+                 in
+                 let state = { state with settings_stored } in
+                 let tui = tui state in
+                 let fresh =
+                   Tui_dialogs.config_dialog ~theme:tui.Tui.theme
+                     ~color_enabled:tui.Tui.color_enabled
+                     ~stored:settings_stored ()
+                 in
+                 let dialog =
+                   {
+                     fresh with
+                     Tui_dialog.filter = dialog.Tui_dialog.filter;
+                     selected = dialog.Tui_dialog.selected;
+                   }
+                 in
+                 ( { state with dialog = Some (Settings, dialog) },
+                   Setting_changed (Tui_dialogs.setting_id setting, next) ))
+      | _ -> (state, Continue))
 
 let select_dialog state kind value =
   let state = close_dialog state in
@@ -474,23 +563,53 @@ let select_dialog state kind value =
   | Variants ->
       ( { state with variant_current = Tui_dialogs.variant_value value },
         Variant_selected (Tui_dialogs.variant_value value) )
-  | Mcps -> (state, Mcp_selected value)
+  | Mcps -> (
+      (* Enter: sign-in flow, error details, or nothing; the
+         dialog stays open except for sign-in (dialog-mcp select) *)
+      match Tui_dialogs.mcp_select state.mcp_servers value with
+      | Tui_dialogs.Mcp_sign_in integration ->
+          (state, Mcp_sign_in integration)
+      | Tui_dialogs.Mcp_detail server ->
+          let title, error, context =
+            Tui_effects.mcp_error_detail server
+          in
+          let tui = tui state in
+          let panel =
+            Tui_dialogs.make_panel ~theme:tui.Tui.theme
+              ~color_enabled:tui.Tui.color_enabled ~title
+              (String.split_on_char '\n' (error ^ "\n" ^ context))
+          in
+          ({ state with panel = Some (Mcp_detail, panel) }, Continue)
+      | Tui_dialogs.Mcp_nothing ->
+          (open_dialog state Mcps, Continue))
   | Skills -> (state, Skill_selected value)
   | Settings -> (
+      (* Enter = change(1), or open the picker for theme.name;
+         dialog stays open with selection preserved. state here
+         already had the dialog closed by select_dialog, so
+         rebuild it focused on the chosen setting first. *)
       match int_of_string_opt value with
       | Some index when index < List.length Tui_dialogs.settings ->
-          let setting = List.nth Tui_dialogs.settings index in
-          if setting.Tui_dialogs.opens_picker then
-            (open_dialog state Themes, Setting_open_picker (Tui_dialogs.setting_id setting))
-          else (
-            match
-              Tui_dialogs.setting_change (state.settings_stored setting)
-                setting 1
-            with
-            | Some next ->
-                ( open_dialog state Settings,
-                  Setting_changed (Tui_dialogs.setting_id setting, next) )
-            | None -> (open_dialog state Settings, Continue))
+          let _setting = List.nth Tui_dialogs.settings index in
+          let state = open_dialog state Settings in
+          (match state.dialog with
+           | Some (_, dialog) ->
+               let position =
+                 let rec find i = function
+                   | [] -> index
+                   | item :: rest ->
+                       if item.Tui_dialog.value = value then i
+                       else find (i + 1) rest
+                 in
+                 find 0 (Tui_dialog.visible_options dialog)
+               in
+               let dialog =
+                 { dialog with Tui_dialog.selected = position }
+               in
+               change_setting
+                 { state with dialog = Some (Settings, dialog) }
+                 dialog 0
+           | None -> (state, Continue))
       | _ -> (state, Continue))
 
 (* --- submit / turn passthrough --- *)
@@ -759,17 +878,81 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
                 | `Close -> (close_dialog state, Continue)
                 | `Continue -> (state, Continue))
             | Debug -> (
-                match Tui_dialogs.debug_step ~new_designs:true false key with
+                match
+                  Tui_dialogs.debug_step ~new_designs:true
+                    state.debug_copied key
+                with
                 | `Close -> (close_dialog state, Continue)
-                | `Copy _ -> (state, Command "opencode.debug.copy")
+                | `Copy _ ->
+                    let state =
+                      {
+                        state with
+                        debug_copied = true;
+                        toast = Some Tui_dialogs.debug_copied_toast;
+                      }
+                    in
+                    ( open_panel state Debug,
+                      Debug_copy
+                        (Tui_dialogs.debug_copy_text state.debug_entries) )
                 | `Continue -> (state, Continue))
-            | Status | Usage -> (
+            | Rename -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Enter -> (
+                    match Tui_effects.rename_submit state.rename_text with
+                    | Tui_effects.Rename_noop -> (state, Continue)
+                    | Rename_submit title ->
+                        let session_id =
+                          Session.id (tui state).Tui.session
+                        in
+                        ( close_dialog state,
+                          Rename_submit (session_id, title) ))
+                | Tui_dialog.Backspace ->
+                    let text = Tui_dialog.drop_last_char state.rename_text in
+                    ( open_panel { state with rename_text = text } Rename,
+                      Continue )
+                | Tui_dialog.Char text ->
+                    ( open_panel
+                        { state with rename_text = state.rename_text ^ text }
+                        Rename,
+                      Continue )
+                | _ -> (state, Continue))
+            | Status | Usage | Mcp_detail -> (
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
                     (close_dialog state, Continue)
                 | _ -> (state, Continue)))
         | None -> (
         match state.dialog with
+        | Some (Settings, dialog)
+          when Tui_notty.dialog_key_of_event event = Tui_dialog.Left ->
+            change_setting state dialog (-1)
+        | Some (Settings, dialog)
+          when Tui_notty.dialog_key_of_event event = Tui_dialog.Right ->
+            change_setting state dialog 1
+        | Some (Mcps, dialog)
+          when Tui_notty.dialog_key_of_event event = Tui_dialog.Char " " ->
+            (* dialog.mcp.toggle = space *)
+            (match Tui_dialog.selected_option dialog with
+             | None -> (state, Continue)
+             | Some item ->
+                 let name = item.Tui_dialog.value in
+                 (match
+                    Tui_effects.mcp_toggle ~loading:state.mcp_loading
+                      state.mcp_servers name
+                  with
+                  | Tui_effects.Mcp_sign_in integration ->
+                      (state, Mcp_sign_in integration)
+                  | Mcp_busy | Mcp_unknown -> (state, Continue)
+                  | Mcp_connect _ | Mcp_disconnect _ ->
+                      let state =
+                        {
+                          state with
+                          mcp_loading = name :: state.mcp_loading;
+                        }
+                      in
+                      (open_dialog state Mcps, Mcp_toggle name)))
         | Some (kind, dialog) -> (
             let dialog, action =
               Tui_dialog.step dialog (Tui_notty.dialog_key_of_event event)
