@@ -72,9 +72,10 @@ let finish_event =
     }
 
 let () =
-  (* Registry: the six built-ins in order, permission actions. *)
+  (* Registry: the built-ins in order, permission actions. *)
   assert (
-    Tool_loop.names = [ "read"; "glob"; "grep"; "edit"; "write"; "shell" ]);
+    Tool_loop.names
+    = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell" ]);
   assert (
     List.map (fun (d : Tool_loop.definition) -> d.id) Tool_loop.registry
     = [
@@ -83,6 +84,7 @@ let () =
         "opencode.tool.grep";
         "opencode.tool.edit";
         "opencode.tool.write";
+        "opencode.tool.patch";
         "opencode.tool.shell";
       ]);
   assert (

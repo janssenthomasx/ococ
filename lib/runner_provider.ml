@@ -149,6 +149,14 @@ let tool_schemas =
           ("content", string_schema "File content");
         ]
         [ "path"; "content" ] );
+    ( "patch",
+      schema
+        [
+          ( "patchText",
+            string_schema
+              "The full patch text describing add, update, and delete operations" );
+        ]
+        [ "patchText" ] );
     ( "shell",
       schema
         [

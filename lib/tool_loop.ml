@@ -58,6 +58,12 @@ let registry =
       permission_action = Tool_edit.Write.permission_action;
     };
     {
+      name = Tool_patch.name;
+      id = Tool_patch.id;
+      description = Tool_patch.description;
+      permission_action = Tool_patch.permission_action;
+    };
+    {
       name = Tool_bash.name;
       id = Tool_bash.id;
       description = Tool_bash.description ();
@@ -714,6 +720,38 @@ let execute_write context call input =
                       output = Some (Message.String result.output);
                     })))
 
+let execute_patch context call input =
+  match decoder_of call.name input with
+  | Error message -> failed call "tool.execution" message
+  | Ok decoder ->
+      let patch_text = req_string decoder "patchText" in
+      (match
+         finish_decode call.name input decoder (fun () ->
+             { Tool_patch.patch_text })
+       with
+       | Error message -> failed call "tool.execution" message
+       | Ok tool_input -> (
+           let authorize (request : Tool_edit.permission_request) =
+             authorize context call ~action:request.action
+               ~resources:request.resources ~save:(Some request.save)
+           in
+           match Tool_patch.execute ~cwd:context.cwd ~authorize tool_input with
+           | Error message -> failed call "tool.execution" message
+           | Ok result ->
+               settle call
+                 (Completed
+                    {
+                      content = text_content result.output;
+                      metadata =
+                        Some
+                          [
+                            ( "files",
+                              Message.Array
+                                (List.map diff_json result.files) );
+                          ];
+                      output = Some (Message.Object []);
+                    })))
+
 let execute_shell context call input =
   match decoder_of call.name input with
   | Error message -> failed call "tool.execution" message
@@ -817,6 +855,7 @@ let execute_call context call =
       | "grep" -> execute_grep context call call.input
       | "edit" -> execute_edit context call call.input
       | "write" -> execute_write context call call.input
+      | "patch" -> execute_patch context call call.input
       | "shell" -> execute_shell context call call.input
       | name ->
           failed call "tool.execution"
