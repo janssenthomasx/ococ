@@ -277,7 +277,7 @@ let () =
       Unix.putenv "OPENCODE_DISABLE_MODELS_FETCH" "";
       Unix.putenv "OPENCODE_DISABLE_FREE_MODELS" "";
       Unix.putenv "OPENCODE_API_KEY" "";
-      Unix.putenv "OPENCODE_CLIENT" "";
+      Unix.putenv "OPENCODE_CLIENT" "cli";
       (* No config at all: models lists free, paid stays disabled. *)
       let code, out, _ = capture [| "opencode"; "models" |] in
       check "models exit 0" (code = 0);
@@ -301,7 +301,7 @@ let () =
         (contains log "POST /inference/openai/v1/chat/completions");
       check "bearer public" (contains log "authorization: bearer public");
       check "user agent"
-        (contains log "user-agent: opencode/stable/2.5.1/opencode");
+        (contains log "user-agent: opencode/latest/2.5.1/cli");
       List.iter
         (fun header ->
           check ("header " ^ header) (contains log header))
@@ -311,7 +311,7 @@ let () =
           "x-session-id: ses_";
           "x-opencode-project:";
           "x-opencode-session: ses_";
-          "x-opencode-client: opencode";
+          "x-opencode-client: cli";
         ];
       check "wire model big-pickle"
         (contains log "\"model\":\"big-pickle\"");
@@ -355,7 +355,7 @@ let () =
       check "responses bearer public"
         (contains segment "authorization: bearer public");
       check "responses user agent"
-        (contains segment "user-agent: opencode/stable/2.5.1/opencode");
+        (contains segment "user-agent: opencode/latest/2.5.1/cli");
       List.iter
         (fun header ->
           check ("responses header " ^ header) (contains segment header))
@@ -365,7 +365,7 @@ let () =
           "x-session-id: ses_";
           "x-opencode-project:";
           "x-opencode-session: ses_";
-          "x-opencode-client: opencode";
+          "x-opencode-client: cli";
         ];
       check "responses wire model"
         (contains segment "\"model\":\"muse-ember-1.1-free\"");

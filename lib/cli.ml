@@ -1069,12 +1069,17 @@ type context = {
    requires (User-Agent opencode/<channel>/<version>/<client> and
    x-opencode-client): channel is the release channel of this
    build, client follows OPENCODE_CLIENT as in server-process.ts. *)
-let app_channel = "stable"
+(* Build-time identity (cli/script/build.ts, script/src/index.ts):
+   a release build embeds channel "latest" and artifact "cli", so
+   the User-Agent is opencode/latest/<version>/cli and
+   x-opencode-client is "cli" unless OPENCODE_CLIENT overrides it
+   (server-process.ts: process.env.OPENCODE_CLIENT ?? artifact). *)
+let app_channel = "latest"
 
 let app_name () =
   match Sys.getenv_opt "OPENCODE_CLIENT" with
-  | Some name when name <> "" -> name
-  | _ -> "opencode"
+  | Some name -> name
+  | None -> "cli"
 
 let user_agent () =
   Printf.sprintf "opencode/%s/%s/%s" app_channel version (app_name ())
@@ -1187,7 +1192,7 @@ let load_context () =
 let close_context ctx =
   match ctx.wired with Some wired -> Store_wiring.close wired | None -> ()
 
-let project_id_of directory = "global:" ^ directory
+let project_id_of directory = Project_id.resolve directory
 
 let persist_session ctx session =
   match ctx.wired with
@@ -1217,7 +1222,7 @@ let default_model_ref ctx : Message.model_ref option =
            variant = None;
          })
 
-let runner_config ctx =
+let runner_config ?session ctx =
   let recent =
     Option.map
       (fun (ref : Message.model_ref) ->
@@ -1231,7 +1236,10 @@ let runner_config ctx =
   Runner_provider.create ~catalog:ctx.catalog ~credentials:ctx.credentials
     ~getenv:Sys.getenv_opt ?configured_model:ctx.config.Config.model
     ?recent_model:recent ~app_name:(app_name ()) ~app_version:version
-    ~app_channel ~project_id:(project_id_of (Sys.getcwd ())) ()
+    ~app_channel ~project_id:(project_id_of (Sys.getcwd ()))
+    ?parent_session_id:
+      (Option.bind session (fun (session : Session.t) -> session.parentID))
+    ()
 
 let agent_info ctx agent_id =
   match Agent.resolve ctx.agents (Some agent_id) with
@@ -1263,7 +1271,7 @@ let stream_turn ctx ~session ~agent_id ~model ~emit =
       history = Session.history session;
     }
   in
-  match Runner_routing.stream ~on_event:emit (runner_config ctx) request with
+  match Runner_routing.stream ~on_event:emit (runner_config ~session ctx) request with
   | Ok _ -> Ok ()
   | Error error -> Error error.Session_runner.error.message
 
@@ -1495,7 +1503,7 @@ let mini_live_terminal ctx ~options session =
                     }
                 | None -> options)
           in
-          let config = runner_config ctx in
+          let config = runner_config ~session ctx in
           let transport (request : Mini_live.request) emit ask =
             let agent = agent_info ctx request.agent in
             Mini_live.transport_of_runner ~config ~agent

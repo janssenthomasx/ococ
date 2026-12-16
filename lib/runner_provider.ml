@@ -70,6 +70,8 @@ type config = {
   app_version : string;
   app_channel : string;
   project_id : string option;
+  parent_session_id : string option;
+  fork_session_id : string option;
   on_event : Turn.event -> unit;
 }
 
@@ -174,7 +176,8 @@ let default_tools =
 let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     ?configured_model ?recent_model ?(tools = default_tools) ?timeouts
     ?(curl_path = "curl") ?(app_name = "opencode") ?(app_version = "unknown")
-    ?(app_channel = "unknown") ?project_id ?(on_event = fun _ -> ()) () =
+    ?(app_channel = "unknown") ?project_id ?parent_session_id
+    ?fork_session_id ?(on_event = fun _ -> ()) () =
   {
     catalog;
     credentials;
@@ -188,6 +191,8 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     app_version;
     app_channel;
     project_id;
+    parent_session_id;
+    fork_session_id;
     on_event;
   }
 
@@ -1121,20 +1126,47 @@ let force_stream_and_model body model_id =
         @ [ ("stream", Message.Bool true) ])
   | body -> body
 
+(* session/model-request.ts http.headers, in the original order:
+   affinity is SessionAffinity.get (parent, else fork source, else
+   the session itself); parent headers appear only for children;
+   x-opencode-project is session.projectID, always present in the
+   original, so an unset project falls back to the global ID. *)
 let session_headers config (request : Session_runner.request) =
+  let affinity =
+    match config.parent_session_id with
+    | Some parent -> parent
+    | None -> (
+        match config.fork_session_id with
+        | Some fork -> fork
+        | None -> request.session_id)
+  in
+  let parent =
+    match config.parent_session_id with
+    | Some parent -> parent
+    | None -> ""
+  in
   [
     ("x-opencode-session-id", request.session_id);
-    ("x-session-affinity", request.session_id);
-    ("X-Session-Id", request.session_id);
-    ("x-opencode-session", request.session_id);
-    ( "User-Agent",
-      Printf.sprintf "opencode/%s/%s/%s" config.app_channel
-        config.app_version config.app_name );
-    ("x-opencode-client", config.app_name);
   ]
-  @ (match config.project_id with
-     | Some project_id -> [ ("x-opencode-project", project_id) ]
+  @ (match config.parent_session_id with
+     | Some _ -> [ ("x-opencode-parent-session-id", parent) ]
      | None -> [])
+  @ [
+      ("x-session-affinity", affinity);
+      ("X-Session-Id", affinity);
+    ]
+  @ (match config.parent_session_id with
+     | Some _ -> [ ("x-parent-session-id", parent) ]
+     | None -> [])
+  @ [
+      ( "User-Agent",
+        Printf.sprintf "opencode/%s/%s/%s" config.app_channel
+          config.app_version config.app_name );
+      ( "x-opencode-project",
+        Option.value config.project_id ~default:"global" );
+      ("x-opencode-session", affinity);
+      ("x-opencode-client", config.app_name);
+    ]
 
 let prepare config (request : Session_runner.request) =
   match resolve config request with

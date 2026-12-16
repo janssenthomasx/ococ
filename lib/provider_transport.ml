@@ -369,18 +369,30 @@ let curl_config_escape value =
   Buffer.contents buf
 
 (* content-type is set after caller headers so a stale value cannot
-   win (protocols/shared.ts buildJsonPost). *)
+   win (protocols/shared.ts buildJsonPost). The body length is
+   known, so send content-length like fetch does instead of curl's
+   chunked stdin framing, and suppress curl's Expect: 100-continue,
+   which fetch never sends. *)
 let request_headers (request : request) =
   match auth_headers request with
   | Error e -> Error e
   | Ok headers ->
-      Ok (set_header headers ("content-type", "application/json"))
+      let headers = set_header headers ("content-type", "application/json") in
+      let headers =
+        set_header headers
+          ("content-length", string_of_int (String.length request.body))
+      in
+      Ok (set_header headers ("expect", ""))
 
 let curl_config headers =
   headers
   |> List.map (fun (name, value) ->
-         Printf.sprintf "header = \"%s: %s\"\n" name
-           (curl_config_escape value))
+         (* An empty value removes curl's internal header of that
+            name (the "Expect:" form) instead of sending it empty. *)
+         if value = "" then Printf.sprintf "header = \"%s:\"\n" name
+         else
+           Printf.sprintf "header = \"%s: %s\"\n" name
+             (curl_config_escape value))
   |> String.concat ""
 
 let network_code_of_curl_exit = function
@@ -433,7 +445,7 @@ let send_stream (request : request) ~on_chunk =
               "-N";
               "--no-buffer";
               "-i";
-              "--http1.1";
+              (* No --http1.1: fetch negotiates HTTP/2 over TLS. *)
               (* fetch follows redirects; keep the POST body across
                  301/302/303 like the original runtime does. *)
               "--location";
