@@ -73,6 +73,13 @@ type config = {
   parent_session_id : string option;
   fork_session_id : string option;
   on_event : Turn.event -> unit;
+  (* connection.resolve environment: when present, an expiring
+     stored OAuth credential is refreshed through
+     Oauth_exec.resolve_credential before use, and a refreshed
+     value is written back through [persist_credential]. *)
+  oauth_env : Oauth_exec.env option;
+  credential_lock_dir : string option;
+  persist_credential : (string -> Credential.value -> unit) option;
 }
 
 (* ---------- tool definitions ---------- *)
@@ -185,7 +192,8 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     ?configured_model ?recent_model ?(tools = default_tools) ?timeouts
     ?(curl_path = "curl") ?(app_name = "opencode") ?(app_version = "unknown")
     ?(app_channel = "unknown") ?project_id ?parent_session_id
-    ?fork_session_id ?(on_event = fun _ -> ()) () =
+    ?fork_session_id ?(on_event = fun _ -> ()) ?oauth_env
+    ?credential_lock_dir ?persist_credential () =
   {
     catalog;
     credentials;
@@ -202,6 +210,9 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     parent_session_id;
     fork_session_id;
     on_event;
+    oauth_env;
+    credential_lock_dir;
+    persist_credential;
   }
 
 (* ---------- errors ---------- *)
@@ -681,6 +692,34 @@ let auth_for_secret route secret =
   | Openai_chat -> Provider_transport.openai_auth secret
   | Anthropic_messages -> Provider_transport.anthropic_auth secret
 
+(* Integration.connection.resolve: non-OAuth values as stored;
+   OAuth refreshed only when expiring and a refresh implementation
+   exists (Oauth_exec.resolve_credential), failures surface as
+   AuthorizationError. Without an oauth env the stored value is
+   used as-is, as before this wiring. *)
+let resolved_credential_value config (entry : Credential.entry) =
+  match (entry.value, config.oauth_env) with
+  | Credential.OAuth _, Some env -> (
+      match
+        Oauth_exec.resolve_credential env config.credentials
+          ?lock_dir:config.credential_lock_dir ~id:entry.id ()
+      with
+      | Ok (Some value) ->
+          if value <> entry.value then
+            Option.iter
+              (fun persist -> persist entry.id value)
+              config.persist_credential;
+          Ok value
+      | Ok None ->
+          Error
+            (make_provider_error ~type_:"provider.auth"
+               ~message:"Authorization failed" ())
+      | Error error ->
+          Error
+            (make_provider_error ~type_:"provider.auth"
+               ~message:(Oauth_refresh.error_message error) ()))
+  | value, _ -> Ok value
+
 let resolve_auth config snapshot model route settings =
   let provider = snapshot.Models_catalog.provider in
   let credential =
@@ -721,7 +760,10 @@ let resolve_auth config snapshot model route settings =
   in
   match credential with
   | Some entry -> (
-      match entry.value with
+      match resolved_credential_value config entry with
+      | Error _ as error -> error
+      | Ok value -> (
+      match value with
       | Credential.Key { key; _ } when key <> "" ->
           Ok
             ( auth_for_secret route key,
@@ -737,7 +779,7 @@ let resolve_auth config snapshot model route settings =
       | _ ->
           Error
             (make_provider_error ~type_:"provider.auth"
-               ~message:"Authorization failed" ()))
+               ~message:"Authorization failed" ())))
   | None -> (
       let environment =
         if snapshot.environment = [] then

@@ -1222,6 +1222,11 @@ let default_model_ref ctx : Message.model_ref option =
            variant = None;
          })
 
+(* The Oauth_exec env builder lives with the auth section below;
+   runner_config (above it) reaches it through this hook, filled
+   at module load before any command runs. *)
+let oauth_env_hook : (context -> Oauth_exec.env) option ref = ref None
+
 let runner_config ?session ctx =
   let recent =
     Option.map
@@ -1233,8 +1238,18 @@ let runner_config ?session ctx =
         })
       (recent_model ctx)
   in
+  let state_dir = (Global_paths.current ()).state in
+  (try Unix.mkdir state_dir 0o700 with _ -> ());
   Runner_provider.create ~catalog:ctx.catalog ~credentials:ctx.credentials
-    ~getenv:Sys.getenv_opt ?configured_model:ctx.config.Config.model
+    ~getenv:Sys.getenv_opt
+    ?oauth_env:(Option.map (fun build -> build ctx) !oauth_env_hook)
+    ~credential_lock_dir:state_dir
+    ~persist_credential:(fun id value ->
+      match ctx.wired with
+      | Some wired ->
+          ignore (Store_wiring.credential_update wired id ~value ())
+      | None -> ())
+    ?configured_model:ctx.config.Config.model
     ?recent_model:recent ~app_name:(app_name ()) ~app_version:version
     ~app_channel ~project_id:(project_id_of (Sys.getcwd ()))
     ?parent_session_id:
@@ -2044,15 +2059,21 @@ let auth_credential_create ctx ?label ?activate ~integration_id value =
            value);
       Ok ()
 
+(* Integration.connection.remove: revoke remotely first
+   (best-effort), then remove the local credential; the wired
+   store persists the removal to SQLite. Defined before
+   oauth_env below, so it reaches it through oauth_env_hook. *)
 let auth_credential_remove ctx id =
+  (match !oauth_env_hook with
+   | Some build ->
+       ignore (Oauth_exec.remove_credential (build ctx) ctx.credentials ~id)
+   | None -> ignore (Credential.remove ctx.credentials id));
   match ctx.wired with
   | Some wired ->
       Store_wiring.credential_remove wired id
       |> Result.map_error Store_wiring.error_to_string
       |> Result.map ignore
-  | None ->
-      ignore (Credential.remove ctx.credentials id);
-      Ok ()
+  | None -> Ok ()
 
 let auth_credential_activate ctx id =
   match ctx.wired with
@@ -2260,8 +2281,7 @@ let oauth_storage_load () =
   | _ -> []
   | exception _ -> []
 
-let oauth_executor ctx =
-  Oauth_exec.create
+let oauth_env ctx : Oauth_exec.env =
     {
       Oauth_exec.transport = oauth_transport;
       user_agent = user_agent ();
@@ -2318,6 +2338,9 @@ let oauth_executor ctx =
          | None -> None);
     }
 
+let oauth_executor ctx = Oauth_exec.create (oauth_env ctx)
+
+let () = oauth_env_hook := Some oauth_env
 
 let auth_client ctx : Auth_login.client =
   let device = ref None in

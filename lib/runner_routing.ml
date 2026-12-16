@@ -162,7 +162,10 @@ let resolve_secret config snapshot (model : Models_catalog.model_info) settings
   in
   match credential with
   | Some entry -> (
-      match entry.value with
+      match RP.resolved_credential_value config entry with
+      | Error _ as error -> error
+      | Ok value -> (
+      match value with
       | Credential.Key { key; _ } when key <> "" ->
           Ok (Some (key, `Api_key), RP.Stored_credential entry.id, Some entry.id)
       | Credential.OAuth { access; _ } when access <> "" ->
@@ -173,7 +176,7 @@ let resolve_secret config snapshot (model : Models_catalog.model_info) settings
       | Credential.External _
         when provider.activation = Models_catalog.Enabled ->
           Ok (None, RP.Keyless, Some entry.id)
-      | _ -> Error (auth_error "Authorization failed"))
+      | _ -> Error (auth_error "Authorization failed")))
   | None -> (
       match Provider_env.lookup ~getenv:config.RP.getenv env_names with
       | Some (name, secret) ->
