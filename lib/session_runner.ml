@@ -589,13 +589,27 @@ let drain runner ~session_id ?(reach_queue = true) () =
                         append_idle runner session "failed" (Some error);
                         finish (Failed error)
                     | Ok turn ->
+                        let structured =
+                          Codemode_agents_wire.expected_output session
+                        in
                         let context =
                           Tool_loop.make_context ~cwd:runner.cwd
                             ~session_id
                             ~policy:
                               (Permission.from_rules [ agent.permissions ])
                             ~saved ~ask:runner.ask ~last_step
-                            ?formatter:runner.formatter ()
+                            ?formatter:runner.formatter
+                            ?ends_turn_tool:
+                              (Option.map
+                                 (fun _ -> "structured_output")
+                                 structured)
+                            ?structured_output:
+                              (Option.map
+                                 (fun _ ->
+                                   Codemode_agents_wire
+                                   .structured_output_handler session)
+                                 structured)
+                            ()
                         in
                         let result = Tool_loop.settle_turn context turn in
                         let message =

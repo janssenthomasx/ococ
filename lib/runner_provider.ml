@@ -181,18 +181,72 @@ let tool_schemas =
         [ "command" ] );
   ]
 
-let default_tools =
-  List.map
-    (fun (definition : Tool_loop.definition) ->
-      {
-        Provider_openai.name = definition.name;
-        description = definition.description;
-        input_schema =
-          Option.value
-            (List.assoc_opt definition.name tool_schemas)
-            ~default:(schema [] []);
-      })
+let direct_tool (definition : Tool_loop.definition) : Provider_openai.tool =
+  {
+    Provider_openai.name = definition.name;
+    description = definition.description;
+    input_schema =
+      Option.value
+        (List.assoc_opt definition.name tool_schemas)
+        ~default:(schema [] []);
+  }
+
+(* Code Mode execute definition (codemode/tool.ts create): appended
+   after the direct tools in Tool.snapshot definitions. *)
+let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false) () :
+    Provider_openai.tool =
+  let definition = Codemode_exec.definition ~mode ~wait () in
+  {
+    Provider_openai.name = definition.name;
+    description = definition.description;
+    input_schema = Codemode_exec.input_schema ~mode ();
+  }
+
+(* structured_output (tool/plugin/codemode-agents.ts): codemode:false
+   direct tool, shown only to an agent() child with a schema, whose
+   own schema replaces the registered {type:object} input through
+   the context hook. *)
+let structured_output_description =
+  "Return your final result to the script that started you. Call it once when your work is done; your turn ends immediately once the result is accepted."
+
+let structured_output_tool schema : Provider_openai.tool =
+  {
+    Provider_openai.name = "structured_output";
+    description = structured_output_description;
+    input_schema = schema;
+  }
+
+(* Tool.snapshot definitions for this replica's registry: direct
+   tools sorted by name, then execute. With full_codemode the
+   pinned tools (read/edit/write/patch/shell) are Code Mode only;
+   glob/grep stay direct (codemode:false). When policy denies
+   execute, Code Mode tools are exposed direct instead and execute
+   is absent. structured_output joins the direct tools only when
+   [structured_schema] is present. *)
+let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
+    ?structured_schema ?(execute_denied = false) () =
+  let pinned = [ "read"; "edit"; "write"; "patch"; "shell" ] in
+  let direct =
     Tool_loop.registry
+    |> List.filter (fun (definition : Tool_loop.definition) ->
+           execute_denied || not mode.full
+           || not (List.mem definition.name pinned))
+    |> List.map direct_tool
+  in
+  let direct =
+    match structured_schema with
+    | Some schema -> structured_output_tool schema :: direct
+    | None -> direct
+  in
+  let direct =
+    List.sort
+      (fun (a : Provider_openai.tool) (b : Provider_openai.tool) ->
+        String.compare a.name b.name)
+      direct
+  in
+  if execute_denied then direct else direct @ [ execute_tool ~mode ~wait () ]
+
+let default_tools = model_tools ()
 
 let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     ?configured_model ?recent_model ?(tools = default_tools) ?timeouts

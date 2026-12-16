@@ -122,13 +122,20 @@ type context = {
   (* Formatter service for this location; [None] is the original's
      unconfigured registry (no formatters run). *)
   formatter : Formatter.t option;
+  (* True for calls made inside an execute script (context.codemode);
+     structured_output refuses those. *)
+  codemode : bool;
+  (* structured_output settlement for a Code Mode agent child with a
+     schema; [None] is the original's no-expected-output failure. *)
+  structured_output : (Message.json -> (string, string) result) option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?(saved = ref []) ?unattended
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
-    ?(last_step = false) ?ends_turn_tool ?formatter () =
+    ?(last_step = false) ?ends_turn_tool ?formatter ?(codemode = false)
+    ?structured_output () =
   {
     cwd;
     session_id;
@@ -140,6 +147,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     last_step;
     ends_turn_tool;
     formatter;
+    codemode;
+    structured_output;
   }
 
 let format_file context path =
@@ -903,6 +912,26 @@ let execute_call context call =
       | "write" -> execute_write context call call.input
       | "patch" -> execute_patch context call call.input
       | "shell" -> execute_shell context call call.input
+      | "structured_output" ->
+          if context.codemode then
+            failed call "tool.execution"
+              "structured_output must be called directly, not inside execute."
+          else (
+            match context.structured_output with
+            | None ->
+                failed call "tool.execution"
+                  "structured_output only works in an agent started by a Code Mode script with a schema."
+            | Some handler -> (
+                match handler call.input with
+                | Ok text ->
+                    settle call
+                      (Completed
+                         {
+                           content = [ Message.ToolText { text } ];
+                           metadata = None;
+                           output = Some call.input;
+                         })
+                | Error message -> failed call "tool.execution" message))
       | "execute" -> (
           match !execute_hook with
           | Some hook -> hook context call

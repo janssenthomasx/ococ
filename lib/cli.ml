@@ -1430,23 +1430,28 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
                        ~default:empty_model_ref)
                   ~emit:(fun _ -> ())))
            ~session_id ~job_id ~status ?output ?error ()));
+  let flags =
+    Server_seed.resolve_flags ~channel:app_channel ctx.config_entries
+  in
+  let flag key =
+    match List.assoc_opt key flags with
+    | Some state -> state.Server_seed.enabled
+    | None -> false
+  in
+  let mode : Codemode.mode =
+    {
+      full = flag "full_codemode";
+      agents = flag "codemode_agents";
+      repl = flag "codemode_repl";
+      subagent = session.parentID <> None;
+    }
+  in
+  (* wait-guidance.ts: wait offered with full codemode + codemode_wait
+     and without subagent_join. *)
+  let wait =
+    mode.full && flag "codemode_wait" && not (flag "subagent_join")
+  in
   if not (Hashtbl.mem codemode_hosts session.id) then (
-    let flags =
-      Server_seed.resolve_flags ~channel:app_channel ctx.config_entries
-    in
-    let flag key =
-      match List.assoc_opt key flags with
-      | Some state -> state.Server_seed.enabled
-      | None -> false
-    in
-    let mode : Codemode.mode =
-      {
-        full = flag "full_codemode";
-        agents = flag "codemode_agents";
-        repl = flag "codemode_repl";
-        subagent = session.parentID <> None;
-      }
-    in
     let generate ~model ~system ~prompt ~output =
       let model =
         match model with
@@ -1569,11 +1574,29 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         ~handler ()
     in
     Hashtbl.replace codemode_hosts session.id host;
-    Codemode_exec.register ~session_id:session.id ~mode host)
+    Codemode_exec.register ~session_id:session.id ~mode host);
+  (mode, wait)
 
 and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
-  ensure_codemode ctx session ~agent_id ~model ~emit;
+  let mode, wait = ensure_codemode ctx session ~agent_id ~model ~emit in
   let agent = agent_info ctx agent_id in
+  (* Tool.snapshot definitions for this session: execute appended
+     unless policy denies it; structured_output only for a schema
+     agent() child (codemode_agents plugin context hook). *)
+  let tools =
+    Runner_provider.model_tools ~mode ~wait
+      ?structured_schema:
+        (if mode.agents then
+           Option.map
+             (fun (output : Codemode_exec.output_schema) -> output.json)
+             (Codemode_agents_wire.expected_output session)
+         else None)
+      ~execute_denied:
+        (Permission.is_action_denied
+           (Permission.from_rules [ agent.Agent.permissions ])
+           "execute")
+      ()
+  in
   let history =
     match goal_of ctx with
     | Some goal ->
@@ -1594,7 +1617,7 @@ and stream_turn_depth ctx ~depth ~session ~agent_id ~model ~emit =
     }
   in
   match
-    Runner_routing.stream ~on_event:emit (runner_config ~session ctx) request
+    Runner_routing.stream ~on_event:emit (runner_config ~session ~tools ctx) request
   with
   | Error error -> Error error.Session_runner.error.message
   | Ok _ ->

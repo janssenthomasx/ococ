@@ -2138,7 +2138,8 @@ let entries_of_schemas tools =
       entry ~path ~description ~freeform ~input_schema ?output_schema ())
     tools
 
-let registry_handler ?agents context =
+let registry_handler ?agents (context : Tool_loop.context) =
+  let context = { context with Tool_loop.codemode = true } in
   {
     call_tool =
       (fun path input ->

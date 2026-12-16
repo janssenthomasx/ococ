@@ -140,6 +140,50 @@ let marker_of (session : Session.t) =
       Some fields
   | _ -> None
 
+let rec message_of_json = function
+  | Json.Null -> Message.Null
+  | Json.Bool b -> Message.Bool b
+  | Json.Number raw -> (
+      match int_of_string_opt raw with
+      | Some n -> Message.Int n
+      | None -> Message.Float (float_of_string raw))
+  | Json.String s -> Message.String s
+  | Json.Array items -> Message.Array (List.map message_of_json items)
+  | Json.Object fields ->
+      Message.Object (List.map (fun (k, v) -> (k, message_of_json v)) fields)
+
+(* expectedOutput: the child's own marker schema, unless closed. *)
+let expected_output (session : Session.t) : CE.output_schema option =
+  match marker_of session with
+  | Some fields
+    when List.assoc_opt "structured" fields = Some (Json.Bool true)
+         && List.assoc_opt "closed" fields <> Some (Json.Bool true) -> (
+      match List.assoc_opt "schema" fields with
+      | Some schema ->
+          Some
+            {
+              CE.json = message_of_json schema;
+              wrapped =
+                List.assoc_opt "wrapped" fields = Some (Json.Bool true);
+            }
+      | None -> None)
+  | _ -> None
+
+(* structured_output execute: check against the marker schema, with
+   the original failure wording; success records the result. *)
+let structured_output_handler (session : Session.t) input =
+  match expected_output session with
+  | None ->
+      Error
+        "structured_output only works in an agent started by a Code Mode script with a schema."
+  | Some output -> (
+      match CE.check_output output input with
+      | Ok _ -> Ok "Result recorded and returned to the script."
+      | Error issues ->
+          Error
+            ("The result does not match the required schema:\n" ^ issues
+           ^ "\n\nCall structured_output again with a corrected result."))
+
 let is_worker_session (session : Session.t) =
   session.parentID <> None
   &&
