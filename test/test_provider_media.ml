@@ -12,12 +12,12 @@ let sfield name body =
 let () =
   (* route registry: identities from protocols/*-{images,speech,
      transcription,embeddings,decisions}.ts *)
-  check "route count" (List.length M.routes = 27);
+  check "route count" (List.length M.routes = 28);
   check "images routes" (List.length (M.routes_of_kind M.Image) = 9);
   check "speech routes" (List.length (M.routes_of_kind M.Speech) = 6);
   check "transcription routes"
     (List.length (M.routes_of_kind M.Transcription) = 5);
-  check "embedding routes" (List.length (M.routes_of_kind M.Embedding) = 4);
+  check "embedding routes" (List.length (M.routes_of_kind M.Embedding) = 5);
   check "decision routes" (List.length (M.routes_of_kind M.Decision) = 3);
   let openai_images = Option.get (M.find_route "openai-images") in
   check "openai images base"

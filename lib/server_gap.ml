@@ -1276,6 +1276,9 @@ let handler state (request : Http_server.request)
   let loc value = location_data state value in
   let plain value = data value in
   let bare value = json value in
+  match Server_media.default_handler request route params with
+  | Some _ as response -> response
+  | None -> (
   match operation with
   | "server.pair" -> Some (pair_issue state)
   | "server.connect" -> Some (pair_connect state request params)
@@ -1348,7 +1351,7 @@ let handler state (request : Http_server.request)
       | "list" | "get" | "create" | "add" | "update" | "remove"
       | "delete" ->
           crud state request route params ~wrap:plain
-      | _ -> None)
+      | _ -> None))
 
 let default_handler request route params =
   handler default_state request route params

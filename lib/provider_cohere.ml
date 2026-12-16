@@ -19,7 +19,9 @@ let auth_env = "COHERE_API_KEY"
 
 (* The compatible endpoint speaks OpenAI Chat with max_tokens (not
    max_completion_tokens) and reasoning_content; embeddings ride the
-   same compatibility base. The native /v2/embed API is not wired. *)
+   same compatibility base; the native /v2/embed API below is the
+   embed surface (the original provider binds embeddings through
+   the compatibility endpoint, providers/cohere.ts). *)
 let compatibility_max_tokens_field = "max_tokens"
 let compatibility_reasoning_field = "reasoning_content"
 
@@ -890,3 +892,127 @@ let parse_sse body =
         | Error e -> Error e)
   in
   go [] payloads
+
+(* --- native /v2/embed (Cohere Embed API) --- *)
+
+let embed_path = "/embed"
+let embed_adapter = "cohere-embed"
+
+type embed_request = {
+  embed_model : string;
+  texts : string list;
+  images : string list; (* data URLs *)
+  input_type : string option;
+  embedding_types : string list;
+  truncate : string option; (* NONE|START|END *)
+  output_dimension : int option;
+  embed_native : (string * Message.json) list;
+}
+
+let embed_request ~model ?(texts = []) ?(images = []) ?input_type
+    ?(embedding_types = [ "float" ]) ?truncate ?output_dimension
+    ?(native = []) () =
+  {
+    embed_model = model;
+    texts;
+    images;
+    input_type;
+    embedding_types;
+    truncate;
+    output_dimension;
+    embed_native = native;
+  }
+
+(* The shared embedding inputType (query|document, ai embedding.ts)
+   lowers to Cohere's search_query/search_document; native values
+   (classification, clustering, image) pass through. *)
+let embed_input_type = function
+  | Some "query" -> Some "search_query"
+  | Some "document" -> Some "search_document"
+  | other -> other
+
+let embed_body request =
+  if request.texts = [] && request.images = [] then
+    Error (invalid_request "Cohere Embed requires texts or images")
+  else if
+    match request.truncate with
+    | None | Some ("NONE" | "START" | "END") -> false
+    | Some _ -> true
+  then
+    Error
+      (invalid_request "Cohere Embed truncate must be NONE, START or END")
+  else
+    let fields = [ ("model", str request.embed_model) ] in
+    let fields =
+      if request.texts = [] then fields
+      else
+        fields
+        @ [ ("texts", Message.Array (List.map str request.texts)) ]
+    in
+    let fields =
+      if request.images = [] then fields
+      else
+        fields
+        @ [ ("images", Message.Array (List.map str request.images)) ]
+    in
+    let fields =
+      fields
+      |> opt_field "input_type"
+           (Option.map str (embed_input_type request.input_type))
+      |> opt_field "embedding_types"
+           (Some (Message.Array (List.map str request.embedding_types)))
+      |> opt_field "truncate" (Option.map str request.truncate)
+      |> opt_field "output_dimension"
+           (Option.map (fun v -> Message.Int v) request.output_dimension)
+    in
+    let passthrough =
+      List.filter
+        (fun (name, _) -> List.assoc_opt name fields = None)
+        request.embed_native
+    in
+    Ok (obj (fields @ passthrough))
+
+type embed_result = {
+  id : string option;
+  embeddings : float list list;
+  input_tokens : float option;
+}
+
+(* { id, embeddings: { float: [[...]] }, texts, meta: { billed_units:
+   { input_tokens } } }; a bare embeddings array is the v1 shape. *)
+let decode_embed body =
+  let floats = function
+    | Message.Array items ->
+        List.filter_map
+          (function
+            | Message.Int i -> Some (float_of_int i)
+            | Message.Float f -> Some f
+            | _ -> None)
+          items
+    | _ -> []
+  in
+  let vectors =
+    match field "embeddings" body with
+    | Some embeddings -> (
+        match field "float" embeddings with
+        | Some (Message.Array items) -> Some (List.map floats items)
+        | _ -> (
+            match embeddings with
+            | Message.Array items -> Some (List.map floats items)
+            | _ -> None))
+    | None -> None
+  in
+  match vectors with
+  | None ->
+      Error
+        (invalid_output "Cohere Embed returned no embeddings")
+  | Some embeddings ->
+      let input_tokens =
+        match field "meta" body with
+        | Some meta -> (
+            match field "billed_units" meta with
+            | Some billed -> float_field "input_tokens" billed
+            | None -> None)
+        | None -> None
+      in
+      Ok { id = string_field "id" body; embeddings; input_tokens }

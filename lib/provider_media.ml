@@ -91,6 +91,8 @@ let routes =
       "/publishers/google/models/{model}:predict";
     route ~base_url:openai_base "openai-embeddings" "OpenAI Embeddings"
       "openai" Embedding "/embeddings";
+    route ~base_url:"https://api.cohere.com/v2" "cohere-embed"
+      "Cohere Embed" "cohere" Embedding "/embed";
     route "cloudflare-run-decisions" "Cloudflare Run" "cloudflare-workers-ai"
       Decision "";
     route ~base_url:google_base "google-decisions" "Google Decisions"
@@ -1184,6 +1186,52 @@ let decode_google_embeddings body =
       invalid
         (Option.get (find_route "google-embed-content"))
         "Google embedContent returned no embeddings"
+
+(* Cohere native /v2/embed over the shared embedding request:
+   inputType query|document lowers to search_query/search_document. *)
+let cohere_embed_body r =
+  let request =
+    Provider_cohere.embed_request ~model:r.model ~texts:r.values
+      ?input_type:r.input_type ?output_dimension:r.dimensions ()
+  in
+  let rec convert = function
+    | Message.Object fields ->
+        Json.Object (List.map (fun (k, v) -> (k, convert v)) fields)
+    | Message.Array items -> Json.Array (List.map convert items)
+    | Message.String s -> Json.String s
+    | Message.Bool b -> Json.Bool b
+    | Message.Null -> Json.Null
+    | Message.Int i -> Json.Number (string_of_int i)
+    | Message.Float f -> Json.Number (Printf.sprintf "%g" f)
+  in
+  match Provider_cohere.embed_body request with
+  | Ok body -> merge_native (convert body) r.native
+  | Error e -> Json.Object [ ("error", Json.String e.message) ]
+
+let decode_cohere_embeddings body =
+  let route = Option.get (find_route "cohere-embed") in
+  let rec convert = function
+    | Json.Object fields ->
+        Message.Object (List.map (fun (k, v) -> (k, convert v)) fields)
+    | Json.Array items -> Message.Array (List.map convert items)
+    | Json.String s -> Message.String s
+    | Json.Bool b -> Message.Bool b
+    | Json.Null -> Message.Null
+    | Json.Number n -> (
+        match int_of_string_opt n with
+        | Some i -> Message.Int i
+        | None ->
+            Message.Float (Option.value (float_of_string_opt n) ~default:0.))
+  in
+  match Provider_cohere.decode_embed (convert body) with
+  | Ok result ->
+      Ok
+        {
+          embeddings = result.embeddings;
+          input_tokens = result.input_tokens;
+          total_tokens = result.input_tokens;
+        }
+  | Error e -> invalid route e.message
 
 (* ---------- decisions ---------- *)
 
