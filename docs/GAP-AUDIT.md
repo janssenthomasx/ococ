@@ -1,16 +1,19 @@
-# Gap audit (2026-12-17, updated through gap batch 7)
+# Gap audit (2026-12-17, updated through gap batch 9)
 
-Full-surface census of `lib/*.ml` (161 modules, ~162k lines, 159
+Full-surface census of `lib/*.ml` (179 modules, ~187k lines, 174
 tests) for stub/TODO/FIXME/not-implemented/not-wired/approximation/
 subset markers (excluding the bundled catalog snapshot and generated
 completions), cross-checked against the original source read as
-plain text and the section reports of gap batches 5–7. Marker
+plain text and the section reports of gap batches 5–9. Marker
 search finds no TODO/FIXME and no command stub: the only
-"not implemented" notes are the MCP 2026-07-28 protocol revision +
-pooling, codemode LostNative/session-unload/snapshot-hooks, and
-message variants not yet in `Message.t`. Conformance vs the
-original v2.5.1 binary: 380/380 byte-identical (stdout+stderr+exit
-code; see the header of `conformance/run.sh` for the probed diffs
+"not implemented" notes are codemode LostNative/session-unload/
+snapshot-hooks and message variants not yet in `Message.t` (two
+further notes — MCP 2026-07-28/pooling in `mcp_wiring.ml` and
+codemode cli suspend wiring in `codemode_exec.ml` — are stale
+comments; both landed in gap batches 8–9). Conformance vs the
+original v2.5.1 binary: 381 cases byte-identical (stdout+stderr+
+exit code; full run under load 380 pass + 1 timeout flake
+(auth-login-unknown-provider) re-verified identical alone; see the header of `conformance/run.sh` for the probed diffs
 deliberately not covered), all 46 help entries identical.
 
 ## Cleared since the gap-4 audit
@@ -47,6 +50,37 @@ deliberately not covered), all 46 help entries identical.
   endpoint/trigger execution; ai/core unit-test ports
   (generation polling/adapter routes, handoff/fetch/inventory/
   provider-options/shell-result/private-executable/fs-util).
+- Gap batch 8: host hooks wired in cli (question form,
+  subagent child sessions, websearch provider selection/failover)
+  plus skill/wait/cancel/env-secret leaves with redactor;
+  29 namespace tools (opencode.*/machine/automation/artifact/mcp)
+  in the registry with schemas and codemode catalog paths; TUI
+  select dialog + usage structured rows + rename prompt
+  cell-exact with a mouse event layer; cli wiring for codemode
+  handoff suspend, machine_relays config, pty handoff feeding,
+  model parameter, release channel/version identity, handler
+  error pretty-printing; server census — all 217 protocol routes
+  have handlers (64 previously fell through to No handler), event
+  and error tables completed; ai/core unit-test ports (embedding/
+  compile merge, pdf incl. R6 hardened hash, wellknown,
+  shared-cache, usage-limits, reference); conformance 374→380.
+- Gap batch 9: namespace host handlers wired in cli (session/
+  worktree/models/artifact/automation/machine/mcp, gates from
+  flags/config, dynamic artifact_create description); server
+  hooks wired in cli (command registry, generate, websearch,
+  rpc) and artifact/automation/blob/secret/push/credential DB
+  persistence with integration connect landing credentials; TUI
+  connect sub-views cell-exact (oauth/command/key/code/paste/
+  accounts/form) plus legacy (new-designs off) variants and
+  structured usage feeding; compaction native path, background
+  precompute with idle resume, Delta events, compaction_jobs
+  lists (executor level); MCP 2026-07-28 protocol revision,
+  async elicitation, list_changed listen, connection pooling;
+  media AttachmentPaths feeding, native mistral/cohere/alibaba
+  routes, Responses hosted tools, Gemini continuation, Bedrock
+  Mantle; ai/core unit-test ports (loop-steps/tool-updates/api,
+  config observers/tool-output/snapshot/event-logger/bus/
+  location/file-diff).
 
 ## Remaining known gaps
 
@@ -57,21 +91,35 @@ deliberately not covered), all 46 help entries identical.
   original binary under identical conditions).
 - CLI handler errors: probed diffs recorded in the
   `conformance/run.sh` header — original stack traces missing
-  (mcp logout, plugin check/update, service get/set/unset unknown
-  key, session import missing file); `session list --max-count
-  0/-1` accepted here, schema-rejected in the original; `stats
-  --limit` overflow wording; `run --agent <unknown>` validation
-  order vs model resolution. State/network surfaces (api,
-  upgrade, machine remove, stats content) not conformance-covered.
-- Tools: skill/wait/cancel/env-secret and namespace tools
-  (opencode.*/machine/automation/artifact) have no leaf
-  implementation and are not in the registry; question/subagent/
-  websearch host hooks are not wired in cli (form UI, child
-  session start, search provider choice), so calls settle with
-  the unavailable/cancelled wording; websearch integration switch
-  and the model parameter (patch vs edit/write hiding) are not
-  fed from cli; subagent description lacks the
-  available-subagents context hook and wait/join variants.
+  (service get/set/unset unknown key verified; mcp logout,
+  plugin check/update, session import missing file recorded
+  earlier); `session list --max-count 0/-1` accepted here (then
+  lists), schema-rejected in the original; non-integer/overflow
+  integer-flag values (`--max-count 1.5`, stats `--limit` and
+  serve `--port` huge) wording differs ("Expected an integer" vs
+  "Expected a string representing a finite number"); `mini`
+  without a TTY stdout and `auth switch <unknown>` without a TTY
+  error immediately in the original but hang here; `run --agent
+  <unknown>` validation order vs model resolution recorded
+  earlier. State/network surfaces (api, upgrade, machine remove,
+  stats content, models --search) not conformance-covered.
+- Tools: registry now holds the direct built-ins, skill/wait/
+  cancel/request_secret and the 29 namespace tools, all with cli
+  host wiring. Remaining: machine forward peer-link RPC not
+  implemented (honest failure after known/online checks); MCP
+  events capability absent (empty list when connected); artifact
+  plugin providers not wired (local only); session search is an
+  in-memory scan approximating FTS ranking; publish/external-
+  directory permission asks not asserted inside namespace
+  handlers; wait/cancel cover codemode jobs + subagent sessions
+  only (shell background jobs, image/video jobs, stop-tree
+  cascade not done; running child stream cannot truly interrupt);
+  env-secret has no set/remove entry point yet (/secret command
+  and server route pending in the tool path; server secret group
+  exists); websearch hosted opencode provider not implemented,
+  OAuth/external credentials not resolved; skill MCP-origin
+  (virtual files) not wired; form UI is a terminal prompt, not
+  the TUI dialog/ACP elicitation.
 - Compaction: native provider compaction, background precompute
   with idle resume, compaction_jobs lists and Delta streaming
   events are implemented in the executor and wired from cli
@@ -93,18 +141,22 @@ deliberately not covered), all 46 help entries identical.
 - Codemode: vm subprocess host with context-realm guest globals;
   program suspend/resume via journal replay (plain blocks,
   idempotent reruns with the same key, durable start/wait/cancel,
-  limits/active time across resumes, snapshot refusals). Replay
+  limits/active time across resumes, snapshot refusals), wired
+  into the execute tool with handoff-signal snapshots. Replay
   re-executes the program, so non-deterministic programs can
   diverge; LostNative, session unload/trim blob store and
-  snapshot hooks are not implemented; cli has not wired program
-  suspend or durable shell phases into the execute tool yet;
-  fetch has no permission/redirect per-hop checks; Bun.file size
-  is 0, Glob scanSync errors, URL parsing is a subset.
-- Media: AttachmentPaths (stored blob path/storedFile) not fed by
-  the runner; PDF needsPassword R6 hardened hash not implemented
-  (R6-encrypted PDFs treated as openable); alibaba/cohere/mistral
-  packages still route through generic OpenAI Chat in the runner
-  (native adapter shapes ready, route switch pending); session
+  snapshot hooks are not implemented; durable shell phases not
+  registered (shell stays plain, blocks suspend); snapshot header
+  state is empty, 7-day sweep not wired; fetch has no
+  permission/redirect per-hop checks; Bun.file size is 0, Glob
+  scanSync errors, URL parsing is a subset.
+- Media: AttachmentPaths fed by the runner and PDF R6
+  needsPassword done; alibaba/cohere/mistral native routes
+  switched. Remaining: blob write-side externalize not done
+  (stored-ref read/hydrate/path works); hosted-tool declaration
+  via config tools not wired; Vertex Mistral package not routed;
+  Mantle Messages effort-update limits not modeled; Gemini
+  continuation raw-frame recovery details not done; session
   assistant messages have no media variant (matches the original
   session schema; replay is an ai-layer capability); Bedrock
   SigV4 route does not compress; ChatGPT zstd default not wired.
@@ -122,34 +174,52 @@ deliberately not covered), all 46 help entries identical.
   Promise race (synchronous blocking code cannot be
   interrupted), Stream has no backpressure/concurrent merge,
   Schedule has no cron.
-- TUI: dialogs/panels/toast/image are cell-exact notty; remaining
-  differences are the rgba backdrop dimming (notty cells have no
-  alpha), mouse hover/click event layer, kitty/sixel image
-  protocols (halfblock only), media:/http(s) image sources
-  needing client bytes, pair/highlights/shell scrollbars and
-  sticky scroll, OSC8 link marks, select-dialog line model,
-  usage structured rows approximated from flat lines, rename
-  prompt input box, legacy (new-designs off) footer variants;
-  open data comes from the local store, not server sync; usage
-  Console limits not fetched live; connect sub-views not rendered
-  per screen.
-- Server/machine/pty: mux pty/mcp/forward channel classes not
-  done; iroh carrier/relay policy and link persist/hibernate/
-  resume done (no native @number0/iroh QUIC binding, so listen
-  answers "no Iroh build for this platform" and links stay on
-  WebSockets; experimental.machine_relays config not fed to
-  configure_relays; replacement-server handoff feeding needs cli
-  serve wiring); persistent pty runs in the external daemon
+- TUI: dialogs/panels/select/connect sub-views/toast/image are
+  cell-exact notty with legacy variants and a mouse layer;
+  remaining differences are the rgba backdrop dimming (notty
+  cells have no alpha), kitty/sixel image protocols (halfblock
+  only), media:/http(s) image sources needing client bytes,
+  pair/highlights/shell scrollbars and sticky scroll, OSC8 link
+  marks, no-keypress hover motion (notty has Press/Drag/Release
+  only), connect executor not wired in cli (actions emitted via
+  hook; oauth/command/key execution and attempt polling feeding
+  pending), connect mouse layer and prompt cursor following not
+  done, form validation wording pending; open data comes from
+  the local store, not server sync; usage Console limits not
+  fetched live.
+- Server/machine/pty: all 217 routes have handlers and the
+  artifact/automation/blob/secret/push/credential groups persist
+  in DB; remaining: push P-256 ECDH+HKDF secret derivation not
+  implemented (random placeholder, kv shape aligned);
+  integration oauth/command attempts do not run real auth flows;
+  mcp add/connect/disconnect mutate the runtime set without truly
+  connecting; plugin check does not truly check updates;
+  automation run does not execute its action; session
+  stats/contextUsage/contextRaw are history-aggregation
+  approximations; session.shell emits no shell.started/ended
+  events and stores no message; log is history-synthesized, not
+  the durable event log, follow does not push live;
+  browser.tunnel and mcp.client WebSocket upgrades not wired into
+  the serve loop; mux pty/mcp/forward channel classes not done;
+  iroh carrier/relay policy and link persist/hibernate/resume
+  done (no native @number0/iroh QUIC binding, so listen answers
+  "no Iroh build for this platform" and links stay on
+  WebSockets); persistent pty runs in the external daemon
   (protocol v9, ownership, handoff ticket, pipe processes; VT
   model is physical lines; shell registry not moved to pipe);
   generate speech is non-streaming, video provider-specific
   fields/blob storage unfinished; single-threaded server/runner.
-- MCP: elicitation form ask not wired to the real Form
-  service/TUI; list_changed relists synchronously on next read;
-  markdown/config command execution not wired into sessions;
-  2026-07-28 protocol revision and pooling not implemented.
-- Protocol details: Responses hosted tools, Gemini continuation,
-  Bedrock Mantle unfinished; proxy CONNECT handling in
+- MCP: 2026-07-28 revision, async elicitation, list_changed
+  listen and pooling done. Remaining: modern envelope/input
+  shapes inferred from in-repo test fixtures (SDK not in repo);
+  x-mcp-header mirroring and HeaderMismatch relist retry not
+  done; MCP Events/Skills/Apps extensions not implemented;
+  pool elicitation race approximated by first holder, no
+  credential watcher, endpointLoads serialization/maintenance
+  prune/saved-tools resilience not wired; remote transient retry
+  and session-expired auto-recover not done; elicitation form ask
+  not wired to the real Form service/TUI.
+- Protocol details: proxy CONNECT handling in
   mcp_remote/catalog_fetch/web paths not fully fixed; HTML entity
   table subset; image resize bytes not Photon-identical; YAML
   edges (complex mapping keys, set/omap tags, full timestamp
@@ -159,11 +229,14 @@ deliberately not covered), all 46 help entries identical.
   Gc statistics, not a V8 heap snapshot.
 - Original unit tests: 624 ai+core test files, only a subset
   ported (Effect/HTTP harness and cassette-style tests remain;
-  generation/adapter ports use a virtual clock / injected send).
-- Release: channel/version/target/pack/install shapes aligned;
-  current-machine target only, no cross-compile/signing/Homebrew/
-  scoop; not published to the original npm/opencode.ai update
-  channels; install download still needs
-  OPENCODE_RELEASE_BASE_URL + latest.txt, no progress bar;
-  lib/release.ml not wired into cli (channel/version still
-  hardcoded latest/2.5.1).
+  generation/adapter ports use a virtual clock / injected send;
+  new ai_loop/tool_updates/api_with, config-observer, wellknown,
+  shared-cache, usage-limits and reference modules are not yet
+  wired into cli/server paths).
+- Release: channel/version/target/pack/install shapes aligned and
+  release identity wired into cli (env-driven; original embeds at
+  build time); current-machine target only, no
+  cross-compile/signing/Homebrew/scoop; not published to the
+  original npm/opencode.ai update channels; install download
+  still needs OPENCODE_RELEASE_BASE_URL + latest.txt, no progress
+  bar.

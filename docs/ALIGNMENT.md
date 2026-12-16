@@ -67,9 +67,9 @@
   自创的 REPL 斜杠命令界面不作为产品界面，后续由原版
   `mini`/TUI 行为替代，`run` 按原版非交互语义实现。
 
-## 当前状态（2026-12-17，批次 1–10 + 审计/差距 1–7/接线批已集成）
+## 当前状态（2026-12-17，批次 1–10 + 审计/差距 1–9/接线批已集成）
 
-161 个 lib 模块（约 162k 行）、159 个测试。工作方式：8 线并发小节、
+179 个 lib 模块（约 187k 行）、174 个测试。工作方式：8 线并发小节、
 串行集成/测试/提交/推送/汇报，自动开下一批。禁止原创、禁止
 误删原版功能（grep 不到不等于原版没有，先核对再动）。
 
@@ -155,14 +155,23 @@
   boundary/auto/overflow 接线、TUI panel 像素级、machine
   iroh/hibernate/pty-daemon、codemode sandbox/suspend、
   provider media/raw/encoding/ai.compact、ai/core 单测移植
-- [x] 差距批 8（docs 线）：全量差距普查、文档刷新、
-  conformance handler 错误扩例（380）
+- [x] 差距批 8：host hook 接线 + skill/wait/cancel/env-secret、
+  namespace 工具、TUI select/usage/rename/鼠标、cli 接线
+  （codemode handoff/machine relays/pty handoff/release
+  identity）、server 217 路由 handler 普查、ai/core 单测移植、
+  文档普查、conformance handler 错误扩例（380）
+- [x] 差距批 9：namespace/server cli 接线 + DB 持久化、TUI
+  connect 子视图 + legacy 变体、compaction native/precompute/
+  idle/Delta/jobs、MCP 2026-07-28 + pooling、media
+  AttachmentPaths + 原生路由 + hosted tools + Gemini
+  continuation + Bedrock Mantle、ai/core 单测移植
 
 一致性对照（`conformance/run.sh`，与原版 v2.5.1 二进制逐字
-比较 stdout+stderr+退出码）：380/380 PASS；46 个 help 条目
+比较 stdout+stderr+退出码）：381 例（全量负载下 380 PASS +
+1 例超时抖动单独复验一致）；46 个 help 条目
 stdout/stderr/退出码全部一致。已探明未覆盖的差异（handler
-stack trace、max-count 0/-1、stats --limit 溢出文案、run
---agent 校验顺序）记录在 run.sh 头部。
+stack trace、max-count 0/-1、整数 flag 文案、mini/auth switch
+无 TTY 挂起、run --agent 校验顺序）记录在 run.sh 头部。
 
 对照测量见 `docs/BENCH.md`（`bench/compare.sh` 可复现）。
 
@@ -172,51 +181,61 @@ stack trace、max-count 0/-1、stats --limit 溢出文案、run
   真实推理是成功标准，按用户指令待全部完成后再以指定 free
   模型实测（不用 big-pickle 测试，不行换下一个，并与原版
   二进制同条件对照）。
-- CLI handler 错误：原版 stack trace 未复刻（mcp logout、
-  plugin check/update、service 未知 key、session import 缺
-  文件）；session list --max-count 0/-1 本版接受、原版 schema
-  拒绝；stats --limit 溢出文案；run --agent 未知校验顺序。
-- 工具：skill/wait/cancel/env-secret 与 namespace 工具无 leaf
-  实现未进 registry；question/subagent/websearch host hook 未
-  在 cli 接线（form UI、子 session、search provider）；websearch
-  集成开关与 model 参数未喂入；subagent 描述缺
-  available-subagents hook 与 wait/join 变体。
-- compaction：ai.compact 已在 provider 层实现未接 session 路径；
-  precompute/background/idle resume、compaction_jobs、Delta
-  事件、deliver 内 retry、fitOutput 上限未做；estimate 近似。
+- CLI handler 错误：原版 stack trace 未复刻（service 未知 key
+  已验证；mcp logout、plugin check/update、session import 缺
+  文件为早先记录）；session list --max-count 0/-1 本版接受、
+  原版 schema 拒绝；非整数/溢出整数 flag 文案不同；mini 与
+  auth switch 无 TTY 时原版立即报错、本版挂起；run --agent
+  未知校验顺序。
+- 工具：direct 内置 + skill/wait/cancel/request_secret + 29
+  namespace 工具已进 registry 并接 cli host。剩余：machine
+  forward peer-link RPC、MCP events capability、artifact 插件
+  provider、session search FTS 排名、wait/cancel 覆盖面
+  （shell/image/video job、stop-tree）、env-secret set/remove
+  入口、websearch hosted provider、skill MCP-origin、form UI
+  非 TUI dialog。
+- compaction：native/precompute/idle resume/compaction_jobs/
+  Delta 已在 executor 实现，cli 未喂入 native_of 等参数、未调
+  precompute/resume；deliver 内 retry、fitOutput 上限未做；
+  estimate 近似。
 - codemode：vm 子进程宿主，guest globals 全 context-realm；
   program suspend/resume 为 journal replay，非确定程序可分叉；
   LostNative、session unload/trim blob store、snapshot hooks
-  未实现；cli 未把 program suspend/durable shell phases 接进
-  execute 工具；fetch 无 permission/redirect 逐跳检查。
-- media：AttachmentPaths 未喂入；PDF R6 needsPassword 未实现；
-  alibaba/cohere/mistral runner 仍走通用 Chat 路由；Bedrock
-  SigV4 路由不压缩；ChatGPT zstd 默认未接。
+  未实现；program suspend 已接 execute 工具，durable shell
+  phases 未注册；fetch 无 permission/redirect 逐跳检查。
+- media：AttachmentPaths 已喂入、PDF R6 已实现、alibaba/
+  cohere/mistral 原生路由已切换。剩余：blob 写侧 externalize、
+  config hosted-tool 声明、Vertex Mistral 路由、Mantle
+  effort-update 限制、Gemini continuation raw-frame 恢复；
+  Bedrock SigV4 路由不压缩；ChatGPT zstd 默认未接。
 - goal/identity/worktree/plugin：goal compact synthetic 近似、
   /goal 无服务端 handler；identity discovery/token 端点 auth
   协商近似；plugin 每次 load_context 加载、transform 快照级
   合并、已安装包 exports 解析未做；AISDKNative.rewrite 未做；
   worktree.transform 回调未暴露、行存内存、fuzzy 子串。
-- TUI：dialog/panel/toast/image 已像素级；backdrop rgba 压暗、
-  鼠标 hover/点击、kitty/sixel 图片协议、media:/http 图片源、
-  滚动条/sticky scroll、OSC8、select dialog 行模型、usage
-  结构化行近似、rename 输入框、legacy footer 未完；open 数据
-  来自本地 store；usage Console limits 未真实拉取；connect
-  子视图未逐屏渲染。
-- server：machine mux pty/mcp/forward 通道类未做；iroh 载体/
-  relay 策略与 link persist/hibernate/resume 已做（无原生
-  QUIC binding，listen 报 no Iroh build、link 走 WebSocket；
-  machine_relays 配置未喂入；handoff 喂入需 cli serve 接线）；
-  pty 外部 daemon 已做（协议 v9、handoff ticket、pipe 进程，
-  VT 物理行模型，shell registry 未改走 pipe）；generate
+- TUI：dialog/panel/select/connect 子视图/toast/image 已像素级
+  （含 legacy 变体、鼠标层）；backdrop rgba 压暗、kitty/sixel
+  图片协议、media:/http 图片源、滚动条/sticky scroll、OSC8、
+  无按键 hover 未完；connect executor 未接 cli、connect 鼠标层
+  与 prompt 光标未完；open 数据来自本地 store；usage Console
+  limits 未真实拉取。
+- server：217 路由全有 handler，artifact/automation/blob/
+  secret/push/credential 已 DB 持久化。剩余：push P-256 派生、
+  integration oauth/command 真实 auth 流、mcp add/connect 真
+  连接、automation run 执行、stats/context 聚合近似、log 非
+  durable 事件日志、browser.tunnel/mcp.client WS upgrade、
+  machine mux 通道类；iroh 无原生 QUIC binding（listen 报
+  no Iroh build、link 走 WebSocket）；pty 外部 daemon 已做
+  （VT 物理行模型，shell registry 未改走 pipe）；generate
   speech 非流式、video 专有字段/blob 未完；单线程。
 - plugin Effect：Schema 子集、interrupt 为 Promise race 近似、
   Stream 无背压/并发 merge、Schedule 无 cron。
-- MCP：elicitation form ask 未接真实 Form 服务/TUI；
-  list_changed 同步 relist；markdown/config 命令执行未接
-  session；2026-07-28 协议修订与 pooling 未实现。
-- 协议细节：Responses hosted tools、Gemini continuation、
-  Bedrock Mantle 未完；proxy CONNECT 在 mcp_remote/
+- MCP：2026-07-28 修订、async elicitation、list_changed
+  listen、pooling 已做。剩余：信封形状按 fixture 推定、
+  x-mcp-header 镜像、Events/Skills/Apps 扩展、pool race/
+  watcher/prune、remote transient retry/session-expired
+  recover、elicitation 未接真实 Form 服务/TUI。
+- 协议细节：proxy CONNECT 在 mcp_remote/
   catalog_fetch/web 路径未全修；HTML 实体表子集、图片 resize
   字节非 Photon 一致、YAML/WHATWG URL 边缘、message 变体
   location-switched/skill/shell 未进 Message.t、heap 快照为
@@ -226,13 +245,14 @@ stack trace、max-count 0/-1、stats --limit 溢出文案、run
 - 发布：channel/version/target/pack/install 形状已对版；只
   构建当前机器 target，无交叉编译/签名/Homebrew/scoop；未
   发布到原版 npm/opencode.ai 更新接口；install 下载需
-  OPENCODE_RELEASE_BASE_URL；release.ml 未接 cli。
+  OPENCODE_RELEASE_BASE_URL；release identity 已接 cli
+  （env 驱动，原版构建期嵌入）。
 
 ## 后续顺序
 
-1. 上述剩余差距逐段补齐（工具 leaf/host hook 接线、compaction
-   native 路径、codemode cli 接线、handler stack trace、单元
-   测试继续移植、conformance 扩面），每段以原版源码/二进制
+1. 上述剩余差距逐段补齐（connect executor、compaction cli
+   喂入、handler stack trace 与无 TTY 挂起、单元测试继续
+   移植、conformance 扩面），每段以原版源码/二进制
    核对为准，禁止原创、禁止误删。
 2. 全部完成后 free 模型真实推理验证（指定模型优先，
    不行换下一个，与原版二进制对照）。

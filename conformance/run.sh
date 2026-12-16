@@ -5,14 +5,22 @@
 # errors that exit before any action. Never starts TUI or logs in.
 #
 # Known remaining diffs (probed 2026-12-17, not covered by cases
-# here): handler errors lack the original's stack traces (mcp
-# logout/plugin check+update/service get+set+unset unknown key,
-# session import missing file); session list --max-count 0/-1 is
-# accepted here but rejected by the original schema; stats --limit
-# overflow wording differs (integer vs finite number); run --agent
-# <unknown> validates after model resolution here, before it in
-# the original. State/network-dependent surfaces (api, upgrade,
-# machine remove, stats content, auth logout) are excluded by design.
+# here): handler errors lack the original's stack traces (service
+# get+set+unset unknown key verified; mcp logout/plugin
+# check+update/session import missing file recorded earlier);
+# session list --max-count 0/-1 is accepted here (then lists) but
+# schema-rejected by the original (Expected a value greater than
+# or equal to 1); non-integer/overflow integer-flag values
+# (--max-count 1.5, stats --limit and serve --port huge) say
+# "Expected an integer" in the original vs "Expected a string
+# representing a finite number" here; mini without a TTY stdout
+# errors immediately in the original but hangs here; auth switch
+# <unknown> without a TTY errors in the original but hangs here;
+# run --agent <unknown> validation order vs model resolution
+# recorded earlier (both sides timed out under load on re-probe).
+# State/network-dependent surfaces (api, upgrade, machine remove,
+# stats content, auth logout, models --search) are excluded by
+# design.
 #
 # Usage: sh conformance/run.sh [ours-binary] [original-binary]
 # Defaults: ./_build/default/bin/main.exe and ~/.opencode/bin/opencode
@@ -470,6 +478,7 @@ run_case run-model-unknown run --model nope/nope hi
 run_case mini-model-unknown mini --model nope/nope --prompt hi
 run_case pair-url-invalid pair --url notaurl
 run_case serve-hostname-missing serve --hostname
+run_case session-show-unknown session show nope
 
 echo "----"
 echo "pass=$pass fail=$fail"

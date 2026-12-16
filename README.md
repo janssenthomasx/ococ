@@ -13,11 +13,11 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-17, batches 1–10 + audit/gap 1–7/wiring batches integrated)
+## Status (2026-12-17, batches 1–10 + audit/gap 1–9/wiring batches integrated)
 
-- 161 library modules (~162k lines), 159 tests; conformance vs
-  the original binary 380/380 byte-identical (stdout+stderr+exit
-  code), and all 46 help entries diffed identical. CLI argument
+- 179 library modules (~187k lines), 174 tests; conformance vs
+  the original binary 381 cases byte-identical (stdout+stderr+
+  exit code; one load-timeout flake re-verified alone), and all 46 help entries diffed identical. CLI argument
   parsing (missing-value suffixes, Did-you-mean, unexpected
   positionals, combined short flags) aligned.
 - CLI: every command executes for real (no stubs) — root TUI, `run`,
@@ -52,7 +52,9 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   runner and `auth logout`.
 - Tools: read/glob/grep/edit/write/patch/shell, webfetch (full
   html-markdown port)/websearch, subagent/question/todowrite,
-  skill, image resize normalization, codemode `execute` (JS host
+  skill/wait/cancel/request_secret and 29 namespace tools
+  (opencode.*/machine/automation/artifact/mcp) with cli host
+  wiring, image resize normalization, codemode `execute` (JS host
   with context-realm sandbox confinement, BM25 field-weighted
   search, tool-schema JSON→TS signatures, repl persistence, async
   jobs, agents handler, suspend/resume journal replay) plus
@@ -71,15 +73,17 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   shell registries with websocket connect,
   generate/voice/space routes with real ops, location-scoped lists
   seeded with real data), SSE event stream, service lifecycle.
-  Space rows and machine registry/invitations persist in SQLite.
-  MCP stdio + remote HTTP/OAuth incl. prompts/resources/
-  elicitation and prompt/markdown commands. Plugin hooks, JS
+  Space rows and machine registry/invitations persist in SQLite;
+  artifact/automation/blob/secret/push/credential groups persist
+  in DB. MCP stdio + remote HTTP/OAuth incl. prompts/resources/
+  async elicitation, list_changed listen, pooling, the
+  2026-07-28 protocol revision and prompt/markdown commands. Plugin hooks, JS
   plugin host (promise + Effect forms with Layer/Context/Schedule/
   Stream/interrupt, reverse RPC with schema validation, generation
   activation/restart, transform editors + State group/batch/notify,
   exports-map resolution). ACP stdio JSON-RPC.
-- TUI: notty backend with cell-exact dialog/panel/toast/image
-  rendering, shell layout, message/markdown/diff, 39 slash
+- TUI: notty backend with cell-exact dialog/panel/select/connect
+  sub-view/toast/image rendering, legacy variants, mouse layer, shell layout, message/markdown/diff, 39 slash
   commands incl. singular aliases (`/model` `/agent` `/session`
   `/theme` `/q` `/quit` `/connect`), all dialogs (help/settings/
   status/debug/usage/mcp/variant/skill/rename plus open/workspaces/
@@ -95,7 +99,10 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   raw-events/compaction/generation/adapter and core mime/
   oauth-page/flag/model/media-limit/repository/error-summary/
   which/handoff/fetch/inventory/provider-options/shell-result/
-  private-executable/fs-util).
+  private-executable/fs-util, embedding/compile-merge, pdf/
+  wellknown/shared-cache/usage-limits/reference, loop-steps/
+  tool-updates/api, config-observers/tool-output/snapshot/
+  event-logger/bus/location).
 - Release packaging aligned with the original installer shape
   (channel/version/target/pack/install; see `docs/RELEASE.md`).
   Bench vs original: `docs/BENCH.md`.
@@ -194,5 +201,13 @@ reported; then the next batch opens automatically.
   compaction boundary/auto/overflow wiring, TUI panels cell-exact,
   machine iroh/hibernate/pty-daemon, codemode sandbox/suspend,
   provider media/raw/encoding/ai.compact, ai/core unit-test ports
-- [x] Gap batch 8 (docs line): full gap census, README/ALIGNMENT/
-  GAP-AUDIT refresh, conformance handler-error cases (380)
+- [x] Gap batch 8: host hooks + skill/wait/cancel/env-secret,
+  namespace tools, TUI select/usage/rename/mouse, cli wiring
+  (codemode handoff/machine relays/pty handoff/release identity),
+  server 217-route handler census, ai/core unit-test ports,
+  docs census, conformance handler-error cases (380)
+- [x] Gap batch 9: namespace/server cli wiring + DB persistence,
+  TUI connect sub-views + legacy variants, compaction native/
+  precompute/idle/Delta/jobs, MCP 2026-07-28 + pooling, media
+  attachment paths + native routes + hosted tools + Gemini
+  continuation + Bedrock Mantle, ai/core unit-test ports
