@@ -466,22 +466,50 @@ let execute_read context call input =
            | Ok result ->
                let content =
                  match result.output with
-                 | Tool_read.Media { mime; bytes; _ } ->
-                     [
+                 | Tool_read.Media { mime; name; bytes; _ } ->
+                     (* tool.ts normalizeImages: image file content goes
+                        through Image.normalize; ResizerUnavailable keeps
+                        the original, Decode/Size drop the image with an
+                        omission note. Non-image media passes through. *)
+                     let text =
                        Message.ToolText
                          {
                            text =
                              Tool_read.to_model_content ~path ~offset
                                result.output;
-                         };
+                         }
+                     in
+                     let file mime bytes =
                        Message.ToolFile
                          {
                            uri =
                              "data:" ^ mime ^ ";base64," ^ base64_encode bytes;
                            mime;
-                           name = Some path;
-                         };
-                     ]
+                           name = Some name;
+                         }
+                     in
+                     if
+                       String.length mime >= 6
+                       && String.sub mime 0 6 = "image/"
+                     then
+                       match
+                         Image_resize.normalize_bytes
+                           ~limits:Image_resize.default_limits ~resource:name
+                           ~mime bytes
+                       with
+                       | Ok (mime, bytes) -> [ text; file mime bytes ]
+                       | Error Image_resize.Resizer_unavailable ->
+                           [ text; file mime bytes ]
+                       | Error error ->
+                           [
+                             text;
+                             Message.ToolText
+                               {
+                                 text =
+                                   Image_resize.omitted_note ~count:1 error;
+                               };
+                           ]
+                     else [ text; file mime bytes ]
                  | _ ->
                      text_content
                        (Tool_read.to_model_content ~path ~offset result.output)
