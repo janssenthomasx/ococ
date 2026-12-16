@@ -2992,6 +2992,463 @@ let mcp_add_command args =
                     prerr_endline message;
                     1)))
 
+(* --- mcp auth / logout (handlers/mcp/auth.ts, logout.ts) --- *)
+
+let interactive_terminal () = Unix.isatty Unix.stdin && Unix.isatty Unix.stdout
+
+(* clack intro/outro/log rendering as the original prints it. *)
+let clack_intro message = Printf.printf "┌  %s\n│\n%!" message
+let clack_outro message = Printf.printf "│\n└  %s\n\n%!" message
+let clack_log symbol message = Printf.printf "%s  %s\n%!" symbol message
+
+let mcp_registry ctx =
+  Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
+    ~credentials:ctx.credentials ctx.config
+
+(* Mcp_wiring mutates the in-memory credential store; write the
+   difference through to sqlite so logout/re-auth persist. *)
+let sync_credentials ctx before =
+  match ctx.wired with
+  | None -> ()
+  | Some wired ->
+      let after = Credential.all ctx.credentials in
+      let after_ids = List.map (fun (e : Credential.entry) -> e.id) after in
+      List.iter
+        (fun (entry : Credential.entry) ->
+          if not (List.mem entry.id after_ids) then
+            ignore (Store_wiring.credential_remove wired entry.id))
+        before;
+      let before_ids = List.map (fun (e : Credential.entry) -> e.id) before in
+      List.iter
+        (fun (entry : Credential.entry) ->
+          if not (List.mem entry.id before_ids) then
+            ignore
+              (Store_wiring.credential_create wired ~id:entry.id
+                 ~label:entry.label ~integration_id:entry.integration_id
+                 entry.value))
+        after
+
+let http_json ~method_name ~url ~headers ~body =
+  match
+    Mcp_remote.http_request ~method_name ~url ~headers ~body
+      ~timeout_ms:30_000 ()
+  with
+  | Error error -> Error (Mcp_remote.error_to_string error)
+  | Ok response -> Ok response
+
+let fetch_json url =
+  match
+    http_json ~method_name:"GET" ~url
+      ~headers:[ ("Accept", "application/json") ] ~body:""
+  with
+  | Ok response when response.status >= 200 && response.status < 300 -> (
+      match Json.parse response.body with
+      | Ok json -> Some json
+      | Error _ -> None)
+  | _ -> None
+
+(* authorize steps over real HTTP: RFC 9728 protected-resource
+   metadata, RFC 8414/OpenID authorization-server metadata, static /
+   CIMD / dynamic client registration, browser open, loopback
+   callback listener, token exchange. *)
+let mcp_authorize (plan : Mcp_wiring.auth_plan) =
+  match plan.server.config with
+  | Mcp.Local _ -> Error (Mcp_remote.auth_not_oauth_capable plan.server.name)
+  | Mcp.Remote remote ->
+      let oauth =
+        match remote.oauth with
+        | Mcp.Oauth_config config -> config
+        | Mcp.Oauth_default | Mcp.Oauth_disabled ->
+            {
+              Mcp.client_id = None;
+              client_secret = None;
+              scope = None;
+              callback_port = None;
+              redirect_uri = None;
+              auth_server_metadata_url = None;
+            }
+      in
+      let port = Option.value oauth.callback_port ~default:19876 in
+      let redirect_uri =
+        Option.value oauth.redirect_uri
+          ~default:(Printf.sprintf "http://127.0.0.1:%d/callback" port)
+      in
+      let state = Mcp_remote.new_state () in
+      let verifier = Mcp_remote.new_code_verifier () in
+      let listener = ref None in
+      let steps : Mcp_remote.authorize_steps =
+        {
+          discover =
+            (fun () ->
+              let resource_meta =
+                match Mcp_remote.protected_resource_metadata_url remote.url with
+                | None -> None
+                | Some url ->
+                    fetch_json url
+                    |> Option.fold ~none:None
+                         ~some:Mcp_remote.decode_resource_metadata
+              in
+              let issuer =
+                match oauth.auth_server_metadata_url with
+                | Some _ -> None
+                | None -> (
+                    match resource_meta with
+                    | Some { authorization_servers = first :: _; _ } ->
+                        Some first
+                    | _ -> (
+                        match Mcp_remote.parse_url remote.url with
+                        | Some parts -> Some (Mcp_remote.origin_of parts)
+                        | None -> None))
+              in
+              let metadata_urls =
+                match oauth.auth_server_metadata_url with
+                | Some url -> [ url ]
+                | None -> (
+                    match issuer with
+                    | Some issuer ->
+                        Mcp_remote.authorization_server_metadata_urls issuer
+                    | None -> [])
+              in
+              let metadata =
+                List.find_map
+                  (fun url ->
+                    fetch_json url
+                    |> Option.fold ~none:None
+                         ~some:Mcp_remote.decode_server_metadata)
+                  metadata_urls
+              in
+              match (issuer, metadata) with
+              | None, None ->
+                  Error
+                    (Printf.sprintf
+                       "Could not discover OAuth authorization server for %s"
+                       plan.server.name)
+              | _ ->
+                  Ok
+                    {
+                      Mcp_remote.authorization_server =
+                        (match (issuer, metadata) with
+                        | Some issuer, _ -> issuer
+                        | None, Some { issuer = Some issuer; _ } -> issuer
+                        | None, _ -> remote.url);
+                      metadata;
+                      resource =
+                        Option.bind resource_meta (fun meta -> meta.resource);
+                    });
+          register =
+            (fun discovery ->
+              match
+                Mcp_remote.registration_kind ~oauth:remote.oauth
+                  ~metadata:discovery.metadata
+              with
+              | `Static ->
+                  Ok
+                    {
+                      Mcp_remote.client_id = Option.get oauth.client_id;
+                      client_secret = oauth.client_secret;
+                      redirect_uris = Some [ redirect_uri ];
+                      raw = Json.Object [];
+                    }
+              | `Cimd ->
+                  Ok
+                    {
+                      Mcp_remote.client_id = Mcp_remote.client_metadata_url;
+                      client_secret = None;
+                      redirect_uris = None;
+                      raw = Json.Object [];
+                    }
+              | `Dynamic -> (
+                  let endpoint =
+                    match discovery.metadata with
+                    | Some { registration_endpoint = Some endpoint; _ } ->
+                        Some endpoint
+                    | _ -> None
+                  in
+                  match endpoint with
+                  | None ->
+                      Error
+                        "OAuth server does not support dynamic client registration"
+                  | Some endpoint -> (
+                      let body =
+                        Json.to_string
+                          (Mcp_remote.client_metadata
+                             ~redirect_uris:
+                               (Mcp_remote.loopback_redirects ~port
+                                  ~path:"/callback")
+                             ~scope:oauth.scope
+                             ~has_secret:(oauth.client_secret <> None))
+                      in
+                      match
+                        http_json ~method_name:"POST" ~url:endpoint
+                          ~headers:
+                            [ ("Content-Type", "application/json");
+                              ("Accept", "application/json") ]
+                          ~body
+                      with
+                      | Error _ as error -> error
+                      | Ok response -> (
+                          match Json.parse response.body with
+                          | Ok json -> (
+                              match Mcp_remote.decode_client_information json with
+                              | Some client -> Ok client
+                              | None ->
+                                  Error
+                                    "OAuth client registration did not return a client_id")
+                          | Error _ ->
+                              Error "OAuth client registration failed"))));
+          open_url =
+            (fun url ->
+              (* Bind the loopback listener before opening the browser
+                 so the redirect cannot race past us. *)
+              (match Mcp_remote.parse_url redirect_uri with
+              | Some parts
+                when String.starts_with ~prefix:"127.0.0.1" parts.authority
+                     || String.starts_with ~prefix:"localhost" parts.authority ->
+                  let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+                  Unix.setsockopt sock Unix.SO_REUSEADDR true;
+                  Unix.bind sock
+                    (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
+                  Unix.listen sock 4;
+                  listener := Some sock
+              | _ -> ());
+              clack_log "◇" (Mcp_remote.authorize_instructions plan.server.name);
+              Printf.printf "│  %s\n%!" url;
+              let opener =
+                if Sys.file_exists "/usr/bin/open" then "open" else "xdg-open"
+              in
+              ignore
+                (try
+                   Unix.create_process opener [| opener; url |] Unix.stdin
+                     Unix.stdout Unix.stderr
+                 with _ -> -1);
+              Ok ());
+          wait_callback =
+            (fun () ->
+              match !listener with
+              | None ->
+                  Error
+                    "OAuth callback listener is not available for this redirect_uri"
+              | Some sock -> (
+                  match Unix.select [ sock ] [] [] 300.0 with
+                  | [], _, _ -> Error "OAuth authorization timed out"
+                  | _ ->
+                      let client, _ = Unix.accept sock in
+                      let buf = Bytes.create 8192 in
+                      let count = Unix.read client buf 0 (Bytes.length buf) in
+                      let request = Bytes.sub_string buf 0 count in
+                      let target =
+                        match String.split_on_char ' ' request with
+                        | _ :: target :: _ -> target
+                        | _ -> "/"
+                      in
+                      let html =
+                        "<!doctype html><html><body><p>Authorization complete. You can close this window.</p></body></html>"
+                      in
+                      let response =
+                        Printf.sprintf
+                          "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                          (String.length html) html
+                      in
+                      ignore
+                        (Unix.write client (Bytes.of_string response) 0
+                           (String.length response));
+                      Unix.close client;
+                      Ok
+                        (Mcp_remote.parse_callback ~state
+                           ~host:(Some "127.0.0.1")
+                           ("http://127.0.0.1" ^ target))));
+          exchange =
+            (fun discovery client ~code ~redirect_uri ~verifier ->
+              let endpoint =
+                match discovery.metadata with
+                | Some { token_endpoint = Some endpoint; _ } -> endpoint
+                | _ -> discovery.authorization_server ^ "/token"
+              in
+              let resource =
+                match
+                  Mcp_remote.select_resource ~configured:remote.url
+                    ~published:discovery.resource
+                with
+                | Ok resource -> Some resource
+                | Error _ -> None
+              in
+              let body =
+                Mcp_remote.token_request_body ~grant:"authorization_code"
+                  ~client ~redirect_uri:(Some redirect_uri) ~code:(Some code)
+                  ~verifier:(Some verifier) ~refresh_token:None
+                  ~scope:oauth.scope ~resource
+              in
+              match
+                http_json ~method_name:"POST" ~url:endpoint
+                  ~headers:
+                    [ ("Content-Type", "application/x-www-form-urlencoded");
+                      ("Accept", "application/json") ]
+                  ~body
+              with
+              | Error _ as error -> error
+              | Ok response -> (
+                  match Json.parse response.body with
+                  | Ok json -> Mcp_remote.decode_tokens json
+                  | Error _ -> Error "OAuth token response was not JSON"));
+        }
+      in
+      let result =
+        Mcp_remote.run_authorize ~name:plan.server.name ~server_url:remote.url
+          ~method_id:plan.method_id ~scope:oauth.scope ~redirect_uri ~state
+          ~verifier
+          ~now_ms:(int_of_float (Unix.gettimeofday () *. 1000.))
+          steps
+      in
+      (match !listener with
+      | Some sock -> ( try Unix.close sock with _ -> ())
+      | None -> ());
+      Result.map (fun (r : Mcp_remote.authorize_result) -> r.credential) result
+
+let pick_mcp_server choices =
+  List.iteri
+    (fun index (choice : Mcp_remote.auth_choice) ->
+      Printf.printf "│  %d. %s%s%s\n%!" (index + 1) choice.label
+        (if choice.connected then " (connected)" else "")
+        (match choice.hint with Some hint -> " (" ^ hint ^ ")" | None -> ""))
+    choices;
+  Printf.printf "│  Select MCP server: %!";
+  match read_line () with
+  | exception End_of_file -> Error "Cancelled"
+  | line -> (
+      match int_of_string_opt (String.trim line) with
+      | Some n when n >= 1 && n <= List.length choices ->
+          Ok (List.nth choices (n - 1)).label
+      | _ ->
+          let name = String.trim line in
+          if
+            List.exists
+              (fun (c : Mcp_remote.auth_choice) -> c.label = name)
+              choices
+          then Ok name
+          else Error "Cancelled")
+
+let mcp_auth_command args =
+  if has_help args then begin
+    print_string mcp_auth_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode mcp auth" ~value_flags:[] ~bool_flags:[]
+        args
+    with
+    | Error message -> error_exit mcp_auth_help message
+    | Ok parsed -> (
+        let name =
+          match parsed.positionals with [] -> None | name :: _ -> Some name
+        in
+        let interactive = interactive_terminal () in
+        if name = None && not interactive then begin
+          Printf.printf "│\n■  %s\n" Mcp_remote.auth_pass_name;
+          clack_outro "Failed";
+          1
+        end
+        else begin
+          clack_intro Mcp_remote.auth_intro;
+          let ctx = load_context () in
+          let before = Credential.all ctx.credentials in
+          let registry = mcp_registry ctx in
+          let finish code =
+            sync_credentials ctx before;
+            close_context ctx;
+            code
+          in
+          let fail message =
+            clack_log "■" message;
+            clack_outro "Failed";
+            finish 1
+          in
+          let run_plan (plan : Mcp_wiring.auth_plan) =
+            (match plan.warning with
+            | Some warning -> clack_log "▲" warning
+            | None -> ());
+            let proceed =
+              match plan.confirm with
+              | None -> Ok true
+              | Some question ->
+                  Printf.printf "│  %s (y/N) %!" question;
+                  (match read_line () with
+                  | exception End_of_file -> Ok false
+                  | line ->
+                      let answer = String.lowercase_ascii (String.trim line) in
+                      Ok (answer = "y" || answer = "yes"))
+            in
+            match proceed with
+            | Error message -> fail message
+            | Ok false ->
+                clack_outro "Cancelled";
+                finish 0
+            | Ok true -> (
+                match
+                  Mcp_wiring.complete_auth registry plan
+                    ~authorize:mcp_authorize
+                with
+                | Ok _ ->
+                    clack_outro "Done";
+                    finish 0
+                | Error message -> fail message)
+          in
+          match
+            Mcp_wiring.start_auth ~interactive registry name
+          with
+          | Error message -> fail message
+          | Ok (Mcp_wiring.Auth_no_servers message) ->
+              clack_log "▲" Mcp_remote.auth_no_servers;
+              clack_log "●"
+                (String.sub message
+                   (String.length Mcp_remote.auth_no_servers + 1)
+                   (String.length message
+                   - String.length Mcp_remote.auth_no_servers - 1));
+              clack_outro "Done";
+              finish 0
+          | Ok (Mcp_wiring.Auth_plan plan) -> run_plan plan
+          | Ok (Mcp_wiring.Auth_pick choices) -> (
+              match pick_mcp_server choices with
+              | Error _ ->
+                  clack_outro "Cancelled";
+                  finish 0
+              | Ok picked -> (
+                  match Mcp_wiring.plan_auth ~interactive registry picked with
+                  | Error message -> fail message
+                  | Ok plan -> run_plan plan))
+        end)
+
+let mcp_logout_command args =
+  if has_help args then begin
+    print_string mcp_logout_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode mcp logout" ~value_flags:[]
+        ~bool_flags:[] args
+    with
+    | Error message -> error_exit mcp_logout_help message
+    | Ok parsed -> (
+        match parsed.positionals with
+        | [] -> error_exit mcp_logout_help "Missing required argument: name"
+        | name :: _ ->
+            let ctx = load_context () in
+            let before = Credential.all ctx.credentials in
+            let registry = mcp_registry ctx in
+            let result = Mcp_wiring.logout registry name in
+            sync_credentials ctx before;
+            close_context ctx;
+            (match result with
+            | Ok message ->
+                print_endline message;
+                0
+            | Error message ->
+                prerr_endline ("Error: " ^ message);
+                1))
+
 let mcp_command args =
   if parent_help_wins [ "list"; "add"; "auth"; "logout" ] args then begin
     print_string mcp_help;
@@ -3008,12 +3465,8 @@ let mcp_command args =
   | ("--version" | "-v") :: _ -> print_version ()
   | "list" :: rest -> mcp_list_command rest
   | "add" :: rest -> mcp_add_command rest
-  | "auth" :: rest ->
-      stub_command ~help:mcp_auth_help ~command:"opencode mcp auth"
-        ~value_flags:[] ~bool_flags:[] rest
-  | "logout" :: rest ->
-      stub_command ~help:mcp_logout_help ~command:"opencode mcp logout"
-        ~value_flags:[] ~bool_flags:[] ~required:"name" rest
+  | "auth" :: rest -> mcp_auth_command rest
+  | "logout" :: rest -> mcp_logout_command rest
   | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
       error_exit mcp_help
         (Printf.sprintf "Unrecognized flag: %s in command opencode mcp" arg)
@@ -3095,6 +3548,516 @@ let plugin_list_command args =
         close_context ctx;
         0
 
+(* --- plugin add/check/update/remove (handlers/plugin/*.ts) --- *)
+
+let mkdir_p path =
+  let rec go dir =
+    if dir = "" || dir = "." || Sys.file_exists dir then ()
+    else begin
+      go (Filename.dirname dir);
+      try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+    end
+  in
+  go path
+
+let write_file_atomic path text =
+  mkdir_p (Filename.dirname path);
+  let temporary = path ^ ".tmp" in
+  let channel = open_out_bin temporary in
+  output_string channel text;
+  close_out channel;
+  Unix.rename temporary path
+
+(* npm-package-arg registry/git classification (util/npm.ts parse):
+   registry name[@spec] or a git specifier; local paths, file: and
+   bare URLs are not installable plugin targets. *)
+let plugin_target_kind spec =
+  let starts prefix = String.starts_with ~prefix spec in
+  if
+    starts "git+" || starts "git://" || starts "github:" || starts "gitlab:"
+    || starts "bitbucket:" || starts "gist:"
+    || (String.contains spec '/' && String.contains spec ':'
+        && (starts "http://" || starts "https://" || starts "ssh://")
+        && String.ends_with ~suffix:".git"
+             (match String.index_opt spec '#' with
+             | Some i -> String.sub spec 0 i
+             | None -> spec))
+  then `Git
+  else if
+    starts "." || starts "/" || starts "~" || starts "file:" || starts "link:"
+    || starts "http://" || starts "https://" || spec = ""
+    || String.contains spec ' ' || String.contains spec '\\'
+  then `Invalid
+  else
+    (* name or @scope/name, optional @spec *)
+    let name_part =
+      if starts "@" then
+        match String.index_from_opt spec 1 '/' with
+        | None -> None
+        | Some slash -> (
+            match String.index_from_opt spec (slash + 1) '@' with
+            | Some at -> Some (String.sub spec 0 at)
+            | None -> Some spec)
+      else
+        match String.index_opt spec '@' with
+        | Some at -> Some (String.sub spec 0 at)
+        | None -> Some spec
+    in
+    match name_part with
+    | Some name
+      when name <> ""
+           && String.for_all
+                (fun c ->
+                  (c >= 'a' && c <= 'z')
+                  || (c >= '0' && c <= '9')
+                  || c = '-' || c = '.' || c = '_' || c = '~' || c = '@'
+                  || c = '/')
+                name ->
+        `Registry name
+    | _ -> `Invalid
+
+let plugin_cache_key spec =
+  match plugin_target_kind spec with
+  | `Registry name ->
+      let spec_part =
+        if spec = name then "latest"
+        else String.sub spec (String.length name + 1)
+               (String.length spec - String.length name - 1)
+      in
+      name ^ "@" ^ spec_part
+  | _ -> spec
+
+let plugin_install_dir paths spec =
+  let base =
+    Filename.concat (Filename.concat paths.Global_paths.cache "npm")
+      (plugin_cache_key spec)
+  in
+  let generations =
+    try
+      Sys.readdir base |> Array.to_list
+      |> List.filter_map int_of_string_opt
+      |> List.sort compare
+    with Sys_error _ -> []
+  in
+  match List.rev generations with
+  | latest :: _ -> Filename.concat base (string_of_int latest)
+  | [] -> Filename.concat base "1"
+
+let run_capture argv =
+  let out_path = Filename.temp_file "opencode-plugin-" ".log" in
+  let fd = Unix.openfile out_path [ Unix.O_WRONLY ] 0o600 in
+  let status =
+    try
+      let pid =
+        Unix.create_process argv.(0) argv Unix.stdin fd fd
+      in
+      snd (Unix.waitpid [] pid)
+    with Unix.Unix_error _ -> Unix.WEXITED 127
+  in
+  Unix.close fd;
+  let output = try read_file out_path with Sys_error _ -> "" in
+  (try Sys.remove out_path with Sys_error _ -> ());
+  (status, output)
+
+(* Npm.add: install into cache/npm/<key>/<generation> with scripts
+   ignored; an existing install is reused. *)
+let plugin_install paths spec =
+  let dir = plugin_install_dir paths spec in
+  let name =
+    match plugin_target_kind spec with `Registry name -> name | _ -> spec
+  in
+  let installed = Filename.concat (Filename.concat dir "node_modules") name in
+  if Sys.file_exists installed then Ok installed
+  else begin
+    mkdir_p dir;
+    let manifest = Filename.concat dir "package.json" in
+    if not (Sys.file_exists manifest) then
+      write_file_atomic manifest "{\"private\":true}\n";
+    let status, output =
+      run_capture
+        [| "npm"; "install"; "--prefix"; dir; "--ignore-scripts";
+           "--no-audit"; "--no-fund"; "--save-exact"; spec |]
+    in
+    match status with
+    | Unix.WEXITED 0 when Sys.file_exists installed -> Ok installed
+    | _ ->
+        (* git specs install under their real package name *)
+        let modules = Filename.concat dir "node_modules" in
+        let found =
+          try
+            Sys.readdir modules |> Array.to_list
+            |> List.find_map (fun entry ->
+                   let candidate = Filename.concat modules entry in
+                   if entry = ".package-lock.json" then None
+                   else if String.starts_with ~prefix:"@" entry then
+                     try
+                       Sys.readdir candidate |> Array.to_list
+                       |> List.find_map (fun sub ->
+                              Some (Filename.concat candidate sub))
+                     with Sys_error _ -> None
+                   else Some candidate)
+          with Sys_error _ -> None
+        in
+        (match (status, found) with
+        | Unix.WEXITED 0, Some directory -> Ok directory
+        | _ ->
+            Error
+              (Printf.sprintf "Failed to install %s%s" spec
+                 (let detail = String.trim output in
+                  if detail = "" then "" else ": " ^ detail)))
+  end
+
+let plugins_of_config_text path =
+  match (try Some (read_file path) with Sys_error _ -> None) with
+  | None -> Ok (`Missing, [])
+  | Some text -> (
+      match Json.parse text with
+      | Ok (Json.Object fields) -> (
+          match List.assoc_opt "plugins" fields with
+          | None -> Ok (`Present (text, fields), [])
+          | Some (Json.Array entries) -> Ok (`Present (text, fields), entries)
+          | Some _ -> Error (Plugin.invalid_plugins_configuration path))
+      | _ -> Error (Plugin.invalid_global_configuration path))
+
+let entry_matches spec = function
+  | Json.String entry -> entry = spec
+  | Json.Object fields -> List.assoc_opt "package" fields = Some (Json.String spec)
+  | _ -> false
+
+let write_plugins path fields entries =
+  let fields =
+    if List.mem_assoc "plugins" fields then
+      List.map
+        (fun (key, value) ->
+          if key = "plugins" then (key, Json.Array entries) else (key, value))
+        fields
+    else fields @ [ ("plugins", Json.Array entries) ]
+  in
+  write_file_atomic path (Json.to_string_pretty (Json.Object fields) ^ "\n")
+
+(* writePluginConfig: returns whether the config changed. *)
+let write_plugin_config path spec =
+  match plugins_of_config_text path with
+  | Error _ as error -> error
+  | Ok (`Missing, _) ->
+      write_plugins path [] [ Json.String spec ];
+      Ok true
+  | Ok (`Present (_, fields), entries) ->
+      if List.exists (entry_matches spec) entries then Ok false
+      else begin
+        write_plugins path fields (entries @ [ Json.String spec ]);
+        Ok true
+      end
+
+let remove_plugin_config path spec =
+  match plugins_of_config_text path with
+  | Error _ as error -> error
+  | Ok (`Missing, _) -> Ok false
+  | Ok (`Present (_, fields), entries) ->
+      if not (List.exists (entry_matches spec) entries) then Ok false
+      else begin
+        write_plugins path fields
+          (List.filter (fun entry -> not (entry_matches spec entry)) entries);
+        Ok true
+      end
+
+let tui_config_path paths = Filename.concat paths.Global_paths.config "cli.json"
+
+let plugin_add_command args =
+  if has_help args then begin
+    print_string plugin_add_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode plugin add"
+        ~value_flags:[] ~bool_flags:[] args
+    with
+    | Error message -> error_exit plugin_add_help message
+    | Ok parsed -> (
+        match parsed.positionals with
+        | [] -> error_exit plugin_add_help "Missing required argument: package"
+        | package :: _ -> (
+            match plugin_target_kind package with
+            | `Invalid ->
+                prerr_endline ("Error: " ^ Plugin.add_target_error);
+                1
+            | _ -> (
+                let paths = Global_paths.current () in
+                match plugin_install paths package with
+                | Error message ->
+                    prerr_endline ("Error: " ^ message);
+                    1
+                | Ok directory -> (
+                    let entrypoints = Plugin.resolve_entrypoints directory in
+                    match Plugin.configuration_target entrypoints with
+                    | None ->
+                        prerr_endline
+                          (Printf.sprintf
+                             "Error: Plugin package has no server, GUI, or TUI entrypoint: %s"
+                             package);
+                        1
+                    | Some Plugin.Server_config -> (
+                        let config_path =
+                          Mcp.resolve_config_path paths.config
+                        in
+                        match write_plugin_config config_path package with
+                        | Error message ->
+                            prerr_endline ("Error: " ^ message);
+                            1
+                        | Ok changed ->
+                            print_endline
+                              (Plugin.added_message ~package ~config_path
+                                 ~changed);
+                            0)
+                    | Some Plugin.Tui_config -> (
+                        let config_path = tui_config_path paths in
+                        match write_plugin_config config_path package with
+                        | Error message ->
+                            prerr_endline ("Error: " ^ message);
+                            1
+                        | Ok _ ->
+                            print_endline
+                              (Plugin.tui_added_message ~package ~config_path);
+                            0)))))
+
+let plugin_remove_command args =
+  if has_help args then begin
+    print_string plugin_remove_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~server_flags:false ~command:"opencode plugin remove"
+        ~value_flags:[] ~bool_flags:[] args
+    with
+    | Error message -> error_exit plugin_remove_help message
+    | Ok parsed -> (
+        match parsed.positionals with
+        | [] ->
+            error_exit plugin_remove_help "Missing required argument: package"
+        | package :: _ -> (
+            let paths = Global_paths.current () in
+            let config_path = Mcp.resolve_config_path paths.config in
+            match remove_plugin_config config_path package with
+            | Error message ->
+                prerr_endline ("Error: " ^ message);
+                1
+            | Ok server -> (
+                let tui_path = tui_config_path paths in
+                match remove_plugin_config tui_path package with
+                | Error message ->
+                    prerr_endline ("Error: " ^ message);
+                    1
+                | Ok tui ->
+                    let removed =
+                      (if server then [ config_path ] else [])
+                      @ if tui then [ tui_path ] else []
+                    in
+                    print_endline
+                      (Plugin.removed_message ~package ~paths:removed);
+                    0)))
+
+(* inventory.inspect: configured package plugins from the global
+   (server) config and the TUI cli config; installed version from
+   the npm cache, outdated via the registry dist-tag when the
+   target follows latest/a range. *)
+let plugin_inventory ctx paths selected =
+  let entries, _ = Plugin.entries_of_config ctx.config in
+  let server_targets =
+    List.filter_map
+      (fun entry ->
+        match Plugin.operation_of_entry entry with
+        | Ok (Plugin.Add { target; _ })
+          when not (Plugin.is_skipped_target target)
+               && plugin_target_kind target <> `Invalid ->
+            Some target
+        | _ -> None)
+      entries
+  in
+  let tui_targets =
+    match plugins_of_config_text (tui_config_path paths) with
+    | Ok (_, entries) ->
+        List.filter_map
+          (fun entry ->
+            let target =
+              match entry with
+              | Json.String target -> Some target
+              | Json.Object fields -> (
+                  match List.assoc_opt "package" fields with
+                  | Some (Json.String target) -> Some target
+                  | _ -> None)
+              | _ -> None
+            in
+            match target with
+            | Some target
+              when not (Plugin.is_skipped_target target)
+                   && plugin_target_kind target <> `Invalid ->
+                Some target
+            | _ -> None)
+          entries
+    | Error _ -> []
+  in
+  let item runtime target =
+    let dir = plugin_install_dir paths target in
+    let name =
+      match plugin_target_kind target with
+      | `Registry name -> name
+      | _ -> target
+    in
+    let manifest =
+      Filename.concat
+        (Filename.concat (Filename.concat dir "node_modules") name)
+        "package.json"
+    in
+    let version =
+      match (try Some (read_file manifest) with Sys_error _ -> None) with
+      | Some text -> (
+          match Json.parse text with
+          | Ok json -> (
+              match Json.find "version" json with
+              | Some (Json.String version) ->
+                  Some (Plugin.display_version version)
+              | _ -> None)
+          | Error _ -> None)
+      | None -> None
+    in
+    {
+      Plugin.runtime;
+      target;
+      name = target;
+      version;
+      outdated = false;
+      error = None;
+    }
+  in
+  let items =
+    List.map (item Plugin.Server) (List.sort_uniq String.compare server_targets)
+    @ List.map (item Plugin.Tui) (List.sort_uniq String.compare tui_targets)
+  in
+  match selected with
+  | None -> Ok items
+  | Some target -> (
+      match List.filter (fun (i : Plugin.inventory_item) -> i.target = target) items with
+      | [] -> Error (Plugin.not_configured target)
+      | items -> Ok items)
+
+let plugin_check_command args =
+  if has_help args then begin
+    print_string plugin_check_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode plugin check" ~value_flags:[]
+        ~bool_flags:[] args
+    with
+    | Error message -> error_exit plugin_check_help message
+    | Ok parsed ->
+        let ctx = load_context () in
+        let paths = Global_paths.current () in
+        let selected =
+          match parsed.positionals with [] -> None | target :: _ -> Some target
+        in
+        let result = plugin_inventory ctx paths selected in
+        close_context ctx;
+        (match result with
+        | Error message ->
+            prerr_endline ("Error: " ^ message);
+            1
+        | Ok items ->
+            print_endline (Plugin.check_output items);
+            if List.exists (fun (i : Plugin.inventory_item) -> i.error <> None) items
+            then 1
+            else 0)
+
+let plugin_update_command args =
+  if has_help args then begin
+    print_string plugin_update_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode plugin update" ~value_flags:[]
+        ~bool_flags:[] args
+    with
+    | Error message -> error_exit plugin_update_help message
+    | Ok parsed ->
+        let ctx = load_context () in
+        let paths = Global_paths.current () in
+        let selected =
+          match parsed.positionals with [] -> None | target :: _ -> Some target
+        in
+        let result = plugin_inventory ctx paths selected in
+        close_context ctx;
+        (match result with
+        | Error message ->
+            prerr_endline ("Error: " ^ message);
+            1
+        | Ok items ->
+            List.iter
+              (fun (item : Plugin.inventory_item) ->
+                match item.error with
+                | Some error ->
+                    prerr_endline (Plugin.check_failed_message item error)
+                | None -> ())
+              items;
+            let outdated =
+              List.filter (fun (i : Plugin.inventory_item) -> i.outdated) items
+            in
+            if outdated = [] then begin
+              print_endline Plugin.no_updates_available;
+              if
+                List.exists
+                  (fun (i : Plugin.inventory_item) -> i.error <> None)
+                  items
+              then 1
+              else 0
+            end
+            else
+              List.fold_left
+                (fun code (item : Plugin.inventory_item) ->
+                  (* Update installs into a fresh generation. *)
+                  let base =
+                    Filename.concat
+                      (Filename.concat paths.cache "npm")
+                      (plugin_cache_key item.target)
+                  in
+                  let next =
+                    let generations =
+                      try
+                        Sys.readdir base |> Array.to_list
+                        |> List.filter_map int_of_string_opt
+                      with Sys_error _ -> []
+                    in
+                    List.fold_left max 0 generations + 1
+                  in
+                  let dir = Filename.concat base (string_of_int next) in
+                  mkdir_p dir;
+                  write_file_atomic
+                    (Filename.concat dir "package.json")
+                    "{\"private\":true}\n";
+                  let status, output =
+                    run_capture
+                      [| "npm"; "install"; "--prefix"; dir;
+                         "--ignore-scripts"; "--no-audit"; "--no-fund";
+                         "--save-exact"; item.target |]
+                  in
+                  match status with
+                  | Unix.WEXITED 0 ->
+                      print_endline (Plugin.updated_message item);
+                      code
+                  | _ ->
+                      prerr_endline
+                        (Plugin.update_failed_message item
+                           (String.trim output));
+                      1)
+                0 outdated)
+
 let plugin_command args =
   if
     parent_help_wins [ "list"; "add"; "check"; "update"; "remove" ] args
@@ -3112,21 +4075,10 @@ let plugin_command args =
       0
   | ("--version" | "-v") :: _ -> print_version ()
   | "list" :: rest -> plugin_list_command rest
-  | "add" :: rest ->
-      stub_command ~help:plugin_add_help ~command:"opencode plugin add"
-        ~server_flags:false ~value_flags:[] ~bool_flags:[]
-        ~required:"package" rest
-  | "check" :: rest ->
-      stub_command ~help:plugin_check_help ~command:"opencode plugin check"
-        ~value_flags:[] ~bool_flags:[] rest
-  | "update" :: rest ->
-      stub_command ~help:plugin_update_help
-        ~command:"opencode plugin update" ~value_flags:[] ~bool_flags:[]
-        rest
-  | "remove" :: rest ->
-      stub_command ~help:plugin_remove_help
-        ~command:"opencode plugin remove" ~server_flags:false
-        ~value_flags:[] ~bool_flags:[] ~required:"package" rest
+  | "add" :: rest -> plugin_add_command rest
+  | "check" :: rest -> plugin_check_command rest
+  | "update" :: rest -> plugin_update_command rest
+  | "remove" :: rest -> plugin_remove_command rest
   | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
       error_exit plugin_help
         (Printf.sprintf "Unrecognized flag: %s in command opencode plugin"

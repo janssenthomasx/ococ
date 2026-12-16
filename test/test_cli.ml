@@ -144,6 +144,17 @@ let () =
   assert (Cli.run [| "opencode"; "mcp"; "list" |] = 0);
   assert (Cli.run [| "opencode"; "plugin"; "list" |] = 0);
   assert (Cli.run [| "opencode"; "plugin"; "list"; "--builtin" |] = 0);
+  (* mcp auth/logout + plugin add/check/update/remove real
+     execution (offline paths): unknown server/plugin and invalid
+     target fail, empty inventory succeeds. *)
+  assert (Cli.run [| "opencode"; "mcp"; "auth" |] = 1);
+  assert (Cli.run [| "opencode"; "mcp"; "auth"; "definitelynotaserver" |] = 1);
+  assert (Cli.run [| "opencode"; "mcp"; "logout"; "definitelynotaserver" |] = 1);
+  assert (Cli.run [| "opencode"; "plugin"; "check" |] = 0);
+  assert (Cli.run [| "opencode"; "plugin"; "check"; "definitelynotaplugin" |] = 1);
+  assert (Cli.run [| "opencode"; "plugin"; "update" |] = 0);
+  assert (Cli.run [| "opencode"; "plugin"; "remove"; "definitelynotaplugin" |] = 0);
+  assert (Cli.run [| "opencode"; "plugin"; "add"; "./local" |] = 1);
   (* CLI wiring 3: configured provider/model flows through
      Free_models.prepare + Runner_provider selection; no endpoint
      or key is configured, so the turn fails cleanly (exit 1)
