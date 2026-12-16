@@ -1,0 +1,1576 @@
+(* MCP remote (streamable HTTP) transport and OAuth, mirroring
+   opencode:
+   - transport: core/src/mcp/client.ts opens a
+     StreamableHTTPClientTransport with the configured headers and
+     an auth provider; the legacy session id minted by the server
+     (Mcp-Session-Id) is held by the transport, a 404 (without a
+     JSON-RPC method-not-found body) or the 400 texts of a restarted
+     single-session server mean the session expired, termination is
+     an explicit DELETE bounded by TERMINATE_TIMEOUT (1000ms), and a
+     401 the provider cannot recover from ends in needs_auth while a
+     403 for more scope only fails the one request.
+   - OAuth: core/src/mcp/oauth.ts. A connection never starts a
+     login: it presents the selected credential's access token,
+     refreshes ahead of expiry (30s) only with saved discovery, and
+     on 401 refreshes once; a refresh rejected with invalid_grant /
+     invalid_client / unauthorized_client after a 401 signs the
+     credential out, ahead of expiry it only marks the refresh
+     token spent. Login (authorize) discovers the authorization
+     server (RFC 9728 protected-resource metadata, then RFC 8414 /
+     OpenID metadata, or a configured auth_server_metadata_url),
+     registers a client (static client_id, CIMD, or dynamic
+     registration with both loopback redirect spellings), opens the
+     authorization URL with PKCE S256 and a random state, and
+     exchanges the callback code; the stored credential metadata
+     keeps serverUrl/tokenType/scope/issuer/discovery/client.
+   - CLI text: cli/src/commands/handlers/mcp/auth.ts and logout.ts.
+
+   HTTP goes through the system curl subprocess like
+   provider_transport: headers (including the bearer token) travel
+   in a curl config pipe, never argv. The OAuth flow is a state
+   machine over injected steps so it can be driven by mocks; the
+   browser/loopback listener wiring is the caller's. *)
+
+(* ---------- errors ---------- *)
+
+type challenge = {
+  resource_metadata_url : string option;
+  scope : string option;
+}
+
+type error =
+  | Needs_auth of { server : string; message : string; challenge : challenge }
+  | Session_expired of { server : string }
+  | Http of { status : int; message : string }
+  | Rpc of string
+  | Transport of string
+
+let error_to_string = function
+  | Needs_auth { message; _ } -> message
+  | Session_expired { server } ->
+      Printf.sprintf "MCP session for %s expired" server
+  | Http { status; message } -> Printf.sprintf "HTTP %d: %s" status message
+  | Rpc message -> message
+  | Transport message -> message
+
+let status_of_error = function
+  | Needs_auth { message; _ } -> Mcp.Needs_auth message
+  | error -> Mcp.Failed (error_to_string error)
+
+let requires_authorization url =
+  Printf.sprintf "MCP server \"%s\" requires user authorization" url
+
+(* ---------- WWW-Authenticate ---------- *)
+
+let parse_www_authenticate value =
+  let params = ref [] in
+  let n = String.length value in
+  let i = ref 0 in
+  let skip () =
+    while !i < n && (value.[!i] = ' ' || value.[!i] = ',' || value.[!i] = '\t')
+    do
+      incr i
+    done
+  in
+  skip ();
+  (* scheme *)
+  while !i < n && value.[!i] <> ' ' && value.[!i] <> '\t' do
+    incr i
+  done;
+  let rec loop () =
+    skip ();
+    if !i < n then begin
+      let start = !i in
+      while !i < n && value.[!i] <> '=' && value.[!i] <> ',' do
+        incr i
+      done;
+      if !i < n && value.[!i] = '=' then begin
+        let key =
+          String.lowercase_ascii (String.trim (String.sub value start (!i - start)))
+        in
+        incr i;
+        skip ();
+        let v =
+          if !i < n && value.[!i] = '"' then begin
+            incr i;
+            let buf = Buffer.create 32 in
+            while !i < n && value.[!i] <> '"' do
+              if value.[!i] = '\\' && !i + 1 < n then incr i;
+              Buffer.add_char buf value.[!i];
+              incr i
+            done;
+            if !i < n then incr i;
+            Buffer.contents buf
+          end
+          else begin
+            let start = !i in
+            while !i < n && value.[!i] <> ',' && value.[!i] <> ' ' do
+              incr i
+            done;
+            String.sub value start (!i - start)
+          end
+        in
+        params := (key, v) :: !params;
+        loop ()
+      end
+    end
+  in
+  loop ();
+  {
+    resource_metadata_url = List.assoc_opt "resource_metadata" !params;
+    scope = List.assoc_opt "scope" !params;
+  }
+
+let challenge_of_headers headers =
+  match
+    List.find_opt
+      (fun (name, _) -> String.lowercase_ascii name = "www-authenticate")
+      headers
+  with
+  | Some (_, value) -> parse_www_authenticate value
+  | None -> { resource_metadata_url = None; scope = None }
+
+(* ---------- URL helpers ---------- *)
+
+type url_parts = {
+  scheme : string;
+  authority : string;
+  path : string;
+  query : string option;
+}
+
+let parse_url url =
+  match String.index_opt url ':' with
+  | None -> None
+  | Some colon ->
+      let scheme = String.sub url 0 colon in
+      let rest = String.sub url (colon + 1) (String.length url - colon - 1) in
+      if String.length rest < 2 || String.sub rest 0 2 <> "//" then None
+      else
+        let rest = String.sub rest 2 (String.length rest - 2) in
+        let authority_end =
+          let rec find i =
+            if i >= String.length rest then i
+            else if rest.[i] = '/' || rest.[i] = '?' || rest.[i] = '#' then i
+            else find (i + 1)
+          in
+          find 0
+        in
+        let authority = String.sub rest 0 authority_end in
+        let tail =
+          String.sub rest authority_end (String.length rest - authority_end)
+        in
+        let tail =
+          match String.index_opt tail '#' with
+          | Some i -> String.sub tail 0 i
+          | None -> tail
+        in
+        let path, query =
+          match String.index_opt tail '?' with
+          | Some i ->
+              ( String.sub tail 0 i,
+                Some (String.sub tail (i + 1) (String.length tail - i - 1)) )
+          | None -> (tail, None)
+        in
+        Some { scheme; authority; path; query }
+
+let origin_of parts = parts.scheme ^ "://" ^ parts.authority
+
+let strip_trailing_slash text =
+  let n = String.length text in
+  if n > 0 && text.[n - 1] = '/' then String.sub text 0 (n - 1) else text
+
+(* RFC 9728: the well-known suffix is inserted between origin and
+   the resource path. *)
+let protected_resource_metadata_url url =
+  match parse_url url with
+  | None -> None
+  | Some parts ->
+      let path = if parts.path = "/" then "" else parts.path in
+      Some (origin_of parts ^ "/.well-known/oauth-protected-resource" ^ path)
+
+(* RFC 8414 / OpenID Connect discovery candidates for an issuer. *)
+let authorization_server_metadata_urls issuer =
+  match parse_url issuer with
+  | None -> []
+  | Some parts ->
+      let path = if parts.path = "/" then "" else strip_trailing_slash parts.path in
+      [
+        origin_of parts ^ "/.well-known/oauth-authorization-server" ^ path;
+        origin_of parts ^ "/.well-known/openid-configuration" ^ path;
+        strip_trailing_slash issuer ^ "/.well-known/openid-configuration";
+      ]
+
+(* The resource named for the token request: the configured URL
+   without fragment when the server publishes none; a published
+   resource must cover it. *)
+let select_resource ~configured ~published =
+  let identity =
+    match String.index_opt configured '#' with
+    | Some i -> String.sub configured 0 i
+    | None -> configured
+  in
+  match published with
+  | None -> Ok identity
+  | Some resource ->
+      let covers =
+        resource = identity
+        || (String.length identity > String.length resource
+           && String.sub identity 0 (String.length resource) = resource
+           && identity.[String.length resource] = '/')
+      in
+      if covers then Ok resource
+      else
+        Error
+          (Printf.sprintf "Protected resource %s does not cover %s" resource
+             identity)
+
+let url_encode text =
+  let buf = Buffer.create (String.length text) in
+  String.iter
+    (fun c ->
+      match c with
+      | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '~' ->
+          Buffer.add_char buf c
+      | c -> Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
+    text;
+  Buffer.contents buf
+
+let form_encode fields =
+  fields
+  |> List.map (fun (key, value) -> url_encode key ^ "=" ^ url_encode value)
+  |> String.concat "&"
+
+let query_params url =
+  match parse_url url with
+  | Some { query = Some query; _ } ->
+      query |> String.split_on_char '&'
+      |> List.filter_map (fun pair ->
+             match String.index_opt pair '=' with
+             | Some i ->
+                 Some
+                   ( String.sub pair 0 i,
+                     String.sub pair (i + 1) (String.length pair - i - 1) )
+             | None -> Some (pair, ""))
+  | _ -> []
+
+let percent_decode text =
+  let buf = Buffer.create (String.length text) in
+  let rec loop i =
+    if i < String.length text then
+      if text.[i] = '%' && i + 2 < String.length text then
+        match int_of_string_opt ("0x" ^ String.sub text (i + 1) 2) with
+        | Some code ->
+            Buffer.add_char buf (Char.chr code);
+            loop (i + 3)
+        | None ->
+            Buffer.add_char buf text.[i];
+            loop (i + 1)
+      else if text.[i] = '+' then begin
+        Buffer.add_char buf ' ';
+        loop (i + 1)
+      end
+      else begin
+        Buffer.add_char buf text.[i];
+        loop (i + 1)
+      end
+  in
+  loop 0;
+  Buffer.contents buf
+
+(* ---------- SHA-256 / base64url / PKCE ---------- *)
+
+let sha256 text =
+  let k =
+    [|
+      0x428a2f98l; 0x71374491l; 0xb5c0fbcfl; 0xe9b5dba5l; 0x3956c25bl;
+      0x59f111f1l; 0x923f82a4l; 0xab1c5ed5l; 0xd807aa98l; 0x12835b01l;
+      0x243185bel; 0x550c7dc3l; 0x72be5d74l; 0x80deb1fel; 0x9bdc06a7l;
+      0xc19bf174l; 0xe49b69c1l; 0xefbe4786l; 0x0fc19dc6l; 0x240ca1ccl;
+      0x2de92c6fl; 0x4a7484aal; 0x5cb0a9dcl; 0x76f988dal; 0x983e5152l;
+      0xa831c66dl; 0xb00327c8l; 0xbf597fc7l; 0xc6e00bf3l; 0xd5a79147l;
+      0x06ca6351l; 0x14292967l; 0x27b70a85l; 0x2e1b2138l; 0x4d2c6dfcl;
+      0x53380d13l; 0x650a7354l; 0x766a0abbl; 0x81c2c92el; 0x92722c85l;
+      0xa2bfe8a1l; 0xa81a664bl; 0xc24b8b70l; 0xc76c51a3l; 0xd192e819l;
+      0xd6990624l; 0xf40e3585l; 0x106aa070l; 0x19a4c116l; 0x1e376c08l;
+      0x2748774cl; 0x34b0bcb5l; 0x391c0cb3l; 0x4ed8aa4al; 0x5b9cca4fl;
+      0x682e6ff3l; 0x748f82eel; 0x78a5636fl; 0x84c87814l; 0x8cc70208l;
+      0x90befffal; 0xa4506cebl; 0xbef9a3f7l; 0xc67178f2l;
+    |]
+  in
+  let h =
+    [|
+      0x6a09e667l; 0xbb67ae85l; 0x3c6ef372l; 0xa54ff53al; 0x510e527fl;
+      0x9b05688cl; 0x1f83d9abl; 0x5be0cd19l;
+    |]
+  in
+  let ( +: ) = Int32.add in
+  let rotr x n =
+    Int32.logor (Int32.shift_right_logical x n) (Int32.shift_left x (32 - n))
+  in
+  let len = String.length text in
+  let padded_len = ((len + 9 + 63) / 64) * 64 in
+  let msg = Bytes.make padded_len '\000' in
+  Bytes.blit_string text 0 msg 0 len;
+  Bytes.set msg len '\128';
+  let bits = Int64.mul (Int64.of_int len) 8L in
+  for i = 0 to 7 do
+    Bytes.set msg (padded_len - 1 - i)
+      (Char.chr
+         (Int64.to_int (Int64.logand (Int64.shift_right_logical bits (8 * i)) 0xffL)))
+  done;
+  let w = Array.make 64 0l in
+  for block = 0 to padded_len / 64 - 1 do
+    for i = 0 to 15 do
+      let o = (block * 64) + (i * 4) in
+      w.(i) <-
+        Int32.logor
+          (Int32.shift_left (Int32.of_int (Char.code (Bytes.get msg o))) 24)
+          (Int32.logor
+             (Int32.shift_left (Int32.of_int (Char.code (Bytes.get msg (o + 1)))) 16)
+             (Int32.logor
+                (Int32.shift_left (Int32.of_int (Char.code (Bytes.get msg (o + 2)))) 8)
+                (Int32.of_int (Char.code (Bytes.get msg (o + 3))))))
+    done;
+    for i = 16 to 63 do
+      let s0 =
+        Int32.logxor (rotr w.(i - 15) 7)
+          (Int32.logxor (rotr w.(i - 15) 18)
+             (Int32.shift_right_logical w.(i - 15) 3))
+      in
+      let s1 =
+        Int32.logxor (rotr w.(i - 2) 17)
+          (Int32.logxor (rotr w.(i - 2) 19)
+             (Int32.shift_right_logical w.(i - 2) 10))
+      in
+      w.(i) <- w.(i - 16) +: s0 +: w.(i - 7) +: s1
+    done;
+    let a = ref h.(0) and b = ref h.(1) and c = ref h.(2) and d = ref h.(3) in
+    let e = ref h.(4) and f = ref h.(5) and g = ref h.(6) and hh = ref h.(7) in
+    for i = 0 to 63 do
+      let s1 = Int32.logxor (rotr !e 6) (Int32.logxor (rotr !e 11) (rotr !e 25)) in
+      let ch =
+        Int32.logxor (Int32.logand !e !f)
+          (Int32.logand (Int32.lognot !e) !g)
+      in
+      let t1 = !hh +: s1 +: ch +: k.(i) +: w.(i) in
+      let s0 = Int32.logxor (rotr !a 2) (Int32.logxor (rotr !a 13) (rotr !a 22)) in
+      let maj =
+        Int32.logxor (Int32.logand !a !b)
+          (Int32.logxor (Int32.logand !a !c) (Int32.logand !b !c))
+      in
+      let t2 = s0 +: maj in
+      hh := !g; g := !f; f := !e; e := !d +: t1;
+      d := !c; c := !b; b := !a; a := t1 +: t2
+    done;
+    h.(0) <- h.(0) +: !a; h.(1) <- h.(1) +: !b;
+    h.(2) <- h.(2) +: !c; h.(3) <- h.(3) +: !d;
+    h.(4) <- h.(4) +: !e; h.(5) <- h.(5) +: !f;
+    h.(6) <- h.(6) +: !g; h.(7) <- h.(7) +: !hh
+  done;
+  let out = Bytes.create 32 in
+  Array.iteri
+    (fun i value ->
+      for j = 0 to 3 do
+        Bytes.set out ((i * 4) + j)
+          (Char.chr
+             (Int32.to_int
+                (Int32.logand
+                   (Int32.shift_right_logical value (24 - (8 * j)))
+                   0xffl)))
+      done)
+    h;
+  Bytes.to_string out
+
+let base64url text =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  in
+  let buf = Buffer.create ((String.length text + 2) / 3 * 4) in
+  let n = String.length text in
+  let rec loop i =
+    if i < n then begin
+      let a = Char.code text.[i] in
+      let b = if i + 1 < n then Char.code text.[i + 1] else 0 in
+      let c = if i + 2 < n then Char.code text.[i + 2] else 0 in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      if i + 1 < n then
+        Buffer.add_char buf alphabet.[((b land 15) lsl 2) lor (c lsr 6)];
+      if i + 2 < n then Buffer.add_char buf alphabet.[c land 63];
+      loop (i + 3)
+    end
+  in
+  loop 0;
+  Buffer.contents buf
+
+let random_bytes count =
+  let ic = open_in_bin "/dev/urandom" in
+  let bytes = Bytes.create count in
+  really_input ic bytes 0 count;
+  close_in ic;
+  Bytes.to_string bytes
+
+(* state is 32 random bytes, base64url (oauth.ts authorize). *)
+let new_state () = base64url (random_bytes 32)
+let new_code_verifier () = base64url (random_bytes 32)
+let code_challenge verifier = base64url (sha256 verifier)
+
+(* ---------- OAuth discovery / metadata ---------- *)
+
+let client_metadata_url = "https://opencode.ai/oauth/opencode/client.json"
+let refresh_ahead_ms = 30_000
+
+type server_metadata = {
+  issuer : string option;
+  authorization_endpoint : string option;
+  token_endpoint : string option;
+  registration_endpoint : string option;
+  scopes_supported : string list;
+  client_id_metadata_document_supported : bool;
+  token_endpoint_auth_methods_supported : string list;
+}
+
+let string_field fields key =
+  match List.assoc_opt key fields with
+  | Some (Json.String text) -> Some text
+  | _ -> None
+
+let string_list_field fields key =
+  match List.assoc_opt key fields with
+  | Some (Json.Array items) ->
+      List.filter_map (function Json.String text -> Some text | _ -> None) items
+  | _ -> []
+
+let decode_server_metadata = function
+  | Json.Object fields ->
+      Some
+        {
+          issuer = string_field fields "issuer";
+          authorization_endpoint = string_field fields "authorization_endpoint";
+          token_endpoint = string_field fields "token_endpoint";
+          registration_endpoint = string_field fields "registration_endpoint";
+          scopes_supported = string_list_field fields "scopes_supported";
+          client_id_metadata_document_supported =
+            (match List.assoc_opt "client_id_metadata_document_supported" fields with
+             | Some (Json.Bool flag) -> flag
+             | _ -> false);
+          token_endpoint_auth_methods_supported =
+            string_list_field fields "token_endpoint_auth_methods_supported";
+        }
+  | _ -> None
+
+type resource_metadata = {
+  resource : string option;
+  authorization_servers : string list;
+  scopes_supported : string list;
+}
+
+let decode_resource_metadata = function
+  | Json.Object fields ->
+      Some
+        {
+          resource = string_field fields "resource";
+          authorization_servers =
+            string_list_field fields "authorization_servers";
+          scopes_supported = string_list_field fields "scopes_supported";
+        }
+  | _ -> None
+
+type discovery = {
+  authorization_server : string;
+  metadata : server_metadata option;
+  resource : string option;
+}
+
+(* CIMD needs the server to advertise it and accept public clients,
+   and a configured client_id / redirect_uri always wins. *)
+let registration_kind ~oauth ~metadata =
+  let configured =
+    match oauth with
+    | Mcp.Oauth_config config -> config
+    | Mcp.Oauth_default | Mcp.Oauth_disabled ->
+        {
+          Mcp.client_id = None;
+          client_secret = None;
+          scope = None;
+          callback_port = None;
+          redirect_uri = None;
+          auth_server_metadata_url = None;
+        }
+  in
+  if configured.client_id <> None then `Static
+  else if
+    configured.redirect_uri = None
+    &&
+    match metadata with
+    | Some metadata ->
+        metadata.client_id_metadata_document_supported
+        && List.mem "none" metadata.token_endpoint_auth_methods_supported
+    | None -> false
+  then `Cimd
+  else `Dynamic
+
+(* provider() clientMetadata *)
+let client_metadata ~redirect_uris ~scope ~has_secret =
+  Json.Object
+    ([
+       ( "redirect_uris",
+         Json.Array (List.map (fun uri -> Json.String uri) redirect_uris) );
+       ("client_name", Json.String "opencode");
+       ("client_uri", Json.String "https://opencode.ai");
+       ( "logo_uri",
+         Json.String "https://opencode.ai/web-app-manifest-512x512.png" );
+       ( "grant_types",
+         Json.Array [ Json.String "authorization_code"; Json.String "refresh_token" ] );
+       ("response_types", Json.Array [ Json.String "code" ]);
+       ( "token_endpoint_auth_method",
+         Json.String (if has_secret then "client_secret_post" else "none") );
+     ]
+    @ match scope with
+      | Some scope -> [ ("scope", Json.String scope) ]
+      | None -> [])
+
+type client_information = {
+  client_id : string;
+  client_secret : string option;
+  redirect_uris : string list option;
+  raw : Json.t;
+}
+
+let decode_client_information = function
+  | Json.Object fields as raw -> (
+      match string_field fields "client_id" with
+      | Some client_id ->
+          Some
+            {
+              client_id;
+              client_secret = string_field fields "client_secret";
+              redirect_uris =
+                (match List.assoc_opt "redirect_uris" fields with
+                 | Some (Json.Array _) ->
+                     Some (string_list_field fields "redirect_uris")
+                 | _ -> None);
+              raw;
+            }
+      | None -> None)
+  | _ -> None
+
+(* A client without registered redirect URIs (CIMD) is not tied to
+   one port; otherwise every redirect of this login must be listed. *)
+let covers_redirects client registered =
+  match client.redirect_uris with
+  | None -> true
+  | Some uris -> List.for_all (fun uri -> List.mem uri uris) registered
+
+let loopback_redirects ~port ~path =
+  [
+    Printf.sprintf "http://127.0.0.1:%d%s" port path;
+    Printf.sprintf "http://localhost:%d%s" port path;
+  ]
+
+(* ---------- authorization request / callback ---------- *)
+
+let authorization_url ~endpoint ~client_id ~redirect_uri ~scope ~state
+    ~verifier ~resource =
+  let params =
+    [
+      ("response_type", "code");
+      ("client_id", client_id);
+      ("redirect_uri", redirect_uri);
+      ("state", state);
+      ("code_challenge", code_challenge verifier);
+      ("code_challenge_method", "S256");
+    ]
+    @ (match scope with Some scope -> [ ("scope", scope) ] | None -> [])
+    @ match resource with Some resource -> [ ("resource", resource) ] | None -> []
+  in
+  let separator = if String.contains endpoint '?' then "&" else "?" in
+  endpoint ^ separator ^ form_encode params
+
+(* redirectToAuthorization guards the scheme and adds Google's
+   access_type=offline when absent. *)
+let prepare_authorization_url ~server_url url =
+  match parse_url url with
+  | Some parts when parts.scheme = "http" || parts.scheme = "https" ->
+      let host =
+        match String.index_opt parts.authority ':' with
+        | Some i -> String.sub parts.authority 0 i
+        | None -> parts.authority
+      in
+      if
+        host = "accounts.google.com"
+        && not (List.mem_assoc "access_type" (query_params url))
+      then
+        Ok
+          (url
+          ^ (if String.contains url '?' then "&" else "?")
+          ^ "access_type=offline")
+      else Ok url
+  | Some parts ->
+      Error
+        (Printf.sprintf
+           "MCP server \"%s\" returned a %s: authorization URL; only http and https are supported"
+           server_url parts.scheme)
+  | None ->
+      Error
+        (Printf.sprintf
+           "MCP server \"%s\" returned an invalid authorization URL" server_url)
+
+type callback =
+  | Callback_code of { code : string; iss : string option; host : string option }
+  | Callback_wait (* no OAuth parameters: keep waiting *)
+  | Callback_cancelled
+  | Callback_error of string
+
+let parse_callback ~state ~host url =
+  let params =
+    query_params url
+    |> List.map (fun (key, value) -> (key, percent_decode value))
+  in
+  let get key = List.assoc_opt key params in
+  match get "error_description" with
+  | Some description -> Callback_error description
+  | None -> (
+      match get "error" with
+      | Some error ->
+          if error = "access_denied" && get "state" = Some state then
+            Callback_cancelled
+          else Callback_error error
+      | None -> (
+          match (get "state", get "code") with
+          | None, None -> Callback_wait
+          | Some returned, _ when returned <> state ->
+              Callback_error "OAuth state mismatch"
+          | _, None -> Callback_error "Missing authorization code"
+          | _, Some code ->
+              Callback_code { code; iss = get "iss"; host }))
+
+(* ---------- token exchange / refresh ---------- *)
+
+type tokens = {
+  access_token : string;
+  refresh_token : string option;
+  expires_in : int option;
+  scope : string option;
+  token_type : string option;
+  issuer : string option;
+}
+
+let decode_tokens = function
+  | Json.Object fields -> (
+      match string_field fields "access_token" with
+      | Some access_token ->
+          Ok
+            {
+              access_token;
+              refresh_token = string_field fields "refresh_token";
+              expires_in =
+                (match List.assoc_opt "expires_in" fields with
+                 | Some value -> Json.as_int value
+                 | None -> None);
+              scope = string_field fields "scope";
+              token_type = string_field fields "token_type";
+              issuer = string_field fields "issuer";
+            }
+      | None -> Error "OAuth token response did not include an access_token")
+  | _ -> Error "OAuth token response was not an object"
+
+let token_request_body ~grant ~client ~redirect_uri ~code ~verifier
+    ~refresh_token ~scope ~resource =
+  let fields =
+    [ ("grant_type", grant); ("client_id", client.client_id) ]
+    @ (match client.client_secret with
+       | Some secret -> [ ("client_secret", secret) ]
+       | None -> [])
+    @ (match code with Some code -> [ ("code", code) ] | None -> [])
+    @ (match redirect_uri with
+       | Some uri -> [ ("redirect_uri", uri) ]
+       | None -> [])
+    @ (match verifier with
+       | Some verifier -> [ ("code_verifier", verifier) ]
+       | None -> [])
+    @ (match refresh_token with
+       | Some token -> [ ("refresh_token", token) ]
+       | None -> [])
+    @ (match scope with Some scope -> [ ("scope", scope) ] | None -> [])
+    @ match resource with
+      | Some resource -> [ ("resource", resource) ]
+      | None -> []
+  in
+  form_encode fields
+
+(* toCredential: expires 0 means no lifetime; metadata keeps what a
+   refresh or the next login reads. *)
+let credential_of_tokens ~method_id ~server_url ~tokens ~client ~discovery
+    ~requested_scope ~now_ms =
+  let expires =
+    match tokens.expires_in with
+    | Some seconds when seconds <> 0 -> now_ms + (seconds * 1000)
+    | _ -> 0
+  in
+  let scope =
+    match tokens.scope with Some _ as scope -> scope | None -> requested_scope
+  in
+  let metadata =
+      ([ ("serverUrl", Json.String server_url) ]
+      @ (match tokens.token_type with
+         | Some token_type -> [ ("tokenType", Json.String token_type) ]
+         | None -> [])
+      @ (match scope with
+         | Some scope -> [ ("scope", Json.String scope) ]
+         | None -> [])
+      @ (match tokens.issuer with
+         | Some issuer -> [ ("issuer", Json.String issuer) ]
+         | None -> [])
+      @ (match discovery with
+         | Some discovery ->
+             [
+               ( "discovery",
+                 Json.Object
+                   [
+                     ( "authorizationServer",
+                       Json.String discovery.authorization_server );
+                     ( "resource",
+                       Json.String
+                         (Option.value ~default:server_url discovery.resource) );
+                   ] );
+             ]
+         | None -> [])
+      @ match client with
+        | Some client -> [ ("client", client.raw) ]
+        | None -> [])
+  in
+  Credential.OAuth
+    {
+      method_id;
+      access = tokens.access_token;
+      refresh = Option.value ~default:"" tokens.refresh_token;
+      expires;
+      metadata = Some metadata;
+    }
+
+let metadata_field credential key =
+  match credential with
+  | Credential.OAuth { metadata = Some fields; _ } ->
+      List.assoc_opt key fields
+  | _ -> None
+
+let client_from_credential credential =
+  match metadata_field credential "client" with
+  | Some raw -> decode_client_information raw
+  | None -> None
+
+let discovery_from_credential credential =
+  match metadata_field credential "discovery" with
+  | Some (Json.Object fields) -> (
+      match string_field fields "authorizationServer" with
+      | Some authorization_server ->
+          Some
+            {
+              authorization_server;
+              metadata = None;
+              resource = string_field fields "resource";
+            }
+      | None -> None)
+  | _ -> None
+
+(* Refresh rejections: only a new login helps. *)
+let refresh_rejected code =
+  List.mem code [ "invalid_grant"; "invalid_client"; "unauthorized_client" ]
+
+type refresh_decision =
+  | Present of string option
+  | Refresh_ahead
+  | Needs_login
+
+(* connectProvider token(): refresh ahead only when a refresh token
+   exists, it is not spent, discovery was saved, and expiry is due
+   within REFRESH_AHEAD. *)
+let token_decision ~now_ms ~spent credential =
+  match credential with
+  | Some
+      (Credential.OAuth { access; refresh; _ } as value) ->
+      if
+        refresh <> "" && Some refresh <> spent
+        && discovery_from_credential value <> None
+        && Credential.expiring ~margin_ms:refresh_ahead_ms ~now_ms value
+      then Refresh_ahead
+      else Present (Some access)
+  | _ -> Present None
+
+(* onUnauthorized: no refresh token ends in needs_auth; a rejected
+   refresh after a 401 signs out, a transient failure keeps the
+   credential. *)
+type unauthorized_outcome =
+  | Retry_with_new_token
+  | Sign_out_and_needs_auth
+  | Keep_and_fail of string
+
+let unauthorized_outcome ~has_refresh ~refresh_result =
+  if not has_refresh then Sign_out_and_needs_auth
+  else
+    match refresh_result with
+    | Ok () -> Retry_with_new_token
+    | Error code when refresh_rejected code -> Sign_out_and_needs_auth
+    | Error code ->
+        Keep_and_fail
+          (Printf.sprintf "Could not refresh the OAuth token: %s" code)
+
+(* ---------- authorize flow (state machine over injected steps) ---------- *)
+
+type authorize_steps = {
+  discover : unit -> (discovery, string) result;
+  register : discovery -> (client_information, string) result;
+  open_url : string -> (unit, string) result;
+  wait_callback : unit -> (callback, string) result;
+  exchange :
+    discovery ->
+    client_information ->
+    code:string ->
+    redirect_uri:string ->
+    verifier:string ->
+    (tokens, string) result;
+}
+
+type authorize_result = {
+  url : string;
+  instructions : string;
+  credential : Credential.value;
+}
+
+let authorize_instructions name =
+  Printf.sprintf
+    "Authorize %s in your browser. This window will close automatically." name
+
+let run_authorize ~name ~server_url ~method_id ~scope ~redirect_uri ~state
+    ~verifier ~now_ms steps =
+  match steps.discover () with
+  | Error _ as error -> error
+  | Ok discovery -> (
+      match steps.register discovery with
+      | Error _ as error -> error
+      | Ok client -> (
+          let endpoint =
+            match discovery.metadata with
+            | Some { authorization_endpoint = Some endpoint; _ } -> endpoint
+            | _ -> discovery.authorization_server ^ "/authorize"
+          in
+          let resource =
+            match select_resource ~configured:server_url
+                    ~published:discovery.resource with
+            | Ok resource -> Some resource
+            | Error _ -> None
+          in
+          let url =
+            authorization_url ~endpoint ~client_id:client.client_id
+              ~redirect_uri ~scope ~state ~verifier ~resource
+          in
+          match prepare_authorization_url ~server_url url with
+          | Error _ as error -> error
+          | Ok url -> (
+              match steps.open_url url with
+              | Error _ as error -> error
+              | Ok () -> (
+                  let rec wait () =
+                    match steps.wait_callback () with
+                    | Error _ as error -> error
+                    | Ok Callback_wait -> wait ()
+                    | Ok Callback_cancelled ->
+                        Error "OAuth authorization was cancelled"
+                    | Ok (Callback_error message) -> Error message
+                    | Ok (Callback_code { code; _ }) -> (
+                        match
+                          steps.exchange discovery client ~code ~redirect_uri
+                            ~verifier
+                        with
+                        | Error _ as error -> error
+                        | Ok tokens ->
+                            Ok
+                              {
+                                url;
+                                instructions = authorize_instructions name;
+                                credential =
+                                  credential_of_tokens ~method_id ~server_url
+                                    ~tokens ~client:(Some client)
+                                    ~discovery:(Some discovery)
+                                    ~requested_scope:scope ~now_ms;
+                              })
+                  in
+                  wait ()))))
+
+(* ---------- mcp auth / logout CLI text ---------- *)
+
+let auth_intro = "Authenticate an MCP server"
+let auth_no_servers = "No OAuth-capable MCP servers configured"
+
+let auth_example_info =
+  "Remote MCP servers support OAuth by default. Add one with `opencode mcp add` or in opencode.json:\n\n  \"mcp\": {\n    \"servers\": {\n      \"my-server\": {\n        \"type\": \"remote\",\n        \"url\": \"https://example.com/mcp\"\n      }\n    }\n  }"
+
+let auth_not_found name = Printf.sprintf "MCP server not found: %s" name
+
+let auth_not_oauth_capable name =
+  Printf.sprintf "MCP server \"%s\" is not an OAuth-capable remote server" name
+
+let auth_expired name =
+  Printf.sprintf "%s has expired credentials. Re-authenticating..." name
+
+let auth_already_valid name =
+  Printf.sprintf "%s already has valid credentials. Re-authenticate?" name
+
+let auth_pass_name =
+  "Pass an MCP server name when running without an interactive terminal"
+
+let status_hint = function
+  | Mcp.Needs_auth _ -> Some "needs authentication"
+  | Mcp.Failed _ -> Some "failed"
+  | Mcp.Disabled -> Some "disabled"
+  | Mcp.Connected | Mcp.Pending -> None
+
+type auth_choice = {
+  integration_id : string;
+  label : string;
+  connected : bool;
+  hint : string option;
+}
+
+(* mcpAuthChoices: only servers whose integration offers an oauth
+   method, sorted by label then id. *)
+let auth_choices servers =
+  servers
+  |> List.filter (fun (_, _, oauth_capable, _) -> oauth_capable)
+  |> List.map (fun (name, integration_id, _, (status, connected)) ->
+         { integration_id; label = name; connected; hint = status_hint status })
+  |> List.sort (fun a b ->
+         match String.compare a.label b.label with
+         | 0 -> String.compare a.integration_id b.integration_id
+         | order -> order)
+
+let logout_no_credentials name =
+  Printf.sprintf "No stored credentials for %s" name
+
+let logout_removed name =
+  Printf.sprintf "Removed OAuth credentials for %s" name
+
+(* identityProvider refusal text *)
+let identity_refused ~server ~identity =
+  Printf.sprintf
+    "MCP server \"%s\" refused the %s token. Sign in to %s again in /connect."
+    server identity identity
+
+(* ---------- streamable HTTP transport ---------- *)
+
+type auth_provider = {
+  token : unit -> string option;
+  on_unauthorized : challenge -> (unit, string) result;
+}
+
+let anonymous_provider =
+  { token = (fun () -> None); on_unauthorized = (fun _ -> Error "no credential") }
+
+type http_response = {
+  status : int;
+  headers : (string * string) list;
+  body : string;
+}
+
+let curl_escape value =
+  let buf = Buffer.create (String.length value + 8) in
+  String.iter
+    (fun c ->
+      match c with
+      | '"' -> Buffer.add_string buf "\\\""
+      | '\\' -> Buffer.add_string buf "\\\\"
+      | '\n' | '\r' -> ()
+      | c -> Buffer.add_char buf c)
+    value;
+  Buffer.contents buf
+
+let write_all fd text =
+  let bytes = Bytes.of_string text in
+  let rec loop offset =
+    if offset < Bytes.length bytes then
+      let written = Unix.write fd bytes offset (Bytes.length bytes - offset) in
+      loop (offset + written)
+  in
+  loop 0
+
+(* One HTTP request through curl. Headers go in a config pipe so the
+   bearer token never reaches argv; the body goes on stdin. *)
+let http_request ?(curl_path = "curl") ~method_name ~url ~headers ~body
+    ~timeout_ms () =
+  let config_r, config_w = Unix.pipe ~cloexec:false () in
+  Unix.set_close_on_exec config_w;
+  let body_r, body_w = Unix.pipe () in
+  let out_r, out_w = Unix.pipe () in
+  Unix.set_close_on_exec body_w;
+  Unix.set_close_on_exec out_r;
+  let err_path = Filename.temp_file "opencode-mcp-" ".err" in
+  let err_fd = Unix.openfile err_path [ Unix.O_RDWR ] 0o600 in
+  Unix.unlink err_path;
+  Unix.set_close_on_exec err_fd;
+  let args =
+    [|
+      curl_path; "-sS"; "-N"; "--no-buffer"; "-i"; "-X"; method_name;
+      "-K"; Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
+      "--data-binary"; "@-"; url;
+    |]
+  in
+  match
+    (try Ok (Unix.create_process curl_path args body_r out_w err_fd)
+     with Unix.Unix_error (err, _, _) -> Error (Unix.error_message err))
+  with
+  | Error message ->
+      List.iter
+        (fun fd -> try Unix.close fd with _ -> ())
+        [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
+      Error (Transport message)
+  | Ok pid ->
+      Unix.close config_r;
+      Unix.close body_r;
+      Unix.close out_w;
+      let config =
+        headers
+        |> List.map (fun (name, value) ->
+               Printf.sprintf "header = \"%s: %s\"\n" name (curl_escape value))
+        |> String.concat ""
+      in
+      (try write_all config_w config with _ -> ());
+      Unix.close config_w;
+      (try write_all body_w body with _ -> ());
+      Unix.close body_w;
+      let deadline = Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.0) in
+      let buf = Buffer.create 8192 in
+      let chunk = Bytes.create 8192 in
+      let timed_out = ref false in
+      let rec read_loop () =
+        let remaining = deadline -. Unix.gettimeofday () in
+        if remaining <= 0.0 then timed_out := true
+        else
+          match Unix.select [ out_r ] [] [] remaining with
+          | [], _, _ -> timed_out := true
+          | _ -> (
+              match Unix.read out_r chunk 0 (Bytes.length chunk) with
+              | 0 -> ()
+              | count ->
+                  Buffer.add_subbytes buf chunk 0 count;
+                  read_loop ())
+      in
+      read_loop ();
+      if !timed_out then (try Unix.kill pid Sys.sigkill with _ -> ());
+      let _, status = Unix.waitpid [] pid in
+      Unix.close out_r;
+      let stderr_text =
+        let size = (Unix.fstat err_fd).Unix.st_size in
+        ignore (Unix.lseek err_fd 0 Unix.SEEK_SET);
+        let bytes = Bytes.create size in
+        let rec fill offset =
+          if offset < size then
+            fill (offset + Unix.read err_fd bytes offset (size - offset))
+        in
+        fill 0;
+        Bytes.to_string bytes
+      in
+      Unix.close err_fd;
+      if !timed_out then
+        Error
+          (Transport
+             (Printf.sprintf "MCP request timed out after %dms" timeout_ms))
+      else
+        match status with
+        | Unix.WEXITED 0 ->
+            let raw = Buffer.contents buf in
+            (* Skip interim 1xx header blocks. *)
+            let rec split raw =
+              match String.index_opt raw '\n' with
+              | None -> None
+              | Some _ -> (
+                  let header_end =
+                    let rec find i =
+                      if i + 3 < String.length raw
+                         && String.sub raw i 4 = "\r\n\r\n"
+                      then Some (i, 4)
+                      else if
+                        i + 1 < String.length raw
+                        && String.sub raw i 2 = "\n\n"
+                      then Some (i, 2)
+                      else if i < String.length raw then find (i + 1)
+                      else None
+                    in
+                    find 0
+                  in
+                  match header_end with
+                  | None -> None
+                  | Some (index, sep) ->
+                      let head = String.sub raw 0 index in
+                      let body =
+                        String.sub raw (index + sep)
+                          (String.length raw - index - sep)
+                      in
+                      let lines =
+                        head |> String.split_on_char '\n'
+                        |> List.map String.trim
+                      in
+                      (match lines with
+                       | status_line :: header_lines ->
+                           let code =
+                             match String.split_on_char ' ' status_line with
+                             | _ :: code :: _ -> int_of_string_opt code
+                             | _ -> None
+                           in
+                           (match code with
+                            | Some code when code >= 100 && code < 200 ->
+                                split body
+                            | Some code ->
+                                let headers =
+                                  header_lines
+                                  |> List.filter_map (fun line ->
+                                         match String.index_opt line ':' with
+                                         | Some i ->
+                                             Some
+                                               ( String.lowercase_ascii
+                                                   (String.trim
+                                                      (String.sub line 0 i)),
+                                                 String.trim
+                                                   (String.sub line (i + 1)
+                                                      (String.length line
+                                                     - i - 1)) )
+                                         | None -> None)
+                                in
+                                Some { status = code; headers; body }
+                            | None -> None)
+                       | [] -> None))
+            in
+            (match split raw with
+             | Some response -> Ok response
+             | None -> Error (Transport "Invalid HTTP response from MCP server"))
+        | Unix.WEXITED code ->
+            let detail = String.trim stderr_text in
+            Error
+              (Transport
+                 (if detail = "" then
+                    Printf.sprintf "curl exited with code %d" code
+                  else detail))
+        | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
+            Error (Transport "Connection lost while reading the response")
+
+type client = {
+  name : string;
+  directory : string;
+  config : Mcp.remote;
+  provider : auth_provider;
+  mutable session_id : string option;
+  mutable next_id : int;
+  mutable protocol_version : string option;
+  mutable server_info : Json.t option;
+  mutable capabilities : Json.t option;
+  mutable closed : bool;
+  mutable session_reported : bool;
+}
+
+let terminate_timeout_ms = 1_000
+
+let request_headers client =
+  let base =
+    [
+      ("accept", "application/json, text/event-stream");
+      ("content-type", "application/json");
+    ]
+    @ (match client.session_id with
+       | Some id -> [ ("mcp-session-id", id) ]
+       | None -> [])
+    @ (match client.protocol_version with
+       | Some version -> [ ("mcp-protocol-version", version) ]
+       | None -> [])
+    @ Option.value ~default:[] client.config.headers
+  in
+  match client.provider.token () with
+  | Some token -> base @ [ ("authorization", "Bearer " ^ token) ]
+  | None -> base
+
+let is_method_not_found body =
+  match Json.parse body with
+  | Ok (Json.Object fields) -> (
+      match List.assoc_opt "error" fields with
+      | Some (Json.Object error) -> (
+          match List.assoc_opt "code" error with
+          | Some value -> Json.as_int value = Some (-32601)
+          | None -> false)
+      | _ -> false)
+  | _ -> false
+
+let contains text needle =
+  let n = String.length text and m = String.length needle in
+  let rec loop i =
+    i + m <= n && (String.sub text i m = needle || loop (i + 1))
+  in
+  m = 0 || loop 0
+
+(* client.ts failure(): session expiry only counts once a session id
+   is held; a 403 scope refusal fails the one request. *)
+let classify_failure client response =
+  if response.status = 401 then
+    Needs_auth
+      {
+        server = client.name;
+        message = requires_authorization client.config.url;
+        challenge = challenge_of_headers response.headers;
+      }
+  else if
+    client.session_id <> None
+    && ((response.status = 404 && not (is_method_not_found response.body))
+       || (response.status = 400
+          && (contains response.body "Bad Request: Server not initialized"
+             || contains response.body "No valid session ID provided")))
+  then begin
+    client.session_reported <- true;
+    Session_expired { server = client.name }
+  end
+  else
+    Http
+      {
+        status = response.status;
+        message =
+          (let body = String.trim response.body in
+           if body = "" then
+             Printf.sprintf "MCP request failed with HTTP %d" response.status
+           else body);
+      }
+
+(* A response body is one JSON message or an SSE stream of them. *)
+let messages_of_response response =
+  let content_type =
+    List.assoc_opt "content-type" response.headers
+    |> Option.value ~default:""
+    |> String.lowercase_ascii
+  in
+  if contains content_type "text/event-stream" then
+    let parser = Stream.create () in
+    let payloads = Stream.feed parser response.body @ Stream.finish parser in
+    List.filter_map
+      (fun payload ->
+        match Json.parse payload with Ok value -> Some value | Error _ -> None)
+      payloads
+  else
+    match Json.parse (String.trim response.body) with
+    | Ok value -> [ value ]
+    | Error _ -> []
+
+let post client ~timeout_ms body =
+  let attempt () =
+    http_request ~method_name:"POST" ~url:client.config.url
+      ~headers:(request_headers client) ~body ~timeout_ms ()
+  in
+  match attempt () with
+  | Error _ as error -> error
+  | Ok response when response.status = 401 -> (
+      (* One refresh-and-retry; a connection never starts a login. *)
+      let challenge = challenge_of_headers response.headers in
+      match client.provider.on_unauthorized challenge with
+      | Error _ -> Error (classify_failure client response)
+      | Ok () -> (
+          match attempt () with
+          | Error _ as error -> error
+          | Ok retry ->
+              if retry.status >= 400 then Error (classify_failure client retry)
+              else Ok retry))
+  | Ok response ->
+      if response.status >= 400 then Error (classify_failure client response)
+      else Ok response
+
+let capture_session client response =
+  match List.assoc_opt "mcp-session-id" response.headers with
+  | Some id when id <> "" -> client.session_id <- Some id
+  | _ -> ()
+
+let notify client ~timeout_ms method_name params =
+  let body =
+    Json.to_string
+      (Json.Object
+         [
+           ("jsonrpc", Json.String "2.0");
+           ("method", Json.String method_name);
+           ("params", params);
+         ])
+  in
+  match post client ~timeout_ms body with
+  | Ok response ->
+      capture_session client response;
+      Ok ()
+  | Error _ as error -> error
+
+(* Answer server-initiated requests that arrive in a response stream
+   (ping, roots/list), mirroring the stdio client's handlers. *)
+let answer_server_request client ~timeout_ms message =
+  match message with
+  | Json.Object fields -> (
+      match (List.assoc_opt "id" fields, List.assoc_opt "method" fields) with
+      | Some id, Some (Json.String "ping") ->
+          let body =
+            Json.to_string
+              (Json.Object
+                 [
+                   ("jsonrpc", Json.String "2.0");
+                   ("id", id);
+                   ("result", Json.Object []);
+                 ])
+          in
+          ignore (post client ~timeout_ms body)
+      | Some id, Some (Json.String "roots/list") ->
+          let body =
+            Json.to_string
+              (Json.Object
+                 [
+                   ("jsonrpc", Json.String "2.0");
+                   ("id", id);
+                   ( "result",
+                     Json.Object
+                       [
+                         ( "roots",
+                           Json.Array
+                             [
+                               Json.Object
+                                 [
+                                   ( "uri",
+                                     Json.String (Mcp.file_uri client.directory) );
+                                   ("name", Json.String client.directory);
+                                 ];
+                             ] );
+                       ] );
+                 ])
+          in
+          ignore (post client ~timeout_ms body)
+      | Some id, Some (Json.String _) ->
+          let body =
+            Json.to_string
+              (Json.Object
+                 [
+                   ("jsonrpc", Json.String "2.0");
+                   ("id", id);
+                   ( "error",
+                     Json.Object
+                       [
+                         ("code", Json.Number "-32601");
+                         ("message", Json.String "Method not found");
+                       ] );
+                 ])
+          in
+          ignore (post client ~timeout_ms body)
+      | _ -> ())
+  | _ -> ()
+
+let request client ~timeout_ms method_name params =
+  let id = client.next_id in
+  client.next_id <- id + 1;
+  let body =
+    Json.to_string
+      (Json.Object
+         [
+           ("jsonrpc", Json.String "2.0");
+           ("id", Json.Number (string_of_int id));
+           ("method", Json.String method_name);
+           ("params", params);
+         ])
+  in
+  match post client ~timeout_ms body with
+  | Error _ as error -> error
+  | Ok response ->
+      capture_session client response;
+      let messages = messages_of_response response in
+      let result = ref None in
+      List.iter
+        (fun message ->
+          match message with
+          | Json.Object fields -> (
+              match List.assoc_opt "id" fields with
+              | Some value when Json.as_int value = Some id -> (
+                  match List.assoc_opt "error" fields with
+                  | Some (Json.Object error) ->
+                      result :=
+                        Some
+                          (Error
+                             (Rpc
+                                (match string_field error "message" with
+                                 | Some text -> text
+                                 | None -> Json.to_string (Json.Object error))))
+                  | _ ->
+                      result :=
+                        Some
+                          (Ok
+                             (Option.value ~default:Json.Null
+                                (List.assoc_opt "result" fields))))
+              | _ ->
+                  if List.mem_assoc "method" fields then
+                    answer_server_request client ~timeout_ms message)
+          | _ -> ())
+        messages;
+      (match !result with
+       | Some result -> result
+       | None ->
+           Error
+             (Transport
+                (Printf.sprintf "MCP server %s returned no response to %s"
+                   client.name method_name)))
+
+let initialize ?(version = "unknown") ?(elicitation = false) ~timeout_ms client =
+  let capabilities =
+    Json.Object
+      ((if elicitation then
+          [
+            ( "elicitation",
+              Json.Object [ ("form", Json.Object []); ("url", Json.Object []) ] );
+          ]
+        else [])
+      @ [ ("roots", Json.Object []) ])
+  in
+  let params =
+    Json.Object
+      [
+        ("protocolVersion", Json.String Mcp.legacy_protocol_version);
+        ("capabilities", capabilities);
+        ( "clientInfo",
+          Json.Object
+            [ ("name", Json.String "opencode"); ("version", Json.String version) ] );
+      ]
+  in
+  match request client ~timeout_ms "initialize" params with
+  | Error _ as error -> error
+  | Ok result ->
+      (match result with
+       | Json.Object fields ->
+           client.protocol_version <-
+             (match string_field fields "protocolVersion" with
+              | Some _ as version -> version
+              | None -> Some Mcp.legacy_protocol_version);
+           client.server_info <- List.assoc_opt "serverInfo" fields;
+           client.capabilities <- List.assoc_opt "capabilities" fields
+       | _ -> ());
+      notify client ~timeout_ms "notifications/initialized" (Json.Object [])
+
+let connect_remote ?version ?(provider = anonymous_provider) ~directory ~name
+    ~global_timeout (config : Mcp.remote) =
+  if config.disabled = Some true then
+    Error (Transport "disabled")
+  else
+    let client =
+      {
+        name;
+        directory;
+        config;
+        provider;
+        session_id = None;
+        next_id = 1;
+        protocol_version = None;
+        server_info = None;
+        capabilities = None;
+        closed = false;
+        session_reported = false;
+      }
+    in
+    let timeout = Mcp.resolve_timeout global_timeout config.timeout in
+    let startup =
+      Option.value ~default:Mcp.default_startup_timeout timeout.startup
+    in
+    match initialize ?version ~timeout_ms:startup client with
+    | Ok () -> Ok client
+    | Error _ as error -> error
+
+let server_title client =
+  match client.server_info with
+  | Some (Json.Object fields) -> string_field fields "title"
+  | _ -> None
+
+let advertised client capability =
+  match client.capabilities with
+  | Some (Json.Object fields) -> List.mem_assoc capability fields
+  | _ -> true
+
+let tools_list ?(codemode = true) ~timeout_ms client =
+  if not (advertised client "tools") then Ok []
+  else
+    let rec page cursor acc =
+      let params =
+        match cursor with
+        | Some cursor -> Json.Object [ ("cursor", Json.String cursor) ]
+        | None -> Json.Object []
+      in
+      match request client ~timeout_ms "tools/list" params with
+      | Error _ as error -> error
+      | Ok (Json.Object fields) ->
+          let tools =
+            match List.assoc_opt "tools" fields with
+            | Some (Json.Array items) ->
+                List.filter_map
+                  (Mcp.decode_tool ~server:client.name ~codemode)
+                  items
+            | _ -> []
+          in
+          let acc = acc @ tools in
+          (match string_field fields "nextCursor" with
+           | Some cursor when cursor <> "" -> page (Some cursor) acc
+           | _ -> Ok acc)
+      | Ok _ -> Ok acc
+    in
+    page None []
+
+let tools_call ?session_id ~timeout_ms client ~name ~arguments =
+  let params =
+    Json.Object
+      ([
+         ("name", Json.String name);
+         ("arguments", Option.value ~default:(Json.Object []) arguments);
+       ]
+      @
+      match session_id with
+      | Some session_id ->
+          [
+            ( "_meta",
+              Json.Object [ ("ai.opencode/sessionID", Json.String session_id) ] );
+          ]
+      | None -> [])
+  in
+  match request client ~timeout_ms "tools/call" params with
+  | Error _ as error -> error
+  | Ok (Json.Object fields) ->
+      let blocks =
+        match List.assoc_opt "content" fields with
+        | Some (Json.Array items) -> items
+        | _ -> []
+      in
+      Ok
+        {
+          Mcp.is_error =
+            (match List.assoc_opt "isError" fields with
+             | Some (Json.Bool flag) -> flag
+             | _ -> false);
+          content = Mcp.decode_content blocks;
+          blocks;
+          structured = List.assoc_opt "structuredContent" fields;
+          meta =
+            (match List.assoc_opt "_meta" fields with
+             | Some (Json.Object _ as value) -> Some value
+             | _ -> None);
+        }
+  | Ok _ ->
+      Ok
+        {
+          Mcp.is_error = false;
+          content = [];
+          blocks = [];
+          structured = None;
+          meta = None;
+        }
+
+(* Terminate first (DELETE with the session id, bounded), then
+   close; failures are ignored like the original finalizer. *)
+let close client =
+  if not client.closed then begin
+    client.closed <- true;
+    match client.session_id with
+    | Some _ when not client.session_reported ->
+        ignore
+          (http_request ~method_name:"DELETE" ~url:client.config.url
+             ~headers:(request_headers client) ~body:""
+             ~timeout_ms:terminate_timeout_ms ())
+    | _ -> ()
+  end
