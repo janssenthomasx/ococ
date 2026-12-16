@@ -4,8 +4,8 @@
 
    The CLI is a client of the background service; this module is the
    pure command logic over Session_store that the cli wiring calls.
-   Session.t is still the Info subset, so projectID and location
-   directory travel in [entry] until those fields land on Session.t. *)
+   [entry] carries the caller's project/directory view; Session.t
+   itself carries the full Session.Info fields. *)
 
 type format = Table | Json
 
@@ -135,44 +135,8 @@ let model_json (ref : Message.model_ref) =
     |> List.rev)
 
 let info_json entry =
-  let s = entry.session in
-  let fields =
-    [ ("id", Json.String s.Session.id) ]
-    |> opt_field "parentID" (Option.map (fun v -> Json.String v) s.parentID)
-    |> fun fields ->
-    fields @ [ ("projectID", Json.String entry.project_id) ]
-    |> opt_field "agent" (Option.map (fun v -> Json.String v) s.agent)
-    |> opt_field "model" (Option.map model_json s.model)
-    |> fun fields ->
-    fields
-    @ [
-        ("cost", Json.Number "0");
-        ( "tokens",
-          Json.Object
-            [
-              ("input", Json.Number "0");
-              ("output", Json.Number "0");
-              ("reasoning", Json.Number "0");
-              ( "cache",
-                Json.Object
-                  [ ("read", Json.Number "0"); ("write", Json.Number "0") ] );
-            ] );
-        ( "time",
-          Json.Object
-            [
-              ("created", int64_json s.time_created);
-              ("updated", int64_json s.time_updated);
-            ] );
-      ]
-    |> opt_field "title" (Option.map (fun v -> Json.String v) s.title)
-    |> fun fields ->
-    fields
-    @ [
-        ( "location",
-          Json.Object [ ("directory", Json.String entry.directory) ] );
-      ]
-  in
-  Json.Object fields
+  Session.info_json ~project_id:entry.project_id ~directory:entry.directory
+    entry.session
 
 (* transfer.ts isSettled: assistant needs time.completed;
    shell/compaction need status <> running (variants not modelled yet). *)
@@ -440,19 +404,28 @@ let import_into store text =
                 Option.bind time (int64_field "updated")
                 |> Option.value ~default:created
               in
-              let session : Session.t =
-                {
-                  id = session_id;
-                  parentID;
-                  agent = string_field "agent" info;
-                  model =
-                    Option.bind (field "model" info) model_of_json;
-                  title = string_field "title" info;
-                  time_created = created;
-                  time_updated = updated;
-                  messages_rev = List.rev messages;
-                }
+              let location =
+                match field "location" info with
+                | Some loc ->
+                    Option.map
+                      (fun directory ->
+                        {
+                          Session.directory;
+                          workspaceID = string_field "workspaceID" loc;
+                        })
+                      (string_field "directory" loc)
+                | None -> None
               in
+              let session =
+                Session.create ?parentID:(string_field "parentID" info)
+                  ?projectID:(string_field "projectID" info)
+                  ?agent:(string_field "agent" info)
+                  ?model:(Option.bind (field "model" info) model_of_json)
+                  ?title:(string_field "title" info) ?location
+                  ?subpath:(string_field "subpath" info)
+                  ~time_created:created ~time_updated:updated session_id
+              in
+              session.Session.messages_rev <- List.rev messages;
               ignore (Session_store.put store session);
               Ok (Imported session_id)
 

@@ -1,37 +1,100 @@
 (* Session aligned with opencode packages/schema/src/session.ts
-   (Session.Info subset) and session-message.ts (Session.Message.Info).
-   Full Info also carries projectID, location, cost, tokens, outcome,
-   permissions, revert and fork; those join with their segments. *)
+   (Session.Info), location.ts (Location.Ref), session-fork.ts,
+   session-revert.ts, token-usage.ts and money.ts. *)
+
+type location = { directory : string; workspaceID : string option }
+
+type fork = {
+  sessionID : string;
+  boundary_type : string; (* before | through *)
+  boundary_messageID : string;
+}
+
+type revert = {
+  messageID : string;
+  partID : string option;
+  snapshot : string option;
+  files : Json.t list option;
+}
+
+type tokens = {
+  input : int;
+  output : int;
+  reasoning : int;
+  cache_read : int;
+  cache_write : int;
+}
+
+let zero_tokens =
+  { input = 0; output = 0; reasoning = 0; cache_read = 0; cache_write = 0 }
 
 type t = {
   id : string;
   parentID : string option;
+  mutable fork : fork option;
+  mutable projectID : string;
   mutable agent : string option;
   mutable model : Message.model_ref option;
+  mutable cost : float;
+  mutable tokens : tokens;
+  mutable outcome : string option; (* succeeded | failed | interrupted *)
   mutable title : string option;
+  mutable location : location;
+  mutable subpath : string option;
+  mutable metadata : (string * Json.t) list option;
+  mutable permissions : Json.t option;
+  mutable revert : revert option;
   time_created : int64;
   mutable time_updated : int64;
+  mutable time_busy : int64 option;
+  mutable time_idle : int64 option;
+  mutable time_viewed : int64 option;
+  mutable time_archived : int64 option;
   mutable messages_rev : Message.t list;
 }
 
 (* core/src/agent.ts: defaultID = "build" *)
 let default_agent = "build"
 
-let create ?parentID ?agent ?model ?title id =
+(* schema/src/project-id.ts: Project.ID.global *)
+let global_project_id = "global"
+
+let create ?parentID ?fork ?(projectID = global_project_id) ?agent ?model
+    ?(cost = 0.) ?(tokens = zero_tokens) ?outcome ?title
+    ?(location = { directory = Sys.getcwd (); workspaceID = None }) ?subpath
+    ?metadata ?permissions ?revert ?time_created ?time_updated ?time_busy
+    ?time_idle ?time_viewed ?time_archived id =
   let now = Message.now_ms () in
   {
     id;
     parentID;
+    fork;
+    projectID;
     agent;
     model;
+    cost;
+    tokens;
+    outcome;
     title;
-    time_created = now;
-    time_updated = now;
+    location;
+    subpath;
+    metadata;
+    permissions;
+    revert;
+    time_created = Option.value time_created ~default:now;
+    time_updated = Option.value time_updated ~default:now;
+    time_busy;
+    time_idle;
+    time_viewed;
+    time_archived;
     messages_rev = [];
   }
 
-let create_new ?parentID ?agent ?model ?title () =
-  create ?parentID ?agent ?model ?title (Message.create_session_id ())
+let create_new ?parentID ?fork ?projectID ?agent ?model ?cost ?tokens
+    ?outcome ?title ?location ?subpath ?metadata ?permissions ?revert () =
+  create ?parentID ?fork ?projectID ?agent ?model ?cost ?tokens ?outcome
+    ?title ?location ?subpath ?metadata ?permissions ?revert
+    (Message.create_session_id ())
 
 let id session = session.id
 
@@ -47,10 +110,6 @@ let add_user session text = ignore (add_message session (Message.user text))
 let add_system session text =
   ignore (add_message session (Message.system text))
 
-(* Assistant messages require agent and model in the original schema.
-   Agent falls back to the original default "build". Model comes from
-   the session or the argument; until the provider/model segment wires
-   a real selected model, an unset model is an empty ref sentinel. *)
 let add_assistant ?agent ?model session text =
   let agent =
     match agent with
@@ -73,3 +132,111 @@ let count session = List.length session.messages_rev
 let clear session =
   session.messages_rev <- [];
   touch session
+
+(* --- Session.Info JSON (schema field order) --- *)
+
+let opt name value fields =
+  match value with None -> fields | Some v -> fields @ [ (name, v) ]
+
+let int64_json value = Json.Number (Int64.to_string value)
+
+let model_json (ref : Message.model_ref) =
+  Json.Object
+    ([ ("id", Json.String ref.id); ("providerID", Json.String ref.providerID) ]
+    |> opt "variant" (Option.map (fun v -> Json.String v) ref.variant))
+
+let fork_json fork =
+  Json.Object
+    [
+      ("sessionID", Json.String fork.sessionID);
+      ( "boundary",
+        Json.Object
+          [
+            ("type", Json.String fork.boundary_type);
+            ("messageID", Json.String fork.boundary_messageID);
+          ] );
+    ]
+
+let revert_json revert =
+  Json.Object
+    ([ ("messageID", Json.String revert.messageID) ]
+    |> opt "partID" (Option.map (fun v -> Json.String v) revert.partID)
+    |> opt "snapshot" (Option.map (fun v -> Json.String v) revert.snapshot)
+    |> opt "files" (Option.map (fun v -> Json.Array v) revert.files))
+
+let tokens_json tokens =
+  Json.Object
+    [
+      ("input", Json.Number (string_of_int tokens.input));
+      ("output", Json.Number (string_of_int tokens.output));
+      ("reasoning", Json.Number (string_of_int tokens.reasoning));
+      ( "cache",
+        Json.Object
+          [
+            ("read", Json.Number (string_of_int tokens.cache_read));
+            ("write", Json.Number (string_of_int tokens.cache_write));
+          ] );
+    ]
+
+let cost_json cost =
+  Json.Number
+    (if Float.is_integer cost then Printf.sprintf "%.0f" cost
+     else Printf.sprintf "%g" cost)
+
+let info_json ?project_id ?directory session =
+  let fields = [ ("id", Json.String session.id) ] in
+  let fields =
+    opt "parentID"
+      (Option.map (fun v -> Json.String v) session.parentID)
+      fields
+  in
+  let fields = opt "fork" (Option.map fork_json session.fork) fields in
+  let fields =
+    fields
+    @ [
+        ( "projectID",
+          Json.String (Option.value project_id ~default:session.projectID) );
+      ]
+  in
+  let fields =
+    opt "agent" (Option.map (fun v -> Json.String v) session.agent) fields
+  in
+  let fields = opt "model" (Option.map model_json session.model) fields in
+  let fields =
+    fields
+    @ [ ("cost", cost_json session.cost); ("tokens", tokens_json session.tokens) ]
+  in
+  let fields =
+    opt "outcome" (Option.map (fun v -> Json.String v) session.outcome) fields
+  in
+  let time =
+    [ ("created", int64_json session.time_created);
+      ("updated", int64_json session.time_updated) ]
+    |> opt "busy" (Option.map int64_json session.time_busy)
+    |> opt "idle" (Option.map int64_json session.time_idle)
+    |> opt "viewed" (Option.map int64_json session.time_viewed)
+    |> opt "archived" (Option.map int64_json session.time_archived)
+  in
+  let fields = fields @ [ ("time", Json.Object time) ] in
+  let fields =
+    opt "title" (Option.map (fun v -> Json.String v) session.title) fields
+  in
+  let location =
+    [ ( "directory",
+        Json.String
+          (Option.value directory ~default:session.location.directory) ) ]
+    |> opt "workspaceID"
+         (Option.map (fun v -> Json.String v) session.location.workspaceID)
+  in
+  let fields = fields @ [ ("location", Json.Object location) ] in
+  let fields =
+    opt "subpath" (Option.map (fun v -> Json.String v) session.subpath) fields
+  in
+  let fields =
+    opt "metadata"
+      (Option.map (fun v -> Json.Object v) session.metadata)
+      fields
+  in
+  let fields = opt "permissions" session.permissions fields in
+  let fields = opt "revert" (Option.map revert_json session.revert) fields in
+  Json.Object fields

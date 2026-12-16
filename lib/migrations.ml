@@ -40,7 +40,32 @@ let ( let* ) = Result.bind
 let exec ctx script =
   (* Declarative statements are executed individually by the
      original and some carry no trailing semicolon; terminate them
-     so the connection's sentinel query stays a separate statement. *)
+     so the connection's sentinel query stays a separate statement.
+     CREATE TABLE/INDEX are made idempotent: a database bootstrapped
+     with the full current schema (schema.gen) already carries the
+     tables a rerun migration would create. *)
+  let script =
+    let replace_all needle replacement text =
+      let n = String.length needle in
+      let buf = Buffer.create (String.length text) in
+      let rec go i =
+        if i + n <= String.length text && String.sub text i n = needle then begin
+          Buffer.add_string buf replacement;
+          go (i + n)
+        end
+        else if i < String.length text then begin
+          Buffer.add_char buf text.[i];
+          go (i + 1)
+        end
+      in
+      go 0;
+      Buffer.contents buf
+    in
+    script
+    |> replace_all "CREATE TABLE `" "CREATE TABLE IF NOT EXISTS `"
+    |> replace_all "CREATE INDEX `" "CREATE INDEX IF NOT EXISTS `"
+    |> replace_all "CREATE UNIQUE INDEX `" "CREATE UNIQUE INDEX IF NOT EXISTS `"
+  in
   let trimmed = String.trim script in
   let script =
     if trimmed = "" || trimmed.[String.length trimmed - 1] = ';' then

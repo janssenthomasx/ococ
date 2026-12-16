@@ -18,9 +18,9 @@
    - messages default to order desc (newest first) by sequence,
      with optional limit and type filter.
 
-   Session.t is still the Info subset (no projectID/location), so
-   directory/project/archived filters and location inheritance join
-   with those segments. *)
+   directory/project/subpath/archived filters match Session.Info;
+   children inherit the parent's project/location/metadata unless
+   the creator supplies its own (session-metadata.ts). *)
 
 type error = Not_found of string
 
@@ -38,7 +38,8 @@ let put store session =
   Hashtbl.replace store.table (Session.id session) session;
   session
 
-let create store ?id ?parentID ?agent ?model ?title () =
+let create store ?id ?parentID ?projectID ?agent ?model ?title ?location
+    ?subpath ?metadata ?permissions () =
   let session_id =
     match id with Some id -> id | None -> Message.create_session_id ()
   in
@@ -49,8 +50,32 @@ let create store ?id ?parentID ?agent ?model ?title () =
       | Some parent_id when get store parent_id = None ->
           Error (Not_found parent_id)
       | _ ->
+          let parent =
+            Option.bind parentID (fun parent_id -> get store parent_id)
+          in
           let session =
-            Session.create ?parentID ?agent ?model ?title session_id
+            Session.create ?parentID
+              ?projectID:
+                (match projectID with
+                 | Some _ -> projectID
+                 | None ->
+                     Option.map (fun p -> p.Session.projectID) parent)
+              ?agent ?model ?title
+              ?location:
+                (match location with
+                 | Some _ -> location
+                 | None -> Option.map (fun p -> p.Session.location) parent)
+              ?subpath:
+                (match subpath with
+                 | Some _ -> subpath
+                 | None ->
+                     Option.bind parent (fun p -> p.Session.subpath))
+              ?metadata:
+                (match metadata with
+                 | Some _ -> metadata
+                 | None ->
+                     Option.bind parent (fun p -> p.Session.metadata))
+              ?permissions session_id
           in
           Ok (put store session))
 
@@ -90,13 +115,27 @@ let compare_sessions order a b =
   in
   match order with Asc -> by | Desc -> -by
 
-let list store ?(order = Desc) ?(parent = All) ?search ?(limit = 50) () =
+let list store ?(order = Desc) ?(parent = All) ?search ?directory
+    ?project_id ?subpath ?archived ?(limit = 50) () =
   Hashtbl.fold (fun _ session acc -> session :: acc) store.table []
   |> List.filter (fun session ->
          (match parent with
           | All -> true
           | Root -> session.Session.parentID = None
           | Parent parent_id -> session.Session.parentID = Some parent_id)
+         && (match directory with
+             | None -> true
+             | Some d -> session.Session.location.directory = d)
+         && (match project_id with
+             | None -> true
+             | Some p -> session.Session.projectID = p)
+         && (match subpath with
+             | None -> true
+             | Some sp -> session.Session.subpath = Some sp)
+         && (match archived with
+             | None -> true
+             | Some true -> session.Session.time_archived <> None
+             | Some false -> session.Session.time_archived = None)
          &&
          match search with
          | None -> true

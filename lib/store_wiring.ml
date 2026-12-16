@@ -15,13 +15,13 @@
    - checks the [migration] journal (id TEXT PRIMARY KEY,
      time_completed INTEGER NOT NULL) against the known migration
      ids from database/migration.gen.ts. A fresh database (or one
-     created by this replica's subset schema) is bootstrapped the
+     created by this replica's schema bootstrap) is bootstrapped the
      original way: the journal is created, every known migration
      is marked completed, and legacy auth.json credentials are
      imported. Any other existing database is upgraded in place by
      [Migrations.apply] (migration.ts applyOnly: Drizzle journal
      seeding, then each pending migration body in its own
-     transaction) before the subset schema is opened, so an older
+     transaction) before the full schema is opened, so an older
      original database upgrades instead of being refused.
      Completed ids unknown to this build are reported in
      [migration_status.unknown] and otherwise ignored, as applyOnly
@@ -63,9 +63,9 @@ type migration_status = {
   bootstrapped : bool;
 }
 
-(* Tables this replica's subset schema owns (lib/sqlite_store.ml). *)
-let subset_tables =
-  [ "project"; "session_v2"; "session_message"; "session_part"; "credential" ]
+(* Tables the full schema.gen.ts bootstrap owns (lib/sqlite_store.ml),
+   plus the migration journal. *)
+let subset_tables = "migration" :: Sqlite_store.full_tables
 
 type t = {
   db : Sqlite_store.t;
@@ -102,7 +102,7 @@ let ensure_open store =
   else Ok ()
 
 (* --- pre-open probe -------------------------------------------------------
-   Sqlite_store.open_store creates the subset schema, which would mask
+   Sqlite_store.open_store creates the full schema, which would mask
    the original "not empty and has no session table" check, so an
    existing file is inspected read-only first. *)
 
@@ -162,12 +162,11 @@ let status_of completed bootstrapped =
     bootstrapped;
   }
 
-(* Fresh database (or this replica's subset schema without a
+(* Fresh database (or this replica's schema bootstrap without a
    journal): bootstrap as migration.ts apply does for an empty
-   database -- journal created, every known migration marked
-   completed, legacy auth.json credentials imported. The original
-   creates the full current schema here; this replica creates its
-   subset plus [kv], which the credential import writes. *)
+   database -- full schema.gen.ts schema created by open_store,
+   journal created, every known migration marked completed,
+   legacy auth.json credentials imported. *)
 let bootstrap db ~data_dir =
   let* _ =
     lift
@@ -188,13 +187,6 @@ let bootstrap db ~data_dir =
     ^ "\nCOMMIT;"
   in
   let* _ = lift (Sqlite_store.exec db script) in
-  let* _ =
-    lift
-      (Sqlite_store.exec db
-         "CREATE TABLE IF NOT EXISTS `kv` (`key` text PRIMARY KEY, \
-          `value` text NOT NULL, `time_created` integer NOT NULL, \
-          `time_updated` integer NOT NULL);")
-  in
   let* () =
     lift
       (Migrations.import_legacy_credentials
@@ -204,7 +196,7 @@ let bootstrap db ~data_dir =
   Ok (status_of known_migrations true)
 
 (* Existing database: run pending migration bodies in place
-   (migration.ts applyOnly), on a connection without the subset
+   (migration.ts applyOnly), on a connection without the full
    schema pre-created. *)
 let upgrade db ~data_dir =
   let* _applied = lift (Migrations.apply ~data_dir db) in
@@ -297,8 +289,8 @@ let open_store ?(sqlite3 = "sqlite3") ?location ?data_dir path =
             Sqlite_store.close db;
             Error error
       else
-        (* Upgrade first, without subset tables pre-created, then
-           reopen with the subset schema. *)
+        (* Upgrade first, without schema tables pre-created, then
+           reopen with the full schema. *)
         let* raw =
           lift (Sqlite_store.open_store ~sqlite3 ~schema:false path)
         in

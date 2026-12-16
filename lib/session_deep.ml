@@ -6,15 +6,16 @@
    (session/revert.ts + projector staged/cleared/committed) and
    form (core/src/form.ts + schema/src/form.ts).
 
-   The synchronous server has no durable event log, snapshot store
-   or live runner, so this module keeps the pending inbox, forms,
-   per-session location/fork/revert state and active flags in
-   memory beside Session_store. Observable shapes, ordering,
-   conflict rules and error wording follow the original; snapshot
-   file capture/restore and execution wake/delivery join with
-   those segments (a staged revert therefore carries files = []
-   and no snapshot id, as when the original snapshot service is
-   unavailable). *)
+   With [attach_db], pending inbox rows persist in [session_inbox]
+   and location/fork/revert persist in the [session_v2] columns
+   (project_id/directory/workspace_id/path, fork_session_id/
+   fork_boundary, revert), reloaded on attach. Forms stay in
+   memory, as in the original (core/src/form.ts Cache + Deferred,
+   no table). Active flags are process-local execution ownership,
+   as in the original. Snapshot file capture/restore and execution
+   wake/delivery join with those segments (a staged revert
+   therefore carries files = [] and no snapshot id, as when the
+   original snapshot service is unavailable). *)
 
 type location = {
   directory : string;
@@ -31,6 +32,7 @@ type inbox_item = {
   mutable delivery : string; (* steer | queue *)
   time_created : int64;
   admitted_after : int; (* session history length at admission *)
+  enqueued_seq : int; (* session_inbox.enqueued_seq *)
 }
 
 type revert = { message_id : string; files : Json.t list }
@@ -45,6 +47,8 @@ type form_entry = {
 }
 
 type state = {
+  db : Sqlite_store.t option ref;
+  next_seq : int ref;
   inbox : inbox_item list ref;
   forms : (string, form_entry) Hashtbl.t;
   form_order : string list ref;
@@ -56,6 +60,8 @@ type state = {
 
 let make_state () =
   {
+    db = ref None;
+    next_seq = ref 0;
     inbox = ref [];
     forms = Hashtbl.create 16;
     form_order = ref [];
@@ -77,6 +83,197 @@ let is_active state session_id = Hashtbl.mem state.active session_id
 let active_sessions state =
   Hashtbl.fold (fun id _ acc -> id :: acc) state.active []
   |> List.sort String.compare
+
+
+(* --- persistence (session_inbox + session_v2 columns) --- *)
+
+let persist_inbox_insert state (item : inbox_item) =
+  match !(state.db) with
+  | None -> ()
+  | Some db ->
+      ignore
+        (Sqlite_store.exec db
+           ("INSERT OR IGNORE INTO session_inbox (id, session_id, type, \
+             payload, delivery, wake_on_restart, enqueued_seq, \
+             time_created) VALUES ("
+           ^ String.concat ", "
+               [
+                 Sqlite_store.sql_text item.id;
+                 Sqlite_store.sql_text item.session_id;
+                 Sqlite_store.sql_text item.kind;
+                 Sqlite_store.sql_text (Json.to_string item.payload);
+                 Sqlite_store.sql_text item.delivery;
+                 "0";
+                 string_of_int item.enqueued_seq;
+                 Int64.to_string item.time_created;
+               ]
+           ^ ");"))
+
+let persist_inbox_delete state id =
+  match !(state.db) with
+  | None -> ()
+  | Some db ->
+      ignore
+        (Sqlite_store.exec db
+           ("DELETE FROM session_inbox WHERE id = "
+           ^ Sqlite_store.sql_text id ^ ";"))
+
+let persist_inbox_delivery state (item : inbox_item) =
+  match !(state.db) with
+  | None -> ()
+  | Some db ->
+      ignore
+        (Sqlite_store.exec db
+           ("UPDATE session_inbox SET delivery = "
+           ^ Sqlite_store.sql_text item.delivery
+           ^ " WHERE id = " ^ Sqlite_store.sql_text item.id ^ ";"))
+
+let persist_location state session_id (location : location) =
+  match !(state.db) with
+  | None -> ()
+  | Some db ->
+      ignore
+        (Sqlite_store.exec db
+           ("UPDATE session_v2 SET project_id = "
+           ^ Sqlite_store.sql_text location.project_id
+           ^ ", directory = " ^ Sqlite_store.sql_text location.directory
+           ^ ", workspace_id = "
+           ^ Sqlite_store.sql_text_opt location.workspace_id
+           ^ ", path = " ^ Sqlite_store.sql_text_opt location.subpath
+           ^ " WHERE id = " ^ Sqlite_store.sql_text session_id ^ ";"))
+
+let persist_revert state session_id revert =
+  match !(state.db) with
+  | None -> ()
+  | Some db ->
+      let value =
+        match revert with
+        | None -> "NULL"
+        | Some revert ->
+            Sqlite_store.sql_text
+              (Json.to_string
+                 (Json.Object
+                    [
+                      ("messageID", Json.String revert.message_id);
+                      ("files", Json.Array revert.files);
+                    ]))
+      in
+      ignore
+        (Sqlite_store.exec db
+           ("UPDATE session_v2 SET revert = " ^ value ^ " WHERE id = "
+           ^ Sqlite_store.sql_text session_id ^ ";"))
+
+let persist_fork state session_id (parent_id, boundary_type, boundary_id) =
+  match !(state.db) with
+  | None -> ()
+  | Some db ->
+      ignore
+        (Sqlite_store.exec db
+           ("UPDATE session_v2 SET fork_session_id = "
+           ^ Sqlite_store.sql_text parent_id
+           ^ ", fork_boundary = "
+           ^ Sqlite_store.sql_text
+               (Json.to_string
+                  (Json.Object
+                     [
+                       ("type", Json.String boundary_type);
+                       ("messageID", Json.String boundary_id);
+                     ]))
+           ^ " WHERE id = " ^ Sqlite_store.sql_text session_id ^ ";"))
+
+(* Load durable inbox/location/fork/revert state; write-through
+   starts for every later mutation. *)
+let attach_db state db =
+  state.db := Some db;
+  (match
+     Sqlite_store.query db
+       [ "id"; "session_id"; "type"; "payload"; "delivery"; "enqueued_seq";
+         "time_created" ]
+       "FROM session_inbox ORDER BY enqueued_seq ASC"
+   with
+   | Ok rows ->
+       List.iter
+         (function
+           | [ Some id; Some session_id; Some kind; Some payload;
+               Some delivery; Some seq; Some created ] ->
+               let enqueued_seq =
+                 Option.value (int_of_string_opt seq) ~default:0
+               in
+               if enqueued_seq >= !(state.next_seq) then
+                 state.next_seq := enqueued_seq + 1;
+               if
+                 not
+                   (List.exists
+                      (fun (item : inbox_item) -> item.id = id)
+                      !(state.inbox))
+               then
+                 state.inbox :=
+                   !(state.inbox)
+                   @ [
+                       {
+                         id;
+                         session_id;
+                         kind;
+                         payload =
+                           (match Json.parse payload with
+                            | Ok json -> json
+                            | Error _ -> Json.Null);
+                         delivery;
+                         time_created =
+                           Option.value (Int64.of_string_opt created)
+                             ~default:0L;
+                         admitted_after = 0;
+                         enqueued_seq;
+                       };
+                     ]
+           | _ -> ())
+         rows
+   | Error _ -> ());
+  match
+    Sqlite_store.query db
+      [ "id"; "project_id"; "directory"; "workspace_id"; "path";
+        "fork_session_id"; "fork_boundary"; "revert" ]
+      "FROM session_v2"
+  with
+  | Ok rows ->
+      List.iter
+        (function
+          | [ Some id; Some project_id; Some directory; workspace_id;
+              subpath; fork_session_id; fork_boundary; revert ] ->
+              Hashtbl.replace state.locations id
+                { directory; workspace_id; project_id; subpath };
+              (match (fork_session_id, fork_boundary) with
+               | Some parent_id, Some boundary -> (
+                   match Json.parse boundary with
+                   | Ok (Json.Object fields) -> (
+                       match
+                         ( List.assoc_opt "type" fields,
+                           List.assoc_opt "messageID" fields )
+                       with
+                       | Some (Json.String t), Some (Json.String m) ->
+                           Hashtbl.replace state.forks id (parent_id, t, m)
+                       | _ -> ())
+                   | _ -> ())
+               | _ -> ());
+              (match revert with
+               | Some text -> (
+                   match Json.parse text with
+                   | Ok (Json.Object fields) -> (
+                       match List.assoc_opt "messageID" fields with
+                       | Some (Json.String message_id) ->
+                           let files =
+                             match List.assoc_opt "files" fields with
+                             | Some (Json.Array files) -> files
+                             | _ -> []
+                           in
+                           Hashtbl.replace state.reverts id
+                             { message_id; files }
+                       | _ -> ())
+                   | _ -> ())
+               | None -> ())
+          | _ -> ())
+        rows
+  | Error _ -> ()
 
 (* --- location / fork / revert accessors --- *)
 
@@ -117,9 +314,12 @@ let find_inbox state id =
   List.find_opt (fun item -> item.id = id) !(state.inbox)
 
 let remove_inbox state id =
-  state.inbox := List.filter (fun item -> item.id <> id) !(state.inbox)
+  state.inbox := List.filter (fun item -> item.id <> id) !(state.inbox);
+  persist_inbox_delete state id
 
 let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
+  let enqueued_seq = !(state.next_seq) in
+  state.next_seq := enqueued_seq + 1;
   let item =
     {
       id;
@@ -129,9 +329,11 @@ let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
       delivery;
       time_created = Message.now_ms ();
       admitted_after;
+      enqueued_seq;
     }
   in
   state.inbox := !(state.inbox) @ [ item ];
+  persist_inbox_insert state item;
   item
 
 (* Cancel: unavailable items are a no-op (the handler swallows
@@ -148,6 +350,7 @@ let change_delivery state ~session_id ~inbox_id ~delivery =
   match find_inbox state inbox_id with
   | Some item when item.session_id = session_id && item.delivery <> delivery ->
       item.delivery <- delivery;
+      persist_inbox_delivery state item;
       Ok ()
   | _ -> Error ()
 
@@ -264,14 +467,28 @@ let fork state store ~session_id ~before ~default_location =
           (* Fork creation time is now, not the last copied
              message's touch. *)
           Session.touch forked;
+          forked.Session.fork <-
+            Some
+              {
+                Session.sessionID = session_id;
+                boundary_type;
+                boundary_messageID = boundary_id;
+              };
+          forked.Session.projectID <- parent.Session.projectID;
+          forked.Session.location <- parent.Session.location;
+          forked.Session.subpath <- parent.Session.subpath;
+          forked.Session.metadata <- parent.Session.metadata;
           ignore (Session_store.put store forked);
           Hashtbl.replace state.forks (Session.id forked)
+            (session_id, boundary_type, boundary_id);
+          persist_fork state (Session.id forked)
             (session_id, boundary_type, boundary_id);
           let location =
             Option.value (location_of state session_id)
               ~default:default_location
           in
           set_location state (Session.id forked) location;
+          persist_location state (Session.id forked) location;
           Ok forked)
 
 (* --- move (session/move.ts) --- *)
@@ -360,11 +577,17 @@ let move_payload location =
 (* Apply a move now (idle session or unavailable source): pending
    move items are cancelled first, as in move.ts. *)
 let apply_move state ~session_id location =
+  List.iter
+    (fun (item : inbox_item) ->
+      if item.session_id = session_id && item.kind = "move" then
+        persist_inbox_delete state item.id)
+    !(state.inbox);
   state.inbox :=
     List.filter
       (fun (item : inbox_item) -> not (item.session_id = session_id && item.kind = "move"))
       !(state.inbox);
-  set_location state session_id location
+  set_location state session_id location;
+  persist_location state session_id location
 
 (* --- revert (session/revert.ts + projector) --- *)
 
@@ -383,6 +606,15 @@ let stage_revert state store ~session_id ~message_id =
         then begin
           let revert = { message_id; files = [] } in
           Hashtbl.replace state.reverts session_id revert;
+          persist_revert state session_id (Some revert);
+          session.Session.revert <-
+            Some
+              {
+                Session.messageID = message_id;
+                partID = None;
+                snapshot = None;
+                files = Some [];
+              };
           Session.touch session;
           Ok revert
         end
@@ -392,8 +624,11 @@ let clear_revert state store ~session_id =
   if is_active state session_id then Error Revert_busy
   else begin
     Hashtbl.remove state.reverts session_id;
+    persist_revert state session_id None;
     (match Session_store.get store session_id with
-     | Some session -> Session.touch session
+     | Some session ->
+         session.Session.revert <- None;
+         Session.touch session
      | None -> ());
     Ok ()
   end
@@ -410,6 +645,7 @@ let commit_revert state store ~session_id =
         match Session_store.get store session_id with
         | None ->
             Hashtbl.remove state.reverts session_id;
+            persist_revert state session_id None;
             Ok ()
         | Some session ->
             let history = Session.history session in
@@ -428,6 +664,13 @@ let commit_revert state store ~session_id =
                    List.filteri (fun i _ -> i < index) history
                  in
                  session.Session.messages_rev <- List.rev kept;
+                 List.iter
+                   (fun (item : inbox_item) ->
+                     if
+                       item.session_id = session_id
+                       && item.admitted_after > index
+                     then persist_inbox_delete state item.id)
+                   !(state.inbox);
                  state.inbox :=
                    List.filter
                      (fun (item : inbox_item) ->
@@ -437,6 +680,8 @@ let commit_revert state store ~session_id =
                      !(state.inbox)
              | None -> ());
             Hashtbl.remove state.reverts session_id;
+            persist_revert state session_id None;
+            session.Session.revert <- None;
             Session.touch session;
             Ok ())
 

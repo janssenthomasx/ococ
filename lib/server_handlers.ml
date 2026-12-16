@@ -1060,7 +1060,16 @@ let session_move ctx request params =
                 if
                   source_unavailable
                   || not (Session_deep.is_active ctx.deep id)
-                then Session_deep.apply_move ctx.deep ~session_id:id destination
+                then begin
+                  Session_deep.apply_move ctx.deep ~session_id:id destination;
+                  sess.Session.projectID <- destination.project_id;
+                  sess.Session.location <-
+                    {
+                      Session.directory = destination.directory;
+                      workspaceID = destination.workspace_id;
+                    };
+                  sess.Session.subpath <- destination.subpath
+                end
                 else
                   ignore
                     (Session_deep.admit ctx.deep ~session_id:id

@@ -9,10 +9,9 @@
    same API shape a bindings backend would expose, so it can be swapped
    later without changing callers.
 
-   Table shapes are the original ones: [project] (foreign-key target),
-   [session_v2], [session_message], [session_part] and [credential],
-   with the original column order, defaults, foreign keys and index
-   names. Assistant content lives in [session_part] rows and the
+   Table shapes are the original ones: the full schema.gen.ts
+   schema (33 tables) with the original column order, defaults,
+   foreign keys and index names. Assistant content lives in [session_part] rows and the
    message row keeps an empty [content] envelope, as in the original
    projector with part rows enabled; [session_message.data] omits
    [id] and [type], which are columns. *)
@@ -255,107 +254,419 @@ let run_script store script =
       pump ()
   | _ -> Error (Sqlite_error "sqlite3 connection is closed")
 
+(* Full current schema, database/schema.gen.ts verbatim (33 tables
+   + indexes), with IF NOT EXISTS so opening an existing database
+   only fills what is missing. *)
+let full_tables =
+  [ "account_state"; "account"; "control_account"; "artifact"; "automation"; "blob_v2"; "codemode_repl_blob_ref"; "codemode_repl_blob"; "codemode_repl_session"; "credential"; "env_secret"; "event_sequence"; "event"; "job"; "kv"; "machine"; "permission"; "project_directory"; "project"; "blob_ref_v2"; "instruction_blob"; "instruction_entry"; "instruction_state"; "blob_ref"; "blob"; "session_asset"; "session_inbox"; "session_message"; "session_part"; "session_v2"; "space"; "workspace"; "worktree" ]
+
 let schema_sql =
   {|
-CREATE TABLE IF NOT EXISTS `project` (
-  `id` text PRIMARY KEY,
-  `worktree` text NOT NULL,
-  `vcs` text,
-  `name` text,
-  `icon_url` text,
-  `icon_url_override` text,
-  `icon_color` text,
-  `time_created` integer NOT NULL,
-  `time_updated` integer NOT NULL,
-  `time_initialized` integer,
-  `time_active` integer DEFAULT 0 NOT NULL,
-  `time_archived` integer,
-  `sandboxes` text NOT NULL,
-  `commands` text
-);
-CREATE TABLE IF NOT EXISTS `session_v2` (
-  `id` text PRIMARY KEY,
-  `project_id` text NOT NULL,
-  `workspace_id` text,
-  `parent_id` text,
-  `fork_session_id` text,
-  `fork_boundary` text,
-  `slug` text NOT NULL,
-  `directory` text NOT NULL,
-  `path` text,
-  `title` text,
-  `version` text NOT NULL,
-  `share_url` text,
-  `summary_additions` integer,
-  `summary_deletions` integer,
-  `summary_files` integer,
-  `summary_diffs` text,
-  `metadata` text,
-  `cost` real DEFAULT 0 NOT NULL,
-  `tokens_input` integer DEFAULT 0 NOT NULL,
-  `tokens_output` integer DEFAULT 0 NOT NULL,
-  `tokens_reasoning` integer DEFAULT 0 NOT NULL,
-  `tokens_cache_read` integer DEFAULT 0 NOT NULL,
-  `tokens_cache_write` integer DEFAULT 0 NOT NULL,
-  `revert` text,
-  `permission` text,
-  `agent` text,
-  `model` text,
-  `time_created` integer NOT NULL,
-  `time_updated` integer NOT NULL,
-  `time_busy` integer,
-  `time_idle` integer,
-  `time_viewed` integer,
-  `idle_outcome` text,
-  `time_compacting` integer,
-  `time_archived` integer,
-  `time_suspended` integer,
-  `resume_attempts` integer DEFAULT 0 NOT NULL,
-  CONSTRAINT `fk_session_v2_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS `session_message` (
-  `id` text PRIMARY KEY,
-  `session_id` text NOT NULL,
-  `type` text NOT NULL,
-  `seq` integer NOT NULL,
-  `time_created` integer NOT NULL,
-  `time_updated` integer NOT NULL,
-  `data` text NOT NULL,
-  CONSTRAINT `fk_session_message_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS `session_part` (
-  `message_id` text NOT NULL,
-  `session_id` text NOT NULL,
-  `ordinal` integer NOT NULL,
-  `type` text NOT NULL,
-  `call_id` text,
-  `time_created` integer NOT NULL,
-  `time_updated` integer NOT NULL,
-  `data` text NOT NULL,
-  CONSTRAINT `session_part_pk` PRIMARY KEY(`message_id`, `ordinal`),
-  CONSTRAINT `fk_session_part_message_id_session_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `session_message`(`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_session_part_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
-);
+CREATE TABLE IF NOT EXISTS `account_state` (
+          `id` integer PRIMARY KEY,
+          `active_account_id` text,
+          `active_org_id` text,
+          CONSTRAINT `fk_account_state_active_account_id_account_id_fk` FOREIGN KEY (`active_account_id`) REFERENCES `account`(`id`) ON DELETE SET NULL
+        );
+CREATE TABLE IF NOT EXISTS `account` (
+          `id` text PRIMARY KEY,
+          `email` text NOT NULL,
+          `url` text NOT NULL,
+          `access_token` text NOT NULL,
+          `refresh_token` text NOT NULL,
+          `token_expiry` integer,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `control_account` (
+          `email` text NOT NULL,
+          `url` text NOT NULL,
+          `access_token` text NOT NULL,
+          `refresh_token` text NOT NULL,
+          `token_expiry` integer,
+          `active` integer NOT NULL,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `control_account_pk` PRIMARY KEY(`email`, `url`)
+        );
+CREATE TABLE IF NOT EXISTS `artifact` (
+          `id` text PRIMARY KEY,
+          `project_id` text NOT NULL,
+          `session_id` text,
+          `directory` text NOT NULL,
+          `provider` text NOT NULL,
+          `title` text NOT NULL,
+          `entry` text NOT NULL,
+          `url` text NOT NULL,
+          `visibility` text,
+          `destination` text,
+          `manifest` text DEFAULT '{"spa":false,"bindings":[],"crons":[]}' NOT NULL,
+          `receipt` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `automation` (
+          `id` text PRIMARY KEY,
+          `project_id` text NOT NULL,
+          `session_id` text,
+          `directory` text NOT NULL,
+          `name` text NOT NULL,
+          `trigger` text NOT NULL,
+          `tz` text NOT NULL,
+          `action` text NOT NULL,
+          `status` text DEFAULT 'active' NOT NULL,
+          `next_due_at` integer,
+          `expires_at` integer,
+          `run_count` integer DEFAULT 0 NOT NULL,
+          `failures` integer DEFAULT 0 NOT NULL,
+          `last_run_at` integer,
+          `last_message_id` text,
+          `last_outcome` text,
+          `last_output` text,
+          `timeout` text,
+          `retry_at` integer,
+          `state` text,
+          `event_position` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `blob_v2` (
+          `id` text PRIMARY KEY,
+          `session_id` text,
+          `hash` text NOT NULL,
+          `mime` text NOT NULL,
+          `bytes` integer NOT NULL,
+          `name` text,
+          `width` integer,
+          `height` integer,
+          `duration_ms` integer,
+          `metadata` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `codemode_repl_blob_ref` (
+          `session_id` text NOT NULL,
+          `hash` text NOT NULL,
+          CONSTRAINT `codemode_repl_blob_ref_pk` PRIMARY KEY(`session_id`, `hash`),
+          CONSTRAINT `fk_codemode_repl_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `codemode_repl_blob` (
+          `hash` text PRIMARY KEY,
+          `bytes` integer NOT NULL,
+          `data` blob NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `codemode_repl_session` (
+          `session_id` text PRIMARY KEY,
+          `visible_seq` integer NOT NULL,
+          `root_blob` blob NOT NULL,
+          `bytes` integer NOT NULL,
+          `metadata` text,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `fk_codemode_repl_session_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
 CREATE TABLE IF NOT EXISTS `credential` (
-  `id` text PRIMARY KEY,
-  `integration_id` text,
-  `label` text NOT NULL,
-  `value` text NOT NULL,
-  `connector_id` text,
-  `method_id` text,
-  `active` integer,
-  `time_created` integer NOT NULL,
-  `time_updated` integer NOT NULL
-);
-CREATE INDEX IF NOT EXISTS `session_v2_project_idx` ON `session_v2` (`project_id`);
-CREATE INDEX IF NOT EXISTS `session_v2_workspace_idx` ON `session_v2` (`workspace_id`);
-CREATE INDEX IF NOT EXISTS `session_v2_parent_time_updated_idx` ON `session_v2` (`parent_id`,`time_updated`);
-CREATE INDEX IF NOT EXISTS `session_v2_time_suspended_idx` ON `session_v2` (`time_suspended`) WHERE "session_v2"."time_suspended" is not null;
+          `id` text PRIMARY KEY,
+          `integration_id` text,
+          `label` text NOT NULL,
+          `value` text NOT NULL,
+          `connector_id` text,
+          `method_id` text,
+          `active` integer,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `env_secret` (
+          `id` text PRIMARY KEY,
+          `name` text NOT NULL,
+          `scope` text NOT NULL,
+          `scope_key` text NOT NULL,
+          `project_id` text,
+          `value` text NOT NULL,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `fk_env_secret_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `event_sequence` (
+          `aggregate_id` text PRIMARY KEY,
+          `seq` integer NOT NULL,
+          `owner_id` text
+        );
+CREATE TABLE IF NOT EXISTS `event` (
+          `id` text PRIMARY KEY,
+          `aggregate_id` text NOT NULL,
+          `seq` integer NOT NULL,
+          `created` integer DEFAULT 0 NOT NULL,
+          `type` text NOT NULL,
+          `data` text NOT NULL,
+          CONSTRAINT `fk_event_aggregate_id_event_sequence_aggregate_id_fk` FOREIGN KEY (`aggregate_id`) REFERENCES `event_sequence`(`aggregate_id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `job` (
+          `notification_id` text PRIMARY KEY,
+          `id` text NOT NULL,
+          `session_id` text NOT NULL,
+          `child_session_id` text,
+          `kind` text NOT NULL,
+          `title` text,
+          `status` text NOT NULL,
+          `output` text,
+          `error` text,
+          `recovery` text NOT NULL,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `kv` (
+          `key` text PRIMARY KEY,
+          `value` text NOT NULL,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `machine` (
+          `id` text PRIMARY KEY,
+          `key` text,
+          `time_created` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `permission` (
+          `id` text PRIMARY KEY,
+          `project_id` text NOT NULL,
+          `action` text NOT NULL,
+          `resource` text NOT NULL,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `fk_permission_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `project_directory` (
+          `project_id` text NOT NULL,
+          `directory` text NOT NULL,
+          `type` text,
+          `strategy` text,
+          `time_created` integer NOT NULL,
+          CONSTRAINT `project_directory_pk` PRIMARY KEY(`project_id`, `directory`),
+          CONSTRAINT `fk_project_directory_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `project` (
+          `id` text PRIMARY KEY,
+          `worktree` text NOT NULL,
+          `vcs` text,
+          `name` text,
+          `icon_url` text,
+          `icon_url_override` text,
+          `icon_color` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          `time_initialized` integer,
+          `time_active` integer DEFAULT 0 NOT NULL,
+          `time_archived` integer,
+          `sandboxes` text NOT NULL,
+          `commands` text
+        );
+CREATE TABLE IF NOT EXISTS `blob_ref_v2` (
+          `session_id` text NOT NULL,
+          `message_id` text NOT NULL,
+          `blob_id` text NOT NULL,
+          `seq` integer NOT NULL,
+          CONSTRAINT `blob_ref_v2_pk` PRIMARY KEY(`session_id`, `message_id`, `blob_id`),
+          CONSTRAINT `fk_blob_ref_v2_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,
+          CONSTRAINT `fk_blob_ref_v2_blob_id_blob_v2_id_fk` FOREIGN KEY (`blob_id`) REFERENCES `blob_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `instruction_blob` (
+          `hash` text PRIMARY KEY,
+          `value` text
+        );
+CREATE TABLE IF NOT EXISTS `instruction_entry` (
+          `session_id` text NOT NULL,
+          `key` text NOT NULL,
+          `value` text,
+          `removed` integer DEFAULT false NOT NULL,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `instruction_entry_pk` PRIMARY KEY(`session_id`, `key`),
+          CONSTRAINT `fk_instruction_entry_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `instruction_state` (
+          `session_id` text PRIMARY KEY,
+          `epoch_start` integer NOT NULL,
+          `through_seq` integer NOT NULL,
+          `initial_values` text NOT NULL,
+          `current_values` text NOT NULL,
+          CONSTRAINT `fk_instruction_state_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `blob_ref` (
+          `session_id` text NOT NULL,
+          `message_id` text NOT NULL,
+          `hash` text NOT NULL,
+          `seq` integer NOT NULL,
+          CONSTRAINT `blob_ref_pk` PRIMARY KEY(`session_id`, `message_id`, `hash`),
+          CONSTRAINT `fk_blob_ref_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,
+          CONSTRAINT `fk_blob_ref_hash_blob_hash_fk` FOREIGN KEY (`hash`) REFERENCES `blob`(`hash`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `blob` (
+          `hash` text PRIMARY KEY,
+          `mime` text NOT NULL,
+          `bytes` integer NOT NULL,
+          `width` integer,
+          `height` integer,
+          `data` blob NOT NULL,
+          `time_created` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `session_asset` (
+          `id` text PRIMARY KEY,
+          `session_id` text NOT NULL,
+          `message_id` text NOT NULL,
+          `seq` integer NOT NULL,
+          `position` integer NOT NULL,
+          `call_id` text,
+          `source` text NOT NULL,
+          `type` text NOT NULL,
+          `mime` text NOT NULL,
+          `name` text,
+          `key` text NOT NULL,
+          `blob_id` text,
+          `path` text,
+          `environment_id` text,
+          `bytes` integer,
+          `width` integer,
+          `height` integer,
+          `duration_ms` integer,
+          `text` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          CONSTRAINT `fk_session_asset_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE,
+          CONSTRAINT `fk_session_asset_blob_id_blob_v2_id_fk` FOREIGN KEY (`blob_id`) REFERENCES `blob_v2`(`id`) ON DELETE SET NULL
+        );
+CREATE TABLE IF NOT EXISTS `session_inbox` (
+          `id` text PRIMARY KEY,
+          `session_id` text NOT NULL,
+          `type` text NOT NULL,
+          `payload` text NOT NULL,
+          `delivery` text NOT NULL,
+          `wake_on_restart` integer DEFAULT false NOT NULL,
+          `enqueued_seq` integer NOT NULL,
+          `time_created` integer NOT NULL,
+          CONSTRAINT `fk_session_inbox_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `session_message` (
+          `id` text PRIMARY KEY,
+          `session_id` text NOT NULL,
+          `type` text NOT NULL,
+          `seq` integer NOT NULL,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          `data` text NOT NULL,
+          CONSTRAINT `fk_session_message_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `session_part` (
+          `message_id` text NOT NULL,
+          `session_id` text NOT NULL,
+          `ordinal` integer NOT NULL,
+          `type` text NOT NULL,
+          `call_id` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          `data` text NOT NULL,
+          CONSTRAINT `session_part_pk` PRIMARY KEY(`message_id`, `ordinal`),
+          CONSTRAINT `fk_session_part_message_id_session_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `session_message`(`id`) ON DELETE CASCADE,
+          CONSTRAINT `fk_session_part_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `session_v2` (
+          `id` text PRIMARY KEY,
+          `project_id` text NOT NULL,
+          `workspace_id` text,
+          `parent_id` text,
+          `fork_session_id` text,
+          `fork_boundary` text,
+          `slug` text NOT NULL,
+          `directory` text NOT NULL,
+          `path` text,
+          `title` text,
+          `version` text NOT NULL,
+          `share_url` text,
+          `summary_additions` integer,
+          `summary_deletions` integer,
+          `summary_files` integer,
+          `summary_diffs` text,
+          `metadata` text,
+          `cost` real DEFAULT 0 NOT NULL,
+          `tokens_input` integer DEFAULT 0 NOT NULL,
+          `tokens_output` integer DEFAULT 0 NOT NULL,
+          `tokens_reasoning` integer DEFAULT 0 NOT NULL,
+          `tokens_cache_read` integer DEFAULT 0 NOT NULL,
+          `tokens_cache_write` integer DEFAULT 0 NOT NULL,
+          `revert` text,
+          `permission` text,
+          `agent` text,
+          `model` text,
+          `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL,
+          `time_busy` integer,
+          `time_idle` integer,
+          `time_viewed` integer,
+          `idle_outcome` text,
+          `time_compacting` integer,
+          `time_archived` integer,
+          `time_suspended` integer,
+          `resume_attempts` integer DEFAULT 0 NOT NULL,
+          CONSTRAINT `fk_session_v2_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
+        );
+CREATE TABLE IF NOT EXISTS `space` (
+          `space` text NOT NULL,
+          `key` text NOT NULL,
+          `value` text,
+          `revision` integer NOT NULL,
+          CONSTRAINT `space_pk` PRIMARY KEY(`space`, `key`)
+        );
+CREATE TABLE IF NOT EXISTS `workspace` (
+          `id` text PRIMARY KEY,
+          `provider` text NOT NULL,
+          `binding` text,
+          `created_at` integer NOT NULL,
+          `last_used_at` integer NOT NULL
+        );
+CREATE TABLE IF NOT EXISTS `worktree` (
+          `project_id` text NOT NULL,
+          `directory` text NOT NULL,
+          `strategy` text,
+          `time_created` integer NOT NULL,
+          CONSTRAINT `worktree_pk` PRIMARY KEY(`project_id`, `directory`),
+          CONSTRAINT `fk_worktree_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE
+        );
+CREATE INDEX IF NOT EXISTS `artifact_project_idx` ON `artifact` (`project_id`,`time_updated`);
+CREATE INDEX IF NOT EXISTS `artifact_session_idx` ON `artifact` (`session_id`);
+CREATE INDEX IF NOT EXISTS `automation_project_idx` ON `automation` (`project_id`);
+CREATE INDEX IF NOT EXISTS `automation_session_idx` ON `automation` (`session_id`);
+CREATE INDEX IF NOT EXISTS `automation_active_idx` ON `automation` (`next_due_at`) WHERE "automation"."status" = 'active';
+CREATE INDEX IF NOT EXISTS `blob_v2_hash_idx` ON `blob_v2` (`hash`);
+CREATE INDEX IF NOT EXISTS `blob_v2_session_hash_idx` ON `blob_v2` (`session_id`,`hash`);
+CREATE INDEX IF NOT EXISTS `blob_v2_session_idx` ON `blob_v2` (`session_id`,`time_created`) WHERE "blob_v2"."session_id" is not null;
+CREATE INDEX IF NOT EXISTS `codemode_repl_blob_ref_hash_idx` ON `codemode_repl_blob_ref` (`hash`);
+CREATE UNIQUE INDEX IF NOT EXISTS `env_secret_scope_key_name_idx` ON `env_secret` (`scope_key`,`name`);
+CREATE UNIQUE INDEX IF NOT EXISTS `event_aggregate_seq_idx` ON `event` (`aggregate_id`,`seq`);
+CREATE INDEX IF NOT EXISTS `event_aggregate_type_seq_idx` ON `event` (`aggregate_id`,`type`,`seq`);
+CREATE INDEX IF NOT EXISTS `job_session_idx` ON `job` (`session_id`);
+CREATE INDEX IF NOT EXISTS `job_child_session_idx` ON `job` (`child_session_id`);
+CREATE INDEX IF NOT EXISTS `job_id_idx` ON `job` (`id`);
+CREATE UNIQUE INDEX IF NOT EXISTS `machine_key_idx` ON `machine` (`key`);
+CREATE UNIQUE INDEX IF NOT EXISTS `permission_project_action_resource_idx` ON `permission` (`project_id`,`action`,`resource`);
+CREATE INDEX IF NOT EXISTS `blob_ref_v2_blob_idx` ON `blob_ref_v2` (`blob_id`);
+CREATE INDEX IF NOT EXISTS `blob_ref_v2_session_seq_idx` ON `blob_ref_v2` (`session_id`,`seq`);
+CREATE INDEX IF NOT EXISTS `blob_ref_hash_idx` ON `blob_ref` (`hash`);
+CREATE INDEX IF NOT EXISTS `blob_ref_session_seq_idx` ON `blob_ref` (`session_id`,`seq`);
+CREATE INDEX IF NOT EXISTS `session_asset_session_seq_idx` ON `session_asset` (`session_id`,`seq`,`position`);
+CREATE INDEX IF NOT EXISTS `session_asset_session_key_idx` ON `session_asset` (`session_id`,`key`);
+CREATE INDEX IF NOT EXISTS `session_asset_blob_idx` ON `session_asset` (`blob_id`);
+CREATE INDEX IF NOT EXISTS `session_inbox_session_delivery_seq_idx` ON `session_inbox` (`session_id`,`delivery`,`enqueued_seq`);
+CREATE UNIQUE INDEX IF NOT EXISTS `session_inbox_session_enqueued_seq_idx` ON `session_inbox` (`session_id`,`enqueued_seq`);
 CREATE UNIQUE INDEX IF NOT EXISTS `session_message_session_seq_idx` ON `session_message` (`session_id`,`seq`);
 CREATE INDEX IF NOT EXISTS `session_message_session_type_seq_idx` ON `session_message` (`session_id`,`type`,`seq`);
 CREATE INDEX IF NOT EXISTS `session_message_session_time_created_id_idx` ON `session_message` (`session_id`,`time_created`,`id`);
 CREATE INDEX IF NOT EXISTS `session_message_time_created_idx` ON `session_message` (`time_created`);
 CREATE INDEX IF NOT EXISTS `session_part_session_message_idx` ON `session_part` (`session_id`,`message_id`,`ordinal`);
+CREATE INDEX IF NOT EXISTS `session_v2_project_idx` ON `session_v2` (`project_id`);
+CREATE INDEX IF NOT EXISTS `session_v2_workspace_idx` ON `session_v2` (`workspace_id`);
+CREATE INDEX IF NOT EXISTS `session_v2_parent_time_updated_idx` ON `session_v2` (`parent_id`,`time_updated`);
+CREATE INDEX IF NOT EXISTS `session_v2_time_suspended_idx` ON `session_v2` (`time_suspended`) WHERE "session_v2"."time_suspended" is not null;
+CREATE INDEX IF NOT EXISTS `space_revision_idx` ON `space` (`space`,`revision`);
+CREATE INDEX IF NOT EXISTS `space_live_idx` ON `space` (`space`,`revision`) WHERE "space"."value" is not null;
+CREATE INDEX IF NOT EXISTS `space_tombstone_idx` ON `space` (`space`,`revision`,`value`) WHERE "space"."value" is null;
 |}
 
 (* database.ts pragmas, in the original order. *)
@@ -537,9 +848,8 @@ let get_project store id =
 
 (* --- session -------------------------------------------------------------- *)
 
-(* Columns Session.t does not carry yet; required when a row is first
-   inserted because project_id/slug/directory/version are NOT NULL in
-   the original schema. *)
+(* Insert-time row fields Session.Info does not carry (slug/version);
+   project/directory/workspace/path mirror Session.t when present. *)
 type session_location = {
   project_id : string;
   directory : string;
@@ -572,54 +882,272 @@ let model_of_sql = function
               in
               Ok (Some { model with Message.variant })))
 
+let json_of_sql = function
+  | None -> Ok None
+  | Some text -> (
+      match Json.parse text with
+      | Ok json -> Ok (Some json)
+      | Error e -> Error (Decode_error (Json.error_to_string e)))
+
+let json_to_sql = function
+  | None -> "NULL"
+  | Some json -> sql_text (Json.to_string json)
+
+(* metadata column: SessionCwdStore strips the experimental cwd key
+   from public metadata (cwd-store.ts readStored). *)
+let metadata_of_sql value =
+  let* json = json_of_sql value in
+  match json with
+  | Some (Json.Object fields) ->
+      let fields =
+        List.filter (fun (k, _) -> k <> "$opencode_experimental_cwd") fields
+      in
+      Ok (if fields = [] then None else Some fields)
+  | _ -> Ok None
+
+let metadata_to_sql = function
+  | None -> "NULL"
+  | Some fields -> sql_text (Json.to_string (Json.Object fields))
+
+let revert_of_sql value =
+  let* json = json_of_sql value in
+  match json with
+  | Some (Json.Object fields) -> (
+      match List.assoc_opt "messageID" fields with
+      | Some (Json.String messageID) ->
+          let str name =
+            match List.assoc_opt name fields with
+            | Some (Json.String v) -> Some v
+            | _ -> None
+          in
+          (* PersistedRevert legacy files carry path, current file. *)
+          let files =
+            match List.assoc_opt "files" fields with
+            | Some (Json.Array items) ->
+                Some
+                  (List.map
+                     (function
+                       | Json.Object f when List.mem_assoc "path" f ->
+                           Json.Object
+                             (List.map
+                                (fun (k, v) ->
+                                  if k = "path" then ("file", v) else (k, v))
+                                f)
+                       | other -> other)
+                     items)
+            | _ -> None
+          in
+          Ok
+            (Some
+               {
+                 Session.messageID;
+                 partID = str "partID";
+                 snapshot = str "snapshot";
+                 files;
+               })
+      | _ -> Ok None)
+  | _ -> Ok None
+
+let revert_to_sql revert =
+  json_to_sql (Option.map Session.revert_json revert)
+
+let fork_boundary_of_sql = function
+  | None -> None
+  | Some text -> (
+      match Json.parse text with
+      | Ok (Json.Object fields) -> (
+          match
+            ( List.assoc_opt "type" fields,
+              List.assoc_opt "messageID" fields )
+          with
+          | Some (Json.String t), Some (Json.String m) -> Some (t, m)
+          | _ -> None)
+      | _ -> None)
+
+let fork_boundary_to_sql = function
+  | None -> "NULL"
+  | Some fork ->
+      sql_text
+        (Json.to_string
+           (Json.Object
+              [
+                ("type", Json.String fork.Session.boundary_type);
+                ("messageID", Json.String fork.Session.boundary_messageID);
+              ]))
+
+let opt_int64 = function
+  | None -> Ok None
+  | Some text ->
+      let* v = int64_of_text (Some text) in
+      Ok (Some v)
+
+let opt_int64_sql = function
+  | None -> "NULL"
+  | Some v -> sql_int64 v
+
+(* session/info.ts fromRow *)
 let session_of_row = function
-  | [ Some id; parentID; title; agent; model; time_created; time_updated ] ->
+  | [
+      Some id;
+      Some project_id;
+      workspace_id;
+      parentID;
+      fork_session_id;
+      fork_boundary;
+      _slug;
+      Some directory;
+      path;
+      title;
+      _version;
+      _share_url;
+      _summary_additions;
+      _summary_deletions;
+      _summary_files;
+      _summary_diffs;
+      metadata;
+      cost;
+      tokens_input;
+      tokens_output;
+      tokens_reasoning;
+      tokens_cache_read;
+      tokens_cache_write;
+      revert;
+      permission;
+      agent;
+      model;
+      time_created;
+      time_updated;
+      time_busy;
+      time_idle;
+      time_viewed;
+      idle_outcome;
+      _time_compacting;
+      time_archived;
+      _time_suspended;
+      _resume_attempts;
+    ] ->
       let* model = model_of_sql model in
+      let* metadata = metadata_of_sql metadata in
+      let* revert = revert_of_sql revert in
+      let* permissions = json_of_sql permission in
       let* time_created = int64_of_text time_created in
       let* time_updated = int64_of_text time_updated in
-      Ok
-        {
-          Session.id;
-          parentID;
-          agent;
-          model;
-          title;
-          time_created;
-          time_updated;
-          messages_rev = [];
-        }
+      let* time_busy = opt_int64 time_busy in
+      let* time_idle = opt_int64 time_idle in
+      let* time_viewed = opt_int64 time_viewed in
+      let* time_archived = opt_int64 time_archived in
+      let int_or_0 = function
+        | Some text -> Option.value (int_of_string_opt text) ~default:0
+        | None -> 0
+      in
+      let fork =
+        match (fork_session_id, fork_boundary_of_sql fork_boundary) with
+        | Some sessionID, Some (boundary_type, boundary_messageID) ->
+            Some { Session.sessionID; boundary_type; boundary_messageID }
+        | _ -> None
+      in
+      let session =
+        Session.create ?parentID ?fork
+          ~projectID:project_id ?agent ?model
+          ~cost:
+            (match cost with
+             | Some text -> Option.value (float_of_string_opt text) ~default:0.
+             | None -> 0.)
+          ~tokens:
+            {
+              Session.input = int_or_0 tokens_input;
+              output = int_or_0 tokens_output;
+              reasoning = int_or_0 tokens_reasoning;
+              cache_read = int_or_0 tokens_cache_read;
+              cache_write = int_or_0 tokens_cache_write;
+            }
+          ?outcome:idle_outcome ?title
+          ~location:{ Session.directory; workspaceID = workspace_id }
+          ?subpath:path ?metadata ?permissions ?revert ~time_created
+          ~time_updated ?time_busy ?time_idle ?time_viewed ?time_archived id
+      in
+      Ok session
   | _ -> Error (Decode_error "bad session row")
 
 let session_columns =
-  [ "id"; "parent_id"; "title"; "agent"; "model"; "time_created"; "time_updated" ]
+  [
+    "id"; "project_id"; "workspace_id"; "parent_id"; "fork_session_id";
+    "fork_boundary"; "slug"; "directory"; "path"; "title"; "version";
+    "share_url"; "summary_additions"; "summary_deletions"; "summary_files";
+    "summary_diffs"; "metadata"; "cost"; "tokens_input"; "tokens_output";
+    "tokens_reasoning"; "tokens_cache_read"; "tokens_cache_write"; "revert";
+    "permission"; "agent"; "model"; "time_created"; "time_updated";
+    "time_busy"; "time_idle"; "time_viewed"; "idle_outcome";
+    "time_compacting"; "time_archived"; "time_suspended"; "resume_attempts";
+  ]
+
+let session_sets ?location (session : Session.t) =
+  let project_id, directory, workspace_id, path =
+    match location with
+    | Some loc ->
+        (loc.project_id, loc.directory, loc.workspace_id, loc.path)
+    | None ->
+        ( session.Session.projectID,
+          session.Session.location.directory,
+          session.Session.location.workspaceID,
+          session.Session.subpath )
+  in
+  (* Without an explicit location, a default-project session must
+     not overwrite the row's project/directory (FK); a loaded
+     session carries its real project and updates them. *)
+  let location_sets =
+    if location = None && session.Session.projectID = Session.global_project_id
+    then []
+    else
+      [
+        ("project_id", sql_text project_id);
+        ("workspace_id", sql_text_opt workspace_id);
+        ("directory", sql_text directory);
+        ("path", sql_text_opt path);
+      ]
+  in
+  location_sets
+  @ [
+    ("parent_id", sql_text_opt session.Session.parentID);
+    ( "fork_session_id",
+      sql_text_opt
+        (Option.map (fun f -> f.Session.sessionID) session.Session.fork) );
+    ("fork_boundary", fork_boundary_to_sql session.Session.fork);
+    ("title", sql_text_opt session.Session.title);
+    ("metadata", metadata_to_sql session.Session.metadata);
+    ("cost", Printf.sprintf "%g" session.Session.cost);
+    ("tokens_input", sql_int session.Session.tokens.input);
+    ("tokens_output", sql_int session.Session.tokens.output);
+    ("tokens_reasoning", sql_int session.Session.tokens.reasoning);
+    ("tokens_cache_read", sql_int session.Session.tokens.cache_read);
+    ("tokens_cache_write", sql_int session.Session.tokens.cache_write);
+    ("revert", revert_to_sql session.Session.revert);
+    ("permission", json_to_sql session.Session.permissions);
+    ("agent", sql_text_opt session.Session.agent);
+    ("model", model_to_sql session.Session.model);
+    ("time_updated", sql_int64 session.Session.time_updated);
+    ("time_busy", opt_int64_sql session.Session.time_busy);
+    ("time_idle", opt_int64_sql session.Session.time_idle);
+    ("time_viewed", opt_int64_sql session.Session.time_viewed);
+    ("idle_outcome", sql_text_opt session.Session.outcome);
+    ("time_archived", opt_int64_sql session.Session.time_archived);
+  ]
 
 let put_session store ?location (session : Session.t) =
   let* present = exists store "session_v2" session.Session.id in
   if present then
-    let location_sets =
+    let extra =
       match location with
       | None -> []
       | Some loc ->
-          [
-            "project_id = " ^ sql_text loc.project_id;
-            "workspace_id = " ^ sql_text_opt loc.workspace_id;
-            "slug = " ^ sql_text loc.slug;
-            "directory = " ^ sql_text loc.directory;
-            "path = " ^ sql_text_opt loc.path;
-            "version = " ^ sql_text loc.version;
-          ]
+          [ ("slug", sql_text loc.slug); ("version", sql_text loc.version) ]
     in
     let script =
       "UPDATE session_v2 SET "
       ^ String.concat ", "
-          ([
-             "parent_id = " ^ sql_text_opt session.Session.parentID;
-             "title = " ^ sql_text_opt session.Session.title;
-             "agent = " ^ sql_text_opt session.Session.agent;
-             "model = " ^ model_to_sql session.Session.model;
-             "time_updated = " ^ sql_int64 session.Session.time_updated;
-           ]
-          @ location_sets)
+          (List.map
+             (fun (name, value) -> name ^ " = " ^ value)
+             (session_sets ?location session @ extra))
       ^ " WHERE id = " ^ sql_text session.Session.id ^ ";"
     in
     let* _ = exec store script in
@@ -632,26 +1160,20 @@ let put_session store ?location (session : Session.t) =
              "session_location is required to insert a new session row \
               (project_id, directory, slug, version are NOT NULL)")
     | Some loc ->
+        let sets =
+          session_sets ~location:loc session
+          @ [
+              ("id", sql_text session.Session.id);
+              ("slug", sql_text loc.slug);
+              ("version", sql_text loc.version);
+              ("time_created", sql_int64 session.Session.time_created);
+            ]
+        in
         let script =
-          "INSERT INTO session_v2 (id, project_id, workspace_id, \
-           parent_id, slug, directory, path, title, version, agent, \
-           model, time_created, time_updated) VALUES ("
-          ^ String.concat ", "
-              [
-                sql_text session.Session.id;
-                sql_text loc.project_id;
-                sql_text_opt loc.workspace_id;
-                sql_text_opt session.Session.parentID;
-                sql_text loc.slug;
-                sql_text loc.directory;
-                sql_text_opt loc.path;
-                sql_text_opt session.Session.title;
-                sql_text loc.version;
-                sql_text_opt session.Session.agent;
-                model_to_sql session.Session.model;
-                sql_int64 session.Session.time_created;
-                sql_int64 session.Session.time_updated;
-              ]
+          "INSERT INTO session_v2 ("
+          ^ String.concat ", " (List.map fst sets)
+          ^ ") VALUES ("
+          ^ String.concat ", " (List.map snd sets)
           ^ ");"
         in
         let* _ = exec store script in
