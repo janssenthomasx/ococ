@@ -1125,15 +1125,17 @@ let reference_mentions references =
 (* mentionOptions order is agents, files, references. With a query,
    agents/references are fuzzy-filtered while files are already the
    findFiles result for that query and stay unfiltered. *)
-let fuzzy_match query text =
-  let query = lower query and text = lower text in
-  let rec go qi ti =
-    if qi >= String.length query then true
-    else if ti >= String.length text then false
-    else if query.[qi] = text.[ti] then go (qi + 1) (ti + 1)
-    else go qi (ti + 1)
-  in
-  go 0 0
+let fuzzy_match query text = Option.is_some (Fuzzy.single_score query text)
+
+(* mini/footer.prompt.tsx: agents and references each fuzzysort.go
+   over value/display/description, files stay in findFiles order. *)
+let fuzzy_rank query items =
+  let arr = Array.of_list items in
+  Fuzzy.go
+    ~keys:(fun item -> [ Some item.value; Some item.display; item.description ])
+    ~score_fn:(fun _scores combined _index -> combined)
+    query items
+  |> List.map (fun i -> arr.(i))
 
 let mention_candidates ~query ~agents ~files ~references =
   let agent_items = agent_mentions agents in
@@ -1141,14 +1143,8 @@ let mention_candidates ~query ~agents ~files ~references =
   let reference_items = reference_mentions references in
   if query = "" then agent_items @ file_items @ reference_items
   else
-    let matches item =
-      fuzzy_match query item.value || fuzzy_match query item.display
-      || match item.description with
-         | Some description -> fuzzy_match query description
-         | None -> false
-    in
-    List.filter matches agent_items @ file_items
-    @ List.filter matches reference_items
+    fuzzy_rank query agent_items @ file_items
+    @ fuzzy_rank query reference_items
 
 (* Selecting a candidate replaces the @query span with @value. *)
 let apply_mention text cursor candidate =

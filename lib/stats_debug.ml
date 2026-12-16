@@ -910,7 +910,7 @@ let rec redact_config ?(headers = false) value =
 (* debug config: pretty JSON of redacted config entries. *)
 let debug_config_output entries = Json.to_string_pretty (redact_config entries)
 
-(* debug agents: sorted by id (localeCompare approximated bytewise), pretty. *)
+(* debug agents: sorted by id (localeCompare), pretty. *)
 let debug_agents_output agents =
   let id_of = function
     | Json.Object fields -> (
@@ -918,7 +918,7 @@ let debug_agents_output agents =
     | _ -> ""
   in
   agents
-  |> List.sort (fun a b -> String.compare (id_of a) (id_of b))
+  |> List.sort (fun a b -> Fuzzy.locale_compare (id_of a) (id_of b))
   |> fun sorted -> Json.to_string_pretty (Json.Array sorted)
 
 (* debug heap-dump messages and directory resolution. *)

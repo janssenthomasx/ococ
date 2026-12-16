@@ -607,47 +607,47 @@ let slash_trigger text cursor =
   in
   find (String.length before - 1)
 
-(* fuzzysort approximation: subsequence match, prefix matches first. *)
-let fuzzy_score query target =
-  let q = String.lowercase_ascii query and t = String.lowercase_ascii target in
-  let rec go qi ti score =
-    if qi >= String.length q then Some score
-    else if ti >= String.length t then None
-    else if q.[qi] = t.[ti] then
-      go (qi + 1) (ti + 1) (score + if qi = ti then 2 else 1)
-    else go qi (ti + 1) score
+(* prompt/autocomplete.tsx: fuzzysort.go over value (trimEnd),
+   description for slash commands only, and aliases joined with a
+   space; threshold 0.5 for references, 0 for commands, limit 10;
+   a prefix or alias match doubles the score. Frecency (file paths)
+   is not carried by completion_option, so that factor is 1. *)
+let fuzzy_score query target = Fuzzy.single_score query target
+
+let trim_end s =
+  let rec go i =
+    if i > 0 && (s.[i - 1] = ' ' || s.[i - 1] = '\t') then go (i - 1) else i
   in
-  go 0 0 0
+  String.sub s 0 (go (String.length s))
+
+let starts_with prefix s =
+  String.length s >= String.length prefix
+  && String.sub s 0 (String.length prefix) = prefix
 
 let filter_options mode query options =
   if query = "" then options
-  else
-    let scored =
-      List.filter_map
-        (fun (opt : completion_option) ->
-          let target =
-            match opt.kind with
-            | OCommand -> opt.value
-            | _ -> opt.value
-          in
-          let best =
-            List.fold_left
-              (fun acc candidate ->
-                match (acc, fuzzy_score query candidate) with
-                | Some a, Some b -> Some (max a b)
-                | Some a, None -> Some a
-                | None, b -> b)
-              None (target :: opt.aliases)
-          in
-          let best =
-            match (best, mode, opt.description) with
-            | None, Command, Some description -> fuzzy_score query description
-            | best, _, _ -> best
-          in
-          Option.map (fun score -> (score, opt)) best)
-        options
-    in
-    List.sort (fun (a, _) (b, _) -> compare b a) scored |> List.map snd
+  else begin
+    let arr = Array.of_list options in
+    let threshold = match mode with Reference -> 0.5 | Command -> 0.0 in
+    let prefix = match mode with Reference -> "@" | Command -> "/" in
+    Fuzzy.go ~threshold ~limit:10
+      ~keys:(fun (opt : completion_option) ->
+        [
+          Some (trim_end opt.value);
+          (match mode with Command -> opt.description | Reference -> None);
+          Some (String.concat " " opt.aliases);
+        ])
+      ~score_fn:(fun _scores combined index ->
+        let opt = arr.(index) in
+        if
+          starts_with (prefix ^ query) opt.value
+          || starts_with query opt.value
+          || List.exists (fun alias -> starts_with query alias) opt.aliases
+        then combined *. 2.0
+        else combined)
+      query options
+    |> List.map (fun i -> arr.(i))
+  end
 
 let take n list = List.filteri (fun i _ -> i < n) list
 

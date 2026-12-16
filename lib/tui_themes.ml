@@ -912,10 +912,7 @@ let has_theme registry name = name <> "" && List.mem name (all_names registry)
 
 (* dialog-theme-list: sorted localeCompare sensitivity base *)
 let theme_list registry =
-  List.sort
-    (fun a b ->
-      String.compare (String.lowercase_ascii a) (String.lowercase_ascii b))
-    (all_names registry)
+  List.sort Fuzzy.locale_compare_base (all_names registry)
 
 let theme_list_title = "Themes"
 

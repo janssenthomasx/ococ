@@ -99,58 +99,23 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     color_enabled;
   }
 
-(* --- fuzzy filtering (dialog-select.tsx: fuzzysort over
-   title/category/searchText, score = title*2 + category + searchText).
-   Subsequence score approximating fuzzysort: consecutive and
-   word-start matches score higher. --- *)
+(* --- fuzzy filtering (dialog-select.tsx: fuzzysort.go over
+   title/category/searchText, scoreFn title*2 + category +
+   searchText, threshold filterThreshold; needle lowercased). --- *)
 
-let lowercase = String.lowercase_ascii
+let fuzzy_score needle haystack = Fuzzy.single_score needle haystack
 
-let fuzzy_score needle haystack =
-  let needle = lowercase needle and haystack = lowercase haystack in
-  let n = String.length needle and h = String.length haystack in
-  if n = 0 then Some 0.0
-  else begin
-    let rec go i j score last =
-      if i = n then Some (score /. float_of_int n)
-      else if j >= h then None
-      else if needle.[i] = haystack.[j] then begin
-        let bonus =
-          if j = last + 1 then 1.0
-          else if j = 0 || haystack.[j - 1] = ' ' || haystack.[j - 1] = '-'
-                  || haystack.[j - 1] = '.' || haystack.[j - 1] = '/'
-          then 0.9
-          else 0.5
-        in
-        go (i + 1) (j + 1) (score +. bonus) j
-      end
-      else go i (j + 1) score last
-    in
-    go 0 0 0.0 (-2)
-  end
-
-let option_score needle (item : item) =
-  match fuzzy_score needle item.title with
-  | None -> (
-      (* fuzzysort keys: any key may carry the match *)
-      let category =
-        Option.value item.category ~default:"" |> fuzzy_score needle
-      in
-      let search = fuzzy_score needle item.search_text in
-      match (category, search) with
-      | None, None -> None
-      | Some c, None -> Some c
-      | None, Some s -> Some s
-      | Some c, Some s -> Some (c +. s))
-  | Some title ->
-      let category =
-        Option.value item.category ~default:""
-        |> fuzzy_score needle |> Option.value ~default:0.0
-      in
-      let search =
-        fuzzy_score needle item.search_text |> Option.value ~default:0.0
-      in
-      Some ((title *. 2.0) +. category +. search)
+let visible_scored needle threshold items =
+  let arr = Array.of_list items in
+  Fuzzy.go ~threshold
+    ~keys:(fun (item : item) ->
+      [ Some item.title; item.category; Some item.search_text ])
+    ~score_fn:(fun scores _combined _index ->
+      match scores with
+      | [ title; category; search ] -> (title *. 2.0) +. category +. search
+      | _ -> 0.0)
+    (String.lowercase_ascii needle) items
+  |> List.map (fun i -> arr.(i))
 
 (* command-palette.tsx: no filter shows Suggested first (duplicated),
    then all commands grouped; filtering flattens. *)
@@ -172,14 +137,7 @@ let visible_options (state : state) =
         suggested @ enabled
     | Model | Agent | Sessions -> enabled
   else
-    enabled
-    |> List.filter_map (fun item ->
-           match option_score state.filter item with
-           | Some score when score >= state.filter_threshold ->
-               Some (score, item)
-           | _ -> None)
-    |> List.stable_sort (fun (a, _) (b, _) -> compare b a)
-    |> List.map snd
+    visible_scored state.filter state.filter_threshold enabled
 
 let selected_option (state : state) =
   let options = visible_options state in

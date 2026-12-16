@@ -158,14 +158,13 @@ let auth_list_output ~format integrations =
 
 (* models: one "providerID/modelID" per line, sorted, trailing
    newline; no models means no output at all. The original sorts with
-   localeCompare; byte order matches for the ASCII provider/model ids
-   models.dev uses. *)
+   localeCompare (root locale). *)
 type model = { provider_id : string; id : string }
 
 let models_output models =
   let lines =
     models
     |> List.map (fun model -> model.provider_id ^ "/" ^ model.id)
-    |> List.sort String.compare
+    |> List.sort Fuzzy.locale_compare
   in
   match lines with [] -> "" | _ -> String.concat "\n" lines ^ "\n"

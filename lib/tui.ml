@@ -80,36 +80,13 @@ let styled ?color state = Tui_theme.style ~enabled:(Option.value color ~default:
 
 (* --- pure rendering --- *)
 
-(* Width in code points; block/logo characters are single width. *)
-let text_width s =
-  let rec go i acc =
-    if i >= String.length s then acc
-    else
-      let c = Char.code s.[i] in
-      let step =
-        if c < 0x80 then 1 else if c < 0xE0 then 2 else if c < 0xF0 then 3 else 4
-      in
-      go (i + step) (acc + 1)
-  in
-  go 0 0
+(* Terminal cell width (util/string-width: Bun.stringWidth /
+   string-width): wide and emoji-presentation graphemes count 2,
+   combining and control count 0. *)
+let text_width = Tui_util.string_width
 
 let truncate width s =
-  if text_width s <= width then s
-  else begin
-    let buf = Buffer.create width in
-    let rec go i col =
-      if i < String.length s && col < width then begin
-        let c = Char.code s.[i] in
-        let step =
-          if c < 0x80 then 1 else if c < 0xE0 then 2 else if c < 0xF0 then 3 else 4
-        in
-        Buffer.add_substring buf s i (min step (String.length s - i));
-        go (i + step) (col + 1)
-      end
-    in
-    go 0 0;
-    Buffer.contents buf
-  end
+  if text_width s <= width then s else Tui_util.take_width s width
 
 let pad width s =
   let s = truncate width s in
