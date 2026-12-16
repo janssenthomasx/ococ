@@ -3355,6 +3355,215 @@ let pair_command args =
     ~value_flags:[ ("--url", "--url") ]
     ~bool_flags:[ "--remote"; "--yes"; "-y" ] args
 
+(* --- machine execution (handlers/machine/*.ts) --- *)
+
+let machine_report_error ?name error =
+  prerr_endline (Machine.format_error ?name error);
+  1
+
+(* ensureMachineClient: --standalone and a disabled background
+   service are refused before resolving the server connection. *)
+let machine_client parsed =
+  if has_bool parsed "--standalone" then
+    Error
+      (Machine.plain_error
+         "--standalone starts a server for this command only; a machine needs one that keeps running.")
+  else
+    let paths = Global_paths.current () in
+    let server = value_of parsed "--server" in
+    let disabled =
+      match Service.read_config paths () with
+      | Ok config -> config.disabled = Some true
+      | Error _ -> false
+    in
+    if server = None && disabled then
+      Error
+        (Machine.plain_error
+           "Managing machines requires the background service; run `opencode service unset disabled` first.")
+    else
+      match
+        Service.resolve_connection paths ?server ~standalone:false ()
+      with
+      | Error message -> Error (Machine.plain_error message)
+      | Ok connection ->
+          Ok
+            (Machine.http_client
+               ~endpoint:(Service.connection_endpoint connection))
+
+(* Shared parse/validate for machine subcommands: help/version,
+   unknown flags, --server/--url URL shapes, positional count. *)
+let machine_parse ~help ~command ~value_flags ~bool_flags ~max_positionals
+    ?required args =
+  let invalid flag value expected =
+    error_exit help
+      (Printf.sprintf "Invalid value for flag %s: %s. %s" flag
+         (Json.to_string (Json.String value)) expected)
+  in
+  if has_help args then begin
+    print_string help;
+    Error 0
+  end
+  else if has_version args then Error (print_version ())
+  else
+    match parse_spec ~command ~value_flags ~bool_flags args with
+    | Error message -> Error (error_exit help message)
+    | Ok parsed -> (
+        match value_of parsed "--server" with
+        | Some value -> (
+            match Service.infer_server_url value with
+            | Error _ ->
+                Error
+                  (invalid "--server" value
+                     "Expected an http(s) server URL or a host such as \
+                      example.com")
+            | Ok inferred ->
+                let parsed =
+                  {
+                    parsed with
+                    values =
+                      ("--server", inferred)
+                      :: List.remove_assoc "--server" parsed.values;
+                  }
+                in
+                Ok parsed)
+        | None -> Ok parsed)
+        |> (function
+             | Error _ as error -> error
+             | Ok parsed -> (
+                 match value_of parsed "--url" with
+                 | Some value -> (
+                     match Service.parse_server_url value with
+                     | Error _ ->
+                         Error
+                           (invalid "--url" value
+                              "Expected an HTTP(S) server URL without \
+                               credentials, query parameters, or a fragment")
+                     | Ok url ->
+                         Ok
+                           {
+                             parsed with
+                             values =
+                               ("--url", url)
+                               :: List.remove_assoc "--url" parsed.values;
+                           })
+                 | None -> Ok parsed))
+        |> function
+        | Error _ as error -> error
+        | Ok parsed -> (
+            match (required, parsed.positionals) with
+            | Some name, [] ->
+                Error (error_exit help ("Missing required argument: " ^ name))
+            | _ when List.length parsed.positionals > max_positionals ->
+                let extra =
+                  List.nth parsed.positionals max_positionals
+                in
+                Error
+                  (error_exit help
+                     (Printf.sprintf "Unexpected positional argument: %s"
+                        (Json.to_string (Json.String extra))))
+            | _ -> Ok parsed)
+
+let machine_add_command args =
+  match
+    machine_parse ~help:machine_add_help ~command:"opencode machine add"
+      ~value_flags:[ ("--url", "--url") ] ~bool_flags:[ "--replace" ]
+      ~max_positionals:1 ~required:"name" args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      let name = List.hd parsed.positionals in
+      match machine_client parsed with
+      | Error error -> machine_report_error ~name error
+      | Ok client -> (
+          let urls =
+            match value_of parsed "--url" with
+            | Some url -> Ok [ url ]
+            | None -> Machine.info_urls client
+          in
+          match urls with
+          | Error error -> machine_report_error ~name error
+          | Ok urls -> (
+              let reach = Machine.machine_reach urls in
+              match
+                Machine.add client ~name ~reach
+                  ~replace:(has_bool parsed "--replace")
+              with
+              | Error error -> machine_report_error ~name error
+              | Ok invited ->
+                  print_string
+                    (Machine.format_add ~name:invited.name
+                       ~join:invited.join ~expires:invited.expires
+                       ~reach:(Option.value invited.reach ~default:reach)
+                       ~tty:(Unix.isatty Unix.stdout)
+                       ~now:
+                         (int_of_float (Unix.gettimeofday () *. 1000.0)));
+                  0)))
+
+let machine_list_command args =
+  match
+    machine_parse ~help:machine_list_help ~command:"opencode machine list"
+      ~value_flags:[] ~bool_flags:[] ~max_positionals:0 args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      match machine_client parsed with
+      | Error error -> machine_report_error error
+      | Ok client -> (
+          match Machine.list client with
+          | Error error -> machine_report_error error
+          | Ok machines ->
+              print_endline (Machine.format_list machines);
+              0))
+
+let machine_remove_command args =
+  match
+    machine_parse ~help:machine_remove_help
+      ~command:"opencode machine remove" ~value_flags:[] ~bool_flags:[]
+      ~max_positionals:1 ~required:"name" args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      let name = List.hd parsed.positionals in
+      match machine_client parsed with
+      | Error error -> machine_report_error ~name error
+      | Ok client -> (
+          match Machine.remove client ~name with
+          | Error error -> machine_report_error ~name error
+          | Ok () ->
+              Printf.printf "Removed machine %s.\n" name;
+              0))
+
+let machine_update_command args =
+  match
+    machine_parse ~help:machine_update_help
+      ~command:"opencode machine update"
+      ~value_flags:[ ("--to", "--to") ]
+      ~bool_flags:[ "--all"; "--force"; "--wait" ] ~max_positionals:1 args
+  with
+  | Error code -> code
+  | Ok parsed -> (
+      let name =
+        match parsed.positionals with [] -> None | name :: _ -> Some name
+      in
+      match machine_client parsed with
+      | Error error -> machine_report_error ?name error
+      | Ok client -> (
+          let output =
+            {
+              Machine.stdout = print_endline;
+              stderr = prerr_endline;
+            }
+          in
+          match
+            Machine.run_update client ~name
+              ~all:(has_bool parsed "--all")
+              ~version:(value_of parsed "--to")
+              ~force:(has_bool parsed "--force")
+              ~wait:(has_bool parsed "--wait") ~output ()
+          with
+          | Error error -> machine_report_error ?name error
+          | Ok failed -> if failed then 1 else 0))
+
 let machine_command args =
   if parent_help_wins [ "add"; "list"; "remove"; "update" ] args then begin
     print_string machine_help;
@@ -3369,23 +3578,10 @@ let machine_command args =
         print_string machine_help;
         0
     | ("--version" | "-v") :: _ -> print_version ()
-    | "add" :: rest ->
-        stub_command ~help:machine_add_help ~command:"opencode machine add"
-          ~value_flags:[ ("--url", "--url") ] ~bool_flags:[ "--replace" ]
-          ~required:"name" rest
-    | "list" :: rest ->
-        stub_command ~help:machine_list_help
-          ~command:"opencode machine list" ~value_flags:[] ~bool_flags:[]
-          rest
-    | "remove" :: rest ->
-        stub_command ~help:machine_remove_help
-          ~command:"opencode machine remove" ~value_flags:[] ~bool_flags:[]
-          ~required:"name" rest
-    | "update" :: rest ->
-        stub_command ~help:machine_update_help
-          ~command:"opencode machine update"
-          ~value_flags:[ ("--to", "--to") ]
-          ~bool_flags:[ "--all"; "--force"; "--wait" ] rest
+    | "add" :: rest -> machine_add_command rest
+    | "list" :: rest -> machine_list_command rest
+    | "remove" :: rest -> machine_remove_command rest
+    | "update" :: rest -> machine_update_command rest
     | arg :: _ when String.length arg > 0 && arg.[0] = '-' ->
         error_exit machine_help
           (Printf.sprintf
