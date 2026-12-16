@@ -1,0 +1,900 @@
+(* Session deep handlers state and semantics, 1:1 semantic replica
+   of opencode: fork (core/src/session.ts Session.fork +
+   session/projector.ts fork projection), move (session/move.ts),
+   compact + inbox (session/inbox.ts admission, session/session.ts
+   compact/cancelInbox/steerInbox/queueInbox), revert
+   (session/revert.ts + projector staged/cleared/committed) and
+   form (core/src/form.ts + schema/src/form.ts).
+
+   The synchronous server has no durable event log, snapshot store
+   or live runner, so this module keeps the pending inbox, forms,
+   per-session location/fork/revert state and active flags in
+   memory beside Session_store. Observable shapes, ordering,
+   conflict rules and error wording follow the original; snapshot
+   file capture/restore and execution wake/delivery join with
+   those segments (a staged revert therefore carries files = []
+   and no snapshot id, as when the original snapshot service is
+   unavailable). *)
+
+type location = {
+  directory : string;
+  workspace_id : string option;
+  project_id : string;
+  subpath : string option;
+}
+
+type inbox_item = {
+  id : string;
+  session_id : string;
+  kind : string; (* user | synthetic | compaction | move *)
+  payload : Json.t;
+  mutable delivery : string; (* steer | queue *)
+  time_created : int64;
+  admitted_after : int; (* session history length at admission *)
+}
+
+type revert = { message_id : string; files : Json.t list }
+
+type form_entry = {
+  form_id : string;
+  session_id : string;
+  title : string;
+  metadata : Json.t option;
+  fields : Json.t list;
+  mutable state : Json.t;
+}
+
+type state = {
+  inbox : inbox_item list ref;
+  forms : (string, form_entry) Hashtbl.t;
+  form_order : string list ref;
+  locations : (string, location) Hashtbl.t;
+  forks : (string, string * string * string) Hashtbl.t;
+  reverts : (string, revert) Hashtbl.t;
+  active : (string, bool) Hashtbl.t;
+}
+
+let make_state () =
+  {
+    inbox = ref [];
+    forms = Hashtbl.create 16;
+    form_order = ref [];
+    locations = Hashtbl.create 16;
+    forks = Hashtbl.create 16;
+    reverts = Hashtbl.create 16;
+    active = Hashtbl.create 16;
+  }
+
+(* Execution ownership seam: the runner marks a session active
+   while it drains; revert stage/clear/commit reject busy
+   sessions and move takes the inbox handoff for active ones. *)
+let mark_active state session_id value =
+  if value then Hashtbl.replace state.active session_id true
+  else Hashtbl.remove state.active session_id
+
+let is_active state session_id = Hashtbl.mem state.active session_id
+
+let active_sessions state =
+  Hashtbl.fold (fun id _ acc -> id :: acc) state.active []
+  |> List.sort String.compare
+
+(* --- location / fork / revert accessors --- *)
+
+let location_of state session_id = Hashtbl.find_opt state.locations session_id
+
+let set_location state session_id location =
+  Hashtbl.replace state.locations session_id location
+
+let fork_of state session_id = Hashtbl.find_opt state.forks session_id
+let revert_of state session_id = Hashtbl.find_opt state.reverts session_id
+
+let revert_json revert =
+  Json.Object
+    [
+      ("messageID", Json.String revert.message_id);
+      ("files", Json.Array revert.files);
+    ]
+
+(* --- inbox (session/inbox.ts) --- *)
+
+let inbox_item_json item =
+  Json.Object
+    [
+      ("id", Json.String item.id);
+      ("sessionID", Json.String item.session_id);
+      ( "time",
+        Json.Object
+          [ ("created", Json.Number (Int64.to_string item.time_created)) ] );
+      ("type", Json.String item.kind);
+      ("payload", item.payload);
+      ("delivery", Json.String item.delivery);
+    ]
+
+let inbox_list state session_id =
+  List.filter (fun (item : inbox_item) -> item.session_id = session_id) !(state.inbox)
+
+let find_inbox state id =
+  List.find_opt (fun item -> item.id = id) !(state.inbox)
+
+let remove_inbox state id =
+  state.inbox := List.filter (fun item -> item.id <> id) !(state.inbox)
+
+let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
+  let item =
+    {
+      id;
+      session_id;
+      kind;
+      payload;
+      delivery;
+      time_created = Message.now_ms ();
+      admitted_after;
+    }
+  in
+  state.inbox := !(state.inbox) @ [ item ];
+  item
+
+(* Cancel: unavailable items are a no-op (the handler swallows
+   InboxConflictError); only an own pending item is removed. *)
+let cancel_inbox state ~session_id ~inbox_id =
+  match find_inbox state inbox_id with
+  | Some item when item.session_id = session_id -> remove_inbox state inbox_id
+  | _ -> ()
+
+(* Delivery change only applies from the opposite mode
+   (projectDeliveryChanged); same-mode or unavailable items
+   conflict. *)
+let change_delivery state ~session_id ~inbox_id ~delivery =
+  match find_inbox state inbox_id with
+  | Some item when item.session_id = session_id && item.delivery <> delivery ->
+      item.delivery <- delivery;
+      Ok ()
+  | _ -> Error ()
+
+(* --- fork (Session.fork + projector) --- *)
+
+(* projector.ts forkTitle *)
+let fork_title = function
+  | None -> None
+  | Some title -> (
+      let suffix = " (fork #" in
+      let rec find i =
+        if i + String.length suffix > String.length title then None
+        else if String.sub title i (String.length suffix) = suffix then
+          Some i
+        else find (i + 1)
+      in
+      match find 0 with
+      | Some i
+        when String.length title > i + String.length suffix
+             && title.[String.length title - 1] = ')' ->
+          let digits =
+            String.sub title
+              (i + String.length suffix)
+              (String.length title - i - String.length suffix - 1)
+          in
+          if
+            digits <> ""
+            && String.for_all (fun c -> c >= '0' && c <= '9') digits
+          then
+            Some
+              (String.sub title 0 i
+              ^ " (fork #"
+              ^ string_of_int (int_of_string digits + 1)
+              ^ ")")
+          else Some (title ^ " (fork #1)")
+      | _ -> Some (title ^ " (fork #1)"))
+
+(* Forks copy only settled history: assistant messages need
+   time.completed (shell/compaction running variants are not
+   modelled in Message.t yet). *)
+let is_settled = function
+  | Message.Assistant m -> m.time_completed <> None
+  | _ -> true
+
+let copy_message new_id message =
+  let base (b : Message.base) = { b with Message.id = new_id } in
+  match message with
+  | Message.User m -> Message.User { m with base = base m.base }
+  | Message.Assistant m -> Message.Assistant { m with base = base m.base }
+  | Message.System m -> Message.System { m with base = base m.base }
+  | Message.Synthetic m -> Message.Synthetic { m with base = base m.base }
+  | Message.AgentSelected m ->
+      Message.AgentSelected { m with base = base m.base }
+  | Message.ModelSelected m ->
+      Message.ModelSelected { m with base = base m.base }
+  | Message.Idle m -> Message.Idle { m with base = base m.base }
+
+type fork_error =
+  | Fork_message_not_found of string
+  | Fork_empty
+
+(* Create the fork session in [store]: parentID stays null, the
+   fork boundary is recorded, agent/model/title/location inherit
+   from the source, copied messages get fresh ids
+   msg_<ascending>_<seq> like the projector's forkedID. *)
+let fork state store ~session_id ~before ~default_location =
+  match Session_store.get store session_id with
+  | None -> Error `Session_not_found
+  | Some parent -> (
+      let history = Session.history parent in
+      let boundary =
+        match before with
+        | Some message_id ->
+            List.find_opt
+              (fun message -> Message.id message = message_id)
+              history
+            |> Option.map (fun message -> (message, "before"))
+        | None ->
+            (match List.rev history with
+             | last :: _ -> Some (last, "through")
+             | [] -> None)
+      in
+      match (boundary, before) with
+      | None, Some message_id -> Error (`Fork (Fork_message_not_found message_id))
+      | None, None -> Error (`Fork Fork_empty)
+      | Some (boundary_message, boundary_type), _ ->
+          let boundary_id = Message.id boundary_message in
+          let copied =
+            let rec take acc = function
+              | [] -> List.rev acc
+              | message :: rest ->
+                  if Message.id message = boundary_id then
+                    if boundary_type = "through" then
+                      List.rev (message :: acc)
+                    else List.rev acc
+                  else take (message :: acc) rest
+            in
+            take [] history |> List.filter is_settled
+          in
+          let forked =
+            Session.create_new ?agent:parent.Session.agent
+              ?model:parent.Session.model
+              ?title:(fork_title parent.Session.title) ()
+          in
+          let event_id = Message.create_id () in
+          List.iteri
+            (fun seq message ->
+              ignore
+                (Session.add_message forked
+                   (copy_message
+                      (Printf.sprintf "%s_%d" event_id seq)
+                      message)))
+            copied;
+          (* Fork creation time is now, not the last copied
+             message's touch. *)
+          Session.touch forked;
+          ignore (Session_store.put store forked);
+          Hashtbl.replace state.forks (Session.id forked)
+            (session_id, boundary_type, boundary_id);
+          let location =
+            Option.value (location_of state session_id)
+              ~default:default_location
+          in
+          set_location state (Session.id forked) location;
+          Ok forked)
+
+(* --- move (session/move.ts) --- *)
+
+type move_error =
+  | Destination_not_found of string
+  | Destination_not_directory of string
+
+let expand_home home input =
+  if input = "~" then home
+  else if String.length input >= 2 && String.sub input 0 2 = "~/" then
+    Filename.concat home (String.sub input 2 (String.length input - 2))
+  else input
+
+let normalize_path path =
+  let absolute =
+    if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
+    else path
+  in
+  let parts = String.split_on_char '/' absolute in
+  let rec go acc = function
+    | [] -> List.rev acc
+    | ("" | ".") :: rest -> go acc rest
+    | ".." :: rest -> go (match acc with _ :: tail -> tail | [] -> []) rest
+    | part :: rest -> go (part :: acc) rest
+  in
+  "/" ^ String.concat "/" (go [] parts)
+
+let rec find_git_root directory =
+  if Sys.file_exists (Filename.concat directory ".git") then Some directory
+  else
+    let parent = Filename.dirname directory in
+    if parent = directory then None else find_git_root parent
+
+(* resolveDestination: trim, ~ expansion, relative against the
+   session directory, stat checks, project + subpath resolve. *)
+let resolve_destination ~session_directory ~home input =
+  let input = String.trim input in
+  let expanded = expand_home home input in
+  let directory =
+    normalize_path
+      (if Filename.is_relative expanded then
+         Filename.concat session_directory expanded
+       else expanded)
+  in
+  if not (Sys.file_exists directory) then
+    Error (Destination_not_found directory)
+  else if not (Sys.is_directory directory) then
+    Error (Destination_not_directory directory)
+  else
+    let project_directory =
+      Option.value (find_git_root directory) ~default:directory
+    in
+    let subpath =
+      if directory = project_directory then None
+      else
+        Some
+          (String.sub directory
+             (String.length project_directory + 1)
+             (String.length directory - String.length project_directory - 1))
+    in
+    Ok
+      {
+        directory;
+        workspace_id = None;
+        project_id = Project_id.resolve directory;
+        subpath;
+      }
+
+let move_payload location =
+  Json.Object
+    [
+      ( "location",
+        Json.Object [ ("directory", Json.String location.directory) ] );
+      ("projectID", Json.String location.project_id);
+    ]
+    |> fun fields ->
+    match location.subpath with
+    | Some subpath ->
+        (match fields with
+         | Json.Object fields ->
+             Json.Object (fields @ [ ("subpath", Json.String subpath) ])
+         | other -> other)
+    | None -> fields
+
+(* Apply a move now (idle session or unavailable source): pending
+   move items are cancelled first, as in move.ts. *)
+let apply_move state ~session_id location =
+  state.inbox :=
+    List.filter
+      (fun (item : inbox_item) -> not (item.session_id = session_id && item.kind = "move"))
+      !(state.inbox);
+  set_location state session_id location
+
+(* --- revert (session/revert.ts + projector) --- *)
+
+type revert_error = Revert_busy | Revert_message_not_found of string
+
+let stage_revert state store ~session_id ~message_id =
+  if is_active state session_id then Error Revert_busy
+  else
+    match Session_store.get store session_id with
+    | None -> Error (Revert_message_not_found message_id)
+    | Some session ->
+        if
+          List.exists
+            (fun message -> Message.id message = message_id)
+            (Session.history session)
+        then begin
+          let revert = { message_id; files = [] } in
+          Hashtbl.replace state.reverts session_id revert;
+          Session.touch session;
+          Ok revert
+        end
+        else Error (Revert_message_not_found message_id)
+
+let clear_revert state store ~session_id =
+  if is_active state session_id then Error Revert_busy
+  else begin
+    Hashtbl.remove state.reverts session_id;
+    (match Session_store.get store session_id with
+     | Some session -> Session.touch session
+     | None -> ());
+    Ok ()
+  end
+
+(* Commit: delete messages at/after the boundary and inbox items
+   enqueued after it, clear the staged revert. No-op when nothing
+   is staged. *)
+let commit_revert state store ~session_id =
+  if is_active state session_id then Error Revert_busy
+  else
+    match revert_of state session_id with
+    | None -> Ok ()
+    | Some revert -> (
+        match Session_store.get store session_id with
+        | None ->
+            Hashtbl.remove state.reverts session_id;
+            Ok ()
+        | Some session ->
+            let history = Session.history session in
+            let boundary_index =
+              let rec find i = function
+                | [] -> None
+                | message :: rest ->
+                    if Message.id message = revert.message_id then Some i
+                    else find (i + 1) rest
+              in
+              find 0 history
+            in
+            (match boundary_index with
+             | Some index ->
+                 let kept =
+                   List.filteri (fun i _ -> i < index) history
+                 in
+                 session.Session.messages_rev <- List.rev kept;
+                 state.inbox :=
+                   List.filter
+                     (fun (item : inbox_item) ->
+                       not
+                         (item.session_id = session_id
+                         && item.admitted_after > index))
+                     !(state.inbox)
+             | None -> ());
+            Hashtbl.remove state.reverts session_id;
+            Session.touch session;
+            Ok ())
+
+(* --- form (core/src/form.ts) --- *)
+
+let form_id_create () = "frm_" ^ Message.Identifier.ascending ()
+
+let form_info_json entry =
+  Json.Object
+    ([ ("id", Json.String entry.form_id);
+       ("sessionID", Json.String entry.session_id);
+       ("title", Json.String entry.title) ]
+    @ (match entry.metadata with
+       | Some metadata -> [ ("metadata", metadata) ]
+       | None -> [])
+    @ [ ("fields", Json.Array entry.fields) ])
+
+let form_detail_json entry =
+  match form_info_json entry with
+  | Json.Object fields ->
+      Json.Object (fields @ [ ("state", entry.state) ])
+  | other -> other
+
+let form_list state ?session_id () =
+  List.filter_map
+    (fun id ->
+      match Hashtbl.find_opt state.forms id with
+      | Some entry
+        when Json.find "status" entry.state = Some (Json.String "pending")
+             && (match session_id with
+                 | None -> true
+                 | Some session_id -> entry.session_id = session_id) ->
+          Some entry
+      | _ -> None)
+    !(state.form_order)
+
+let form_get state id = Hashtbl.find_opt state.forms id
+
+let field_key field =
+  match Json.find "key" field with
+  | Some (Json.String key) -> Some key
+  | _ -> None
+
+let field_type field =
+  match Json.find "type" field with
+  | Some (Json.String type_) -> Some type_
+  | _ -> None
+
+let string_field field name =
+  match Json.find name field with
+  | Some (Json.String value) -> Some value
+  | _ -> None
+
+let bool_field field name =
+  match Json.find name field with
+  | Some (Json.Bool value) -> Some value
+  | _ -> None
+
+let number_field field name =
+  match Json.find name field with
+  | Some value -> Json.as_float value
+  | None -> None
+
+(* validateWhen *)
+let validate_when when_ target =
+  let value = Json.find "value" when_ in
+  match field_type target with
+  | Some "boolean" ->
+      (match value with
+       | Some (Json.Bool _) -> None
+       | _ -> Some "Form field condition value must be a boolean")
+  | Some ("number" | "integer") ->
+      (match value with
+       | Some (Json.Number _) -> None
+       | _ -> Some "Form field condition value must be a number")
+  | _ -> (
+      match value with
+      | Some (Json.String wanted) ->
+          let custom = bool_field target "custom" = Some true in
+          let options =
+            match Json.find "options" target with
+            | Some (Json.Array options) -> Some options
+            | _ -> None
+          in
+          let closed =
+            match field_type target with
+            | Some "multiselect" -> not custom
+            | _ -> options <> None && not custom
+          in
+          if
+            closed
+            && not
+                 (List.exists
+                    (fun option ->
+                      Json.find "value" option = Some (Json.String wanted))
+                    (Option.value options ~default:[]))
+          then
+            Some "Form field condition value must be one of the field's options"
+          else None
+      | _ -> Some "Form field condition value must be a string")
+
+(* validateFields *)
+let validate_fields fields =
+  if fields = [] then Some "Form must have at least one field"
+  else
+    let rec go earlier keys = function
+      | [] -> None
+      | field :: rest -> (
+          match field_key field with
+          | None -> Some "Form field key is required"
+          | Some key ->
+              if List.mem key keys then
+                Some ("Duplicate form field key: " ^ key)
+              else if field_type field = Some "external" then
+                go earlier (key :: keys) rest
+              else
+                let whens =
+                  match Json.find "when" field with
+                  | Some (Json.Array whens) -> whens
+                  | _ -> []
+                in
+                let rec check = function
+                  | [] -> None
+                  | when_ :: rest -> (
+                      let target_key = string_field when_ "key" in
+                      match
+                        Option.bind target_key (fun k ->
+                            List.assoc_opt k earlier)
+                      with
+                      | None ->
+                          Some
+                            (Printf.sprintf
+                               "Form field condition must reference an \
+                                earlier field: %s -> %s"
+                               key
+                               (Option.value target_key ~default:""))
+                      | Some target -> (
+                          match validate_when when_ target with
+                          | Some invalid ->
+                              Some
+                                (Printf.sprintf "%s: %s -> %s" invalid key
+                                   (Option.value target_key ~default:""))
+                          | None -> check rest))
+                in
+                match check whens with
+                | Some _ as invalid -> invalid
+                | None -> go ((key, field) :: earlier) (key :: keys) rest)
+    in
+    go [] [] fields
+
+type form_create_error =
+  | Form_already_exists of string
+  | Form_invalid of string
+
+let form_create state ~id ~session_id ~title ~metadata ~fields =
+  let id = Option.value id ~default:(form_id_create ()) in
+  if Hashtbl.mem state.forms id then Error (Form_already_exists id)
+  else
+    match validate_fields fields with
+    | Some invalid -> Error (Form_invalid invalid)
+    | None ->
+        let entry =
+          {
+            form_id = id;
+            session_id;
+            title;
+            metadata;
+            fields;
+            state = Json.Object [ ("status", Json.String "pending") ];
+          }
+        in
+        Hashtbl.replace state.forms id entry;
+        state.form_order := !(state.form_order) @ [ id ];
+        Ok entry
+
+(* validateAnswer helpers *)
+
+let matches_when when_ answer =
+  let key = Option.value (string_field when_ "key") ~default:"" in
+  let op = Option.value (string_field when_ "op") ~default:"eq" in
+  match List.assoc_opt key answer with
+  | None -> false
+  | Some value ->
+      let wanted = Json.find "value" when_ in
+      let hit =
+        match value with
+        | Json.Array items ->
+            List.exists (fun item -> Some item = wanted) items
+        | _ -> Some value = wanted
+      in
+      if op = "eq" then hit else not hit
+
+let is_active_field field answer =
+  match Json.find "when" field with
+  | Some (Json.Array whens) ->
+      List.for_all (fun when_ -> matches_when when_ answer) whens
+  | _ -> true
+
+(* JS RegExp test via grep -E; exit 2 means invalid pattern. *)
+let pattern_test pattern value =
+  try
+    let stdin_read, stdin_write = Unix.pipe () in
+    let stdout_read, stdout_write = Unix.pipe () in
+    let pid =
+      Unix.create_process "grep"
+        [| "grep"; "-qE"; "-e"; pattern |]
+        stdin_read stdout_write Unix.stderr
+    in
+    Unix.close stdin_read;
+    Unix.close stdout_write;
+    let oc = Unix.out_channel_of_descr stdin_write in
+    output_string oc value;
+    output_char oc '\n';
+    close_out oc;
+    Unix.close stdout_read;
+    match Unix.waitpid [] pid with
+    | _, Unix.WEXITED 0 -> `Match
+    | _, Unix.WEXITED 1 -> `No_match
+    | _ -> `Invalid
+  with _ -> `Invalid
+
+let is_email value =
+  (* /^[^\s@]+@[^\s@]+\.[^\s@]+$/ *)
+  match String.split_on_char '@' value with
+  | [ local; domain ] ->
+      local <> ""
+      && (not (String.contains local ' '))
+      && (not (String.contains domain ' '))
+      &&
+      (match String.rindex_opt domain '.' with
+       | Some dot -> dot > 0 && dot < String.length domain - 1
+       | None -> false)
+  | _ -> false
+
+let is_uri value =
+  match String.index_opt value ':' with
+  | Some i when i > 0 ->
+      let scheme = String.sub value 0 i in
+      String.for_all
+        (fun c ->
+          (c >= 'a' && c <= 'z')
+          || (c >= 'A' && c <= 'Z')
+          || (c >= '0' && c <= '9')
+          || c = '+' || c = '-' || c = '.')
+        scheme
+      && String.length value > i + 1
+      && not (String.contains value ' ')
+  | _ -> false
+
+let is_date value =
+  let digits s =
+    s <> "" && String.for_all (fun c -> c >= '0' && c <= '9') s
+  in
+  match String.split_on_char '-' value with
+  | [ year; month; day ]
+    when String.length year = 4 && String.length month = 2
+         && String.length day = 2 && digits year && digits month
+         && digits day ->
+      let month = int_of_string month and day = int_of_string day in
+      let year = int_of_string year in
+      let leap = year mod 4 = 0 && (year mod 100 <> 0 || year mod 400 = 0) in
+      let days =
+        [| 31; (if leap then 29 else 28); 31; 30; 31; 30; 31; 31; 30; 31; 30; 31 |]
+      in
+      month >= 1 && month <= 12 && day >= 1 && day <= days.(month - 1)
+  | _ -> false
+
+let is_date_time value =
+  (* Date.parse acceptance is broad; require a date prefix and a
+     time separator, matching the common ISO shapes. *)
+  String.length value >= 19
+  && is_date (String.sub value 0 10)
+  && (value.[10] = 'T' || value.[10] = ' ')
+
+let validate_field field value =
+  let key = Option.value (field_key field) ~default:"" in
+  let required = bool_field field "required" = Some true in
+  match field_type field with
+  | Some "string" -> (
+      match value with
+      | Json.String text ->
+          if required && text = "" then
+            Some ("Missing required form field: " ^ key)
+          else if
+            match number_field field "minLength" with
+            | Some min -> float_of_int (String.length text) < min
+            | None -> false
+          then Some ("Form field is too short: " ^ key)
+          else if
+            match number_field field "maxLength" with
+            | Some max -> float_of_int (String.length text) > max
+            | None -> false
+          then Some ("Form field is too long: " ^ key)
+          else
+            let pattern_result =
+              match string_field field "pattern" with
+              | None -> None
+              | Some pattern -> (
+                  match pattern_test pattern text with
+                  | `Match -> None
+                  | `No_match ->
+                      Some ("Form field does not match pattern: " ^ key)
+                  | `Invalid ->
+                      Some ("Form field has invalid pattern: " ^ key))
+            in
+            (match pattern_result with
+             | Some _ as invalid -> invalid
+             | None ->
+                 let format = string_field field "format" in
+                 if format = Some "email" && not (is_email text) then
+                   Some ("Expected email for form field: " ^ key)
+                 else if format = Some "uri" && not (is_uri text) then
+                   Some ("Expected URI for form field: " ^ key)
+                 else if format = Some "date" && not (is_date text) then
+                   Some ("Expected date for form field: " ^ key)
+                 else if
+                   format = Some "date-time" && not (is_date_time text)
+                 then Some ("Expected date-time for form field: " ^ key)
+                 else
+                   (match Json.find "options" field with
+                    | Some (Json.Array options)
+                      when bool_field field "custom" <> Some true
+                           && not
+                                (List.exists
+                                   (fun option ->
+                                     Json.find "value" option
+                                     = Some (Json.String text))
+                                   options) ->
+                        Some ("Invalid option for form field: " ^ key)
+                    | _ -> None))
+      | _ -> Some ("Expected string for form field: " ^ key))
+  | Some ("number" | "integer" as type_) -> (
+      match Json.as_float value with
+      | None -> Some ("Expected number for form field: " ^ key)
+      | Some number ->
+          if type_ = "integer" && not (Float.is_integer number) then
+            Some ("Expected integer for form field: " ^ key)
+          else if
+            match number_field field "minimum" with
+            | Some minimum -> number < minimum
+            | None -> false
+          then Some ("Form field is too small: " ^ key)
+          else if
+            match number_field field "maximum" with
+            | Some maximum -> number > maximum
+            | None -> false
+          then Some ("Form field is too large: " ^ key)
+          else None)
+  | Some "boolean" -> (
+      match value with
+      | Json.Bool _ -> None
+      | _ -> Some ("Expected boolean for form field: " ^ key))
+  | Some "multiselect" -> (
+      match value with
+      | Json.Array items
+        when List.for_all
+               (function Json.String _ -> true | _ -> false)
+               items ->
+          if required && items = [] then
+            Some ("Missing required form field: " ^ key)
+          else if
+            match number_field field "minItems" with
+            | Some min -> float_of_int (List.length items) < min
+            | None -> false
+          then Some ("Too few selections for form field: " ^ key)
+          else if
+            match number_field field "maxItems" with
+            | Some max -> float_of_int (List.length items) > max
+            | None -> false
+          then Some ("Too many selections for form field: " ^ key)
+          else
+            let options =
+              match Json.find "options" field with
+              | Some (Json.Array options) -> options
+              | _ -> []
+            in
+            if
+              bool_field field "custom" <> Some true
+              && List.exists
+                   (fun item ->
+                     not
+                       (List.exists
+                          (fun option -> Json.find "value" option = Some item)
+                          options))
+                   items
+            then Some ("Invalid option for form field: " ^ key)
+            else None
+      | _ -> Some ("Expected string array for form field: " ^ key))
+  | _ -> None
+
+(* validateAnswer *)
+let validate_answer fields answer =
+  let keys = List.filter_map field_key fields in
+  match List.find_opt (fun (key, _) -> not (List.mem key keys)) answer with
+  | Some (key, _) -> Some ("Unknown form field: " ^ key)
+  | None ->
+      let rec go = function
+        | [] -> None
+        | field :: rest -> (
+            let key = Option.value (field_key field) ~default:"" in
+            let value = List.assoc_opt key answer in
+            if field_type field = Some "external" then
+              if value <> Some (Json.Bool true) then
+                Some ("External form field must be acknowledged: " ^ key)
+              else go rest
+            else
+              let active = is_active_field field answer in
+              match value with
+              | None ->
+                  if bool_field field "required" = Some true && active then
+                    Some ("Missing required form field: " ^ key)
+                  else go rest
+              | Some value ->
+                  if not active then
+                    Some ("Form field is not active: " ^ key)
+                  else
+                    match validate_field field value with
+                    | Some _ as invalid -> invalid
+                    | None -> go rest)
+      in
+      go fields
+
+type form_settle_error =
+  | Form_not_found
+  | Form_already_settled
+  | Form_invalid_answer of string
+
+let form_reply state ~id ~answer =
+  match form_get state id with
+  | None -> Error Form_not_found
+  | Some entry ->
+      if Json.find "status" entry.state <> Some (Json.String "pending") then
+        Error Form_already_settled
+      else
+        match validate_answer entry.fields answer with
+        | Some invalid -> Error (Form_invalid_answer invalid)
+        | None ->
+            entry.state <-
+              Json.Object
+                [
+                  ("status", Json.String "answered");
+                  ("answer", Json.Object answer);
+                ];
+            Ok ()
+
+let form_cancel state ~id ~message =
+  match form_get state id with
+  | None -> Error Form_not_found
+  | Some entry ->
+      if Json.find "status" entry.state <> Some (Json.String "pending") then
+        Error Form_already_settled
+      else begin
+        entry.state <-
+          Json.Object
+            ([ ("status", Json.String "cancelled") ]
+            @
+            match message with
+            | Some message -> [ ("message", Json.String message) ]
+            | None -> []);
+        Ok ()
+      end

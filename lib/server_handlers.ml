@@ -40,12 +40,14 @@ type context = {
   agents : Json.t list;
   config_entries : Json.t list;
   worktree : Worktree_wire.wiring option;
+  deep : Session_deep.state;
 }
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(version = "unknown") ?(urls = []) ?(tmp = "/tmp/opencode") ?hostname
     ?(models = []) ?default_model ?(providers = []) ?(agents = [])
-    ?(config_entries = []) ?worktree store =
+    ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
+    store =
   {
     store;
     directory;
@@ -60,6 +62,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     agents;
     config_entries;
     worktree;
+    deep;
   }
 
 (* --- envelopes --- *)
@@ -201,9 +204,60 @@ let model_ref_field payload =
 
 let ( let* ) = Result.bind
 
+let default_location ctx =
+  {
+    Session_deep.directory = ctx.directory;
+    workspace_id = None;
+    project_id = ctx.project_id;
+    subpath = None;
+  }
+
+let location_of ctx session =
+  Option.value
+    (Session_deep.location_of ctx.deep (Session.id session))
+    ~default:(default_location ctx)
+
+(* Session.Info: location/projectID/subpath follow the session's
+   moved location; fork and revert appear once staged/forked. *)
 let info_json ctx session =
-  Session_cmd.info_json
-    { Session_cmd.session; project_id = ctx.project_id; directory = ctx.directory }
+  let location = location_of ctx session in
+  let base =
+    Session_cmd.info_json
+      {
+        Session_cmd.session;
+        project_id = location.project_id;
+        directory = location.directory;
+      }
+  in
+  match base with
+  | Json.Object fields ->
+      let extra =
+        (match location.subpath with
+         | Some subpath -> [ ("subpath", Json.String subpath) ]
+         | None -> [])
+        @ (match Session_deep.fork_of ctx.deep (Session.id session) with
+           | Some (parent_id, boundary_type, boundary_id) ->
+               [
+                 ( "fork",
+                   Json.Object
+                     [
+                       ("sessionID", Json.String parent_id);
+                       ( "boundary",
+                         Json.Object
+                           [
+                             ("type", Json.String boundary_type);
+                             ("messageID", Json.String boundary_id);
+                           ] );
+                     ] );
+               ]
+           | None -> [])
+        @
+        match Session_deep.revert_of ctx.deep (Session.id session) with
+        | Some revert -> [ ("revert", Session_deep.revert_json revert) ]
+        | None -> []
+      in
+      Json.Object (fields @ extra)
+  | other -> other
 
 let param params name = List.assoc_opt name params
 
@@ -527,6 +581,24 @@ let session_prompt ctx request params =
         match text with
         | None -> Error (invalid_request ~field:"text" "text is required")
         | Some text -> (
+            let pending =
+              match id with
+              | Some id -> Session_deep.find_inbox ctx.deep id
+              | None -> None
+            in
+            match pending with
+            | Some item
+              when item.Session_deep.session_id <> session_id || item.kind <> "user" ->
+                let id = Option.get id in
+                Error
+                  (error "ConflictError"
+                     [ ("resource", Json.String id) ]
+                     ("Prompt message ID conflicts with an existing durable \
+                       record: " ^ id))
+            | Some item ->
+                (* Idempotent retry: first admission wins. *)
+                Ok (data_response (Session_deep.inbox_item_json item))
+            | None -> (
             let existing =
               match id with
               | Some id -> find_message_owner ctx id
@@ -606,7 +678,11 @@ let session_prompt ctx request params =
                       skills;
                     }
                 in
-                ignore (Session.add_message session message);
+                (* A staged revert commits before admitting new work
+                   (session/session.ts prompt). *)
+                ignore
+                  (Session_deep.commit_revert ctx.deep ctx.store
+                     ~session_id);
                 let payload_fields =
                   [ ("text", Json.String text) ]
                   @ (match Json.find "files" payload with
@@ -623,7 +699,19 @@ let session_prompt ctx request params =
                   | Some value -> [ ("metadata", value) ]
                   | None -> []
                 in
-                Ok
+                if Json.find "resume" payload = Some (Json.Bool false) then
+                  (* Admit-only: stays in the inbox until the session
+                     next runs. *)
+                  let item =
+                    Session_deep.admit ctx.deep ~session_id
+                      ~id:(Message.id message) ~kind:"user"
+                      ~payload:(Json.Object payload_fields) ~delivery
+                      ~admitted_after:(Session.count session)
+                  in
+                  Ok (data_response (Session_deep.inbox_item_json item))
+                else begin
+                  ignore (Session.add_message session message);
+                  Ok
                   (data_response
                      (Json.Object
                         [
@@ -640,7 +728,8 @@ let session_prompt ctx request params =
                           ("type", Json.String "user");
                           ("payload", Json.Object payload_fields);
                           ("delivery", Json.String delivery);
-                        ]))))
+                        ]))
+                end)))
 
 (* --- messages --- *)
 
@@ -893,6 +982,303 @@ let agent_get ctx params =
 let config_get ctx =
   Ok (Http_server.json_response (Json.Array ctx.config_entries))
 
+
+(* --- deep session handlers: fork/move/compact/revert/inbox/form
+   (handlers/session.ts over Session_deep) --- *)
+
+let message_not_found session_id message_id =
+  error "MessageNotFoundError"
+    [
+      ("sessionID", Json.String session_id);
+      ("messageID", Json.String message_id);
+    ]
+    ("Message not found: " ^ message_id)
+
+let session_busy session_id =
+  error "SessionBusyError"
+    [ ("sessionID", Json.String session_id) ]
+    ("Session is busy: " ^ session_id)
+
+let delivery_field payload =
+  match Json.find "delivery" payload with
+  | None -> Ok "steer"
+  | Some (Json.String ("steer" | "queue" as delivery)) -> Ok delivery
+  | Some _ ->
+      Error
+        (invalid_request ~field:"delivery" "delivery must be steer or queue")
+
+let session_fork ctx request params =
+  with_session ctx params (fun session_id _ ->
+      let* payload = parse_body request in
+      let* before = string_field payload "before" in
+      match
+        Session_deep.fork ctx.deep ctx.store ~session_id ~before
+          ~default_location:(default_location ctx)
+      with
+      | Ok forked -> Ok (data_response (info_json ctx forked))
+      | Error `Session_not_found -> Error (session_not_found session_id)
+      | Error (`Fork (Session_deep.Fork_message_not_found message_id)) ->
+          Error (message_not_found session_id message_id)
+      | Error (`Fork Session_deep.Fork_empty) ->
+          Error
+            (error "InvalidRequestError"
+               [ ("kind", Json.String "empty_session") ]
+               ("Cannot fork empty session: " ^ session_id)))
+
+let session_move ctx request params =
+  with_session ctx params (fun session_id session ->
+      let* payload = parse_body request in
+      let* directory = string_field payload "directory" in
+      let* delivery = delivery_field payload in
+      match directory with
+      | None ->
+          Error (invalid_request ~field:"directory" "directory is required")
+      | Some directory -> (
+          let current = location_of ctx session in
+          let home =
+            Option.value (Sys.getenv_opt "HOME") ~default:current.directory
+          in
+          match
+            Session_deep.resolve_destination
+              ~session_directory:current.directory ~home directory
+          with
+          | Error (Session_deep.Destination_not_found directory) ->
+              Error
+                (invalid_request
+                   ("Directory does not exist: " ^ directory))
+          | Error (Session_deep.Destination_not_directory directory) ->
+              Error (invalid_request ("Not a directory: " ^ directory))
+          | Ok destination ->
+              (* Idle (or source-unavailable) sessions apply the move
+                 directly; active executions take the inbox handoff.
+                 Children in the same directory follow. *)
+              let rec move_one id (sess : Session.t) =
+                let here = location_of ctx sess in
+                let source_unavailable =
+                  not (Sys.file_exists here.directory)
+                in
+                if
+                  source_unavailable
+                  || not (Session_deep.is_active ctx.deep id)
+                then Session_deep.apply_move ctx.deep ~session_id:id destination
+                else
+                  ignore
+                    (Session_deep.admit ctx.deep ~session_id:id
+                       ~id:(Message.create_id ()) ~kind:"move"
+                       ~payload:(Session_deep.move_payload destination)
+                       ~delivery ~admitted_after:(Session.count sess));
+                Session_store.children ctx.store id
+                |> List.iter (fun child ->
+                       let child_location = location_of ctx child in
+                       if child_location.directory = here.directory then
+                         move_one (Session.id child) child)
+              in
+              move_one session_id session;
+              Ok no_content))
+
+let session_compact ctx request params =
+  with_session ctx params (fun session_id session ->
+      let* payload = parse_body request in
+      let* id = string_field payload "id" in
+      let* delivery = delivery_field payload in
+      (* A staged revert commits before compaction admission. *)
+      ignore (Session_deep.commit_revert ctx.deep ctx.store ~session_id);
+      let input_id = Option.value id ~default:(Message.create_id ()) in
+      let conflict () =
+        Error
+          (error "ConflictError"
+             [ ("resource", Json.String input_id) ]
+             ("Compaction input ID conflicts with an existing durable \
+               record: " ^ input_id))
+      in
+      match Session_deep.find_inbox ctx.deep input_id with
+      | Some item when item.Session_deep.kind = "compaction" && item.session_id = session_id
+        ->
+          Ok (data_response (Session_deep.inbox_item_json item))
+      | Some _ -> conflict ()
+      | None -> (
+          match find_message_owner ctx input_id with
+          | Some _ -> conflict ()
+          | None -> (
+              (* One pending compaction per session: a second request
+                 returns the pending item. *)
+              match
+                Session_deep.inbox_list ctx.deep session_id
+                |> List.find_opt (fun (item : Session_deep.inbox_item) -> item.kind = "compaction")
+              with
+              | Some pending ->
+                  Ok (data_response (Session_deep.inbox_item_json pending))
+              | None ->
+                  let item =
+                    Session_deep.admit ctx.deep ~session_id ~id:input_id
+                      ~kind:"compaction" ~payload:(Json.Object []) ~delivery
+                      ~admitted_after:(Session.count session)
+                  in
+                  Ok (data_response (Session_deep.inbox_item_json item)))))
+
+let session_revert_stage ctx request params =
+  with_session ctx params (fun session_id _ ->
+      let* payload = parse_body request in
+      let* message_id = string_field payload "messageID" in
+      match message_id with
+      | None ->
+          Error (invalid_request ~field:"messageID" "messageID is required")
+      | Some message_id -> (
+          match
+            Session_deep.stage_revert ctx.deep ctx.store ~session_id
+              ~message_id
+          with
+          | Ok revert ->
+              Ok (data_response (Session_deep.revert_json revert))
+          | Error Session_deep.Revert_busy -> Error (session_busy session_id)
+          | Error (Session_deep.Revert_message_not_found message_id) ->
+              Error (message_not_found session_id message_id)))
+
+let session_revert_clear ctx params =
+  with_session ctx params (fun session_id _ ->
+      match Session_deep.clear_revert ctx.deep ctx.store ~session_id with
+      | Ok () -> Ok no_content
+      | Error Session_deep.Revert_busy -> Error (session_busy session_id)
+      | Error (Session_deep.Revert_message_not_found message_id) ->
+          Error (message_not_found session_id message_id))
+
+let session_revert_commit ctx params =
+  with_session ctx params (fun session_id _ ->
+      match Session_deep.commit_revert ctx.deep ctx.store ~session_id with
+      | Ok () -> Ok no_content
+      | Error Session_deep.Revert_busy -> Error (session_busy session_id)
+      | Error (Session_deep.Revert_message_not_found message_id) ->
+          Error (message_not_found session_id message_id))
+
+let session_inbox_list ctx params =
+  with_session ctx params (fun session_id _ ->
+      Ok
+        (data_response
+           (Json.Array
+              (List.map Session_deep.inbox_item_json
+                 (Session_deep.inbox_list ctx.deep session_id)))))
+
+let session_inbox_cancel ctx params =
+  with_session ctx params (fun session_id _ ->
+      let inbox_id = Option.value (param params "inboxID") ~default:"" in
+      Session_deep.cancel_inbox ctx.deep ~session_id ~inbox_id;
+      Ok no_content)
+
+let session_inbox_update ctx request params =
+  with_session ctx params (fun session_id _ ->
+      let* payload = parse_body request in
+      let* delivery = delivery_field payload in
+      if Json.find "delivery" payload = None then
+        Error (invalid_request ~field:"delivery" "delivery is required")
+      else
+        let inbox_id = Option.value (param params "inboxID") ~default:"" in
+        match
+          Session_deep.change_delivery ctx.deep ~session_id ~inbox_id
+            ~delivery
+        with
+        | Ok () -> Ok no_content
+        | Error () ->
+            Error
+              (error "ConflictError"
+                 [ ("resource", Json.String inbox_id) ]
+                 (Printf.sprintf "Pending input cannot change to %s: %s"
+                    delivery inbox_id)))
+
+(* --- form (handlers/session.ts session.form.* + handlers/form.ts;
+   the original does not require the session to exist) --- *)
+
+let form_not_found form_id =
+  error "FormNotFoundError"
+    [ ("id", Json.String form_id) ]
+    ("Form not found: " ^ form_id)
+
+let form_already_settled form_id =
+  error "FormAlreadySettledError"
+    [ ("id", Json.String form_id) ]
+    ("Form already settled: " ^ form_id)
+
+let session_form_list ctx params =
+  let session_id = Option.value (param params "sessionID") ~default:"" in
+  Ok
+    (data_response
+       (Json.Array
+          (List.map Session_deep.form_info_json
+             (Session_deep.form_list ctx.deep ~session_id ()))))
+
+let form_list ctx =
+  Ok
+    (location_response ctx
+       (Json.Array
+          (List.map Session_deep.form_info_json
+             (Session_deep.form_list ctx.deep ()))))
+
+let session_form_create ctx request params =
+  let session_id = Option.value (param params "sessionID") ~default:"" in
+  let* payload = parse_body request in
+  let* id = string_field payload "id" in
+  let* title = string_field payload "title" in
+  let fields =
+    match Json.find "fields" payload with
+    | Some (Json.Array fields) -> fields
+    | _ -> []
+  in
+  match title with
+  | None -> Error (invalid_request ~field:"title" "title is required")
+  | Some title -> (
+      match
+        Session_deep.form_create ctx.deep ~id ~session_id ~title
+          ~metadata:(Json.find "metadata" payload) ~fields
+      with
+      | Ok entry -> Ok (data_response (Session_deep.form_info_json entry))
+      | Error (Session_deep.Form_already_exists form_id) ->
+          Error
+            (error "ConflictError"
+               [ ("resource", Json.String form_id) ]
+               ("Form already exists: " ^ form_id))
+      | Error (Session_deep.Form_invalid message) ->
+          Error (invalid_request ~field:"fields" message))
+
+let owned_form ctx params =
+  let session_id = Option.value (param params "sessionID") ~default:"" in
+  let form_id = Option.value (param params "formID") ~default:"" in
+  match Session_deep.form_get ctx.deep form_id with
+  | Some entry when entry.Session_deep.session_id = session_id -> Ok (form_id, entry)
+  | _ -> Error (form_not_found form_id)
+
+let session_form_get ctx params =
+  let* _, entry = owned_form ctx params in
+  Ok (data_response (Session_deep.form_detail_json entry))
+
+let session_form_reply ctx request params =
+  let* form_id, _ = owned_form ctx params in
+  let* payload = parse_body request in
+  let answer =
+    match Json.find "answer" payload with
+    | Some (Json.Object answer) -> answer
+    | _ -> []
+  in
+  match Session_deep.form_reply ctx.deep ~id:form_id ~answer with
+  | Ok () -> Ok no_content
+  | Error Session_deep.Form_not_found -> Error (form_not_found form_id)
+  | Error Session_deep.Form_already_settled ->
+      Error (form_already_settled form_id)
+  | Error (Session_deep.Form_invalid_answer message) ->
+      Error
+        (error "FormInvalidAnswerError"
+           [ ("id", Json.String form_id) ]
+           message)
+
+let session_form_cancel ctx request params =
+  let* form_id, _ = owned_form ctx params in
+  let message = Http_server.query_param request "message" in
+  match Session_deep.form_cancel ctx.deep ~id:form_id ~message with
+  | Ok () -> Ok no_content
+  | Error Session_deep.Form_not_found -> Error (form_not_found form_id)
+  | Error Session_deep.Form_already_settled ->
+      Error (form_already_settled form_id)
+  | Error (Session_deep.Form_invalid_answer message) ->
+      Error (invalid_request message)
+
 (* --- dispatch --- *)
 
 let handler ctx (request : Http_server.request) (route : Protocol.route)
@@ -913,13 +1299,45 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
     | "session.messages" -> Some (session_messages ctx request params)
     | "session.message" -> Some (session_message ctx params)
     | "session.active" ->
-        Some (Ok (data_response (Json.Object [])))
+        Some
+          (Ok
+             (data_response
+                (Json.Object
+                   (List.map
+                      (fun id ->
+                        ( id,
+                          Json.Object
+                            [ ("type", Json.String "running") ] ))
+                      (Session_deep.active_sessions ctx.deep)))))
     | "session.interrupt" ->
         Some
-          (with_session ctx params (fun _ _ ->
+          (with_session ctx params (fun session_id _ ->
+               let interrupted = Session_deep.is_active ctx.deep session_id in
+               if interrupted then
+                 Session_deep.mark_active ctx.deep session_id false;
                Ok
                  (Http_server.json_response
-                    (Json.Object [ ("interrupted", Json.Bool false) ]))))
+                    (Json.Object
+                       [ ("interrupted", Json.Bool interrupted) ]))))
+    | "session.fork" -> Some (session_fork ctx request params)
+    | "session.move" -> Some (session_move ctx request params)
+    | "session.compact" -> Some (session_compact ctx request params)
+    | "session.revert.stage" ->
+        Some (session_revert_stage ctx request params)
+    | "session.revert.clear" -> Some (session_revert_clear ctx params)
+    | "session.revert.commit" -> Some (session_revert_commit ctx params)
+    | "session.inbox.list" -> Some (session_inbox_list ctx params)
+    | "session.inbox.cancel" -> Some (session_inbox_cancel ctx params)
+    | "session.inbox.update" ->
+        Some (session_inbox_update ctx request params)
+    | "session.form.list" -> Some (session_form_list ctx params)
+    | "session.form.create" ->
+        Some (session_form_create ctx request params)
+    | "session.form.get" -> Some (session_form_get ctx params)
+    | "session.form.reply" -> Some (session_form_reply ctx request params)
+    | "session.form.cancel" ->
+        Some (session_form_cancel ctx request params)
+    | "form.list" -> Some (form_list ctx)
     | "model.list" -> Some (model_list ctx request)
     | "model.default" -> Some (model_default ctx)
     | "provider.list" -> Some (provider_list ctx)
