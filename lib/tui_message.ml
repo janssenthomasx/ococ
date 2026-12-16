@@ -1414,6 +1414,68 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
             ^ styled ~color theme.Tui_theme.text_feedback_error.base
                 ("Error: " ^ e.message) ]
       | None -> [])
+  | Message.LocationSwitched { location; _ } ->
+      (* SessionSwitchMessageV2 location branch: paddingLeft 3,
+         muted arrow label, info-colored directory *)
+      [
+        "   "
+        ^ styled ~color theme.Tui_theme.text_muted
+            "\xe2\x86\xb3 Moved to "
+        ^ styled ~color theme.Tui_theme.text_feedback_info.base
+            location.directory;
+      ]
+  | Message.Skill { name; _ } ->
+      (* SessionSkillMessage: InlineToolRow icon ->, muted *)
+      inline_tool_row ~color ~theme ~icon:"\xe2\x86\x92" ~pending:"Skill"
+        ~complete:true ("Skill " ^ name)
+  | Message.Shell { command; status; exit; output; _ } ->
+      (* ShellMessage -> ShellDisplay: command block, output
+         collapsed, status error line *)
+      let running = status = "running" in
+      let error =
+        if status = "killed" then Some "Command cancelled"
+        else if status = "timeout" then Some "Command timed out"
+        else
+          match exit with
+          | Some code when code <> 0. ->
+              Some
+                (Printf.sprintf "Command exited with code %s"
+                   (if Float.is_integer code then
+                      string_of_int (int_of_float code)
+                    else string_of_float code))
+          | _ -> None
+      in
+      let shown = (if running then "" else "$ ") ^ command in
+      let command_lines =
+        wrap (max 1 (width - 7)) shown
+        |> List.filteri (fun i _ -> i < 2)
+        |> List.map (fun l ->
+               ( l,
+                 if running then
+                   spinner_line ~color ~theme ~animations ~frame
+                     ~fg:theme.Tui_theme.text_base l
+                 else styled ~color theme.Tui_theme.text_base l ))
+      in
+      let out =
+        trim
+          (match output with Some o -> o.output | None -> "")
+      in
+      let output_lines =
+        if out = "" then []
+        else
+          collapse_output out 10
+          |> plain_body ~color ~theme ~fg:theme.Tui_theme.text_muted
+      in
+      let error_lines =
+        match error with
+        | None -> []
+        | Some message ->
+            plain_body ~color ~theme
+              ~fg:theme.Tui_theme.text_feedback_error.base
+              [ message ]
+      in
+      block_tool_lines ~color ~theme ~width
+        (command_lines @ output_lines @ error_lines)
   | Message.Compaction { status; _ } -> (
       match status with
       | Message.Compaction_running _ ->

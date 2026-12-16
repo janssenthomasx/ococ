@@ -9,8 +9,8 @@
    object of DateTimeUtcFromMillis numbers (milliseconds). Assistant
    [content] items are tagged by [type] (text/reasoning/tool) and
    tool [state] by [status] (streaming/running/completed/error).
-   Variants not yet in Message.t (location-switched, skill, shell)
-   decode to an error rather than being invented here. *)
+   All Session.Message.Info variants decode, including
+   location-switched, skill and shell. *)
 
 type json = Message.json
 
@@ -428,6 +428,36 @@ let opt_json_array fields name =
       let* items = as_array value in
       Ok (Some items)
 
+let location_ref_to_json (loc : Message.location_ref) =
+  Message.Object
+    (("directory", Message.String loc.directory)
+     :: opt_field "workspaceID"
+          (Option.map (fun v -> Message.String v) loc.workspaceID)
+          [])
+
+let location_ref_of_json value =
+  let* fields = record_of_json value in
+  let* directory = Result.bind (required "directory" fields) as_string in
+  let* workspaceID = opt_string fields "workspaceID" in
+  Ok { Message.directory; workspaceID }
+
+let shell_output_to_json (o : Message.shell_output) =
+  Message.Object
+    [
+      ("output", Message.String o.output);
+      ("cursor", Message.Int o.cursor);
+      ("size", Message.Int o.size);
+      ("truncated", Message.Bool o.truncated);
+    ]
+
+let shell_output_of_json value =
+  let* fields = record_of_json value in
+  let* output = Result.bind (required "output" fields) as_string in
+  let* cursor = Result.bind (required "cursor" fields) as_int in
+  let* size = Result.bind (required "size" fields) as_int in
+  let* truncated = Result.bind (required "truncated" fields) as_bool in
+  Ok { Message.output; cursor; size; truncated }
+
 let to_json message =
   let base = base_fields (Message.base_of message) in
   let fields =
@@ -555,6 +585,61 @@ let to_json message =
         @ (("type", Message.String "compaction")
            :: ("status", Message.String status)
            :: ("reason", Message.String m.reason) :: extra)
+    | Message.LocationSwitched m ->
+        let previous =
+          Option.map
+            (fun (loc, projectID, subpath) ->
+              Message.Object
+                (("location", location_ref_to_json loc)
+                 :: opt_field "projectID"
+                      (Option.map (fun v -> Message.String v) projectID)
+                      (opt_field "subpath"
+                         (Option.map (fun v -> Message.String v) subpath)
+                         [])))
+            m.previous
+        in
+        base
+        @ (("type", Message.String "location-switched")
+           :: ("location", location_ref_to_json m.location)
+           :: opt_field "projectID"
+                (Option.map (fun v -> Message.String v) m.projectID)
+                (opt_field "subpath"
+                   (Option.map (fun v -> Message.String v) m.subpath)
+                   (opt_field "previous" previous [])))
+    | Message.Skill m ->
+        base
+        @ [
+            ("type", Message.String "skill");
+            ("skill", Message.String m.skill);
+            ("name", Message.String m.name);
+            ("text", Message.String m.text);
+          ]
+    | Message.Shell m ->
+        (* Shell time replaces the Base time object (created +
+           optional completed), as with Assistant. *)
+        let time =
+          time_to_json
+            [
+              ("created", Some m.base.time_created);
+              ("completed", m.time_completed);
+            ]
+        in
+        let base =
+          List.map
+            (fun (name, value) ->
+              if name = "time" then (name, time) else (name, value))
+            base
+        in
+        base
+        @ (("type", Message.String "shell")
+           :: ("shellID", Message.String m.shellID)
+           :: ("command", Message.String m.command)
+           :: ("status", Message.String m.status)
+           :: opt_field "exit"
+                (Option.map (fun v -> Message.Float v) m.exit)
+                (opt_field "output"
+                   (Option.map shell_output_to_json m.output)
+                   []))
   in
   Message.Object fields
 
@@ -702,6 +787,61 @@ let of_json value =
           | other -> Error ("invalid compaction status: " ^ other)
         in
         Ok (Message.Compaction { base; reason; status })
+  | "location-switched" ->
+      let* location =
+        Result.bind (required "location" fields) location_ref_of_json
+      in
+      let* projectID = opt_string fields "projectID" in
+      let* subpath = opt_string fields "subpath" in
+      let* previous =
+        match field "previous" fields with
+        | None -> Ok None
+        | Some value ->
+            let* prev = record_of_json value in
+            let* loc =
+              Result.bind (required "location" prev) location_ref_of_json
+            in
+            let* prev_project = opt_string prev "projectID" in
+            let* prev_subpath = opt_string prev "subpath" in
+            Ok (Some (loc, prev_project, prev_subpath))
+      in
+      Ok
+        (Message.LocationSwitched
+           { base; location; projectID; subpath; previous })
+  | "skill" ->
+      let* skill = Result.bind (required "skill" fields) as_string in
+      let* name = Result.bind (required "name" fields) as_string in
+      let* text = Result.bind (required "text" fields) as_string in
+      Ok (Message.Skill { base; skill; name; text })
+  | "shell" ->
+      let* shellID = Result.bind (required "shellID" fields) as_string in
+      let* command = Result.bind (required "command" fields) as_string in
+      let* status = Result.bind (required "status" fields) as_string in
+      if
+        not
+          (List.mem status [ "running"; "exited"; "timeout"; "killed" ])
+      then Error ("invalid shell status: " ^ status)
+      else
+        let* exit = opt_float fields "exit" in
+        let* output =
+          match field "output" fields with
+          | None -> Ok None
+          | Some value ->
+              let* parsed = shell_output_of_json value in
+              Ok (Some parsed)
+        in
+        let* time_completed = opt_time_field fields "completed" in
+        Ok
+          (Message.Shell
+             {
+               base;
+               shellID;
+               command;
+               status;
+               exit;
+               output;
+               time_completed;
+             })
   | other -> Error ("unknown message type: " ^ other)
 
 (* --- JSON text --- *)

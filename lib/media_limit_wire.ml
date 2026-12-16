@@ -98,7 +98,28 @@ let of_history history =
               content
           in
           { Media_limit.role = "assistant"; content = parts }
-      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ | Message.Compaction _ ->
+      | Message.Skill { text; _ } ->
+          { Media_limit.role = "user"; content = [ Media_limit.Text text ] }
+      | Message.Shell { command; output; _ } ->
+          let text =
+            command
+            ^ (match output with
+               | Some o -> "\n" ^ o.output
+               | None -> "")
+          in
+          { Media_limit.role = "user"; content = [ Media_limit.Text text ] }
+      | Message.LocationSwitched { location; _ } ->
+          {
+            Media_limit.role = "user";
+            content =
+              [
+                Media_limit.Text
+                  ("The working directory has been changed to "
+                  ^ location.directory ^ ".");
+              ];
+          }
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
+      | Message.Compaction _ ->
           { Media_limit.role = "user"; content = [] })
     history
 

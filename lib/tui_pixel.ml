@@ -63,6 +63,49 @@ let overlay ~x ~y top base =
   let placed = I.pad ~l:(max 0 x) ~t:(max 0 y) top in
   exact ~width ~height I.(placed </> base)
 
+(* Dialog backdrop (ui/dialog.tsx): a full-screen box with
+   backgroundColor RGBA(0,0,0,150) over the session. notty cells
+   have no alpha, so the base is pre-dimmed instead: every channel
+   scales by (255-150)/255. Tui_notty.dim_lines applies the same
+   factor to the ANSI base lines; [dim_color] is the color-level
+   form. *)
+let backdrop_alpha = 150
+
+let dim_channel c = c * (255 - backdrop_alpha) / 255
+
+let dim_color (c : Tui_theme.color) : Tui_theme.color =
+  { c with r = dim_channel c.r; g = dim_channel c.g; b = dim_channel c.b }
+
+(* Vertical scrollbar (opentui scrollbox verticalScrollbarOptions):
+   one track column, thumb sized view/total of the track and
+   positioned by offset, foreground on track background. The
+   session transcript shows it only under config session.scrollbar
+   (routes/session/index.tsx: paddingLeft 1, track
+   decrease(background.raised.base), thumb border.base); dialog
+   scrollboxes all set scrollbarOptions visible:false. *)
+let scrollbar_geometry ~height ~total ~view ~offset =
+  if height <= 0 || total <= 0 || view >= total then (0, height)
+  else
+    let thumb = max 1 (height * view / total) in
+    let max_offset = max 1 (total - view) in
+    let offset = max 0 (min offset max_offset) in
+    let start = (height - thumb) * offset / max_offset in
+    (start, thumb)
+
+let scrollbar_image ~theme ~height ~total ~view ~offset =
+  let track = Tui_theme.decrease theme theme.background_raised_base 1 in
+  let start, thumb = scrollbar_geometry ~height ~total ~view ~offset in
+  I.vcat
+    [
+      fill ~width:1 ~height:start track;
+      (* thumb: border.base on the track background *)
+      I.vcat
+        (List.init thumb (fun _ ->
+             text ~fg:theme.border_base ~bg:track ~width:1 "\xe2\x96\x88"));
+      fill ~width:1 ~height:(max 0 (height - start - thumb)) track;
+    ]
+  |> exact ~bg:track ~width:1 ~height
+
 (* Word-wrapped paragraph (wrapMode="word"), each line exact width. *)
 let paragraph ?fg ?bg ?bold ~width s =
   Tui_screens.wrap_words width s
@@ -319,12 +362,11 @@ let legacy_footer_image ~theme ~width ?(terminal_width = width)
    footer/buttons, paddingBottom 1, side inset 3 (the footer band
    bleeds to the box edges and sits flush with the bottom).
    Centered dialogs center vertically; others sit at topGap
-   height/4. Over [base] when given (backdrop is rgba(0,0,0,150)
-   in the original; notty cells have no alpha, so outside cells
-   keep the base undimmed). *)
+   height/4. Over [base] when given; the caller pre-dims the base
+   by the backdrop factor (rgba(0,0,0,150), see dim_color). *)
 let dialog_image ?base ?(new_designs = true) ?close_label ?description
     ?header_extra ?header_gap ?title_bold ?title_prefix ?(bleed_body = false)
-    ?(footer_gap = 1) ?legacy_footer ~theme ~width ~height ~size ~centered
+    ?(footer_gap = 1) ?legacy_footer ?legacy_footer_custom ~theme ~width ~height ~size ~centered
     ~title ~body ?footer ?buttons () =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width size in
@@ -344,6 +386,12 @@ let dialog_image ?base ?(new_designs = true) ?close_label ?description
   in
   let tail =
     match (buttons, footer, legacy_footer) with
+    | _, _, _ when (not new_designs) && legacy_footer_custom <> None ->
+        [
+          fill ~width:bw ~height:1 bg;
+          inset_row (Option.get legacy_footer_custom);
+          fill ~width:bw ~height:1 bg;
+        ]
     | Some buttons, _, None ->
         [
           fill ~width:bw ~height:1 bg;
@@ -848,7 +896,8 @@ let image_of_uri ~theme ~width ~height uri =
    max(3, terminal_height-8), footer band with the mention label
    (error-colored "No preview" on failure) and previous/next
    primary actions when there is more than one image. *)
-let image_preview_image ?base ~theme ~width ~height ~failed ~index images =
+let image_preview_image ?base ?(new_designs = true) ~theme ~width ~height
+    ~failed ~index images =
   let bg = theme.Tui_theme.dialog_background_base in
   let count = List.length images in
   let index = Tui_screens.image_clamp_index ~count index in
@@ -886,10 +935,32 @@ let image_preview_image ?base ~theme ~width ~height ~failed ~index images =
         (if count > 1 then [ ("previous", "←"); ("next", "→") ] else [])
       ()
   in
-  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Xlarge
-    ~centered:true
-    ~title:(Tui_screens.image_title ~index ~count)
-    ~body ~footer ()
+  let legacy_footer_image =
+    (* space-between: muted previous / mention / next *)
+    let prev = if count > 1 then "\xe2\x86\x90 previous" else "" in
+    let next = if count > 1 then "next \xe2\x86\x92" else "" in
+    let label_fg =
+      if failed then theme.text_feedback_error.base else theme.text_muted
+    in
+    let label_w =
+      max 0 (inner - Tui.text_width prev - Tui.text_width next)
+    in
+    row ~bg ~width:inner
+      (I.hcat
+         [
+           text ~fg:theme.text_muted ~bg ~width:(Tui.text_width prev) prev;
+           exact ~bg ~width:label_w ~height:1
+             (I.hsnap ~align:`Middle label_w
+                (text ~fg:label_fg ~bg
+                   ~width:(min label_w (Tui.text_width label))
+                   (Tui.truncate label_w label)));
+           text ~fg:theme.text_muted ~bg ~width:(Tui.text_width next) next;
+         ])
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Xlarge ~centered:true
+    ~title:(Tui_screens.image_title ~index ~count) ~body ~footer
+    ~legacy_footer_custom:legacy_footer_image ()
 
 (* ---------- remaining info panels ----------
    ui/dialog-help.tsx, component/dialog-status.tsx,
@@ -1014,9 +1085,23 @@ let gap_rows ~bg ~width images =
          else I.vcat [ fill ~width ~height:1 bg; img ])
   |> I.vcat
 
+(* Legacy ok button (dialog-help/dialog-highlights legacyFooter):
+   paddingLeft/Right 3, background action.primary.focused. *)
+let legacy_ok_button ~(theme : Tui_theme.t) =
+  let bg = theme.background_action_primary.focused in
+  row ~bg ~width:8
+    (I.hcat
+       [
+         fill ~width:3 ~height:1 bg;
+         text ~fg:theme.text_action_primary.focused ~bg ~width:2 "ok";
+         fill ~width:3 ~height:1 bg;
+       ])
+
 (* DialogHelp: medium, esc/enter close label, muted body,
-   primary ok/enter. *)
-let help_image ?base ~theme ~width ~height palette_shortcut =
+   primary ok/enter; legacy footer is the right-aligned ok
+   button alone. *)
+let help_image ?base ?(new_designs = true) ~theme ~width ~height
+    palette_shortcut =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width Tui_dialog.Medium in
   let inner = max 0 (bw - (2 * inset)) in
@@ -1027,9 +1112,18 @@ let help_image ?base ~theme ~width ~height palette_shortcut =
   let footer =
     footer_band_image ~theme ~box_width:bw ~primary:[ ("ok", "enter") ] ()
   in
-  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
-    ~centered:false ~title:Tui_dialogs.help_title
-    ~close_label:Tui_dialogs.help_close_label ~body ~footer ()
+  let legacy_footer_image =
+    row ~bg ~width:inner
+      (I.hcat
+         [
+           fill ~width:(max 0 (inner - 8)) ~height:1 bg;
+           legacy_ok_button ~theme;
+         ])
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Medium ~centered:false ~title:Tui_dialogs.help_title
+    ~close_label:Tui_dialogs.help_close_label ~body ~footer
+    ~legacy_footer_custom:legacy_footer_image ()
 
 (* DialogStatus: medium; bullet colored by status, bold name,
    muted detail word-wrapped in the column after bullet+gap. *)
@@ -1202,7 +1296,9 @@ let highlights_body_image ~theme ~width items =
       fill ~width:inset ~height:(I.height content) band;
     ]
 
-let highlights_image ?base ~theme ~width ~height ?(offset = 0) ~version items =
+let highlights_image ?base ?(new_designs = true) ~theme ~width ~height
+    ?(offset = 0) ~version items =
+  let bg = theme.Tui_theme.dialog_background_base in
   let band = theme.Tui_theme.background_raised_high in
   let bw = box_width ~width Tui_dialog.Medium in
   let max_height = Tui_screens.highlights_max_height ~terminal_height:height in
@@ -1221,9 +1317,24 @@ let highlights_image ?base ~theme ~width ~height ?(offset = 0) ~version items =
   let footer =
     footer_band_image ~theme ~box_width:bw ~primary:[ ("ok", "enter") ] ()
   in
-  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
-    ~centered:true ~title:(Tui_screens.highlights_title version)
-    ~bleed_body:true ~body ~footer ()
+  let inner = max 0 (bw - (2 * inset)) in
+  let legacy_footer_image =
+    (* space-between: DialogFooter secondary scroll, ok button *)
+    let left =
+      legacy_footer_image ~theme ~width:inner
+        ~secondary:[ ("scroll", "\xe2\x86\x91/\xe2\x86\x93") ] ()
+    in
+    row ~bg ~width:inner
+      (I.hcat
+         [
+           exact ~bg ~width:(max 0 (inner - 8)) ~height:1 left;
+           legacy_ok_button ~theme;
+         ])
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Medium ~centered:true
+    ~title:(Tui_screens.highlights_title version) ~bleed_body:true ~body
+    ~footer ~legacy_footer_custom:legacy_footer_image ()
 
 (* DialogShellOutput: xlarge centered, bold title + muted status
    in the header (gap 1 under 60 cols, else 2), body gap 1:
@@ -1307,7 +1418,8 @@ let shell_image ?base ~theme ~width ~height ?(offset = 0) ~copied view =
    source FilePath muted under the header, scrollbox maxHeight
    20 of base error text, diagnostic reference muted below,
    primary investigate/i + copy details/c (✓ copied success). *)
-let error_image ?base ~theme ~width ~height ?(offset = 0) ~copied details =
+let error_image ?base ?(new_designs = true) ~theme ~width ~height
+    ?(offset = 0) ~copied details =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width Tui_dialog.Medium in
   let inner = max 0 (bw - (2 * inset)) in
@@ -1351,9 +1463,13 @@ let error_image ?base ~theme ~width ~height ?(offset = 0) ~copied details =
         ]
       ()
   in
-  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Medium
-    ~centered:false ~title:details.error_title ~title_bold:true
-    ~header_gap:2 ?description ~body ~footer ()
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Medium ~centered:false ~title:details.error_title
+    ~title_bold:true ~header_gap:2 ?description ~body ~footer
+    ~legacy_footer:
+      ( [ ("investigate", "i"); ("copy details", "c") ],
+        [ ("scroll", "\xe2\x86\x91/\xe2\x86\x93") ] )
+    ()
 
 (* Generic info panel (rename / mcp-detail placeholders) through
    the same shell: lines base, footer actions primary. *)

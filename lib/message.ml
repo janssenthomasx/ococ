@@ -198,9 +198,18 @@ let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
 let base ?metadata () =
   { id = create_id (); metadata; time_created = now_ms () }
 
-(* Session.Message.Info variants used by the core chain so far.
-   Remaining original variants (location-switched, skill, shell)
-   join when their segments land; see report gaps. *)
+(* Location.Ref (schema/src/location.ts) *)
+type location_ref = { directory : string; workspaceID : string option }
+
+(* Shell.Output (schema/src/shell.ts) *)
+type shell_output = {
+  output : string;
+  cursor : int;
+  size : int;
+  truncated : bool;
+}
+
+(* Session.Message.Info variants (session-message.ts). *)
 type compaction_status =
   | Compaction_running of { summary : string }
   | Compaction_completed of {
@@ -257,6 +266,25 @@ type t =
       reason : string; (* auto | manual *)
       status : compaction_status;
     }
+  | LocationSwitched of {
+      base : base;
+      location : location_ref;
+      projectID : string option;
+      subpath : string option;
+      previous :
+        (location_ref * string option * string option) option;
+        (* previous location, projectID, subpath *)
+    }
+  | Skill of { base : base; skill : string; name : string; text : string }
+  | Shell of {
+      base : base;
+      shellID : string;
+      command : string;
+      status : string; (* running | exited | timeout | killed *)
+      exit : float option;
+      output : shell_output option;
+      time_completed : int64 option;
+    }
 
 let type_name = function
   | User _ -> "user"
@@ -267,6 +295,9 @@ let type_name = function
   | ModelSelected _ -> "model-switched"
   | Idle _ -> "idle"
   | Compaction _ -> "compaction"
+  | LocationSwitched _ -> "location-switched"
+  | Skill _ -> "skill"
+  | Shell _ -> "shell"
 
 let base_of = function
   | User m -> m.base
@@ -277,6 +308,9 @@ let base_of = function
   | ModelSelected m -> m.base
   | Idle m -> m.base
   | Compaction m -> m.base
+  | LocationSwitched m -> m.base
+  | Skill m -> m.base
+  | Shell m -> m.base
 
 let id message = (base_of message).id
 
@@ -318,6 +352,26 @@ let assistant_text ?metadata ?credentialID ?finish ?cost ?tokens ~agent
 let idle ?metadata ?error outcome =
   Idle { base = base ?metadata (); outcome; error }
 
+let location_switched ?metadata ?projectID ?subpath ?previous location =
+  LocationSwitched
+    { base = base ?metadata (); location; projectID; subpath; previous }
+
+let skill ?metadata ~skill ~name text =
+  Skill { base = base ?metadata (); skill; name; text }
+
+let shell ?metadata ?exit ?output ?time_completed ~shellID ~command ~status
+    () =
+  Shell
+    {
+      base = base ?metadata ();
+      shellID;
+      command;
+      status;
+      exit;
+      output;
+      time_completed;
+    }
+
 (* Display/search text: user/system/synthetic text, or the assistant
    text content joined in order. Reasoning and tool content excluded,
    matching the original search index reading assistant text. *)
@@ -331,4 +385,33 @@ let text_of = function
            | Text t -> Some t.text
            | Reasoning _ | Compaction_part _ | Tool _ -> None)
       |> String.concat ""
-  | AgentSelected _ | ModelSelected _ | Idle _ | Compaction _ -> ""
+  | Skill m -> m.text
+  | AgentSelected _ | ModelSelected _ | Idle _ | Compaction _
+  | LocationSwitched _ | Shell _ ->
+      ""
+
+(* to-llm-message.ts user-role text for the notice variants:
+   location-switched, skill, and shell (background shell results
+   enter context through their completion inbox item instead). *)
+let llm_user_text = function
+  | LocationSwitched { location; _ } ->
+      Some
+        ("The working directory has been changed to " ^ location.directory
+       ^ ".")
+  | Skill { text; _ } -> Some text
+  | Shell { base; command; output; _ } ->
+      let background =
+        match base.metadata with
+        | Some fields ->
+            List.assoc_opt "background" fields = Some (Bool true)
+        | None -> false
+      in
+      if background then None
+      else
+        Some
+          ("The following shell command was executed by the user:\n\n\
+            Command:\n" ^ command ^ "\n\nOutput:\n"
+          ^ (match output with Some o -> o.output | None -> ""))
+  | User _ | Assistant _ | System _ | Synthetic _ | AgentSelected _
+  | ModelSelected _ | Idle _ | Compaction _ ->
+      None

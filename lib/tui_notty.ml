@@ -69,6 +69,61 @@ let image_of_line line =
 
 let image_of_lines lines = Notty.I.vcat (List.map image_of_line lines)
 
+(* Dialog backdrop: rgba(0,0,0,150) over the base (ui/dialog.tsx).
+   notty cells have no alpha, so scale every truecolor fg/bg in
+   the ANSI base lines by (255-150)/255 before parsing them back.
+   Segments without an explicit color keep the terminal default,
+   where the original darkens the default background too. *)
+let dim_channel c = c * (255 - 150) / 255
+
+let dim_line line =
+  let len = String.length line in
+  let buf = Buffer.create (len + 16) in
+  let rec scan i =
+    if i < len then
+      if line.[i] = '\027' && i + 1 < len && line.[i + 1] = '[' then begin
+        let rec find_m j =
+          if j >= len then None
+          else if line.[j] = 'm' then Some j
+          else find_m (j + 1)
+        in
+        match find_m (i + 2) with
+        | Some j ->
+            let params =
+              String.sub line (i + 2) (j - i - 2)
+              |> String.split_on_char ';'
+              |> List.map (fun p ->
+                     if p = "" then 0
+                     else int_of_string_opt p |> Option.value ~default:(-1))
+            in
+            let rec dim = function
+              | (38 | 48) as kind :: 2 :: r :: g :: b :: rest ->
+                  kind :: 2 :: dim_channel r :: dim_channel g
+                  :: dim_channel b :: dim rest
+              | p :: rest -> p :: dim rest
+              | [] -> []
+            in
+            Buffer.add_string buf "\027[";
+            Buffer.add_string buf
+              (String.concat ";" (List.map string_of_int (dim params)));
+            Buffer.add_char buf 'm';
+            scan (j + 1)
+        | None ->
+            Buffer.add_char buf line.[i];
+            scan (i + 1)
+      end
+      else begin
+        Buffer.add_char buf line.[i];
+        scan (i + 1)
+      end
+  in
+  scan 0;
+  Buffer.contents buf
+
+let dim_lines lines = List.map dim_line lines
+
+let dim_image_of_lines lines = image_of_lines (dim_lines lines)
+
 let image_of_state ~width ~height state =
   image_of_lines (Tui.render_lines ~width ~height state)
 

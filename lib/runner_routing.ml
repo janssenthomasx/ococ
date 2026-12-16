@@ -860,6 +860,10 @@ let gemini_messages ?paths (request : Session_runner.request) =
               let text = RP.user_text message in
               if text = "" then [] else [ Provider_gemini.User text ])
       | Message.Synthetic { text; _ } -> [ Provider_gemini.User text ]
+        | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _) as message ->
+            (match Message.llm_user_text message with
+             | Some text -> [ Provider_gemini.User text ]
+             | None -> [])
       | Message.System { text; _ } -> [ Provider_gemini.System text ]
       | Message.Assistant { content; _ } ->
           RP.reject_compaction ~route:"Gemini" content;
@@ -917,6 +921,10 @@ let bedrock_messages ?paths (request : Session_runner.request) =
               let text = RP.user_text message in
               if text = "" then [] else [ Provider_bedrock.User text ])
       | Message.Synthetic { text; _ } -> [ Provider_bedrock.User text ]
+        | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _) as message ->
+            (match Message.llm_user_text message with
+             | Some text -> [ Provider_bedrock.User text ]
+             | None -> [])
       | Message.System _ -> []
       | Message.Assistant { content; _ } ->
           RP.reject_compaction ~route:"Bedrock Converse" content;

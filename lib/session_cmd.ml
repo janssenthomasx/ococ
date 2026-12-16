@@ -295,6 +295,23 @@ let sanitize_message message =
                    { c with summary = redact "summary" id c.summary }
              | Message.Compaction_failed _ as status -> status);
         }
+  | Message.LocationSwitched m ->
+      Message.LocationSwitched { m with base = meta m.base }
+  | Message.Skill m ->
+      Message.Skill
+        { m with base = meta m.base; text = redact "skill" id m.text }
+  | Message.Shell m ->
+      Message.Shell
+        {
+          m with
+          base = meta m.base;
+          command = redact "shell-command" id m.command;
+          output =
+            Option.map
+              (fun (o : Message.shell_output) ->
+                { o with output = redact "shell-output" id o.output })
+              m.output;
+        }
 
 let export entry ?(sanitize = false) () =
   let session = entry.session in

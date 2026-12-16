@@ -612,6 +612,10 @@ let screens_of_env env =
           channel = env.channel;
         };
     experiments_config = experiments_config_of config;
+    session_scrollbar =
+      (match Tui_effects.get_path config [ "session"; "scrollbar" ] with
+       | Some (Json.Bool value) -> value
+       | _ -> false);
     experiments_flag_enabled =
       flag_enabled_of ~config ~channel:env.channel;
     experiments_flag_source_env = flag_source_env;

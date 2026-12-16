@@ -1163,6 +1163,7 @@ type data = {
   pair_load : pair_load;
   update_state : update_state;
   experiments_config : (string * bool) list;
+  session_scrollbar : bool; (* config session.scrollbar, default false *)
   experiments_flag_enabled : string -> bool;
   experiments_flag_source_env : string -> bool;
   stash_entries : stash_entry list;
@@ -1187,6 +1188,7 @@ let default_data =
     pair_load = Pair_loading;
     update_state = Update_checking;
     experiments_config = [];
+    session_scrollbar = false;
     experiments_flag_enabled = (fun _ -> false);
     experiments_flag_source_env = (fun _ -> false);
     stash_entries = [];

@@ -503,8 +503,7 @@ let json_string_field name = function
 
 (* One message as the recent, verbatim part of a summary shows it.
    Empty for messages that part leaves out (compaction, system,
-   agent/model switches, idle). Skill/shell/location-switched
-   messages are not in Message.t yet. *)
+   agent/model switches, idle). *)
 let message_to_text = function
   | Compaction _ -> ""
   | Message (Message.System _) -> ""
@@ -582,6 +581,22 @@ let message_to_text = function
       |> String.concat "\n"
   | Message (Message.Synthetic synthetic) ->
       "[Synthetic context]: " ^ synthetic.text
+  | Message (Message.LocationSwitched switched) ->
+      "[User]: The working directory has been changed to "
+      ^ switched.location.directory ^ "."
+  | Message (Message.Skill skill) ->
+      "[Skill activated: " ^ skill.name ^ "]\n" ^ skill.text
+  | Message (Message.Shell shell) ->
+      let background =
+        match shell.base.metadata with
+        | Some fields -> List.assoc_opt "background" fields = Some (Message.Bool true)
+        | None -> false
+      in
+      if background then ""
+      else
+        "[Shell]: " ^ shell.command ^ "\n"
+        ^ truncate_tool_output
+            (match shell.output with Some o -> o.output | None -> "")
   | Message (Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ | Message.Compaction _)
     ->
       ""
@@ -1179,6 +1194,34 @@ let flatten_entry level entry =
                           ]
                     | Message.Streaming _ | Message.Running _ -> [ call ]))
           |> String.concat "\n"
+    | Message (Message.LocationSwitched switched) ->
+        let text =
+          "[User]: The working directory has been changed to "
+          ^ switched.location.directory ^ "."
+        in
+        if level >= user_only then clip text else text
+    | Message (Message.Skill skill) ->
+        if level >= user_only then ""
+        else "[Skill activated: " ^ skill.name ^ "]\n" ^ skill.text
+    | Message (Message.Shell shell) ->
+        if level >= user_only then ""
+        else
+          let background =
+            match shell.base.metadata with
+            | Some fields ->
+                List.assoc_opt "background" fields
+                = Some (Message.Bool true)
+            | None -> false
+          in
+          if background then ""
+          else
+            let output =
+              match shell.output with Some o -> o.output | None -> ""
+            in
+            "[Shell]: " ^ shell.command ^ "\n"
+            ^ (if level >= outputs_removed then "[Tool result omitted]"
+               else if level >= outputs_clipped then clip output
+               else truncate_tool_output output)
     | Message (Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _ | Message.Compaction _)
       ->
         ""

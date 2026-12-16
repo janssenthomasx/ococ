@@ -3355,8 +3355,9 @@ let connect_view_image state view =
   let width = width state and height = height state in
   let theme = (tui state).Tui.theme in
   let new_designs = new_designs state in
+  (* backdrop rgba(0,0,0,150): pre-dim the base lines *)
   let base =
-    Tui_notty.image_of_lines
+    Tui_notty.dim_image_of_lines
       (render_lines ~width ~height
          {
            state with
@@ -3449,8 +3450,12 @@ let image_of_state state =
   let base_lines st =
     Tui_notty.image_of_lines (render_lines ~width ~height st)
   in
+  (* dialog/panel backdrop rgba(0,0,0,150): pre-dimmed base *)
+  let dim_base_lines st =
+    Tui_notty.dim_image_of_lines (render_lines ~width ~height st)
+  in
   let base () =
-    base_lines
+    dim_base_lines
       { state with panel = None; toast_queue = Tui_screens.toast_empty }
   in
   match state.connect_view with
@@ -3464,11 +3469,13 @@ let image_of_state state =
       Tui_pixel.update_image ~base:(base ()) ~theme ~width ~height
         ~active:state.update_active state.screens.update_state
   | Some (Image_preview, _) ->
-      Tui_pixel.image_preview_image ~base:(base ()) ~theme ~width ~height
+      Tui_pixel.image_preview_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
         ~failed:state.image_failed ~index:state.image_index
         state.screens.images
   | Some (Help, _) ->
-      Tui_pixel.help_image ~base:(base ()) ~theme ~width ~height "ctrl+p"
+      Tui_pixel.help_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height "ctrl+p"
   | Some (Status, _) ->
       Tui_pixel.status_image ~base:(base ()) ~theme ~width ~height
         state.mcp_servers
@@ -3486,7 +3493,8 @@ let image_of_state state =
       | None ->
           Tui_pixel.usage_image ~base:(base ()) ~theme ~width ~height [])
   | Some (Highlights, _) ->
-      Tui_pixel.highlights_image ~base:(base ()) ~theme ~width ~height
+      Tui_pixel.highlights_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
         ~offset:state.screen_scroll
         ~version:state.screens.highlights_version
         state.screens.highlights_items
@@ -3502,7 +3510,8 @@ let image_of_state state =
   | Some (Error_details, _) -> (
       match state.screens.error_details with
       | Some details ->
-          Tui_pixel.error_image ~base:(base ()) ~theme ~width ~height
+          Tui_pixel.error_image ~base:(base ())
+            ~new_designs:(new_designs state) ~theme ~width ~height
             ~offset:state.screen_scroll ~copied:state.error_copied details
       | None ->
           Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height
@@ -3527,7 +3536,7 @@ let image_of_state state =
       | Some (_, dialog) ->
           Tui_pixel.select_image ~new_designs:(new_designs state)
             ~base:
-              (base_lines
+              (dim_base_lines
                  {
                    state with
                    dialog = None;
@@ -3538,6 +3547,38 @@ let image_of_state state =
       | None ->
           let base =
             base_lines { state with toast_queue = Tui_screens.toast_empty }
+          in
+          let base =
+            if not state.screens.session_scrollbar then base
+            else
+              (* config session.scrollbar: transcript scrollbar at
+                 the content column's right edge (paddingLeft 1,
+                 viewport paddingRight 1), thumb bottom-anchored
+                 like the sticky scrollbox *)
+              let layout = layout_of ~width state in
+              let live_lines =
+                Tui_live.render_lines ~width:layout.content_width ~height
+                  state.live
+              in
+              let total = max 0 (List.length live_lines - 4) in
+              let bottom =
+                List.length (autocomplete_lines ~width:layout.content_width state)
+                + List.length
+                    (Tui_sidebar.render_composer
+                       ~width:layout.content_width state.composer)
+                + List.length
+                    (prompt_lines ~width:layout.content_width ~height state)
+                + 1
+              in
+              let view = max 1 (height - bottom) in
+              if total <= view then base
+              else
+                Tui_pixel.overlay
+                  ~x:(layout.tabs_width + layout.content_width - 1)
+                  ~y:0
+                  (Tui_pixel.scrollbar_image ~theme ~height:view ~total
+                     ~view ~offset:(total - view))
+                  base
           in
           Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered
             ~theme ~width ~height state.toast_queue base))

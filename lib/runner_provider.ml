@@ -1899,6 +1899,10 @@ let openai_messages ?paths ?(exclude_result_ids = [])
                 let text = user_text message in
                 if text = "" then [] else [ Provider_openai.User text ])
         | Message.Synthetic { text; _ } -> [ Provider_openai.User text ]
+        | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _) as message ->
+            (match Message.llm_user_text message with
+             | Some text -> [ Provider_openai.User text ]
+             | None -> [])
         | Message.System { text; _ } -> [ Provider_openai.System text ]
         | Message.Assistant { content; _ } ->
             let text, reasoning, _signature, calls, results =
@@ -1949,6 +1953,10 @@ let anthropic_messages ?paths (request : Session_runner.request) =
               let text = user_text message in
               if text = "" then [] else [ Provider_anthropic.User text ])
       | Message.Synthetic { text; _ } -> [ Provider_anthropic.User text ]
+        | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _) as message ->
+            (match Message.llm_user_text message with
+             | Some text -> [ Provider_anthropic.User text ]
+             | None -> [])
       | Message.System _ -> []
       | Message.Assistant { content; _ } ->
           let text, thinking, signature, calls, results =
@@ -2094,6 +2102,10 @@ let mistral_messages ?paths (request : Session_runner.request) =
           else [ Provider_mistral.user_of_canonical parts ]
       | Message.Synthetic { text; _ } ->
           [ Provider_mistral.User [ Provider_mistral.Text text ] ]
+      | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _) as message ->
+          (match Message.llm_user_text message with
+           | Some text -> [ Provider_mistral.User [ Provider_mistral.Text text ] ]
+           | None -> [])
       | Message.System { text; _ } -> [ Provider_mistral.System text ]
       | Message.Assistant { content; _ } ->
           reject_compaction ~route:"Mistral Chat" content;
@@ -2154,6 +2166,10 @@ let cohere_messages ?paths (request : Session_runner.request) =
           else [ Provider_cohere.user_of_canonical parts ]
       | Message.Synthetic { text; _ } ->
           [ Provider_cohere.User [ Provider_cohere.Text text ] ]
+      | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _) as message ->
+          (match Message.llm_user_text message with
+           | Some text -> [ Provider_cohere.User [ Provider_cohere.Text text ] ]
+           | None -> [])
       | Message.System { text; _ } -> [ Provider_cohere.System_update text ]
       | Message.Assistant { content; _ } ->
           reject_compaction ~route:"Cohere Chat" content;
@@ -2223,6 +2239,10 @@ let alibaba_chat_messages ?paths (request : Session_runner.request) =
                 if text = "" then [] else [ Provider_alibaba.Chat_user text ])
         | Message.Synthetic { text; _ } ->
             [ Provider_alibaba.Chat_user text ]
+        | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _) as message ->
+            (match Message.llm_user_text message with
+             | Some text -> [ Provider_alibaba.Chat_user text ]
+             | None -> [])
         | Message.System { text; _ } -> [ Provider_alibaba.Chat_system text ]
         | Message.Assistant { content; _ } ->
             reject_compaction ~route:"OpenAI Chat" content;
@@ -2267,6 +2287,10 @@ let alibaba_messages_messages ?paths (request : Session_runner.request) =
               else [ Provider_alibaba.Messages_user text ])
       | Message.Synthetic { text; _ } ->
           [ Provider_alibaba.Messages_user text ]
+        | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _) as message ->
+            (match Message.llm_user_text message with
+             | Some text -> [ Provider_alibaba.Messages_user text ]
+             | None -> [])
       | Message.System _ -> []
       | Message.Assistant { content; _ } ->
           let text, thinking, signature, calls, results =
