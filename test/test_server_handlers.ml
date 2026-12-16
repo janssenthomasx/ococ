@@ -273,6 +273,6 @@ let () =
   let gone = call "GET" "/api/session/ses_2" () in
   assert_eq "removed gone" "404" (string_of_int gone.status);
   let unhandled = call "GET" "/api/command" () in
-  assert_eq "unhandled operation" "500" (string_of_int unhandled.status);
+  assert_eq "command list handled" "200" (string_of_int unhandled.status);
 
   print_endline "test_server_handlers ok"

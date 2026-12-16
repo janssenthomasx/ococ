@@ -2,7 +2,7 @@ open Ocaml_opencode_lib
 
 let () =
   (* Route table transcribed from packages/protocol/src/groups *)
-  assert (List.length Protocol.routes = 210);
+  assert (List.length Protocol.routes = 217);
   let check operation method_ path =
     match Protocol.find_operation operation with
     | Some r -> assert (r.method_ = method_ && r.path = path)
