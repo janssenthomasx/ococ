@@ -1437,6 +1437,33 @@ let run_transport ctx (request : Run_cmd.request) emit =
         ~model:(Option.value request.model ~default:empty_model_ref)
         ~emit
 
+(* Worktree wiring (session-target.ts + handlers/worktree.ts):
+   service over the current project checkout, config worktree
+   directory applied, stored inventory seeded with the root. *)
+let worktree_wiring ctx ~directory =
+  let paths = Global_paths.current () in
+  let project_id = project_id_of directory in
+  let checkout =
+    match Worktree.git_discover directory with
+    | Some (top, _) -> top
+    | None -> directory
+  in
+  let project =
+    {
+      Worktree.id = project_id;
+      worktree = checkout;
+      start_command = None;
+    }
+  in
+  let wiring =
+    Worktree_wire.make ~data_dir:paths.data
+      ~resolve_project:(fun id ->
+        if id = project_id then Some project else None)
+      ?config:(Worktree_wire.config_of ctx.config) ()
+  in
+  Worktree_wire.seed_root wiring project;
+  (wiring, project)
+
 let run_command args =
   if has_help args then begin
     print_string run_help;
@@ -1487,9 +1514,43 @@ let run_command args =
             is_tty = Unix.isatty Unix.stdout;
           }
         in
+        let directory = Sys.getcwd () in
+        let worktree_directory =
+          match options.Run_cmd.worktree with
+          | None -> Ok directory
+          | Some worktree ->
+              let wiring, project = worktree_wiring ctx ~directory in
+              let name =
+                match worktree with
+                | Run_cmd.Unnamed -> None
+                | Run_cmd.Named name -> Some name
+              in
+              (match
+                 Worktree_wire.create_location wiring ~project ~directory
+                   ?name ()
+               with
+               | Ok location ->
+                   print_endline (Worktree_wire.run_line location.root);
+                   Ok location.directory
+               | Error error -> Error (Worktree.error_message error))
+        in
         let outcome =
-          Run_cmd.execute ~store:ctx.store
-            ~transport:(run_transport ctx) ~sink ?piped options
+          match worktree_directory with
+          | Error message ->
+              prerr_endline ("Error: " ^ message);
+              {
+                Run_cmd.exit_code = 1;
+                session_id = None;
+                resume = false;
+                forked_from = None;
+                title = None;
+                archived = false;
+                worktree = options.worktree;
+              }
+          | Ok directory ->
+              Run_cmd.execute ~store:ctx.store
+                ~transport:(run_transport ctx) ~sink ?piped ~directory
+                options
         in
         (match outcome.Run_cmd.session_id with
          | Some session_id -> (
@@ -3747,10 +3808,13 @@ let serve_command args =
                  let ctx = load_context () in
                  let paths = Global_paths.current () in
                  let directory = Sys.getcwd () in
+                 let worktree, _project =
+                   worktree_wiring ctx ~directory
+                 in
                  let server_ctx =
                    Server_handlers.make_context ~directory
                      ~project_id:(project_id_of directory) ~version
-                     ~tmp:paths.tmp ctx.store
+                     ~tmp:paths.tmp ~worktree ctx.store
                  in
                  let result =
                    serve_with_events paths options server_ctx

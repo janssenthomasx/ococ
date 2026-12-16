@@ -39,12 +39,13 @@ type context = {
   providers : Json.t list;
   agents : Json.t list;
   config_entries : Json.t list;
+  worktree : Worktree_wire.wiring option;
 }
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(version = "unknown") ?(urls = []) ?(tmp = "/tmp/opencode") ?hostname
     ?(models = []) ?default_model ?(providers = []) ?(agents = [])
-    ?(config_entries = []) store =
+    ?(config_entries = []) ?worktree store =
   {
     store;
     directory;
@@ -58,6 +59,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     providers;
     agents;
     config_entries;
+    worktree;
   }
 
 (* --- envelopes --- *)
@@ -925,6 +927,14 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
     | "agent.list" -> Some (agent_list ctx)
     | "agent.get" -> Some (agent_get ctx params)
     | "config.get" -> Some (config_get ctx)
+    | "worktree.list" | "worktree.create" | "worktree.remove"
+    | "worktree.refresh" -> (
+        match ctx.worktree with
+        | Some wiring -> (
+            match Worktree_wire.handle wiring request route with
+            | Some response -> Some (Ok response)
+            | None -> None)
+        | None -> None)
     | _ -> None
   in
   match result with
