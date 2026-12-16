@@ -129,9 +129,33 @@ let is_windows_rest s =
 let is_workspace_id s =
   String.length s > 4 && String.sub s 0 4 = "wrk_"
 
-type evaluate_options = { case_insensitive : bool option }
+type evaluate_options = {
+  case_insensitive : bool option;
+  machine_case_insensitive : (string -> bool option) option;
+}
 
-let default_options = { case_insensitive = None }
+let default_options =
+  { case_insensitive = None; machine_case_insensitive = None }
+
+(* Machine.Name: ^[a-z][a-z0-9-]{1,62}$ and not "local". *)
+let is_machine_name s =
+  let len = String.length s in
+  len >= 2 && len <= 63 && s <> "local" && s.[0] >= 'a' && s.[0] <= 'z'
+  && String.for_all
+       (fun c ->
+         (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '-')
+       s
+
+(* MACHINE_REST: ^(?:/(?!/)|~|[A-Za-z]:[\\/]|\\|\*$) *)
+let is_machine_rest s =
+  s = "*"
+  || (String.length s >= 1 && s.[0] = '~')
+  || (String.length s >= 1 && s.[0] = '\\')
+  || (String.length s >= 1 && s.[0] = '/'
+      && (String.length s = 1 || s.[1] <> '/'))
+  || (String.length s >= 3
+      && ((s.[0] >= 'A' && s.[0] <= 'Z') || (s.[0] >= 'a' && s.[0] <= 'z'))
+      && s.[1] = ':' && (s.[2] = '/' || s.[2] = '\\'))
 
 (* Linux host: only Windows-shaped path resources ignore case, plus an
    explicit case_insensitive option (macOS/Windows location). *)
@@ -148,8 +172,21 @@ let ignores_case ?(options = default_options) action resource =
               String.sub resource (colon + 1)
                 (String.length resource - colon - 1)
             in
-            if is_windows_rest rest then true
+            if
+              (prefix = "local" || is_machine_name prefix
+              || is_workspace_id prefix)
+              && is_windows_rest rest
+            then true
             else if is_workspace_id prefix then false
+            else if is_machine_name prefix && is_machine_rest rest then
+              match
+                Option.bind options.machine_case_insensitive (fun f ->
+                    f prefix)
+              with
+              | Some value -> value
+              | None ->
+                  Option.value options.case_insensitive
+                    ~default:(Sys.os_type = "Win32")
             else
               Option.value options.case_insensitive
                 ~default:(Sys.os_type = "Win32")

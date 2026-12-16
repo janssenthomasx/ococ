@@ -100,6 +100,127 @@ let server_codemode = function
   | Local local -> local.codemode <> Some false
   | Remote remote -> remote.codemode <> Some false
 
+(* plugin/mcp-codemode-defaults.ts: known Code Mode servers get
+   codemode=false; PostHog gets the tools-mode header. A server with
+   codemode configured is left exactly as configured. *)
+let apply_codemode_defaults servers =
+  let strip_trailing_slashes s =
+    let len = ref (String.length s) in
+    while !len > 0 && s.[!len - 1] = '/' do
+      decr len
+    done;
+    String.sub s 0 !len
+  in
+  let parse_url url =
+    (* scheme://host[:port]/path?query ; None when unparseable *)
+    match String.index_opt url ':' with
+    | Some i
+      when i > 0 && String.length url > i + 2
+           && String.sub url (i + 1) 2 = "//" ->
+        let rest = String.sub url (i + 3) (String.length url - i - 3) in
+        if rest = "" then None
+        else
+          let host_end =
+            let rec go j =
+              if j >= String.length rest then j
+              else
+                match rest.[j] with '/' | '?' | '#' -> j | _ -> go (j + 1)
+            in
+            go 0
+          in
+          let authority = String.sub rest 0 host_end in
+          let host =
+            match String.rindex_opt authority ':' with
+            | Some c -> String.sub authority 0 c
+            | None -> authority
+          in
+          let tail =
+            String.sub rest host_end (String.length rest - host_end)
+          in
+          let path, query =
+            match String.index_opt tail '?' with
+            | Some q ->
+                ( String.sub tail 0 q,
+                  Some
+                    (String.sub tail (q + 1) (String.length tail - q - 1)) )
+            | None -> (
+                match String.index_opt tail '#' with
+                | Some h -> (String.sub tail 0 h, None)
+                | None -> (tail, None))
+          in
+          let path =
+            match String.index_opt path '#' with
+            | Some h -> String.sub path 0 h
+            | None -> path
+          in
+          Some (String.sub url 0 i, authority, host, path, query)
+    | _ -> None
+  in
+  let is_executor_endpoint scheme authority path =
+    scheme = "https" && authority = "executor.sh"
+    &&
+    match String.split_on_char '/' path with
+    | [ ""; segment; "mcp" ] -> segment <> ""
+    | _ -> false
+  in
+  let is_posthog_host host =
+    List.mem host
+      [
+        "mcp.posthog.com";
+        "mcp-eu.posthog.com";
+        "mcp.us.posthog.com";
+        "mcp.eu.posthog.com";
+      ]
+  in
+  let has_mode_param = function
+    | None -> false
+    | Some query ->
+        List.exists
+          (fun pair ->
+            pair = "mode"
+            || (String.length pair > 5 && String.sub pair 0 5 = "mode="))
+          (String.split_on_char '&' query)
+  in
+  List.map
+    (fun (name, server) ->
+      match server with
+      | Local local when local.codemode = None ->
+          ( name,
+            if
+              match local.command with
+              | "executor" :: "mcp" :: _ -> true
+              | _ -> false
+            then Local { local with codemode = Some false }
+            else server )
+      | Remote remote when remote.codemode = None -> (
+          match parse_url remote.url with
+          | None -> (name, server)
+          | Some (scheme, authority, host, path, query) ->
+              let endpoint_path = strip_trailing_slashes path in
+              let codemode =
+                if is_executor_endpoint scheme authority endpoint_path
+                then Some false
+                else None
+              in
+              let headers =
+                if
+                  is_posthog_host host && not (has_mode_param query)
+                  && not
+                       (List.exists
+                          (fun (key, _) ->
+                            String.lowercase_ascii key
+                            = "x-posthog-mcp-mode")
+                          (Option.value remote.headers ~default:[]))
+                then
+                  Some
+                    (Option.value remote.headers ~default:[]
+                    @ [ ("x-posthog-mcp-mode", "tools") ])
+                else remote.headers
+              in
+              (name, Remote { remote with codemode; headers }))
+      | _ -> (name, server))
+    servers
+
 let resolve_timeout global server =
   let pick field default =
     match server with
