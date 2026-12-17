@@ -307,7 +307,16 @@ let tool_schemas =
     ( "subagent",
       schema
         (List.map
-           (fun (name, description) -> (name, string_schema description))
+           (fun (name, description) ->
+             ( name,
+               if name = "sessionID" then
+                 Message.Object
+                   [
+                     ("type", Message.String "string");
+                     ("pattern", Message.String "^ses");
+                     ("description", Message.String description);
+                   ]
+               else string_schema description ))
            Tool_task.Subagent.field_descriptions)
         [ "agent"; "description"; "prompt" ] );
     ( "todowrite",
@@ -389,21 +398,40 @@ let tool_schemas =
     ( "opencode_session_move",
       schema
         [
-          ("sessionID", string_schema "Omit to move the current session.");
+          ( "sessionID",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "description",
+                  Message.String "Omit to move the current session." );
+                ("pattern", Message.String "^ses");
+              ] );
           ( "directory",
-            string_schema
-              "Destination directory, relative to the target session's \
-               directory or absolute. Supports ~." );
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "description",
+                  Message.String
+                    "Destination directory, relative to the target \
+                     session's directory or absolute. Supports ~." );
+                ("minLength", Message.Int 1);
+              ] );
         ]
         [ "directory" ] );
     ( "opencode_worktree_create",
-      schema [ ("name", string_schema "Worktree name.") ] [ "name" ] );
+      schema [ ("name", Message.Object [ ("type", Message.String "string") ]) ] [ "name" ] );
     ("opencode_worktree_list", schema [] []);
     ( "opencode_worktree_remove",
       schema
         [
           ( "directory",
-            string_schema "Absolute path of the worktree to remove." );
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "description",
+                  Message.String "Absolute path of the worktree to remove." );
+                ("minLength", Message.Int 1);
+              ] );
           ( "force",
             boolean_schema
               "Discard modified and untracked files. Only set this when the \
@@ -751,13 +779,23 @@ let tool_schemas =
 
 let direct_tool ?description (definition : Tool_loop.definition) :
     Provider_openai.tool =
+  let wire =
+    List.find_opt (fun (name, _, _) -> name = definition.name) Tool_wire.overrides
+  in
   {
     Provider_openai.name = definition.name;
-    description = Option.value description ~default:definition.description;
+    description =
+      (match (description, wire) with
+      | Some description, _ -> description
+      | None, Some (_, description, _) -> description
+      | None, None -> definition.description);
     input_schema =
-      Option.value
-        (List.assoc_opt definition.name tool_schemas)
-        ~default:(schema [] []);
+      (match wire with
+      | Some (_, _, schema) -> schema
+      | None ->
+          Option.value
+            (List.assoc_opt definition.name tool_schemas)
+            ~default:(schema [] []));
   }
 
 (* Code Mode execute definition (codemode/tool.ts create): appended
@@ -765,11 +803,24 @@ let direct_tool ?description (definition : Tool_loop.definition) :
 let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false) () :
     Provider_openai.tool =
   let definition = Codemode_exec.definition ~mode ~wait () in
-  {
-    Provider_openai.name = definition.name;
-    description = definition.description;
-    input_schema = Codemode_exec.input_schema ~mode ();
-  }
+  if mode = Codemode.plain_mode && not wait then
+    match
+      List.find_opt (fun (name, _, _) -> name = "execute") Tool_wire.overrides
+    with
+    | Some (_, description, input_schema) ->
+        { Provider_openai.name = "execute"; description; input_schema }
+    | None ->
+        {
+          Provider_openai.name = definition.name;
+          description = definition.description;
+          input_schema = Codemode_exec.input_schema ~mode ();
+        }
+  else
+    {
+      Provider_openai.name = definition.name;
+      description = definition.description;
+      input_schema = Codemode_exec.input_schema ~mode ();
+    }
 
 (* structured_output (tool/plugin/codemode-agents.ts): codemode:false
    direct tool, shown only to an agent() child with a schema, whose
@@ -1961,8 +2012,9 @@ let user_parts ?paths (message : Message.t) =
 let openai_messages ?paths ?(exclude_result_ids = [])
     (request : Session_runner.request) =
   let system =
-    List.filter (fun text -> text <> "") request.system
-    |> List.map (fun text -> Provider_openai.System text)
+    match List.filter (fun text -> text <> "") request.system with
+    | [] -> []
+    | parts -> [ Provider_openai.System (String.concat "\n" parts) ]
   in
   let history =
     List.concat_map
@@ -2575,12 +2627,150 @@ let optimize_system config (request : Session_runner.request)
               config.tools
           else []
         in
+        let output_schema fields required =
+          Message.Object
+            [
+              ("type", Message.String "object");
+              ("properties", Message.Object fields);
+              ( "required",
+                Message.Array
+                  (List.map (fun name -> Message.String name) required) );
+              ("additionalProperties", Message.Bool false);
+            ]
+        in
+        let str_field =
+          Message.Object [ ("type", Message.String "string") ]
+        in
+        let catalog =
+          if List.mem "execute" tools then
+            let entries =
+              Codemode_exec.registry_entries
+                ~input_schemas:tool_schemas
+                ~output_schemas:
+                  [
+                    ( "opencode_session_move",
+                      output_schema
+                        [
+                          ( "sessionID",
+                            Message.Object
+                              [
+                                ("type", Message.String "string");
+                                ("pattern", Message.String "^ses");
+                              ] );
+                          ("directory", str_field);
+                        ]
+                        [ "sessionID"; "directory" ] );
+                    ( "opencode_worktree_create",
+                      output_schema [ ("directory", str_field) ]
+                        [ "directory" ] );
+                    ( "opencode_worktree_list",
+                      output_schema
+                        [
+                          ( "worktrees",
+                            Message.Object
+                              [
+                                ("type", Message.String "array");
+                                ( "items",
+                                  output_schema
+                                    [
+                                      ("directory", str_field);
+                                      ("strategy", str_field);
+                                    ]
+                                    [ "directory" ] );
+                              ] );
+                        ]
+                        [ "worktrees" ] );
+                    ( "opencode_worktree_remove",
+                      output_schema
+                        [
+                          ("directory", str_field);
+                          ( "removed",
+                            Message.Object
+                              [ ("type", Message.String "boolean") ] );
+                        ]
+                        [ "directory"; "removed" ] );
+                  ]
+                ~gates:
+                  {
+                    Tool_namespace.machines = false;
+                    automations = true;
+                    artifacts = false;
+                    session_search = false;
+                  }
+                ~image:true ~video:true ()
+            in
+            [
+              System_prompt.codemode_catalog
+                ({
+                   System_prompt.path = "classify";
+                   description = "";
+                   signature = "";
+                   pinned = false;
+                   namespace_description = [];
+                 }
+                :: List.filter_map
+                     (fun (entry : Codemode_exec.tool_entry) ->
+                       if
+                         List.mem entry.path
+                           [
+                             "automation.resume";
+                             "opencode.session.prompt";
+                             "opencode.list_mcp_events";
+                           ]
+                       then None
+                       else
+                         Some
+                           {
+                             System_prompt.path = entry.path;
+                             description = entry.description;
+                             signature = entry.signature;
+                             pinned =
+                               entry.pinned
+                               && not
+                                    (List.mem entry.path
+                                       [
+                                         "generate_image";
+                                         "generate_video";
+                                         "opencode.session.create";
+                                       ]);
+                             namespace_description =
+                               entry.namespace_description;
+                           })
+                     entries);
+            ]
+          else []
+        in
+        let skills =
+          if
+            List.mem "skill" tools
+            && not
+                 (List.exists
+                    (fun part ->
+                      let needle = "<available_skills>" in
+                      let rec find i =
+                        i + String.length needle <= String.length part
+                        && (String.sub part i (String.length needle) = needle
+                           || find (i + 1))
+                      in
+                      find 0)
+                    rest)
+          then [ "\n" ^ System_prompt.skills_guidance ^ "\n" ]
+          else []
+        in
+        let rest =
+          match List.rev rest with
+          | last :: before ->
+              List.rev ((last ^ "\n" ^ System_prompt.worktree_hint) :: before)
+          | [] -> [ System_prompt.worktree_hint ]
+        in
         {
           request with
           system =
             System_prompt.apply_optimize first ~model_id:model.model_id
               ~name:model.name ?family:model.family tools
-            :: rest;
+            :: System_prompt.identity ~name:model.name
+                 ~provider_id:model.provider_id ~model_id:model.model_id
+            :: (catalog @ skills @ rest);
         }
 
 (* Native provider options ride settings/body under their camelCase

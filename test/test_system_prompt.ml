@@ -26,15 +26,14 @@ let () =
   assert (contains baseline "Prefer dedicated tools over shell commands");
   assert (contains baseline "Use the write tool to create files");
   assert (contains baseline "Use the edit tool for targeted changes");
-  (* question is advertised by the registry, so its guidance line
-     appears. *)
-  assert (contains baseline "use the `question` tool");
+  (* v2.5.1 request body carries no question guidance line. *)
+  assert (not (contains baseline "use the `question` tool"));
   (* Guidance follows the advertised tool set. *)
   let bare = System_prompt.make [] in
   assert (not (contains bare "Prefer dedicated tools"));
   assert (contains bare System_prompt.parallel_tools_line);
-  (* muse-ember: meta-ember prompt inserted after the first line,
-     meta prompt appended (both rules fire, in order). *)
+  (* muse-ember: v2.5.1 request body has only the meta append,
+     no meta-ember section. *)
   let ember =
     System_prompt.apply_optimize baseline
       ~model_id:"muse-ember-1.1-free" ~name:"Muse Ember 1.1 Free" tools
@@ -45,11 +44,11 @@ let () =
     = "You are an AI agent running in OpenCode, a coding agent \
        harness. Help the user accomplish their goals using the tools \
        you have available.");
-  assert (contains ember "# Behavior - Scope");
+  assert (not (contains ember "# Behavior - Scope"));
   assert (contains ember "# Harness");
   (* meta append comes after the baseline body. *)
   let meta_at =
-    let needle = "# Behavior - Scope" in
+    let needle = "# Behavior - Truthfulness" in
     let rec find i =
       if i + String.length needle > String.length ember then -1
       else if String.sub ember i (String.length needle) = needle then i
@@ -57,7 +56,7 @@ let () =
     in
     find 0
   in
-  assert (meta_at >= 0 && meta_at < String.length ember / 2);
+  assert (meta_at > 0);
   assert (contains ember "# Behavior - Truthfulness");
   (* claude: anthropic prompt appended. *)
   let claude =

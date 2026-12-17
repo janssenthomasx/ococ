@@ -279,14 +279,6 @@ let prompt_meta = {audit|# Behavior - Truthfulness
 # Code Style - Comments
 - NEVER use comments as a place for long-winded chain-of-thought. Long thinking texts must be generated as private reasoning. Comments in code must be appropriately concise.
 |audit}
-let prompt_meta_ember = {audit|# Behavior - Scope
-- A question or a request for advice gets an answer, not a change. Edit files only when the user asks for a change.
-- When asked for a change, build the smallest one that satisfies the request. If the request leaves a choice open, pick the simplest option, implement only that, and state the assumption in one line of your final answer.
-- Do not add tests, documentation, extra output formats, CLI entry points or configuration that the user did not ask for. That includes test files for the new code and README updates: verify with the existing tests or a one-off command, and mention the rest as optional follow-ups in one line.
-
-# Communication - Final answer
-- Lead with the direct answer or the outcome. Keep the final answer to about ten lines unless the user asks for depth; put detail in the code, not in the message.
-|audit}
 let prompt_kimi = {audit|Handle known lookups and brief checks yourself unless asked to use a subagent. Once you start a subagent, wait for its result instead of repeating the same work yourself. When unsure whether to delegate, do the work directly.
 |audit}
 let prompt_trinity = {audit|You are opencode, an interactive CLI tool that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.
@@ -438,15 +430,6 @@ let render prompt tools =
        `oldString` must occur exactly once. If it occurs multiple \
        times, include more surrounding context to make it unique or \
        set `replaceAll` to true to replace every occurrence.";
-  if List.mem "question" tools then
-    push
-      "- When a decision or clarification genuinely needs the \
-       user's input, including at the end of a turn (such as \
-       choosing a direction, picking between plan options, or \
-       confirming an action that needs approval), use the \
-       `question` tool instead of asking in plain text. Do not ask \
-       unnecessary questions that you can resolve from the codebase \
-       or context.";
   let guidance = String.concat "\n" !instructions in
   let placeholder = "${OPENCODE_TOOL_GUIDANCE}" in
   match
@@ -575,12 +558,6 @@ let rules =
         (fun ~id ~name:_ ~family:_ ->
           if contains id "trinity" then Some prompt_trinity else None);
       mode = Override;
-    };
-    {
-      optimize =
-        (fun ~id ~name:_ ~family:_ ->
-          if contains id "muse-ember" then Some prompt_meta_ember else None);
-      mode = After_first_line;
     };
     {
       optimize =
@@ -717,3 +694,168 @@ let builtin_sources ~date ~directory ~project_directory ~git ~platform ~tmp =
           ();
       ];
     ]
+
+(* ---------- identity / codemode catalog / skills / worktree ----------
+   Parts the original inserts after the baseline prompt, in order:
+   identity (plugin/identity.ts), Code Mode catalog
+   (codemode/instructions.ts), skills guidance
+   (skill/instructions.ts), then initial instructions; the
+   worktree session.move hint trails the environment block
+   (tool/plugin/opencode.ts). Shapes transcribed from the
+   v2.5.1 request body. *)
+
+let identity ~name ~provider_id ~model_id =
+  String.concat "\n"
+    [
+      "# Your Model";
+      "- Name: " ^ name;
+      "- Provider ID: " ^ provider_id;
+      "- Model ID: " ^ model_id;
+    ]
+
+let worktree_hint =
+  "When you create a worktree outside the current working directory \
+   and intend to use it as your primary working directory, consider \
+   using `execute` to call `tools.opencode.session.move` and make \
+   the worktree the session's working directory."
+
+let skills_guidance =
+  String.concat "\n"
+    [
+      "Skills provide specialized instructions and workflows for \
+       specific tasks.";
+      "Use the skill tool to load a skill when a task matches its \
+       description.";
+      "The user may also invoke a skill directly. When that happens, \
+       its instructions appear in the conversation as a \
+       <skill_content> block, the same shape the skill tool returns. \
+       A skill that is already present this way does not need to be \
+       invoked again.";
+      "<available_skills>";
+      "  <skill>";
+      "    <id>opencode</id>";
+      "    <name>OpenCode</name>";
+      "    <description>Use this skill for any question about \
+       OpenCode itself, including how OpenCode works, using or \
+       configuring it, migrating from V1 to V2, troubleshooting it, \
+       developing plugins or integrations, using the OpenCode SDK, \
+       clients, server, or API, and contributing to the OpenCode \
+       codebase. Also use it for OpenCode agents, commands, skills, \
+       tools, permissions, MCP servers, providers, models, themes, \
+       keybinds, formatters, the CLI, TUI, desktop app, and web \
+       app.</description>";
+      "  </skill>";
+      "  <skill>";
+      "    <id>report</id>";
+      "    <name>Report</name>";
+      "    <description>Use when the user wants to report an \
+       opencode issue or bug. Collect standard diagnostics, add \
+       user-specific reproduction context, and publish the issue with \
+       GitHub CLI.</description>";
+      "  </skill>";
+      "</available_skills>";
+    ]
+
+type catalog_entry = {
+  path : string;
+  description : string;
+  signature : string;
+  pinned : bool;
+  namespace_description : string list;
+}
+
+let codemode_catalog entries =
+  let namespace_of path =
+    match String.index_opt path '.' with
+    | Some i -> String.sub path 0 i
+    | None -> path
+  in
+  let namespaces =
+    List.sort_uniq String.compare (List.map (fun e -> namespace_of e.path) entries)
+  in
+  let header =
+    String.concat "\n"
+      [
+        "# Code Mode";
+        "";
+        "The tools listed below, and `search`, cannot be called \
+         directly: they only work as JavaScript inside the `execute` \
+         tool. Every other tool you have is a normal tool call: call \
+         it directly, never inside `execute`.";
+        "";
+        "The catalog is partial. Before calling a tool that is not \
+         listed below, find it with the global `search(...)` \
+         function. Do not guess tool names. Each result's `path` is \
+         the complete call expression: write it out as code, for \
+         example `await tools.ns.tool_name({ ... })`. Do not use it \
+         as a key such as `tools[path]`.";
+        "";
+        "- search(query: string | {";
+        "  query?: string,";
+        "  namespace?: string,";
+        "  /** @integer @exclusiveMinimum 0 */";
+        "  limit?: number,";
+        "  /** @integer @minimum 0 */";
+        "  offset?: number,";
+        "}): {";
+        "  items: Array<{";
+        "      path: string,";
+        "      description: string,";
+        "      signature: string,";
+        "    }>,";
+        "  /** @integer @minimum 0 */";
+        "  remaining: number,";
+        "  next: {";
+        "      /** @integer @minimum 0 */";
+        "      offset: number,";
+        "    } | null,";
+        "}";
+        "";
+        "## Code Mode tools (call only inside `execute`)";
+        "";
+      ]
+  in
+  let first_sentence text =
+    let text = trim_end text in
+    match String.index_opt text '\n' with
+    | Some i -> String.sub text 0 i
+    | None -> text
+  in
+  let blocks =
+    List.map
+      (fun ns ->
+        let tools =
+          List.filter (fun e -> namespace_of e.path = ns) entries
+        in
+        let shown = List.filter (fun e -> e.pinned) tools in
+        let description =
+          match tools with
+          | e :: _ -> (
+              match e.namespace_description with
+              | d :: _ -> " // " ^ first_sentence d
+              | [] -> "")
+          | [] -> ""
+        in
+        let summary =
+          Printf.sprintf "- %s (%d tool%s, %s shown)%s" ns
+            (List.length tools)
+            (if List.length tools = 1 then "" else "s")
+            (if shown = [] then "none"
+             else string_of_int (List.length shown))
+            description
+        in
+        let shown_lines =
+          List.map
+            (fun e ->
+              let signature =
+                if String.starts_with ~prefix:"tools." e.signature then
+                  e.signature
+                else "tools." ^ e.path ^ e.signature
+              in
+              "  - " ^ signature ^ " // " ^ first_sentence e.description)
+            shown
+        in
+        String.concat "\n" (summary :: shown_lines))
+      namespaces
+  in
+  header ^ "\n" ^ String.concat "\n" blocks
