@@ -662,8 +662,9 @@ let url_of req =
   base ^ req.model.path
 
 let headers_of req =
-  (match req.model.auth_header with Some h -> [ h ] | None -> [])
-  @ req.model.headers
+  Ai_request_transport.merge_headers
+    (match req.model.auth_header with Some h -> [ h ] | None -> [])
+    req.model.headers
 
 let add_usage total step =
   match (total, step) with
@@ -733,23 +734,9 @@ let join_responses (responses : response list) =
       { embeddings; usage; native }
 
 let chunks_of max_values values =
-  let rec go acc rest =
-    match rest with
-    | [] -> List.rev acc
-    | _ ->
-        let rec take n xs =
-          if n = 0 then ([], xs)
-          else
-            match xs with
-            | [] -> ([], [])
-            | x :: tl ->
-                let taken, remaining = take (n - 1) tl in
-                (x :: taken, remaining)
-        in
-        let chunk, remaining = take max_values rest in
-        go (chunk :: acc) remaining
-  in
-  go [] values
+  Ai_request_transport.embedding_chunks
+    ~max_values:(Some (fun _ -> Some max_values))
+    ~model_id:"" values
 
 (* send: url -> headers -> body -> response json *)
 let generate ~send req =

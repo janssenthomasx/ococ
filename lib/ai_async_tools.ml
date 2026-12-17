@@ -398,3 +398,98 @@ let catalog_model_async ~provider ~model_id =
      && String.sub model_id 0 5 = "gpt-6"
   then Some true
   else None
+
+(* Runner wiring: protocol lowers async tools (Responses) and the
+   model takes them — settings compatibility.supportsAsyncTools
+   overrides the bundled catalog capability either way. *)
+let async_enabled_for ~protocol_async_tools ~provider ~model_id ~settings =
+  let override =
+    match settings with
+    | Some (Json.Object fields) -> (
+        match List.assoc_opt "compatibility" fields with
+        | Some (Json.Object compat) -> (
+            match List.assoc_opt "supportsAsyncTools" compat with
+            | Some (Json.Bool value) -> Some value
+            | _ -> None)
+        | _ -> None)
+    | _ -> None
+  in
+  let model_async =
+    match override with
+    | Some value -> value
+    | None -> catalog_model_async ~provider ~model_id = Some true
+  in
+  async_tools_enabled ~protocol_async_tools ~model_async
+
+(* Async-declared tool names from settings.asyncTools (array of
+   names, or object name -> true). Core tool definitions carry no
+   async flag yet, so this is the declaration channel. *)
+let async_tool_names_of_settings settings =
+  match settings with
+  | Some (Json.Object fields) -> (
+      match List.assoc_opt "asyncTools" fields with
+      | Some (Json.Array items) ->
+          List.filter_map
+            (function Json.String name -> Some name | _ -> None)
+            items
+      | Some (Json.Object entries) ->
+          List.filter_map
+            (fun (name, value) ->
+              if value = Json.Bool true then Some name else None)
+            entries
+      | _ -> [])
+  | _ -> []
+
+(* Mark a lowered Responses body: async-declared tools and
+   replayed calls for running/async tools carry async:true;
+   running results stay unanswered (their outputs are dropped
+   when a final output for the same call follows). *)
+let mark_responses_body ~async_names ~running_ids body =
+  let mark fields =
+    if List.mem_assoc "async" fields then fields
+    else fields @ [ ("async", Json.Bool true) ]
+  in
+  let transform_item = function
+    | Json.Object fields as item -> (
+        match List.assoc_opt "type" fields with
+        | Some (Json.String "function_call") ->
+            let name =
+              match List.assoc_opt "name" fields with
+              | Some (Json.String name) -> name
+              | _ -> ""
+            in
+            let call_id =
+              match List.assoc_opt "call_id" fields with
+              | Some (Json.String id) -> id
+              | _ -> ""
+            in
+            if List.mem name async_names || List.mem call_id running_ids
+            then Json.Object (mark fields)
+            else item
+        | _ -> item)
+    | item -> item
+  in
+  match body with
+  | Json.Object fields ->
+      Json.Object
+        (List.map
+           (fun (key, value) ->
+             match (key, value) with
+             | "tools", Json.Array tools ->
+                 ( key,
+                   Json.Array
+                     (List.map
+                        (function
+                          | Json.Object tool_fields as tool -> (
+                              match List.assoc_opt "name" tool_fields with
+                              | Some (Json.String name)
+                                when List.mem name async_names ->
+                                  Json.Object (mark tool_fields)
+                              | _ -> tool)
+                          | tool -> tool)
+                        tools) )
+             | "input", Json.Array items ->
+                 (key, Json.Array (List.map transform_item items))
+             | _ -> (key, value))
+           fields)
+  | other -> other

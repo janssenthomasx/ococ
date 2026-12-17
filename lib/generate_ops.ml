@@ -1409,10 +1409,30 @@ let video_get env id =
                else Error (provider_error ref.provider error)
            | Ok (_info, text) ->
                let* json = parse_json_body ref.provider text in
-               let status =
-                 Option.value (string_field json "status") ~default:"running"
-                 |> String.lowercase_ascii
-               in
+               (* job-outcomes: xAI/MiniMax status tables classify;
+                 an unknown state is invalid output, not running
+                 forever. Other providers keep the generic words. *)
+              let outcome =
+                match ref.provider with
+                | "xai" -> Some (Ai_job_outcomes.xai_video_status json)
+                | "minimax" ->
+                    Some (Ai_job_outcomes.minimax_video_status json)
+                | _ -> None
+              in
+              let status =
+                match outcome with
+                | Some Ai_job_outcomes.Completed -> "completed"
+                | Some (Ai_job_outcomes.Failed _) -> "failed"
+                | Some Ai_job_outcomes.Running -> "running"
+                | Some
+                    (Ai_job_outcomes.Cancelled | Ai_job_outcomes.Expired) ->
+                    "cancelled"
+                | Some (Ai_job_outcomes.Invalid_output _) -> "invalid"
+                | None ->
+                    Option.value (string_field json "status")
+                      ~default:"running"
+                    |> String.lowercase_ascii
+              in
                let url =
                  match Json.find "video" json with
                  | Some video -> string_field video "url"
@@ -1468,6 +1488,19 @@ let video_get env id =
                           Json.String
                             (Option.value (string_field json "error")
                                ~default:"Video generation failed") );
+                      ])
+               else if status = "invalid" then
+                 Ok
+                   (Json.Object
+                      [
+                        ("id", Json.String id);
+                        ("status", Json.String "error");
+                        ( "error",
+                          Json.String
+                            (match outcome with
+                             | Some (Ai_job_outcomes.Invalid_output msg) ->
+                                 msg
+                             | _ -> "Invalid job status") );
                       ])
                else
                  Ok

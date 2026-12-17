@@ -978,12 +978,13 @@ let decode_transcription route body =
              | None -> None);
         }
 
-(* AssemblyAI job status mapping *)
+(* AssemblyAI job status mapping (job-outcomes identity.status:
+   an unknown state is invalid output, not running). *)
 let assemblyai_job_status body =
-  match Json.find "status" body with
-  | Some (Json.String ("queued" | "processing")) -> `Pending
-  | Some (Json.String "completed") -> `Completed
-  | Some (Json.String "error") -> `Failed
+  match Ai_job_outcomes.assemblyai_status body with
+  | Ai_job_outcomes.Running -> `Pending
+  | Ai_job_outcomes.Completed -> `Completed
+  | Ai_job_outcomes.Failed _ -> `Failed
   | _ -> `Unknown
 
 (* ---------- embeddings ---------- *)

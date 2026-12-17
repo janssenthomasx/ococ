@@ -1123,6 +1123,16 @@ let body_of config (request : Session_runner.request) resolved =
         | _ -> None)
       hosted_items
   in
+  let async_enabled =
+    Ai_async_tools.async_enabled_for
+      ~protocol_async_tools:
+        (match resolved.route with
+         | Openai_responses | Vertex_responses | Bedrock_mantle_responses
+         | Alibaba_responses -> true
+         | _ -> false)
+      ~provider:resolved.model.provider_id
+      ~model_id:resolved.model.model_id ~settings
+  in
   let body =
     match resolved.route with
     | Openai_responses | Vertex_responses | Bedrock_mantle_responses ->
@@ -1221,7 +1231,7 @@ let body_of config (request : Session_runner.request) resolved =
                ~provider:resolved.model.provider_id
                ~model:resolved.model.model_id
                (RP.openai_messages ?paths ~exclude_result_ids:hosted_ids
-                  ~keep_effort_markers request))
+                  ~keep_effort_markers ~async_enabled request))
             with
             Provider_responses.tools;
             max_output_tokens = max_tokens;
@@ -1507,6 +1517,11 @@ let body_of config (request : Session_runner.request) resolved =
           hosted_tools
   in
   let body = RP.apply_body_overlay body (strip_hosted_overlay overlay) in
+  let body =
+    if async_enabled then
+      RP.mark_async_responses_body ~settings ~history:request.history body
+    else body
+  in
   match resolved.route with
   | Openai_responses | Vertex_responses | Bedrock_mantle_responses
   | Bedrock_mantle_chat | Bedrock_mantle_messages | Alibaba_responses ->

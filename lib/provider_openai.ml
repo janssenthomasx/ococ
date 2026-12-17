@@ -1063,29 +1063,67 @@ let finish_tool_events tool =
   let id = Option.value tool.id ~default:"" in
   let name = Option.value tool.name ~default:"" in
   let raw = Buffer.contents tool.input in
-  let call =
-    let parsed =
-      if String.trim raw = "" then Some (Message.Object [])
-      else Stream.Json.parse_opt raw
-    in
-    match parsed with
-    | Some input ->
-        Turn.Tool_call
-          {
-            id;
-            name;
-            namespace = None;
-            input;
-            providerExecuted = None;
-            native = None;
-          }
-    | None ->
-        Turn.Tool_input_error { id; name; namespace = None; raw }
+  (* ToolStream.finish: strict final parse, malformed local input
+     is a tool-input-error event. *)
+  let state =
+    Ai_tool_stream.start Ai_tool_stream.empty "0" ~id ~name ~input:raw ()
   in
-  [
-    Turn.Tool_input_end { id; name; namespace = None; native = None };
-    call;
-  ]
+  match Ai_tool_stream.finish ~adapter:"openai-chat" state "0" () with
+  | Error _ ->
+      [
+        Turn.Tool_input_end { id; name; namespace = None; native = None };
+        Turn.Tool_input_error { id; name; namespace = None; raw };
+      ]
+  | Ok (_, events) ->
+      List.map
+        (function
+          | Ai_tool_stream.Input_end { id; name } ->
+              Turn.Tool_input_end { id; name; namespace = None; native = None }
+          | Ai_tool_stream.Input_error { id; name; raw } ->
+              Turn.Tool_input_error { id; name; namespace = None; raw }
+          | Ai_tool_stream.Call { id; name; input; provider_executed } ->
+              Turn.Tool_call
+                {
+                  id;
+                  name;
+                  namespace = None;
+                  input =
+                    (let rec convert = function
+                       | Json.Null -> Message.Null
+                       | Json.Bool value -> Message.Bool value
+                       | Json.Number text -> (
+                           match int_of_string_opt text with
+                           | Some value -> Message.Int value
+                           | None -> (
+                               match float_of_string_opt text with
+                               | Some value -> Message.Float value
+                               | None -> Message.String text))
+                       | Json.String value -> Message.String value
+                       | Json.Array values ->
+                           Message.Array (List.map convert values)
+                       | Json.Object fields ->
+                           Message.Object
+                             (List.map
+                                (fun (k, v) -> (k, convert v))
+                                fields)
+                     in
+                     convert input);
+                  providerExecuted =
+                    (if provider_executed then Some true else None);
+                  native = None;
+                }
+          | Ai_tool_stream.Input_start { id; name } ->
+              Turn.Tool_input_start
+                {
+                  id;
+                  name;
+                  namespace = None;
+                  providerExecuted = None;
+                  native = None;
+                }
+          | Ai_tool_stream.Input_delta { id; name; text; _ } ->
+              Turn.Tool_input_delta { id; name; namespace = None; text })
+        events
 
 let sorted_tools parser =
   Hashtbl.fold (fun index tool acc -> (index, tool) :: acc) parser.tools []

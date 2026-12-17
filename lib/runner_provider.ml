@@ -2045,8 +2045,78 @@ let user_parts ?paths (message : Message.t) =
            @ attachments)
   | _ -> None
 
+(* Async-tool history (async-tools.ts applyAsyncTools): where the
+   route does not lower async tools, a running call whose final
+   result landed later folds into the ordinary call — the earlier
+   running tool part is dropped, the final call+result remain.
+   A still-running call keeps its part (lowering emits the call
+   with no result, as before). *)
+let async_running_ids history =
+  List.concat_map
+    (function
+      | Message.Assistant { content; _ } ->
+          List.filter_map
+            (function
+              | Message.Tool { id; state = Message.Running _; _ } -> Some id
+              | _ -> None)
+            content
+      | _ -> [])
+    history
+
+let fold_async_history history =
+  let final_ids =
+    List.concat_map
+      (function
+        | Message.Assistant { content; _ } ->
+            List.filter_map
+              (function
+                | Message.Tool
+                    { id; state = (Message.Completed _ | Message.Error _); _ } ->
+                    Some id
+                | _ -> None)
+              content
+        | _ -> [])
+      history
+  in
+  let running = async_running_ids history in
+  let folded_ids = List.filter (fun id -> List.mem id final_ids) running in
+  if folded_ids = [] then history
+  else
+    List.map
+      (function
+        | Message.Assistant ({ content; _ } as message) ->
+            Message.Assistant
+              {
+                message with
+                content =
+                  List.filter
+                    (function
+                      | Message.Tool
+                          { id; state = Message.Running _; _ } ->
+                          not (List.mem id folded_ids)
+                      | _ -> true)
+                    content;
+              }
+        | message -> message)
+      history
+
+(* Responses body async marking for an async-enabled route. *)
+let mark_async_responses_body ~settings ~history body =
+  let async_names = Ai_async_tools.async_tool_names_of_settings settings in
+  let running_ids = async_running_ids history in
+  if async_names = [] && running_ids = [] then body
+  else
+    message_json_of_json
+      (Ai_async_tools.mark_responses_body ~async_names ~running_ids
+         (json_of_message_json body))
+
 let openai_messages ?paths ?(exclude_result_ids = [])
-    ?(keep_effort_markers = false) (request : Session_runner.request) =
+    ?(keep_effort_markers = false) ?(async_enabled = false)
+    (request : Session_runner.request) =
+  let request =
+    if async_enabled then request
+    else { request with history = fold_async_history request.history }
+  in
   let system =
     match List.filter (fun text -> text <> "") request.system with
     | [] -> []
@@ -2113,6 +2183,9 @@ let openai_messages ?paths ?(exclude_result_ids = [])
 
 let anthropic_messages ?paths ?(keep_effort_markers = false)
     (request : Session_runner.request) =
+  let request =
+    { request with history = fold_async_history request.history }
+  in
   List.concat_map
     (function
       | Message.User _ as message -> (
