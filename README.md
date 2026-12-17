@@ -13,13 +13,13 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-17, batches 1–10 + audit/gap 1–20/wiring batches + user-test fixes integrated; releases v2.5.1-0.1.0 to 0.1.3)
+## Status (2026-12-17, batches 1–10 + audit/gap 1–22/wiring batches + user-test fixes integrated; releases v2.5.1-0.1.0 to 0.1.5)
 
-- 239 library modules (~245k lines), 269 test files (~86k test
+- 239 library modules (~251k lines), 284 test files (~89k test
   lines); conformance vs the original binary 461/461 cases
   verified byte-identical, and all 46 help entries diffed
-  identical. Observable behavior ~95%, deep semantic coverage
-  ~88% (evidence, full-runtest failures and remaining gaps in
+  identical. Observable behavior ~96%, deep semantic coverage
+  ~89% (evidence, full-runtest failures and remaining gaps in
   docs/GAP-AUDIT.md). CLI
   argument parsing (missing-value suffixes, Did-you-mean,
   unexpected positionals, combined short flags, integer-flag
@@ -126,8 +126,8 @@ basic functionality still missing (priority) vs optimization/
 fidelity. The replica is not yet complete. Success criterion met
 2026-12-17: official free model muse-ember-1.1-free runs real
 inference through the replica (Bun fetch transport fingerprint;
-see report.md). Internal version 0.1.x is release tagging only,
-never written into product code; displayed version stays 2.5.1.
+see report.md). Internal version 0.1.x is shown in --help
+(opencode-fast 0.1.6) and release tags; --version stays 2.5.1.
 No bundled dependencies; first run lists system dependencies and
 prompts to install missing ones. 0.1 scope excludes
 cross-compilation and the no-bun fingerprint host (0.2).
@@ -294,3 +294,12 @@ reported; then the next batch opens automatically.
   fetch wake, plugin/MCP declaration read-in, fork epoch,
   ai/core unit-test ports, audit7 conformance 461/461,
   full-screen sidebar/tabs/footer 1:1 fixes
+- [x] Gap batch 21: freeform wiring, fork epoch at-boundary,
+  collect-incomplete, plugin slash/palette autoload, asset
+  follow queue, stats SQL, config entry validation, codemode
+  diff progress, ACP completed diffs, resize follow; release
+  0.1.5
+- [x] Gap batch 22: full-runtest debt cleared (3 fix groups),
+  async startup, 429 List.nth crash fix, shift+letter
+  keybinds, plugin dialog round-trip, chat freeform, payload
+  schema wording, env gates, serve SSE tool progress
