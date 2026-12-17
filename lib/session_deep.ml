@@ -516,9 +516,22 @@ let fork state store ~session_id ~before ~default_location =
             (session_id, boundary_type, boundary_id);
           (match !(state.db) with
            | Some db ->
+               (* copiedSeq is the durable seq of the last copied
+                  message (projector.ts), not a count: settled
+                  filtering and seq gaps make them differ. *)
+               let copied_seq =
+                 match List.rev copied with
+                 | last :: _ -> (
+                     match
+                       Sqlite_store.message_seq db session_id
+                         (Message.id last)
+                     with
+                     | Some seq -> seq
+                     | None -> List.length copied - 1)
+                 | [] -> -1
+               in
                Sqlite_store.instruction_fork_seed db ~parent_id:session_id
-                 ~child_id:(Session.id forked)
-                 ~copied_seq:(List.length copied - 1)
+                 ~child_id:(Session.id forked) ~copied_seq
            | None -> ());
           let location =
             Option.value (location_of state session_id)

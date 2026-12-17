@@ -2720,13 +2720,134 @@ let instruction_advance_epoch store session_id epoch_start =
   in
   match exec store script with Ok _ -> () | Error _ -> ()
 
+(* InstructionState.at (instruction-state.ts): the state the model
+   was given through message [seq] -- epoch baseline plus the
+   deltas of the instruction update notices (system messages with
+   metadata.notice = instructions) up to it. None when [seq] is
+   before the epoch start or a notice predates recorded deltas
+   (metadata.instructionDelta missing/invalid). Values are the
+   stored key -> hash maps, as JSON text. *)
+type instruction_at = {
+  at_epoch_start : int;
+  at_through_seq : int;
+  at_initial : string;
+  at_current : string;
+}
+
+let hash_map_of_json_text raw =
+  match Json.parse raw with
+  | Ok (Json.Object fields) ->
+      let rec go acc = function
+        | [] -> Some (List.rev acc)
+        | (key, Json.String hash) :: rest -> go ((key, hash) :: acc) rest
+        | _ -> None
+      in
+      go [] fields
+  | _ -> None
+
+let hash_map_to_json_text values =
+  Json.to_string
+    (Json.Object
+       (List.map (fun (key, hash) -> (key, Json.String hash)) values))
+
+(* Instructions.Delta decode: key -> hash, or "removed". *)
+let instruction_delta_of_json = function
+  | Json.Object fields ->
+      let rec go acc = function
+        | [] -> Some (List.rev acc)
+        | (key, Json.String "removed") :: rest -> go ((key, `Removed) :: acc) rest
+        | (key, Json.String hash) :: rest -> go ((key, `Hash hash) :: acc) rest
+        | _ -> None
+      in
+      go [] fields
+  | _ -> None
+
+let instruction_at store session_id seq =
+  match
+    query_one store
+      [ "epoch_start"; "through_seq"; "initial_values"; "current_values" ]
+      ("FROM instruction_state WHERE session_id = " ^ sql_text session_id)
+  with
+  | Ok (Some [ Some epoch; Some through; Some initial; Some current ]) -> (
+      let epoch = Option.value (int_of_string_opt epoch) ~default:0 in
+      let through = Option.value (int_of_string_opt through) ~default:0 in
+      if seq < epoch then None
+      else if seq >= through then
+        Some
+          {
+            at_epoch_start = epoch;
+            at_through_seq = through;
+            at_initial = initial;
+            at_current = current;
+          }
+      else
+        match
+          query store [ "seq"; "data" ]
+            ("FROM session_message WHERE session_id = "
+            ^ sql_text session_id
+            ^ " AND type = 'system' AND seq >= " ^ string_of_int epoch
+            ^ " AND seq <= " ^ string_of_int seq
+            ^ " AND json_extract(data, '$.metadata.notice') = 'instructions'"
+            ^ " ORDER BY seq ASC")
+        with
+        | Error _ -> None
+        | Ok rows -> (
+            let notices =
+              List.map
+                (function
+                  | [ Some notice_seq; Some data ] -> (
+                      match
+                        ( int_of_string_opt notice_seq,
+                          Json.parse data )
+                      with
+                      | Some notice_seq, Ok (Json.Object fields) -> (
+                          match List.assoc_opt "metadata" fields with
+                          | Some (Json.Object metadata) -> (
+                              match
+                                List.assoc_opt "instructionDelta" metadata
+                              with
+                              | Some delta ->
+                                  Option.map
+                                    (fun delta -> (notice_seq, delta))
+                                    (instruction_delta_of_json delta)
+                              | None -> None)
+                          | _ -> None)
+                      | _ -> None)
+                  | _ -> None)
+                rows
+            in
+            if List.exists (fun notice -> notice = None) notices then None
+            else
+              let notices = List.filter_map (fun notice -> notice) notices in
+              match hash_map_of_json_text initial with
+              | None -> None
+              | Some initial_values ->
+                  let current_values =
+                    List.fold_left
+                      (fun values (_, delta) ->
+                        Instructions.apply_hash_delta values delta)
+                      initial_values notices
+                  in
+                  Some
+                    {
+                      at_epoch_start = epoch;
+                      at_through_seq =
+                        (match List.rev notices with
+                         | (last_seq, _) :: _ -> last_seq
+                         | [] -> epoch);
+                      at_initial = initial;
+                      at_current = hash_map_to_json_text current_values;
+                    }))
+  | _ -> None
+
 (* Fork seeding (projector.ts projectFork): the fork inherits the
-   parent's instruction entries and instruction state. When the
-   parent epoch starts at or before the copied history, the fork
-   keeps that epoch (initial/current as recorded) so its prompt
-   matches the parent's; otherwise the newest values become a
-   fresh baseline after the copied seq, superseding copied
-   notices. No parent state: nothing seeded. *)
+   parent's instruction entries and instruction state. The parent
+   state through the copied history (InstructionState.at) keeps
+   the fork's prompt identical to the parent's; before the
+   parent's last compaction (or with unrecorded notice deltas)
+   that state is gone, so the newest values become a fresh
+   baseline after the copied seq, superseding copied notices.
+   No parent state: nothing seeded. *)
 let instruction_fork_seed store ~parent_id ~child_id ~copied_seq =
   let now = now_ms () in
   let entries =
@@ -2736,24 +2857,39 @@ let instruction_fork_seed store ~parent_id ~child_id ~copied_seq =
   in
   ignore (exec store entries);
   match
-    query_one store
-      [ "epoch_start"; "through_seq"; "initial_values"; "current_values" ]
+    query_one store [ "current_values" ]
       ("FROM instruction_state WHERE session_id = " ^ sql_text parent_id)
   with
-  | Ok (Some [ Some epoch; Some through; Some initial; Some current ]) ->
-      let epoch = Option.value (int_of_string_opt epoch) ~default:0 in
-      let through = Option.value (int_of_string_opt through) ~default:0 in
-      let epoch_start, through_seq, initial_values =
-        if epoch <= copied_seq then (epoch, through, initial)
-        else (copied_seq + 1, copied_seq + 1, current)
+  | Ok (Some [ Some current ]) ->
+      let epoch_start, through_seq, initial_values, current_values =
+        match
+          if copied_seq < 0 then None
+          else instruction_at store parent_id copied_seq
+        with
+        | Some at ->
+            ( at.at_epoch_start,
+              at.at_through_seq,
+              at.at_initial,
+              at.at_current )
+        | None -> (copied_seq + 1, copied_seq + 1, current, current)
       in
       ignore
         (exec store
            (Printf.sprintf
               "INSERT OR IGNORE INTO instruction_state (session_id, epoch_start, through_seq, initial_values, current_values) VALUES (%s, %d, %d, %s, %s);"
               (sql_text child_id) epoch_start through_seq
-              (sql_text initial_values) (sql_text current)))
+              (sql_text initial_values) (sql_text current_values)))
   | _ -> ()
+
+(* Durable seq of one stored message (fork boundary copiedSeq). *)
+let message_seq store session_id message_id =
+  match
+    query_one store [ "seq" ]
+      ("FROM session_message WHERE session_id = " ^ sql_text session_id
+      ^ " AND id = " ^ sql_text message_id)
+  with
+  | Ok (Some [ Some raw ]) -> int_of_string_opt raw
+  | _ -> None
 
 let instruction_epoch_start store session_id =
   match

@@ -82,6 +82,11 @@ type request = {
   hosted_tools : Message.json list;
   (* Provider-executed hosted items replayed verbatim in input. *)
   hosted_items : Message.json list;
+  (* Adapter nativeTool key (open-responses ProviderAdapter):
+     Some "openai"/"alibaba"/"meta" reads native.<key> as the
+     hosted declaration; None is the generic Open Responses
+     adapter, which rejects provider-native tools. *)
+  native_tool_key : string option;
   options : options;
 }
 
@@ -105,6 +110,11 @@ let default_request ~provider ~model messages =
     context_management = [];
     hosted_tools = [];
     hosted_items = [];
+    native_tool_key =
+      (match provider with
+       | "alibaba" -> Some "alibaba"
+       | "meta" -> Some "meta"
+       | _ -> Some "openai");
     options = default_options;
   }
 
@@ -402,29 +412,62 @@ let lower_message ~provider = function
 
 (* lowerTool: function tools carry strict:false; the common tool
    definition does not express Responses strict-schema policy. *)
-let lower_tool ?(provider = "openai") (tool : tool) =
+let lower_tool ?(provider = "openai") ?native_tool_key (tool : tool) =
+  let key =
+    match native_tool_key with
+    | Some key -> key
+    | None -> (
+        match provider with
+        | "alibaba" -> Some "alibaba"
+        | "meta" -> Some "meta"
+        | _ -> Some "openai")
+  in
+  let protocol_name =
+    match key with
+    | Some "alibaba" -> "Alibaba Responses"
+    | Some "meta" -> "Meta Responses"
+    | Some _ -> "OpenAI Responses"
+    | None -> "Open Responses"
+  in
   match tool.native with
   | Some (Message.Object fields) -> (
-      (* Hosted declaration: native.openai is the wire tool
-         (image_generation / video_read validated in body);
-         any other native shape is not a hosted declaration this
-         protocol supports (open-responses lowerTool). *)
-      match
-        (match List.assoc_opt provider fields with
-        | Some _ as value -> value
-        | None -> List.assoc_opt "openai" fields)
-      with
-      | Some (Message.Object _ as native) -> native
-      | _ ->
+      (* Hosted declaration: native.<adapter key> is the wire tool
+         (alibaba-responses/meta-responses nativeTool, openai
+         native.openai); no key or a generic Open Responses
+         adapter rejects it (open-responses lowerTool). *)
+      match key with
+      | None ->
           failwith
-            (Printf.sprintf
-               "OpenAI Responses does not support provider-native tool %s"
-               tool.name))
+            (Printf.sprintf "%s does not support provider-native tool %s"
+               protocol_name tool.name)
+      | Some key -> (
+          match List.assoc_opt key fields with
+          | Some (Message.Object _ as native) -> (
+              match key with
+              | "alibaba" -> (
+                  match string_field "type" native with
+                  | Some ("web_search" | "web_extractor" | "code_interpreter") ->
+                      native
+                  | _ ->
+                      failwith
+                        "Alibaba Responses native tool type must be \
+                         web_search, web_extractor, or code_interpreter")
+              | "meta" -> (
+                  match string_field "type" native with
+                  | Some ("web_search" | "image_generation") -> native
+                  | _ ->
+                      failwith
+                        "Meta Responses native tool type must be web_search \
+                         or image_generation")
+              | _ -> native)
+          | _ ->
+              failwith
+                (Printf.sprintf "%s does not support provider-native tool %s"
+                   protocol_name tool.name)))
   | Some _ ->
       failwith
-        (Printf.sprintf
-           "OpenAI Responses does not support provider-native tool %s"
-           tool.name)
+        (Printf.sprintf "%s does not support provider-native tool %s"
+           protocol_name tool.name)
   | None ->
       obj
         ([
@@ -657,7 +700,10 @@ let body request =
       @ [
           ( "tools",
             Message.Array
-              (List.map (lower_tool ~provider:request.provider) request.tools
+              (List.map
+                (lower_tool ~provider:request.provider
+                   ~native_tool_key:request.native_tool_key)
+                request.tools
               @ request.hosted_tools
               @
               if request.persistent_deadline <> None then

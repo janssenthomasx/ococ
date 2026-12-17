@@ -1253,6 +1253,17 @@ let body_of config (request : Session_runner.request) resolved =
             persistent_deadline = native.persistent_deadline;
             hosted_tools;
             hosted_items;
+            (* Generic Open Responses adapters (Vertex/Bedrock
+               Mantle) have no nativeTool: provider-native tool
+               definitions reject instead of lowering. *)
+            native_tool_key =
+              (match resolved.route with
+               | Vertex_responses | Bedrock_mantle_responses -> None
+               | _ -> (
+                   match resolved.model.provider_id with
+                   | "alibaba" -> Some "alibaba"
+                   | "meta" -> Some "meta"
+                   | _ -> Some "openai"));
             options;
           }
     | Gemini | Vertex_gemini ->

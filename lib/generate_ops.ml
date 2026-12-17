@@ -570,6 +570,47 @@ let generate_image_inner env payload =
            let* _info, text =
              post env resolved route ~path ~body:(Json.to_string body) secret
            in
+           (* Streaming image route (native stream): fold the SSE
+              events through collectImageResponse; a stream without
+              a completed image is incomplete-stream, not empty. *)
+           if Ai_media_outcomes.is_sse_body text then
+             match
+               Ai_media_outcomes.collect_image_events ~route_name:route.PM.name
+                 (Ai_media_outcomes.sse_events text)
+             with
+             | Error error ->
+                 Error
+                   (SM.Provider_request
+                      {
+                        provider = ref.provider;
+                        reason = "provider";
+                        message = error.problem;
+                        status = None;
+                        retry_after_ms = None;
+                      })
+             | Ok collected ->
+                 Ok
+                   (Json.Object
+                      ([
+                         ( "images",
+                           Json.Array
+                             (List.map
+                                (fun (b64, format) ->
+                                  Json.Object
+                                    [
+                                      ("type", Json.String "image");
+                                      ("data", Json.String b64);
+                                      ( "mime",
+                                        Json.String ("image/" ^ format) );
+                                    ])
+                                collected.images) );
+                       ]
+                      @ usage_fields
+                          (Json.Object
+                             (match collected.usage with
+                              | Some usage -> [ ("usage", usage) ]
+                              | None -> []))))
+           else
            let* json = parse_json_body ref.provider text in
            (match PM.decode_images route json with
             | Error error -> Error (media_error ref.provider error)
@@ -1117,6 +1158,44 @@ let generate_transcription env payload =
         PM.path_of route ~model:resolved.model.model_id ~voice:"" ~edit:false
       in
       let finish text =
+        (* Streaming transcription route: fold SSE through
+           collectTranscriptionResponse; no done event is the
+           incomplete-stream failure. *)
+        if Ai_media_outcomes.is_sse_body text then
+          match
+            Ai_media_outcomes.collect_transcription_events
+              ~route_name:route.PM.name (Ai_media_outcomes.sse_events text)
+          with
+          | Error error ->
+              Error
+                (SM.Provider_request
+                   {
+                     provider = ref.provider;
+                     reason = "provider";
+                     message = error.problem;
+                     status = None;
+                     retry_after_ms = None;
+                   })
+          | Ok collected ->
+              Ok
+                (Json.Object
+                   ([ ("text", Json.String collected.text) ]
+                   @ (match collected.language with
+                      | Some language -> [ ("language", Json.String language) ]
+                      | None -> [])
+                   @ (match collected.duration with
+                      | Some duration ->
+                          [
+                            ( "duration",
+                              Json.Number (Printf.sprintf "%g" duration) );
+                          ]
+                      | None -> [])
+                   @ usage_fields
+                       (Json.Object
+                          (match collected.usage with
+                           | Some usage -> [ ("usage", usage) ]
+                           | None -> []))))
+        else
         let* json = parse_json_body ref.provider text in
         match
           if route.PM.id = "google-transcription" then

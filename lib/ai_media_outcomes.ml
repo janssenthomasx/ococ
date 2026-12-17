@@ -115,3 +115,137 @@ let sse_payloads_of_chunks chunks =
   let buffer = Buffer.create 256 in
   List.iter (Buffer.add_string buffer) chunks;
   Stream.parse_all ~include_done:true (Buffer.contents buffer)
+
+(* collectImageResponse / collectTranscriptionResponse over the
+   provider stream events (openai-images.ts / openai-transcription.ts
+   onEvent + finish): partial/delta events fold away, the completed
+   / done event is the finish; a stream ending without one is the
+   retryable incomplete-stream failure, never an empty success.
+   Unknown event types are ignored; an error event fails with the
+   route's stream-failed wording. *)
+
+let sse_events body =
+  Stream.parse_all body
+  |> List.filter_map (fun payload ->
+         match Json.parse payload with Ok json -> Some json | Error _ -> None)
+
+let is_sse_body body =
+  let starts prefix =
+    String.length body >= String.length prefix
+    && String.sub body 0 (String.length prefix) = prefix
+  in
+  starts "data:" || starts "event:" || starts ":"
+  ||
+  let rec contains i =
+    i + 6 <= String.length body
+    && (String.sub body i 6 = "\ndata:" || contains (i + 1))
+  in
+  contains 0
+
+type image_collect = {
+  images : (string * string) list; (* (b64, output_format) *)
+  usage : Json.t option;
+}
+
+let collect_image_events ~route_name events =
+  let rec go images usage = function
+    | [] ->
+        if images = [] then
+          Error
+            {
+              reason = "Provider";
+              problem = "The image stream completed without a finish event";
+              retryable = true;
+            }
+        else Ok { images = List.rev images; usage }
+    | event :: rest -> (
+        match string_field "type" event with
+        | Some ("image_generation.completed" | "image_edit.completed") -> (
+            match string_field "b64_json" event with
+            | Some b64 ->
+                let format =
+                  Option.value (string_field "output_format" event)
+                    ~default:"png"
+                in
+                go ((b64, format) :: images)
+                  (match field "usage" event with
+                   | Some _ as usage -> usage
+                   | None -> usage)
+                  rest
+            | None -> go images usage rest)
+        | Some "error" ->
+            let message =
+              match field "error" event with
+              | Some error -> string_field "message" error
+              | None -> None
+            in
+            Error
+              {
+                reason = "Provider";
+                problem =
+                  Printf.sprintf "%s stream failed: %s" route_name
+                    (Option.value message ~default:"unknown error");
+                retryable = false;
+              }
+        | _ -> go images usage rest)
+  in
+  go [] None events
+
+type transcription_collect = {
+  text : string;
+  language : string option;
+  duration : float option;
+  usage : Json.t option;
+}
+
+let collect_transcription_events ~route_name events =
+  let rec go transcript = function
+    | [] -> (
+        match transcript with
+        | Some transcript -> Ok transcript
+        | None ->
+            Error
+              {
+                reason = "Provider";
+                problem =
+                  "The transcription stream completed without a finish event";
+                retryable = true;
+              })
+    | event :: rest -> (
+        match string_field "type" event with
+        | Some "transcript.text.done" ->
+            go
+              (Some
+                 {
+                   text =
+                     Option.value (string_field "text" event) ~default:"";
+                   language =
+                     Option.map String.lowercase_ascii
+                       (string_field "language" event);
+                   duration =
+                     (match field "durationSeconds" event with
+                      | Some (Json.Number raw) -> float_of_string_opt raw
+                      | _ -> (
+                          match field "duration" event with
+                          | Some (Json.Number raw) -> float_of_string_opt raw
+                          | _ -> None));
+                   usage = field "usage" event;
+                 })
+              rest
+        | Some "error" ->
+            let message =
+              match field "error" event with
+              | Some error -> string_field "message" error
+              | None -> None
+            in
+            Error
+              {
+                reason = "Provider";
+                problem =
+                  Printf.sprintf "%s stream failed: %s" route_name
+                    (Option.value message ~default:"unknown error");
+                retryable = false;
+              }
+        | _ -> go transcript rest)
+  in
+  go None events
