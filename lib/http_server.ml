@@ -380,6 +380,56 @@ let allowed_methods path =
          | None -> None)
   |> List.sort_uniq String.compare
 
+
+(* GET /openapi.json: the HttpApi OpenAPI document (info verbatim
+   from the original; paths from Protocol.routes with operationId
+   and group tag, path params as {name}). *)
+let openapi_response () =
+  let convert_path path =
+    String.split_on_char '/' path
+    |> List.map (fun segment ->
+           if String.length segment > 1 && segment.[0] = ':' then
+             "{" ^ String.sub segment 1 (String.length segment - 1) ^ "}"
+           else segment)
+    |> String.concat "/"
+  in
+  let paths =
+    List.fold_left
+      (fun acc (route : Protocol.route) ->
+        let path = convert_path route.path in
+        let operation =
+          Json.Object
+            [
+              ("tags", Json.Array [ Json.String route.group ]);
+              ("operationId", Json.String route.operation);
+              ("parameters", Json.Array []);
+            ]
+        in
+        let method_ = String.lowercase_ascii route.method_ in
+        match List.assoc_opt path acc with
+        | Some (Json.Object fields) ->
+            (path, Json.Object (fields @ [ (method_, operation) ]))
+            :: List.remove_assoc path acc
+        | _ -> (path, Json.Object [ (method_, operation) ]) :: acc)
+      [] Protocol.routes
+    |> List.rev
+  in
+  json_response
+    (Json.Object
+       [
+         ("openapi", Json.String "3.1.0");
+         ( "info",
+           Json.Object
+             [
+               ("title", Json.String "opencode HttpApi");
+               ("version", Json.String "0.0.1");
+               ( "description",
+                 Json.String
+                   "Experimental HttpApi surface for selected instance routes." );
+             ] );
+         ("paths", Json.Object paths);
+       ])
+
 let handle ?password ~(handler : handler) request =
   if not (authorized ?password request) then unauthorized request
   else
@@ -399,6 +449,8 @@ let handle ?password ~(handler : handler) request =
             else
               defect_response request
                 (Failure ("No handler for " ^ route.Protocol.operation)))
+    | None when request.method_ = "GET" && request.path = "/openapi.json" ->
+        openapi_response ()
     | None -> (
         match allowed_methods request.path with
         | []

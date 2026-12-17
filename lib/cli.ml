@@ -10069,7 +10069,8 @@ let serve_command args =
                             prerr_endline Cli_wire.pty_handoff_warning;
                             None)
                  in
-                 Server_gap.configure
+                 Server_gap.configure ~directory
+                   ~project_id:(project_id_of directory)
                    ~machine_relays:
                      (Cli_wire.machine_relays_of_entries
                         ctx.config_entries)

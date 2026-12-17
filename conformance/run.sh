@@ -21,6 +21,14 @@
 # stats content, auth logout, models --search) are excluded by
 # design.
 #
+# Serve-route audit (gap16, 38 routes vs original binary):
+# status/content-type matched except GET /openapi.json (web shell
+# -> HttpApi document) and GET /api/project ({data:[]} -> bare
+# Project[] seeded with current project); both fixed and covered
+# by test_audit4 (serve cases do not fit run_case). Session DB
+# schema matches original binary except session_asset/blob_ref_v2
+# tables, which match newer source migrations. Keybind
+# Definitions (242) transcribed in lib/tui_keybind.ml.
 # Usage: sh conformance/run.sh [ours-binary] [original-binary]
 # Defaults: ./_build/default/bin/main.exe and ~/.opencode/bin/opencode
 # Exit status: 0 if every case matches (stdout, stderr, exit code), else 1.

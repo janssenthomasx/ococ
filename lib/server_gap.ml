@@ -8365,7 +8365,29 @@ let handler state (request : Http_server.request)
            (match state.migration_status with
             | Some status -> status ()
             | None -> Json.Object [ ("status", Json.String "completed") ]))
-  | "project.list" -> crud state request route params ~wrap:plain
+  | "project.list" ->
+      let projects = collection state "project" in
+      if !projects = [] && state.project_id <> "" then begin
+        let now =
+          Json.Number
+            (Printf.sprintf "%.0f" (Unix.gettimeofday () *. 1000.))
+        in
+        projects :=
+          [
+            Json.Object
+              [
+                ("id", Json.String state.project_id);
+                ("canonical", Json.String state.directory);
+                ( "time",
+                  Json.Object
+                    [
+                      ("created", now); ("updated", now); ("active", now);
+                    ] );
+                ("sandboxes", Json.Array []);
+              ];
+          ]
+      end;
+      Some (bare (Json.Array !projects))
   | "credential.list" -> crud state request route params ~wrap:plain
   | _ -> (
       (* Remaining CRUD-shaped operations over collections. *)
