@@ -637,7 +637,7 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
     ?(debug_entries = []) ~directory ~catalog ~agents ~store () =
   (* context/theme.tsx: active theme is config.theme.name or
      "opencode"; mode is config.theme.mode when dark/light. The
-     settings store carries the same tui.json values, so a theme
+     settings store carries the same cli.json values, so a theme
      picked in /themes (or set for the original) is the theme
      rendered here -- default opencode, whose dialog selection is
      background.action.primary.focused (classic primary orange

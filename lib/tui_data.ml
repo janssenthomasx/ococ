@@ -237,8 +237,14 @@ let update_pending () =
 
 (* ---------- DialogExperiments / TUI config ---------- *)
 
+(* cli settings live in cli.json (v2); tui.json is only a
+   one-time migration source when cli.json does not exist yet
+   (load_config falls back to it). Reading tui.json directly
+   ignored every setting the original had written to cli.json
+   -- session.scrollbar included, so an enabled transcript
+   scrollbar never rendered. *)
 let tui_config_path (paths : Global_paths.t) =
-  Filename.concat paths.config "tui.json"
+  Filename.concat paths.config "cli.json"
 
 let experiments_config_of config =
   match Tui_effects.get_path config [ "experimental" ] with

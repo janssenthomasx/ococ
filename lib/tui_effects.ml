@@ -124,7 +124,15 @@ let cli_config_content () =
 
 let load_config path =
   let file =
-    match read_file path with
+    match
+      match read_file path with
+      | Some _ as found -> found
+      | None when Filename.basename path = "cli.json" ->
+          (* legacy tui.json migration source, read only while
+             cli.json does not exist *)
+          read_file (Filename.concat (Filename.dirname path) "tui.json")
+      | None -> None
+    with
     | None -> Json.Object []
     | Some text -> (
         match Json.parse text with

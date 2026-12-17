@@ -221,6 +221,8 @@ type state = {
   workspace_changes_title : string option;
   workspace_changes_message : string option;
   mouse_press : (int * int) option;
+  scrollbar_drag : int option;
+  (* transcript scrollbar thumb drag: grab offset within thumb *)
   tab_hovered : string option;
   tab_marquee_offset : int;
   tab_marquee_at : float; (* last marquee step, 80ms cadence *)
@@ -775,6 +777,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       workspace_changes_title = None;
       workspace_changes_message = None;
       mouse_press = None;
+      scrollbar_drag = None;
       tab_hovered = None;
       tab_marquee_offset = 0;
       tab_marquee_at = 0.;
@@ -6351,7 +6354,73 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       in
       let w = width state and h = height state in
       let theme = (tui state).Tui.theme in
-      if
+      (* transcript scrollbar (opentui ScrollBar: draggable thumb,
+         track press jumps): track column at the content column's
+         right edge, same geometry as the image overlay *)
+      let scrollbar =
+        if
+          (not state.screens.session_scrollbar)
+          || state.dialog <> None || state.panel <> None
+          || state.connect_view <> None || is_home state
+        then None
+        else
+          let layout = layout_of ~width:w state in
+          let total, view, max_offset, offset =
+            transcript_metrics state
+          in
+          if total <= view then None
+          else
+            let strip = if layout.tabs_horizontal then 1 else 0 in
+            let start, thumb =
+              Tui_pixel.scrollbar_geometry ~height:view ~total ~view
+                ~offset
+            in
+            Some
+              ( layout.tabs_width + layout.content_width - 1,
+                strip,
+                view,
+                max_offset,
+                start,
+                thumb )
+      in
+      let scrollbar_to state grab y =
+        match scrollbar with
+        | None -> state
+        | Some (_, strip, view, max_offset, _, thumb) ->
+            let start =
+              max 0 (min (view - thumb) (y - strip - grab))
+            in
+            let offset =
+              if view - thumb <= 0 then max_offset
+              else start * max_offset / (view - thumb)
+            in
+            set_transcript_offset state offset
+      in
+      if state.scrollbar_drag <> None then
+        match kind with
+        | `Drag ->
+            let grab = Option.get state.scrollbar_drag in
+            (scrollbar_to state grab y, Continue)
+        | `Release ->
+            ({ state with scrollbar_drag = None }, Continue)
+        | _ -> (state, Continue)
+      else if
+        kind = `Press `Left
+        &&
+        match scrollbar with
+        | Some (track_x, strip, view, _, _, _) ->
+            x = track_x && y >= strip && y < strip + view
+        | None -> false
+      then
+        let _, strip, _, _, start, thumb = Option.get scrollbar in
+        let grab =
+          if y >= strip + start && y < strip + start + thumb then
+            y - strip - start
+          else thumb / 2
+        in
+        ( scrollbar_to { state with scrollbar_drag = Some grab } grab y,
+          Continue )
+      else if
         Tui_live.awaiting_permission state.live && not (is_home state)
         && state.dialog = None && state.panel = None
       then
