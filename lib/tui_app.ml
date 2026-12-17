@@ -219,11 +219,14 @@ type state = {
   mouse_press : (int * int) option;
   tab_hovered : string option;
   tab_marquee_offset : int;
+  tab_marquee_at : float; (* last marquee step, 80ms cadence *)
   (* session-tabs.tsx drag: dragging session, preview target
      index (ordered preview renders), didDrag suppresses click *)
   tab_dragging : string option;
   tab_preview : (string * int) option;
   tab_did_drag : bool;
+  (* per-tab prompt draft, restored on tab switch *)
+  tab_drafts : (string * Tui_input.state) list;
   plugin_panel_focused : bool;
 }
 
@@ -340,7 +343,20 @@ let console_log line =
         | kept -> kept
       in
       drop excess lines
+let debug_fps_is_enabled () = !debug_fps_enabled
 let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
+
+(* Something on screen animates on the idle tick (hovered tab
+   marquee at MARQUEE_INTERVAL 80ms, plugin panel/slot reactive
+   re-render, running turn): the wiring loop must wake at
+   animation cadence, not the 500ms idle poll -- at 500ms the
+   marquee stepped twice a second and the FPS overlay read
+   2.0fps on the home screen. *)
+let animation_active state =
+  state.tab_hovered <> None
+  || state.screens.plugin_panel <> None
+  || state.screens.plugin_slot_texts <> []
+  || Tui_live.is_running state.live
 
 let width state = state.live.app.width
 let height state = state.live.app.height
@@ -749,9 +765,11 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       mouse_press = None;
       tab_hovered = None;
       tab_marquee_offset = 0;
+      tab_marquee_at = 0.;
       tab_dragging = None;
       tab_preview = None;
       tab_did_drag = false;
+      tab_drafts = [];
       plugin_panel_focused = false;
     }
   in
@@ -902,6 +920,19 @@ let switch_session state (session : Session.t) =
     else session.location.directory
   in
   let tui = { app.tui with Tui.session; input = ""; directory } in
+  (* stash the outgoing tab's prompt draft, restore the target's:
+     clicking between tabs must not eat typed-but-unsent text *)
+  let outgoing = Session.id app.tui.Tui.session in
+  let tab_drafts =
+    (outgoing, state.input)
+    :: List.filter (fun (id, _) -> id <> outgoing) state.tab_drafts
+  in
+  let input =
+    match List.assoc_opt (Session.id session) tab_drafts with
+    | Some draft when Session.id session <> outgoing ->
+        { draft with Tui_input.width = state.input.width }
+    | _ -> Tui_input.create ~width:state.input.width ()
+  in
   let state =
     {
       state with
@@ -910,7 +941,8 @@ let switch_session state (session : Session.t) =
           (Tui_live.of_app { app with tui; dialog = None }) with
           last_error = state.live.last_error;
         };
-      input = Tui_input.create ~width:state.input.width ();
+      input;
+      tab_drafts;
       dialog = None;
       panel = None;
       transcript_offset = None;
@@ -2810,12 +2842,19 @@ let tick ?now state =
     | _ -> state
   in
   let state =
+    (* marquee steps on its 80ms interval regardless of how
+       often the loop ticks (debug-fps cadence, drive ticker) *)
+    let tab_marquee_offset, tab_marquee_at =
+      if state.tab_hovered = None then (0, now)
+      else if now -. state.tab_marquee_at >= 0.08 then
+        (state.tab_marquee_offset + 1, now)
+      else (state.tab_marquee_offset, state.tab_marquee_at)
+    in
     {
       state with
       live = Tui_live.tick ~now state.live;
-      tab_marquee_offset =
-        (if state.tab_hovered = None then 0
-         else state.tab_marquee_offset + 1);
+      tab_marquee_offset;
+      tab_marquee_at;
     }
   in
   (* DiffBaseDialog debounce/resource phases *)
@@ -5795,17 +5834,22 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         && (y = 0 || state.tab_dragging <> None)
       then
         let tabs = state.tabs.Tui_sidebar.tabs in
-        let count = max 1 (List.length tabs) in
-        let cell_width = max 8 (min 32 (max 8 (w - 3) / count)) in
-        let index = if y = 0 then x / cell_width else -1 in
-        let hovered_tab = if index < 0 then None else List.nth_opt tabs index in
+        (* hit geometry shared with render_tabs_horizontal:
+           visible window, overflow markers, cell width *)
+        let hit =
+          if y = 0 then
+            Tui_sidebar.tab_at_horizontal ~width:w state.tabs x
+          else None
+        in
+        let hovered_tab =
+          Option.map (fun (_, tab, _) -> tab) hit
+        in
         match kind with
         | `Press `Left when y = 0 -> (
             (* session-tabs.tsx onMouseDown: begin potential drag
                (close x excluded, it closes on click) *)
-            match hovered_tab with
-            | Some tab
-              when x <> (index * cell_width) + cell_width - 2 ->
+            match hit with
+            | Some (_, tab, close_x) when x <> close_x ->
                 ( {
                     state with
                     tab_dragging = Some tab.Tui_sidebar.session_id;
@@ -5819,7 +5863,13 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             | Some source ->
                 (* drag(): target index clamped, preview reorder *)
                 let target =
-                  max 0 (min (List.length tabs - 1) (x / cell_width))
+                  match
+                    Tui_sidebar.tab_at_horizontal ~width:w
+                      state.tabs x
+                  with
+                  | Some (index, _, _) -> index
+                  | None ->
+                      if x <= 0 then 0 else List.length tabs - 1
                 in
                 let ordered =
                   match state.tab_preview with
@@ -5884,10 +5934,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
               },
               Activate_session source )
         | `Release when plain_click && y = 0 -> (
-            match hovered_tab with
+            match hit with
             | None -> (state, Continue)
-            | Some tab ->
-                let close_x = (index * cell_width) + cell_width - 2 in
+            | Some (_, tab, close_x) ->
                 if x = close_x then
                   let tabs_state, _ =
                     Tui_sidebar.close_tab_by_id state.tabs
@@ -8185,7 +8234,8 @@ let connect_view_image state view =
   let new_designs = new_designs state in
   (* backdrop rgba(0,0,0,150): pre-dim the base lines *)
   let base =
-    Tui_notty.dim_image_of_lines
+    Tui_notty.dim_image_of_lines ~default_bg:theme.background_base
+      ~width ~height
       (render_lines ~width ~height
          {
            state with
@@ -8276,11 +8326,14 @@ let image_of_state state =
   let width = width state and height = height state in
   let theme = (tui state).Tui.theme in
   let base_lines st =
-    Tui_notty.image_of_lines (render_lines ~width ~height st)
+    Tui_notty.image_of_lines
+      ~default_bg:(Tui_notty.notty_color theme.background_base)
+      ~width ~height (render_lines ~width ~height st)
   in
   (* dialog/panel backdrop rgba(0,0,0,150): pre-dimmed base *)
   let dim_base_lines st =
-    Tui_notty.dim_image_of_lines (render_lines ~width ~height st)
+    Tui_notty.dim_image_of_lines ~default_bg:theme.background_base
+      ~width ~height (render_lines ~width ~height st)
   in
   let base () =
     dim_base_lines

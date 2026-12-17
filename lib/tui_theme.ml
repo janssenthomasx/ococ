@@ -489,20 +489,44 @@ let bg_code c =
       (clamp_channel c.g) (clamp_channel c.b)
 
 (* Truecolor SGR styling; disabled or empty text passes through plain,
-   so pure rendering stays testable with color off. *)
+   so pure rendering stays testable with color off. One combined SGR
+   sequence per styled segment: render lines nest segments (an outer
+   bg wrap around inner fg segments), and the notty adapter's
+   reset-stack can only restore the outer attribute after an inner
+   reset when each segment opens with exactly one sequence. Separate
+   bold/fg/bg sequences made adjacent segments indistinguishable
+   from one segment, so the second reset cleared to the terminal
+   default background -- the dark ghost bands trailing the logo and
+   prompt rows on terminals whose default bg differs from the
+   theme background.base. *)
 let style ?(enabled = true) ?fg ?bg ?(bold = false) ?(dim = false)
     ?(italic = false) ?(underline = false) text =
   if (not enabled) || text = "" then text
   else
-    let codes =
-      (if bold then "\027[1m" else "")
-      ^ (if dim then "\027[2m" else "")
-      ^ (if italic then "\027[3m" else "")
-      ^ (if underline then "\027[4m" else "")
-      ^ (match fg with Some c -> fg_code c | None -> "")
-      ^ (match bg with Some c -> bg_code c | None -> "")
+    let params =
+      (if bold then [ "1" ] else [])
+      @ (if dim then [ "2" ] else [])
+      @ (if italic then [ "3" ] else [])
+      @ (if underline then [ "4" ] else [])
+      @ (match fg with
+         | Some c when not (is_transparent c) ->
+             [
+               Printf.sprintf "38;2;%d;%d;%d" (clamp_channel c.r)
+                 (clamp_channel c.g) (clamp_channel c.b);
+             ]
+         | _ -> [])
+      @
+      match bg with
+      | Some c when not (is_transparent c) ->
+          [
+            Printf.sprintf "48;2;%d;%d;%d" (clamp_channel c.r)
+              (clamp_channel c.g) (clamp_channel c.b);
+          ]
+      | _ -> []
     in
-    if codes = "" then text else codes ^ text ^ reset
+    match params with
+    | [] -> text
+    | _ -> "\027[" ^ String.concat ";" params ^ "m" ^ text ^ reset
 
 (* --- terminal pane palette (component/terminal-pane.tsx
    terminalPalette): the 16 ANSI colors the embedded terminal

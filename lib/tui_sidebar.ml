@@ -1194,13 +1194,24 @@ let marquee_text title width offset =
     in
     truncate width (drop (loop ^ loop) cursor)
 
-let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
+(* session-tabs-model.ts adaptiveSessionTabLayout: min width 8,
+   active 22, max 32; overflow markers "\u{2039}N " / " N\u{203a}"
+   reserve digits+2; then the " + " add button. One geometry for
+   rendering and mouse hit-testing: the hit test used to divide
+   by the total tab count with no overflow-marker offset, so
+   clicks landed on the wrong tab (or none) once tabs overflowed
+   the strip. *)
+type horizontal_layout = {
+  hl_start : int; (* first visible tab index *)
+  hl_count : int; (* visible tab count *)
+  hl_cell_width : int;
+  hl_before_width : int; (* left overflow marker columns *)
+  hl_after : int; (* tabs hidden right *)
+  hl_markers : int; (* both markers' columns *)
+}
+
+let horizontal_layout ~width state =
   let width = max 1 width in
-  let theme = state.theme in
-  let enabled = Option.value color ~default:state.color_enabled in
-  (* session-tabs-model.ts adaptiveSessionTabLayout: min width 8,
-     active 22, max 32; overflow markers "\u{2039}N " / " N\u{203a}"
-     reserve digits+2; then the " + " add button *)
   let tabs = state.tabs in
   let total_tabs = List.length tabs in
   let available = max 8 (width - 3) in
@@ -1211,14 +1222,14 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
   in
   let overflow_width n = String.length (string_of_int n) + 2 in
   let fit avail =
-    min total_tabs
-      (max 1 (1 + ((max 0 avail - 22) / 8)))
+    min total_tabs (max 1 (1 + ((max 0 avail - 22) / 8)))
   in
   let rec solve count attempts =
     let start =
-      max 0 (min (total_tabs - count)
-               (if active_index >= count then active_index - count + 1
-                else 0))
+      max 0
+        (min (total_tabs - count)
+           (if active_index >= count then active_index - count + 1
+            else 0))
     in
     let markers =
       (if start > 0 then overflow_width start else 0)
@@ -1233,19 +1244,61 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
   let count, start =
     if total_tabs = 0 then (0, 0) else solve (fit available) 3
   in
-  let visible =
-    tabs |> List.filteri (fun i _ -> i >= start && i < start + count)
-  in
   let before = start in
   let after = total_tabs - start - count in
+  let before_width = if before > 0 then overflow_width before else 0 in
   let markers =
-    (if before > 0 then overflow_width before else 0)
-    + if after > 0 then overflow_width after else 0
+    before_width + if after > 0 then overflow_width after else 0
   in
   let content = max 1 (available - markers) in
   let cell_width =
     if count = 0 then 8 else max 8 (min 32 (content / count))
   in
+  {
+    hl_start = start;
+    hl_count = count;
+    hl_cell_width = cell_width;
+    hl_before_width = before_width;
+    hl_after = after;
+    hl_markers = markers;
+  }
+
+(* Tab under strip column [x]: (absolute index, tab, close-x
+   column). The close glyph renders at cell end - 2 on hover. *)
+let tab_at_horizontal ~width state x =
+  let layout = horizontal_layout ~width state in
+  let rel = x - layout.hl_before_width in
+  if rel < 0 || layout.hl_count = 0 then None
+  else
+    let slot = rel / layout.hl_cell_width in
+    if slot >= layout.hl_count then None
+    else
+      let index = layout.hl_start + slot in
+      match List.nth_opt state.tabs index with
+      | None -> None
+      | Some tab ->
+          let close_x =
+            layout.hl_before_width
+            + (slot * layout.hl_cell_width)
+            + layout.hl_cell_width - 2
+          in
+          Some (index, tab, close_x)
+
+let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
+  let width = max 1 width in
+  let theme = state.theme in
+  let enabled = Option.value color ~default:state.color_enabled in
+  let tabs = state.tabs in
+  let layout = horizontal_layout ~width state in
+  let start = layout.hl_start in
+  let count = layout.hl_count in
+  let visible =
+    tabs |> List.filteri (fun i _ -> i >= start && i < start + count)
+  in
+  let before = start in
+  let after = layout.hl_after in
+  let markers = layout.hl_markers in
+  let cell_width = layout.hl_cell_width in
   let cell tab =
     let selected = tab.session_id = state.active in
     let bg =

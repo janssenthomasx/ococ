@@ -8,15 +8,19 @@
 
 (* --- render lines -> notty image --- *)
 
-(* Tui_theme.style emits reset/bold/dim and truecolor fg/bg as
-   separate SGR sequences (e.g. ESC[1m ESC[38;2;..m ESC[48;2;..m
-   text ESC[0m); parse them back into notty attributes so the
-   theme colors survive the trip through render lines. Sequences
-   accumulate onto the current attribute until reset: replacing
-   it per sequence dropped the fg whenever a bg followed (and
-   bold whenever a fg followed), rendering most themed text in
-   the terminal default white. Dim/strikethrough have no notty
-   style and are dropped. Unknown sequences are dropped too. *)
+(* Tui_theme.style emits one combined SGR sequence per styled
+   segment (ESC[1;38;2;..;48;2;..m text ESC[0m); parse them back
+   into notty attributes so the theme colors survive the trip
+   through render lines. Segments nest (an outer bg wrap around
+   inner fg segments, each ending in reset), so every non-reset
+   sequence pushes the current attribute and a reset pops back
+   to it; only the outermost reset clears. The earlier heuristic
+   pushed only when text preceded the sequence, so the second
+   adjacent segment's reset cleared the outer bg and the rest of
+   the row fell back to the terminal default background -- dark
+   ghost bands trailing the logo/prompt rows. Dim/strikethrough
+   have no notty style and are dropped. Unknown sequences are
+   dropped too. *)
 let clamp_channel v = max 0 (min 255 v)
 
 (* SGR parameter list from a raw CSI body. Tool/shell output in
@@ -42,40 +46,104 @@ let parse_sgr_params raw =
            | parts -> parts
          else [ num segment ])
 
-let attr_of_sgr current params =
+(* Tracked SGR state (not a bare Notty.A.attr) so the renderer
+   knows whether a segment carries a background at all: cells
+   without one take the frame's default background (the theme
+   background.base the original paints full-screen) instead of
+   the terminal's own default, which showed through as ghost
+   bands wherever a row's padding lost its bg. *)
+type sgr_state = {
+  sgr_fg : Notty.A.color option;
+  sgr_bg : Notty.A.color option;
+  sgr_bold : bool;
+  sgr_italic : bool;
+  sgr_underline : bool;
+  sgr_blink : bool;
+  sgr_reverse : bool;
+}
+
+let sgr_empty =
+  {
+    sgr_fg = None;
+    sgr_bg = None;
+    sgr_bold = false;
+    sgr_italic = false;
+    sgr_underline = false;
+    sgr_blink = false;
+    sgr_reverse = false;
+  }
+
+let attr_of_sgr_state ?default_bg state =
+  let attr = Notty.A.empty in
+  let attr =
+    match state.sgr_fg with
+    | Some color -> Notty.A.(attr ++ fg color)
+    | None -> attr
+  in
+  let attr =
+    match (state.sgr_bg, default_bg) with
+    | Some color, _ -> Notty.A.(attr ++ bg color)
+    | None, Some color -> Notty.A.(attr ++ bg color)
+    | None, None -> attr
+  in
+  let attr =
+    if state.sgr_bold then Notty.A.(attr ++ st bold) else attr
+  in
+  let attr =
+    if state.sgr_italic then Notty.A.(attr ++ st italic) else attr
+  in
+  let attr =
+    if state.sgr_underline then Notty.A.(attr ++ st underline)
+    else attr
+  in
+  let attr =
+    if state.sgr_blink then Notty.A.(attr ++ st blink) else attr
+  in
+  if state.sgr_reverse then Notty.A.(attr ++ st reverse) else attr
+
+let sgr_apply current params =
   let ansi_color n =
     let c = Tui_themes.ansi_to_rgba (clamp_channel n) in
     Notty.A.rgb_888 ~r:c.Tui_theme.r ~g:c.g ~b:c.b
   in
-  let rec go attr = function
-    | [] -> attr
-    | 0 :: rest -> go Notty.A.empty rest
-    | 1 :: rest -> go Notty.A.(attr ++ st bold) rest
-    | 2 :: rest -> go attr rest (* dim: no notty equivalent *)
-    | 3 :: rest -> go Notty.A.(attr ++ st italic) rest
-    | 4 :: rest -> go Notty.A.(attr ++ st underline) rest
-    | 5 :: rest -> go Notty.A.(attr ++ st blink) rest
-    | 7 :: rest -> go Notty.A.(attr ++ st reverse) rest
-    | 9 :: rest -> go attr rest (* strikethrough: no notty style *)
+  let rgb r g b =
+    Notty.A.rgb_888 ~r:(clamp_channel r) ~g:(clamp_channel g)
+      ~b:(clamp_channel b)
+  in
+  let rec go state = function
+    | [] -> state
+    | 0 :: rest -> go sgr_empty rest
+    | 1 :: rest -> go { state with sgr_bold = true } rest
+    | 2 :: rest -> go state rest (* dim: no notty equivalent *)
+    | 3 :: rest -> go { state with sgr_italic = true } rest
+    | 4 :: rest -> go { state with sgr_underline = true } rest
+    | 5 :: rest -> go { state with sgr_blink = true } rest
+    | 7 :: rest -> go { state with sgr_reverse = true } rest
+    | 9 :: rest -> go state rest (* strikethrough: no notty style *)
+    | 22 :: rest -> go { state with sgr_bold = false } rest
+    | 23 :: rest -> go { state with sgr_italic = false } rest
+    | 24 :: rest -> go { state with sgr_underline = false } rest
+    | 25 :: rest -> go { state with sgr_blink = false } rest
+    | 27 :: rest -> go { state with sgr_reverse = false } rest
+    | 39 :: rest -> go { state with sgr_fg = None } rest
+    | 49 :: rest -> go { state with sgr_bg = None } rest
     | 38 :: 2 :: r :: g :: b :: rest ->
-        go
-          Notty.A.(
-            attr
-            ++ fg
-                 (rgb_888 ~r:(clamp_channel r) ~g:(clamp_channel g)
-                    ~b:(clamp_channel b)))
-          rest
+        go { state with sgr_fg = Some (rgb r g b) } rest
     | 48 :: 2 :: r :: g :: b :: rest ->
-        go
-          Notty.A.(
-            attr
-            ++ bg
-                 (rgb_888 ~r:(clamp_channel r) ~g:(clamp_channel g)
-                    ~b:(clamp_channel b)))
-          rest
-    | 38 :: 5 :: n :: rest -> go Notty.A.(attr ++ fg (ansi_color n)) rest
-    | 48 :: 5 :: n :: rest -> go Notty.A.(attr ++ bg (ansi_color n)) rest
-    | _ :: rest -> go attr rest
+        go { state with sgr_bg = Some (rgb r g b) } rest
+    | 38 :: 5 :: n :: rest ->
+        go { state with sgr_fg = Some (ansi_color n) } rest
+    | 48 :: 5 :: n :: rest ->
+        go { state with sgr_bg = Some (ansi_color n) } rest
+    | n :: rest when n >= 30 && n <= 37 ->
+        go { state with sgr_fg = Some (ansi_color (n - 30)) } rest
+    | n :: rest when n >= 40 && n <= 47 ->
+        go { state with sgr_bg = Some (ansi_color (n - 40)) } rest
+    | n :: rest when n >= 90 && n <= 97 ->
+        go { state with sgr_fg = Some (ansi_color (n - 90 + 8)) } rest
+    | n :: rest when n >= 100 && n <= 107 ->
+        go { state with sgr_bg = Some (ansi_color (n - 100 + 8)) } rest
+    | _ :: rest -> go state rest
   in
   go current params
 
@@ -152,31 +220,39 @@ let vcat_balanced images =
 let hcat_balanced images =
   cat_balanced Notty.I.empty Notty.I.( <|> ) images
 
-let image_of_line line =
+(* [default_bg] paints cells whose segment carries no bg (plain
+   padding, unstyled text) with the frame background instead of
+   the terminal default. *)
+let image_of_line ?default_bg line =
   let len = String.length line in
   let col = ref 0 in
   let segments = ref [] in
-  let attr = ref Notty.A.empty in
+  let state = ref sgr_empty in
   (* Nested Tui_theme.style composition: an outer style wraps
-     inner styled segments, each ending in reset, and the outer
-     style is meant to continue after them (e.g. prompt bg around
-     metadata segments, then bg padding). A reset therefore pops
-     back to the attribute that was active before the inner style
-     started (recorded when a style sequence follows text), and
-     only clears when no outer style is open. *)
-  let attr_stack = ref [] in
-  let text_since_sgr = ref false in
+     inner styled segments, each opening with one combined SGR
+     sequence and ending in reset, and the outer style continues
+     after them (prompt bg around metadata segments, then bg
+     padding; home background.base around the whole row). Every
+     non-reset sequence therefore pushes the current state and a
+     reset pops back to it; only the outermost reset clears.
+     Adjacent segments (reset immediately followed by the next
+     segment's sequence) keep the outer bg this way -- the old
+     push-only-after-text heuristic lost it on the second
+     segment, leaving the rest of the row on the terminal
+     default background (ghost bands). *)
+  let state_stack = ref [] in
   let start = ref 0 in
   let flush upto =
     if upto > !start then begin
-      text_since_sgr := true;
       let text, next_col =
         sanitize_segment ~col:!col
           (String.sub line !start (upto - !start))
       in
       col := next_col;
       if text <> "" then
-        segments := Notty.I.string !attr text :: !segments
+        segments :=
+          Notty.I.string (attr_of_sgr_state ?default_bg !state) text
+          :: !segments
     end
   in
   let rec scan i =
@@ -194,17 +270,15 @@ let image_of_line line =
               parse_sgr_params (String.sub line (i + 2) (j - i - 2))
             in
             (if params = [ 0 ] then
-               match !attr_stack with
+               match !state_stack with
                | outer :: rest ->
-                   attr := outer;
-                   attr_stack := rest
-               | [] -> attr := Notty.A.empty
+                   state := outer;
+                   state_stack := rest
+               | [] -> state := sgr_empty
              else begin
-               if !text_since_sgr && !attr <> Notty.A.empty then
-                 attr_stack := !attr :: !attr_stack;
-               attr := attr_of_sgr !attr params
+               state_stack := !state :: !state_stack;
+               state := sgr_apply !state params
              end);
-            text_since_sgr := false;
             start := j + 1;
             scan (j + 1)
         | None -> scan (i + 1)
@@ -216,6 +290,10 @@ let image_of_line line =
   match List.rev !segments with
   | [] -> Notty.I.empty
   | images -> hcat_balanced images
+
+let notty_color (c : Tui_theme.color) =
+  Notty.A.rgb_888 ~r:(clamp_channel c.r) ~g:(clamp_channel c.g)
+    ~b:(clamp_channel c.b)
 
 
 (* --- hyperlinks (ui/link.tsx) ---
@@ -289,15 +367,61 @@ let link_at_lines lines ~x ~y =
              if x >= col_start && x < col_stop then Some href
              else None)
 
-let image_of_lines lines =
-  vcat_balanced (Tui_util.map_tail image_of_line lines)
+(* A frame image covers its full rectangle: rows shorter than
+   [width] (or than the widest row) and missing rows under
+   [height] are filled with [default_bg] spaces, never notty
+   void -- void cells are transparent in Term.image diffing, so
+   the previous frame showed through as ghost residue wherever
+   a row shrank (dialog close, prompt narrowing, resize). *)
+let image_of_lines ?default_bg ?width ?height lines =
+  let images =
+    Tui_util.map_tail (image_of_line ?default_bg) lines
+  in
+  let width =
+    match width with
+    | Some width -> max 0 width
+    | None ->
+        List.fold_left
+          (fun acc image -> max acc (Notty.I.width image))
+          0 images
+  in
+  let fill_attr =
+    match default_bg with
+    | Some color -> Notty.A.(empty ++ bg color)
+    | None -> Notty.A.empty
+  in
+  let images =
+    Tui_util.map_tail
+      (fun image ->
+        let missing = width - Notty.I.width image in
+        if missing <= 0 then image
+        else
+          Notty.I.(image <|> char fill_attr ' ' missing 1))
+      images
+  in
+  let image = vcat_balanced images in
+  match height with
+  | Some frame_height when Notty.I.height image < frame_height ->
+      let missing = frame_height - Notty.I.height image in
+      let fill = Notty.I.char fill_attr ' ' width missing in
+      Notty.I.(image <-> fill)
+  | _ -> image
 
 (* Dialog backdrop: rgba(0,0,0,150) over the base (ui/dialog.tsx).
    notty cells have no alpha, so scale every truecolor fg/bg in
    the ANSI base lines by (255-150)/255 before parsing them back.
-   Segments without an explicit color keep the terminal default,
-   where the original darkens the default background too. *)
+   Segments without an explicit color take the dimmed frame
+   background, where the original darkens the default
+   background too. *)
 let dim_channel c = clamp_channel c * (255 - 150) / 255
+
+let dim_color (c : Tui_theme.color) : Tui_theme.color =
+  {
+    c with
+    r = dim_channel c.r;
+    g = dim_channel c.g;
+    b = dim_channel c.b;
+  }
 
 let dim_line line =
   let len = String.length line in
@@ -341,13 +465,25 @@ let dim_line line =
 
 let dim_lines lines = Tui_util.map_tail dim_line lines
 
-let dim_image_of_lines lines = image_of_lines (dim_lines lines)
+let dim_image_of_lines ?default_bg ?width ?height lines =
+  let default_bg =
+    Option.map
+      (fun (c : Tui_theme.color) -> notty_color (dim_color c))
+      default_bg
+  in
+  image_of_lines ?default_bg ?width ?height (dim_lines lines)
 
 let image_of_state ~width ~height state =
-  image_of_lines (Tui.render_lines ~width ~height state)
+  image_of_lines
+    ~default_bg:(notty_color state.Tui.theme.background_base)
+    ~width ~height
+    (Tui.render_lines ~width ~height state)
 
 let image_of_dialog ~width ~height dialog =
-  image_of_lines (Tui_dialog.render_lines ~width ~height dialog)
+  image_of_lines
+    ~default_bg:(notty_color dialog.Tui_dialog.theme.background_base)
+    ~width ~height
+    (Tui_dialog.render_lines ~width ~height dialog)
 
 (* Render an image to a string; used by tests to diff against the
    pure render lines exactly as the spike did. *)

@@ -963,7 +963,12 @@ type hooks = {
      render path, then success/error toast + refresh. *)
   on_service_restart : unit -> (unit, string) result;
   on_location_reload : unit -> (unit, string) result;
-  on_activate_session : string -> Session.t option;
+  (* tab/session activation: receives the current state so the
+     outgoing session can be persisted before the switch -- a
+     fresh/new session lives only in state until its first turn
+     lands in the store, and activating its tab used to find
+     nothing and silently stay on the old session *)
+  on_activate_session : Tui_app.state -> string -> Session.t option;
   on_model_selected : string -> unit;
   on_agent_selected : string -> unit;
   on_theme_selected : string -> unit;
@@ -1039,7 +1044,7 @@ let default_hooks =
     on_command = (fun _ -> true);
     on_service_restart = (fun () -> Ok ());
     on_location_reload = (fun () -> Ok ());
-    on_activate_session = (fun _ -> None);
+    on_activate_session = (fun _ _ -> None);
     on_model_selected = (fun _ -> ());
     on_agent_selected = (fun _ -> ());
     on_theme_selected = (fun _ -> ());
@@ -1092,7 +1097,6 @@ let hooks_of_env (env : Tui_data.env) =
   let config = ref (Tui_effects.load_config config_path) in
   {
     default_hooks with
-    on_activate_session = (fun id -> Session_store.get env.store id);
     on_session_delete =
       (fun id ->
         match Session_store.remove env.store id with
@@ -1110,6 +1114,29 @@ let hooks_of_env (env : Tui_data.env) =
              List.filter (fun pinned -> pinned <> id) pinned
            else pinned @ [ id ]));
     on_session_all_projects = save_session_all_projects;
+    on_activate_session =
+      (fun state id ->
+        (* persist the outgoing session first (it may exist only
+           in state: initial session, /new draft), then load the
+           target; a target tab whose session never reached the
+           store materializes as a fresh session under its id so
+           the click always switches *)
+        let current = (Tui_app.tui state).Tui.session in
+        if Session.id current = id then Some current
+        else begin
+          ignore (Session_store.put env.store current);
+          match Session_store.get env.store id with
+          | Some _ as found -> found
+          | None ->
+              let session =
+                Session.create
+                  ~location:
+                    { Session.directory = env.directory; workspaceID = None }
+                  id
+              in
+              ignore (Session_store.put env.store session);
+              Some session
+        end);
     on_open_selected =
       (function
        | Tui_screens.Open_session id -> Session_store.get env.store id
@@ -1316,7 +1343,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       Notty_unix.Term.cursor !term (Tui_app.cursor_of_state !state);
       let frame_ms = (Unix.gettimeofday () -. t0) *. 1000. in
       if frame_ms > 20. then timing_log "draw" t0;
-      if interval > 0. && interval < 1. then begin
+      (* FPS overlay measures frame cadence while frames are
+         being produced; an idle poll gap (500ms home-screen
+         wait) is not a 2fps render rate and must not drag the
+         average down -- frame_ms beside it is the render cost *)
+      if interval > 0. && interval < 0.25 then begin
         let fps = 1. /. interval in
         fps_ema :=
           if !fps_ema = 0. then fps else (!fps_ema *. 0.8) +. (fps *. 0.2)
@@ -2222,8 +2253,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            match Tui_app.diff_base_timeout !state with
            | Some due -> Some (min 0.5 due)
            | None ->
-               if !state.Tui_app.terminal_active || refresh_busy ()
+               if Tui_app.debug_fps_is_enabled () then
+                 (* debug overlay on: run the frame loop at
+                    renderer cadence (~60fps with frame cost) so
+                    fps/frame_ms measure the real frame cost
+                    instead of the idle poll *)
+                 Some 0.014
+               else if
+                 !state.Tui_app.terminal_active || refresh_busy ()
                then Some 0.05
+               else if Tui_app.animation_active !state then
+                 (* tab marquee steps every 80ms
+                    (session-tabs.tsx MARQUEE_INTERVAL); plugin
+                    slots re-render on the same tick *)
+                 Some 0.08
                else Some 0.5
          in
          Mutex.lock drive_mutex;
@@ -2659,7 +2702,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                if hooks.on_command command then loop ()
              end
          | Activate_session session_id ->
-             (match hooks.on_activate_session session_id with
+             (match hooks.on_activate_session !state session_id with
               | Some session ->
                   state := Tui_app.switch_session !state session
               | None -> ());

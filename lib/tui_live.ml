@@ -1249,6 +1249,9 @@ let render_lines ?color ~width ~height state =
 
 let image_of_state state =
   Tui_notty.image_of_lines
+    ~default_bg:
+      (Tui_notty.notty_color state.app.tui.Tui.theme.background_base)
+    ~width:state.app.width ~height:state.app.height
     (render_lines ~width:state.app.width ~height:state.app.height state)
 
 let cursor_of_state state =
