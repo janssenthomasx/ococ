@@ -5122,6 +5122,34 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
                Error Permission.permission_rejected_feedback)
          ~cwd:(Sys.getcwd ()) ~session_id:session.id
          ~codemode_timeout:mode.full ());
+    Codemode_exec.set_fetch_permission host
+      ~authorize:(fun ~url ~save ->
+        match
+          Tool_loop.authorize context
+            (Tool_loop.call ~id:"execute" ~name:"webfetch" Message.Null)
+            ~action:"webfetch" ~resources:[ url ] ~save:(Some save)
+        with
+        | true -> Ok ()
+        | false -> Error ("Permission denied: webfetch")
+        | exception Tool_loop.Blocked_call blocked ->
+            Error (Permission.blocked_message blocked)
+        | exception Tool_loop.Corrected_call feedback ->
+            Error ("The user rejected fetching " ^ url ^ ": " ^ feedback)
+        | exception Tool_loop.Declined_call ->
+            Error Permission.permission_rejected_feedback)
+      ~assert_not_denied:(fun ~url ~redirected_from:_ ->
+        let request =
+          Permission.make_request ~session_id:session.id ~action:"webfetch"
+            ~resources:[ url ] ()
+        in
+        match
+          Permission.decide ?unattended:context.Tool_loop.unattended
+            ~policy:context.Tool_loop.policy
+            ~saved:!(context.Tool_loop.saved) request
+        with
+        | Permission.Denied blocked ->
+            Error (Permission.blocked_message blocked)
+        | Permission.Allowed | Permission.Asking _ -> Ok ());
     (match ctx.plugin_wiring with
      | Some wiring ->
          Codemode_exec.set_hooks host

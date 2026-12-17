@@ -1296,25 +1296,35 @@ const sessions = new Map();
    call: Bun file/glob and path (full mode only). Fetch is journaled
    through fetch_begin/fetch_end so suspend can classify it. */
 async function localCall(method, params) {
-  if (method === "bun_file_text") return fs.readFileSync(params.path, "utf8");
-  if (method === "bun_file_json") return JSON.parse(fs.readFileSync(params.path, "utf8"));
-  if (method === "bun_file_exists") return fs.existsSync(params.path);
-  if (method === "bun_file_size") { try { return fs.statSync(params.path).size; } catch (e) { return 0; } }
+  if (method === "bun_file_text" || method === "bun_file_bytes") {
+    const buf = fs.readFileSync(params.path);
+    const sliced = params.range ? buf.subarray(params.range.offset, params.range.offset + params.range.length) : buf;
+    return method === "bun_file_text" ? sliced.toString("utf8").replace(/^\uFEFF/, "") : sliced.toString("base64");
+  }
+  if (method === "bun_file_json") return JSON.parse(fs.readFileSync(params.path, "utf8").replace(/^\uFEFF/, ""));
+  if (method === "bun_file_exists") { try { return fs.statSync(params.path).isFile(); } catch (e) { return false; } }
+  if (method === "bun_file_stat") {
+    try { const st = fs.statSync(params.path); return { size: st.size, mtimeMs: st.mtimeMs, type: st.isDirectory() ? "directory" : st.isFile() ? "file" : "other" }; }
+    catch (e) { if (params.missingOk) return null; throw e; }
+  }
+  if (method === "bun_file_delete") { const st = fs.statSync(params.path); if (st.isDirectory()) { const e = new Error("EISDIR: illegal operation on a directory, unlink '" + params.path + "'"); e.code = "EISDIR"; throw e; } fs.unlinkSync(params.path); return null; }
   if (method === "bun_write") {
-    fs.mkdirSync(pathMod.dirname(params.path), { recursive: true });
-    fs.writeFileSync(params.path, params.data);
-    return params.data.length;
+    if (params.createPath !== false) fs.mkdirSync(pathMod.dirname(params.path) || ".", { recursive: true });
+    const data = params.dataBase64 ? Buffer.from(params.data, "base64") : params.data;
+    if (params.append) fs.appendFileSync(params.path, data); else fs.writeFileSync(params.path, data);
+    return Buffer.byteLength(data);
   }
   if (method === "bun_glob") {
     const root = params.cwd || ".";
     const out = [];
     const walk = (dir, prefix) => {
-      let entries = [];
-      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { if (!prefix) throw e; return; }
       for (const e of entries) {
         const rel = prefix ? prefix + "/" + e.name : e.name;
-        if (e.isDirectory()) walk(pathMod.join(dir, e.name), rel);
-        else out.push(rel);
+        const type = e.isSymbolicLink() ? "symlink" : e.isDirectory() ? "directory" : "file";
+        out.push({ path: rel, type });
+        if (type === "directory" && (params.dot || !e.name.startsWith("."))) walk(pathMod.join(dir, e.name), rel);
       }
     };
     walk(root, "");
@@ -1327,13 +1337,39 @@ async function localCall(method, params) {
     return fn(...params.args);
   }
   if (method === "fetch_http") {
-    const init = { method: params.method || "GET", headers: params.headers || undefined, redirect: params.redirect || "follow" };
-    if (params.body !== undefined && params.body !== null) init.body = params.bodyBase64 ? Buffer.from(params.body, "base64") : params.body;
-    const response = await fetch(params.url, init);
-    const bytes = Buffer.from(await response.arrayBuffer());
-    const headers = [];
-    response.headers.forEach((value, key) => headers.push([key, value]));
-    return { status: response.status, statusText: response.statusText, url: response.url, redirected: response.redirected, headers, bodyBase64: bytes.toString("base64") };
+    /* fetch.ts: redirects followed here so each hop meets the same
+       deny rules (fetch_check reverse call); manual returns the
+       redirect response; 30s timeout. */
+    let target = String(params.url).split("#")[0];
+    let request = { method: params.method || "GET", headers: params.headers || undefined };
+    if (params.body !== undefined && params.body !== null) request.body = params.bodyBase64 ? Buffer.from(params.body, "base64") : params.body;
+    const redirectMode = params.redirect || "follow";
+    const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined;
+    for (let redirects = 0; ; redirects++) {
+      const response = await fetch(target, { ...request, redirect: "manual", signal });
+      const location = response.headers.get("location");
+      if (![301, 302, 303, 307, 308].includes(response.status) || location === null || redirectMode === "manual") {
+        const bytes = Buffer.from(await response.arrayBuffer());
+        const headers = [];
+        response.headers.forEach((value, key) => headers.push([key, value]));
+        return { status: response.status, statusText: response.statusText, url: target, redirected: redirects > 0, headers, bodyBase64: bytes.toString("base64") };
+      }
+      try { if (response.body) await response.body.cancel(); } catch (e) {}
+      if (redirectMode === "error") throw new TypeError("fetch got a redirect from " + target + " with redirect: \"error\".");
+      if (redirects >= 20) throw new Error("Too many redirects (more than 20)");
+      const next = new URL(location, target);
+      if (next.protocol !== "http:" && next.protocol !== "https:") throw new Error("fetch cannot follow a redirect to " + next.protocol + " URLs.");
+      if (next.username || next.password) throw new Error("fetch cannot follow a redirect with credentials in the URL.");
+      next.hash = "";
+      const checked = await reverse("fetch_check", { url: next.href, redirectedFrom: params.url });
+      const methodNow = String(request.method || "GET").toUpperCase();
+      const toGet = response.status === 303 ? methodNow !== "HEAD" : (response.status === 301 || response.status === 302) && methodNow === "POST";
+      const headers = new Headers(request.headers);
+      if (toGet) for (const name of ["content-type", "content-length", "content-encoding", "content-language", "content-location"]) headers.delete(name);
+      if (new URL(target).origin !== next.origin) for (const name of ["authorization", "cookie", "proxy-authorization"]) headers.delete(name);
+      request = { method: toGet ? "GET" : request.method, headers: [...headers.entries()], body: toGet ? undefined : request.body };
+      target = checked && checked.url ? checked.url : next.href;
+    }
   }
   throw new Error("unknown local method " + method);
 }
@@ -1449,7 +1485,9 @@ const bootstrapSource = `(function (bridge, optsJson) {
     set(name, value) { this.delete(name); this._pairs.push([String(name), String(value)]); }
     append(name, value) { this._pairs.push([String(name), String(value)]); }
     delete(name) { this._pairs = this._pairs.filter((p) => p[0] !== name); }
-    toString() { return this._pairs.map((p) => encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1])).join("&"); }
+    toString() { const enc = (s) => encodeURIComponent(s).replace(/%20/g, "+"); return this._pairs.map((p) => enc(p[0]) + "=" + enc(p[1])).join("&"); }
+    get size() { return this._pairs.length; }
+    sort() { this._pairs.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); }
     entries() { return this._pairs[Symbol.iterator](); }
     keys() { return this._pairs.map((p) => p[0])[Symbol.iterator](); }
     values() { return this._pairs.map((p) => p[1])[Symbol.iterator](); }
@@ -1458,32 +1496,74 @@ const bootstrapSource = `(function (bridge, optsJson) {
   }
   class URL {
     constructor(url, base) {
-      let text = String(url);
-      if (base !== undefined && !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(text)) {
+      let text = String(url).trim();
+      if (base !== undefined) {
         const b = new URL(base);
-        text = text.startsWith("//") ? b.protocol + text : text.startsWith("/") ? b.origin + text : b.origin + b.pathname.replace(/[^/]*$/, "") + text;
+        if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(text)) {
+          if (text.startsWith("//")) text = b.protocol + text;
+          else if (text.startsWith("/")) text = b.origin + text;
+          else if (text.startsWith("?")) text = b.origin + b.pathname + text;
+          else if (text.startsWith("#")) text = b.origin + b.pathname + b.search + text;
+          else if (text === "") text = b.href;
+          else text = b.origin + b.pathname.replace(/[^/]*$/, "") + text;
+        }
       }
-      const m = /^([A-Za-z][A-Za-z0-9+.-]*:)(\\/\\/([^/?#]*))?([^?#]*)(\\?[^#]*)?(#.*)?$/.exec(text);
+      const m = /^([A-Za-z][A-Za-z0-9+.-]*:)(?:\\/\\/([^/?#]*))?([^?#]*)(\\?[^#]*)?(#.*)?$/.exec(text);
       if (!m) throw new TypeError("Invalid URL: " + text);
-      this.protocol = m[1].toLowerCase();
-      const authority = m[3] || "";
+      this._protocol = m[1].toLowerCase();
+      const special = ["http:", "https:", "ws:", "wss:", "ftp:", "file:"].includes(this._protocol);
+      if (special && m[2] === undefined && this._protocol !== "file:") throw new TypeError("Invalid URL: " + text);
+      const authority = m[2] || "";
       const at = authority.lastIndexOf("@");
-      this.username = at >= 0 ? authority.slice(0, at).split(":")[0] : "";
-      this.password = at >= 0 && authority.slice(0, at).includes(":") ? authority.slice(0, at).split(":").slice(1).join(":") : "";
+      const userinfo = at >= 0 ? authority.slice(0, at) : "";
+      this._username = userinfo.split(":")[0] || "";
+      this._password = userinfo.includes(":") ? userinfo.split(":").slice(1).join(":") : "";
       const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
-      const colon = hostPort.lastIndexOf(":");
-      this.hostname = colon > 0 && /^\\d+$/.test(hostPort.slice(colon + 1)) ? hostPort.slice(0, colon) : hostPort;
-      this.port = colon > 0 && /^\\d+$/.test(hostPort.slice(colon + 1)) ? hostPort.slice(colon + 1) : "";
-      this.host = this.port ? this.hostname + ":" + this.port : this.hostname;
-      this.pathname = m[4] || (m[2] ? "/" : "");
-      this.search = m[5] || "";
-      this.hash = m[6] || "";
-      this.searchParams = new URLSearchParams(this.search);
-      this.origin = m[2] ? this.protocol + "//" + this.host : "null";
-      this.href = this.protocol + (m[2] ? "//" + authority : "") + this.pathname + this.search + this.hash;
+      let hostname = hostPort, port = "";
+      if (hostPort.startsWith("[")) { const close = hostPort.indexOf("]"); hostname = hostPort.slice(0, close + 1); if (hostPort[close + 1] === ":") port = hostPort.slice(close + 2); }
+      else { const colon = hostPort.lastIndexOf(":"); if (colon > 0 && /^\\d*$/.test(hostPort.slice(colon + 1))) { hostname = hostPort.slice(0, colon); port = hostPort.slice(colon + 1); } }
+      if (special && this._protocol !== "file:" && hostname === "") throw new TypeError("Invalid URL: " + text);
+      const defaults = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21" };
+      if (port !== "" && Number(port) > 65535) throw new TypeError("Invalid URL: " + text);
+      this._hostname = special ? hostname.toLowerCase() : hostname;
+      this._port = port === defaults[this._protocol] ? "" : port.replace(/^0+(?=\\d)/, "");
+      this._hasAuthority = m[2] !== undefined;
+      let pathname = m[3] || (m[2] !== undefined ? "/" : "");
+      if (special) {
+        const segs = [];
+        for (const seg of pathname.split("/")) { if (seg === ".") continue; else if (seg === "..") segs.pop(); else segs.push(seg); }
+        pathname = segs.join("/");
+        if (m[2] !== undefined && !pathname.startsWith("/")) pathname = "/" + pathname;
+        if (pathname === "" && m[2] !== undefined) pathname = "/";
+      }
+      this._pathname = pathname;
+      this._search = m[4] && m[4] !== "?" ? m[4] : "";
+      this._hash = m[5] && m[5] !== "#" ? m[5] : "";
+      const self = this;
+      this.searchParams = new URLSearchParams(this._search);
+      const sync = () => { const q = self.searchParams.toString(); self._search = q ? "?" + q : ""; };
+      for (const op of ["set", "append", "delete"]) { const orig = this.searchParams[op].bind(this.searchParams); this.searchParams[op] = (...a) => { const r = orig(...a); sync(); return r; }; }
     }
+    get protocol() { return this._protocol; } set protocol(v) { const t = String(v).replace(/:$/, "").toLowerCase(); if (/^[A-Za-z][A-Za-z0-9+.-]*$/.test(t)) this._protocol = t + ":"; }
+    get username() { return this._username; } set username(v) { this._username = String(v); }
+    get password() { return this._password; } set password(v) { this._password = String(v); }
+    get hostname() { return this._hostname; } set hostname(v) { this._hostname = String(v).toLowerCase(); }
+    get port() { return this._port; } set port(v) { const t = String(v); if (/^\\d*$/.test(t) && Number(t || 0) <= 65535) this._port = t; }
+    get host() { return this._port ? this._hostname + ":" + this._port : this._hostname; }
+    set host(v) { const u = new URL(this._protocol + "//" + v); this._hostname = u._hostname; this._port = u._port; }
+    get pathname() { return this._pathname; } set pathname(v) { const t = String(v); this._pathname = this._hasAuthority && t && !t.startsWith("/") ? "/" + t : t; }
+    get search() { return this._search; } set search(v) { const t = String(v); this._search = t === "" || t === "?" ? "" : t.startsWith("?") ? t : "?" + t; this.searchParams = new URLSearchParams(this._search); }
+    get hash() { return this._hash; } set hash(v) { const t = String(v); this._hash = t === "" || t === "#" ? "" : t.startsWith("#") ? t : "#" + t; }
+    get origin() { return ["http:", "https:", "ws:", "wss:", "ftp:"].includes(this._protocol) ? this._protocol + "//" + this.host : "null"; }
+    get href() {
+      const auth = this._username ? this._username + (this._password ? ":" + this._password : "") + "@" : "";
+      return this._protocol + (this._hasAuthority ? "//" + auth + this.host : "") + this._pathname + this._search + this._hash;
+    }
+    set href(v) { const u = new URL(v); Object.assign(this, u); }
     toString() { return this.href; }
     toJSON() { return this.href; }
+    static parse(url, base) { try { return new URL(url, base); } catch (e) { return null; } }
+    static canParse(url, base) { try { new URL(url, base); return true; } catch (e) { return false; } }
   }
   globalThis.URL = URL;
   globalThis.URLSearchParams = URLSearchParams;
@@ -1591,31 +1671,103 @@ const bootstrapSource = `(function (bridge, optsJson) {
     pathGlobal.posix = pathFlavor("posix");
     pathGlobal.win32 = pathFlavor("win32");
     globalThis.path = pathGlobal;
-    const globMatch = (pattern, name) => {
-      const source = pattern.split("**").map((part) => part.replace(/[.+^$()|[\\]\\\\]/g, "\\\\$&").replace(/\\*/g, "[^/]*").replace(/\\?/g, "[^/]")).join(".*");
-      return new RegExp("^" + source + "$").test(name);
+    const globMatch = (pattern, name, dot) => {
+      const esc = (c) => ".+^$()|".includes(c) || c === String.fromCharCode(92) ? String.fromCharCode(92) + c : c;
+      const seg = (part) => {
+        let out = "";
+        for (let i = 0; i < part.length; i++) {
+          const c = part[i];
+          if (c === "*") out += "[^/]*";
+          else if (c === "?") out += "[^/]";
+          else if (c === "[") { let j = i + 1; if (part[j] === "!") j++; if (part[j] === "]") j++; while (j < part.length && part[j] !== "]") j++; if (j >= part.length) out += String.fromCharCode(92) + "["; else { let cls = part.slice(i + 1, j); if (cls.startsWith("!")) cls = "^" + cls.slice(1); out += "[" + cls.split(String.fromCharCode(92)).join(String.fromCharCode(92, 92)) + "]"; i = j; } }
+          else if (c === "{") { let depth = 1, j = i + 1; while (j < part.length && depth > 0) { if (part[j] === "{") depth++; else if (part[j] === "}") depth--; j++; } if (depth > 0) out += String.fromCharCode(92) + "{"; else { const alts = part.slice(i + 1, j - 1).split(","); out += "(?:" + alts.map(seg).join("|") + ")"; i = j - 1; } }
+          else out += esc(c);
+        }
+        return out;
+      };
+      const parts = String(pattern).replace(/^(\\.\\/)+/, "").split("/");
+      let source = "^";
+      parts.forEach((part, idx) => {
+        const last = idx === parts.length - 1;
+        if (part === "**") source += last ? "(?:[^/]+/)*[^/]*" : "(?:[^/]+/)*";
+        else {
+          const dotGuard = !dot && !part.startsWith(".") ? "(?!" + String.fromCharCode(92) + ".)" : "";
+          source += dotGuard + seg(part) + (last ? "" : "/");
+        }
+      });
+      source += "$";
+      return new RegExp(source).test(name);
+    };
+    const supports = (api, options, supported) => {
+      const bad = Object.keys(options || {}).find((k) => !supported.includes(k));
+      if (bad !== undefined) throw new TypeError(api + " does not support the \\"" + bad + "\\" option in Code Mode. Supported options: " + supported.join(", ") + ".");
+    };
+    const mimeTypes = { txt: "text/plain;charset=utf-8", log: "text/plain;charset=utf-8", ini: "text/plain;charset=utf-8", js: "text/javascript;charset=utf-8", mjs: "text/javascript;charset=utf-8", cjs: "text/javascript;charset=utf-8", jsx: "text/javascript;charset=utf-8", ts: "text/javascript;charset=utf-8", mts: "text/javascript;charset=utf-8", cts: "text/javascript;charset=utf-8", tsx: "text/javascript;charset=utf-8", json: "application/json;charset=utf-8", map: "application/json;charset=utf-8", html: "text/html;charset=utf-8", htm: "text/html;charset=utf-8", css: "text/css;charset=utf-8", md: "text/markdown", csv: "text/csv", yaml: "text/yaml", yml: "text/yaml", toml: "application/toml", xml: "application/xml", pdf: "application/pdf", zip: "application/zip", gz: "application/gzip", tar: "application/x-tar", wasm: "application/wasm", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", ico: "image/x-icon", mp3: "audio/mpeg", wav: "audio/x-wav", mp4: "video/mp4", webm: "video/webm", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf" };
+    const mimeOf = (name) => { const dot = name.lastIndexOf("."); return (dot >= 0 && mimeTypes[name.slice(dot + 1).toLowerCase()]) || "application/octet-stream"; };
+    const syncCall = (method, params) => {
+      let result, failure;
+      bridge("bun_sync", JSON.stringify({ method, params }), (errJson, resJson) => { if (errJson) failure = JSON.parse(errJson); else result = JSON.parse(resJson); });
+      if (failure) { const e = new Error(failure.message); e.__kind = failure.kind; throw e; }
+      return result;
+    };
+    const bunFile = (name, type, size, lastModified, range) => {
+      const readParams = range ? { path: name, range } : { path: name };
+      const index = (value, fallback) => typeof value !== "number" ? fallback : value < 0 ? Math.max(size + value, 0) : Math.min(value, size);
+      const unlink = () => call("bun_file_delete", { path: name });
+      return {
+        name, type, size, lastModified,
+        text: () => call("bun_file_text", readParams),
+        json: async () => JSON.parse(await call("bun_file_text", readParams)),
+        bytes: async () => b64decode(await call("bun_file_bytes", readParams)),
+        arrayBuffer: async () => { const bytes = b64decode(await call("bun_file_bytes", readParams)); return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
+        exists: () => call("bun_file_exists", { path: name }),
+        stat: async () => { const info = await call("bun_file_stat", { path: name }); return { size: info.size, mtimeMs: info.mtimeMs, mtime: new Date(info.mtimeMs), isFile: () => info.type === "file", isDirectory: () => info.type === "directory", isSymbolicLink: () => info.type === "symlink" }; },
+        slice: (...args) => { const start = index(args[0], 0); const length = Math.max(index(args[1], size) - start, 0); return bunFile(name, args.find((a) => typeof a === "string") ?? type, length, lastModified, { offset: (range ? range.offset : 0) + start, length }); },
+        write: (data) => bunWrite(name, data),
+        delete: unlink, unlink,
+        writer: (options) => {
+          supports("A file writer", options, ["highWaterMark"]);
+          const chunks = []; let buffered = 0, started = false;
+          const flush = async () => { if (chunks.length === 0) return 0; const data = chunks.join(""); chunks.length = 0; buffered = 0; const n = await call("bun_write", { path: name, data, createPath: false, append: started }); started = true; return n; };
+          return { write: (chunk) => { const text = typeof chunk === "string" ? chunk : chunk instanceof Uint8Array ? new TextDecoder().decode(chunk) : chunk instanceof ArrayBuffer ? new TextDecoder().decode(new Uint8Array(chunk)) : undefined; if (text === undefined) throw new TypeError("A file writer takes a string, a Uint8Array, or an ArrayBuffer."); chunks.push(text); buffered += text.length; return buffered < (options && options.highWaterMark !== undefined ? options.highWaterMark : Infinity) ? text.length : flush().then(() => text.length); }, flush, end: flush };
+        },
+      };
+    };
+    const bunWrite = async (dest, data, options) => {
+      supports("Bun.write", options, ["createPath"]);
+      const name = String(dest && dest.name ? dest.name : dest && dest.href ? dest.href.replace(/^file:\\/\\//, "") : dest);
+      let text, dataBase64 = false;
+      if (typeof data === "string") text = data;
+      else if (typeof data === "number" || typeof data === "boolean") text = String(data);
+      else if (data instanceof Uint8Array) { text = b64encode(data); dataBase64 = true; }
+      else if (data instanceof ArrayBuffer) { text = b64encode(new Uint8Array(data)); dataBase64 = true; }
+      else if (data && typeof data.text === "function") text = await data.text();
+      else throw new TypeError("Bun.write expects a string, a Uint8Array, an ArrayBuffer, a BunFile, or a Response as the data to write.");
+      return call("bun_write", { path: name, data: text, dataBase64, createPath: !options || options.createPath !== false });
+    };
+    const scanEntries = (pattern, input, entries) => {
+      const options = typeof input === "string" ? { cwd: input } : input;
+      supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]);
+      const cwd = (options && options.cwd) || ".";
+      const absolutePattern = pattern.startsWith("/");
+      return entries.filter((e) => (!options || options.onlyFiles !== false ? e.type === "file" : true))
+        .filter((e) => globMatch(pattern, absolutePattern ? cwd.replace(/\\/$/, "") + "/" + e.path : e.path, !!(options && options.dot)))
+        .map((e) => options && options.absolute ? cwd.replace(/\\/$/, "") + "/" + e.path : e.path);
     };
     globalThis.Bun = {
-      file: (p) => {
+      file: (p, options) => {
+        supports("Bun.file", options, ["type"]);
         const name = String(p && p.href ? p.href.replace(/^file:\\/\\//, "") : p);
-        return { name, text: () => call("bun_file_text", { path: name }), json: () => call("bun_file_json", { path: name }),
-                 exists: () => call("bun_file_exists", { path: name }), size: 0,
-                 arrayBuffer: async () => new TextEncoder().encode(await call("bun_file_text", { path: name })).buffer };
+        let info = null;
+        try { info = syncCall("bun_file_stat", { path: name, missingOk: true }); } catch (e) { info = null; }
+        return bunFile(name, (options && options.type) || mimeOf(name), info ? info.size : 0, info ? Math.trunc(info.mtimeMs) : 4503599627370495, null);
       },
-      write: async (p, data) => {
-        const name = String(p && p.name ? p.name : p);
-        const text = typeof data === "string" ? data : data && typeof data.text === "function" ? await data.text() : String(data);
-        return call("bun_write", { path: name, data: text });
-      },
+      write: bunWrite,
       Glob: class {
         constructor(pattern) { if (typeof pattern !== "string") throw new TypeError("Bun.Glob expects a pattern string."); this.pattern = pattern; }
-        match(name) { return globMatch(this.pattern, String(name)); }
-        async *scan(dir) {
-          const root = typeof dir === "string" ? dir : (dir && dir.cwd) || ".";
-          const files = await call("bun_glob", { cwd: root });
-          for (const file of files) if (globMatch(this.pattern, file)) yield file;
-        }
-        scanSync(dir) { throw new Error("Bun.Glob scanSync is not available here; use scan()."); }
+        match(name) { return globMatch(this.pattern, String(name), true); }
+        async scan(input) { const options = typeof input === "string" ? { cwd: input } : input; supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]); const entries = await call("bun_glob", { cwd: (options && options.cwd) || ".", dot: !!(options && options.dot) }); return scanEntries(this.pattern, input, entries); }
+        scanSync(input) { const options = typeof input === "string" ? { cwd: input } : input; supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]); const entries = syncCall("bun_glob", { cwd: (options && options.cwd) || ".", dot: !!(options && options.dot) }); return scanEntries(this.pattern, input, entries); }
       },
     };
   }
@@ -1837,6 +1989,34 @@ function bridgeFor() {
       done({ ok: true });
       return;
     }
+    if (method === "bun_sync") {
+      /* Synchronous host work (Bun.file stat at open, Glob scanSync):
+         fs calls here are sync, so the guest callback fires before
+         bridge() returns, as path_sync does. */
+      try {
+        const m = params.method, q = params.params;
+        if (m === "bun_file_stat") {
+          try { const st = fs.statSync(q.path); done({ size: st.size, mtimeMs: st.mtimeMs, type: st.isDirectory() ? "directory" : st.isFile() ? "file" : "other" }); }
+          catch (e) { if (q.missingOk) done(null); else throw e; }
+        } else if (m === "bun_glob") {
+          const root = q.cwd || ".";
+          const out = [];
+          const walk = (dir, prefix) => {
+            let entries;
+            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { if (!prefix) throw e; return; }
+            for (const e of entries) {
+              const rel = prefix ? prefix + "/" + e.name : e.name;
+              const type = e.isSymbolicLink() ? "symlink" : e.isDirectory() ? "directory" : "file";
+              out.push({ path: rel, type });
+              if (type === "directory" && (q.dot || !e.name.startsWith("."))) walk(pathMod.join(dir, e.name), rel);
+            }
+          };
+          walk(root, "");
+          done(out);
+        } else throw new Error("unknown sync method " + m);
+      } catch (e) { fail(e); }
+      return;
+    }
     if (method === "path_sync") {
       try {
         const mod = params.flavor === "posix" ? pathMod.posix : params.flavor === "win32" ? pathMod.win32 : pathMod;
@@ -1844,7 +2024,7 @@ function bridgeFor() {
       } catch (e) { fail(e); }
       return;
     }
-    if (["bun_file_text", "bun_file_json", "bun_file_exists", "bun_write", "bun_glob", "fetch_http"].includes(method)) {
+    if (["bun_file_text", "bun_file_bytes", "bun_file_json", "bun_file_exists", "bun_file_stat", "bun_file_delete", "bun_write", "bun_glob", "fetch_http"].includes(method)) {
       localCall(method, params).then(done, fail);
       return;
     }
@@ -2071,6 +2251,13 @@ type host = {
   mutable hooks : hooks;
   snapshot_hooks : (string, snapshot_hook) Hashtbl.t;
   mutable agent_durable : agent_durable option;
+  (* fetch.ts permission: initial ask (webfetch, save=site) and
+     per-redirect assertNotDenied. None = no permission service
+     wired (tests); cli wires both from the session policy. *)
+  mutable fetch_authorize :
+    (url:string -> save:string list -> (unit, string) result) option;
+  mutable fetch_assert_not_denied :
+    (url:string -> redirected_from:string -> (unit, string) result) option;
 }
 
 (* Tool kinds by path: read and websearch are idempotent in the
@@ -2091,6 +2278,10 @@ let set_snapshot_hook host name hook =
   Hashtbl.replace host.snapshot_hooks name hook
 
 let set_agent_durable host durable = host.agent_durable <- Some durable
+
+let set_fetch_permission host ~authorize ~assert_not_denied =
+  host.fetch_authorize <- Some authorize;
+  host.fetch_assert_not_denied <- Some assert_not_denied
 
 let find_in_path name =
   match Sys.getenv_opt "PATH" with
@@ -2181,6 +2372,8 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
       hooks = no_hooks;
       snapshot_hooks = Hashtbl.create 4;
       agent_durable = None;
+      fetch_authorize = None;
+      fetch_assert_not_denied = None;
     }
   in
   (* ready frame *)
@@ -2489,7 +2682,7 @@ let execute_call host run entry method_name params =
           | Plain | Idempotent -> host.handler.call_tool path input)
     | "search" -> Ok (search host.entries entry.input)
     | "fetch_begin" -> (
-        let url = string_field params "url" in
+        let url = Codemode_fetch.strip_fragment (string_field params "url") in
         if String.length url >= 11 && String.sub url 0 11 = "opencode://" then
           match Codemode.api_path url with
           | Error message -> Error (diagnostic "ExecutionFailure" message)
@@ -2530,9 +2723,20 @@ let execute_call host run entry method_name params =
                     (diagnostic "ExecutionFailure"
                        Codemode.api_unavailable_message))
         else
-          (* The guest performs the HTTP request and settles the
-             entry through fetch_end. *)
-          Ok (Message.Object [ ("seq", Message.Int entry.seq) ]))
+          match Codemode_fetch.validate_initial url with
+          | Error message -> Error (diagnostic "ExecutionFailure" message)
+          | Ok url -> (
+              match host.fetch_authorize with
+              | Some authorize -> (
+                  match authorize ~url ~save:(Permission.site url) with
+                  | Error message ->
+                      Error (diagnostic "ExecutionFailure" message)
+                  | Ok () ->
+                      Ok (Message.Object [ ("seq", Message.Int entry.seq) ]))
+              | None ->
+                  (* The guest performs the HTTP request and settles
+                     the entry through fetch_end. *)
+                  Ok (Message.Object [ ("seq", Message.Int entry.seq) ])))
     | "agent" when host.agent_durable <> None -> (
         let durable = Option.get host.agent_durable in
         let args =
@@ -2559,6 +2763,19 @@ let execute_call host run entry method_name params =
               if cancel then (try durable.agent_cancel data with _ -> ());
               Error (diagnostic "ExecutionFailure" "interrupted"))
             else durable.agent_wait data args)
+    | "fetch_check" -> (
+        let next = string_field params "url" in
+        let from = string_field params "redirectedFrom" in
+        match Codemode_fetch.validate_redirect ~from next with
+        | Error message -> Error (diagnostic "ExecutionFailure" message)
+        | Ok next -> (
+            match host.fetch_assert_not_denied with
+            | Some assert_not_denied -> (
+                match assert_not_denied ~url:next ~redirected_from:from with
+                | Error message ->
+                    Error (diagnostic "ExecutionFailure" message)
+                | Ok () -> Ok (Message.Object [ ("url", Message.String next) ]))
+            | None -> Ok (Message.Object [ ("url", Message.String next) ])))
     | ("agent" | "llm" | "agent_start" | "worker") as kind -> (
         match host.handler.agents with
         | None ->
@@ -4608,17 +4825,86 @@ let wait_job ?timeout_ms id =
   in
   loop ()
 
+(* catalog.ts + tool.ts catalog(): build the catalog inventory tree
+   from host entries (dotted paths nest into namespaces carrying
+   their descriptions; pinned tools list with signatures, unpinned
+   standalone tools go to Other, namespace tools only via search)
+   and render it for the model. *)
+let catalog_inventory (entries : tool_entry list) : Codemode.entry list =
+  let rec insert (nodes : Codemode.entry list) segments tool ns_desc =
+    match segments with
+    | [] -> nodes
+    | [ name ] ->
+        nodes
+        @ [
+            Codemode.Tool
+              {
+                Codemode.name;
+                description = tool.description;
+                signature = tool.signature;
+                pinned = tool.pinned;
+                order = 0;
+              };
+          ]
+    | name :: rest ->
+        let description =
+          match ns_desc with
+          | d :: _ when d <> "" -> Some d
+          | _ -> None
+        in
+        let rec go = function
+          | [] ->
+              [
+                Codemode.Namespace
+                  {
+                    name;
+                    description;
+                    tools =
+                      insert [] rest tool
+                        (match ns_desc with _ :: tl -> tl | [] -> []);
+                  };
+              ]
+          | Codemode.Namespace ns :: tail when ns.name = name ->
+              Codemode.Namespace
+                {
+                  ns with
+                  description =
+                    (match ns.description with
+                    | Some _ -> ns.description
+                    | None -> description);
+                  tools =
+                    insert ns.tools rest tool
+                      (match ns_desc with _ :: tl -> tl | [] -> []);
+                }
+              :: tail
+          | other :: tail -> other :: go tail
+        in
+        go nodes
+  in
+  List.fold_left
+    (fun nodes (tool : tool_entry) ->
+      insert nodes (String.split_on_char '.' tool.path) tool
+        tool.namespace_description)
+    [] entries
+
+let catalog_text entries =
+  Codemode.render_catalog (Codemode.build_catalog (catalog_inventory entries))
+
 (* ---------- execute tool registration (tool.ts) ---------- *)
 
 let tool_name = "execute"
 let tool_id = "opencode.tool.execute"
 
-let definition ?(mode = Codemode.plain_mode) ?(wait = false) () : Tool_loop.definition =
+let definition ?(mode = Codemode.plain_mode) ?(wait = false) ?entries () :
+    Tool_loop.definition =
   {
     name = tool_name;
     id = tool_id;
     description =
-      Codemode.execute_description ~full:mode.full ~repl:mode.repl ~wait;
+      Codemode.execute_description ~full:mode.full ~repl:mode.repl ~wait
+      ^ (match entries with
+        | Some entries -> "\n\n" ^ catalog_text entries
+        | None -> "");
     permission_action = "execute";
     codemode = Tool_loop.Direct;
     namespace = None;

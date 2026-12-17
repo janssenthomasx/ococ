@@ -800,9 +800,14 @@ let direct_tool ?description (definition : Tool_loop.definition) :
 
 (* Code Mode execute definition (codemode/tool.ts create): appended
    after the direct tools in Tool.snapshot definitions. *)
-let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false) () :
-    Provider_openai.tool =
-  let definition = Codemode_exec.definition ~mode ~wait () in
+let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
+    ?(gates = Tool_namespace.all_gates) ?artifact_description
+    ?(image = false) ?(video = false) () : Provider_openai.tool =
+  let entries =
+    Codemode_exec.registry_entries ~mode ~input_schemas:tool_schemas ~gates
+      ?artifact_description ~image ~video ()
+  in
+  let definition = Codemode_exec.definition ~mode ~wait ~entries () in
   if mode = Codemode.plain_mode && not wait then
     match
       List.find_opt (fun (name, _, _) -> name = "execute") Tool_wire.overrides
@@ -913,7 +918,7 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
         String.compare a.name b.name)
       direct
   in
-  if execute_denied then direct else direct @ [ execute_tool ~mode ~wait () ]
+  if execute_denied then direct else direct @ [ execute_tool ~mode ~wait ~gates ?artifact_description ~image ~video () ]
 
 let default_tools = model_tools ()
 

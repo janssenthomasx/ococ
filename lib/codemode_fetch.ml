@@ -64,3 +64,85 @@ let display args =
     | _ -> "GET"
   in
   (method_, js_string input)
+
+(* ---- fetch.ts request decisions ---- *)
+
+let strip_fragment url =
+  match String.index_opt url '#' with
+  | Some i -> String.sub url 0 i
+  | None -> url
+
+let scheme_of url =
+  match String.index_opt url ':' with
+  | Some i when i > 0 ->
+      Some (String.lowercase_ascii (String.sub url 0 i) ^ ":")
+  | _ -> None
+
+let has_credentials url =
+  match String.index_opt url ':' with
+  | None -> false
+  | Some i ->
+      let rest = String.sub url (i + 1) (String.length url - i - 1) in
+      if String.length rest >= 2 && String.sub rest 0 2 = "//" then
+        let authority = String.sub rest 2 (String.length rest - 2) in
+        let authority =
+          match String.index_opt authority '/' with
+          | Some j -> String.sub authority 0 j
+          | None -> authority
+        in
+        String.contains authority '@'
+      else false
+
+(* Initial URL validation (fetch.ts): file: and credential URLs are
+   refused before permission; opencode: is handled by the api path. *)
+let validate_initial url =
+  let url = strip_fragment url in
+  match scheme_of url with
+  | Some "file:" ->
+      Error "fetch cannot be used for filesystem access."
+  | _ when has_credentials url ->
+      Error "fetch cannot be used with credentials in the URL."
+  | _ -> Ok url
+
+let validate_redirect ~from:_ next =
+  match scheme_of next with
+  | Some ("http:" | "https:") ->
+      if has_credentials next then
+        Error "fetch cannot follow a redirect with credentials in the URL."
+      else Ok (strip_fragment next)
+  | Some protocol ->
+      Error
+        (Printf.sprintf "fetch cannot follow a redirect to %s URLs." protocol)
+  | None -> Error "fetch cannot follow a redirect to  URLs."
+
+let is_redirect_status status = List.mem status redirect_statuses
+
+(* redirected(): 303 (except HEAD) and 301/302 after POST become GET
+   without body/content headers; cross-origin drops credentials. *)
+let redirected_method ~status ~method_ =
+  let method_ = String.uppercase_ascii method_ in
+  if status = 303 && method_ <> "HEAD" then ("GET", true)
+  else if (status = 301 || status = 302) && method_ = "POST" then
+    ("GET", true)
+  else (method_, false)
+
+let origin_of url =
+  match String.index_opt url ':' with
+  | None -> url
+  | Some i ->
+      let rest = String.sub url (i + 1) (String.length url - i - 1) in
+      if String.length rest >= 2 && String.sub rest 0 2 = "//" then
+        let authority = String.sub rest 2 (String.length rest - 2) in
+        let authority =
+          match String.index_opt authority '/' with
+          | Some j -> String.sub authority 0 j
+          | None -> authority
+        in
+        let authority =
+          match String.rindex_opt authority '@' with
+          | Some j ->
+              String.sub authority (j + 1) (String.length authority - j - 1)
+          | None -> authority
+        in
+        String.lowercase_ascii (String.sub url 0 i) ^ "://" ^ authority
+      else url
