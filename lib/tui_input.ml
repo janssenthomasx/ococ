@@ -656,7 +656,34 @@ let filter_options mode query options =
           opt.value = query || List.mem query opt.aliases)
         ranked
     in
-    exact @ rest
+    (exact @ rest)
+    |> List.map (fun (opt : completion_option) ->
+           (* autocomplete.tsx matchedAlias: row shows the alias
+              the search matched, padded to the display width *)
+           if starts_with ("/" ^ query) opt.display then opt
+           else
+             match
+               List.find_opt (fun alias -> alias = query) opt.aliases
+               |> Option.fold
+                    ~none:
+                      (List.find_opt
+                         (fun alias -> starts_with query alias)
+                         opt.aliases)
+                    ~some:(fun alias -> Some alias)
+             with
+             | None -> opt
+             | Some alias ->
+                 let shown = "/" ^ alias in
+                 {
+                   opt with
+                   display =
+                     shown
+                     ^ String.make
+                         (max 0
+                            (String.length opt.display
+                            - String.length shown))
+                         ' ';
+                 })
   end
 
 let take n list = List.filteri (fun i _ -> i < n) list

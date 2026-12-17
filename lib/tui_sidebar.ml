@@ -771,6 +771,12 @@ let render_tabs_horizontal ?color ~width state =
   let width = max 1 width in
   let theme = state.theme in
   let enabled = Option.value color ~default:state.color_enabled in
+  (* session-tabs-model.ts adaptiveSessionTabLayout: roomy tabs
+     share the strip up to SESSION_TAB_MAX_WIDTH (32) plus the
+     number/spinner prefix slot; then the " + " add button *)
+  let count = max 1 (List.length state.tabs) in
+  let available = max 8 (width - 3) in
+  let cell_width = max 8 (min 32 (available / count)) in
   let cell tab =
     let selected = tab.session_id = state.active in
     let bg =
@@ -779,26 +785,26 @@ let render_tabs_horizontal ?color ~width state =
     in
     let fg = if selected then theme.text_base else theme.text_muted in
     let title = Option.value tab.title ~default:new_session_tab_title in
-    let visible = "   " ^ title ^ "   " in
-    Tui_theme.style ~enabled ~fg ~bg visible
+    let marker =
+      match tab.unread with
+      | Some Error_unread -> "●"
+      | Some Activity -> "▪"
+      | None -> if tab.busy then "●" else " "
+    in
+    let prefix = " " ^ marker ^ " " in
+    let title = truncate (max 1 (cell_width - 3)) title in
+    let visible = prefix ^ title in
+    let pad = max 0 (cell_width - text_width visible) in
+    Tui_theme.style ~enabled ~fg ~bg (visible ^ String.make pad ' ')
   in
   let cells = List.map cell state.tabs in
-  let visible_width =
-    List.fold_left
-      (fun acc tab ->
-        acc
-        + text_width
-            ("   "
-            ^ Option.value tab.title ~default:new_session_tab_title
-            ^ "   "))
-      0 state.tabs
-  in
   let add =
     Tui_theme.style ~enabled ~fg:theme.text_muted ~bg:theme.background_base
       " + "
   in
   let line = String.concat "" cells ^ add in
-  let pad = max 0 (width - visible_width - 3) in
+  let used = (cell_width * List.length state.tabs) + 3 in
+  let pad = max 0 (width - used) in
   truncate width
     (line
     ^ Tui_theme.style ~enabled ~bg:theme.background_base

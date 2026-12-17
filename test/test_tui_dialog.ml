@@ -75,7 +75,7 @@ let () =
         model_id = "claude-sonnet";
         name = "Claude Sonnet";
         favorite = true;
-        free = false;
+        free = false; detail_text = None; recent_rank = None;
       };
       {
         Tui_dialog.provider_id = "opencode";
@@ -83,7 +83,7 @@ let () =
         model_id = "free-1";
         name = "Free One";
         favorite = false;
-        free = true;
+        free = true; detail_text = None; recent_rank = None;
       };
     ]
   in

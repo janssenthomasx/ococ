@@ -44,7 +44,7 @@ let models : Tui_dialog.model_entry list =
       model_id = "muse-ember-1.1-free";
       name = "Ember Free";
       favorite = true;
-      free = true;
+      free = true; detail_text = None; recent_rank = None;
     };
     {
       provider_id = "anthropic";
@@ -52,7 +52,7 @@ let models : Tui_dialog.model_entry list =
       model_id = "claude-x";
       name = "Claude X";
       favorite = false;
-      free = false;
+      free = false; detail_text = None; recent_rank = None;
     };
   ]
 

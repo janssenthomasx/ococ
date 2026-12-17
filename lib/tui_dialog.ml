@@ -243,6 +243,8 @@ type model_entry = {
   name : string;
   favorite : bool;
   free : bool;
+  detail_text : string option; (* model-options.tsx ModelDetail facts *)
+  recent_rank : int option; (* model-preference recent order *)
 }
 
 (* dialog-model.tsx: title Select model, placeholder Search models,
@@ -253,6 +255,41 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
   if not connected then
     (* dialog-model-free.tsx: no connected provider -> Free models,
        flat list, description, connect provider action *)
+    (* dialog-model-free.tsx: favorites first, then most
+       recently used, then server order (preferred free first) *)
+    let preferred_rank model =
+      let preferred =
+        [ "big-pickle"; "deepseek-v4.1-flash-free";
+          "muse-spark-1.3-contributor-free" ]
+      in
+      let rec go i = function
+        | [] -> 100
+        | id :: rest -> if id = model.model_id then i else go (i + 1) rest
+      in
+      go 0 preferred
+    in
+    let models =
+      models
+      |> List.mapi (fun index model -> (index, model))
+      |> List.sort (fun (ia, a) (ib, b) ->
+             let favorite =
+               compare (not a.favorite) (not b.favorite)
+             in
+             if favorite <> 0 then favorite
+             else
+               let recent =
+                 compare
+                   (Option.value a.recent_rank ~default:max_int)
+                   (Option.value b.recent_rank ~default:max_int)
+               in
+               if recent <> 0 then recent
+               else
+                 let preferred =
+                   compare (preferred_rank a) (preferred_rank b)
+                 in
+                 if preferred <> 0 then preferred else compare ia ib)
+      |> List.map snd
+    in
     let options =
       models
       |> List.map (fun model ->
@@ -260,6 +297,7 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
                ~value:(model.provider_id ^ "/" ^ model.model_id)
                ~title:model.name
                ~search_description:model.provider_name
+               ?detail:model.detail_text
                ?footer:(if model.favorite then Some "*" else None)
                ~search_footer:(if model.favorite then "*" else "")
                ~search_text:(model.provider_name ^ " " ^ model.model_id)
@@ -282,6 +320,7 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
                  (if model.free && model.provider_id = "opencode" then "Free"
                   else model.provider_name)
                ~search_description:model.provider_name
+               ?detail:model.detail_text
                ?footer:(if model.favorite then Some "*" else None)
                ~search_footer:(if model.favorite then "*" else "")
                ~search_text:(model.provider_name ^ " " ^ model.model_id)
@@ -390,6 +429,39 @@ let drop_last_char s =
     in
     String.sub s 0 (go (len - 1))
   end
+
+(* dialog-select.tsx keymap: navigation/submit resolve through
+   the dialog.select.* keybind registry; escape/ctrl+c close,
+   backspace/typing filter. [key_string] is the canonical
+   config/keybind.ts notation for the event. *)
+let step_bound bindings key_string (state : state) key =
+  let bound name =
+    match key_string with
+    | Some ks -> Tui_keybind.matches bindings name ks
+    | None -> false
+  in
+  if bound "dialog.select.prev" then (move state (-1), Continue)
+  else if bound "dialog.select.next" then (move state 1, Continue)
+  else if bound "dialog.select.page_up" then (move state (-10), Continue)
+  else if bound "dialog.select.page_down" then (move state 10, Continue)
+  else if bound "dialog.select.home" then
+    ({ state with selected = 0 }, Continue)
+  else if bound "dialog.select.end" then
+    let count = List.length (visible_options state) in
+    ({ state with selected = max 0 (count - 1) }, Continue)
+  else if bound "dialog.select.submit" then
+    match selected_option state with
+    | None -> (state, Continue)
+    | Some item -> (state, Select (strip_suggested item.value))
+  else
+    match key with
+    | Escape | Ctrl_c -> (state, Close)
+    | Backspace ->
+        ( { state with filter = drop_last_char state.filter; selected = 0 },
+          Continue )
+    | Char text ->
+        ({ state with filter = state.filter ^ text; selected = 0 }, Continue)
+    | _ -> (state, Continue)
 
 let step (state : state) key =
   match key with
@@ -600,11 +672,11 @@ let header_height ~width (state : state) =
 
 let detail_text (state : state) =
   match selected_option state with
-  | Some item -> item.detail
+  | Some (item : item) -> item.detail
   | None -> None
 
 let has_detail (state : state) =
-  List.exists (fun item -> item.detail <> None) (visible_options state)
+  List.exists (fun (item : item) -> item.detail <> None) (visible_options state)
 
 let layout ~width ~height (state : state) =
   let width = max 1 width and height = max 1 height in

@@ -60,7 +60,50 @@ let empty_data =
 (* dialog-model.tsx entries from the usable catalog: enabled chat
    models, free = every cost tier input 0 (the opencode free
    models when signed out). Provider name is the category. *)
+(* model-options.tsx ModelDetail: input modalities, context
+   window, Reasoning when variants exist (price omitted in the
+   free dialog, shown as Free/price in the connected one) *)
+let model_detail (model : Models_catalog.model_info) =
+  let tokens value =
+    if value >= 1_000_000 then
+      Printf.sprintf "%.1fM" (float_of_int value /. 1_000_000.)
+    else if value >= 1_000 then
+      Printf.sprintf "%dK" (int_of_float (Float.round (float_of_int value /. 1000.)))
+    else string_of_int value
+  in
+  let modality value =
+    if value = "pdf" then "PDF"
+    else String.capitalize_ascii value
+  in
+  let facts =
+    List.filter
+      (fun fact -> fact <> "")
+      [
+        String.concat ", " (List.map modality model.capabilities.input);
+        tokens model.limit_context;
+        (if model.variants <> [] then "Reasoning" else "");
+      ]
+  in
+  match facts with [] -> None | _ -> Some (String.concat " · " facts)
+
 let models_of_catalog (catalog : Models_catalog.catalog) =
+  let preference = Model_preference.load () in
+  let is_favorite provider_id model_id =
+    List.exists
+      (fun (item : Model_preference.model) ->
+        item.provider_id = provider_id && item.model_id = model_id)
+      preference.favorite
+  in
+  let recent_rank provider_id model_id =
+    let rec go index = function
+      | [] -> None
+      | (item : Model_preference.model) :: rest ->
+          if item.provider_id = provider_id && item.model_id = model_id
+          then Some index
+          else go (index + 1) rest
+    in
+    go 0 preference.recent
+  in
   List.concat_map
     (fun (snapshot : Models_catalog.snapshot) ->
       snapshot.models
@@ -72,7 +115,9 @@ let models_of_catalog (catalog : Models_catalog.catalog) =
                provider_name = snapshot.provider.name;
                model_id = model.model_id;
                name = model.name;
-               favorite = false;
+               favorite = is_favorite model.provider_id model.model_id;
+               detail_text = model_detail model;
+               recent_rank = recent_rank model.provider_id model.model_id;
                free =
                  model.cost <> []
                  && List.for_all
@@ -265,6 +310,14 @@ let data_of ?(commands = Tui_dialog.default_commands)
 
 let create_state ?width ?height ?agent ?model ?provider ?variant
     ?color_enabled ~directory ~data session =
+  let variant =
+    match (variant, provider, model) with
+    | Some _, _, _ -> variant
+    | None, Some provider_id, Some model_id ->
+        Model_preference.resolve_variant (Model_preference.load ())
+          { Model_preference.provider_id; model_id }
+    | None, _, _ -> None
+  in
   let theme =
     match Tui_themes.resolve data.themes data.theme_name data.theme_mode with
     | Ok theme -> theme
@@ -999,7 +1052,17 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              connect_polling := active;
              loop ()
          | Composer_select _ | Composer_interrupt _ -> loop ()
-         | Variant_selected _ | Mcp_selected _ | Skill_selected _
+         | Variant_selected variant ->
+             let tui = (!state).live.app.tui in
+             if tui.Tui.provider <> "" && tui.Tui.model <> "" then
+               Model_preference.save_variant
+                 {
+                   Model_preference.provider_id = tui.Tui.provider;
+                   model_id = tui.Tui.model;
+                 }
+                 variant;
+             loop ()
+         | Mcp_selected _ | Skill_selected _
          | Setting_open_picker _ -> loop ()
          | Setting_changed (id, value) ->
              hooks.on_setting_changed id value;

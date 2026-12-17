@@ -3658,10 +3658,13 @@ let autocomplete_lines ?color ~width state =
       let theme = (tui state).Tui.theme in
       let bg = theme.background_raised_base in
       let line fg bold visible =
-        let visible = Tui.truncate width visible in
+        (* autocomplete.tsx: right border in border.base *)
+        let inner = max 1 (width - 1) in
+        let visible = Tui.truncate inner visible in
         styled ?color state ~fg ~bg ~bold visible
         ^ styled ?color state ~bg
-            (String.make (max 0 (width - Tui.text_width visible)) ' ')
+            (String.make (max 0 (inner - Tui.text_width visible)) ' ')
+        ^ styled ?color state ~fg:theme.border_base ~bg "┃"
       in
       if ac.options = [] then
         [
@@ -3745,29 +3748,12 @@ let prompt_lines ?color ~width ~height state =
         ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
     ]
 
-let content_lines ?color ~width ~height state =
-  if Tui_live.awaiting_permission state.live then
+let content_lines_inner ?color ~width ~height state =
+  let live_lines =
     Tui_live.render_lines ?color ~width ~height state.live
+  in
+  if Tui_live.awaiting_permission state.live then live_lines
   else
-    (* running footer is the interrupt hint row (tui_live bottom);
-       computing it directly avoids rendering the whole transcript
-       a second time just to take its last line *)
-    let footer =
-      let tui = tui state in
-      let color = Option.value color ~default:tui.Tui.color_enabled in
-      let armed = state.live.Tui_live.interrupt_armed_at <> None in
-      let hint =
-        Tui_message.interrupt_hint ~color ~theme:tui.Tui.theme ~armed ()
-      in
-      hint
-      ^ String.make
-          (max 0
-             (width
-             - Tui.text_width
-                 (if armed then "esc again to interrupt"
-                  else "esc interrupt")))
-          ' '
-    in
     (* independent transcript scroll state: full unsliced body,
        windowed by transcript_offset (None = sticky bottom) *)
     let body =
@@ -3797,7 +3783,38 @@ let content_lines ?color ~width ~height state =
     (* component/prompt footer row sits directly under the prompt:
        location left, hints right (feature-plugins/prompt/footer) *)
     let prompt_footer =
-      if is_running state then [ footer ]
+      if is_running state then
+        (* prompt/index.tsx running footer: spinner + esc
+           interrupt left, shortcut hints right; no location *)
+        let theme = (tui state).Tui.theme in
+        let left_visible = "  esc interrupt" in
+        let hints =
+          if prompt_width >= 44 then "shift+tab agents  ctrl+p commands"
+          else ""
+        in
+        let gap =
+          max 1 (prompt_width - String.length left_visible
+                 - String.length hints)
+        in
+        [
+          center_prompt
+            [
+              " "
+              ^ Tui_message.spinner_line
+                  ~color:(Option.value color
+                            ~default:(tui state).Tui.color_enabled)
+                  ~theme ~frame:state.live.frame ""
+              ^ " "
+              ^ Tui_message.interrupt_hint
+                  ~color:(Option.value color
+                            ~default:(tui state).Tui.color_enabled)
+                  ~theme
+                  ~armed:(state.live.interrupt_armed_at <> None) ()
+              ^ String.make gap ' '
+              ^ styled ?color state ~fg:theme.text_muted hints;
+            ]
+          |> List.hd;
+        ]
       else
         center_prompt
           [ Tui.footer_line ?color ~width:prompt_width (tui state) ]
@@ -3863,10 +3880,21 @@ let content_lines ?color ~width ~height state =
       let slack = max 0 (avail - List.length block) in
       let top = min slack (max 0 ((slack - 3) / 2) + 3) in
       let bottom_spacer = slack - top in
-      List.init top (fun _ -> Tui.pad width "")
-      @ block
-      @ List.init bottom_spacer (fun _ -> Tui.pad width "")
-      @ [ Tui.pad width ""; home_footer; Tui.pad width "" ]
+      let lines =
+        List.init top (fun _ -> Tui.pad width "")
+        @ block
+        @ List.init bottom_spacer (fun _ -> Tui.pad width "")
+        @ [ Tui.pad width ""; home_footer; Tui.pad width "" ]
+      in
+      (* routes/home.tsx: full-screen background.base *)
+      let theme = (tui state).Tui.theme in
+      List.map
+        (fun line ->
+          let visible = Tui.text_width line in
+          styled ?color state ~bg:theme.background_base line
+          ^ styled ?color state ~bg:theme.background_base
+              (String.make (max 0 (width - visible)) ' '))
+        lines
     else
       let bottom =
         autocomplete @ composer @ prompt @ prompt_footer
@@ -3892,6 +3920,17 @@ let content_lines ?color ~width ~height state =
       in
       body @ bottom
 
+
+(* routes/session/index.tsx: session column paddingLeft/Right
+   2 (1 under width 44); home keeps its centered layout *)
+let content_lines ?color ~width ~height state =
+  if is_home state then content_lines_inner ?color ~width ~height state
+  else
+    let pad = if width < 44 then 1 else 2 in
+    let inner = max 1 (width - (2 * pad)) in
+    content_lines_inner ?color ~width:inner ~height state
+    |> List.map (fun line ->
+           String.make pad ' ' ^ line ^ String.make pad ' ')
 
 (* --- feature-plugin panel rendering --- *)
 
@@ -5630,23 +5669,21 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                 in
                 let reopen state = open_panel state Diff in
                 match key with
-                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                | _ when bound state "diff.close" event && not state.diff_g_pending ->
                     (close_dialog state, Continue)
-                | Tui_dialog.Char "q" when not state.diff_g_pending ->
-                    (close_dialog state, Continue)
-                | Tui_dialog.Char "?" ->
+                | Tui_dialog.Ctrl_c -> (close_dialog state, Continue)
+                | _ when bound state "diff.help" event ->
                     (reopen { state with diff_help = not state.diff_help },
                      Continue)
                 | _ when state.diff_help -> (state, Continue)
                 | _
-                  when (match event with
-                        | `Key (`Arrow (`Down | `Up), mods) ->
-                            List.mem `Meta mods
-                        | _ -> false) ->
+                  when (bound state "diff.next_file" event
+                        || bound state "diff.previous_file" event)
+                       && (match event with
+                           | `Key (`Arrow _, _) -> true
+                           | _ -> false) ->
                     let offset =
-                      match event with
-                      | `Key (`Arrow `Down, _) -> 1
-                      | _ -> -1
+                      if bound state "diff.next_file" event then 1 else -1
                     in
                     (match
                        Tui_feature.move_patch_file_index ordered current_file
@@ -5664,7 +5701,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                                },
                              Continue )
                          else (reopen (scroll_to_file index), Continue))
-                | Tui_dialog.Down | Tui_dialog.Char "j" ->
+                | _ when bound state "diff.down" event ->
                     ( reopen
                         {
                           (clear_selection state) with
@@ -5672,7 +5709,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           diff_g_pending = false;
                         },
                       Continue )
-                | Tui_dialog.Up | Tui_dialog.Char "k" ->
+                | _ when bound state "diff.up" event ->
                     ( reopen
                         {
                           (clear_selection state) with
@@ -5680,35 +5717,21 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           diff_g_pending = false;
                         },
                       Continue )
-                | Tui_dialog.Page_down ->
+                | _ when bound state "diff.page.down" event ->
                     ( reopen
                         {
                           (clear_selection state) with
                           diff_scroll = clamp_scroll (state.diff_scroll + view);
                         },
                       Continue )
-                | Tui_dialog.Page_up ->
+                | _ when bound state "diff.page.up" event ->
                     ( reopen
                         {
                           (clear_selection state) with
                           diff_scroll = clamp_scroll (state.diff_scroll - view);
                         },
                       Continue )
-                | _ when Tui_notty.is_ctrl 'f' event ->
-                    ( reopen
-                        {
-                          (clear_selection state) with
-                          diff_scroll = clamp_scroll (state.diff_scroll + view);
-                        },
-                      Continue )
-                | _ when Tui_notty.is_ctrl 'b' event ->
-                    ( reopen
-                        {
-                          (clear_selection state) with
-                          diff_scroll = clamp_scroll (state.diff_scroll - view);
-                        },
-                      Continue )
-                | Tui_dialog.Ctrl_d ->
+                | _ when bound state "diff.half_page.down" event ->
                     ( reopen
                         {
                           (clear_selection state) with
@@ -5717,7 +5740,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                               (state.diff_scroll + max 1 (view / 2));
                         },
                       Continue )
-                | _ when Tui_notty.is_ctrl 'u' event ->
+                | _ when bound state "diff.half_page.up" event ->
                     ( reopen
                         {
                           (clear_selection state) with
@@ -5726,18 +5749,21 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                               (state.diff_scroll - max 1 (view / 2));
                         },
                       Continue )
-                | Tui_dialog.Home ->
+                | _ when bound state "diff.first" event ->
                     ( reopen
                         { (clear_selection state) with diff_scroll = 0 },
                       Continue )
-                | Tui_dialog.End | Tui_dialog.Char "G" ->
+                | _ when bound state "diff.last" event ->
                     ( reopen
                         {
                           (clear_selection state) with
                           diff_scroll = max_scroll;
                         },
                       Continue )
-                | Tui_dialog.Char "g" ->
+                | Tui_dialog.Char "g"
+                  when List.mem "gg"
+                         (Tui_keybind.keys_for state.screens.keybinds
+                            "diff.first") ->
                     if state.diff_g_pending then
                       ( reopen
                           {
@@ -5748,8 +5774,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                         Continue )
                     else
                       (reopen { state with diff_g_pending = true }, Continue)
-                | Tui_dialog.Char "]" | Tui_dialog.Char "[" ->
-                    let offset = if key = Tui_dialog.Char "]" then 1 else -1 in
+                | _ when bound state "diff.next_hunk" event
+                         || bound state "diff.previous_hunk" event ->
+                    let offset =
+                      if bound state "diff.next_hunk" event then 1 else -1
+                    in
                     (match
                        Tui_feature.jump_hunk ~anchors:hunk_anchors
                          ~selected:state.diff_hunk
@@ -5772,8 +5801,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                                        file_index);
                              },
                            Continue ))
-                | Tui_dialog.Char "n" | Tui_dialog.Char "p" ->
-                    let offset = if key = Tui_dialog.Char "n" then 1 else -1 in
+                | _ when bound state "diff.next_file" event
+                         || bound state "diff.previous_file" event ->
+                    let offset =
+                      if bound state "diff.next_file" event then 1 else -1
+                    in
                     (match
                        Tui_feature.move_patch_file_index ordered current_file
                          offset
@@ -5790,7 +5822,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                                },
                              Continue )
                          else (reopen (scroll_to_file index), Continue))
-                | Tui_dialog.Char "m" -> (
+                | _ when bound state "diff.mark_reviewed" event -> (
                     match current_file with
                     | None -> (state, Continue)
                     | Some index -> (
@@ -5835,12 +5867,12 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                               ( reopen
                                   { state with diff_selected = Some index },
                                 Continue )))
-                | Tui_dialog.Char "b" ->
+                | _ when bound state "diff.toggle_file_tree" event ->
                     if width state < 110 then (state, Continue)
                     else
                       ( reopen { state with diff_tree = not state.diff_tree },
                         Continue )
-                | Tui_dialog.Char "s" ->
+                | _ when bound state "diff.single_patch" event ->
                     if state.diff_single then
                       ( reopen
                           { state with diff_single = false; diff_hunk = None },
@@ -5855,9 +5887,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                             diff_hunk = None;
                           },
                         Continue )
-                | Tui_dialog.Char "d" ->
+                | _ when bound state "diff.switch_source" event ->
                     (open_dialog state Diff_source, Continue)
-                | Tui_dialog.Char "v" ->
+                | _ when bound state "diff.toggle_view" event ->
                     if width state < 100 then (state, Continue)
                     else
                       ( reopen
@@ -5869,7 +5901,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                             diff_hunk = None;
                           },
                         Continue )
-                | Tui_dialog.Char "f" -> (state, Continue)
+                | _ when bound state "diff.toggle_fullscreen" event -> (state, Continue)
                 | Tui_dialog.Left | Tui_dialog.Right -> (
                     (* file tree directory toggle for the selected
                        file's parent chain *)
@@ -6175,7 +6207,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             | None -> (state, Continue))
         | Some (kind, dialog) -> (
             let dialog, action =
-              Tui_dialog.step dialog (Tui_notty.dialog_key_of_event event)
+              Tui_dialog.step_bound state.screens.keybinds
+                (event_key_string event) dialog
+                (Tui_notty.dialog_key_of_event event)
             in
             match action with
             | Tui_dialog.Continue ->
