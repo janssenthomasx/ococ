@@ -423,12 +423,24 @@ let location_data state value =
 
 let no_content = { Http_server.status = 204; headers = []; body = "" }
 
+(* TaggedError encode order follows protocol/errors.ts field order:
+   InvalidRequest/Conflict/ServiceUnavailable/Unknown put message
+   first, Rpc puts type then message then data, the rest put their
+   id fields before message. *)
 let error tag fields message =
   let status = Option.value (Protocol.error_status tag) ~default:500 in
-  json ~status
-    (Json.Object
-       (("_tag", Json.String tag) :: fields
-       @ [ ("message", Json.String message) ]))
+  let ordered =
+    match tag with
+    | "InvalidRequestError" | "ConflictError" | "ServiceUnavailableError"
+    | "UnknownError" ->
+        ("message", Json.String message) :: fields
+    | "RpcError" | "RpcInternalError" ->
+        let type_field = List.filter (fun (k, _) -> k = "type") fields in
+        let rest = List.filter (fun (k, _) -> k <> "type") fields in
+        type_field @ [ ("message", Json.String message) ] @ rest
+    | _ -> fields @ [ ("message", Json.String message) ]
+  in
+  json ~status (Json.Object (("_tag", Json.String tag) :: ordered))
 
 let invalid ?field ?kind message =
   error "InvalidRequestError"
@@ -3121,67 +3133,19 @@ let fs_find state request =
       (Option.bind (Http_server.query_param request "limit") int_of_string_opt)
       ~default:50
   in
-  (* filesystem/search.ts: fuzzysort over the recursive index;
-     directories carry a trailing separator. Hidden entries are
-     indexed; .git internals are not walked. *)
-  let files = ref [] in
-  let directories = ref [] in
-  let rec walk relative absolute depth =
-    if depth <= 32 && List.length !files + List.length !directories < 100000
-    then
-      match (try Some (Sys.readdir absolute) with Sys_error _ -> None) with
-      | None -> ()
-      | Some names ->
-          Array.iter
-            (fun name ->
-              if name <> ".git" then
-                let child_rel =
-                  if relative = "" then name else relative ^ "/" ^ name
-                in
-                let child_abs = absolute ^ "/" ^ name in
-                match
-                  (try Some (Unix.lstat child_abs)
-                   with Unix.Unix_error _ -> None)
-                with
-                | Some stat when stat.Unix.st_kind = Unix.S_DIR ->
-                    directories := (child_rel ^ "/") :: !directories;
-                    walk child_rel child_abs (depth + 1)
-                | Some stat when stat.Unix.st_kind = Unix.S_REG ->
-                    files := child_rel :: !files
-                | _ -> ())
-            names
-  in
-  walk "" (normalize_path directory) 0;
-  let items =
-    match kind with
-    | Some "file" -> List.rev !files
-    | Some "directory" -> List.rev !directories
-    | _ -> List.rev !files @ List.rev !directories
-  in
+  (* filesystem/search.ts: FFF indexer in VCS locations, ripgrep +
+     fuzzysort elsewhere; both over the ignore-aware index. *)
   let ranked =
-    if query = "" then []
-    else
-      let arr = Array.of_list items in
-      Fuzzy.go ~limit
-        ~keys:(fun item -> [ Some item ])
-        ~score_fn:(fun _scores combined _index -> combined)
-        query items
-      |> List.map (fun i -> arr.(i))
+    Fs_search.find ~directory:(normalize_path directory) ~query ~kind ~limit
   in
   location_data_at directory
     (Json.Array
        (List.map
-          (fun path ->
+          (fun (entry : Fs_search.entry) ->
             Json.Object
               [
-                ("path", Json.String path);
-                ( "type",
-                  Json.String
-                    (if
-                       String.length path > 0
-                       && path.[String.length path - 1] = '/'
-                     then "directory"
-                     else "file") );
+                ("path", Json.String entry.path);
+                ("type", Json.String entry.kind);
               ])
           ranked))
 
@@ -3962,8 +3926,18 @@ let vcs_init state request =
 
 (* --- websearch.query (handlers/websearch.ts) --- *)
 
+(* handlers/websearch.ts catchTags: ProviderRequired / NotFound /
+   Disabled are InvalidRequest kinds, Request is 503 with the
+   provider as service. The executor reports the tagged error, not
+   a flattened message. *)
+type websearch_error =
+  | Websearch_provider_required
+  | Websearch_provider_not_found of string
+  | Websearch_disabled
+  | Websearch_request_failed of string
+
 let websearch_executor_hook :
-    (Json.t -> (Json.t, string) result) option ref =
+    (Json.t -> (Json.t, websearch_error) result) option ref =
   ref None
 
 let websearch_query state request =
@@ -3986,29 +3960,23 @@ let websearch_query state request =
           | Some executor -> (
               match executor payload with
               | Ok result -> location_data_at directory result
-              | Error _ ->
-                  let id =
-                    Option.value provider_id
-                      ~default:
-                        (match providers with
-                        | first :: _ ->
-                            Option.value (string_field first "id") ~default:""
-                        | [] -> "")
-                  in
+              | Error Websearch_provider_required ->
+                  invalid ~kind:"websearch_provider_required"
+                    ~field:"providerID" "Web search provider is required"
+              | Error (Websearch_provider_not_found id) ->
+                  invalid ~kind:"websearch_provider_not_found"
+                    ~field:"providerID"
+                    ("Web search provider not found: " ^ id)
+              | Error Websearch_disabled ->
+                  invalid ~kind:"websearch_disabled" "Web search is disabled"
+              | Error (Websearch_request_failed id) ->
                   unavailable id ("Web search request failed: " ^ id))
           | None ->
-              if provider_id = None && providers = [] then
+              if provider_id = None then
                 invalid ~kind:"websearch_provider_required"
                   ~field:"providerID" "Web search provider is required"
               else
-                let id =
-                  Option.value provider_id
-                    ~default:
-                      (match providers with
-                      | first :: _ ->
-                          Option.value (string_field first "id") ~default:""
-                      | [] -> "")
-                in
+                let id = Option.value provider_id ~default:"" in
                 unavailable id ("Web search request failed: " ^ id)))
 
 (* --- rpc.call (handlers/rpc.ts) --- *)
@@ -5198,6 +5166,11 @@ let integration_handler state request operation params =
         if operation = "integration.oauth.status" then "OAuth"
         else "Command"
       in
+      (* Order (probed v2.5.1): payload decode, then integration
+         existence, then the attempt. *)
+      match find_integration state integration_id with
+      | None -> Some (integration_not_found integration_id)
+      | Some _ -> (
       match Hashtbl.find_opt connect_attempts attempt_id with
       | Some attempt when attempt.integration_id = integration_id ->
           let executor = oauth_executor state in
@@ -5244,18 +5217,14 @@ let integration_handler state request operation params =
                  ("integrationID", Json.String integration_id);
                  ("attemptID", Json.String attempt_id);
                ]
-               (label ^ " attempt not found: " ^ attempt_id)))
+               (label ^ " attempt not found: " ^ attempt_id))))
   | "integration.oauth.complete" -> (
+      match find_integration state integration_id with
+      | None -> Some (integration_not_found integration_id)
+      | Some _ -> (
       match Hashtbl.find_opt connect_attempts attempt_id with
-      | None ->
-          Some
-            (error "IntegrationAttemptNotFoundError"
-               [
-                 ("integrationID", Json.String integration_id);
-                 ("attemptID", Json.String attempt_id);
-               ]
-               ("OAuth attempt not found: " ^ attempt_id))
-      | Some attempt -> (
+      | Some attempt when attempt.integration_id = integration_id -> (
+
           match parse_body request with
           | Error response -> Some response
           | Ok payload ->
@@ -5276,7 +5245,15 @@ let integration_handler state request operation params =
                 | Error message ->
                     Some
                       (invalid ~kind:"integration_authorization"
-                         message))))
+                         message)))
+      | _ ->
+          Some
+            (error "IntegrationAttemptNotFoundError"
+               [
+                 ("integrationID", Json.String integration_id);
+                 ("attemptID", Json.String attempt_id);
+               ]
+               ("OAuth attempt not found: " ^ attempt_id))))
   | "integration.oauth.cancel" | "integration.command.cancel" ->
       let executor = oauth_executor state in
       if operation = "integration.oauth.cancel" then

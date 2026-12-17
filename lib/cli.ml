@@ -2174,6 +2174,10 @@ let catalog_fetch_of (paths : Global_paths.t) =
   (options, Catalog_fetch.create options)
 
 let load_catalog (paths : Global_paths.t) =
+  (* Simulation backend (simulation/src/backend): the models route
+     answers an empty catalog; providers come from seeded config. *)
+  if simulation_enabled () then []
+  else
   let options, fetch = catalog_fetch_of paths in
   match Catalog_fetch.get fetch with
   | Error _ -> []
@@ -2200,8 +2204,10 @@ let load_catalog (paths : Global_paths.t) =
    for commands the original answers from the already-running
    service without waiting on a catalog fetch (auth export). *)
 let load_catalog_cached (paths : Global_paths.t) =
-  let _options, fetch = catalog_fetch_of paths in
-  match Catalog_fetch.get fetch with Error _ -> [] | Ok base -> base
+  if simulation_enabled () then []
+  else
+    let _options, fetch = catalog_fetch_of paths in
+    match Catalog_fetch.get fetch with Error _ -> [] | Ok base -> base
 
 (* Config discovery/load only, without store/catalog/plugins:
    for flag checks the original resolves before starting or
@@ -11362,103 +11368,81 @@ let execute_server_command ctx ~directory ~mcp_registry ~session_id ~name
               end))
 
 let generate_for_session ctx ~session_id ~prompt ~payload =
+  (* handlers/session.ts session.generate: the v2.5.1 payload is
+     {prompt} only; excess keys (model/history/system/output/files/
+     skills) are stripped by decode, never read here. Errors map to
+     ServiceUnavailableError with error.message verbatim, so the
+     raw provider message wins over session-error wording. *)
+  ignore payload;
   match Session_store.get ctx.store session_id with
   | None -> Error ("Session not found: " ^ session_id)
   | Some session -> (
-      let model =
-        match command_model_of_json (Json.find "model" payload) with
-        | Some model -> model
-        | None -> (
+      let agent_id =
+        Option.value session.agent ~default:Session.default_agent
+      in
+      match Agent.resolve ctx.agents (Some agent_id) with
+      | None -> Error (Printf.sprintf "Agent not found: %S" agent_id)
+      | Some agent ->
+          let model =
             match session.model with
             | Some model -> model
             | None -> (
                 match default_model_ref ctx with
                 | Some model -> model
                 | None ->
-                    { Message.id = ""; providerID = ""; variant = None }))
-      in
-      let agent_id =
-        Option.value session.agent ~default:Session.default_agent
-      in
-      let history =
-        Json.find "history" payload <> Some (Json.Bool false)
-      in
-      let system_extra = json_string_field payload "system" in
-      let output_schema = Json.find "output" payload in
-      let prompt_text =
-        match output_schema with
-        | Some schema ->
-            prompt
-            ^ "\n\nRespond with a single JSON object matching this JSON \
-               Schema:\n"
-            ^ Json.to_string schema
-        | None -> prompt
-      in
-      let request : Session_runner.request =
-        {
-          session_id;
-          agent = agent_info ctx agent_id;
-          model;
-          step = 1;
-          attempt = 1;
-          last_step = false;
-          system =
-            (match system_extra with
-            | Some extra -> [ extra ]
-            | None -> []);
-          history =
-            (if history then Session.history session else [])
-            @ [ Message.user prompt_text ];
-        }
-      in
-      let text = Buffer.create 256 in
-      let usage = ref None in
-      match
-        Runner_routing.stream
-          ~on_event:(function
-            | Turn.Text_delta { text = delta; _ } ->
-                Buffer.add_string text delta
-            | Turn.Step_finish { usage = step_usage; _ }
-            | Turn.Finish { usage = step_usage; _ } ->
-                if step_usage <> None then usage := step_usage
-            | _ -> ())
-          (runner_config ~session ctx) request
-      with
-      | Error error -> Error error.Session_runner.error.message
-      | Ok _ ->
-          let text = Buffer.contents text in
-          let tokens = Turn.tokens_of_usage !usage in
-          let number value =
-            Json.Number (Printf.sprintf "%g" value)
+                    { Message.id = ""; providerID = ""; variant = None })
           in
-          let fields =
-            [
-              ("text", Json.String text);
-              ( "tokens",
-                Json.Object
-                  [
-                    ("input", number tokens.input);
-                    ("output", number tokens.output);
-                    ("reasoning", number tokens.reasoning);
-                    ( "cache",
-                      Json.Object
-                        [
-                          ("read", number tokens.cache_read);
-                          ("write", number tokens.cache_write);
-                        ] );
-                  ] );
-              ("cost", Json.Number "0");
-            ]
+          let request : Session_runner.request =
+            {
+              session_id;
+              agent;
+              model;
+              step = 1;
+              attempt = 1;
+              last_step = false;
+              system = [];
+              history = Session.history session @ [ Message.user prompt ];
+            }
           in
-          let fields =
-            match output_schema with
-            | None -> fields
-            | Some _ -> (
-                match Json.parse (String.trim text) with
-                | Ok output -> fields @ [ ("output", output) ]
-                | Error _ -> fields)
-          in
-          Ok (Json.Object fields))
+          let text = Buffer.create 256 in
+          let usage = ref None in
+          match
+            Runner_routing.stream
+              ~on_event:(function
+                | Turn.Text_delta { text = delta; _ } ->
+                    Buffer.add_string text delta
+                | Turn.Step_finish { usage = step_usage; _ }
+                | Turn.Finish { usage = step_usage; _ } ->
+                    if step_usage <> None then usage := step_usage
+                | _ -> ())
+              (runner_config ~session ctx) request
+          with
+          | Error error ->
+              Error
+                (Option.value error.Session_runner.raw_message
+                   ~default:error.Session_runner.error.message)
+          | Ok _ ->
+              let tokens = Turn.tokens_of_usage !usage in
+              let number value = Json.Number (Printf.sprintf "%g" value) in
+              Ok
+                (Json.Object
+                   [
+                     ("text", Json.String (Buffer.contents text));
+                     ( "tokens",
+                       Json.Object
+                         [
+                           ("input", number tokens.input);
+                           ("output", number tokens.output);
+                           ("reasoning", number tokens.reasoning);
+                           ( "cache",
+                             Json.Object
+                               [
+                                 ("read", number tokens.cache_read);
+                                 ("write", number tokens.cache_write);
+                               ] );
+                         ] );
+                     ("cost", Json.Number "0");
+                   ]))
 
 (* Automation watch re-authorization + MCP follow source +
    authorizing-agent lookup (automation.ts checkWatch /
@@ -11651,7 +11635,7 @@ let configure_server_hooks ctx ~directory ~mcp_registry =
     Some
       (fun payload ->
         match json_string_field payload "query" with
-        | None -> Error "query is required"
+        | None -> Error Server_gap.Websearch_provider_required
         | Some query -> (
             let service = websearch_service_of ctx in
             match
@@ -11695,9 +11679,15 @@ let configure_server_hooks ctx ~directory ~mcp_registry =
                      ])
             | Error error ->
                 Error
-                  (Tool_web.Websearch.request_error_message
-                     { Tool_web.Websearch.query }
-                     error)));
+                  (match error with
+                   | Tool_web.Websearch.Provider_required ->
+                       Server_gap.Websearch_provider_required
+                   | Tool_web.Websearch.Provider_not_found id ->
+                       Server_gap.Websearch_provider_not_found id
+                   | Tool_web.Websearch.Disabled ->
+                       Server_gap.Websearch_disabled
+                   | Tool_web.Websearch.Request { provider_id; _ } ->
+                       Server_gap.Websearch_request_failed provider_id)));
   Server_gap.seed Server_gap.default_state "websearch"
     (List.map
        (fun (provider : Tool_hooks.Websearch.provider) ->
@@ -12883,28 +12873,32 @@ let entry_matches spec = function
   | Json.Object fields -> List.assoc_opt "package" fields = Some (Json.String spec)
   | _ -> false
 
-let write_plugins path fields entries =
-  let fields =
-    if List.mem_assoc "plugins" fields then
-      List.map
-        (fun (key, value) ->
-          if key = "plugins" then (key, Json.Array entries) else (key, value))
-        fields
-    else fields @ [ ("plugins", Json.Array entries) ]
+(* writePluginConfig/removePluginConfig edit the JSONC document in
+   place (jsonc-parser modify/applyEdits): comments and formatting
+   outside the plugins array survive. *)
+let write_plugins path text entries =
+  let updated =
+    match Jsonc_edit.modify text [ "plugins" ] (Json.Array entries) with
+    | Some updated -> updated
+    | None ->
+        Json.to_string_pretty
+          (Json.Object [ ("plugins", Json.Array entries) ])
   in
-  write_file_atomic path (Json.to_string_pretty (Json.Object fields) ^ "\n")
+  write_file_atomic path
+    (if String.ends_with ~suffix:"\n" updated then updated
+     else updated ^ "\n")
 
 (* writePluginConfig: returns whether the config changed. *)
 let write_plugin_config path spec =
   match plugins_of_config_text path with
   | Error _ as error -> error
   | Ok (`Missing, _) ->
-      write_plugins path [] [ Json.String spec ];
+      write_plugins path "{}" [ Json.String spec ];
       Ok true
-  | Ok (`Present (_, fields), entries) ->
+  | Ok (`Present (text, _), entries) ->
       if List.exists (entry_matches spec) entries then Ok false
       else begin
-        write_plugins path fields (entries @ [ Json.String spec ]);
+        write_plugins path text (entries @ [ Json.String spec ]);
         Ok true
       end
 
@@ -12912,10 +12906,10 @@ let remove_plugin_config path spec =
   match plugins_of_config_text path with
   | Error _ as error -> error
   | Ok (`Missing, _) -> Ok false
-  | Ok (`Present (_, fields), entries) ->
+  | Ok (`Present (text, _), entries) ->
       if not (List.exists (entry_matches spec) entries) then Ok false
       else begin
-        write_plugins path fields
+        write_plugins path text
           (List.filter (fun entry -> not (entry_matches spec entry)) entries);
         Ok true
       end

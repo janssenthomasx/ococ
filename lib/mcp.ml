@@ -697,33 +697,40 @@ let set_field fields key value =
     List.map (fun (name, old) -> if name = key then (name, value) else (name, old)) fields
   else fields @ [ (key, value) ]
 
-(* Pure form of add.ts write(): set mcp.servers.<name> in the
-   config document. The original edits JSONC in place preserving
-   comments/formatting; here the document round-trips through the
-   JSON printer, so comments are not preserved. *)
+(* add.ts write(): set mcp.servers.<name> in the config document,
+   editing the JSONC in place so comments/formatting survive. *)
 let add_to_config_text text name server =
-  let document =
-    match Json.parse text with
-    | Ok (Json.Object fields) -> fields
-    | Ok _ -> []
-    | Error _ -> []
-  in
-  let mcp_fields =
-    match List.assoc_opt "mcp" document with
-    | Some (Json.Object fields) -> fields
-    | _ -> []
-  in
-  let server_fields =
-    match List.assoc_opt "servers" mcp_fields with
-    | Some (Json.Object fields) -> fields
-    | _ -> []
-  in
-  let mcp_fields =
-    set_field mcp_fields "servers"
-      (Json.Object (set_field server_fields name (server_to_json server)))
-  in
-  Json.to_string_pretty (Json.Object (set_field document "mcp" (Json.Object mcp_fields)))
-  ^ "\n"
+  match
+    Jsonc_edit.modify text [ "mcp"; "servers"; name ]
+      (server_to_json server)
+  with
+  | Some updated ->
+      if String.ends_with ~suffix:"\n" updated then updated
+      else updated ^ "\n"
+  | None ->
+      let document =
+        match Json.parse text with
+        | Ok (Json.Object fields) -> fields
+        | Ok _ -> []
+        | Error _ -> []
+      in
+      let mcp_fields =
+        match List.assoc_opt "mcp" document with
+        | Some (Json.Object fields) -> fields
+        | _ -> []
+      in
+      let server_fields =
+        match List.assoc_opt "servers" mcp_fields with
+        | Some (Json.Object fields) -> fields
+        | _ -> []
+      in
+      let mcp_fields =
+        set_field mcp_fields "servers"
+          (Json.Object (set_field server_fields name (server_to_json server)))
+      in
+      Json.to_string_pretty
+        (Json.Object (set_field document "mcp" (Json.Object mcp_fields)))
+      ^ "\n"
 
 let added_message name config_path =
   Printf.sprintf "MCP server \"%s\" added to %s\n" name config_path

@@ -105,12 +105,25 @@ let location_response ctx value =
 
 let no_content = { Http_server.status = 204; headers = []; body = "" }
 
+(* TaggedError encode order follows protocol/errors.ts field order:
+   InvalidRequest/Conflict/ServiceUnavailable/Unknown put message
+   first, Rpc puts type then message then data, the rest put their
+   id fields before message. *)
 let error tag fields message =
   let status = Option.value (Protocol.error_status tag) ~default:500 in
+  let ordered =
+    match tag with
+    | "InvalidRequestError" | "ConflictError" | "ServiceUnavailableError"
+    | "UnknownError" ->
+        ("message", Json.String message) :: fields
+    | "RpcError" | "RpcInternalError" ->
+        let type_field = List.filter (fun (k, _) -> k = "type") fields in
+        let rest = List.filter (fun (k, _) -> k <> "type") fields in
+        type_field @ [ ("message", Json.String message) ] @ rest
+    | _ -> fields @ [ ("message", Json.String message) ]
+  in
   Http_server.json_response ~status
-    (Json.Object
-       (("_tag", Json.String tag) :: fields
-       @ [ ("message", Json.String message) ]))
+    (Json.Object (("_tag", Json.String tag) :: ordered))
 
 let session_not_found session_id =
   error "SessionNotFoundError"
@@ -3446,6 +3459,156 @@ let pv_opt_object ?(expected = "object") ?(null_ok = false) ?(prefix = [])
   | Some (Json.Object _) -> None
   | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
 
+
+(* Deep union members (schema/prompt.ts, prompt-input.ts, form.ts):
+   a valid tag/type selects the variant and nested field failures
+   report at their own path; an invalid tag reports the union name
+   at the member. Wording probed against v2.5.1. *)
+
+let pv_mention at item =
+  match Json.find "mention" item with
+  | None -> None
+  | Some (Json.Object _ as mention) ->
+      pv_first
+        [ pv_req_number ~prefix:(at @ [ pv_k "mention" ]) mention "start";
+          pv_req_number ~prefix:(at @ [ pv_k "mention" ]) mention "end";
+          pv_req_string ~prefix:(at @ [ pv_k "mention" ]) mention "text" ]
+  | Some _ -> pv_expected "Prompt.Mention" (at @ [ pv_k "mention" ])
+
+let pv_file_source at item =
+  match Json.find "source" item with
+  | None -> None
+  | Some (Json.Object _ as source) -> (
+      match Json.find "type" source with
+      | Some (Json.String "inline") -> None
+      | Some (Json.String "uri") ->
+          pv_req_string ~prefix:(at @ [ pv_k "source" ]) source "uri"
+      | _ -> pv_expected "Prompt.FileSource" (at @ [ pv_k "source" ]))
+  | Some _ -> pv_expected "Prompt.FileSource" (at @ [ pv_k "source" ])
+
+let pv_nonneg_int at item name =
+  match Json.find name item with
+  | None -> None
+  | Some (Json.Number text) -> (
+      match float_of_string_opt text with
+      | Some value when value <> Float.floor value ->
+          pv_expected "an integer" (at @ [ pv_k name ])
+      | Some value when value < 0. ->
+          pv_expected "a value greater than or equal to 0" (at @ [ pv_k name ])
+      | _ -> None)
+  | Some _ -> pv_expected "number" (at @ [ pv_k name ])
+
+let pv_form_options ~required at item =
+  match Json.find "options" item with
+  | None -> if required then pv_missing (at @ [ pv_k "options" ]) else None
+  | Some (Json.Array options) ->
+      List.find_map
+        (fun (index, option) ->
+          let oat = at @ [ pv_k "options"; string_of_int index ] in
+          match option with
+          | Json.Object _ ->
+              pv_first
+                [ pv_req_string ~prefix:oat option "value";
+                  pv_req_string ~prefix:oat option "label";
+                  pv_opt_string ~prefix:oat option "description" ]
+          | _ -> pv_expected "Form.Option" oat)
+        (List.mapi (fun index option -> (index, option)) options)
+  | Some _ -> pv_expected "array" (at @ [ pv_k "options" ])
+
+let pv_form_when at item =
+  match Json.find "when" item with
+  | None -> None
+  | Some (Json.Array conditions) ->
+      List.find_map
+        (fun (index, condition) ->
+          let wat = at @ [ pv_k "when"; string_of_int index ] in
+          match condition with
+          | Json.Object _ ->
+              pv_first
+                [ pv_req_string ~prefix:wat condition "key";
+                  (match Json.find "op" condition with
+                   | None -> pv_missing (wat @ [ pv_k "op" ])
+                   | Some (Json.String ("eq" | "neq")) -> None
+                   | Some _ ->
+                       pv_expected "\"eq\" | \"neq\"" (wat @ [ pv_k "op" ]));
+                  (match Json.find "value" condition with
+                   | None -> pv_missing (wat @ [ pv_k "value" ])
+                   | Some (Json.String _ | Json.Number _ | Json.Bool _) -> None
+                   | Some _ ->
+                       pv_expected
+                         "string | number | \"Infinity\" | \"-Infinity\" | \"NaN\" | boolean"
+                         (wat @ [ pv_k "value" ])) ]
+          | _ -> pv_expected "Form.When" wat)
+        (List.mapi (fun index condition -> (index, condition)) conditions)
+  | Some _ -> pv_expected "array" (at @ [ pv_k "when" ])
+
+let pv_form_field at item =
+  match Json.find "type" item with
+  | Some
+      (Json.String
+         (("string" | "number" | "integer" | "boolean" | "multiselect"
+          | "external") as type_)) ->
+      let base =
+        if type_ = "external" then
+          [ pv_req_string ~prefix:at item "key";
+            pv_req_string ~prefix:at item "url";
+            pv_opt_string ~prefix:at item "title";
+            pv_opt_string ~prefix:at item "description" ]
+        else
+          [ pv_req_string ~prefix:at item "key";
+            pv_opt_string ~prefix:at item "title";
+            pv_opt_string ~prefix:at item "description";
+            pv_opt_bool ~prefix:at item "required";
+            pv_opt_bool ~prefix:at item "hidden";
+            pv_form_when at item ]
+      in
+      let variant =
+        match type_ with
+        | "string" ->
+            [ pv_opt_enum
+                ~expected:"\"email\" | \"uri\" | \"date\" | \"date-time\""
+                ~prefix:at [ "email"; "uri"; "date"; "date-time" ] item
+                "format";
+              pv_nonneg_int at item "minLength";
+              pv_nonneg_int at item "maxLength";
+              pv_opt_string ~prefix:at item "pattern";
+              pv_opt_string ~prefix:at item "placeholder";
+              pv_opt_string ~prefix:at item "default";
+              pv_form_options ~required:false at item;
+              pv_opt_bool ~prefix:at item "custom" ]
+        | "number" | "integer" ->
+            let number_field name =
+              match Json.find name item with
+              | None | Some (Json.Number _) -> None
+              | Some _ ->
+                  pv_expected "\"Infinity\" | \"-Infinity\" | \"NaN\""
+                    (at @ [ pv_k name ])
+            in
+            [ number_field "minimum"; number_field "maximum";
+              number_field "default" ]
+        | "boolean" -> [ pv_opt_bool ~prefix:at item "default" ]
+        | "multiselect" ->
+            [ pv_form_options ~required:true at item;
+              pv_nonneg_int at item "minItems";
+              pv_nonneg_int at item "maxItems";
+              pv_opt_bool ~prefix:at item "custom";
+              (match Json.find "default" item with
+               | None -> None
+               | Some (Json.Array values) ->
+                   List.find_map
+                     (fun (index, value) ->
+                       match value with
+                       | Json.String _ -> None
+                       | _ ->
+                           pv_expected "string"
+                             (at @ [ pv_k "default"; string_of_int index ]))
+                     (List.mapi (fun index value -> (index, value)) values)
+               | Some _ -> pv_expected "array" (at @ [ pv_k "default" ])) ]
+        | _ -> []
+      in
+      pv_first (base @ variant)
+  | _ -> pv_expected "Form.Field" at
+
 (* Array field; [elem] names the element schema for non-object
    elements, [elem_string] requires string elements. *)
 let pv_array ?(expected = "array") ?elem ?(elem_string = false)
@@ -3465,19 +3628,23 @@ let pv_array ?(expected = "array") ?elem ?(elem_string = false)
             match (elem, item) with
             | Some elem, Json.Object _ -> (
                 match elem with
-                | "PromptInput.FileAttachment" -> (
-                    match Json.find "uri" item with
-                    | None -> pv_missing (at @ [ pv_k "uri" ])
-                    | Some (Json.String _) -> None
-                    | Some _ -> pv_expected "string" (at @ [ pv_k "uri" ]))
-                | "Form.Field" -> (
-                    match (Json.find "key" item, Json.find "type" item) with
-                    | Some (Json.String _), Some (Json.String type_)
-                      when List.mem type_
-                             [ "string"; "number"; "integer"; "boolean";
-                               "multiselect"; "external" ] ->
-                        None
-                    | _ -> pv_expected elem at)
+                | "PromptInput.FileAttachment" ->
+                    pv_first
+                      [ pv_req_string ~prefix:at item "uri";
+                        pv_file_source at item;
+                        pv_opt_string ~prefix:at item "name";
+                        pv_opt_string ~prefix:at item "description";
+                        pv_mention at item ]
+                | "Prompt.AgentAttachment" ->
+                    pv_first
+                      [ pv_req_string ~prefix:at item "name";
+                        pv_mention at item ]
+                | "PromptInput.SkillAttachment" ->
+                    pv_first
+                      [ pv_req_string ~expected:"Skill.ID" ~prefix:at item
+                          "id";
+                        pv_mention at item ]
+                | "Form.Field" -> pv_form_field at item
                 | "Permission.Rule" ->
                     pv_first
                       [ pv_req_string ~prefix:at item "action";
@@ -3638,8 +3805,12 @@ let pv_validate operation (request : Http_server.request) =
           [ pv_opt_string ~expected:"Form.ID" ~null_ok:true p "id";
             pv_req_string p "title";
             pv_opt_object ~expected:"Form.Metadata" p "metadata";
-            pv_array ~expected:"Form.Fields" ~elem:"Form.Field"
-              ~required:true p "fields" ])
+            (match Json.find "fields" p with
+             | Some (Json.Array []) ->
+                 pv_missing [ pv_k "fields"; "0" ]
+             | _ ->
+                 pv_array ~expected:"Form.Fields" ~elem:"Form.Field"
+                   ~required:true p "fields") ])
   | "session.form.reply" ->
       with_payload (fun p ->
           [ pv_req_object ~expected:"Form.Answer" p "answer" ])
@@ -3653,14 +3824,11 @@ let pv_validate operation (request : Http_server.request) =
             (match Json.find "source" p with
              | None -> None
              | Some (Json.Object _ as source)
-               when Json.find "type" source = Some (Json.String "tool")
-                    && (match Json.find "messageID" source with
-                        | Some (Json.String _) -> true
-                        | _ -> false)
-                    && (match Json.find "id" source with
-                        | Some (Json.String _) -> true
-                        | _ -> false) ->
-                 None
+               when Json.find "type" source = Some (Json.String "tool") ->
+                 pv_first
+                   [ pv_req_string ~prefix:[ pv_k "source" ] source
+                       "messageID";
+                     pv_req_string ~prefix:[ pv_k "source" ] source "id" ]
              | Some _ -> pv_expected "Permission.Source" [ pv_k "source" ]);
             pv_opt_string ~expected:"Agent.ID" ~null_ok:true p "agent" ])
   | "session.permission.reply" ->
@@ -3673,10 +3841,10 @@ let pv_validate operation (request : Http_server.request) =
   | "session.view" ->
       with_payload (fun p -> [ pv_req_number p "idle" ])
   | "session.generate" ->
-      with_payload (fun p ->
-          [ pv_req_string p "prompt";
-            pv_array ~elem:"PromptInput.FileAttachment" p "files";
-            pv_array ~elem:"PromptInput.SkillAttachment" p "skills" ])
+      (* v2.5.1 payload is {prompt} only: files/skills/model/history/
+         system/output are excess keys and stripped, not decoded
+         (probed: files:[1] reaches the model, no Payload error). *)
+      with_payload (fun p -> [ pv_req_string p "prompt" ])
   | "experimental.session.import" ->
       with_payload (fun p ->
           [ (match Json.find "info" p with

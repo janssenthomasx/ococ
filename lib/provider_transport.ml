@@ -602,7 +602,21 @@ type phase =
 (* POST [request.body] as JSON; on a <400 status, stream body
    chunks to [on_chunk] as they arrive. A >=400 body is collected
    and returned as a classified error, matching statusError. *)
+let simulation_enabled () =
+  match Sys.getenv_opt "OPENCODE_SIMULATE" with
+  | Some value -> value = "1" || String.lowercase_ascii value = "true"
+  | None -> false
+
 let send_stream ?on_info (request : request) ~on_chunk =
+  if simulation_enabled () then
+    Error
+      (make_error
+         ~message:
+           (Printf.sprintf
+              "Simulation denied unregistered network destination: %s %s"
+              request.method_ request.url)
+         ~problem:"network" ~retryable:true ())
+  else
   (* compressBodyAsync + buildJsonPost: only JSON bodies compress;
      failure or a missing compressor falls back to plain JSON. *)
   let request =

@@ -1046,9 +1046,9 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
 
 (* ---------- errors ---------- *)
 
-let make_provider_error ?code ?(retryable = false) ~type_ ~message ?status
-    ?retry_after_ms ?body ?http () =
-  Session_runner.provider_error ?code ~retryable ?body ?http
+let make_provider_error ?code ?raw_message ?(retryable = false) ~type_
+    ~message ?status ?retry_after_ms ?body ?http () =
+  Session_runner.provider_error ?code ?raw_message ~retryable ?body ?http
     { Message.type_; message; status; retryAfterMs = retry_after_ms }
 
 let no_route message =
@@ -1094,10 +1094,10 @@ let error_of_transport (error : Provider_transport.error) =
   in
   let http = error.http in
   if is_free_usage_limit error then
-    make_provider_error ?code:error.code ~retryable:false
-      ~type_:"provider.free-limit" ~message:free_usage_limit_message
-      ?status:error.status ?retry_after_ms ?body:error.body ?http
-      ()
+    make_provider_error ?code:error.code ~raw_message:error.message
+      ~retryable:false ~type_:"provider.free-limit"
+      ~message:free_usage_limit_message
+      ?status:error.status ?retry_after_ms ?body:error.body ?http ()
   else
     make_provider_error ?code:error.code ~retryable:error.retryable
       ~type_:error.problem ~message:error.message ?status:error.status

@@ -23,12 +23,21 @@ let json ?status value = Http_server.json_response ?status value
 let data value = json (Json.Object [ ("data", value) ])
 let no_content = { Http_server.status = 204; headers = []; body = "" }
 
+(* TaggedError encode order: protocol/errors.ts field order. *)
 let error tag fields message =
   let status = Option.value (Protocol.error_status tag) ~default:500 in
-  json ~status
-    (Json.Object
-       (("_tag", Json.String tag) :: fields
-       @ [ ("message", Json.String message) ]))
+  let ordered =
+    match tag with
+    | "InvalidRequestError" | "ConflictError" | "ServiceUnavailableError"
+    | "UnknownError" ->
+        ("message", Json.String message) :: fields
+    | "RpcError" | "RpcInternalError" ->
+        let type_field = List.filter (fun (k, _) -> k = "type") fields in
+        let rest = List.filter (fun (k, _) -> k <> "type") fields in
+        type_field @ [ ("message", Json.String message) ] @ rest
+    | _ -> fields @ [ ("message", Json.String message) ]
+  in
+  json ~status (Json.Object (("_tag", Json.String tag) :: ordered))
 
 let invalid ?field ?kind message =
   error "InvalidRequestError"
