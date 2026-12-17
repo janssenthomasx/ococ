@@ -1930,7 +1930,8 @@ let rec dispatch_command state command =
   | "session.new" | "session.clear" ->
       let current = (tui state).Tui.session in
       let fresh =
-        Session.create_new ~location:current.Session.location ()
+        Session.create_new ~projectID:current.Session.projectID
+          ~location:current.Session.location ()
       in
       ( set_toast (switch_session state fresh) (Some "New session"),
         Continue )

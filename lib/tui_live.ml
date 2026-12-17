@@ -12,7 +12,13 @@
    it at the cli wiring segment) and an [ask] for permission
    requests raised while a turn runs. *)
 
+(* [session] is the live session object the prompt was admitted
+   to (the user message is already appended to it): after
+   session.new/session.clear or a tab switch this is NOT the
+   session the TUI started on, so transports must run the turn
+   against it, never a startup-captured session. *)
 type request = {
+  session : Session.t;
   session_id : string;
   prompt : string;
   agent : string;
@@ -110,6 +116,7 @@ let model_ref state =
 
 let request_of_prompt state prompt =
   {
+    session = state.app.tui.session;
     session_id = Session.id state.app.tui.session;
     prompt;
     agent = state.app.tui.agent;

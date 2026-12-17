@@ -8866,7 +8866,27 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                     Some Free_models.provider_id, None )
                 else (None, None, None)))
   in
+  (* live session follows session.new/session.clear/tab switches
+     via on_session_changed; host state below must not keep reading
+     the startup session *)
+  let current_session = ref session in
   let transport (request : Tui_live.request) emit ask =
+    (* The turn runs against the session the prompt was admitted
+       to: session.new/session.clear and tab switches replace the
+       live session, and the user message was appended to that
+       object. Running the startup-captured [session] instead
+       sent the OLD history (without the new prompt) to the model
+       after /clear. Register the live object so id-keyed lookups
+       (goal/compaction/subagent) resolve to it, and record the
+       retained agent/model selection on it like prompt admission. *)
+    let session = request.session in
+    current_session := session;
+    (match Session_store.get ctx.store session.Session.id with
+     | Some recorded when recorded == session -> ()
+     | _ -> ignore (Session_store.put ctx.store session));
+    session.agent <- Some request.agent;
+    if request.model.Message.id <> "" then
+      session.model <- Some request.model;
     (* /goal server command: execute against the goal plugin, then
        the kickoff/continuation synthetic drives the turn. *)
     let prompt = String.trim request.prompt in
@@ -9023,8 +9043,16 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
     ctx.refresh_connected ();
     let started = Unix.gettimeofday () in
     let result =
-    let tokens, cost, _ = Tui_wiring.usage_of_session session in
-    let env = { env with Tui_data.tokens; cost } in
+    let tokens, cost, _ =
+      Tui_wiring.usage_of_session !current_session
+    in
+    let env =
+      { env with
+        Tui_data.tokens;
+        cost;
+        current_session_id = Some !current_session.Session.id;
+      }
+    in
     Tui_wiring.data_of ~directory ~mcp_servers:(mcp_servers ())
       ?default_model:
         (Option.map
@@ -9041,7 +9069,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                (slots
                   {
                     Tui_plugin_js.default_slot_input with
-                    session_id = session.Session.id;
+                    session_id = !current_session.Session.id;
                   })
          | None -> [])
       ?plugin_panel:
@@ -9118,6 +9146,12 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       ~hooks:
         {
           (Tui_wiring.hooks_of_env env) with
+          on_session_changed =
+            (fun session ->
+              current_session := session;
+              (match Session_store.get ctx.store session.Session.id with
+               | Some recorded when recorded == session -> ()
+               | _ -> ignore (Session_store.put ctx.store session)));
           on_refresh_data = (fun () -> Some (build_data ()));
           on_startup_data =
             (fun () ->
@@ -9291,7 +9325,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                 | Some goal ->
                     ignore
                       (Goal_wire.execute goal
-                         ~session_id:session.Session.id
+                         ~session_id:!current_session.Session.id
                          {
                            Goal_wire.text = goal_text;
                            files = [];
@@ -9305,7 +9339,8 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         }
       ~transport session
   in
-  persist_session ctx session;
+  persist_session ctx !current_session;
+  if !current_session != session then persist_session ctx session;
   close_context ctx;
   code
 

@@ -1056,6 +1056,10 @@ type hooks = {
      lands in the store, and activating its tab used to find
      nothing and silently stay on the old session *)
   on_activate_session : Tui_app.state -> string -> Session.t option;
+  (* live session replaced (session.new/session.clear, tab or
+     list activation, fork): host-side state keyed to the current
+     session (usage, goal target, exit persist) must follow *)
+  on_session_changed : Session.t -> unit;
   on_model_selected : string -> unit;
   on_agent_selected : string -> unit;
   on_theme_selected : string -> unit;
@@ -1133,6 +1137,7 @@ let default_hooks =
     on_service_restart = (fun () -> Ok ());
     on_location_reload = (fun () -> Ok ());
     on_activate_session = (fun _ _ -> None);
+    on_session_changed = (fun _ -> ());
     on_model_selected = (fun _ -> ());
     on_agent_selected = (fun _ -> ());
     on_theme_selected = (fun _ -> ());
@@ -2345,7 +2350,18 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     in
     Form_present.presenter := Some form_presenter;
     (try
+       let last_session_id =
+         ref (Session.id (Tui_app.tui !state).Tui.session)
+       in
+       let notify_session_changed () =
+         let session = (Tui_app.tui !state).Tui.session in
+         if Session.id session <> !last_session_id then begin
+           last_session_id := Session.id session;
+           hooks.on_session_changed session
+         end
+       in
        let rec loop () =
+         notify_session_changed ();
          apply_pending_refresh ();
          (* a panel/dialog that just opened re-feeds its data
             off the render path; it paints first with the data
@@ -2452,6 +2468,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Some event ->
          let next, action = Tui_app.step_term_event !state event in
          state := next;
+         notify_session_changed ();
          (match event with
           | `Resize (width, height) when !state.Tui_app.terminal_active -> (
               match !pty_current with
