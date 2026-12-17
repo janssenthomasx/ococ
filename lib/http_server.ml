@@ -465,6 +465,13 @@ let handle ?password ~(handler : handler) request =
         match allowed_methods request.path with
         | []
           when request.method_ = "GET"
+               && Server9.is_web_asset request.path ->
+            { status = 404;
+              headers =
+                [ ("content-type", Server9.asset_content_type request.path) ];
+              body = "" }
+        | []
+          when request.method_ = "GET"
                && not
                     (String.length request.path >= 5
                     && String.sub request.path 0 5 = "/api/") ->
