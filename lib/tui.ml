@@ -516,16 +516,9 @@ type key =
 type action = Continue | Exit | Submit of string
 
 let drop_last_char s =
-  let len = String.length s in
-  if len = 0 then s
-  else begin
-    let rec go i =
-      if i <= 0 then 0
-      else if Char.code s.[i] land 0xC0 <> 0x80 then i
-      else go (i - 1)
-    in
-    String.sub s 0 (go (len - 1))
-  end
+  match List.rev (Tui_util.graphemes s) with
+  | [] -> s
+  | last :: _ -> String.sub s 0 (String.length s - String.length last)
 
 let step state key =
   match key with

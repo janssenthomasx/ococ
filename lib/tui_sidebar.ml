@@ -1284,6 +1284,26 @@ let tab_at_horizontal ~width state x =
           in
           Some (index, tab, close_x)
 
+(* Tab under vertical-rail row [y], sharing render_tabs geometry:
+   head rows (compact 3, else 1), then per tab 1 compact / 2 rows
+   with a blank separator between tabs. The vertical rail had no
+   mouse hit test at all, so click/drag-reorder did nothing there
+   (2.6.1 #72093/#72108 class). *)
+let tab_at_vertical ~width state y =
+  let compact = width < tabs_compact_breakpoint in
+  let head = if compact then 3 else 1 in
+  let row_height = if compact then 1 else 2 in
+  let rel = y - head in
+  if rel < 0 then None
+  else
+    let slot = rel / (row_height + 1) in
+    let within = rel mod (row_height + 1) in
+    if within >= row_height then None
+    else
+      match List.nth_opt state.tabs slot with
+      | None -> None
+      | Some tab -> Some (slot, tab)
+
 (* The " + " add button after the last visible cell (and after
    the right overflow marker): session-tabs.tsx showPlus renders
    it only when no promoted new-session (draft) tab is present,

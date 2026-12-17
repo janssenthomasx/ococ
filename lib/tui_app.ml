@@ -298,6 +298,7 @@ type action =
   | Go_connect_open of string
   | Go_connect_cancel
   | Btw_copy of string
+  | Copy_selection of string
   | Goal_command of string
   | Execute_copy of Tui_screens.execute_copy * string
   | Alert_confirm
@@ -5686,9 +5687,32 @@ let diff_visible_files state =
     | Some index -> [ index ]
     | None -> []
 
+(* Retained across Review panel toggles/frames: recomputing the
+   whole diff body every frame made open/close spike on large
+   diffs (2.6.1 #72027 class). Keyed by physical identity of the
+   file list plus the visible/reviewed selections. *)
+let diff_body_cache :
+    (Tui_feature.diff_file list * int list * string list
+     * (string list * (int * int) list * (int * int * int) list))
+    option
+    ref =
+  ref None
+
 let diff_body state =
-  Tui_feature.diff_body_lines ~files:state.screens.diff_files
-    ~visible:(diff_visible_files state) ~reviewed:state.diff_reviewed
+  let files = state.screens.diff_files in
+  let visible = diff_visible_files state in
+  let reviewed = state.diff_reviewed in
+  match !diff_body_cache with
+  | Some (cached_files, cached_visible, cached_reviewed, body)
+    when cached_files == files && cached_visible = visible
+         && cached_reviewed = reviewed ->
+      body
+  | _ ->
+      let body =
+        Tui_feature.diff_body_lines ~files ~visible ~reviewed
+      in
+      diff_body_cache := Some (files, visible, reviewed, body);
+      body
 
 let split_transform ~width lines =
   Tui_feature.split_diff_lines ~width lines
@@ -6017,7 +6041,16 @@ let render_lines ?color ~width ~height state =
         if layout.tabs_width = 0 then List.init body_height (fun _ -> "")
         else
           Tui_sidebar.render_tabs ?color ~width:layout.tabs_width
-            ~height:body_height state.tabs
+            ~height:body_height
+            (match state.tab_preview with
+             | Some (session_id, index) ->
+                 {
+                   state.tabs with
+                   Tui_sidebar.tabs =
+                     Tui_sidebar.move_tab state.tabs.Tui_sidebar.tabs
+                       session_id index;
+                 }
+             | None -> state.tabs)
       in
       let content =
         content_lines ?color ~width:layout.content_width ~height:body_height
@@ -6459,10 +6492,96 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
              | _ -> (state, Continue))
         | _ -> (state, Continue)
       else
-      (* horizontal tab strip: hover marquee + close \u{00d7},
-         click activates (session-tabs.tsx) *)
       let strip_layout = layout_of ~width:w state in
       if
+        strip_layout.tabs_width > 0 && state.panel = None
+        && state.dialog = None && state.connect_view = None
+        && (x < strip_layout.tabs_width || state.tab_dragging <> None)
+      then
+        (* vertical tab rail: click activates, drag reorders with
+           preview (session-tabs.tsx; the rail previously had no
+           mouse handling at all) *)
+        let tabs = state.tabs.Tui_sidebar.tabs in
+        let hit =
+          if x < strip_layout.tabs_width then
+            Tui_sidebar.tab_at_vertical ~width:strip_layout.tabs_width
+              state.tabs y
+          else None
+        in
+        match kind with
+        | `Press `Left -> (
+            match hit with
+            | Some (_, tab) ->
+                ( {
+                    state with
+                    tab_dragging = Some tab.Tui_sidebar.session_id;
+                    tab_did_drag = false;
+                    tab_preview = None;
+                  },
+                  Continue )
+            | None -> (state, Continue))
+        | `Drag -> (
+            match state.tab_dragging with
+            | Some source ->
+                let target =
+                  match
+                    Tui_sidebar.tab_at_vertical
+                      ~width:strip_layout.tabs_width state.tabs y
+                  with
+                  | Some (index, _) -> index
+                  | None ->
+                      if y <= 0 then 0 else List.length tabs - 1
+                in
+                let ordered =
+                  match state.tab_preview with
+                  | Some (id, at) -> Tui_sidebar.move_tab tabs id at
+                  | None -> tabs
+                in
+                let source_index =
+                  let rec go i = function
+                    | [] -> None
+                    | t :: rest ->
+                        if t.Tui_sidebar.session_id = source then Some i
+                        else go (i + 1) rest
+                  in
+                  go 0 ordered
+                in
+                ( {
+                    state with
+                    tab_did_drag = true;
+                    tab_preview =
+                      (if source_index = Some target then
+                         state.tab_preview
+                       else Some (source, target));
+                  },
+                  Continue )
+            | None -> (state, Continue))
+        | `Release when state.tab_dragging <> None -> (
+            let source = Option.get state.tab_dragging in
+            let tabs_state =
+              match state.tab_preview with
+              | Some (id, at) when id = source && state.tab_did_drag ->
+                  {
+                    state.tabs with
+                    Tui_sidebar.tabs =
+                      Tui_sidebar.move_tab state.tabs.Tui_sidebar.tabs
+                        id at;
+                  }
+              | _ -> state.tabs
+            in
+            let tabs_state, _ = Tui_sidebar.activate tabs_state source in
+            ( {
+                state with
+                tabs = tabs_state;
+                tab_dragging = None;
+                tab_preview = None;
+                tab_did_drag = false;
+              },
+              Activate_session source ))
+        | _ -> (state, Continue)
+      else if
+      (* horizontal tab strip: hover marquee + close \u{00d7},
+         click activates (session-tabs.tsx) *)
         strip_layout.tabs_horizontal && state.panel = None
         && state.dialog = None && state.connect_view = None
         && (y = 0 || state.tab_dragging <> None)
@@ -7238,6 +7357,18 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
          | Some text ->
              ({ state with paste_buffer = state.paste_buffer ^ text }, Continue)
          | None -> (state, Continue))
+      else if
+        (* Ctrl+Insert copies the composer selection (2.6.1
+           #72119); previously the key fell through to Other and
+           did nothing on Linux/Windows terminals *)
+        (match event with
+         | `Key (`Insert, mods) -> Tui_notty.has_mod mods `Ctrl
+         | _ -> false)
+        && state.dialog = None && state.panel = None
+      then
+        (match Tui_input.selected_text state.input with
+         | "" -> (state, Continue)
+         | text -> (state, Copy_selection text))
       else if
         state.terminal_active && state.panel = None && state.dialog = None
         && state.connect_view = None

@@ -351,28 +351,36 @@ let show_file_tree enabled file_count = enabled && file_count > 0
    mirroring patchNode/hunk node positions. *)
 let diff_body_lines ~files ~visible ~reviewed =
   let lines = ref [] in
+  let line_count = ref 0 in
   let file_anchors = ref [] in
   let hunk_anchors = ref [] in
-  let push line = lines := line :: !lines in
+  let hunk_count = ref 0 in
+  (* counters, not List.length per hunk: that made opening a
+     large Review diff O(n^2) (2.6.1 #72027 frame-spike class) *)
+  let push line =
+    lines := line :: !lines;
+    incr line_count
+  in
   List.iter
     (fun file_index ->
       match List.nth_opt files file_index with
       | None -> ()
       | Some file ->
-          let header_line = List.length !lines in
+          let header_line = !line_count in
           file_anchors := (file_index, header_line) :: !file_anchors;
           push
             (Printf.sprintf "%s%s  +%d -%d"
                (if List.mem file.file reviewed then "✓ " else "")
                file.file file.additions file.deletions);
           let patch_lines = String.split_on_char '\n' file.patch in
-          List.iteri
-            (fun i line ->
-              if starts_with line "@@ " || starts_with line "@@-" then
+          List.iter
+            (fun line ->
+              if starts_with line "@@ " || starts_with line "@@-" then begin
                 hunk_anchors :=
-                  (file_index, List.length !hunk_anchors, List.length !lines)
+                  (file_index, !hunk_count, !line_count)
                   :: !hunk_anchors;
-              ignore i;
+                incr hunk_count
+              end;
               push line)
             patch_lines;
           push "")

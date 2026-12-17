@@ -3135,7 +3135,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Go_upsell_action "subscribe" ->
              ignore (Tui_effects.open_url Tui_screens.go_url);
              loop ()
-         | Go_connect_copy text | Btw_copy text
+         | Go_connect_copy text | Btw_copy text | Copy_selection text
          | Export_result_copy text | Execute_copy (_, text) ->
              ignore (Tui_effects.copy_to_clipboard text);
              loop ()

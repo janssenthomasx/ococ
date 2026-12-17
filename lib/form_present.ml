@@ -197,14 +197,10 @@ let advance view =
   else (focus_tab view (view.tab + 1), None)
 
 let drop_last text =
-  let n = String.length text in
-  if n = 0 then text
-  else
-    let rec back i =
-      if i > 0 && Char.code text.[i] land 0xC0 = 0x80 then back (i - 1)
-      else i
-    in
-    String.sub text 0 (back (n - 1))
+  match List.rev (Tui_util.graphemes text) with
+  | [] -> text
+  | last :: _ ->
+      String.sub text 0 (String.length text - String.length last)
 
 let toggle_multi view (field : field) value =
   let values =

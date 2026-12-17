@@ -15,8 +15,10 @@
      wording.
    - packages/tui/src/config/keybind.ts: input and prompt bindings bindings.
    Pure state/step like Tui; terminal wiring is the caller's job. Cursor
-   and ranges are byte offsets into the UTF-8 text; movement is by code
-   point (the original measures editor cells/graphemes via OpenTUI). *)
+   and ranges are byte offsets into the UTF-8 text; cursor movement
+   and deletion are by grapheme cluster (the original measures editor
+   cells/graphemes via OpenTUI), so combining marks, ZWJ emoji and
+   flags move/delete as one unit. *)
 
 type mode = Normal | Shell
 
@@ -157,6 +159,27 @@ let next_cp s i = min (String.length s) (i + cp_len s i)
 let prev_cp s i =
   let rec go j = if j <= 0 || Char.code s.[j] land 0xC0 <> 0x80 then j else go (j - 1) in
   go (i - 1)
+
+(* Grapheme-cluster boundaries for cursor movement/deletion.
+   Code-point steps landed inside combining sequences, ZWJ emoji
+   and regional-indicator flags, so left/backspace split clusters
+   (the 2.6.1 non-ASCII input crash class). *)
+let prev_grapheme s i =
+  let i = max 0 (min i (String.length s)) in
+  if i = 0 then 0
+  else
+    let prefix = String.sub s 0 i in
+    match List.rev (Tui_util.graphemes prefix) with
+    | [] -> 0
+    | last :: _ -> i - String.length last
+
+let next_grapheme s i =
+  let i = max 0 (min i (String.length s)) in
+  if i >= String.length s then String.length s
+  else
+    match Tui_util.graphemes (String.sub s i (String.length s - i)) with
+    | [] -> String.length s
+    | first :: _ -> i + String.length first
 
 let cp_count s =
   let rec go i acc = if i >= String.length s then acc else go (next_cp s i) (acc + 1) in
@@ -1100,22 +1123,22 @@ let step state key =
           match selection_range state with
           | Some (a, _) -> (move_to state a false, Continue)
           | None ->
-              (move_to state (if state.cursor > 0 then prev_cp state.text state.cursor else 0) false, Continue))
+              (move_to state (if state.cursor > 0 then prev_grapheme state.text state.cursor else 0) false, Continue))
       | Right -> (
           match selection_range state with
           | Some (_, b) -> (move_to state b false, Continue)
           | None ->
               (move_to state
                  (if state.cursor < String.length state.text then
-                    next_cp state.text state.cursor
+                    next_grapheme state.text state.cursor
                   else state.cursor)
                  false, Continue))
       | Select_left ->
-          (move_to state (if state.cursor > 0 then prev_cp state.text state.cursor else 0) true, Continue)
+          (move_to state (if state.cursor > 0 then prev_grapheme state.text state.cursor else 0) true, Continue)
       | Select_right ->
           (move_to state
              (if state.cursor < String.length state.text then
-                next_cp state.text state.cursor
+                next_grapheme state.text state.cursor
               else state.cursor)
              true, Continue)
       | Up -> (history_previous state, Continue)
@@ -1164,7 +1187,7 @@ let step state key =
               | Some (a, b) -> delete_range state a b
               | None ->
                   if state.cursor > 0 then
-                    delete_range state (prev_cp state.text state.cursor) state.cursor
+                    delete_range state (prev_grapheme state.text state.cursor) state.cursor
                   else state
             in
             (state, Continue)
@@ -1174,7 +1197,7 @@ let step state key =
             | Some (a, b) -> delete_range state a b
             | None ->
                 if state.cursor < String.length state.text then
-                  delete_range state state.cursor (next_cp state.text state.cursor)
+                  delete_range state state.cursor (next_grapheme state.text state.cursor)
                 else state
           in
           (state, Continue)
