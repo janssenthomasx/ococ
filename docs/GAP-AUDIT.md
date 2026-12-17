@@ -1,12 +1,12 @@
-# Gap audit (2026-12-17, updated through gap batch 23 + user-test fixes)
+# Gap audit (2026-12-17, updated through gap batch 24 + user-test fixes)
 
-Full-surface census of `lib/*.ml` (239 modules, ~255k lines, 293
-test files, ~91k test lines, all 293 registered in test/dune)
+Full-surface census of `lib/*.ml` (243 modules, ~259k lines, 302
+test files, ~95k test lines, all 302 registered in test/dune)
 for stub/TODO/FIXME/not-implemented/
 not-wired/approximation/subset markers (excluding the bundled
 catalog snapshot and generated completions), cross-checked against
 the original source read as plain text and the section reports of
-gap batches 5-23 plus the user-test fix lines. Marker search finds
+gap batches 5-24 plus the user-test fix lines. Marker search finds
 no TODO/FIXME (only hit is the home placeholder suggestion
 "Fix a TODO in the codebase") and no command stub.
 Conformance vs the original v2.5.1 binary: 461/461 cases verified
@@ -27,7 +27,9 @@ connection) where the replica errors immediately with the
 expected wording; run-agent-unknown rechecked identical.
 No new byte diff found; rerun idle for a clean 461 figure. Releases v2.5.1-0.1.0 through
 v2.5.1-0.1.7 published (batch 23 + wrap/resize user fixes,
-293 registered tests) (opencode-fast-linux-x64, no binaries in
+293 registered tests); batch 24 (302 registered tests, internal
+0.1.8 in --help) integrated at census7, release pending push
+(opencode-fast-linux-x64, no binaries in
 chat); each completed binary is also copied to InstaBox main for
 testing (free quota on that egress IP exhausted for
 muse-ember-1.1-free - known IP limit, not a code defect;
@@ -47,19 +49,34 @@ routes with handlers, free-model inference, screenshot-driven TUI
 fixes through full-screen sidebar/tabs/footer, resize follow
 incl. dialog/mini, prompt soft wrap + cursor row/col +
 shift/ctrl/alt+enter newline, async startup + catalog decoded
-cache, 429 upsell crash fix), deep semantic
+cache, 429 upsell crash fix, sidebar Todo/Limit/Context
+feeding, transcript scrollbar geometry + palette scroll
+commands, glibc 2.35 floor for Ubuntu 22.04), deep semantic
 coverage ~89% (only a subset of the original 624 ai+core
 unit-test files is ported and the pure-layer/wiring gaps in
 section A remain).
-Full runtest evidence (census5, 2026-12-17): 269 ok of 284
+Full runtest evidence: census5 (2026-12-17) 269 ok of 284
 registered, 7 failures (3 compile: test_run_cmd metadata,
 test_provider7/test_provider9 freeform; 4 runtime:
 test_system_prompt, test_mcp_prompts, test_machine_mux,
-test_tui9), down from 24 at census4. Batch 23 added 9 tests
-(293 registered) without a full-runtest rerun; clearing the 7
-and rerunning full is the batch-24 fix line. Census6 verified
+test_tui9), down from 24 at census4. Batch 24 fix line cleared
+all 7 (record-field fills, question-guidance assertion aligned
+to batch-22 restore, DiffBaseDialog navigation no longer
+re-searches, machine_mux merged-stream order, mcp_prompts
+async wait budget). Census7 full-runtest rerun at batch-24
+HEAD (302 registered, dune runtest --force, 13m35s under
+parallel load, exit 1): 297 ok, 5 failures, all deterministic
+on rerun and all batch-24-adjacent stale assertions/regressions
+for the next fix line: test_server_gap (automation gated
+expected 403, actual 400), test_session_deep (form empty
+fields expected "Form must have at least one field", actual
+Missing key at ["fields"][0] from cli10 deep-union wording),
+test_cohere_embed (unsubscribe expected 204, actual 400),
+test_server2 (missing data envelope), test_audit5 line 92
+(home footer path column moved by batch-24 sidebar/scroll
+layout). Census7 also verified
 dune build bin/main.exe passes (--help shows opencode-fast
-0.1.7) and reran conformance (451/461 normalized, above).
+0.1.8) and objdump highest GLIBC_2.35.
 
 ## Cleared since the gap-4 audit
 
@@ -316,6 +333,47 @@ dune build bin/main.exe passes (--help shows opencode-fast
   visual-line up/down, shift/ctrl/alt+enter insert newline
   instead of submitting. Release v2.5.1-0.1.7.
 
+- Gap batch 24 + user-test fixes: census5 7 full-runtest
+  failures cleared (see evidence above); core unit-test ports
+  (database 0600, llmgateway headers, session-remove
+  permission settle, session-wait awaitIdle via new
+  session_execution drain registry, rpc-handler-errors,
+  codemode diffs) + Permission.reject_session wiring; ai
+  unit-test ports (media entrypoints, error retention
+  body/http/cause across parsers/transport, Google
+  Interactions images + queued poll, image jobs, keyless
+  auth, provider packages) + media route/settings/native
+  feeding (azure/cloudflare/vertex/alibaba baseURL, api-key);
+  provider Meta runner main routes (meta/responses/messages/
+  chat, META_API_KEY, hosted validation), image detail
+  session native feeding, instruction delta notice
+  persistence for fork/revert rebuild; server turn publisher
+  cost (provider cost authoritative else catalog tier pricing)
+  /snapshot files/credentialID/pre-output retry/inbox
+  enqueued+delivered, artifact receipt/authorize order,
+  asset CHECK_TIMEOUT (10s, unchecked not absent, draft row
+  preserved); cli payload deep unions (attachments, Form.Field
+  six variants, Permission.Source), session generate 503
+  (excess fields stripped, agent-not-found, gateway message
+  verbatim), oauth-complete order, websearch
+  provider_required structured errors, plugin/mcp JSONC
+  span edits preserving comments, SIMULATE catalog-empty +
+  outbound denial, FFF/ripgrep fs_search indexer; TUI slot
+  resolver (structure.ts) + JSX layout/style in JS host,
+  plugin dialog confirm/prompt/select/alert + setup queue,
+  keymap bind layer mode/priority/target, diff-base 150ms
+  debounce/loading/error, terminal palette OSC 4/10/11
+  set/query/reset to pty child; sidebar Todo/Limit/Context
+  percent/title fallback feeding + open-state preserved on
+  refresh, MCP collapsed active/errors wording; transcript
+  scrollbar geometry fixed (thumb was landing in prompt area)
+  + palette Page/Line/Half-page/First/Last/Toggle-scrollbar
+  commands (scrollbar default off matches original); glibc
+  floor 2.35 for Ubuntu 22.04 (local fmod/__isoc23_strtol
+  shims for the two 2.38 symbols from the prebuilt OCaml
+  runtime, release/build.sh objdump gate, no downgrade build,
+  no embedded dependencies).
+
 ## Remaining: A. Basic functionality still missing (priority)
 
 User directive 2026-12-17: finish basic functionality first,
@@ -326,12 +384,17 @@ JS TUI plugin loading, server /doc+asset follow, ACP previews,
 artifact manifest, codemode locks/fetch wake, config deep
 validation, free dialog/upsell/autocomplete). What remains:
 
-1. JS TUI plugin depth: JSX slot render cannot fully cross the
-   host process (slot text + dialog round-trip + remaining slot
-   anchors done batches 22-23, rich layout/style/responsive
-   render stays in host); data/client/renderer are proxy stubs;
-   storage is host memory, not persisted; dialog prompt/select
-   approximations, bind layer mode/target/priority incomplete.
+1. JS TUI plugin depth: slot resolver + JSX layout/style +
+   dialog confirm/prompt/select + bind layer done batch 24,
+   but JSX is not true Solid/OpenTUI (no reactive/mouse/focus/
+   animation, width approximate), slot render input
+   sessionID/width/focused not real, session.panel claim not
+   composed into an open panel, dialog show custom JSX is
+   text+ok, centered does not relayout, select action
+   side/group + search debounce missing, bind target focus
+   identity / reactive enabled / leader pending incomplete;
+   data/client/renderer are proxy stubs; storage is host
+   memory, not persisted.
 2. Pure layers not yet wired: session archive durable-event
    counts; session-list cursor pagination live coverage.
 3. Server depth: placement/environment cold-hot not split,
@@ -339,20 +402,30 @@ validation, free dialog/upsell/autocomplete). What remains:
    not back all sessions; original web frontend JS bundle not
    embedded (shell snapshot + OPENCODE_WEB_DIR disk bundle,
    recapture on original upgrade); automation demote in-flight
-   races; turn publisher cost pricing/snapshot/credentialID/
-   retry/inbox.delivered gaps; asset unchecked CHECK_TIMEOUT.
+   races; turn publisher fresh-assistant (post-output) retry
+   not wired in cli, plugin session.retry hook not consulted,
+   retry wait uninterruptible, credentialID is active-entry
+   approximation, wake assistant message lacks
+   credentialID/cost/snapshot/files fields; asset candidate
+   scan serial per draft (original concurrent), home/placement
+   timeout approximate.
 4. Codemode/MCP/ACP/artifact depth: plugin check git/pinned
    outdated semantics approximate; codemode extension rows/
    metadata, background/resumed progress; ACP child live emit,
-   replay files/compaction/pagination; artifact Console
-   server_files/manifest consumption, receipt/authorize gaps.
+   replay files/compaction/pagination; artifact JS plugin
+   provider not registered, Console receipt always None,
+   local read unavailable (original local has no read).
 5. TUI depth: snapshot-exact turn diff, split gutter/word
    highlight; terminal checkpoint/replay, entry title
-   updates, palette OSC 4/10/11 to pty child not sent;
-   vertical tab rail drag, close-hold; upsell subscribe
-   resubmit; thinking activity/exploration outer grouping;
-   opened-dialog content not rebuilt on panel refresh; diff
-   base debounce/loading/error states; catalog cold parse once
+   updates; vertical tab rail drag, close-hold; upsell
+   subscribe resubmit; thinking activity/exploration outer
+   grouping; opened-dialog content not rebuilt on panel
+   refresh; diff-base search still synchronous git (loading
+   two-stage tick drawn); sidebar MCP/Todo collapsed state
+   not persisted, MCP row click dialog, sidebar scrollbox
+   scrollbar, onboarding connected-provider approximation,
+   revert boundary not fed to context/todo; catalog cold
+   parse once
    per day/upgrade, async server-plugin window may miss tools
    on immediate submit; Personal workspace from credential
    orgName only, no real-login pty verification.
@@ -360,16 +433,21 @@ validation, free dialog/upsell/autocomplete). What remains:
    transforms; config watcher is 500ms polling;
    UnsupportedContentType judged by non-JSON body (no
    content-type header); pair stack frames generic, not
-   per-error-point line-exact; payload deep union fields,
-   session generate 503 wording, oauth-complete order,
-   websearch provider_required, plugin JSONC, SIMULATE
-   backend, FFF indexer.
+   per-error-point line-exact; SIMULATE DRIVE manifest/
+   scripted provider not done (sim generate immediate 503 vs
+   original retry hang); FFF native loose scoring (typo
+   tolerance) and empty-query order approximate; session
+   create with model does not add variant:"default" to info
+   (original does, found batch 24).
 7. Provider depth: instruction epoch seq approximated by
    event max seq, reference delta persistence approximate;
    hosted native non-Responses declaration assembly limits;
-   native header metadataKey approximation, Meta runner main
-   route, image detail chat/session native feeding, error
-   body/http/cause retention; Mantle/Gemini/Bedrock/media
+   native header metadataKey approximation; Meta messages
+   streaming via anthropic parser (hosted web_search result
+   events not Meta-specific); instruction notice + system
+   catalog text dual channel on delta turns; stream-mid
+   error retention has body without http in some paths;
+   Mantle/Gemini/Bedrock/media
    recorded approximations; real provider HTTP live tests
    need keys.
 8. Original unit tests: only a subset of 624 ai+core files
