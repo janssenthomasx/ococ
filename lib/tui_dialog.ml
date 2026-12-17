@@ -448,21 +448,24 @@ let grouped (state : state) =
   let options = visible_options state in
   if state.flat && state.filter <> "" then [ ("", options) ]
   else begin
-    let rec go acc = function
-      | [] -> List.rev acc
-      | (item : item) :: rest ->
-          let category = Option.value item.category ~default:"" in
-          if List.mem_assoc category acc then
-            go
-              (List.map
-                 (fun (name, items) ->
-                   if name = category then (name, items @ [ item ])
-                   else (name, items))
-                 acc)
-              rest
-          else go ((category, [ item ]) :: acc) rest
-    in
-    go [] options
+    (* Linear grouping: the model dialog can hold thousands of
+       options; the naive append-per-item version spun the CPU for
+       seconds on /models. Categories keep first-seen order, items
+       keep their order within a category. *)
+    let order = ref [] in
+    let table : (string, item list ref) Hashtbl.t = Hashtbl.create 64 in
+    List.iter
+      (fun (item : item) ->
+        let category = Option.value item.category ~default:"" in
+        match Hashtbl.find_opt table category with
+        | Some items -> items := item :: !items
+        | None ->
+            order := category :: !order;
+            Hashtbl.add table category (ref [ item ]))
+      options;
+    List.rev_map
+      (fun category -> (category, List.rev !(Hashtbl.find table category)))
+      !order
   end
 
 

@@ -1837,10 +1837,17 @@ let load_catalog (paths : Global_paths.t) =
   match Catalog_fetch.get fetch with
   | Error _ -> []
   | Ok base ->
-      if options.file = None && options.fetch_enabled && base <> [] then
-        match Catalog_fetch.refresh fetch with
-        | Catalog_fetch.Refreshed_catalog catalog -> catalog
-        | _ -> base
+      if options.file = None && options.fetch_enabled && base <> [] then begin
+        (* Original refreshes in the background (TTL); doing it
+           inline blocked TUI startup for the full curl timeout on
+           a fresh machine. The refreshed catalog lands in the
+           cache for the next start. *)
+        ignore
+          (Thread.create
+             (fun () -> ignore (Catalog_fetch.refresh fetch))
+             ());
+        base
+      end
       else base
 
 (* Populate only (file/cache/bundled), never the network refresh:
@@ -6411,7 +6418,10 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
   let code =
     Tui_wiring.run ?model ?provider ?variant ~directory
       ~data:
-        (Tui_wiring.data_of ~directory ~catalog:ctx.catalog
+        (Tui_wiring.data_of ~directory
+           ~catalog:
+             (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
+                ~connected_ids:ctx.connected_ids ctx.catalog)
            ~agents:ctx.agents ~store:ctx.store
            ~screens:(Tui_data.screens_of_env env)
            ~usage_view:(Tui_data.usage_view_of_env env)
@@ -12888,10 +12898,58 @@ let rec run argv =
              (Printexc.get_backtrace ()));
         1
   in
+  (* Startup dependency check (user-requested): required system
+     tools missing -> clear message and exit before any TUI/server
+     starts; optional missing -> one warning line. --help,
+     --version and completions never depend on them. *)
+  let dep_gate args =
+    let exempt =
+      List.exists
+        (fun a ->
+          a = "--help" || a = "-h" || a = "--version" || a = "-v"
+          || a = "--completions")
+        args
+    in
+    if exempt then None
+    else begin
+      (match
+         Deps.first_run ~state_dir:(Global_paths.current ()).state ()
+       with
+       | Some message -> prerr_endline message
+       | None -> ());
+      match Deps.check () with
+      | Some code, message ->
+          prerr_endline message;
+          Some code
+      | None, "" -> None
+      | None, warning ->
+          (match args with
+           | [] | "run" :: _ | "mini" :: _ | "serve" :: _ | "acp" :: _ ->
+               prerr_endline warning
+           | first :: _
+             when not
+                    (List.mem first
+                       [
+                         "auth"; "models"; "session"; "debug"; "stats";
+                         "service"; "mcp"; "plugin"; "upgrade"; "update";
+                         "uninstall"; "api"; "reload"; "machine"; "pair";
+                       ]) ->
+               (* root TUI (flags and/or a directory) *)
+               prerr_endline warning
+           | _ -> ());
+          None
+    end
+  in
   match Array.to_list argv with
   | [] -> 1
-  | [ _ ] -> guard (fun () -> root_command [])
-  | _ :: args -> guard (fun () -> dispatch_with_precheck dispatch args)
+  | [ _ ] -> (
+      match dep_gate [] with
+      | Some code -> code
+      | None -> guard (fun () -> root_command []))
+  | _ :: args -> (
+      match dep_gate args with
+      | Some code -> code
+      | None -> guard (fun () -> dispatch_with_precheck dispatch args))
 
 and dispatch = function
   | "run" :: rest -> run_command rest

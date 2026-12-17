@@ -414,7 +414,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     lines ()
   end
   else begin
-    let term = Notty_unix.Term.create ~mouse:true ~bpaste:true () in
+    let term = Tui_notty.create_term () in
     let width, height = Notty_unix.Term.size term in
     let state =
       ref
@@ -425,7 +425,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       Notty_unix.Term.image term (Tui_app.image_of_state !state);
       Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state)
     in
-    let cleanup () = Notty_unix.Term.release term in
+    let cleanup () = Tui_notty.release_term term in
     let drive prompt =
       let poll_interrupt _ =
         if Notty_unix.Term.pending term then begin
@@ -624,7 +624,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                Tui_input.open_editor ~cwd:directory
                  ~suspend:cleanup
                  ~resume:(fun () ->
-                   Notty_unix.Term.refresh term)
+                   Tui_notty.resume_term term)
                  text
              in
              (match result with

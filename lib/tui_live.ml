@@ -602,14 +602,14 @@ let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled
       Tui.create ?agent ?model ?provider ?variant ~directory ?theme
         ?color_enabled session
     in
-    let term = Notty_unix.Term.create ~mouse:true ~bpaste:true () in
+    let term = Tui_notty.create_term () in
     let width, height = Notty_unix.Term.size term in
     let state = ref (create ~width ~height tui) in
     let draw () =
       Notty_unix.Term.image term (image_of_state !state);
       Notty_unix.Term.cursor term (cursor_of_state !state)
     in
-    let cleanup () = Notty_unix.Term.release term in
+    let cleanup () = Tui_notty.release_term term in
     (try
        let rec loop () =
          draw ();

@@ -222,7 +222,44 @@ let utf8_of_uchar u =
    return key (CR) as ASCII 'M' + ctrl and ctrl+j (LF) as `Enter.
    Original opencode: return submits (input.submit), ctrl+j inserts
    a newline (input.newline), so CR maps to Tui.Enter and LF to a
-   literal newline character appended to the input. *)
+   literal newline character appended to the input.
+
+   This only works if the tty does not translate CR to NL first:
+   notty's Term.create clears icanon/echo but leaves ICRNL on, so
+   on a default terminal the return key arrived as LF (`Enter) and
+   was inserted as a newline instead of submitting. create_term
+   clears icrnl/inlcr/igncr before Term.create (as lib/tui.ml and
+   lib/mini.ml already do for their raw modes) and release_term
+   restores the original settings after Term.release. *)
+let saved_tc : Unix.terminal_io option ref = ref None
+
+let disable_cr_translation () =
+  try
+    let tc = Unix.tcgetattr Unix.stdin in
+    if !saved_tc = None then saved_tc := Some tc;
+    Unix.tcsetattr Unix.stdin Unix.TCSANOW
+      { tc with c_icrnl = false; c_inlcr = false; c_igncr = false }
+  with Unix.Unix_error _ -> ()
+
+let create_term () =
+  disable_cr_translation ();
+  Notty_unix.Term.create ~mouse:true ~bpaste:true ()
+
+let release_term term =
+  Notty_unix.Term.release term;
+  match !saved_tc with
+  | Some tc ->
+      saved_tc := None;
+      (try Unix.tcsetattr Unix.stdin Unix.TCSANOW tc
+       with Unix.Unix_error _ -> ())
+  | None -> ()
+
+(* After an external editor suspend (release_term), re-apply the
+   CR setting before refreshing, or Enter breaks again. *)
+let resume_term term =
+  disable_cr_translation ();
+  Notty_unix.Term.refresh term
+
 let is_return = function
   | `Key (`ASCII ('M' | 'm'), mods) -> has_mod mods `Ctrl
   | _ -> false
@@ -464,11 +501,11 @@ let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled
        enables mouse + bracketed paste and SIGWINCH resize events;
        release restores everything. *)
     let term =
-      Notty_unix.Term.create ~mouse:true ~bpaste:true ()
+      create_term ()
     in
     let width, height = Notty_unix.Term.size term in
     let app = ref (create_app ~width ~height tui) in
-    let cleanup () = Notty_unix.Term.release term in
+    let cleanup () = release_term term in
     (try
        let rec loop () =
          Notty_unix.Term.image term (image_of_app !app);
