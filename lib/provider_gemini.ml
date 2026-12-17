@@ -530,7 +530,7 @@ type error = Provider_openai.error
 
 let classify = Provider_openai.classify
 
-let error_of_event json =
+let error_of_event ?raw json =
   let error_json =
     Option.value (field "error" json) ~default:(Message.Object [])
   in
@@ -544,7 +544,7 @@ let error_of_event json =
   in
   classify ~message ?status:(int_field "code" error_json)
     ?code:(string_field "status" error_json)
-    ~raw_body:(Provider_openai.json_to_string json) ()
+    ~raw_body:(Option.value raw ~default:(Provider_openai.json_to_string json)) ()
 
 (* --- finish / usage mapping --- *)
 
@@ -813,7 +813,7 @@ let step_inner parser payload =
           code = None;
         }
   | Some json -> (
-      if field "error" json <> None then Error (error_of_event json)
+      if field "error" json <> None then Error (error_of_event ~raw:payload json)
       else
         let candidate =
           match field "candidates" json with

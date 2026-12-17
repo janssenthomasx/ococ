@@ -2075,7 +2075,8 @@ let openai_messages ?paths ?(exclude_result_ids = [])
   in
   system @ history
 
-let anthropic_messages ?paths (request : Session_runner.request) =
+let anthropic_messages ?paths ?(keep_effort_markers = false)
+    (request : Session_runner.request) =
   List.concat_map
     (function
       | Message.User _ as message -> (
@@ -2116,9 +2117,13 @@ let anthropic_messages ?paths (request : Session_runner.request) =
                 | None ->
                     Provider_anthropic.Tool_result { id; content; is_error })
               results
-      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
-      | Message.Compaction _ ->
-          [])
+      | Message.ModelSelected _ as message ->
+          if keep_effort_markers then
+            match Provider3_wire.effort_marker message request.model with
+            | Some (effort, _) -> [ Provider_anthropic.Effort_update effort ]
+            | None -> []
+          else []
+      | Message.AgentSelected _ | Message.Idle _ | Message.Compaction _ -> [])
     (Compaction.window_history request.history)
 
 (* Detailed tool results for the native adapters (name/executed
@@ -2849,7 +2854,17 @@ let prepare_inner config (request : Session_runner.request) =
         else generation_float [ "temperature" ] settings overlay
       in
       let tools =
-        if resolved.model.capabilities.tools then config.tools else []
+        if resolved.model.capabilities.tools then
+          Provider3_wire.project_tools
+            ?sanitizer:(Provider3_wire.sanitizer_of_settings settings)
+            ?protocol_sanitizer:
+              (if
+                 List.mem resolved.model.provider_id
+                   [ "moonshotai"; "moonshotai-cn"; "kimi-for-coding" ]
+               then Some "moonshot"
+               else None)
+            ~model_id:resolved.model.model_id config.tools
+        else []
       in
       let body =
         match resolved.route with
@@ -2957,11 +2972,28 @@ let prepare_inner config (request : Session_runner.request) =
                   | Some (Json.Bool false) -> Some Provider_anthropic.Disabled
                   | _ -> None)
             in
+            let current_effort =
+              generation_string
+                [ "reasoningEffort"; "reasoning_effort"; "effort" ]
+                settings overlay
+            in
+            let keep_effort_markers, frozen_effort =
+              Provider3_wire.effort_plan
+                ~protocol:Effort_updates.Anthropic_messages
+                ~model_id:resolved.model.model_id
+                ?thinking:
+                  (match thinking with
+                   | Some Provider_anthropic.Disabled -> Some "disabled"
+                   | Some Provider_anthropic.Adaptive -> Some "adaptive"
+                   | Some (Provider_anthropic.Enabled _) -> Some "enabled"
+                   | None -> None)
+                ~current:current_effort request.history request.model
+            in
             let provider_request =
               {
                 (Provider_anthropic.default_request
                    ~model:resolved.model.model_id
-                   (anthropic_messages ?paths request))
+                   (anthropic_messages ?paths ~keep_effort_markers request))
                 with
                 Provider_anthropic.system = anthropic_system request;
                 tools;
@@ -2979,10 +3011,7 @@ let prepare_inner config (request : Session_runner.request) =
                 service_tier =
                   generation_string [ "serviceTier"; "service_tier" ]
                     settings overlay;
-                output_effort =
-                  generation_string
-                    [ "reasoningEffort"; "reasoning_effort"; "effort" ]
-                    settings overlay;
+                output_effort = frozen_effort;
                 cache = cache_policy_of_settings settings;
                 cache_explicit = cache_explicit_of_settings settings;
               }
@@ -3135,6 +3164,11 @@ let prepare_inner config (request : Session_runner.request) =
             in
             body_or_fail (Provider_alibaba.messages_body provider_request)
       in
+      let body =
+        Provider3_wire.append_hosted Provider3_wire.Tools_array body
+          (Provider3_wire.hosted_declarations settings overlay)
+      in
+      let overlay = Provider3_wire.strip_hosted_overlay overlay in
       let overlay =
         match overlay with
         | Some (Json.Object fields) ->

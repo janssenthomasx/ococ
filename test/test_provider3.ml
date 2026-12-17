@@ -140,3 +140,143 @@ let () =
        ~base_url:"https://chatgpt.com/backend-api/codex"
      = Some Ai_core.Request_encoding.Gzip);
   print_endline "test_provider3 ok"
+
+(* gap15: projection/hosted/effort wiring *)
+let () =
+  let check name condition =
+    if not condition then failwith ("provider3-wire: " ^ name)
+  in
+  let tool name schema : Provider_openai.tool =
+    { name; description = name; input_schema = schema }
+  in
+  let obj fields = Message.Object fields in
+  let str s = Message.String s in
+  let tools =
+    Provider3_wire.dedupe_tools
+      [
+        tool "a" (obj [ ("type", str "object") ]);
+        tool "b" (obj [ ("type", str "object") ]);
+        tool "a" (obj [ ("type", str "object"); ("x", Message.Int 1) ]);
+      ]
+  in
+  check "dedupe" (List.length tools = 2 && (List.hd tools).name = "a");
+  check "dedupe last"
+    (Provider_openai.field "x" (List.hd tools).Provider_openai.input_schema
+    = Some (Message.Int 1));
+  let projected =
+    Provider3_wire.project_tools ~model_id:"gpt-x"
+      [ tool "t" (obj [ ("properties", obj []) ]) ]
+  in
+  check "object root"
+    (Provider_openai.field "type" (List.hd projected).Provider_openai.input_schema
+    = Some (str "object"));
+  let enum_tool =
+    tool "t"
+      (obj
+         [
+           ("type", str "object");
+           ( "properties",
+             obj [ ("e", obj [ ("enum", Message.Array [ str "a" ]) ]) ] );
+         ])
+  in
+  let enum_type tools =
+    match Provider_openai.field "properties" (List.hd tools).Provider_openai.input_schema with
+    | Some props -> (
+        match Provider_openai.field "e" props with
+        | Some e -> Provider_openai.field "type" e
+        | None -> None)
+    | None -> None
+  in
+  check "kimi moonshot"
+    (enum_type (Provider3_wire.project_tools ~model_id:"kimi-k2" [ enum_tool ])
+    = Some (str "string"));
+  check "sanitizer none"
+    (enum_type
+       (Provider3_wire.project_tools ~sanitizer:"none" ~model_id:"kimi-k2"
+          [ enum_tool ])
+    = None);
+  let hosted =
+    Provider3_wire.hosted_declarations
+      (Some
+         (Json.Object
+            [
+              ( "tools",
+                Json.Array
+                  [
+                    Json.Object [ ("type", Json.String "function") ];
+                    Json.Object
+                      [
+                        ("type", Json.String "web_search_20250305");
+                        ("name", Json.String "web_search");
+                      ];
+                  ] );
+            ]))
+      None
+  in
+  check "hosted count" (List.length hosted = 1);
+  let body =
+    Provider3_wire.append_hosted Provider3_wire.Tools_array
+      (obj [ ("tools", Message.Array [ obj [ ("name", str "read") ] ]) ])
+      hosted
+  in
+  check "hosted appended"
+    (match Provider_openai.field "tools" body with
+     | Some (Message.Array items) -> List.length items = 2
+     | _ -> false);
+  let bedrock_body =
+    Provider3_wire.append_hosted Provider3_wire.Bedrock_tool_config
+      (obj
+         [
+           ( "toolConfig",
+             obj [ ("tools", Message.Array [ obj [ ("toolSpec", obj []) ] ]) ]
+           );
+         ])
+      hosted
+  in
+  check "bedrock hosted"
+    (match Provider_openai.field "toolConfig" bedrock_body with
+     | Some config -> (
+         match Provider_openai.field "tools" config with
+         | Some (Message.Array items) -> List.length items = 2
+         | _ -> false)
+     | None -> false);
+  let model : Message.model_ref =
+    {
+      id = "claude-opus-5-0";
+      providerID = "amazon-bedrock";
+      variant = Some "high";
+    }
+  in
+  let history_for model =
+    [
+      Message.ModelSelected
+        {
+          base = Message.base ();
+          model;
+          previous = Some { model with variant = Some "low" };
+        };
+    ]
+  in
+  let keep, frozen =
+    Provider3_wire.effort_plan ~protocol:Effort_updates.Mantle_messages
+      ~model_id:model.id ~current:(Some "high") (history_for model) model
+  in
+  check "mantle opus5.0 strips" (not keep && frozen = Some "high");
+  let model51 = { model with id = "claude-opus-5-1" } in
+  let keep, frozen =
+    Provider3_wire.effort_plan ~protocol:Effort_updates.Mantle_messages
+      ~model_id:model51.id ~current:(Some "high") (history_for model51)
+      model51
+  in
+  check "mantle opus5.1 keeps" (keep && frozen = Some "low");
+  let lowered =
+    Provider_anthropic.lower_message
+      (Provider_anthropic.Effort_update (Some "high"))
+  in
+  check "marker shape"
+    (Provider_openai.field "role" lowered = Some (str "system")
+    &&
+    match Provider_openai.field "output_config" lowered with
+    | Some config -> Provider_openai.field "effort" config = Some (str "high")
+    | None -> false);
+  print_endline "test_provider3 wire ok"

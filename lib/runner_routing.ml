@@ -1077,7 +1077,20 @@ let body_of config (request : Session_runner.request) resolved =
     else RP.generation_float [ "temperature" ] settings overlay
   in
   let tools =
-    if resolved.model.capabilities.tools then config.RP.tools else []
+    if resolved.model.capabilities.tools then
+      Provider3_wire.project_tools
+        ?sanitizer:(Provider3_wire.sanitizer_of_settings settings)
+        ?protocol_sanitizer:
+          (match resolved.route with
+           | Gemini | Vertex_gemini -> Some "gemini"
+           | _ ->
+               if
+                 List.mem resolved.model.provider_id
+                   [ "moonshotai"; "moonshotai-cn"; "kimi-for-coding" ]
+               then Some "moonshot"
+               else None)
+        ~model_id:resolved.model.model_id config.RP.tools
+    else []
   in
   let top_p = RP.generation_float [ "topP"; "top_p" ] settings overlay in
   let paths = config.RP.attachment_paths request.history in
@@ -1274,11 +1287,18 @@ let body_of config (request : Session_runner.request) resolved =
             reasoning_effort = effort_of resolved settings overlay;
           }
     | Bedrock_mantle_messages ->
+        let keep_effort_markers, frozen_effort =
+          Provider3_wire.effort_plan
+            ~protocol:Effort_updates.Mantle_messages
+            ~model_id:resolved.model.model_id
+            ~current:(effort_of resolved settings overlay) request.history
+            request.model
+        in
         Provider_anthropic.body
           {
             (Provider_anthropic.default_request
                ~model:resolved.model.model_id
-               (RP.anthropic_messages ?paths request))
+               (RP.anthropic_messages ?paths ~keep_effort_markers request))
             with
             Provider_anthropic.system = RP.anthropic_system request;
             cache = RP.cache_policy_of_settings settings;
@@ -1289,7 +1309,7 @@ let body_of config (request : Session_runner.request) resolved =
             top_p;
             top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
             stop_sequences = RP.generation_stop settings overlay;
-            output_effort = effort_of resolved settings overlay;
+            output_effort = frozen_effort;
           }
     | Alibaba_responses ->
         let hosted =
@@ -1388,6 +1408,22 @@ let body_of config (request : Session_runner.request) resolved =
             stop_sequences = RP.generation_stop settings overlay;
           }
   in
+  let body =
+    match resolved.route with
+    | Openai_responses | Vertex_responses | Bedrock_mantle_responses
+    | Alibaba_responses ->
+        body
+    | Gemini | Vertex_gemini ->
+        Provider3_wire.append_hosted Provider3_wire.Gemini_tools body
+          hosted_tools
+    | Bedrock_converse ->
+        Provider3_wire.append_hosted Provider3_wire.Bedrock_tool_config body
+          hosted_tools
+    | Bedrock_mantle_chat | Bedrock_mantle_messages | Vertex_mistral
+    | Vertex_messages ->
+        Provider3_wire.append_hosted Provider3_wire.Tools_array body
+          hosted_tools
+  in
   let body = RP.apply_body_overlay body (strip_hosted_overlay overlay) in
   match resolved.route with
   | Openai_responses | Vertex_responses | Bedrock_mantle_responses
@@ -1447,6 +1483,33 @@ let prepare_extended config (request : Session_runner.request) resolved =
         Some (RP.session_headers config request);
       ]
   in
+  (* Explicit http.encoding on a SigV4 route: compress first and
+     sign the compressed bytes with content-encoding in the signed
+     headers, so the payload hash matches what is sent. *)
+  let sigv4 =
+    match (resolved.route, resolved.bedrock_auth) with
+    | ( ( Bedrock_converse | Bedrock_mantle_responses | Bedrock_mantle_chat
+        | Bedrock_mantle_messages ),
+        Some (Provider_bedrock.Sigv4_auth _) ) ->
+        true
+    | _ -> false
+  in
+  let requested_encoding =
+    RP.encoding_of config resolved.settings
+      ~provider_id:resolved.model.provider_id ~base_url:resolved.base_url
+  in
+  let body, headers, precompressed =
+    if sigv4 then
+      match Ai_core.Request_encoding.compress body requested_encoding with
+      | Some (encoding, compressed) ->
+          ( compressed,
+            ( "content-encoding",
+              Ai_core.Request_encoding.to_string encoding )
+            :: headers,
+            true )
+      | None -> (body, headers, false)
+    else (body, headers, false)
+  in
   let headers, auth =
     match (resolved.route, resolved.bedrock_auth, resolved.vertex_auth) with
     | ( ( Bedrock_converse | Bedrock_mantle_responses | Bedrock_mantle_chat
@@ -1477,19 +1540,7 @@ let prepare_extended config (request : Session_runner.request) resolved =
           Provider_transport.No_auth )
     | _ -> (headers, resolved.auth)
   in
-  (* SigV4 signs the plain body here; compressing after signing
-     would invalidate it, so that route sends uncompressed. *)
-  let encoding =
-    match (resolved.route, resolved.bedrock_auth) with
-    | ( ( Bedrock_converse | Bedrock_mantle_responses | Bedrock_mantle_chat
-        | Bedrock_mantle_messages ),
-        Some (Provider_bedrock.Sigv4_auth _) ) ->
-        None
-    | _ ->
-        RP.encoding_of config resolved.settings
-          ~provider_id:resolved.model.provider_id
-          ~base_url:resolved.base_url
-  in
+  let encoding = if precompressed then None else requested_encoding in
   let transport_request =
     Provider_transport.make_request ~url:resolved.url ~body ~headers ~auth
       ~timeouts:resolved.timeouts ?encoding ~curl_path:config.RP.curl_path ()
@@ -1650,6 +1701,8 @@ let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
     { transport_request with Provider_transport.body }
   in
   let rec attempt request =
+    token := None;
+    finish_reason := None;
     let failure = ref None in
     let result =
       send_sse request ~on_payload:(fun payload ->
@@ -1680,16 +1733,16 @@ let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
         | Error error ->
             if resumable && error.Provider_transport.problem = "network" then
               begin
+                let resume_token = Option.get !token in
                 ignore (Provider_gemini.next_request parser);
-                finish_reason := None;
-                attempt (with_token (Option.get !token))
+                attempt (with_token resume_token)
               end
             else Error (RP.error_of_transport error)
         | Ok _ ->
             if resumable then begin
+              let resume_token = Option.get !token in
               ignore (Provider_gemini.next_request parser);
-              finish_reason := None;
-              attempt (with_token (Option.get !token))
+              attempt (with_token resume_token)
             end
             else if !finish_reason = Some "CONTINUATION" then
               Error

@@ -40,6 +40,7 @@ type message =
       provider : string;
       text : string option;
     }
+  | Effort_update of string option
 
 type tool_choice = Auto | Any | None_choice | Tool of string
 
@@ -255,6 +256,21 @@ let lower_message ?(provider = "anthropic") = function
            failwith
              "Compaction state must be replayed to its originating \
               provider and API")
+  | Effort_update effort ->
+      (* anthropic-messages.ts effort marker: native system message
+         with empty content and output_config; unset effort is the
+         default "high". *)
+      obj
+        [
+          ("role", str "system");
+          ("content", Message.Array []);
+          ( "output_config",
+            obj
+              [
+                ( "effort",
+                  str (Option.value effort ~default:"high") );
+              ] );
+        ]
   | Tool_result { id; content; is_error } ->
       let block =
         [
@@ -320,6 +336,7 @@ let lower_message_cached ?provider marker_of = function
         ]
   | Assistant_content _ as message -> lower_message ?provider message
   | Assistant_compaction _ as message -> lower_message ?provider message
+  | Effort_update _ as message -> lower_message ?provider message
   | Assistant { text; thinking; signature; tool_calls } ->
       let blocks = ref [] in
       let part = ref 0 in
@@ -474,6 +491,8 @@ let abstract_message = function
       { Cache.role = "assistant";
         content = [ abstract_part "compaction" ];
         marker = false }
+  | Effort_update _ ->
+      { Cache.role = "system"; content = []; marker = true }
   | Tool_result _ | Tool_result_content _ ->
       {
         Cache.role = "tool";
