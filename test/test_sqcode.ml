@@ -43,7 +43,7 @@ let handler : Codemode_exec.handler =
   }
 
 let () =
-  (* lazy JS host: bogus runtime, OCaml program must not spawn it *)
+  (* no JS host: bogus runtime is ignored, nothing is spawned *)
   let host =
     Codemode_exec.spawn ~runtime:"/nonexistent/bun" ~entries ~handler ()
   in
@@ -107,6 +107,34 @@ let () =
    with
    | Codemode_exec.Failure _ -> ()
    | Codemode_exec.Success _ -> failwith "unknown tool must fail");
+  (* JS/TS program: migration error, never run, never spawned *)
+  (match
+     Codemode_exec.execute host ~session_id:"ses_1"
+       "const a = await tools.read({ path: 'README.md' }); return a.content"
+   with
+   | Codemode_exec.Failure { error; _ } ->
+       assert (
+         let needle = "JS/TS codemode program is not supported" in
+         let rec find i =
+           i + String.length needle <= String.length error.message
+           && (String.sub error.message i (String.length needle) = needle
+              || find (i + 1))
+         in
+         find 0)
+   | Codemode_exec.Success _ -> failwith "JS program must not run");
+  (* execute tool (program/journal path) runs OCaml too *)
+  (match
+     Codemode_exec.execute_tool host ~session_id:"ses_1"
+       (Message.Object
+          [
+            ( "code",
+              Message.String
+                "let a = tools.read {|{\"path\":\"x\"}|} in return a.content" );
+          ])
+   with
+   | Ok (text, None, _) -> assert (text = "contents of x")
+   | Ok _ -> failwith "execute_tool shape"
+   | Error message -> failwith message);
   Codemode_exec.shutdown host;
   (* limits *)
   let host =

@@ -6,8 +6,35 @@ open Ocaml_opencode_lib
 let check name condition =
   if not condition then failwith ("check failed: " ^ name)
 
+(* write tool stand-in: records its file into the running job's diff
+   collector, like the real inner write tool does. *)
 let handler =
-  { Codemode_exec.call_tool = (fun _ _ -> Ok Message.Null); agents = None }
+  {
+    Codemode_exec.call_tool =
+      (fun _path input ->
+        let field name =
+          match input with
+          | Message.Object fields -> (
+              match List.assoc_opt name fields with
+              | Some (Message.String value) -> value
+              | _ -> "")
+          | _ -> ""
+        in
+        if field "content" = "aaa" then Thread.delay 0.3;
+        (match Codemode_exec.current_collector () with
+        | Some collector ->
+            Codemode_exec.record_diff collector
+              {
+                Codemode_exec.file = field "path";
+                status = "modified";
+                additions = Some 1;
+                deletions = Some 0;
+                patch = None;
+              }
+        | None -> ());
+        Ok Message.Null);
+    agents = None;
+  }
 
 let read_file path =
   let ic = open_in_bin path in
@@ -20,7 +47,11 @@ let () =
   Sys.remove dir;
   Unix.mkdir dir 0o755;
   let full = { Codemode.plain_mode with full = true } in
-  let host = Codemode_exec.spawn ~entries:[] ~handler () in
+  let host =
+    Codemode_exec.spawn
+      ~entries:[ Codemode_exec.entry ~path:"write" ~description:"Write" () ]
+      ~handler ()
+  in
   let bg code =
     match
       Codemode_exec.execute_tool host ~session_id:"ses_6" ~mode:full
@@ -40,12 +71,14 @@ let () =
   let job_a =
     bg
       (Printf.sprintf
-         "await Bun.write(%S, 'aaa'); const t = Date.now(); while (Date.now() - t < 300) {} await Bun.write(%S, 'aaa2'); return 'a'"
+         "let a = tools.write {|{\"path\":%S,\"content\":\"aaa\"}|} in let b = tools.write {|{\"path\":%S,\"content\":\"aaa2\"}|} in return \"a\""
          file_a file_a)
   in
   let job_b =
     bg
-      (Printf.sprintf "await Bun.write(%S, 'bbb'); return 'b'" file_b)
+      (Printf.sprintf
+         "let a = tools.write {|{\"path\":%S,\"content\":\"bbb\"}|} in return \"b\""
+         file_b)
   in
   ignore (Codemode_exec.wait_job job_a);
   ignore (Codemode_exec.wait_job job_b);
