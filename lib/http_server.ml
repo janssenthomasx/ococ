@@ -289,6 +289,24 @@ let handle ?password ~(handler : handler) request =
                 ("No handler for " ^ route.Protocol.operation))
     | None -> (
         match allowed_methods request.path with
+        | []
+          when request.method_ = "GET"
+               && not
+                    (String.length request.path >= 5
+                    && String.sub request.path 0 5 = "/api/") ->
+            (* Web UI fallback: unknown non-API GETs serve the app
+               shell (original returns the web UI HTML for legacy
+               paths such as /provider and /session). *)
+            {
+              status = 200;
+              headers = [ ("content-type", "text/html; charset=utf-8") ];
+              body =
+                "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta \
+                 charset=\"utf-8\">\n<meta name=\"viewport\" \
+                 content=\"width=device-width, initial-scale=1\">\n<title>OpenCode</title>\n</head>\n<body>\n<div \
+                 id=\"root\"></div>\n<script>window.__OPENCODE_API__ \
+                 = \"/api\";</script>\n</body>\n</html>\n";
+            }
         | [] -> { status = 404; headers = []; body = "" }
         | methods ->
             let base = error_response "UnknownError" "Method Not Allowed" in

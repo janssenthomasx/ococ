@@ -1494,11 +1494,16 @@ let session_command ctx request params =
          set/pause/resume/clear/status run against the loaded
          goal instance, and its failures surface verbatim as
          CommandExecutionError. *)
+      let wake () =
+        match ctx.prompt_wake with Some wake -> wake session_id | None -> ()
+      in
       let execute_goal name text =
         match
           Goal_wire.execute_server_command ~session_id ~name ~text ~payload
         with
-        | Some (Ok ()) -> Ok no_content
+        | Some (Ok ()) ->
+            wake ();
+            Ok no_content
         | Some (Error message) -> command_execution_error name message
         | None -> command_not_found name
       in
@@ -1513,7 +1518,9 @@ let session_command ctx request params =
               match !command_hook with
               | Some hook -> (
                   match hook ~session_id ~name ~text ~payload with
-                  | Ok () -> Ok no_content
+                  | Ok () ->
+                      wake ();
+                      Ok no_content
                   | Error ("not_found", _) -> execute_goal name text
                   | Error (_, message) ->
                       command_execution_error name message)
@@ -1599,6 +1606,10 @@ let session_synthetic ctx request params =
                   ~kind:"synthetic" ~payload:synthetic_payload ~delivery
                   ~admitted_after:(List.length (Session.history session))
               in
+              if Json.find "resume" payload <> Some (Json.Bool false) then
+                (match ctx.prompt_wake with
+                 | Some wake -> wake session_id
+                 | None -> ());
               Ok (data_response (Session_deep.inbox_item_json item))))
 
 (* ShellResult.userNotification (core/shell/result.ts): the

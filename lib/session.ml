@@ -110,6 +110,31 @@ let add_user session text = ignore (add_message session (Message.user text))
 let add_system session text =
   ignore (add_message session (Message.system text))
 
+(* Turn failure record (session-message.ts Assistant.error + Idle
+   outcome "failed"): an assistant message carrying the error,
+   then the idle marker. Not a system message. *)
+let record_turn_failure ?agent ?model session message =
+  let agent =
+    match agent with
+    | Some agent -> agent
+    | None -> Option.value session.agent ~default:default_agent
+  in
+  let model =
+    match model with
+    | Some model -> model
+    | None ->
+        Option.value session.model
+          ~default:{ Message.id = ""; providerID = ""; variant = None }
+  in
+  let error =
+    { Message.type_ = "unknown"; message; status = None; retryAfterMs = None }
+  in
+  ignore
+    (add_message session
+       (Message.assistant ~agent ~model ~finish:"error" ~error []));
+  ignore (add_message session (Message.idle ~error "failed"));
+  session.outcome <- Some "failed"
+
 let add_assistant ?agent ?model session text =
   let agent =
     match agent with
