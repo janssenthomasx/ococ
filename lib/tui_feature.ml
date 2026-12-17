@@ -925,6 +925,13 @@ type vt = {
   mutable pending : string;
   mutable sgr : string;
   mutable title : string option;
+  (* OSC 4/10/11 palette state: the theme palette written into
+     the embedded terminal, child overrides, and query replies
+     owed to the pty *)
+  mutable palette : Tui_theme.color array option;
+  mutable palette_fg : Tui_theme.color option;
+  mutable palette_bg : Tui_theme.color option;
+  mutable responses : string list;
 }
 
 let vt_create ~cols ~rows =
@@ -939,6 +946,10 @@ let vt_create ~cols ~rows =
     cy = 0;
     scrollback = [];
     pending = "";
+    palette = None;
+    palette_fg = None;
+    palette_bg = None;
+    responses = [];
   }
 
 let vt_resize vt ~cols ~rows =
@@ -1101,6 +1112,138 @@ let utf8_length first =
   else if code >= 0xC0 then 2
   else 1
 
+
+(* OSC color spec: #rgb/#rrggbb/#rrrgggbbb, rgb:r/g/b with
+   1-4 hex digits per channel *)
+let vt_parse_color spec =
+  let scale value digits =
+    let max = (1 lsl (4 * digits)) - 1 in
+    value * 255 / max
+  in
+  let hex text =
+    try Some (int_of_string ("0x" ^ text)) with _ -> None
+  in
+  if String.length spec > 1 && spec.[0] = '#' then
+    let body = String.sub spec 1 (String.length spec - 1) in
+    let n = String.length body in
+    if n mod 3 = 0 && n >= 3 && n <= 12 then
+      let digits = n / 3 in
+      match
+        ( hex (String.sub body 0 digits),
+          hex (String.sub body digits digits),
+          hex (String.sub body (2 * digits) digits) )
+      with
+      | Some r, Some g, Some b ->
+          Some
+            (Tui_theme.rgb (scale r digits) (scale g digits)
+               (scale b digits))
+      | _ -> None
+    else None
+  else if
+    String.length spec > 4 && String.sub spec 0 4 = "rgb:"
+  then
+    match
+      String.split_on_char '/'
+        (String.sub spec 4 (String.length spec - 4))
+    with
+    | [ rs; gs; bs ] -> (
+        match (hex rs, hex gs, hex bs) with
+        | Some r, Some g, Some b ->
+            Some
+              (Tui_theme.rgb (scale r (String.length rs))
+                 (scale g (String.length gs))
+                 (scale b (String.length bs)))
+        | _ -> None)
+    | _ -> None
+  else None
+
+let vt_color_reply code index (color : Tui_theme.color) =
+  Printf.sprintf "\027]%d;%srgb:%02x%02x/%02x%02x/%02x%02x\027\\" code
+    (match index with Some i -> string_of_int i ^ ";" | None -> "")
+    color.r color.r color.g color.g color.b color.b
+
+(* OSC 0/2 title; OSC 4 palette set/query (pairs), OSC 10/11
+   foreground/background set/query, OSC 104/110/111 reset *)
+let vt_osc vt body =
+  match String.split_on_char ';' body with
+  | ("0" | "2") :: rest ->
+      let title = String.concat ";" rest in
+      if title <> "" then vt.title <- Some title
+  | "4" :: rest ->
+      let palette =
+        match vt.palette with
+        | Some palette -> palette
+        | None ->
+            let palette = Array.make 16 (Tui_theme.rgb 0 0 0) in
+            vt.palette <- Some palette;
+            palette
+      in
+      let rec pairs = function
+        | index :: spec :: rest -> (
+            (match int_of_string_opt index with
+             | Some index when index >= 0 && index < 16 ->
+                 if spec = "?" then
+                   vt.responses <-
+                     vt.responses
+                     @ [ vt_color_reply 4 (Some index) palette.(index) ]
+                 else
+                   (match vt_parse_color spec with
+                    | Some color -> palette.(index) <- color
+                    | None -> ())
+             | _ -> ());
+            pairs rest)
+        | _ -> ()
+      in
+      pairs rest
+  | ("10" | "11") as code :: spec :: _ ->
+      let is_fg = code = "10" in
+      if spec = "?" then
+        match if is_fg then vt.palette_fg else vt.palette_bg with
+        | Some color ->
+            vt.responses <-
+              vt.responses
+              @ [ vt_color_reply (int_of_string code) None color ]
+        | None -> ()
+      else
+        (match vt_parse_color spec with
+         | Some color ->
+             if is_fg then vt.palette_fg <- Some color
+             else vt.palette_bg <- Some color
+         | None -> ())
+  | [ "104" ] -> vt.palette <- None
+  | "104" :: rest ->
+      (match vt.palette with
+       | Some palette ->
+           List.iter
+             (fun index ->
+               match int_of_string_opt index with
+               | Some index when index >= 0 && index < 16 ->
+                   palette.(index) <- Tui_theme.rgb 0 0 0
+               | _ -> ())
+             rest
+       | None -> ())
+  | [ "110" ] -> vt.palette_fg <- None
+  | [ "111" ] -> vt.palette_bg <- None
+  | _ -> ()
+
+(* Write the theme palette into the embedded terminal
+   (applyTerminalTheme): OSC bytes feed the VT, not the pty *)
+let vt_apply_theme_palette vt theme =
+  let palette, fg, bg = Tui_theme.terminal_palette theme in
+  vt.palette <- Some (Array.of_list palette);
+  vt.palette_fg <- Some fg;
+  vt.palette_bg <- Some bg
+
+let vt_palette vt =
+  match (vt.palette, vt.palette_fg, vt.palette_bg) with
+  | Some palette, Some fg, Some bg -> Some (Array.to_list palette, fg, bg)
+  | _ -> None
+
+let vt_drain_responses vt =
+  let responses = vt.responses in
+  vt.responses <- [];
+  String.concat "" responses
+
 let vt_feed vt input =
   let text = vt.pending ^ input in
   vt.pending <- "";
@@ -1138,36 +1281,19 @@ let vt_feed vt input =
             let j = ref (!i + 2) in
             let stop = ref None in
             while !j < n && !stop = None do
-              if text.[!j] = '\007' then stop := Some (!j + 1)
+              if text.[!j] = '\007' then stop := Some (!j, !j + 1)
               else if text.[!j] = '\027' && !j + 1 < n && text.[!j + 1] = '\\'
-              then stop := Some (!j + 2)
+              then stop := Some (!j, !j + 2)
               else incr j
             done;
             (match !stop with
-             | Some next ->
-                 (* OSC 0/2 sets the terminal title *)
+             | Some (body_end, next) ->
                  if text.[!i + 1] = ']' then begin
                    let body =
-                     String.sub text (!i + 2) (max 0 (next - !i - 3))
+                     String.sub text (!i + 2)
+                       (max 0 (body_end - !i - 2))
                    in
-                   let body =
-                     if
-                       String.length body >= 2
-                       && String.sub body (String.length body - 2) 2
-                          = "\027\\"
-                     then String.sub body 0 (String.length body - 2)
-                     else body
-                   in
-                   match String.index_opt body ';' with
-                   | Some sep
-                     when String.sub body 0 sep = "0"
-                          || String.sub body 0 sep = "2" ->
-                       let title =
-                         String.sub body (sep + 1)
-                           (String.length body - sep - 1)
-                       in
-                       if title <> "" then vt.title <- Some title
-                   | _ -> ()
+                   vt_osc vt body
                  end;
                  i := next
              | None ->
@@ -1186,6 +1312,10 @@ let vt_feed vt input =
             vt.cx <- 0;
             vt.cy <- 0;
             vt.scrollback <- [];
+            vt.sgr <- "";
+            vt.palette <- None;
+            vt.palette_fg <- None;
+            vt.palette_bg <- None;
             i := !i + 2
         | 'D' ->
             vt_newline vt;

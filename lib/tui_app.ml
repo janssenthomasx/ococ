@@ -190,6 +190,9 @@ type state = {
   diff_view : string;
   diff_help : bool;
   diff_g_pending : bool;
+  (* DiffBaseDialog resource: debounced search phases *)
+  diff_base_status : [ `Idle | `Loading | `Error ];
+  diff_base_due : (float * string * bool) option;
   plugin_selected : int;
   plugin_show_internal : bool;
   plugin_detail : Tui_feature.plugin_entry option;
@@ -436,6 +439,11 @@ let prompt_visual ~prompt_width ~height state =
 (* --- theme fan-out --- *)
 
 let apply_theme_to_state state theme =
+  (* terminal-pane createEffect: theme change rewrites the
+     embedded terminal palette *)
+  (match state.terminal_screen with
+   | Some screen -> Tui_feature.vt_apply_theme_palette screen theme
+   | None -> ());
   let app = state.live.app in
   let tui = { app.tui with Tui.theme } in
   let color_enabled = tui.Tui.color_enabled in
@@ -629,6 +637,8 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       diff_view = "split";
       diff_help = false;
       diff_g_pending = false;
+      diff_base_status = `Idle;
+      diff_base_due = None;
       plugin_selected = 0;
       plugin_show_internal = false;
       plugin_detail = None;
@@ -853,6 +863,53 @@ let user_message_options state =
                 (if tm.Unix.tm_hour < 12 then "AM" else "PM"))
            ())
 
+
+(* DiffBaseDialog (diff-viewer.tsx): search debounced 150ms,
+   branches resource loading/error/empty empty-views, footer
+   "Remembered until the TUI exits", current strips
+   refs/heads|remotes/. *)
+let diff_base_current state name =
+  let strip_ref value =
+    List.fold_left
+      (fun value prefix ->
+        if
+          String.length value > String.length prefix
+          && String.sub value 0 (String.length prefix) = prefix
+        then
+          String.sub value (String.length prefix)
+            (String.length value - String.length prefix)
+        else value)
+      value [ "refs/heads/"; "refs/remotes/" ]
+  in
+  (match state.screens.diff_base with
+   | Some base -> strip_ref base = name
+   | None -> false)
+  || (state.screens.diff_base = None
+      && state.screens.diff_source_detail = Some ("vs " ^ name))
+
+let diff_base_items state names =
+  List.map
+    (fun name ->
+      Tui_dialog.make_item ~value:name ~title:name
+        ~current:(diff_base_current state name) ())
+    names
+
+let diff_base_dialog state ~status names =
+  let theme = (tui state).Tui.theme in
+  let color_enabled = (tui state).Tui.color_enabled in
+  Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
+    ~title:"Base branch"
+    ~title_placeholder:"Search local and remote branches"
+    ~search_in_title:true ~flat:true ~skip_filter:true
+    ~footer_text:"Remembered until the TUI exits"
+    ~empty_view:
+      (match status with
+       | `Loading -> "Loading branches…"
+       | `Error -> "Could not load branches. Reopen the picker to try again."
+       | `Idle -> "No branches found")
+    ~empty_error:(status = `Error)
+    (diff_base_items state names)
+
 let open_dialog state kind =
   let tui = tui state in
   let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
@@ -989,25 +1046,7 @@ let open_dialog state kind =
                       ~default:"Choose…")
                  ();
              ])
-    | Diff_base ->
-        (* DiffBaseDialog: title Base branch, placeholder Search
-           local and remote branches, footer Remembered until the
-           TUI exits, empty No branches found *)
-        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
-          ~title:"Base branch"
-          ~title_placeholder:"Search local and remote branches"
-          ~search_in_title:true ~flat:true ~skip_filter:true
-          ~empty_view:"No branches found"
-          (List.map
-             (fun name ->
-               Tui_dialog.make_item ~value:name ~title:name
-                 ~current:
-                   (state.screens.diff_base = Some name
-                   || (state.screens.diff_base = None
-                      && state.screens.diff_source_detail
-                         = Some ("vs " ^ name)))
-                 ())
-             state.screens.diff_branches)
+    | Diff_base -> diff_base_dialog state ~status:`Loading []
     | Message_actions ->
         (* dialog-message.tsx: Jump to / Revert / Copy / Fork *)
         Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
@@ -1024,7 +1063,16 @@ let open_dialog state kind =
               ~description:"create a new session" ();
           ]
   in
-  { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
+  let state =
+    { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
+  in
+  if kind = Diff_base then
+    {
+      state with
+      diff_base_status = `Loading;
+      diff_base_due = Some (Unix.gettimeofday (), "", true);
+    }
+  else state
 
 let close_dialog state =
   {
@@ -1547,12 +1595,14 @@ let message_by_id state message_id =
 (* --- terminal pane (component/terminal-pane.tsx) --- *)
 
 let open_terminal_pane state ~title ~cols ~rows =
+  let screen = Tui_feature.vt_create ~cols:(max 1 (cols - 2)) ~rows in
+  (* applyTerminalTheme on mount *)
+  Tui_feature.vt_apply_theme_palette screen (tui state).Tui.theme;
   {
     state with
     terminal_active = true;
     terminal_title = title;
-    terminal_screen =
-      Some (Tui_feature.vt_create ~cols:(max 1 (cols - 2)) ~rows);
+    terminal_screen = Some screen;
     terminal_failure = None;
     panel = None;
     dialog = None;
@@ -1565,6 +1615,9 @@ let feed_terminal state output =
   match state.terminal_screen with
   | Some screen ->
       Tui_feature.vt_feed screen output;
+      (* checkpoint restore (RIS) reapplies the theme palette *)
+      if Tui_feature.vt_palette screen = None then
+        Tui_feature.vt_apply_theme_palette screen (tui state).Tui.theme;
       (match Tui_feature.vt_title screen with
        | Some title -> { state with terminal_title = title }
        | None -> state)
@@ -1576,6 +1629,12 @@ let resize_terminal state ~cols ~rows =
        Tui_feature.vt_resize screen ~cols:(max 1 (cols - 2)) ~rows
    | None -> ());
   state
+
+(* OSC query replies owed to the pty child *)
+let drain_terminal_responses state =
+  match state.terminal_screen with
+  | Some screen -> Tui_feature.vt_drain_responses screen
+  | None -> ""
 
 let set_terminal_failure state failure =
   { state with terminal_failure = Some failure }
@@ -1773,6 +1832,10 @@ let rec dispatch_command state command =
       (* external TUI plugin keymap command (palette/bind): the
          caller dispatches into the plugin host *)
       if
+        String.length command > 15
+        && String.sub command 0 15 = "plugin.command:"
+      then (state, Command command)
+      else if
         List.exists
           (fun (o : Tui_input.completion_option) ->
             o.command_id = Some command)
@@ -2500,13 +2563,72 @@ let request_permission state request =
   { state with live = Tui_live.request_permission state.live request }
 
 let tick ?now state =
-  {
-    state with
-    live = Tui_live.tick ?now state.live;
-    tab_marquee_offset =
-      (if state.tab_hovered = None then 0
-       else state.tab_marquee_offset + 1);
-  }
+  let now = Option.value now ~default:(Unix.gettimeofday ()) in
+  let state =
+    {
+      state with
+      live = Tui_live.tick ~now state.live;
+      tab_marquee_offset =
+        (if state.tab_hovered = None then 0
+         else state.tab_marquee_offset + 1);
+    }
+  in
+  (* DiffBaseDialog debounce/resource phases *)
+  match (state.dialog, state.diff_base_due) with
+  | Some (Diff_base, dialog), Some (due, query, execute) when now >= due ->
+      if not execute then
+        (* debounced query lands: resource refetch starts *)
+        let loading =
+          {
+            (diff_base_dialog state ~status:`Loading []) with
+            Tui_dialog.filter = dialog.filter;
+          }
+        in
+        {
+          state with
+          dialog = Some (Diff_base, loading);
+          diff_base_status = `Loading;
+          diff_base_due = Some (now +. 0.01, query, true);
+        }
+      else
+        let status, names =
+          match state.screens.diff_branch_search query with
+          | Ok names -> (`Idle, names)
+          | Error _ -> (`Error, [])
+        in
+        let dialog =
+          {
+            (diff_base_dialog state ~status names) with
+            Tui_dialog.filter = dialog.filter;
+            selected =
+              (match
+                 List.fold_left
+                 (fun acc (index, name) ->
+                   match acc with
+                   | Some _ -> acc
+                   | None ->
+                       if diff_base_current state name then Some index
+                       else None)
+                 None
+                 (List.mapi (fun index name -> (index, name)) names)
+               with
+               | Some index -> index
+               | None -> 0);
+          }
+        in
+        {
+          state with
+          dialog = Some (Diff_base, dialog);
+          diff_base_status = status;
+          diff_base_due = None;
+        }
+  | _ -> state
+
+(* Seconds until the next diff-base phase, for the idle loop *)
+let diff_base_timeout state =
+  match state.diff_base_due with
+  | Some (due, _, _) -> Some (max 0.01 (due -. Unix.gettimeofday ()))
+  | None -> None
 
 (* After a turn settles, the next queued prompt submits at once. *)
 let dequeue state =
@@ -2690,6 +2812,50 @@ let bound state name event =
   match event_key_string event with
   | Some key -> Tui_keybind.matches state.screens.keybinds name key
   | None -> false
+
+
+(* Plugin keymap layers (context/keymap.tsx createLayer): a layer
+   is reachable when enabled, its target (if any) is focused, and
+   its mode is global or the current input mode (base, modal
+   under a dialog/panel, autocomplete while completing; custom
+   modes are gated host-side by keymap.mode.push). Named commands
+   use configured keybinds when present, else their bind string;
+   bind:false never binds. Conflicts resolve by layer priority,
+   then registration order. *)
+let current_input_mode state =
+  if state.dialog <> None || state.panel <> None
+     || state.connect_view <> None
+  then "modal"
+  else if state.input.autocomplete <> None then "autocomplete"
+  else "base"
+
+let plugin_command_for_key state event =
+  match event_key_string event with
+  | None -> None
+  | Some key ->
+      let mode = current_input_mode state in
+      let matches (c : Tui_dialog.command) =
+        c.enabled && c.layer_enabled && c.layer_target_active
+        && (c.layer_mode = "global" || c.layer_mode = mode)
+        && not
+             (List.exists
+                (fun (d : Tui_dialog.command) -> d.id = c.id && not d.key_only)
+                Tui_dialog.default_commands)
+        &&
+        let configured = Tui_keybind.keys_for state.screens.keybinds c.id in
+        if c.key_only then
+          List.exists (fun bound -> Tui_keybind.key_equal bound key) configured
+        else if c.bind_disabled then false
+        else if configured <> [] then
+          List.exists (fun bound -> Tui_keybind.key_equal bound key) configured
+        else c.shortcut <> "" && Tui_keybind.key_equal c.shortcut key
+      in
+      state.commands
+      |> List.filter matches
+      |> List.sort
+        (fun (a : Tui_dialog.command) (b : Tui_dialog.command) ->
+          compare b.layer_priority a.layer_priority)
+      |> (function [] -> None | command :: _ -> Some command)
 
 let step_tabs_key state key =
   let tabs, action = Tui_sidebar.step_tabs state.tabs key in
@@ -3985,44 +4151,27 @@ let prompt_lines ?color ~width ~height state =
         ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
     ]
 
-(* External plugin slot text lines for one anchor path
-   (append/prepend/before/after; replace suppresses nothing here
-   and renders its text at the anchor). *)
-let slot_text_lines state path =
-  state.screens.plugin_slot_texts
-  |> List.filter (fun (_, p, _) -> p = path)
-  |> List.concat_map (fun (_, _, text) -> String.split_on_char '\n' text)
+(* External plugin slots: claims resolve through the original
+   slot-tree policy (plugin/structure.ts via Tui_slot) against the
+   mounted paths for this route, then compose around the host
+   children exactly as plugin/render.tsx Slot does: before
+   siblings, replace takeover or prepend+children+append, after
+   siblings. Claim text carries the host-extracted JSX layout and
+   ANSI style. *)
+let slot_resolved state =
+  Tui_slot.resolve
+    ~paths:
+      (Tui_slot.mounted_paths ~home:(is_home state)
+         ~sidebar:state.sidebar.visible)
+    (List.map
+       (fun (placement, path, text) -> { Tui_slot.placement; path; text })
+       state.screens.plugin_slot_texts)
 
-(* Placement buckets for one anchor (plugin slot resolver):
-   prepend/before render ahead of the anchor's own content,
-   append/after behind it, replace suppresses the anchor content
-   (last replace claim wins). Anchors in the original:
-   app, home.footer, home.footer.status, prompt.footer,
-   prompt.footer.status, prompt.footer.file, session.composer.top,
-   sidebar.content, sidebar.footer. *)
-let slot_lines_for state placements path =
-  state.screens.plugin_slot_texts
-  |> List.filter (fun (placement, p, _) ->
-         p = path && List.mem placement placements)
-  |> List.concat_map (fun (_, _, text) -> String.split_on_char '\n' text)
+let slot_compose state path children =
+  Tui_slot.compose_lines (slot_resolved state) path children
 
-let slot_before state path = slot_lines_for state [ "prepend"; "before" ] path
-let slot_after state path = slot_lines_for state [ "append"; "after" ] path
-
-let slot_replace state path =
-  match
-    List.filter
-      (fun (placement, p, _) -> placement = "replace" && p = path)
-      state.screens.plugin_slot_texts
-  with
-  | [] -> None
-  | claims ->
-      let _, _, text = List.nth claims (List.length claims - 1) in
-      Some (String.split_on_char '\n' text)
-
-let slot_inline state path =
-  String.concat "  "
-    (slot_before state path @ slot_after state path)
+let slot_compose_inline state path children =
+  Tui_slot.compose_inline (slot_resolved state) path children
 
 let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
@@ -4058,9 +4207,6 @@ let content_lines_inner ?color ~width ~height state =
     (* component/prompt footer row sits directly under the prompt:
        location left, hints right (feature-plugins/prompt/footer) *)
     let prompt_footer =
-      match slot_replace state "prompt.footer" with
-      | Some lines -> center_prompt lines
-      | None ->
       let prompt_footer =
       if is_running state then
         (* prompt/index.tsx running footer: spinner + esc
@@ -4100,15 +4246,9 @@ let content_lines_inner ?color ~width ~height state =
           [ Tui.footer_line ?color ~width:prompt_width (tui state) ]
       in
       let status_inline =
-        match slot_replace state "prompt.footer.status" with
-        | Some lines -> String.concat "  " lines
-        | None -> slot_inline state "prompt.footer.status"
+        slot_compose_inline state "prompt.footer.status" []
       in
-      let file_inline =
-        match slot_replace state "prompt.footer.file" with
-        | Some lines -> String.concat "  " lines
-        | None -> slot_inline state "prompt.footer.file"
-      in
+      let file_inline = slot_compose_inline state "prompt.footer.file" [] in
       let inline =
         String.concat "  "
           (List.filter (fun text -> text <> "")
@@ -4123,9 +4263,7 @@ let content_lines_inner ?color ~width ~height state =
              approximation, so they never truncate the hints *)
           prompt_footer @ center_prompt [ inline ]
       in
-      center_prompt (slot_before state "prompt.footer")
-      @ prompt_footer
-      @ center_prompt (slot_after state "prompt.footer")
+      center_prompt (slot_compose state "prompt.footer" prompt_footer)
     in
     if home then
       (* routes/home.tsx: flexGrow spacer, height-3 spacer, logo,
@@ -4262,9 +4400,7 @@ let content_lines_inner ?color ~width ~height state =
           (* home/footer.tsx Slot home.footer.status: after
              MCP/plugins, before the version spacer *)
           let status_visible =
-            match slot_replace state "home.footer.status" with
-            | Some lines -> String.concat "  " lines
-            | None -> slot_inline state "home.footer.status"
+            slot_compose_inline state "home.footer.status" []
           in
           let left_visible =
             mcp_visible
@@ -4290,16 +4426,21 @@ let content_lines_inner ?color ~width ~height state =
             ^ styled ?color state ~fg:theme.text_muted version_visible)
         else Tui.pad width ""
       in
-      let home_footer =
-        match slot_replace state "home.footer" with
-        | Some lines ->
-            Tui.pad width ("  " ^ String.concat "  " lines)
-        | None -> home_footer
+      let home_footer_lines =
+        slot_compose state "home.footer" [ home_footer ]
+        |> List.map (fun line ->
+               if line = home_footer then line
+               else Tui.pad width ("  " ^ line))
       in
       let slot_lines =
-        (slot_before state "home.footer"
-         @ slot_after state "home.footer")
-        |> List.map (fun line -> Tui.pad width ("  " ^ line))
+        match List.rev home_footer_lines with
+        | _ :: rest -> List.rev rest
+        | [] -> []
+      in
+      let home_footer =
+        match List.rev home_footer_lines with
+        | last :: _ -> last
+        | [] -> Tui.pad width ""
       in
       let avail = max 0 (height - 3 - List.length slot_lines) in
       let slack = max 0 (avail - List.length block) in
@@ -4322,15 +4463,13 @@ let content_lines_inner ?color ~width ~height state =
               (String.make (max 0 (width - visible)) ' '))
         lines
     else
-      let composer_top =
-        match slot_replace state "session.composer.top" with
-        | Some lines -> lines
-        | None ->
-            slot_before state "session.composer.top"
-            @ slot_after state "session.composer.top"
+      let composer_top = slot_compose state "session.composer.top" [] in
+      let panel_lines =
+        if state.panel = None then slot_compose state "session.panel" []
+        else []
       in
       let bottom =
-        List.map (Tui.pad width) composer_top
+        List.map (Tui.pad width) (panel_lines @ composer_top)
         @ autocomplete @ composer @ prompt @ prompt_footer
         @ [ Tui.pad width "" ]
       in
@@ -4657,7 +4796,9 @@ let terminal_pane_lines ~width ~height state =
         match state.terminal_screen with
         | Some screen ->
             let palette, fg, bg =
-              Tui_theme.terminal_palette (tui state).Tui.theme
+              match Tui_feature.vt_palette screen with
+              | Some palette -> palette
+              | None -> Tui_theme.terminal_palette (tui state).Tui.theme
             in
             Tui_feature.vt_styled_lines_palette palette fg bg screen
         | None -> [])
@@ -4716,34 +4857,32 @@ let render_lines ?color ~width ~height state =
               ~width:layout.sidebar_width ~height:body_height
               state.sidebar
           in
-          let top_lines =
-            slot_before state "sidebar.content"
-            |> List.map (fun line ->
-                   pad_line layout.sidebar_width (" " ^ line))
+          (* sidebar.content children are the built-in sections;
+             a replace claim takes them over, additive claims
+             compose around them, sidebar.footer composes at the
+             bottom. Claim rows keep their composed position; the
+             host sections window to the remaining height. *)
+          let footer_lines = slot_compose state "sidebar.footer" [] in
+          let composed =
+            slot_compose state "sidebar.content" lines @ footer_lines
           in
-          let slot_lines =
-            (slot_after state "sidebar.content"
-             @ (match slot_replace state "sidebar.content" with
-                | Some lines -> lines
-                | None -> [])
-             @ slot_before state "sidebar.footer"
-             @ slot_after state "sidebar.footer"
-             @ (match slot_replace state "sidebar.footer" with
-                | Some lines -> lines
-                | None -> []))
-            |> List.map (fun line ->
-                   pad_line layout.sidebar_width (" " ^ line))
-          in
-          if top_lines = [] && slot_lines = [] then lines
+          if composed = lines then lines
           else
-            let keep =
-              max 0
-                (body_height - List.length top_lines
-               - List.length slot_lines)
+            let claim_rows =
+              List.length composed - List.length lines
             in
-            top_lines
-            @ List.filteri (fun i _ -> i < keep) lines
-            @ slot_lines
+            let keep = max 0 (body_height - max 0 claim_rows) in
+            let host_seen = ref 0 in
+            composed
+            |> List.filter (fun line ->
+                   if List.mem line lines then begin
+                     incr host_seen;
+                     !host_seen <= keep
+                   end
+                   else true)
+            |> List.map (fun line ->
+                   if List.mem line lines then line
+                   else pad_line layout.sidebar_width (" " ^ line))
       in
       let body =
         List.init body_height (fun i ->
@@ -4775,20 +4914,28 @@ let render_lines ?color ~width ~height state =
         else body
       in
       let lines =
-        let app_lines =
-          match slot_replace state "app" with
-          | Some lines -> lines
-          | None -> slot_before state "app" @ slot_after state "app"
-        in
-        if app_lines = [] then lines
+        let composed = slot_compose state "app" lines in
+        if composed = lines then lines
         else
-          let app_lines =
-            List.map (fun line -> pad_line width line) app_lines
-          in
-          let keep =
-            max 0 (List.length lines - List.length app_lines)
-          in
-          List.filteri (fun i _ -> i < keep) lines @ app_lines
+          let claim_rows = List.length composed - List.length lines in
+          if claim_rows >= 0 then
+            (* additive app claims: keep every claim row, trim the
+               host frame from the bottom *)
+            let keep = max 0 (height - claim_rows) in
+            let host_seen = ref 0 in
+            composed
+            |> List.filter (fun line ->
+                   if List.mem line lines then begin
+                     incr host_seen;
+                     !host_seen <= keep
+                   end
+                   else true)
+            |> List.map (fun line ->
+                   if List.mem line lines then line
+                   else pad_line width line)
+          else
+            (* replace takeover of the whole app boundary *)
+            List.map (pad_line width) composed
       in
       let lines =
         Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
@@ -6910,6 +7057,14 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             match Tui_dialog.selected_option dialog with
             | Some item -> select_dialog state Experiments item.Tui_dialog.value
             | None -> (state, Continue))
+        | Some (_kind, _dialog)
+          when (match plugin_command_for_key state event with
+                | Some command ->
+                    (command : Tui_dialog.command).layer_priority > 0
+                | None -> false) -> (
+            match plugin_command_for_key state event with
+            | Some command -> dispatch_command state command.id
+            | None -> (state, Continue))
         | Some (kind, dialog) -> (
             let dialog_filter_before = dialog.Tui_dialog.filter in
             let dialog, action =
@@ -6917,34 +7072,23 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                 (event_key_string event) dialog
                 (Tui_notty.dialog_key_of_event event)
             in
-            (* DiffBaseDialog onFilter: skipFilter, the branch list
-               re-searches (vcs.branch.list) on every filter change.
-               Navigation keys leave the filter untouched and must
-               not re-search: replacing the options would drop the
-               selection the key just moved. *)
-            let dialog =
-              if
-                kind = Diff_base && action = Tui_dialog.Continue
-                && dialog.Tui_dialog.filter <> dialog_filter_before
-              then
-                {
-                  dialog with
-                  Tui_dialog.options =
-                    List.map
-                      (fun name ->
-                        Tui_dialog.make_item ~value:name ~title:name
-                          ~current:
-                            (state.screens.diff_base = Some name
-                            || (state.screens.diff_base = None
-                               && state.screens.diff_source_detail
-                                  = Some ("vs " ^ name)))
-                          ())
-                      (state.screens.diff_branch_search dialog.filter);
-                }
-              else dialog
-            in
             match action with
             | Tui_dialog.Continue ->
+                (* DiffBaseDialog onFilter: skipFilter; the search
+                   signal debounces 150ms before vcs.branch.list
+                   re-runs, previous results stay until it lands *)
+                let state =
+                  if kind = Diff_base then
+                    {
+                      state with
+                      diff_base_due =
+                        Some
+                          ( Unix.gettimeofday () +. 0.15,
+                            dialog.filter,
+                            false );
+                    }
+                  else state
+                in
                 let state =
                   dialog_on_move
                     { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
@@ -7019,7 +7163,16 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                      leader arm, agent cycle, app exit. Context
                      guards (autocomplete, empty input, running)
                      stay as in the original layers. *)
-                  if bound state "session.page.up" event then
+                  if
+                    match plugin_command_for_key state event with
+                    | Some command ->
+                        (command : Tui_dialog.command).layer_priority > 0
+                    | None -> false
+                  then
+                    match plugin_command_for_key state event with
+                    | Some command -> dispatch_command state command.id
+                    | None -> (state, Continue)
+                  else if bound state "session.page.up" event then
                     dispatch_command state "session.page.up"
                   else if bound state "session.page.down" event then
                     dispatch_command state "session.page.down"
@@ -7035,31 +7188,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     dispatch_command state "session.first"
                   else if bound state "session.last" event then
                     dispatch_command state "session.last"
-                  else if
-                    (match event_key_string event with
-                     | Some key ->
-                         List.exists
-                           (fun (c : Tui_dialog.command) ->
-                             Tui_keybind.key_equal c.shortcut key
-                             && not
-                                  (List.exists
-                                     (fun (d : Tui_dialog.command) ->
-                                       d.id = c.id)
-                                     Tui_dialog.default_commands))
-                           state.commands
-                     | None -> false)
-                  then
-                    let key =
-                      Option.value (event_key_string event) ~default:""
-                    in
-                    (match
-                       List.find_opt
-                         (fun (c : Tui_dialog.command) ->
-                           Tui_keybind.key_equal c.shortcut key)
-                         state.commands
-                     with
-                     | Some command -> dispatch_command state command.id
-                     | None -> (state, Continue))
+                  else if plugin_command_for_key state event <> None then
+                    match plugin_command_for_key state event with
+                    | Some command -> dispatch_command state command.id
+                    | None -> (state, Continue)
                   else if
                     bound state "command.palette.show" event
                     && state.input.autocomplete = None

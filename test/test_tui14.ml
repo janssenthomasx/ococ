@@ -24,6 +24,13 @@ let plugin_command : Tui_plugin_js.command =
     bind = Some "ctrl+shift+h";
     palette = true;
     suggested = true;
+    bind_disabled = false;
+    enabled = true;
+    layer_mode = "base";
+    layer_priority = 0;
+    layer_enabled = true;
+    layer_target = None;
+    layer_target_active = true;
   }
 
 let () =

@@ -2623,13 +2623,20 @@ let select_image ?base ?(new_designs = true) ~theme ~width ~height
              ])
   in
   let list =
-    if entry_images = [] then
+    if state.hide_list then fill ~width:bw ~height:0 bg
+    else if entry_images = [] then
       let message =
-        if state.filter <> "" then "No results found"
+        if state.filter <> "" && state.empty_view = None then
+          "No results found"
         else
           Option.value state.empty_view ~default:"No items available"
       in
-      inset_row (paragraph ~fg:theme.text_muted ~bg ~width:inner message)
+      inset_row
+        (paragraph
+           ~fg:
+             (if state.empty_error then theme.text_feedback_error.base
+              else theme.text_muted)
+           ~bg ~width:inner message)
     else
       let window =
         entry_images
@@ -2653,15 +2660,58 @@ let select_image ?base ?(new_designs = true) ~theme ~width ~height
       ]
   in
   let tail =
-    match state.footer_actions with
-    | [] -> [ fill ~width:bw ~height:1 bg ]
-    | actions when new_designs ->
+    match (state.buttons, state.footer_text, state.footer_actions) with
+    | _ :: _, _, _ ->
+        (* DialogButtons: right-aligned, active highlighted,
+           paddingLeft/Right 1 per button *)
+        let rendered =
+          state.buttons
+          |> List.mapi (fun index label ->
+                 let active = index = state.selected in
+                 let button_bg =
+                   if active then theme.background_action_primary.focused
+                   else bg
+                 in
+                 text
+                   ~fg:
+                     (if active then theme.text_action_primary.focused
+                      else theme.text_muted)
+                   ~bg:button_bg
+                   ~width:(Tui.text_width label + 2)
+                   (" " ^ label ^ " "))
+        in
+        let total =
+          List.fold_left
+            (fun acc label -> acc + Tui.text_width label + 2)
+            0 state.buttons
+        in
+        [
+          fill ~width:bw ~height:1 bg;
+          exact ~bg ~width:bw ~height:1
+            (I.hcat
+               [
+                 fill
+                   ~width:(max 0 (bw - list_inset - total))
+                   ~height:1 bg;
+                 I.hcat rendered;
+                 fill ~width:list_inset ~height:1 bg;
+               ]);
+          fill ~width:bw ~height:1 bg;
+        ]
+    | [], Some footer, [] ->
+        [
+          fill ~width:bw ~height:1 bg;
+          inset_row (paragraph ~fg:theme.text_muted ~bg ~width:inner footer);
+          fill ~width:bw ~height:1 bg;
+        ]
+    | _, _, [] -> [ fill ~width:bw ~height:1 bg ]
+    | _, _, actions when new_designs ->
         [
           fill ~width:bw ~height:1 bg;
           footer_band_image ~theme ~box_width:bw ~primary:actions
             ?hovered:footer_hovered ~band_inset:inset ();
         ]
-    | actions ->
+    | _, _, actions ->
         (* legacyFooter: DialogFooter inset 1 inside the layout
            inset, labels at the list column, bottom padding row *)
         [

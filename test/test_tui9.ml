@@ -106,6 +106,8 @@ let () =
     {
       Tui_screens.default_data with
       diff_branches = [ "main"; "origin/dev"; "feature/x" ];
+      diff_branch_search =
+        (fun _ -> Ok [ "main"; "origin/dev"; "feature/x" ]);
       diff_source = "branch";
       diff_source_detail = Some "vs main";
     }
@@ -129,6 +131,10 @@ let () =
   let state = down state 4 in
   let state, _ = Tui_app.step_term_event state (`Key (`ASCII 'M', [ `Ctrl ])) in
   assert (dialog_kind state = Some Tui_app.Diff_base);
+  (* branches load async: loading view first, tick resolves *)
+  let state =
+    Tui_app.tick ~now:(Unix.gettimeofday () +. 1.) state
+  in
   let text =
     Tui_app.render_lines ~color:false ~width:120 ~height:40 state
     |> String.concat "\n"

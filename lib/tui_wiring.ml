@@ -459,21 +459,24 @@ let sidebar_of ?context_limit ?(context_limits = []) ?usage_view
    id, category is the command group. *)
 let palette_commands plugin_commands =
   Tui_dialog.default_commands
-  @ List.filter_map
+  @ List.map
       (fun (c : Tui_plugin_js.command) ->
-        match c.id with
-        | Some id ->
-            Some
-              {
-                Tui_dialog.id;
-                title = Option.value c.title ~default:id;
-                group = Option.value c.group ~default:"";
-                description = c.description;
-                shortcut = Option.value c.bind ~default:"";
-                suggested = c.suggested;
-                palette = c.palette;
-              }
-        | _ -> None)
+        (* inline commands (bind only, no id) dispatch by key;
+           palette commands require an id in the original *)
+        let id = Option.value c.id ~default:("plugin.command:" ^ c.key) in
+        Tui_dialog.make_command ~id
+          ~title:(Option.value c.title ~default:id)
+          ~group:(Option.value c.group ~default:"")
+          ?description:c.description
+          ~shortcut:(Option.value c.bind ~default:"")
+          ~suggested:c.suggested
+          ~palette:(c.palette && c.id <> None)
+          ~enabled:c.enabled ~bind_disabled:c.bind_disabled
+          ~layer_mode:c.layer_mode ~layer_priority:c.layer_priority
+          ~layer_enabled:c.layer_enabled
+          ~layer_target_active:c.layer_target_active
+          ~key_only:(String.length c.key >= 8 && String.sub c.key 0 8 = "binding:")
+          ())
       plugin_commands
 
 let tabs_scope_of settings_stored =
@@ -851,6 +854,9 @@ type hooks = {
   (* startup async loads (MCP connect, TUI plugin activation,
      update check) land after the first frame; idle tick polls *)
   on_startup_data : unit -> data option;
+  (* setup-time ui.dialog requests queued by plugin hosts *)
+  on_plugin_pending_dialogs :
+    (Tui_plugin_js.dialog_request -> Json.t) -> bool;
 }
 
 let default_hooks =
@@ -893,6 +899,7 @@ let default_hooks =
     on_diff_base = (fun _ _ -> ([], None));
     on_refresh_data = (fun () -> None);
     on_startup_data = (fun () -> None);
+    on_plugin_pending_dialogs = (fun _ -> false);
   }
 
 (* Real hooks over a Tui_data.env: settings/experiments persist to
@@ -1240,6 +1247,245 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         Option.map fst state.Tui_app.dialog )
     in
     let prev_surface = ref (surface_of !state) in
+    (* ui.dialog round-trip (plugin/api.tsx createDialogApi):
+       alert/confirm/prompt/select/show presented with the
+       original DialogAlert/DialogConfirm/DialogPrompt/
+       DialogSelect semantics, blocking on keys until answered *)
+    let plugin_dialog_answer (request : Tui_plugin_js.dialog_request) =
+      let theme = (!state).live.app.tui.Tui.theme in
+      let color_enabled = (!state).live.app.tui.Tui.color_enabled in
+      let size =
+        match request.size with
+        | "large" -> Tui_dialog.Large
+        | "xlarge" -> Tui_dialog.Xlarge
+        | _ -> Tui_dialog.Medium
+      in
+      let titlecase text =
+        if text = "" then text
+        else
+          String.make 1 (Char.uppercase_ascii text.[0])
+          ^ String.sub text 1 (String.length text - 1)
+      in
+      let select_items indices =
+        List.filter_map
+          (fun i ->
+            match List.nth_opt request.options i with
+            | None -> None
+            | Some option ->
+                Some
+                  (Tui_dialog.make_item ~value:(string_of_int i)
+                     ~title:option.option_title
+                     ?description:option.option_description
+                     ?footer:option.option_footer
+                     ?category:option.option_category
+                     ~disabled:option.option_disabled
+                     ~current:(request.current_index = Some i) ()))
+          indices
+      in
+      let all_indices =
+        List.init (List.length request.options) (fun i -> i)
+      in
+      let dialog =
+        match request.kind with
+        | "confirm" ->
+            (* DialogConfirm: buttons [cancel, confirm] titlecased,
+               confirm active, message muted *)
+            {
+              (Tui_dialog.create ~theme ~color_enabled ~size
+                 ~kind:Tui_dialog.Commands ~title:request.title
+                 ~title_placeholder:"" ?description:request.message
+                 ~render_filter:false ~hide_list:true
+                 ~buttons:
+                   [
+                     titlecase
+                       (Option.value request.cancel_label ~default:"cancel");
+                     titlecase
+                       (Option.value request.confirm_label
+                          ~default:"confirm");
+                   ]
+                 [])
+              with
+              Tui_dialog.selected = 1;
+            }
+        | "prompt" ->
+            (* DialogPrompt: description, textarea placeholder
+               "Enter text", Submit button *)
+            {
+              (Tui_dialog.create ~theme ~color_enabled ~size
+                 ~kind:Tui_dialog.Commands ~title:request.title
+                 ~title_placeholder:
+                   (Option.value request.placeholder
+                      ~default:"Enter text")
+                 ?description:request.description ~hide_list:true
+                 ~buttons:[ "Submit" ] [])
+              with
+              Tui_dialog.filter = Option.value request.value ~default:"";
+            }
+        | "select" ->
+            let indices =
+              match request.search_fn with
+              | Some search -> (
+                  match search "" with
+                  | Some indices -> indices
+                  | None -> all_indices)
+              | None -> all_indices
+            in
+            let footer_actions =
+              List.map
+                (fun (action : Tui_plugin_js.dialog_action) ->
+                  ( action.action_title,
+                    Option.value action.action_bind ~default:"" ))
+                request.actions
+            in
+            Tui_dialog.create ~theme ~color_enabled ~size
+              ~kind:Tui_dialog.Commands ~title:request.title
+              ~title_placeholder:
+                (Option.value request.placeholder ~default:"Search")
+              ~skip_filter:(request.search_fn <> None)
+              ~footer_actions
+              ?current:
+                (Option.map string_of_int request.current_index)
+              (select_items indices)
+        | _ ->
+            (* DialogAlert / dialog.show: message muted, ok button *)
+            Tui_dialog.create ~theme ~color_enabled ~size
+              ~kind:Tui_dialog.Commands ~title:request.title
+              ~title_placeholder:"" ?description:request.message
+              ~render_filter:false ~hide_list:true ~buttons:[ "ok" ] []
+      in
+      state := Tui_app.open_plugin_dialog !state dialog;
+      let selected_index dialog =
+        match Tui_dialog.selected_option dialog with
+        | Some item -> int_of_string_opt item.Tui_dialog.value
+        | None -> None
+      in
+      let rec wait dialog =
+        state := Tui_app.open_plugin_dialog !state dialog;
+        draw ~force:true ();
+        let event = next_event () in
+        match event with
+        | `End -> Json.Null
+        | `Resize _ as event ->
+            let next, _ = Tui_app.step_term_event !state event in
+            state := Tui_app.open_plugin_dialog next dialog;
+            wait dialog
+        | `Mouse (kind, (x, y), _) -> (
+            let mouse_kind =
+              match kind with
+              | `Drag -> Some Tui_dialog.Mouse_move
+              | `Press `Left -> Some Tui_dialog.Mouse_down
+              | `Release -> Some Tui_dialog.Mouse_up
+              | _ -> None
+            in
+            match mouse_kind with
+            | None -> wait dialog
+            | Some mouse_kind -> (
+                let dialog, action =
+                  Tui_dialog.mouse_step ~width:(Tui_app.width !state)
+                    ~height:(Tui_app.height !state) dialog mouse_kind ~x ~y
+                in
+                match action with
+                | Tui_dialog.Mouse_continue -> wait dialog
+                | Tui_dialog.Mouse_close -> Json.Null
+                | Tui_dialog.Mouse_footer index ->
+                    trigger_action dialog index;
+                    wait dialog
+                | Tui_dialog.Mouse_select value -> answer dialog value))
+        | #Notty.Unescape.event as event -> (
+            let key = Tui_notty.dialog_key_of_event event in
+            (* DialogSelect actions: bound keys trigger without
+               closing; selection-required needs a selection *)
+            let action_index =
+              match Tui_app.event_key_string event with
+              | None -> None
+              | Some key_string ->
+                  List.fold_left
+                    (fun acc (index, action) ->
+                      match acc with
+                      | Some _ -> acc
+                      | None ->
+                          let action : Tui_plugin_js.dialog_action =
+                            action
+                          in
+                          (match action.action_bind with
+                           | Some bind
+                             when Tui_keybind.key_equal bind key_string ->
+                               Some index
+                           | _ -> None))
+                    None
+                    (List.mapi
+                       (fun index action -> (index, action))
+                       request.actions)
+            in
+            match (request.kind, key, action_index) with
+            | "select", _, Some index ->
+                trigger_action dialog index;
+                wait dialog
+            | "confirm", (Tui_dialog.Left | Tui_dialog.Right | Tui_dialog.Tab),
+              _ ->
+                wait
+                  {
+                    dialog with
+                    Tui_dialog.selected =
+                      (if dialog.selected = 1 then 0 else 1);
+                  }
+            | "confirm", Tui_dialog.Escape, _ ->
+                (* new-designs escape chooses cancel *)
+                Json.Bool false
+            | "confirm", Tui_dialog.Enter, _ ->
+                Json.Bool (dialog.selected = 1)
+            | "prompt", Tui_dialog.Enter, _ -> Json.String dialog.filter
+            | ("alert" | "show"), Tui_dialog.Enter, _ -> Json.Null
+            | _, (Tui_dialog.Escape | Tui_dialog.Ctrl_c), _ -> Json.Null
+            | _ ->
+                let dialog, action =
+                  Tui_dialog.step_bound (!state).screens.keybinds
+                    (Tui_app.event_key_string event) dialog key
+                in
+                match action with
+                | Tui_dialog.Close -> Json.Null
+                | Tui_dialog.Select value -> answer dialog value
+                | Tui_dialog.Continue ->
+                    (* custom search re-runs on every filter change *)
+                    let dialog =
+                      match (request.kind, request.search_fn) with
+                      | "select", Some search -> (
+                          match search dialog.filter with
+                          | Some indices ->
+                              {
+                                dialog with
+                                Tui_dialog.options = select_items indices;
+                                selected = 0;
+                              }
+                          | None -> dialog)
+                      | _ -> dialog
+                    in
+                    wait dialog)
+      and trigger_action dialog index =
+        match
+          ( List.nth_opt request.actions index,
+            request.action_fn )
+        with
+        | Some action, Some trigger ->
+            if
+              action.action_selection = "none"
+              || selected_index dialog <> None
+            then trigger index (selected_index dialog)
+        | _ -> ()
+      and answer _dialog value =
+        match request.kind with
+        | "select" ->
+            Json.Number
+              (string_of_int
+                 (int_of_string_opt value |> Option.value ~default:0))
+        | "prompt" -> Json.String _dialog.filter
+        | _ -> Json.Null
+      in
+      let answer = wait dialog in
+      state := Tui_app.close_plugin_dialog !state;
+      draw ~force:true ();
+      answer
+    in
     (try
        let rec loop () =
          (* a panel/dialog that just opened re-feeds its data
@@ -1255,12 +1501,16 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             would stay stale until the next keypress *)
          draw ~force:true ();
          let timeout =
-           if !state.Tui_app.terminal_active then Some 0.05
-           else Some 0.5
+           match Tui_app.diff_base_timeout !state with
+           | Some due -> Some (min 0.5 due)
+           | None ->
+               if !state.Tui_app.terminal_active then Some 0.05
+               else Some 0.5
          in
          let event = Tui_notty.reader_event ?timeout !reader !term in
          match event with
          | None ->
+             state := Tui_app.tick !state;
              if !state.Tui_app.terminal_active then begin
                Pty.poll pty_registry;
                if Buffer.length pty_output > 0 then begin
@@ -1280,6 +1530,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              (match hooks.on_startup_data () with
               | Some data -> state := refresh_data !state data
               | None -> ());
+             ignore (hooks.on_plugin_pending_dialogs plugin_dialog_answer);
              (let session = (Tui_app.tui !state).Tui.session in
               match session.Session.title with
               | Some title
@@ -1574,7 +1825,13 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                     if Buffer.length pty_output > 0 then begin
                       let output = Buffer.contents pty_output in
                       Buffer.clear pty_output;
-                      state := Tui_app.feed_terminal !state output
+                      state := Tui_app.feed_terminal !state output;
+                      let responses =
+                        Tui_app.drain_terminal_responses !state
+                      in
+                      if responses <> "" then
+                        ignore
+                          (Pty.write pty_registry info.Pty.id responses)
                     end
                 | Error message ->
                     state :=
@@ -1594,97 +1851,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                             (String.length rest - i - 1)) )
                  | None -> (rest, None)
                in
-               (* ui.dialog round-trip: show the plugin dialog and
-                  block on keys until answered, then the host run
-                  resumes with the value *)
-               let on_dialog (request : Tui_plugin_js.dialog_request) =
-                 let theme = (!state).live.app.tui.Tui.theme in
-                 let color_enabled =
-                   (!state).live.app.tui.Tui.color_enabled
-                 in
-                 let item value title ?description () =
-                   Tui_dialog.make_item ~value ~title ?description ()
-                 in
-                 let options, initial_filter =
-                   match request.kind with
-                   | "confirm" ->
-                       ( [
-                           item "true"
-                             (Option.value request.confirm_label
-                                ~default:"Confirm")
-                             ();
-                           item "false"
-                             (Option.value request.cancel_label
-                                ~default:"Cancel")
-                             ();
-                         ],
-                         "" )
-                   | "select" ->
-                       ( List.mapi
-                           (fun i (title, description) ->
-                             item (string_of_int i) title ?description ())
-                           request.options,
-                         "" )
-                   | "prompt" ->
-                       ( [
-                           item "__prompt__"
-                             (Option.value request.placeholder
-                                ~default:"Type and press enter")
-                             ();
-                         ],
-                         Option.value request.value ~default:"" )
-                   | _ -> ([ item "ok" "OK" () ], "")
-                 in
-                 let dialog =
-                   {
-                     (Tui_dialog.create ~theme ~color_enabled
-                        ~kind:Tui_dialog.Commands ~title:request.title
-                        ~title_placeholder:
-                          (Option.value request.placeholder
-                             ~default:request.title)
-                        ?description:request.message ~search_in_title:true
-                        ~flat:true ~skip_filter:true options)
-                     with
-                     Tui_dialog.filter = initial_filter;
-                   }
-                 in
-                 state := Tui_app.open_plugin_dialog !state dialog;
-                 let rec wait dialog =
-                   state := Tui_app.open_plugin_dialog !state dialog;
-                   draw ~force:true ();
-                   let event = next_event () in
-                   let dialog, action =
-                     match event with
-                     | `End -> (dialog, Tui_dialog.Close)
-                     | `Resize _ as event ->
-                         let next, _ =
-                           Tui_app.step_term_event !state event
-                         in
-                         state := Tui_app.open_plugin_dialog next dialog;
-                         (dialog, Tui_dialog.Continue)
-                     | #Notty.Unescape.event as event ->
-                         Tui_dialog.step dialog
-                           (Tui_notty.dialog_key_of_event event)
-                   in
-                   match action with
-                   | Tui_dialog.Continue -> wait dialog
-                   | Tui_dialog.Close -> Json.Null
-                   | Tui_dialog.Select value -> (
-                       match request.kind with
-                       | "confirm" -> Json.Bool (value = "true")
-                       | "select" ->
-                           Json.Number
-                             (string_of_int
-                                (int_of_string_opt value
-                                |> Option.value ~default:0))
-                       | "prompt" -> Json.String dialog.filter
-                       | _ -> Json.Null)
-                 in
-                 let answer = wait dialog in
-                 state := Tui_app.close_plugin_dialog !state;
-                 draw ~force:true ();
-                 answer
-               in
+               let on_dialog = plugin_dialog_answer in
                let toasts = hooks.on_plugin_command on_dialog id input in
                (match toasts with
                 | [] -> ()

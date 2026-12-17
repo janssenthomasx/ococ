@@ -114,7 +114,7 @@ let () =
     {|export default {
   id: "test.dialog",
   setup(context) {
-    context.ui.slot({ append: "sidebar.content", render: () => "slot hello" });
+    context.ui.slot({ append: "sidebar.content", render: () => ({ type: "text", props: { children: "slot hello" } }) });
     context.keymap.layer(() => ({
       commands: [{
         id: "test.ask",

@@ -2472,6 +2472,10 @@ let tui_plugin_slots_hook :
     (unit -> (string * string * string) list) option ref =
   ref None
 
+let tui_plugin_pending_dialogs_hook :
+    ((Tui_plugin_js.dialog_request -> Json.t) -> bool) option ref =
+  ref None
+
 let tui_plugin_dispatch_hook :
     ((Tui_plugin_js.dialog_request -> Json.t) ->
      string ->
@@ -8129,6 +8133,11 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               match !plugin_action_hook with
               | Some action -> action ctx command
               | None -> Ok None);
+          on_plugin_pending_dialogs =
+            (fun on_dialog ->
+              match !tui_plugin_pending_dialogs_hook with
+              | Some present -> present on_dialog
+              | None -> false);
           on_plugin_command =
             (fun on_dialog id input ->
               match !tui_plugin_dispatch_hook with
@@ -13291,8 +13300,64 @@ let () =
       (fun () ->
         Hashtbl.fold
           (fun _ (loaded : Tui_plugin_js.loaded) acc ->
-            if loaded.alive then loaded.commands @ acc else acc)
+            if not loaded.alive then acc
+            else
+              (* custom layer modes are reachable only while the
+                 plugin holds the mode (keymap.mode.push) *)
+              let mode_reachable mode =
+                List.mem mode [ "base"; "global"; "modal"; "autocomplete" ]
+                || List.mem mode loaded.modes
+              in
+              let commands =
+                List.map
+                  (fun (c : Tui_plugin_js.command) ->
+                    if mode_reachable c.layer_mode then c
+                    else { c with layer_enabled = false })
+                  loaded.commands
+              in
+              let bindings =
+                List.map
+                  (fun (b : Tui_plugin_js.layer_binding) ->
+                    {
+                      Tui_plugin_js.key = "binding:" ^ b.binding_id;
+                      id = Some b.binding_id;
+                      title = None;
+                      description = None;
+                      group = None;
+                      slash_name = None;
+                      slash_aliases = [];
+                      slash_arguments = false;
+                      bind = None;
+                      bind_disabled = false;
+                      palette = false;
+                      suggested = false;
+                      enabled = true;
+                      layer_mode = b.binding_mode;
+                      layer_priority = b.binding_priority;
+                      layer_enabled =
+                        b.binding_enabled && mode_reachable b.binding_mode;
+                      layer_target = None;
+                      layer_target_active = b.binding_target_active;
+                    })
+                  loaded.bindings
+              in
+              commands @ bindings @ acc)
           tui_plugin_hosts []);
+  tui_plugin_pending_dialogs_hook :=
+    Some
+      (fun on_dialog ->
+        let presented = ref false in
+        Hashtbl.iter
+          (fun _ (loaded : Tui_plugin_js.loaded) ->
+            if loaded.alive then
+              List.iter
+                (fun (seq, request) ->
+                  presented := true;
+                  let answer = on_dialog request in
+                  Tui_plugin_js.answer_pending_dialog loaded seq answer)
+                loaded.pending_dialogs)
+          tui_plugin_hosts;
+        !presented);
   tui_plugin_slots_hook :=
     Some
       (fun () ->

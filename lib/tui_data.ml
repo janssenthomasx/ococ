@@ -912,6 +912,16 @@ let diff_branches_search directory ~search ~limit =
 let diff_branches_of directory =
   diff_branches_search directory ~search:"" ~limit:100
 
+(* vcs.branch.list failure surface for DiffBaseDialog: a non-git
+   directory (or git failure) is an error, not an empty list *)
+let diff_branches_search_result directory ~search ~limit =
+  let code, _, stderr =
+    Worktree.git_run ~cwd:directory [ "rev-parse"; "--git-dir" ]
+  in
+  if code <> 0 then
+    Error (if String.trim stderr = "" then "not a git repository" else String.trim stderr)
+  else Ok (diff_branches_search directory ~search ~limit)
+
 let diff_files_of_source ~directory ~mode ?(turn_files = []) ?base () =
   let patch args =
     let _, stdout, _ = Worktree.git_run ~cwd:directory args in
@@ -1150,7 +1160,7 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
       (if light then [] else diff_branches_of env.directory);
     diff_branch_search =
       (fun search ->
-        diff_branches_search env.directory ~search ~limit:100);
+        diff_branches_search_result env.directory ~search ~limit:100);
   }
 
 let usage_lines_of_env env =

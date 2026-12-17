@@ -1396,9 +1396,10 @@ type data = {
   (* diff-viewer base picker (DiffBaseDialog): branch names,
      selected base ref remembered until the TUI exits *)
   diff_branches : string list;
-  (* DiffBaseDialog onFilter: debounced vcs.branch.list search
-     (substring, limit 100); synchronous here, git is local *)
-  diff_branch_search : string -> string list;
+  (* DiffBaseDialog onFilter: debounced (150ms) vcs.branch.list
+     search (substring, limit 100); Error drives the picker's
+     "Could not load branches" empty view *)
+  diff_branch_search : string -> (string list, string) result;
   (* external JS TUI plugin slot claims with extracted text
      (placement, path, text); JSX render approximated as text *)
   plugin_slot_texts : (string * string * string) list;
@@ -1442,7 +1443,7 @@ let default_data =
     update_remote = false;
     keybinds = Tui_keybind.resolve (Json.Object []);
     diff_branches = [];
-    diff_branch_search = (fun _ -> []);
+    diff_branch_search = (fun _ -> Ok []);
     plugin_slot_texts = [];
     diff_base = None;
   }

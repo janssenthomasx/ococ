@@ -86,14 +86,20 @@ type state = {
   search_in_title : bool;
   render_filter : bool;
   empty_view : string option; (* replaces "No items available" *)
+  empty_error : bool; (* empty view in feedback-error color *)
   skip_filter : bool; (* DialogSelect skipFilter: caller searches *)
+  buttons : string list; (* DialogButtons row, active = selected *)
+  footer_text : string option; (* muted footer line *)
+  hide_list : bool; (* alert/confirm/prompt body, no select list *)
   theme : Tui_theme.t;
   color_enabled : bool;
 }
 
 let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     ?(footer_actions = []) ?description ?(search_in_title = false) ?(render_filter = true)
-    ?empty_view ?(skip_filter = false) ?(theme = Tui_theme.default)
+    ?empty_view ?(empty_error = false) ?(skip_filter = false)
+    ?(buttons = []) ?footer_text ?(hide_list = false)
+    ?(theme = Tui_theme.default)
     ?(color_enabled = true) ~kind ~title ~title_placeholder options =
   let selected =
     match current with
@@ -123,7 +129,11 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     search_in_title;
     render_filter;
     empty_view;
+    empty_error;
     skip_filter;
+    buttons;
+    footer_text;
+    hide_list;
     theme;
     color_enabled;
   }
@@ -187,14 +197,44 @@ type command = {
   shortcut : string;
   suggested : bool;
   palette : bool;
+  (* plugin keymap layer fields; builtins are base/priority 0 *)
+  enabled : bool;
+  bind_disabled : bool;
+  layer_mode : string;
+  layer_priority : int;
+  layer_enabled : bool;
+  layer_target_active : bool;
+  key_only : bool; (* layer bindings entry: keys, no palette row *)
 }
+
+let make_command ?description ?(shortcut = "") ?(suggested = false)
+    ?(palette = true) ?(enabled = true) ?(bind_disabled = false)
+    ?(layer_mode = "base") ?(layer_priority = 0) ?(layer_enabled = true)
+    ?(layer_target_active = true) ?(key_only = false) ~id ~title ~group () =
+  {
+    id;
+    title;
+    group;
+    description;
+    shortcut;
+    suggested;
+    palette;
+    enabled;
+    bind_disabled;
+    layer_mode;
+    layer_priority;
+    layer_enabled;
+    layer_target_active;
+    key_only;
+  }
 
 (* app.tsx appCommands palette-visible entries and keybind.ts shortcuts.
    command.palette.show itself is excluded from the palette. *)
 let default_commands =
-  let cmd ?(description = None) ?(shortcut = "") ?(suggested = false)
+  let cmd ?description ?(shortcut = "") ?(suggested = false)
       ?(palette = true) id title group =
-    { id; title; group; description; shortcut; suggested; palette }
+    make_command ?description ~shortcut ~suggested ~palette ~id ~title
+      ~group ()
   in
   [
     cmd ~shortcut:"ctrl+x l" "session.list" "Switch session" "Session";
@@ -709,7 +749,9 @@ let layout ~width ~height (state : state) =
   in
   let limit = max 0 (height / 2 - 6) in
   let list_height =
-    if listed = [] then 1 else min total_rows limit
+    if state.hide_list then 0
+    else if listed = [] then 1
+    else min total_rows limit
   in
   (* scroll so the selected row is visible (scrollToSelection) *)
   let selected_row =
@@ -740,8 +782,8 @@ let layout ~width ~height (state : state) =
   in
   let after_list = list_y + list_height + detail_height in
   let footer_y, box_height =
-    match state.footer_actions with
-    | [] -> (None, after_list - box_y + 1)
+    match (state.footer_actions, state.buttons, state.footer_text) with
+    | [], [], None -> (None, after_list - box_y + 1)
     | _ -> (Some (after_list + 2), after_list + 4 - box_y)
   in
   {
@@ -954,12 +996,16 @@ let render_lines ?color ~width ~height (state : state) =
   in
   let list_lines =
     let options = visible_options state in
-    if options = [] then
+    if state.hide_list then []
+    else if options = [] then
       [
         inset_line
-          (if state.filter <> "" then "No results found"
+          (if state.filter <> "" && state.empty_view = None then
+             "No results found"
            else Option.value state.empty_view ~default:"No items available")
-          theme.text_muted false;
+          (if state.empty_error then theme.text_feedback_error.base
+           else theme.text_muted)
+          false;
       ]
     else begin
       let index = ref 0 in
@@ -982,9 +1028,44 @@ let render_lines ?color ~width ~height (state : state) =
     end
   in
   let footer_lines =
-    match state.footer_actions with
-    | [] -> []
-    | actions ->
+    match (state.buttons, state.footer_text, state.footer_actions) with
+    | _ :: _, _, _ ->
+        let rendered =
+          state.buttons
+          |> List.mapi (fun index label ->
+                 let active = index = state.selected in
+                 styled ?color state
+                   ~fg:
+                     (if active then theme.text_action_primary.focused
+                      else theme.text_muted)
+                   ~bg:
+                     (if active then
+                        theme.background_action_primary.focused
+                      else bg)
+                   (" " ^ label ^ " "))
+          |> String.concat ""
+        in
+        let visible =
+          List.fold_left
+            (fun acc label -> acc + text_width label + 2)
+            0 state.buttons
+        in
+        [
+          dialog_line [];
+          dialog_line
+            [
+              ( max 0 (box_width - dialog_list_inset - visible),
+                styled ?color state ~bg
+                  (String.make
+                     (max 0 (box_width - dialog_list_inset - visible))
+                     ' ') );
+              (visible, rendered);
+            ];
+        ]
+    | [], Some footer, [] ->
+        [ dialog_line []; inset_line footer theme.text_muted false ]
+    | _, _, [] -> []
+    | _, _, actions ->
         let band_bg = theme.dialog_background_raised_high in
         let rendered =
           actions
@@ -1011,8 +1092,30 @@ let render_lines ?color ~width ~height (state : state) =
           ^ String.make (max 0 (width - left - box_width)) ' ';
         ]
   in
+  let body_lines =
+    if state.search_in_title then []
+    else
+      inset_line state.title theme.text_base true
+      :: (match state.description with
+          | Some text -> [ inset_line text theme.text_muted false ]
+          | None -> [])
+      @
+      if state.render_filter then
+        [
+          dialog_line [];
+          inset_line
+            (if state.filter = "" then state.title_placeholder
+             else state.filter)
+            (if state.filter = "" then theme.text_muted
+             else theme.text_base)
+            false;
+        ]
+      else []
+  in
   let dialog =
-    [ dialog_line []; header; dialog_line [] ] @ list_lines @ footer_lines
+    [ dialog_line [] ]
+    @ (if state.search_in_title then [ header ] else body_lines)
+    @ [ dialog_line [] ] @ list_lines @ footer_lines
     @ [ dialog_line [] ]
   in
   let dialog =

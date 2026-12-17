@@ -563,3 +563,19 @@ let terminal_palette theme =
   ( [ black ] @ normal @ [ theme.text_muted ] @ bright @ [ bright_white ],
     theme.text_base,
     theme.background_raised_base )
+
+(* terminal-pane.tsx terminalPalette: OSC 4 for ansi 0-15, OSC 10
+   foreground, OSC 11 background, ST-terminated, written into the
+   embedded terminal on mount/theme change/checkpoint restore *)
+let terminal_palette_osc theme =
+  let palette, fg, bg = terminal_palette theme in
+  let hex color = Printf.sprintf "#%02x%02x%02x" color.r color.g color.b in
+  String.concat ""
+    (List.mapi
+       (fun index color ->
+         Printf.sprintf "\027]4;%d;%s\027\\" index (hex color))
+       palette
+    @ [
+        Printf.sprintf "\027]10;%s\027\\" (hex fg);
+        Printf.sprintf "\027]11;%s\027\\" (hex bg);
+      ])
