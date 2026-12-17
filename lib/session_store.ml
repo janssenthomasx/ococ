@@ -49,12 +49,20 @@
      [get]. [remove] also deletes through [backend.remove], so a
      removed session cannot resurrect on the next [get]/[list].
 
-   No cache eviction: sessions are mutated directly through their
-   fields with no dirty tracking, and a cached session may be a
-   never-persisted draft, so evicting could silently drop unsaved
-   state or break object identity for a live holder. The cache is
-   bounded by the sessions actually touched in the process, not by
-   the database size; that is the startup/long-session win. *)
+   Hydrate LRU: at most [max_hydrated] sessions (and roughly
+   [max_hydrated_bytes] of history) stay materialized. Eviction
+   drops only the history, never the session shell, so object
+   identity and metadata mutations survive for live holders; the
+   next [get] refills the same object from the backend, merging
+   any messages appended while evicted. Only sessions known to be
+   persisted are evictable (backend-loaded, or marked through
+   [mark_persisted] after a write-through save): a never-persisted
+   draft's history is the only copy and is never dropped. Before
+   dropping, a session whose fingerprint changed since load/save
+   is written back through [backend.save]; if that fails the
+   session stays hydrated. Sessions with a running turn
+   (Session_execution.is_active) are pinned. Without a backend
+   nothing is evictable: the cache is the only store. *)
 
 type error = Not_found of string
 
@@ -72,6 +80,8 @@ type parent_filter = All | Root | Parent of string
      the filters itself (including [subpath]/[search] corner cases
      its query language cannot express, by post-filtering), so the
      merged-limit argument in [list] holds.
+   - [save]: write the session (metadata + history) through;
+     false on failure, which keeps the session hydrated.
    - [remove]: persistent recursive delete; unknown ids are a no-op.
    - [message_owner]: owning session id and message for a message
      id, without materializing sessions. *)
@@ -88,13 +98,32 @@ type backend = {
     archived:bool option ->
     limit:int ->
     Session.t list;
+  save : Session.t -> bool;
   remove : string -> unit;
   message_owner : string -> (string * Message.t) option;
 }
 
+(* One cached session. [evicted] means the history was dropped by
+   the hydrate LRU and [session.messages_rev] holds only messages
+   appended since (usually none); [get] refills it. [persisted]
+   gates evictability; [fingerprint] is the load/save snapshot the
+   save-on-evict check compares against. *)
+type entry = {
+  session : Session.t;
+  mutable last_access : int;
+  mutable bytes : int;
+  mutable persisted : bool;
+  mutable evicted : bool;
+  mutable fingerprint : string;
+}
+
 type t = {
-  table : (string, Session.t) Hashtbl.t;
+  table : (string, entry) Hashtbl.t;
   mutable backend : backend option;
+  mutable clock : int;
+  mutable hydrated_bytes_total : int;
+  mutable max_hydrated : int;
+  mutable max_hydrated_bytes : int;
   (* Guards [table] check/load/insert so two threads racing a cache
      miss materialize one object, not two divergent copies. Held
      across [backend.load] (which never calls back into the store)
@@ -102,8 +131,27 @@ type t = {
   mutex : Mutex.t;
 }
 
+(* Defaults: 32 hydrated histories / ~96MB estimated history bytes.
+   Generous enough that interactive session switching never
+   thrashes, far below the 1G RSS ceiling even with several large
+   tool-output histories resident. *)
+let default_max_hydrated = 32
+let default_max_hydrated_bytes = 96 * 1024 * 1024
+
 let create_store () =
-  { table = Hashtbl.create 16; backend = None; mutex = Mutex.create () }
+  {
+    table = Hashtbl.create 16;
+    backend = None;
+    clock = 0;
+    hydrated_bytes_total = 0;
+    max_hydrated = default_max_hydrated;
+    max_hydrated_bytes = default_max_hydrated_bytes;
+    mutex = Mutex.create ();
+  }
+
+let set_cache_limits store ~max_hydrated ~max_hydrated_bytes =
+  store.max_hydrated <- max_hydrated;
+  store.max_hydrated_bytes <- max_hydrated_bytes
 
 let set_backend store backend = store.backend <- Some backend
 
@@ -111,10 +159,145 @@ let with_lock store f =
   Mutex.lock store.mutex;
   Fun.protect ~finally:(fun () -> Mutex.unlock store.mutex) f
 
-let cached store session_id =
-  with_lock store (fun () -> Hashtbl.find_opt store.table session_id)
+(* Estimated resident history size. reachable_words traverses the
+   message graph (strings are leaves); called on insert/refill and
+   during eviction scans, never on the plain [get] hit path. *)
+let estimate_bytes session =
+  Obj.reachable_words (Obj.repr session.Session.messages_rev)
+  * (Sys.word_size / 8)
 
-let is_cached store session_id = cached store session_id <> None
+(* Load/save snapshot for the save-on-evict check. Direct field
+   mutation has no dirty tracking, so compare the fields callers
+   actually mutate in place (title/agent/model/cost/archive stamps)
+   plus history length and time_updated (add_message touches it).
+   In-place message-content mutation mid-turn is covered by the
+   is_active pin: a streaming session is never evicted. *)
+let fingerprint session =
+  Printf.sprintf "%d|%Ld|%s|%s|%s|%g|%s"
+    (Session.count session) session.Session.time_updated
+    (Option.value session.Session.title ~default:"")
+    (Option.value session.Session.agent ~default:"")
+    (match session.Session.model with
+     | Some model -> model.Message.id ^ "/" ^ model.Message.providerID
+     | None -> "")
+    session.Session.cost
+    (match session.Session.time_archived with
+     | Some t -> Int64.to_string t
+     | None -> "")
+
+let touch store entry =
+  store.clock <- store.clock + 1;
+  entry.last_access <- store.clock
+
+let hydrated_count_locked store =
+  Hashtbl.fold
+    (fun _ entry acc -> if entry.evicted then acc else acc + 1)
+    store.table 0
+
+let hydrated_count store =
+  with_lock store (fun () -> hydrated_count_locked store)
+
+let hydrated_bytes store = store.hydrated_bytes_total
+
+(* Drop [entry]'s history. Caller holds the lock and has checked
+   evictability. Save-on-evict first when the fingerprint moved;
+   a failed save keeps the history resident. *)
+let evict_locked store backend entry =
+  let session = entry.session in
+  let clean = fingerprint session = entry.fingerprint in
+  if (not clean) && not (backend.save session) then false
+  else begin
+    if not clean then entry.fingerprint <- fingerprint session;
+    session.Session.messages_rev <- [];
+    session.Session.history_cache <- None;
+    store.hydrated_bytes_total <-
+      store.hydrated_bytes_total - entry.bytes;
+    entry.bytes <- 0;
+    entry.evicted <- true;
+    true
+  end
+
+(* Enforce the hydrate caps, evicting least-recently-used histories
+   first. [protect] (the session just accessed) and sessions with a
+   running turn are pinned; drafts (not persisted) and backend-less
+   stores never evict. A single history larger than the byte cap
+   stays resident until a later access makes it evictable, so the
+   caps bound the steady state, not one live session. *)
+let evict_if_needed_locked store ~protect =
+  match store.backend with
+  | None -> ()
+  | Some backend ->
+      let rec loop () =
+        let count = hydrated_count_locked store in
+        if
+          count <= store.max_hydrated
+          && store.hydrated_bytes_total <= store.max_hydrated_bytes
+        then ()
+        else
+          let candidate =
+            Hashtbl.fold
+              (fun id entry acc ->
+                if
+                  entry.evicted || not entry.persisted || id = protect
+                  || Session_execution.is_active id
+                then acc
+                else
+                  match acc with
+                  | None -> Some entry
+                  | Some best ->
+                      if entry.last_access < best.last_access then
+                        Some entry
+                      else acc)
+              store.table None
+          in
+          match candidate with
+          | None -> ()
+          | Some entry ->
+              if evict_locked store backend entry then loop ()
+              else
+                (* Save failed: pin it for this pass by refreshing
+                   its access stamp so the scan moves on instead of
+                   retrying the same entry forever. *)
+                touch store entry;
+                loop ()
+      in
+      loop ()
+
+let insert_locked store ~persisted session =
+  let id = Session.id session in
+  (match Hashtbl.find_opt store.table id with
+   | Some old when not old.evicted ->
+       store.hydrated_bytes_total <-
+         store.hydrated_bytes_total - old.bytes
+   | _ -> ());
+  let entry =
+    {
+      session;
+      last_access = 0;
+      bytes = estimate_bytes session;
+      persisted;
+      evicted = false;
+      fingerprint = fingerprint session;
+    }
+  in
+  touch store entry;
+  store.hydrated_bytes_total <-
+    store.hydrated_bytes_total + entry.bytes;
+  Hashtbl.replace store.table id entry;
+  entry
+
+(* Cached session shell, hydrated or history-evicted. Access
+   through here counts as use for the LRU (append paths, wiring). *)
+let cached store session_id =
+  with_lock store (fun () ->
+      match Hashtbl.find_opt store.table session_id with
+      | Some entry ->
+          touch store entry;
+          Some entry.session
+      | None -> None)
+
+let is_cached store session_id =
+  with_lock store (fun () -> Hashtbl.mem store.table session_id)
 
 let cached_count store = with_lock store (fun () -> Hashtbl.length store.table)
 
@@ -126,19 +309,77 @@ let cached_ids store =
    refresh paths that want the next [get] to reload from the
    backend while leaving persistent state alone. *)
 let forget store session_id =
-  with_lock store (fun () -> Hashtbl.remove store.table session_id)
+  with_lock store (fun () ->
+      match Hashtbl.find_opt store.table session_id with
+      | Some entry ->
+          if not entry.evicted then
+            store.hydrated_bytes_total <-
+              store.hydrated_bytes_total - entry.bytes;
+          Hashtbl.remove store.table session_id
+      | None -> ())
+
+(* Write-through save landed for this session: its history is now
+   evictable, with the current state as the clean fingerprint. *)
+let mark_persisted store session_id =
+  with_lock store (fun () ->
+      match Hashtbl.find_opt store.table session_id with
+      | Some entry ->
+          entry.persisted <- true;
+          if not entry.evicted then
+            entry.fingerprint <- fingerprint entry.session
+      | None -> ())
+
+(* Refill an evicted entry's history into the same object, merging
+   messages appended while evicted (newest, not yet in the backend)
+   after the loaded history. Metadata stays the shell's: it may
+   carry unsaved mutations, and the cached copy wins as elsewhere.
+   Returns false when the backend no longer has the session. *)
+let refill_locked store backend entry =
+  match backend.load (Session.id entry.session) with
+  | None -> false
+  | Some loaded ->
+      let loaded_history = Session.history loaded in
+      let loaded_ids = List.map Message.id loaded_history in
+      let appended =
+        List.rev entry.session.Session.messages_rev
+        |> List.filter (fun m -> not (List.mem (Message.id m) loaded_ids))
+      in
+      entry.session.Session.messages_rev <-
+        List.rev (loaded_history @ appended);
+      entry.session.Session.history_cache <- None;
+      entry.evicted <- false;
+      entry.bytes <- estimate_bytes entry.session;
+      store.hydrated_bytes_total <-
+        store.hydrated_bytes_total + entry.bytes;
+      entry.fingerprint <- fingerprint entry.session;
+      true
 
 let get store session_id =
   with_lock store (fun () ->
       match Hashtbl.find_opt store.table session_id with
-      | Some session -> Some session
+      | Some entry when not entry.evicted ->
+          touch store entry;
+          Some entry.session
+      | Some entry -> (
+          match store.backend with
+          | None ->
+              touch store entry;
+              Some entry.session
+          | Some backend ->
+              if refill_locked store backend entry then begin
+                touch store entry;
+                evict_if_needed_locked store ~protect:session_id;
+                Some entry.session
+              end
+              else None)
       | None -> (
           match store.backend with
           | None -> None
           | Some backend -> (
               match backend.load session_id with
               | Some session ->
-                  Hashtbl.replace store.table session_id session;
+                  ignore (insert_locked store ~persisted:true session);
+                  evict_if_needed_locked store ~protect:session_id;
                   Some session
               | None -> None)))
 
@@ -147,10 +388,17 @@ let get store session_id =
    not inserted into the cache. For whole-database scans (stats,
    search) that must see every history without pinning them all in
    RSS afterwards. The returned uncached copy must not be mutated
-   or persisted as if it were the live session. *)
+   or persisted as if it were the live session. A history-evicted
+   cached shell is refilled first (it is the live object), which
+   counts as use for the LRU. *)
 let load_uncached store session_id =
-  match cached store session_id with
-  | Some session -> Some session
+  match
+    with_lock store (fun () -> Hashtbl.find_opt store.table session_id)
+  with
+  | Some entry when not entry.evicted ->
+      with_lock store (fun () -> touch store entry);
+      Some entry.session
+  | Some _ -> get store session_id
   | None -> (
       match store.backend with
       | None -> None
@@ -158,18 +406,31 @@ let load_uncached store session_id =
 
 (* Metadata without history and without caching: cached copy when
    present, else the backend row. Existence checks and parent
-   inheritance use this so they never pull a history in. *)
+   inheritance use this so they never pull a history in. Does not
+   count as LRU use. *)
 let get_metadata store session_id =
-  match cached store session_id with
-  | Some session -> Some session
+  match
+    with_lock store (fun () -> Hashtbl.find_opt store.table session_id)
+  with
+  | Some entry -> Some entry.session
   | None -> (
       match store.backend with
       | None -> None
       | Some backend -> backend.load_metadata session_id)
 
+(* Insert/replace a locally-held session. Not evictable until
+   [mark_persisted]: the caller may hold the only copy. Replacing
+   an entry with the same object keeps its persisted flag. *)
 let put store session =
   with_lock store (fun () ->
-      Hashtbl.replace store.table (Session.id session) session);
+      let id = Session.id session in
+      let persisted =
+        match Hashtbl.find_opt store.table id with
+        | Some old -> old.persisted && old.session == session
+        | None -> false
+      in
+      ignore (insert_locked store ~persisted session);
+      evict_if_needed_locked store ~protect:id);
   session
 
 let create store ?id ?parentID ?projectID ?agent ?model ?title ?location
@@ -282,7 +543,7 @@ let list store ?(order = Desc) ?(parent = All) ?search ?directory
   else
     let cached_sessions =
       with_lock store (fun () ->
-          Hashtbl.fold (fun _ session acc -> session :: acc) store.table [])
+          Hashtbl.fold (fun _ entry acc -> entry.session :: acc) store.table [])
     in
     let backend_rows =
       match store.backend with
@@ -331,7 +592,7 @@ let children store session_id = list store ~parent:(Parent session_id) ~limit:ma
 let find_message_owner store message_id =
   let from_cache =
     with_lock store (fun () ->
-        Hashtbl.fold (fun _ session acc -> session :: acc) store.table [])
+        Hashtbl.fold (fun _ entry acc -> entry.session :: acc) store.table [])
     |> List.find_map (fun session ->
            Session.history session
            |> List.find_opt (fun message -> Message.id message = message_id)

@@ -266,6 +266,15 @@ let install_backend store =
                         | Some sp -> session.Session.subpath = Some sp)
                        && (search <> Some "" || session.Session.title <> None))
                 |> Session_store.take limit);
+      save =
+        (fun session ->
+          live ()
+          &&
+          match
+            Sqlite_store.save_session db ~location:store.location session
+          with
+          | Ok _ -> true
+          | Error _ -> false);
       remove =
         (fun session_id ->
           if live () then
@@ -447,6 +456,7 @@ let create_session store ?id ?parentID ?agent ?model ?title () =
           ~default:session
       in
       ignore (Session_store.put store.sessions session);
+      Session_store.mark_persisted store.sessions session.Session.id;
       Ok session
 
 (* Through the lazy cache: a hit returns the live object, a miss
@@ -463,6 +473,7 @@ let put_session store session =
       (Sqlite_store.save_session store.db ~location:store.location session)
   in
   ignore (Session_store.put store.sessions session);
+  Session_store.mark_persisted store.sessions session.Session.id;
   Ok session
 
 let list_sessions store ?order ?parent ?search ?directory ?project_id
