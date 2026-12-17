@@ -1979,15 +1979,15 @@ let parent_dispatch ~help ~command ~subs args =
 (* --- runtime context: config + sqlite-backed stores --- *)
 
 type context = {
-  config : Config.t;
-  config_entries : Config_load.entry list;
+  mutable config : Config.t;
+  mutable config_entries : Config_load.entry list;
   wired : Store_wiring.t option;
   store : Session_store.t;
   credentials : Credential.store;
-  catalog : Models_catalog.catalog;
+  mutable catalog : Models_catalog.catalog;
   connected : bool;
   connected_ids : string list;
-  agents : Agent.registry;
+  mutable agents : Agent.registry;
   (* Wired subsystems (Cli_wire): formatter service for this
      location, identity token service and goal plugin (built
      lazily through hooks below, their env/generate live further
@@ -7228,8 +7228,17 @@ let terminal_panel_lines () =
              Printf.sprintf "%s (%s)" info.title info.status)
            terminals
 
+let config_watcher_hook :
+    (context -> paths:Global_paths.t -> directory:string -> unit)
+    option ref =
+  ref None
+
 let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let ctx = load_context () in
+  (match !config_watcher_hook with
+   | Some start ->
+       start ctx ~paths:(Global_paths.current ()) ~directory
+   | None -> ());
   let session =
     match session_id with
     | Some id -> (
@@ -9533,6 +9542,49 @@ let start_config_watcher ctx ~paths ~directory =
                     ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT")
                     ~paths ~sources:next_sources ~start:directory ()
                 in
+                (* domain reload: rebuild config/catalog/agents
+                   over the reloaded entries (config.ts reload
+                   replays the domain services; plugin transforms
+                   are not re-run) *)
+                ctx.config <- loaded.Config_load.config;
+                ctx.config_entries <- loaded.Config_load.entries;
+                let base =
+                  Models_catalog.prepare (load_catalog paths)
+                in
+                let overlaid, _ =
+                  Models_catalog.apply_config base ctx.config
+                in
+                let catalog =
+                  List.fold_left
+                    (fun catalog
+                         (rule : Provider_plugins.Attribution.rule) ->
+                      let configured =
+                        if rule.configured_only then
+                          Some ctx.connected_ids
+                        else None
+                      in
+                      let providers =
+                        Provider_plugins.Attribution.apply ?configured
+                          rule
+                          (List.map
+                             (fun (snap : Models_catalog.snapshot) ->
+                               snap.provider)
+                             catalog)
+                      in
+                      List.map2
+                        (fun (snap : Models_catalog.snapshot) provider ->
+                          { snap with provider })
+                        catalog providers)
+                    overlaid Provider_plugins.Attribution.rules
+                in
+                ctx.catalog <-
+                  Free_models.prepare ~getenv:Sys.getenv_opt
+                    ~connected:ctx.connected catalog;
+                ctx.agents <-
+                  Agent.apply_config ~home:paths.home
+                    (Agent.registry_of
+                       (Agent.builtins ~home:paths.home ()))
+                    ctx.config;
                 Config_wire.reload ctx.config_wire
                   loaded.Config_load.entries;
                 (match !goal_event_producer with
@@ -9544,6 +9596,8 @@ let start_config_watcher ctx ~paths ~directory =
             with _ -> ())
          done)
        ())
+
+let () = config_watcher_hook := Some start_config_watcher
 
 let serve_with_events paths options server_ctx =
   match Service.resolve_serve paths options with
@@ -13566,26 +13620,59 @@ let server_connection_error ~handler ~chunk ~resolve_at ~definition_at message =
         ^ detail
         ^ "\n        at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1031)\n        at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)\n  }\n}" )
   else
-    (* health/unauthorized/version classes: headline is the resolve
-       message, cause is the ClientError reason when present. *)
-    let reason =
-      match String.index_opt message ':' with
-      | Some i when String.starts_with ~prefix:"Server at " message ->
-          let rest =
-            String.sub message (i + 1) (String.length message - i - 1)
-            |> String.trim
+    (* health/unauthorized/version classes (401 included): the
+       resolve message carries the client reason after the colon
+       and the encoded cause after \x00 (service.ml). *)
+    let headline, cause =
+      match String.index_opt message '\x00' with
+      | Some i ->
+          ( String.sub message 0 i,
+            Some
+              (String.sub message (i + 1)
+                 (String.length message - i - 1)) )
+      | None -> (message, None)
+    in
+    let cause_text =
+      match cause with
+      | Some encoded -> (
+          match String.split_on_char '\x01' encoded with
+          | [ text; status ] ->
+              (* UnexpectedStatus *)
+              "ClientError: "
+              ^ String.sub text 13 (String.length text - 13)
+              ^ "\n      at <anonymous> \
+                 (/$bunfs/root/chunk-yskkk1tv.js:2:1215) {\n    \
+                 [cause]: Error: {\"status\":" ^ status ^ "}\n  }"
+          | _ ->
+              if encoded = "ClientError: UnsupportedContentType" then
+                encoded
+                ^ "\n      at v \
+                   (/$bunfs/root/chunk-yskkk1tv.js:13:41698)\n      \
+                   at async <anonymous> \
+                   (/$bunfs/root/chunk-yskkk1tv.js:2:1164)"
+              else
+                encoded
+                ^ "\n      at k \
+                   (/$bunfs/root/chunk-yskkk1tv.js:13:41998)\n      \
+                   at <anonymous> \
+                   (/$bunfs/root/chunk-yskkk1tv.js:2:1156)")
+      | None ->
+          let reason =
+            match String.index_opt headline ':' with
+            | Some i when String.starts_with ~prefix:"Server at " headline
+              ->
+                String.sub headline (i + 1)
+                  (String.length headline - i - 1)
+                |> String.trim
+            | _ -> headline
           in
-          if String.starts_with ~prefix:"HTTP " rest then
-            "UnexpectedStatus: "
-            ^ String.sub rest 5 (String.length rest - 5)
-          else rest
-      | _ -> message
+          "ClientError: " ^ reason
+          ^ "\n      at <anonymous> \
+             (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async \
+             <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)"
     in
     Handler_pretty
-      ( Fail,
-        "Error: " ^ message ^ frames ^ " {\n  [cause]: ClientError: "
-        ^ reason
-        ^ "\n      at <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)\n}" )
+      (Fail, "Error: " ^ headline ^ frames ^ " {\n  [cause]: " ^ cause_text ^ "\n}")
 
 let api_command args =
   match
@@ -14013,8 +14100,9 @@ let pair_command args =
                   ()
               with
               | Error message ->
-                  Printf.eprintf "Error: %s\n%!" message;
-                  1
+                  raise (handler_fail message [ "at cli.pair (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+               "at cli.pair (definition) \
+                (/$bunfs/root/chunk-92shg3re.js:2:988)" ])
               | Ok endpoint -> (
                   (* pairingURLs / remoteURL (handlers/pair.ts): remote
                      waits up to 3 minutes, retrying every second, for
@@ -14085,8 +14173,9 @@ let pair_command args =
                   in
                   match urls with
                   | Error message ->
-                      Printf.eprintf "Error: %s\n%!" message;
-                      1
+                      raise (handler_fail message [ "at cli.pair (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+               "at cli.pair (definition) \
+                (/$bunfs/root/chunk-92shg3re.js:2:988)" ])
                   | Ok urls -> (
                       match
                         http_request ~method_:"POST"
@@ -14189,22 +14278,35 @@ let pair_command args =
                                          0
                                      | _ -> 0)
                               | _ ->
-                                  Printf.eprintf
-                                    "Error: Pairing response did not include a code\n%!";
-                                  1)
+                                  raise
+                                    (handler_fail
+                                       "Pairing response did not include a code"
+                                       [ "at cli.pair (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+               "at cli.pair (definition) \
+                (/$bunfs/root/chunk-92shg3re.js:2:988)" ]))
                           | Error _ ->
-                              Printf.eprintf
-                                "Error: Pairing response was not valid JSON\n%!";
-                              1)
+                              raise
+                                (handler_fail
+                                   "Pairing response was not valid JSON"
+                                   [ "at cli.pair (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+               "at cli.pair (definition) \
+                (/$bunfs/root/chunk-92shg3re.js:2:988)" ]))
                       | Some (status, status_text, _) ->
-                          Printf.eprintf "Error: HTTP %d %s\n%!" status
-                            status_text;
-                          1
+                          raise
+                            (handler_fail
+                               (Printf.sprintf "HTTP %d %s" status
+                                  status_text)
+                               [ "at cli.pair (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+               "at cli.pair (definition) \
+                (/$bunfs/root/chunk-92shg3re.js:2:988)" ])
                       | None ->
-                          Printf.eprintf
-                            "Error: Could not reach server at %s\n%!"
-                            endpoint.Service.url;
-                          1))))
+                          raise
+                            (handler_fail
+                               ("Could not reach server at "
+                               ^ endpoint.Service.url)
+                               [ "at cli.pair (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+               "at cli.pair (definition) \
+                (/$bunfs/root/chunk-92shg3re.js:2:988)" ])))))
 
 (* --- machine execution (handlers/machine/*.ts) --- *)
 

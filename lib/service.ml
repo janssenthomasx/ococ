@@ -2052,20 +2052,42 @@ let resolve_connection ?(env = Sys.getenv_opt) ?server ?(standalone = false)
                      "Server at %s did not provide a compatible V2 health \
                       response"
                      url))
-        | Some (401, _) ->
-            Error
-              (if password = None then
-                 Printf.sprintf
-                   "Server at %s requires a password; set OPENCODE_PASSWORD"
-                   url
-               else
-                 Printf.sprintf "Server at %s rejected the password" url)
-        | Some (status, _) ->
-            Error
-              (Printf.sprintf
-                 "Server at %s did not provide a compatible V2 health \
-                  response: HTTP %d"
-                 url status)
+        | Some (status, body) ->
+            (* server-connection health: the client error reason
+               rides the headline; cause encoded after \x00 for
+               the CLI Cause.pretty shape. 401 with a named JSON
+               error surfaces data.message; non-JSON bodies are
+               UnsupportedContentType; other statuses are
+               UnexpectedStatus. *)
+            let headline reason =
+              Printf.sprintf
+                "Server at %s did not provide a compatible V2 health \
+                 response: %s"
+                url reason
+            in
+            if status = 401 then
+              match Json.parse body with
+              | Ok json -> (
+                  match
+                    ( Json.find "name" json,
+                      Option.bind (Json.find "data" json)
+                        (Json.find "message") )
+                  with
+                  | Some (Json.String name), Some (Json.String message) ->
+                      Error
+                        (headline message ^ "\x00" ^ name ^ ": " ^ message)
+                  | _ -> Error (headline "" ^ "\x00Error: "))
+              | Error _ ->
+                  Error
+                    (headline "UnsupportedContentType"
+                    ^ "\x00ClientError: UnsupportedContentType")
+            else
+              Error
+                (headline
+                   (Printf.sprintf "UnexpectedStatus: %d" status)
+                ^ Printf.sprintf
+                    "\x00ClientError: UnexpectedStatus: %d\x01%d" status
+                    status)
         | None -> Error (Printf.sprintf "Could not reach server at %s" url))
     | None -> (
         let disabled =
