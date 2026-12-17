@@ -7066,7 +7066,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             | Some command -> dispatch_command state command.id
             | None -> (state, Continue))
         | Some (kind, dialog) -> (
-            let dialog_filter_before = dialog.Tui_dialog.filter in
+            let _dialog_filter_before = dialog.Tui_dialog.filter in
             let dialog, action =
               Tui_dialog.step_bound state.screens.keybinds
                 (event_key_string event) dialog
