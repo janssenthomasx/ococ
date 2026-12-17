@@ -1305,6 +1305,7 @@ type data = {
   update_state : update_state;
   experiments_config : (string * bool) list;
   session_scrollbar : bool; (* config session.scrollbar, default false *)
+  session_thinking_show : bool; (* config session.thinking, default hide *)
   experiments_flag_enabled : string -> bool;
   experiments_flag_source_env : string -> bool;
   stash_entries : stash_entry list;
@@ -1336,6 +1337,7 @@ let default_data =
     update_state = Update_checking;
     experiments_config = [];
     session_scrollbar = false;
+    session_thinking_show = false;
     experiments_flag_enabled = (fun _ -> false);
     experiments_flag_source_env = (fun _ -> false);
     stash_entries = [];

@@ -732,6 +732,77 @@ let reasoning_part_lines ?(color = true) ?(theme = Tui_theme.default)
           header_line :: "" :: body
   | _ -> []
 
+(* routes/session/group-view.tsx reasoning group (thinkingMode hide,
+   the config default): consecutive reasoning parts collapse to one
+   InlineToolRow "+ Thought[: latest title][ · N steps][ · duration]";
+   while streaming a spinner "Thinking[: title]". Click expands
+   (expanded_reasoning). Empty-content parts are dropped, as
+   reasoningContent-gated thoughts are. *)
+let reasoning_group_lines ?(color = true) ?(theme = Tui_theme.default)
+    ?(animations = true) ?(frame = 0) ?message_completed ?message_created
+    ~width parts =
+  ignore width;
+  let thoughts =
+    List.filter_map
+      (function
+        | Message.Reasoning { text; time_created; time_completed; _ } ->
+            let content = reasoning_content text in
+            if content = "" then None
+            else Some (content, time_created, time_completed)
+        | _ -> None)
+      parts
+  in
+  match thoughts with
+  | [] -> []
+  | _ ->
+      let completed =
+        message_completed <> None
+        || List.for_all (fun (_, _, tc) -> tc <> None) thoughts
+      in
+      let latest_title =
+        List.fold_left
+          (fun acc (content, _, tc) ->
+            match fst (reasoning_summary content) with
+            | Some _ as title -> title
+            | None ->
+                if tc <> None || message_completed <> None then None
+                else acc)
+          None thoughts
+      in
+      let duration =
+        List.fold_left
+          (fun total (_, created, completed_at) ->
+            match (created, completed_at) with
+            | Some s, Some e ->
+                total + max 0 (Int64.to_int (Int64.sub e s))
+            | _ -> total)
+          0 thoughts
+      in
+      ignore message_created;
+      let warning = theme.Tui_theme.text_feedback_warning.base in
+      if not completed then
+        [
+          "   "
+          ^ spinner_line ~color ~theme ~animations ~frame
+              ~fg:theme.Tui_theme.text_base
+              (match latest_title with
+               | Some title -> "Thinking: " ^ title
+               | None -> "Thinking");
+        ]
+      else
+        let fg = Tui_theme.tint theme.Tui_theme.background_base warning 0.6 in
+        let label =
+          "Thought"
+          ^ (match latest_title with
+             | Some title -> ": " ^ title
+             | None -> "")
+          ^ (if List.length thoughts > 1 then
+               Printf.sprintf " · %d steps" (List.length thoughts)
+             else "")
+          ^ (if duration > 0 then " · " ^ duration_ms duration else "")
+        in
+        [ "   " ^ styled ~color fg ("+ " ^ label) ]
+
 (* --- tool parts --- *)
 
 let json_string fields key =
@@ -1347,27 +1418,52 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
       error_lines @ [ footer ]
   | _ -> []
 
+(* config session.thinking defaults to "hide"
+   (routes/session/index.tsx thinkingMode) *)
 let message_lines ?(color = true) ?(theme = Tui_theme.default)
-    ?(thinking = Show) ?(expanded_reasoning = false) ?(markdown = Rendered)
+    ?(thinking = Hide) ?(expanded_reasoning = false) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
     ?duration ~width (message : Message.t) =
   match message with
   | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
   | Message.Assistant { content; base; time_completed; _ } ->
-      let parts =
-        content
-        |> List.concat_map (function
-             | Message.Text { text; _ } ->
-                 text_part_lines ~color ~theme ~mode:markdown ~width text
-             | Message.Reasoning _ as part ->
-                 reasoning_part_lines ~color ~theme ~thinking
-                   ~expanded:expanded_reasoning ~markdown ~animations ~frame
-                   ?message_completed:time_completed
-                   ~message_created:base.time_created ~width part
-             | Message.Tool _ as part ->
-                 tool_part_lines ~color ~theme ~animations ~frame ~width part
-             | Message.Compaction_part _ -> [])
+      let rec render acc = function
+        | [] -> List.concat (List.rev acc)
+        | Message.Reasoning _ :: _ as rest
+          when thinking = Hide && not expanded_reasoning ->
+            let rec take group = function
+              | (Message.Reasoning _ as part) :: tail ->
+                  take (part :: group) tail
+              | tail -> (List.rev group, tail)
+            in
+            let group, tail = take [] rest in
+            render
+              (reasoning_group_lines ~color ~theme ~animations ~frame
+                 ?message_completed:time_completed
+                 ~message_created:base.time_created ~width group
+              :: acc)
+              tail
+        | Message.Text { text; _ } :: tail ->
+            render
+              (text_part_lines ~color ~theme ~mode:markdown ~width text
+              :: acc)
+              tail
+        | (Message.Reasoning _ as part) :: tail ->
+            render
+              (reasoning_part_lines ~color ~theme ~thinking
+                 ~expanded:expanded_reasoning ~markdown ~animations ~frame
+                 ?message_completed:time_completed
+                 ~message_created:base.time_created ~width part
+              :: acc)
+              tail
+        | (Message.Tool _ as part) :: tail ->
+            render
+              (tool_part_lines ~color ~theme ~animations ~frame ~width part
+              :: acc)
+              tail
+        | Message.Compaction_part _ :: tail -> render acc tail
       in
+      let parts = render [] content in
       parts
       @ assistant_footer_lines ~color ~theme ~agent_index ?model_name
           ?duration ~width message

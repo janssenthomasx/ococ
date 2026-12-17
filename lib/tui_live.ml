@@ -433,6 +433,7 @@ let transcript_lines ?color ~width ~height state =
     |> List.filteri (fun i _ -> i < max 0 (height - 6))
   else
     Tui_message.render_messages ~color ~theme:tui.theme
+      ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
       ~frame:state.frame ~width history
     @ (match live_message state with
        | None -> []
@@ -441,6 +442,8 @@ let transcript_lines ?color ~width ~height state =
               with the completed message *)
            let lines =
              Tui_message.message_lines ~color ~theme:tui.theme
+               ~thinking:
+                 (if tui.thinking_show then Tui_message.Show else Hide)
                ~frame:state.frame ~width message
            in
            List.filteri (fun i _ -> i < List.length lines - 1) lines

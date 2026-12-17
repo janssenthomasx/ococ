@@ -259,7 +259,8 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
       ?model_label:(Option.map (fun e -> e.Tui_dialog.name) entry)
       ?provider_label:
         (Option.map (fun e -> e.Tui_dialog.provider_name) entry)
-      ?variant ~directory ~theme ?color_enabled session
+      ?variant ~directory ~theme ?color_enabled
+      ~thinking_show:data.screens.session_thinking_show session
   in
   let sidebar =
     sidebar_of ~directory ~theme ~color_enabled:tui.color_enabled session

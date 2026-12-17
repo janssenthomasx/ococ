@@ -506,7 +506,16 @@ let set_usage_lines state usage_lines =
 
 let set_usage_view state usage_view = { state with usage_view }
 let set_usage_model state usage_model = { state with usage_model }
-let set_screens state screens = { state with screens }
+let set_screens state (screens : Tui_screens.data) =
+  let app = state.live.app in
+  let tui =
+    { app.tui with Tui.thinking_show = screens.session_thinking_show }
+  in
+  {
+    state with
+    screens;
+    live = { state.live with app = { app with tui } };
+  }
 let show_toast ?now state toast =
   let now = Option.value now ~default:(Unix.gettimeofday () *. 1000.0) in
   {
@@ -1179,6 +1188,24 @@ let rec dispatch_command state command =
               { state.screens with session_scrollbar = next };
           },
         Setting_changed ("session.scrollbar", Tui_dialogs.SBool next) )
+  | "session.toggle.thinking" ->
+      (* session.toggle.thinking (routes/session command, keybind
+         none by default): flip config session.thinking show/hide
+         (default hide), persist via Setting_changed, clear the
+         dialog *)
+      let next = not state.screens.session_thinking_show in
+      let app = state.live.app in
+      let tui = { app.tui with Tui.thinking_show = next } in
+      ( close_dialog
+          {
+            state with
+            screens =
+              { state.screens with session_thinking_show = next };
+            live = { state.live with app = { app with tui } };
+          },
+        Setting_changed
+          ( "session.thinking",
+            Tui_dialogs.SString (if next then "show" else "hide") ) )
   | "session.page.up" ->
       let _, view, _, _ = transcript_metrics state in
       (move_transcript state (-(max 1 (view / 2))), Continue)

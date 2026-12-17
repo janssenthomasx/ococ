@@ -782,6 +782,10 @@ let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
       (match Tui_effects.get_path config [ "session"; "scrollbar" ] with
        | Some (Json.Bool value) -> value
        | _ -> false);
+    session_thinking_show =
+      (match Tui_effects.get_path config [ "session"; "thinking" ] with
+       | Some (Json.String "show") -> true
+       | _ -> false);
     experiments_flag_enabled =
       flag_enabled_of ~config ~channel:env.channel;
     experiments_flag_source_env = flag_source_env;

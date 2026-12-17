@@ -20,6 +20,8 @@ type state = {
   placeholder_index : int;
   theme : Tui_theme.t;
   color_enabled : bool;
+  (* config session.thinking: true = "show", default "hide" *)
+  thinking_show : bool;
 }
 
 (* routes/home.tsx placeholders *)
@@ -95,6 +97,7 @@ let metadata_line state =
 let create ?(agent = "build") ?(model = "") ?(provider = "")
     ?(model_label = "") ?(provider_label = "") ?variant
     ?(directory = "") ?(theme = Tui_theme.default) ?(color_enabled = true)
+    ?(thinking_show = false)
     session =
   {
     session;
@@ -110,6 +113,7 @@ let create ?(agent = "build") ?(model = "") ?(provider = "")
     placeholder_index = 0;
     theme;
     color_enabled;
+    thinking_show;
   }
 
 let styled ?color state = Tui_theme.style ~enabled:(Option.value color ~default:state.color_enabled)
