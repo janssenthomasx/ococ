@@ -1092,21 +1092,16 @@ let error_of_transport (error : Provider_transport.error) =
     | "quota" | "rate-limit" | "internal" -> error.retry_after_ms
     | _ -> None
   in
-  let http =
-    match (error.status, error.retained_url) with
-    | Some status, Some url ->
-        Some { Provider_error.url; status; headers = error.headers }
-    | _ -> None
-  in
+  let http = error.http in
   if is_free_usage_limit error then
     make_provider_error ?code:error.code ~retryable:false
       ~type_:"provider.free-limit" ~message:free_usage_limit_message
-      ?status:error.status ?retry_after_ms ?body:error.retained_body ?http
+      ?status:error.status ?retry_after_ms ?body:error.body ?http
       ()
   else
     make_provider_error ?code:error.code ~retryable:error.retryable
       ~type_:error.problem ~message:error.message ?status:error.status
-      ?retry_after_ms ?body:error.retained_body ?http ()
+      ?retry_after_ms ?body:error.body ?http ()
 
 (* ---------- JSON helpers ---------- *)
 
