@@ -771,27 +771,295 @@ let last_index_where predicate entries =
   in
   loop 0 (-1) entries
 
+(* ---------- shaped request estimate (estimateRequest/estimatePart) ---------- *)
+
+let json_field_string name = function
+  | Message.Object fields -> json_string_field name (Message.Object fields)
+  | _ -> None
+
+(* estimatePart over a canonical LLM part as stored in a native
+   window: text/reasoning by text, media by estimateMedia over the
+   base64 length, tool-call by name+input JSON, tool-result by its
+   content (text, or media by uri length) or JSON value, compaction
+   by its summary text, effort zero. *)
+let rec estimate_part_json part =
+  match json_field_string "type" part with
+  | Some ("text" | "reasoning") ->
+      estimate_text (Option.value (json_field_string "text" part) ~default:"")
+  | Some "compaction" ->
+      estimate_text (Option.value (json_field_string "text" part) ~default:"")
+  | Some "effort" -> 0
+  | Some "media" -> (
+      match part with
+      | Message.Object fields -> (
+          match List.assoc_opt "media" fields with
+          | Some (Message.Object media) ->
+              let mime =
+                Option.value (json_string_field "mediaType" (Message.Object media))
+                  ~default:""
+              in
+              let base64_length =
+                match json_string_field "data" (Message.Object media) with
+                | Some data -> String.length data
+                | None -> (
+                    match json_string_field "url" (Message.Object media) with
+                    | Some url -> String.length url
+                    | None -> 0)
+              in
+              estimate_media ~mime ~base64_length
+          | _ -> 0)
+      | _ -> 0)
+  | Some "tool-call" ->
+      let name = Option.value (json_field_string "name" part) ~default:"" in
+      let input =
+        match part with
+        | Message.Object fields -> (
+            match List.assoc_opt "input" fields with
+            | Some input -> Provider_openai.json_to_string input
+            | None -> "")
+        | _ -> ""
+      in
+      estimate_text (name ^ input)
+  | Some "tool-result" -> (
+      match part with
+      | Message.Object fields -> (
+          match List.assoc_opt "result" fields with
+          | Some (Message.Object result) -> (
+              match
+                ( json_string_field "type" (Message.Object result),
+                  List.assoc_opt "value" result )
+              with
+              | Some "content", Some (Message.Array content) ->
+                  List.fold_left
+                    (fun sum item ->
+                      sum
+                      +
+                      match json_field_string "type" item with
+                      | Some "text" ->
+                          estimate_text
+                            (Option.value (json_field_string "text" item)
+                               ~default:"")
+                      | _ ->
+                          estimate_media
+                            ~mime:
+                              (Option.value (json_field_string "mime" item)
+                                 ~default:"")
+                            ~base64_length:
+                              (String.length
+                                 (Option.value (json_field_string "uri" item)
+                                    ~default:"")))
+                    0 content
+              | _, Some (Message.String value) -> estimate_text value
+              | _, Some value ->
+                  estimate_text (Provider_openai.json_to_string value)
+              | _ -> 0)
+          | _ -> 0)
+      | _ -> 0)
+  | _ -> 0
+
+and estimate_message_json message =
+  match message with
+  | Message.Object fields -> (
+      match List.assoc_opt "content" fields with
+      | Some (Message.Array parts) ->
+          List.fold_left (fun sum part -> sum + estimate_part_json part) 0 parts
+      | Some (Message.String text) -> estimate_text text
+      | _ -> 0)
+  | _ -> 0
+
+let is_media_mime mime =
+  List.mem mime
+    [ "image/png"; "image/jpeg"; "image/gif"; "image/webp"; "application/pdf" ]
+  || String.length mime >= 6 && String.sub mime 0 6 = "audio/"
+  || String.length mime >= 6 && String.sub mime 0 6 = "video/"
+
+(* One attachment as userContent shapes it (no AttachmentPaths: a
+   non-media, non-text file contributes nothing). *)
+let estimate_attachment file =
+  match file with
+  | Message.Object fields ->
+      let get key = json_string_field key (Message.Object fields) in
+      let mime = Option.value (get "mime") ~default:"" in
+      let data = Option.value (get "data") ~default:"" in
+      if mime = "text/plain" || mime = "application/x-directory" then
+        let label =
+          (if mime = "text/plain" then "Attached file: " else "Attached directory: ")
+          ^ Option.value (get "name")
+              ~default:
+                (match List.assoc_opt "source" fields with
+                 | Some source ->
+                     Option.value (json_string_field "uri" source)
+                       ~default:"inline attachment"
+                 | None -> "inline attachment")
+        in
+        let description =
+          match get "description" with
+          | Some description -> "\nDescription: " ^ description
+          | None -> ""
+        in
+        estimate_text
+          ("\n\n" ^ label ^ description ^ "\n\n" ^ Mime.base64_decode data)
+      else if is_media_mime mime then
+        (* mediaLabel may add an "Attached file:" line; the media
+           estimate dominates and the label depends on mentions. *)
+        estimate_media ~mime ~base64_length:(String.length data)
+      else 0
+  | _ -> 0
+
+let estimate_tool_content content =
+  match content with
+  | [ Message.ToolText { text } ] -> estimate_text text
+  | _ ->
+      List.fold_left
+        (fun sum item ->
+          sum
+          +
+          match item with
+          | Message.ToolText { text } -> estimate_text text
+          | Message.ToolFile { uri; mime; _ } ->
+              estimate_media ~mime ~base64_length:(String.length uri))
+        0 content
+
+(* The shaped size of one history entry as the runner sends it
+   (to-llm-message.ts), not its recent-text rendering. With
+   [anchor], only the local tool results the provider never saw:
+   the anchor's usage covers its own output. *)
+let estimate_entry ?(anchor = false) entry =
+  match entry with
+  | Compaction message -> (
+      match message.status with
+      | Completed { native_messages = Some messages; _ } ->
+          List.fold_left
+            (fun sum message -> sum + estimate_message_json message)
+            0 messages
+      | Completed { summary; _ } ->
+          estimate_text
+            (checkpoint_text ~lists:(checkpoint_lists message) ~summary
+               ~kept:(kept_text message) ())
+      | Running _ | Failed _ -> 0)
+  | Message (Message.User user) ->
+      let skills =
+        Option.value user.skills ~default:[]
+        |> List.fold_left
+             (fun sum skill ->
+               sum
+               + estimate_text
+                   (Option.value (json_field_string "text" skill) ~default:""))
+             0
+      in
+      skills + estimate_text user.text
+      + (Option.value user.files ~default:[]
+        |> List.fold_left (fun sum file -> sum + estimate_attachment file) 0)
+  | Message (Message.Assistant assistant) ->
+      List.fold_left
+        (fun sum content ->
+          sum
+          +
+          match content with
+          | Message.Text { text; _ } ->
+              if anchor then 0 else estimate_text text
+          | Message.Reasoning { text; _ } ->
+              if anchor then 0 else estimate_text text
+          | Message.Compaction_part { text; _ } ->
+              if anchor then 0
+              else estimate_text (Option.value text ~default:"")
+          | Message.Tool tool ->
+              let call =
+                if anchor then 0
+                else
+                  let input =
+                    match tool.state with
+                    | Message.Streaming { input } -> input
+                    | Message.Running { input; _ }
+                    | Message.Completed { input; _ }
+                    | Message.Error { input; _ } ->
+                        Provider_openai.json_to_string (Message.Object input)
+                  in
+                  estimate_text (tool.name ^ input)
+              in
+              let result =
+                (* Hosted (executed) results ride in the assistant
+                   message the provider already measured. *)
+                if anchor && tool.executed = Some true then 0
+                else
+                  match tool.state with
+                  | Message.Completed { content; _ } ->
+                      estimate_tool_content content
+                  | Message.Error { error; content; _ } ->
+                      estimate_text
+                        (Provider_openai.json_to_string
+                           (Message.Object
+                              [
+                                ("error", error_to_json error);
+                                ( "content",
+                                  Message.Array
+                                    (List.map
+                                       (function
+                                         | Message.ToolText { text } ->
+                                             Message.Object
+                                               [
+                                                 ("type", Message.String "text");
+                                                 ("text", Message.String text);
+                                               ]
+                                         | Message.ToolFile { uri; mime; name } ->
+                                             Message.Object
+                                               ([
+                                                  ("type", Message.String "file");
+                                                  ("uri", Message.String uri);
+                                                  ("mime", Message.String mime);
+                                                ]
+                                               @
+                                               match name with
+                                               | Some name ->
+                                                   [ ("name", Message.String name) ]
+                                               | None -> []))
+                                       (Option.value content ~default:[])) );
+                              ]))
+                  | Message.Streaming _ | Message.Running _ -> 0
+              in
+              call + result)
+        0 assistant.content
+  | Message (Message.System system) -> estimate_text system.text
+  | Message (Message.Synthetic synthetic) -> estimate_text synthetic.text
+  | Message (Message.Skill skill) -> estimate_text skill.text
+  | Message (Message.LocationSwitched switched) ->
+      estimate_text
+        ("The working directory has been changed to "
+        ^ switched.location.directory ^ ".")
+  | Message (Message.Shell shell) ->
+      let background =
+        match shell.base.metadata with
+        | Some fields ->
+            List.assoc_opt "background" fields = Some (Message.Bool true)
+        | None -> false
+      in
+      if background then 0
+      else
+        estimate_text
+          ("The following shell command was executed by the user:\n\nCommand:\n"
+          ^ shell.command ^ "\n\nOutput:\n"
+          ^ (match shell.output with Some o -> o.output | None -> ""))
+  | Message
+      ( Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
+      | Message.Compaction _ ) ->
+      0
+
+(* estimateRequest: system parts + tool definitions (each rendered
+   name+description+schema by the caller, estimateTool) + messages. *)
+let estimate_request ?(system = []) ?(tools = []) entries =
+  List.fold_left (fun sum text -> sum + estimate_text text) 0 system
+  + List.fold_left (fun sum text -> sum + estimate_text text) 0 tools
+  + List.fold_left (fun sum entry -> sum + estimate_entry entry) 0 entries
+
 (* Size of the prompt these entries send: [measured] is what the
-   provider reported at the latest response, [estimated] the text
-   since. System/tool text is estimated only with no anchor, since a
-   measured prompt already covers it. The original estimates the
-   shaped LLM request (media bounds, unsupported parts); here the
-   recent-text rendering stands in for message text. *)
+   provider reported at the latest response, [estimated] the shaped
+   request since (the anchor's local tool results included).
+   System/tool text is estimated only with no anchor, since a
+   measured prompt already covers it. *)
 let estimate_prompt ?(system = []) ?(tools = []) ~model entries =
   let anchor_index = last_index_where (has_measured_prompt model) entries in
-  let text_estimate entries =
-    List.fold_left
-      (fun sum entry -> sum + estimate_text (message_to_text entry))
-      0 entries
-  in
   if anchor_index < 0 then
-    {
-      measured = 0;
-      estimated =
-        List.fold_left (fun sum text -> sum + estimate_text text) 0 system
-        + List.fold_left (fun sum text -> sum + estimate_text text) 0 tools
-        + text_estimate entries;
-    }
+    { measured = 0; estimated = estimate_request ~system ~tools entries }
   else
     let anchor = List.nth entries anchor_index in
     let measured =
@@ -803,10 +1071,27 @@ let estimate_prompt ?(system = []) ?(tools = []) ~model entries =
       | _ -> 0
     in
     let since =
-      entries
-      |> List.filteri (fun index _ -> index > anchor_index)
+      entries |> List.filteri (fun index _ -> index > anchor_index)
     in
-    { measured; estimated = text_estimate since }
+    {
+      measured;
+      estimated =
+        estimate_entry ~anchor:true anchor
+        + List.fold_left (fun sum entry -> sum + estimate_entry entry) 0 since;
+    }
+
+(* measuredPrompt: the prompt size only while the model and variant
+   that were measured still match; they shape the request. *)
+let measured_prompt ?system ?tools ~model entries =
+  let anchor_index = last_index_where (has_measured_prompt model) entries in
+  if anchor_index < 0 then None
+  else
+    match List.nth entries anchor_index with
+    | Message (Message.Assistant assistant)
+      when assistant.model.id = model.id
+           && assistant.model.variant = model.variant ->
+        Some (estimate_prompt ?system ?tools ~model entries)
+    | _ -> None
 
 let estimate_context ?system ?tools ~model entries =
   total (estimate_prompt ?system ?tools ~model entries)
@@ -939,14 +1224,97 @@ let split_conversation entries keep =
         }
 
 (* Whole user messages and automation tasks within the token budget,
-   for native compaction's retained window. *)
+   for native compaction's retained window (recentUserMessages):
+   skills stripped, sized by the shaped request estimate (media
+   parts at estimateMedia), newest kept whole. *)
+let strip_skills = function
+  | Message (Message.User user) ->
+      Message (Message.User { user with skills = None })
+  | entry -> entry
+
 let recent_user_messages entries keep =
-  let users = List.filter is_task_input entries in
-  let sizes =
-    List.map (fun entry -> estimate_text (message_to_text entry)) users
-  in
+  let users = entries |> List.filter is_task_input |> List.map strip_skills in
+  let sizes = List.map estimate_entry users in
   let start = oldest_to_drop sizes keep in
   List.filteri (fun index _ -> index >= start) users
+
+(* One retained entry as a canonical LLM message (toLLMMessages over
+   the retained users): text parts plus media parts for media
+   attachments, text/directory attachments rendered as text, other
+   files dropped without AttachmentPaths. *)
+let retained_message_json entry =
+  let text_part text =
+    Message.Object [ ("type", Message.String "text"); ("text", Message.String text) ]
+  in
+  let attachment_part file =
+    match file with
+    | Message.Object fields ->
+        let get key = json_string_field key (Message.Object fields) in
+        let mime = Option.value (get "mime") ~default:"" in
+        let data = Option.value (get "data") ~default:"" in
+        if mime = "text/plain" || mime = "application/x-directory" then
+          let label =
+            (if mime = "text/plain" then "Attached file: "
+             else "Attached directory: ")
+            ^ Option.value (get "name")
+                ~default:
+                  (match List.assoc_opt "source" fields with
+                   | Some source ->
+                       Option.value (json_string_field "uri" source)
+                         ~default:"inline attachment"
+                   | None -> "inline attachment")
+          in
+          let description =
+            match get "description" with
+            | Some description -> "\nDescription: " ^ description
+            | None -> ""
+          in
+          Some
+            (text_part
+               ("\n\n" ^ label ^ description ^ "\n\n" ^ Mime.base64_decode data))
+        else if is_media_mime mime then
+          Some
+            (Message.Object
+               ([
+                  ("type", Message.String "media");
+                  ( "media",
+                    Message.Object
+                      [
+                        ("type", Message.String "base64");
+                        ("data", Message.String data);
+                        ("mediaType", Message.String mime);
+                      ] );
+                ]
+               @
+               match get "name" with
+               | Some name -> [ ("filename", Message.String name) ]
+               | None -> []))
+        else None
+    | _ -> None
+  in
+  let parts =
+    match entry with
+    | Message (Message.User user) ->
+        (if user.text = "" then [] else [ text_part user.text ])
+        @ (Option.value user.files ~default:[]
+          |> List.filter_map attachment_part)
+    | Message (Message.Synthetic synthetic) ->
+        if synthetic.text = "" then [] else [ text_part synthetic.text ]
+    | _ -> []
+  in
+  match parts with
+  | [] -> None
+  | _ ->
+      Some
+        (Message.Object
+           [
+             ("role", Message.String "user");
+             ("content", Message.Array parts);
+           ])
+
+(* The retained window preceding a native trigger checkpoint. *)
+let retained_window_json entries keep =
+  recent_user_messages entries keep |> List.filter_map retained_message_json
 
 (* ---------- summary prompt ---------- *)
 
@@ -1410,7 +1778,45 @@ let window_entries history =
   let entries = entries_of_history history in
   let latest = last_index_where is_completed_compaction entries in
   if latest < 0 then entries
-  else List.filteri (fun index _ -> index >= latest) entries
+  else
+    (* History rebuilds the kept recent text from metadata.keepID
+       into metadata.recent (history.ts), so the checkpoint text
+       and its estimate carry it. *)
+    let checkpoint =
+      match List.nth entries latest with
+      | Compaction message when kept_text message = "" -> (
+          match keep_id message with
+          | Some keep ->
+              let rec from_keep = function
+                | [] -> []
+                | entry :: rest ->
+                    if entry_id entry = keep then entry :: rest
+                    else from_keep rest
+              in
+              let kept =
+                from_keep (List.filteri (fun i _ -> i < latest) entries)
+                |> List.map message_to_text
+                |> List.filter (fun text -> text <> "")
+                |> String.concat "\n\n"
+              in
+              if kept = "" then Compaction message
+              else
+                Compaction
+                  {
+                    message with
+                    base =
+                      {
+                        message.base with
+                        metadata =
+                          Some
+                            (Option.value message.base.metadata ~default:[]
+                            @ [ ("recent", Message.String kept) ]);
+                      };
+                  }
+          | None -> Compaction message)
+      | entry -> entry
+    in
+    checkpoint :: List.filteri (fun index _ -> index > latest) entries
 
 (* History loads from the latest completed compaction: earlier
    messages drop, the checkpoint opens the window as a synthetic
@@ -1493,6 +1899,79 @@ let window_history history =
                     ("text", Message.String text) ] ]
           | _ -> []
         in
+        let tool_result_content fields =
+          match List.assoc_opt "result" fields with
+          | Some (Message.Object result) -> (
+              match (string_field "type" result, List.assoc_opt "value" result) with
+              | Some "content", Some (Message.Array items) ->
+                  List.filter_map
+                    (function
+                      | Message.Object item -> (
+                          match string_field "type" item with
+                          | Some "text" ->
+                              Option.map
+                                (fun text -> Message.ToolText { text })
+                                (string_field "text" item)
+                          | _ ->
+                              let mime =
+                                Option.value (string_field "mime" item)
+                                  ~default:"application/octet-stream"
+                              in
+                              Option.map
+                                (fun uri ->
+                                  Message.ToolFile
+                                    { uri; mime; name = string_field "name" item })
+                                (string_field "uri" item))
+                      | _ -> None)
+                    items
+              | _, Some (Message.String value) ->
+                  [ Message.ToolText { text = value } ]
+              | _, Some value ->
+                  [ Message.ToolText { text = Provider_openai.json_to_string value } ]
+              | _ -> [])
+          | _ -> []
+        in
+        let file_of_media_part = function
+          | Message.Object part when string_field "type" part = Some "media" -> (
+              match List.assoc_opt "media" part with
+              | Some (Message.Object media) ->
+                  let mime =
+                    Option.value (string_field "mediaType" media)
+                      ~default:"application/octet-stream"
+                  in
+                  let attachment data source =
+                    Message.Object
+                      ([
+                         ("data", Message.String data);
+                         ("mime", Message.String mime);
+                         ("source", source);
+                       ]
+                      @
+                      match string_field "filename" part with
+                      | Some name -> [ ("name", Message.String name) ]
+                      | None -> [])
+                  in
+                  (match string_field "type" media with
+                   | Some ("base64" | "bytes") ->
+                       Option.map
+                         (fun data ->
+                           attachment data
+                             (Message.Object [ ("type", Message.String "inline") ]))
+                         (string_field "data" media)
+                   | Some "url" ->
+                       Option.map
+                         (fun url ->
+                           attachment ""
+                             (Message.Object
+                                [
+                                  ("type", Message.String "uri");
+                                  ("uri", Message.String url);
+                                ]))
+                         (string_field "url" media)
+                   | _ -> None)
+              | _ -> None)
+          | _ -> None
+        in
         let assistant_part = function
           | Message.Object fields -> (
               match string_field "type" fields with
@@ -1523,8 +2002,91 @@ let window_history history =
                           encrypted = string_field "encrypted" fields;
                           text = string_field "text" fields })
                     (string_field "provider" fields)
+              | Some "tool-call" ->
+                  Option.map
+                    (fun name ->
+                      let input =
+                        match List.assoc_opt "input" fields with
+                        | Some (Message.Object input) -> input
+                        | Some other -> [ ("value", other) ]
+                        | None -> []
+                      in
+                      Message.Tool
+                        {
+                          id = Option.value (string_field "id" fields) ~default:"";
+                          name;
+                          executed =
+                            (match List.assoc_opt "providerExecuted" fields with
+                             | Some (Message.Bool value) -> Some value
+                             | _ -> None);
+                          native = None;
+                          state =
+                            Message.Completed { input; content = []; metadata = None };
+                          time_created = Message.now_ms ();
+                          time_ran = None;
+                          time_completed = None;
+                        })
+                    (string_field "name" fields)
+              | Some "tool-result" ->
+                  Option.map
+                    (fun name ->
+                      Message.Tool
+                        {
+                          id = Option.value (string_field "id" fields) ~default:"";
+                          name;
+                          executed =
+                            (match List.assoc_opt "providerExecuted" fields with
+                             | Some (Message.Bool value) -> Some value
+                             | _ -> None);
+                          native = None;
+                          state =
+                            Message.Completed
+                              {
+                                input = [];
+                                content = tool_result_content fields;
+                                metadata = None;
+                              };
+                          time_created = Message.now_ms ();
+                          time_ran = None;
+                          time_completed = None;
+                        })
+                    (string_field "name" fields)
               | _ -> None)
           | _ -> None
+        in
+        let merge_tool_results content =
+          let rec loop acc = function
+            | [] -> List.rev acc
+            | Message.Tool result :: rest
+              when (match result.state with
+                    | Message.Completed { input = []; content = _ :: _; _ } -> true
+                    | _ -> false)
+                   && List.exists
+                        (function
+                          | Message.Tool call -> call.id = result.id
+                          | _ -> false)
+                        acc ->
+                let acc =
+                  List.map
+                    (function
+                      | Message.Tool call when call.id = result.id -> (
+                          match (call.state, result.state) with
+                          | ( Message.Completed completed,
+                              Message.Completed { content; _ } ) ->
+                              Message.Tool
+                                {
+                                  call with
+                                  state =
+                                    Message.Completed { completed with content };
+                                }
+                          | _ -> Message.Tool call)
+                      | other -> other)
+                    acc
+                in
+                loop acc rest
+            | item :: rest -> loop (item :: acc) rest
+          in
+          loop [] content
         in
         let decoded =
           messages
@@ -1532,8 +2094,9 @@ let window_history history =
                | Message.Object fields -> (
                    match string_field "role" fields with
                    | Some "user" ->
+                       let parts = parts_of fields in
                        let text =
-                         parts_of fields
+                         parts
                          |> List.filter_map (function
                               | Message.Object part
                                 when string_field "type" part = Some "text" ->
@@ -1541,9 +2104,18 @@ let window_history history =
                               | _ -> None)
                          |> String.concat ""
                        in
-                       if text = "" then None else Some (Message.user text)
-                   | Some "assistant" -> (
-                       match List.filter_map assistant_part (parts_of fields) with
+                       let files = List.filter_map file_of_media_part parts in
+                       if text = "" && files = [] then None
+                       else
+                         Some
+                           (Message.user
+                              ?files:(if files = [] then None else Some files)
+                              text)
+                   | Some ("assistant" | "tool") -> (
+                       match
+                         merge_tool_results
+                           (List.filter_map assistant_part (parts_of fields))
+                       with
                        | [] -> None
                        | content ->
                            Some

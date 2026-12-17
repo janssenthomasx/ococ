@@ -164,6 +164,22 @@ type ops = {
   idle_compaction : bool;
   now_ms : unit -> int64;
   running_background : unit -> Message.json list;
+  (* estimatePrompt context: the shaped request's system parts and
+     tool definitions (name+description+schema rendered), counted
+     only with no measured anchor. *)
+  system_of : string -> string list;
+  tools_of : string -> string list;
+  (* deliver() retry policy (runner/retry.ts): classify a summary
+     call failure for ModelRetry, sleep between attempts, and the
+     session.retry hook decision (None refuses, Some delay
+     overrides; a negative delay keeps the policy delay). *)
+  classify_error : Message.error -> Session_runner.provider_error;
+  retry_sleep : int -> unit;
+  retry_hook :
+    attempt:int -> error:Message.error -> delay_ms:int -> int option;
+  (* fitOutput cap for the summary call in flight; the cli's
+     summarize reads it into the transport request. *)
+  output_cap : int option ref;
 }
 
 let default_ops ~summarize =
@@ -193,6 +209,29 @@ let default_ops ~summarize =
     idle_compaction = false;
     now_ms = Message.now_ms;
     running_background = (fun () -> []);
+    system_of = (fun _ -> []);
+    tools_of = (fun _ -> []);
+    classify_error =
+      (fun error ->
+        Session_runner.provider_error
+          ~retryable:
+            (List.mem error.Message.type_
+               [
+                 "rate-limit";
+                 "provider.rate-limit";
+                 "internal";
+                 "provider.internal";
+                 "unknown";
+                 "provider.unknown";
+                 "incomplete-stream";
+                 "timeout";
+                 "network";
+                 "provider.transport";
+               ])
+          error);
+    retry_sleep = (fun ms -> Unix.sleepf (float_of_int ms /. 1000.));
+    retry_hook = (fun ~attempt:_ ~error:_ ~delay_ms -> Some delay_ms);
+    output_cap = ref None;
   }
 
 (* ---------- summary execution (compaction.ts summarize) ---------- *)
@@ -232,7 +271,7 @@ let append_compaction session ~id ~reason ~metadata status =
    [keep_id] is the tail kept beside the summary (undefined for a
    non-idle background summary, whose tail is whatever follows). *)
 let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
-    ~(limit : Compaction.limit) ~estimate ~trigger ~spend ~on_delta =
+    ~(limit : Compaction.limit) ~model ~estimate:_ ~trigger ~spend ~on_delta =
                (* deliver() inputs (summarize): the unchanged
                   conversation window, the same window without the
                   kept tail, and the flattened transcript of the
@@ -278,38 +317,72 @@ let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
                  Compaction.estimate_text prompt
                  + Compaction.estimate_text Compaction.nudge
                in
+               let system = ops.system_of session_id in
+               let tools = ops.tools_of session_id in
+               (* estimateRequest over the shaped request: system +
+                  tools + messages. *)
                let estimate_messages messages =
-                 List.fold_left
-                   (fun sum message ->
-                     sum
-                     + Compaction.estimate_text
-                         (Compaction.message_to_text
-                            (Compaction.entry_of_message message)))
-                   0 messages
+                 Compaction.estimate_request ~system ~tools
+                   (List.map Compaction.entry_of_message messages)
+               in
+               let measured_estimate =
+                 if trigger = Compaction.Overflow_trigger then None
+                 else
+                   Compaction.measured_prompt ~system ~tools ~model entries
                in
                (* send(): prompt appended to the request; a reply
                   that skips the template gets one nudge reminder
                   appended after it, then counts as a failure. *)
-               let send messages =
-                 let call messages =
-                   match
-                     match (on_delta, ops.summarize_stream) with
-                     | Some on_delta, Some stream ->
-                         stream ~session_id ~messages ~on_delta
-                     | _ -> ops.summarize ~session_id ~messages
-                   with
-                   | Ok reply ->
-                       spend reply.usage;
-                       Ok reply.text
-                   | Error (error, usage) ->
-                       spend usage;
-                       Error error
+               let send messages size =
+                 (* fitOutput: prepare sized the output limit for a
+                    budget-sized request; lower it to the room this
+                    request leaves, prompt/nudge included in size. *)
+                 let current =
+                   Compaction.output_limit
+                     ~input_tokens:{ Compaction.measured = budget; estimated = 0 }
+                     limit
                  in
-                 match call (messages @ [ Message.user prompt ]) with
+                 let call extra messages =
+                   let input =
+                     match size with
+                     | Some (size : Compaction.estimate) ->
+                         {
+                           size with
+                           Compaction.estimated =
+                             size.estimated + Compaction.estimate_text extra;
+                         }
+                     | None ->
+                         {
+                           Compaction.measured = 0;
+                           estimated =
+                             estimate_messages messages
+                             + Compaction.estimate_text extra;
+                         }
+                   in
+                   ops.output_cap :=
+                     Some (Compaction.fit_output ~current limit (Some input));
+                   Fun.protect
+                     ~finally:(fun () -> ops.output_cap := None)
+                     (fun () ->
+                       match
+                         match (on_delta, ops.summarize_stream) with
+                         | Some on_delta, Some stream ->
+                             stream ~session_id ~messages ~on_delta
+                         | _ -> ops.summarize ~session_id ~messages
+                       with
+                       | Ok reply ->
+                           spend reply.usage;
+                           Ok reply.text
+                       | Error (error, usage) ->
+                           spend usage;
+                           Error error)
+                 in
+                 match call prompt (messages @ [ Message.user prompt ]) with
                  | Ok text when Compaction.summary_filled text -> Ok text
                  | Ok _ -> (
                      match
                        call
+                         (prompt ^ Compaction.nudge)
                          (messages
                          @ [ Message.user prompt; Message.user Compaction.nudge ])
                      with
@@ -317,6 +390,30 @@ let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
                      | Ok text -> Error (Compaction.summary_rejected text)
                      | Error _ as error -> error)
                  | Error _ as error -> error
+               in
+               (* deliver() retry policy, one per deliver: other
+                  provider errors resend the same request under the
+                  session retry policy; a Failure (template) never
+                  retries. *)
+               let retry_state : Session_runner.retry_state =
+                 { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
+               in
+               let retry_attempt = ref 1 in
+               let retry_decision error =
+                 match
+                   Session_runner.retry_decision retry_state
+                     (ops.classify_error error)
+                 with
+                 | None -> None
+                 | Some delay ->
+                     incr retry_attempt;
+                     (match
+                        ops.retry_hook ~attempt:!retry_attempt ~error
+                          ~delay_ms:delay
+                      with
+                      | None -> None
+                      | Some override ->
+                          Some (if override >= 0 then override else delay))
                in
                (* deliver(): unchanged when it fits, withoutTail
                   when that fits, else text aimed at target. A
@@ -337,9 +434,8 @@ let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
                in
                let rec deliver ~target ~fit ~rejections ~rejected ~as_text =
                  let measured =
-                   if rejections = 0
-                      && trigger <> Compaction.Overflow_trigger
-                   then Some (Compaction.total estimate)
+                   if rejections = 0 then
+                     Option.map Compaction.total measured_estimate
                    else None
                  in
                  let unchanged =
@@ -384,7 +480,12 @@ let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
                  match request with
                  | None -> Error Compaction.cannot_reduce
                  | Some messages -> (
-                     match send messages with
+                     let size =
+                       if messages == window && rejections = 0 then
+                         measured_estimate
+                       else None
+                     in
+                     match send messages size with
                      | Ok summary -> Ok summary
                      | Error error ->
                          let too_large =
@@ -427,7 +528,13 @@ let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
                                  ~as_text:
                                    (as_text || measured <> None
                                    || messages == without_tail)
-                         else Error error)
+                         else
+                           match retry_decision error with
+                           | None -> Error error
+                           | Some delay ->
+                               ops.retry_sleep delay;
+                               deliver ~target ~fit ~rejections ~rejected
+                                 ~as_text)
                in
                (match
                   deliver ~target:(budget - overhead) ~fit:fit0
@@ -443,15 +550,15 @@ let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
    the summary text stays empty. *)
 let run_native ops ~session_id ~entries ~window ~budget ~spend =
   let estimate_messages messages =
-    List.fold_left
-      (fun sum message ->
-        sum
-        + Compaction.estimate_text
-            (Compaction.message_to_text
-               (Compaction.entry_of_message message)))
-      0 messages
+    Compaction.estimate_request ~system:(ops.system_of session_id)
+      ~tools:(ops.tools_of session_id)
+      (List.map Compaction.entry_of_message messages)
   in
-  let rec attempt ~messages ~rejections ~rejected =
+  let retry_state : Session_runner.retry_state =
+    { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
+  in
+  let retry_attempt = ref 1 in
+  let rec attempt ~messages ~rejections ~rejected ~as_text =
     match
       ops.native_compact ~session_id ~messages ~keep:ops.settings.keep
         ~budget
@@ -466,18 +573,26 @@ let run_native ops ~session_id ~entries ~window ~budget ~spend =
           }
     | Error (error, usage) -> (
         spend usage;
-        let too_long =
-          error.Message.type_ = "context-overflow"
-          || error.Message.type_ = "payload-too-large"
-        in
-        if not too_long then Error error
-        else
+        let too_large = error.Message.type_ = "payload-too-large" in
+        let media_limit = error.Message.type_ = "media-limit" in
+        let overflow = error.Message.type_ = "context-overflow" in
+        if (too_large || media_limit) && not as_text then
+          (* Bytes/media rejection on the unchanged window: resend
+             as text, without counting a shrink step. *)
+          match
+            Compaction.flatten_and_drop_oldest ~lead:"" ~target:budget
+              entries
+          with
+          | None -> Error Compaction.cannot_reduce
+          | Some (transcript, _) ->
+              attempt
+                ~messages:[ Message.user transcript ]
+                ~rejections ~rejected ~as_text:true
+        else if too_large || overflow then
           let rejected =
             Option.value rejected ~default:(estimate_messages messages)
           in
-          match
-            Compaction.next_shrink_target ~rejections ~rejected
-          with
+          match Compaction.next_shrink_target ~rejections ~rejected with
           | None -> Error error
           | Some target -> (
               match
@@ -487,9 +602,25 @@ let run_native ops ~session_id ~entries ~window ~budget ~spend =
               | Some (transcript, _) ->
                   attempt
                     ~messages:[ Message.user transcript ]
-                    ~rejections:(rejections + 1) ~rejected:(Some rejected)))
+                    ~rejections:(rejections + 1) ~rejected:(Some rejected)
+                    ~as_text:true)
+        else
+          match
+            Session_runner.retry_decision retry_state
+              (ops.classify_error error)
+          with
+          | None -> Error error
+          | Some delay -> (
+              incr retry_attempt;
+              match
+                ops.retry_hook ~attempt:!retry_attempt ~error ~delay_ms:delay
+              with
+              | None -> Error error
+              | Some override ->
+                  ops.retry_sleep (if override >= 0 then override else delay);
+                  attempt ~messages ~rejections ~rejected ~as_text))
   in
-  attempt ~messages:window ~rejections:0 ~rejected:None
+  attempt ~messages:window ~rejections:0 ~rejected:None ~as_text:false
 
 (* One compaction run over the current history. [input_id] is the
    delivered inbox item for a manual compaction (its id becomes
@@ -520,7 +651,10 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
           ~default:{ Message.id = ""; providerID = ""; variant = None }
       in
       let limit = ops.limit_of model_ref in
-      let estimate = Compaction.estimate_prompt ~model:model_ref entries in
+      let estimate =
+        Compaction.estimate_prompt ~system:(ops.system_of session_id)
+          ~tools:(ops.tools_of session_id) ~model:model_ref entries
+      in
       let trigger =
         match reason with
         | "manual" -> Compaction.Manual_trigger
@@ -658,7 +792,7 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
                      else
                        run_summary ops ~session_id ~entries ~window
                          ~keep_id:split.keep_id ~prompt ~budget ~limit
-                         ~estimate ~trigger ~spend
+                         ~model:model_ref ~estimate ~trigger ~spend
                          ~on_delta:
                            (Some
                               (fun text ->
@@ -1337,9 +1471,11 @@ let start_summary t session entries ?window ?(idle = false) () =
                             run_summary t.ops ~session_id
                               ~entries:background_entries
                               ~window:window_messages ~keep_id ~prompt
-                              ~budget:cap ~limit
+                              ~budget:cap ~limit ~model
                               ~estimate:
-                                (Compaction.estimate_prompt ~model
+                                (Compaction.estimate_prompt
+                                   ~system:(t.ops.system_of session_id)
+                                   ~tools:(t.ops.tools_of session_id) ~model
                                    background_entries)
                               ~trigger:Compaction.Auto_trigger
                               ~spend:(fun recorded ->
@@ -1427,7 +1563,9 @@ let precompute t ~session_id ?estimate_total ?idle () =
                 Option.value estimate_total
                   ~default:
                     (Compaction.total
-                       (Compaction.estimate_prompt ~model entries))
+                       (Compaction.estimate_prompt
+                          ~system:(t.ops.system_of session_id)
+                          ~tools:(t.ops.tools_of session_id) ~model entries))
               in
               let cycle_start =
                 match

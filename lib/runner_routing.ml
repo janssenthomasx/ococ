@@ -1043,6 +1043,12 @@ let strip_hosted_overlay overlay =
                   else (name, value))))
   | other -> other
 
+(* fitOutput cap for a compaction summary call in flight
+   (compaction.ts fitOutput): the request's output limit lowered to
+   the room the summary request leaves. Synchronous callers set it
+   around stream and clear it after. *)
+let output_cap : int option ref = ref None
+
 let body_of config (request : Session_runner.request) resolved =
   let settings = resolved.settings in
   let overlay = resolved.body_overlay in
@@ -1059,6 +1065,12 @@ let body_of config (request : Session_runner.request) resolved =
                 resolved.model.limit_output
               else 32_000)
              256_000)
+  in
+  let max_tokens =
+    match (!output_cap, max_tokens) with
+    | Some cap, Some value -> Some (min cap value)
+    | Some cap, None -> Some cap
+    | None, value -> value
   in
   let temperature =
     if resolved.model.capabilities.temperature = Some false then None

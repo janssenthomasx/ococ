@@ -131,3 +131,11 @@ let settle_by_id id status body =
           job.status <- status;
           job.body <- body
       | _ -> ())
+
+(* Job.runningBackground: every session's running shell/image/video
+   jobs, oldest first, refreshed. *)
+let all_running () =
+  with_lock (fun () ->
+      let all = List.rev !jobs in
+      List.iter refresh all;
+      List.filter (fun j -> j.status = Running) all)

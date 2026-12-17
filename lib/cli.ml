@@ -5034,6 +5034,10 @@ and build_compaction_executor ctx =
         }
     | None -> { Compaction.context = 0; input = 0; output = 0 }
   in
+  let output_cap = ref None in
+  let last_provider_error : Session_runner.provider_error option ref =
+    ref None
+  in
   let summarize ~on_delta ~session_id ~messages =
     let session = Session_store.get ctx.store session_id in
     let agent_id =
@@ -5103,25 +5107,32 @@ and build_compaction_executor ctx =
             costs)
         !usage
     in
-    match
-      Runner_routing.stream
-        ~on_event:(function
-          | Turn.Text_delta { text = delta; _ } ->
-              Buffer.add_string text delta;
-              Option.iter (fun on_delta -> on_delta delta) on_delta
-          | Turn.Step_finish { usage = reported; _ }
-          | Turn.Finish { usage = reported; _ } ->
-              Option.iter (fun reported -> usage := Some reported) reported
-          | _ -> ())
-        (runner_config ?session ctx) request
-    with
+    Runner_routing.output_cap := !output_cap;
+    let result =
+      Fun.protect
+        ~finally:(fun () -> Runner_routing.output_cap := None)
+        (fun () ->
+          Runner_routing.stream
+            ~on_event:(function
+              | Turn.Text_delta { text = delta; _ } ->
+                  Buffer.add_string text delta;
+                  Option.iter (fun on_delta -> on_delta delta) on_delta
+              | Turn.Step_finish { usage = reported; _ }
+              | Turn.Finish { usage = reported; _ } ->
+                  Option.iter (fun reported -> usage := Some reported) reported
+              | _ -> ())
+            (runner_config ?session ctx) request)
+    in
+    match result with
     | Ok _ ->
         Ok
           {
             Compaction_exec.text = Buffer.contents text;
             usage = recorded ();
           }
-    | Error error -> Error (error.Session_runner.error, recorded ())
+    | Error error ->
+        last_provider_error := Some error;
+        Error (error.Session_runner.error, recorded ())
   in
   (* Resolved model settings (model-resolver prepare): provider
      settings overlaid with the model's compaction/cache/encoding
@@ -5200,27 +5211,12 @@ and build_compaction_executor ctx =
         system = system_parts_for ctx (agent_info ctx agent_id);
         history = messages }
     in
-    let users =
-      List.filter_map
-        (function
-          | Message.User { text; _ } when text <> "" -> Some text
-          | Message.Synthetic { text; _ } when text <> "" -> Some text
-          | _ -> None)
-        messages
-    in
-    let sizes = List.map Compaction.estimate_text users in
+    (* recentUserMessages over the window: task inputs only,
+       skills stripped, media parts retained, sized shaped. *)
     let retained =
-      users
-      |> List.filteri
-           (fun index _ -> index >= Compaction.oldest_to_drop sizes keep)
-      |> List.map (fun text ->
-             Message.Object
-               [ ("role", Message.String "user");
-                 ( "content",
-                   Message.Array
-                     [ Message.Object
-                         [ ("type", Message.String "text");
-                           ("text", Message.String text) ] ] ) ])
+      Compaction.retained_window_json
+        (List.map Compaction.entry_of_message messages)
+        keep
     in
     match
       Runner_routing.compact_native (runner_config ?session ctx) request
@@ -5262,7 +5258,9 @@ and build_compaction_executor ctx =
             usage
         in
         Ok { Compaction_exec.native_messages; usage = recorded }
-    | Error error -> Error (error.Session_runner.error, None)
+    | Error error ->
+        last_provider_error := Some error;
+        Error (error.Session_runner.error, None)
   in
   Compaction_exec.create ~deep:ctx.deep ~store:ctx.store
     ~ops:
@@ -5288,14 +5286,112 @@ and build_compaction_executor ctx =
         native_compact;
         cache_ttl_of;
         idle_compaction = flag_of ctx "idle_compaction";
+        system_of =
+          (fun session_id ->
+            let agent_id =
+              match Session_store.get ctx.store session_id with
+              | Some session ->
+                  Option.value session.Session.agent
+                    ~default:Session.default_agent
+              | None -> Session.default_agent
+            in
+            system_parts_for ctx (agent_info ctx agent_id));
+        tools_of =
+          (fun _session_id ->
+            (runner_config ctx).Runner_provider.tools
+            |> List.map (fun (tool : Provider_openai.tool) ->
+                   tool.name ^ tool.description
+                   ^ Provider_openai.json_to_string tool.input_schema));
+        classify_error =
+          (fun error ->
+            match !last_provider_error with
+            | Some provider_error
+              when provider_error.Session_runner.error == error ->
+                provider_error
+            | _ ->
+                Session_runner.provider_error
+                  ~retryable:
+                    (List.mem error.Message.type_
+                       [
+                         "rate-limit";
+                         "provider.rate-limit";
+                         "internal";
+                         "provider.internal";
+                         "unknown";
+                         "provider.unknown";
+                         "incomplete-stream";
+                         "timeout";
+                         "network";
+                         "provider.transport";
+                       ])
+                  error);
+        output_cap;
+        (* Job.runningBackground: codemode + shell/image/video +
+           subagent jobs, as OutstandingItem shapes. *)
         running_background =
           (fun () ->
-            Codemode_exec.all_running_jobs ()
-            |> List.map (fun (job : Codemode_exec.job_info) ->
-                   Message.Object
-                     [ ("kind", Message.String "codemode");
-                       ("sessionID", Message.String job.session_id);
-                       ("jobID", Message.String job.id) ]));
+            let codemode =
+              Codemode_exec.all_running_jobs ()
+              |> List.map (fun (job : Codemode_exec.job_info) ->
+                     Message.Object
+                       [ ("kind", Message.String "codemode");
+                         ("sessionID", Message.String job.session_id);
+                         ("jobID", Message.String job.id) ])
+            in
+            let media_shell =
+              Background_jobs.all_running ()
+              |> List.map (fun (job : Background_jobs.job) ->
+                     match job.kind with
+                     | Background_jobs.Shell ->
+                         Message.Object
+                           [
+                             ("kind", Message.String "shell");
+                             ("sessionID", Message.String job.session_id);
+                             ("shellID", Message.String job.id);
+                             ( "command",
+                               Message.String
+                                 (Option.value job.command ~default:"") );
+                           ]
+                     | Background_jobs.Image ->
+                         Message.Object
+                           [
+                             ("kind", Message.String "image");
+                             ("sessionID", Message.String job.session_id);
+                             ( "path",
+                               Message.String
+                                 (Option.value job.path ~default:"") );
+                             ( "model",
+                               Message.String
+                                 (Option.value job.model ~default:"") );
+                           ]
+                     | Background_jobs.Video ->
+                         Message.Object
+                           [
+                             ("kind", Message.String "video");
+                             ("sessionID", Message.String job.session_id);
+                             ( "path",
+                               Message.String
+                                 (Option.value job.path ~default:"") );
+                           ])
+            in
+            let subagents =
+              with_subagent_jobs (fun () ->
+                  Hashtbl.fold
+                    (fun child_id job acc ->
+                      if job.status = "running" then
+                        Message.Object
+                          [
+                            ("kind", Message.String "subagent");
+                            ("sessionID", Message.String job.parent_id);
+                            ("childSessionID", Message.String child_id);
+                            ("agent", Message.String job.agent);
+                            ("description", Message.String job.description);
+                          ]
+                        :: acc
+                      else acc)
+                    subagent_jobs [])
+            in
+            codemode @ media_shell @ subagents);
       }
 
 let () =
