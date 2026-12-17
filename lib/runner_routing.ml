@@ -2005,11 +2005,35 @@ let websocket_transport resolved =
               | None | Some "v1" -> true
               | Some _ -> false))
 
-let stream_responses_ws ~session_id ~name ?include_raw
-    ?(custom_tools = []) transport_request ~on_event =
+(* rotateAfterMs per channel: xai 24m, openai/azure 55m
+   (xai-responses.ts / openai-responses.ts / azure.ts). *)
+let websocket_rotate_after_ms resolved =
+  if resolved.model.provider_id = "xai" then 24 * 60 * 1000
+  else 55 * 60 * 1000
+
+let websocket_name resolved =
+  match resolved.model.provider_id with
+  | "xai" -> "xAI Responses"
+  | "azure" -> "Azure OpenAI Responses"
+  | _ -> "OpenAI Responses"
+
+(* Explicit settings.transport = "websocket" on any Responses
+   route (model.transport); defaults stay openai/xai/azure. *)
+let explicit_websocket resolved =
+  RP.json_string_field "transport" resolved.settings = Some "websocket"
+
+let stream_responses_ws ~session_id ~name ?rotate_after_ms
+    ?(metadata_key = "openresponses") ?include_raw ?(custom_tools = [])
+    ?step ?finished transport_request ~on_event =
   let parser =
-    Provider_responses.create_parser ~metadata_key:"openresponses"
-      ?include_raw ~custom_tools ()
+    Provider_responses.create_parser ~metadata_key ?include_raw ~custom_tools
+      ()
+  in
+  let step =
+    Option.value step ~default:(Provider_responses.step parser)
+  in
+  let finished =
+    Option.value finished ~default:(fun () -> parser.finished)
   in
   let failure = ref None in
   let idle_timeout_ms =
@@ -2018,8 +2042,8 @@ let stream_responses_ws ~session_id ~name ?include_raw
   in
   match
     Responses_ws.execute ~session:session_id ~name ~idle_timeout_ms
-      transport_request ~on_payload:(fun payload ->
-        match Provider_responses.step parser payload with
+      ?rotate_after_ms transport_request ~on_payload:(fun payload ->
+        match step payload with
         | Ok events -> List.iter on_event events
         | Error e -> failure := Some e)
   with
@@ -2029,7 +2053,7 @@ let stream_responses_ws ~session_id ~name ?include_raw
       match !failure with
       | Some e -> Some (Error (error_of_provider e))
       | None ->
-          if parser.finished then Some (Ok ())
+          if finished () then Some (Ok ())
           else Some (Error (incomplete_stream ())))
 
 (* Gemini continuation (protocols/gemini.ts transport): a chunk may
@@ -2240,17 +2264,31 @@ let stream ?on_event ?(include_raw = false) config request =
             match
               if websocket_transport resolved then
                 stream_responses_ws ~session_id:request.session_id
-                  ~name:"OpenAI Responses" ~include_raw ~custom_tools
-                  transport_request ~on_event:emit
+                  ~name:(websocket_name resolved)
+                  ~rotate_after_ms:(websocket_rotate_after_ms resolved)
+                  ~include_raw ~custom_tools transport_request
+                  ~on_event:emit
               else None
             with
             | Some result -> result
             | None ->
                 stream_responses ~include_raw ~custom_tools transport_request
                   ~on_event:emit)
-        | Vertex_responses ->
-            stream_responses ~metadata_key:Vertex.metadata_key ~include_raw
-              ~custom_tools transport_request ~on_event:emit
+        | Vertex_responses -> (
+            match
+              if explicit_websocket resolved then
+                stream_responses_ws ~session_id:request.session_id
+                  ~name:"OpenAI Responses"
+                  ~rotate_after_ms:(websocket_rotate_after_ms resolved)
+                  ~metadata_key:Vertex.metadata_key ~include_raw
+                  ~custom_tools transport_request ~on_event:emit
+              else None
+            with
+            | Some result -> result
+            | None ->
+                stream_responses ~metadata_key:Vertex.metadata_key
+                  ~include_raw ~custom_tools transport_request
+                  ~on_event:emit)
         | Gemini ->
             stream_gemini ~include_raw transport_request ~on_event:emit
         | Vertex_gemini ->
@@ -2267,10 +2305,23 @@ let stream ?on_event ?(include_raw = false) config request =
               ~step:(Provider_mistral.step parser)
               ~finish:(fun () -> Provider_mistral.finish_events parser)
               ~on_event:emit
-        | Bedrock_mantle_responses ->
-            stream_responses
-              ~metadata_key:Provider_bedrock.mantle_metadata_key ~include_raw
-              ~custom_tools transport_request ~on_event:emit
+        | Bedrock_mantle_responses -> (
+            match
+              if explicit_websocket resolved then
+                stream_responses_ws ~session_id:request.session_id
+                  ~name:"OpenAI Responses"
+                  ~rotate_after_ms:(websocket_rotate_after_ms resolved)
+                  ~metadata_key:Provider_bedrock.mantle_metadata_key
+                  ~include_raw ~custom_tools transport_request
+                  ~on_event:emit
+              else None
+            with
+            | Some result -> result
+            | None ->
+                stream_responses
+                  ~metadata_key:Provider_bedrock.mantle_metadata_key
+                  ~include_raw ~custom_tools transport_request
+                  ~on_event:emit)
         | Bedrock_mantle_chat -> (
             match
               Provider_transport.stream_openai
@@ -2291,6 +2342,19 @@ let stream ?on_event ?(include_raw = false) config request =
             let parser =
               Provider_meta.create_parser ~include_raw ~custom_tools ()
             in
+            (match
+               if explicit_websocket resolved then
+                 stream_responses_ws ~session_id:request.session_id
+                   ~name:"Meta Responses"
+                   ~rotate_after_ms:(websocket_rotate_after_ms resolved)
+                   ~include_raw ~custom_tools
+                   ~step:(Provider_meta.step parser)
+                   ~finished:(fun () -> parser.Provider_meta.inner.finished)
+                   transport_request ~on_event:emit
+               else None
+             with
+             | Some result -> result
+             | None ->
             stream_sse_parser transport_request
               ~step:(Provider_meta.step parser)
               ~finish:(fun () ->
@@ -2307,7 +2371,7 @@ let stream ?on_event ?(include_raw = false) config request =
                       body = None;
                       http = None; cause = None;
                     })
-              ~on_event:emit
+              ~on_event:emit)
         | Meta_messages ->
             let parser =
               Provider_meta.create_messages_parser ~include_raw ()
@@ -2333,6 +2397,20 @@ let stream ?on_event ?(include_raw = false) config request =
             let parser =
               Provider_alibaba.create_responses_parser ~include_raw ~custom_tools ()
             in
+            (match
+               if explicit_websocket resolved then
+                 stream_responses_ws ~session_id:request.session_id
+                   ~name:"Alibaba Responses"
+                   ~rotate_after_ms:(websocket_rotate_after_ms resolved)
+                   ~include_raw ~custom_tools
+                   ~step:(Provider_alibaba.responses_step parser)
+                   ~finished:(fun () ->
+                     parser.Provider_alibaba.inner.finished)
+                   transport_request ~on_event:emit
+               else None
+             with
+             | Some result -> result
+             | None ->
             stream_sse_parser transport_request
               ~step:(Provider_alibaba.responses_step parser)
               ~finish:(fun () ->
@@ -2346,7 +2424,7 @@ let stream ?on_event ?(include_raw = false) config request =
                       status = None;
                       code = None; retry_after_ms = None; body = None; http = None; cause = None;
                     })
-              ~on_event:emit
+              ~on_event:emit)
       in
       (match result with
        | Ok () -> Ok (List.rev !events)
