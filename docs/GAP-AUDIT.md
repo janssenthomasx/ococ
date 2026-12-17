@@ -1,14 +1,14 @@
-# Gap audit (2026-12-17, updated through gap batch 26 + user-test fixes)
+# Gap audit (2026-12-17, updated through gap batch 27 + user-test fixes)
 
-Full-surface census of `lib/*.ml` (248 modules, ~267k lines, 322
-test files, ~100k test lines, 321 registered in test/dune;
-test_perm.ml exists but was missed by the batch-26 registration
-commit and is not yet in test/dune)
+Full-surface census of `lib/*.ml` (251 modules, ~271k lines, 335
+test files, ~103k test lines, 333 registered in test/dune;
+test_perm.ml and test_proto.ml exist but are not yet in
+test/dune)
 for stub/TODO/FIXME/not-implemented/
 not-wired/approximation/subset markers (excluding the bundled
 catalog snapshot and generated completions), cross-checked against
 the original source read as plain text and the section reports of
-gap batches 5-26 plus the user-test fix lines. Marker search finds
+gap batches 5-27 plus the user-test fix lines. Marker search finds
 no TODO/FIXME (only hit is the home placeholder suggestion
 "Fix a TODO in the codebase") and no command stub.
 Conformance vs the original v2.5.1 binary: 461/461 cases verified
@@ -28,10 +28,10 @@ recheck shows the original timing out (exit 124, service
 connection) where the replica errors immediately with the
 expected wording; run-agent-unknown rechecked identical.
 No new byte diff found; rerun idle for a clean 461 figure. Releases v2.5.1-0.1.0 through
-v2.5.1-0.1.9 published (batch 25, 311 registered tests);
-batch 26 (321 registered tests + test_perm unregistered,
-internal 0.1.10 in --help) integrated at census9, release
-pending push
+v2.5.1-0.1.10 published (batch 26, 322 test files);
+batch 27 (333 registered tests + test_perm/test_proto
+unregistered, internal 0.1.11 in --help) integrated at
+census10, release pending push
 (opencode-fast-linux-x64, no binaries in
 chat); each completed binary is also copied to InstaBox main for
 testing (free quota on that egress IP exhausted for
@@ -499,6 +499,60 @@ and objdump highest GLIBC_2.35.
   Internal 0.1.10 in --help, glibc floor still 2.35
   (objdump verified at census9).
 
+- Gap batch 27 + user-test fixes: core unit-test ports
+  (model-free disable/speed, provider package_name/loadable/
+  uses_api_key_auth/oauth_token_key, credential-refresh,
+  network-guard loopback, preload OPENCODE_TEST_HOME XDG
+  isolation, location-missing-project) + new network_guard;
+  ai unit-test ports (deepinfra-images multipart edit,
+  azure messages cache policy, bedrock thinking-binding
+  defaults, minimax, xai-images http overlay,
+  digitalocean cache usage); TUI palette setting:* search
+  entries + Settings locate, Go upsell animated rings
+  (go-upsell-art formula, still frame when animations off),
+  permission edit diff split/unified per diffs.view,
+  form asks as FormPrompt footer replacement (field tabs,
+  Submit review, validation); server app.console overlay,
+  service.restart/location.reload wiring execution with
+  toasts, bus session routing on SSE feed (scoped
+  subscriptions, moved dual delivery); ACP child internal
+  text/tool projection (depth/title/scoped toolCallId,
+  permission/elicitation prefixes), repository-cache
+  wired into Reference service (hourly polling),
+  internal-flag tool registry rebuild on snapshot change;
+  provider thinking capability override
+  (supportsThinkingBlockBinding catalog/config, Anthropic/
+  Bedrock/Mantle/Meta/Vertex) + Responses WebSocket
+  transport (channel/observer/continuation checkpoint,
+  per-session bun WS host pool, sticky HTTP fallback);
+  cli simulated tool registry wiring (codemode catalog +
+  direct, generation expiry wording), DRIVE frontend ui
+  endpoint (capture/state/snapshot/matches, input
+  injection), live catalog refresh applied in-process
+  (new upstream models appear without restart);
+  /sessions dialog 1:1 (root/unarchived/updated desc/
+  limit 50, Today/date grouping, current-directory scope
+  + ctrl+a all projects persisted, substring search +
+  exact ses_ id, ctrl+d two-step delete, ctrl+r rename
+  selected, pin when tabs off, serve-created sessions
+  persist to DB); ghost bands fixed (nested SGR reset
+  dropping outer bg, frame filled rectangle, no default-bg
+  cells), home idle FPS (marquee 80ms tick, debug FPS
+  60.6fps/2.1ms measured), top tab click switching
+  (persist outgoing, materialize target, per-tab draft,
+  shared hit/render geometry); protocol recording diff
+  vs original (Code Mode catalog segment restored by
+  reusing prepared request, title/generate requests carry
+  no tools/max, reasoning_details dedupe vs scalar);
+  model list from Model.available order with Favorites/
+  Recent sections + connection refresh + theme from
+  settings (selected-row color follows theme); /connect
+  logic aligned (catalog key/env merge, openAfterSignIn,
+  MCP autoConnect, live credential sync); census9
+  12 full-runtest failures cleared (stale signatures,
+  permission/footer geometry assertions, plugin host
+  deadline, fps min-batch). Internal 0.1.11 in --help.
+
 ## Remaining: A. Basic functionality still missing (priority)
 
 User directive 2026-12-17: finish basic functionality first,
@@ -564,35 +618,33 @@ validation, free dialog/upsell/autocomplete). What remains:
    /models may briefly show empty then fill, file_candidates
    directory walk uncached); Personal workspace from
    credential orgName only, no real-login pty verification;
-   form asks render as dialog, not original FormPrompt
-   footer replacement (no tab/review page, mini form path
-   unverified); device-code token HTTP still synchronous
+   form asks render as FormPrompt footer (batch 27;
+   mini form path unverified, no mouse row/tab clicks);
+   device-code token HTTP still synchronous
    (poll time-gated batch 26, single poll can block on
-   network hang); palette setting:* search entries missing,
-   Suggested Switch-session depends on loaded history,
-   models list content/order is catalog freshness, upsell
-   art static (original animated rings), permission edit
-   diff is text +/- coloring not PatchDiff split/unified,
-   permission expanded only widens body cap;
-   app.console/service.restart/location.reload dispatch
-   Command without wiring execution; test_perm.ml not yet
-   registered in test/dune.
+   network hang); Suggested Switch-session depends on
+   loaded history, permission diff lacks syntax
+   highlight/long-line wrap, permission expanded only
+   widens body cap; console log lines fed explicitly
+   (no stderr capture); test_perm.ml/test_proto.ml not
+   yet registered in test/dune.
 6. CLI/config depth: domain reload does not re-run plugin
    transforms; config watcher is 500ms polling;
    UnsupportedContentType judged by non-JSON body (no
    content-type header); pair stack frames generic, not
    per-error-point line-exact; DRIVE manifest + Simulated
    Provider backend WebSocket done batches 25-26, remaining:
-   simulated tool registrations not wired into the tool
-   registry (model cannot call them yet), frontend ui
-   endpoint not done, control queue limits partial; FFF DP
+   simulated tool registry + frontend ui endpoint done
+   batch 27, remaining: headless renderer still serves
+   visible TUI frame, snapshot/state elements approximate,
+   control queue limits partial; FFF DP
    scoring done batch 26 but no frecency, empty-query order
    approximate; session variant:"default" done batch 25;
    verbosity hook not covering compaction/generate/title
-   paths, internal-flag snapshot pure layer not wired to
-   registry rebuild, config overlay no watcher hot pickup,
-   repository-cache not wired to reference ensure, bus
-   session routing not wired to server SSE.
+   paths, config overlay no watcher hot pickup,
+   reference publish no-op (reference.updated not sent
+   to serve SSE), background ACP child updates after root
+   turn dropped.
 7. Provider depth: instruction epoch seq approximated by
    event max seq, reference delta persistence approximate;
    hosted native non-Responses declaration assembly limits;
@@ -602,9 +654,10 @@ validation, free dialog/upsell/autocomplete). What remains:
    error retention has body without http in some paths;
    Mantle/Gemini/Bedrock/media
    recorded approximations; thinking-binding capability
-   override not fed (model-id fallback + explicit native
-   only), compaction-websocket not over real WebSocket
-   transport, Google Files no chunked resume/Vertex,
+   override + Responses WebSocket transport done
+   batch 27 (WS pool rotate/metrics/interceptor and
+   non-OpenAI Responses routes remaining), Google Files
+   no chunked resume/Vertex,
    transcription result lacks segments/words/native, media
    job ops not mounted as HTTP routes (ai-layer semantics,
    as image job); real provider HTTP live tests need keys.
