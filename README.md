@@ -13,13 +13,15 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-17, batches 1–10 + audit/gap 1–9/wiring batches integrated)
+## Status (2026-12-17, batches 1–10 + audit/gap 1–11/wiring batches integrated)
 
-- 179 library modules (~187k lines), 174 tests; conformance vs
-  the original binary 381 cases byte-identical (stdout+stderr+
-  exit code; one load-timeout flake re-verified alone), and all 46 help entries diffed identical. CLI argument
-  parsing (missing-value suffixes, Did-you-mean, unexpected
-  positionals, combined short flags) aligned.
+- 195 library modules (~202k lines), 188 tests; conformance vs
+  the original binary 408 cases (full run under load 406 pass +
+  2 timeout flakes re-verified identical alone), and all 46 help
+  entries diffed identical. CLI
+  argument parsing (missing-value suffixes, Did-you-mean,
+  unexpected positionals, combined short flags, integer-flag
+  schema ranges, non-TTY immediate errors) aligned.
 - CLI: every command executes for real (no stubs) — root TUI, `run`,
   `mini`, `acp`, `api` (incl. streaming), `auth` login/logout/export/
   import/switch, `login`, `mcp` (+ auth/logout), `plugin`
@@ -52,12 +54,15 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   runner and `auth logout`.
 - Tools: read/glob/grep/edit/write/patch/shell, webfetch (full
   html-markdown port)/websearch, subagent/question/todowrite,
-  skill/wait/cancel/request_secret and 29 namespace tools
+  skill/wait/cancel/request_secret (wait/cancel cover shell/
+  image/video background jobs) and 29 namespace tools
   (opencode.*/machine/automation/artifact/mcp) with cli host
   wiring, image resize normalization, codemode `execute` (JS host
   with context-realm sandbox confinement, BM25 field-weighted
   search, tool-schema JSON→TS signatures, repl persistence, async
-  jobs, agents handler, suspend/resume journal replay) plus
+  jobs, agents handler, suspend/resume journal replay with
+  LostNative bindings, snapshot hooks, session trim blobs,
+  durable shell/agent phases, hooks-once) plus
   execute/structured_output and the remaining built-ins in the
   model tool table with model-policy filtering; compaction
   admission/wake/boundary drain, auto/overflow triggers,
@@ -72,18 +77,25 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   pty daemon (protocol v9, handoff ticket, pipe processes) +
   shell registries with websocket connect,
   generate/voice/space routes with real ops, location-scoped lists
-  seeded with real data), SSE event stream, service lifecycle.
+  seeded with real data), SSE event stream, service lifecycle,
+  mux channel classes, peer forward RPC, push P-256 ECDH+HKDF.
   Space rows and machine registry/invitations persist in SQLite;
   artifact/automation/blob/secret/push/credential groups persist
-  in DB. MCP stdio + remote HTTP/OAuth incl. prompts/resources/
-  async elicitation, list_changed listen, pooling, the
-  2026-07-28 protocol revision and prompt/markdown commands. Plugin hooks, JS
-  plugin host (promise + Effect forms with Layer/Context/Schedule/
-  Stream/interrupt, reverse RPC with schema validation, generation
-  activation/restart, transform editors + State group/batch/notify,
-  exports-map resolution). ACP stdio JSON-RPC.
+  in DB; blob write-side externalize with refcounts. MCP stdio +
+  remote HTTP/OAuth incl. prompts/resources/async elicitation,
+  list_changed listen, pooling, the 2026-07-28 protocol
+  revision, Events/Skills/Apps extensions, x-mcp-header
+  mirroring, transient retry, session-expired recover and
+  prompt/markdown commands. Plugin hooks, JS plugin host
+  (promise + Effect forms with completed Schema/Schedule-cron/
+  Stream/Layer/Context shim, reverse RPC with schema validation,
+  generation activation/restart/reuse, transform editors + State
+  group/batch/notify, exports-map + installed-package
+  resolution). ACP stdio JSON-RPC.
 - TUI: notty backend with cell-exact dialog/panel/select/connect
-  sub-view/toast/image rendering, legacy variants, mouse layer, shell layout, message/markdown/diff, 39 slash
+  sub-view/toast/image rendering, legacy variants, mouse layer,
+  connect executor wired in cli, backdrop dimming, transcript
+  scrollbar, shell layout, message/markdown/diff, 39 slash
   commands incl. singular aliases (`/model` `/agent` `/session`
   `/theme` `/q` `/quit` `/connect`), all dialogs (help/settings/
   status/debug/usage/mcp/variant/skill/rename plus open/workspaces/
@@ -211,3 +223,15 @@ reported; then the next batch opens automatically.
   precompute/idle/Delta/jobs, MCP 2026-07-28 + pooling, media
   attachment paths + native routes + hosted tools + Gemini
   continuation + Bedrock Mantle, ai/core unit-test ports
+- [x] Gap batch 10: connect executor cli wiring, compaction cli
+  wiring + encrypted native replay, codemode LostNative/
+  snapshot hooks/trim/durable phases/hooks-once, machine mux
+  classes + peer forward RPC + push P-256, Effect shim
+  completion, ai/core unit-test ports, docs census (381)
+- [x] Gap batch 11: CLI integer-schema/non-TTY/agent-order fixes
+  (conformance 400), blob externalize + env-secret entry +
+  wait/cancel job coverage, TUI backdrop/scrollbar/legacy
+  footers + location/skill/shell messages, MCP Events/Skills/
+  Apps + x-mcp-header + retry/recover, release cross matrix/
+  signing/channel renders/install progress, goal/identity/
+  worktree/plugin depth + AISDKNative, ai/core unit-test ports

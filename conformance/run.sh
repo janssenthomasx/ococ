@@ -6,8 +6,16 @@
 #
 # Known remaining diffs (probed 2026-12-17, not covered by cases
 # here): handler errors lack the original's stack traces (service
-# get+set+unset unknown key verified; mcp logout/plugin
-# check+update/session import missing file recorded earlier).
+# get+set+unset unknown key verified; plugin
+# check+update/session import missing file recorded earlier);
+# integer-flag schema errors echo the raw token here vs the
+# normalized number in the original (+0, 0e3, +70000);
+# auth login --method bogus and auth export <unknown> error
+# immediately without a TTY in the original but hang here;
+# session delete <non-ses id> is a schema error in the original
+# (Expected a string starting with "ses") vs Session not found
+# here; machine remove <unknown> reports machines-disabled in
+# the original vs a server-start failure here.
 # Integer-flag schema ranges/safe-integer wording, mini and
 # auth switch/logout non-TTY immediate errors, and run --agent
 # validation before model resolution were aligned in gap11 and
@@ -495,6 +503,16 @@ run_case auth-switch-unknown-no-tty auth switch nope
 run_case auth-switch-no-args-no-tty auth switch
 run_case auth-logout-unknown-no-tty auth logout nope
 run_case run-agent-unknown run --agent nope -m nope/nope hi
+
+# Gap12 census additions (probed matching 2026-12-17)
+run_case stats-year-fraction stats --year 2026.5
+run_case serve-port-hex serve --port 0x10
+run_case stats-limit-hex stats --limit 0x10
+run_case mini-agent-unknown mini --agent nope --prompt hi
+run_case debug-unknown debug nope
+run_case plugin-remove-unknown plugin remove nope
+run_case run-format-bogus-agent run --format bogus --agent nope hi
+run_case models-search-extra models --search x extra
 
 echo "----"
 echo "pass=$pass fail=$fail"

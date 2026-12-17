@@ -1,20 +1,18 @@
-# Gap audit (2026-12-17, updated through gap batch 9)
+# Gap audit (2026-12-17, updated through gap batch 11)
 
-Full-surface census of `lib/*.ml` (179 modules, ~187k lines, 174
+Full-surface census of `lib/*.ml` (195 modules, ~202k lines, 188
 tests) for stub/TODO/FIXME/not-implemented/not-wired/approximation/
 subset markers (excluding the bundled catalog snapshot and generated
 completions), cross-checked against the original source read as
-plain text and the section reports of gap batches 5–9. Marker
-search finds no TODO/FIXME and no command stub: the only
-"not implemented" notes are codemode LostNative/session-unload/
-snapshot-hooks and message variants not yet in `Message.t` (two
-further notes — MCP 2026-07-28/pooling in `mcp_wiring.ml` and
-codemode cli suspend wiring in `codemode_exec.ml` — are stale
-comments; both landed in gap batches 8–9). Conformance vs the
-original v2.5.1 binary: 381 cases byte-identical (stdout+stderr+
-exit code; full run under load 380 pass + 1 timeout flake
-(auth-login-unknown-provider) re-verified identical alone; see the header of `conformance/run.sh` for the probed diffs
-deliberately not covered), all 46 help entries identical.
+plain text and the section reports of gap batches 5–11. Marker
+search finds no TODO/FIXME and no command stub; the only
+"not implemented" notes left are stale comments (MCP
+2026-07-28/pooling in `mcp_wiring.ml`, codemode cli suspend
+wiring in `codemode_exec.ml` — both landed in gap batches 8–10).
+Conformance vs the original v2.5.1 binary: 408 cases
+byte-identical (stdout+stderr+exit code; see the header of
+`conformance/run.sh` for the probed diffs deliberately not
+covered), all 46 help entries identical.
 
 ## Cleared since the gap-4 audit
 
@@ -91,35 +89,35 @@ deliberately not covered), all 46 help entries identical.
   original binary under identical conditions).
 - CLI handler errors: probed diffs recorded in the
   `conformance/run.sh` header — original stack traces missing
-  (service get/set/unset unknown key verified; mcp logout,
-  plugin check/update, session import missing file recorded
-  earlier); `session list --max-count 0/-1` accepted here (then
-  lists), schema-rejected in the original; non-integer/overflow
-  integer-flag values (`--max-count 1.5`, stats `--limit` and
-  serve `--port` huge) wording differs ("Expected an integer" vs
-  "Expected a string representing a finite number"); `mini`
-  without a TTY stdout and `auth switch <unknown>` without a TTY
-  error immediately in the original but hang here; `run --agent
-  <unknown>` validation order vs model resolution recorded
-  earlier. State/network surfaces (api, upgrade, machine remove,
-  stats content, models --search) not conformance-covered.
+  (service get/set/unset unknown key verified; plugin
+  check/update, session import missing file recorded earlier);
+  integer-flag schema errors echo the raw token here vs the
+  normalized number in the original (`+0`, `0e3`, `+70000`);
+  `auth login --method bogus` and `auth export <unknown>` error
+  immediately without a TTY in the original but hang here;
+  `session delete <non-ses id>` is a schema error in the
+  original vs Session not found here; `machine remove
+  <unknown>` reports machines-disabled in the original vs a
+  server-start failure here. State/network surfaces (api,
+  upgrade, stats content) not conformance-covered.
 - Tools: registry now holds the direct built-ins, skill/wait/
   cancel/request_secret and the 29 namespace tools, all with cli
-  host wiring. Remaining: machine forward peer-link RPC not
-  implemented (honest failure after known/online checks); MCP
-  events capability absent (empty list when connected); artifact
-  plugin providers not wired (local only); session search is an
-  in-memory scan approximating FTS ranking; publish/external-
-  directory permission asks not asserted inside namespace
-  handlers; wait/cancel cover codemode jobs + subagent sessions
-  only (shell background jobs, image/video jobs, stop-tree
-  cascade not done; running child stream cannot truly interrupt);
-  env-secret has no set/remove entry point yet (/secret command
-  and server route pending in the tool path; server secret group
-  exists); websearch hosted opencode provider not implemented,
-  OAuth/external credentials not resolved; skill MCP-origin
-  (virtual files) not wired; form UI is a terminal prompt, not
-  the TUI dialog/ACP elicitation.
+  host wiring. Remaining: machine forward data plane needs the
+  iroh worker (peer RPC done; no native QUIC binding, see
+  server/machine); artifact plugin providers not wired (local
+  only); session search is an in-memory scan approximating FTS
+  ranking; publish/external-directory permission asks not
+  asserted inside namespace handlers; wait/cancel cover
+  codemode/subagent/shell/image/video jobs (stop-tree cascade
+  not done; running child stream cannot truly interrupt; shell
+  cancel kills the pid, not the process group); env-secret TUI
+  entry is project-scope only and emits no env_secret.updated
+  from cli/TUI; websearch hosted opencode provider not
+  implemented, OAuth/external credentials not resolved; skill
+  MCP-origin virtual files only via the MCP Skills extension;
+  form UI is a terminal prompt, not the TUI dialog/ACP
+  elicitation; image/video tools themselves are not in the
+  model tool registry.
 - Compaction: native provider compaction, background precompute
   with idle resume, compaction_jobs lists and Delta streaming
   events are implemented in the executor and wired from cli
@@ -144,53 +142,61 @@ deliberately not covered), all 46 help entries identical.
   limits/active time across resumes, snapshot refusals), wired
   into the execute tool with handoff-signal snapshots. Replay
   re-executes the program, so non-deterministic programs can
-  diverge; LostNative, session unload/trim blob store and
-  snapshot hooks are not implemented; durable shell phases not
-  registered (shell stays plain, blocks suspend); snapshot header
-  state is empty, 7-day sweep not wired; fetch has no
-  permission/redirect per-hop checks; Bun.file size is 0, Glob
-  scanSync errors, URL parsing is a subset.
-- Media: AttachmentPaths fed by the runner and PDF R6
-  needsPassword done; alibaba/cohere/mistral native routes
-  switched. Remaining: blob write-side externalize not done
-  (stored-ref read/hydrate/path works); hosted-tool declaration
-  via config tools not wired; Vertex Mistral package not routed;
+  diverge (journaled host functions lose their receiver on
+  resume; LostNative covers saved repl bindings); durable
+  shell/agent phases and hooks-once implemented but not yet
+  registered from cli execute wiring; snapshot header state is
+  empty, 7-day sweep not wired; trim thresholds approximate the
+  psychoscript original; fetch has no permission/redirect
+  per-hop checks; Bun.file size is 0, Glob scanSync errors, URL
+  parsing is a subset.
+- Media: AttachmentPaths fed by the runner, PDF R6
+  needsPassword and blob write-side externalize done;
+  alibaba/cohere/mistral native routes switched. Remaining:
+  hosted-tool declaration via config tools not wired; Vertex
+  Mistral package not routed;
   Mantle Messages effort-update limits not modeled; Gemini
   continuation raw-frame recovery details not done; session
   assistant messages have no media variant (matches the original
   session schema; replay is an ai-layer capability); Bedrock
   SigV4 route does not compress; ChatGPT zstd default not wired.
-- Goal/identity/worktree/plugin approximations: goal compact is a
-  synthetic approximation and `/goal` has no server handler;
-  identity discovery and token-endpoint auth negotiation are
-  approximations; plugins load on every load_context (no
-  generation reuse), transform merge is snapshot-level,
-  installed-package exports resolution (node_modules lookup, main,
-  `#` imports) not done; AISDKNative.rewrite not done; worktree
-  plugin strategies arrive pre-loaded (JS host does not expose
-  worktree.transform callbacks), stored rows in-memory not the
-  sqlite worktree table, dialog fuzzy filtering is substring.
-- Effect shim subset: Schema codecs partial, interrupt is a
-  Promise race (synchronous blocking code cannot be
-  interrupted), Stream has no backpressure/concurrent merge,
-  Schedule has no cron.
+- Goal/identity/worktree/plugin: server goal command, identity
+  issuer validation + token auth negotiation, worktree sqlite
+  store + fuzzysort dialog, plugin installed-package resolution
+  + generation reuse and the AISDKNative rewrite are done.
+  Remaining: cli still constructs the in-memory worktree store
+  (sqlite needs project-row FK seeding) and does not call
+  AISDKNative.rewrite/native_options; goal judge generate lacks
+  session history; identity basic-first/undeclared-post are
+  inferred, private_key_jwt unsupported; plugin resolution
+  unions Node/Bun divergences, module/browser fields unhandled;
+  worktree.transform callbacks not exposed by the JS host;
+  transform merge is snapshot-level.
+- Effect shim: Schema/Schedule (incl. cron)/Stream (merge,
+  bounded backpressure)/Layer/Context completed. Remaining:
+  interrupt is a Promise race + cancelers (synchronous blocking
+  code cannot be interrupted); Schema error wording approximates
+  the ParseError tree, AST-level API partial; Schedule cron
+  timezone and TestClock not done; Config/Logger minimal;
+  Hash.sha256 not implemented (no synchronous crypto).
 - TUI: dialogs/panels/select/connect sub-views/toast/image are
-  cell-exact notty with legacy variants and a mouse layer;
-  remaining differences are the rgba backdrop dimming (notty
-  cells have no alpha), kitty/sixel image protocols (halfblock
-  only), media:/http(s) image sources needing client bytes,
-  pair/highlights/shell scrollbars and sticky scroll, OSC8 link
-  marks, no-keypress hover motion (notty has Press/Drag/Release
-  only), connect executor not wired in cli (actions emitted via
-  hook; oauth/command/key execution and attempt polling feeding
-  pending), connect mouse layer and prompt cursor following not
-  done, form validation wording pending; open data comes from
-  the local store, not server sync; usage Console limits not
-  fetched live.
+  cell-exact notty with legacy variants, a mouse layer, connect
+  executor wired in cli and backdrop dimming approximated by
+  scaling truecolor cells (uncolored segments keep the terminal
+  default); remaining differences are kitty/sixel image
+  protocols (halfblock only), media:/http(s) image sources
+  needing client bytes, pair/highlights/shell scrollbars and
+  sticky scroll (transcript scrollbar is bottom-anchored, no
+  independent scroll state), OSC8 link marks, no-keypress hover
+  motion (notty has Press/Drag/Release only), legacy footers for
+  go-upsell/shell-output/workspace-file-changes/btw/goal/
+  execute/alert/export not individually rendered; open data
+  comes from the local store, not server sync; usage Console
+  limits not fetched live.
 - Server/machine/pty: all 217 routes have handlers and the
   artifact/automation/blob/secret/push/credential groups persist
-  in DB; remaining: push P-256 ECDH+HKDF secret derivation not
-  implemented (random placeholder, kv shape aligned);
+  in DB and push secrets derive via real P-256 ECDH+HKDF;
+  remaining: push sender/watcher seal path not wired;
   integration oauth/command attempts do not run real auth flows;
   mcp add/connect/disconnect mutate the runtime set without truly
   connecting; plugin check does not truly check updates;
@@ -200,7 +206,8 @@ deliberately not covered), all 46 help entries identical.
   events and stores no message; log is history-synthesized, not
   the durable event log, follow does not push live;
   browser.tunnel and mcp.client WebSocket upgrades not wired into
-  the serve loop; mux pty/mcp/forward channel classes not done;
+  the serve loop; mux channel classes and peer forward RPC done
+  (peer data plane still needs the iroh worker);
   iroh carrier/relay policy and link persist/hibernate/resume
   done (no native @number0/iroh QUIC binding, so listen answers
   "no Iroh build for this platform" and links stay on
@@ -210,33 +217,38 @@ deliberately not covered), all 46 help entries identical.
   generate speech is non-streaming, video provider-specific
   fields/blob storage unfinished; single-threaded server/runner.
 - MCP: 2026-07-28 revision, async elicitation, list_changed
-  listen and pooling done. Remaining: modern envelope/input
-  shapes inferred from in-repo test fixtures (SDK not in repo);
-  x-mcp-header mirroring and HeaderMismatch relist retry not
-  done; MCP Events/Skills/Apps extensions not implemented;
-  pool elicitation race approximated by first holder, no
-  credential watcher, endpointLoads serialization/maintenance
-  prune/saved-tools resilience not wired; remote transient retry
-  and session-expired auto-recover not done; elicitation form ask
-  not wired to the real Form service/TUI.
+  listen, pooling, Events/Skills/Apps extensions, x-mcp-header
+  mirroring with HeaderMismatch relist retry, transient retry
+  and session-expired recover done. Remaining: modern
+  envelope/input shapes inferred from in-repo test fixtures
+  (SDK not in repo) and the skills extension ID unverified;
+  JSON-schema matcher is a subset ($ref uninspectable); events
+  list_changed shares the tools/prompts/resources listen stream;
+  apps flag not fed from cli; pool elicitation race approximated
+  by first holder, no credential watcher, endpointLoads
+  serialization/maintenance prune/saved-tools resilience not
+  wired; elicitation form ask not wired to the real Form
+  service/TUI.
 - Protocol details: proxy CONNECT handling in
   mcp_remote/catalog_fetch/web paths not fully fixed; HTML entity
   table subset; image resize bytes not Photon-identical; YAML
   edges (complex mapping keys, set/omap tags, full timestamp
   timezone normalization); WHATWG URL IDNA/IPv4 host
-  normalization; message variants location-switched/skill/shell
-  decode to an error (not yet in Message.t); heap-dump is OCaml
+  normalization; heap-dump is OCaml
   Gc statistics, not a V8 heap snapshot.
 - Original unit tests: 624 ai+core test files, only a subset
   ported (Effect/HTTP harness and cassette-style tests remain;
-  generation/adapter ports use a virtual clock / injected send;
-  new ai_loop/tool_updates/api_with, config-observer, wellknown,
-  shared-cache, usage-limits and reference modules are not yet
+  generation/adapter/decision ports use a virtual clock /
+  injected send; several new pure modules — ai_loop/
+  tool_updates/api_with, config-observer, wellknown,
+  shared-cache, usage-limits, reference, decision — are not yet
   wired into cli/server paths).
-- Release: channel/version/target/pack/install shapes aligned and
-  release identity wired into cli (env-driven; original embeds at
-  build time); current-machine target only, no
-  cross-compile/signing/Homebrew/scoop; not published to the
+- Release: channel/version/target/pack/install shapes aligned,
+  release identity wired into cli (env-driven; original embeds
+  at build time), 12-target cross matrix + signing shapes +
+  Homebrew/AUR/WinGet/Docker renders + install progress bar
+  done (original has no scoop channel). Remaining: true
+  cross-compilation (per-triple OCaml toolchains unverified),
+  real signing/notarization credentials, publishing to the
   original npm/opencode.ai update channels; install download
-  still needs OPENCODE_RELEASE_BASE_URL + latest.txt, no progress
-  bar.
+  still needs OPENCODE_RELEASE_BASE_URL + latest.txt.
