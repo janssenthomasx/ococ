@@ -2987,6 +2987,85 @@ let gated_tools_of ctx =
    Git reference exists. Failures log, never block the turn. *)
 let reference_services : (context * Reference.service) list ref = ref []
 
+(* reference.updated publish (reference.ts notify -> bus.publish
+   Reference.Event.Updated {}): the service is created lazily per
+   context, possibly before serve mounts its SSE producer, so
+   publish goes through this hook; serve_with_events installs it
+   and every later change reaches event.subscribe subscribers.
+   Without a producer (run/TUI local) there is no bus to publish
+   on, matching the original's per-location bus. *)
+let reference_publish_hook : (unit -> unit) option ref = ref None
+
+let reference_registrations : (context * (unit -> unit)) list ref = ref []
+
+(* (Re)register the config references transform for [ctx]:
+   config reload unregisters the previous transform and registers
+   the reloaded entries, so a references edit replays through
+   State.changes and publishes reference.updated like the
+   original config plugin re-registration. *)
+let register_reference_config ctx service =
+  (match
+     List.find_map
+       (fun (cached, unregister) ->
+         if cached == ctx then Some unregister else None)
+       !reference_registrations
+   with
+  | Some unregister -> unregister ()
+  | None -> ());
+  let paths = Global_paths.current () in
+  let directory = Sys.getcwd () in
+  let infos =
+    Server_seed.references ~directory ~home:paths.home
+      ~repos:paths.repos ctx.config_entries
+  in
+  let unregister =
+    Reference.transform_scoped service (fun editor ->
+      List.iter
+        (fun item ->
+          let name =
+            Option.bind (Json.find "name" item) Json.as_string
+          in
+          let source = Json.find "source" item in
+          let field key =
+            Option.bind source (fun source ->
+                Option.bind (Json.find key source) Json.as_string)
+          in
+          let description = field "description" in
+          let hidden =
+            match
+              Option.bind source (fun source ->
+                  Json.find "hidden" source)
+            with
+            | Some (Json.Bool flag) -> Some flag
+            | _ -> None
+          in
+          match (name, field "type") with
+          | Some name, Some "local" -> (
+              match field "path" with
+              | Some path ->
+                  editor.Reference.add name
+                    (Reference.Local { path; description; hidden })
+              | None -> ())
+          | Some name, Some "git" -> (
+              match field "repository" with
+              | Some repository ->
+                  editor.Reference.add name
+                    (Reference.Git
+                       {
+                         repository;
+                         branch = field "branch";
+                         description;
+                         hidden;
+                       })
+              | None -> ())
+          | _ -> ())
+        infos)
+  in
+  reference_registrations :=
+    (ctx, unregister)
+    :: List.filter (fun (cached, _) -> cached != ctx)
+         !reference_registrations
+
 let reference_service_of ctx =
   match
     List.find_map
@@ -3017,9 +3096,9 @@ let reference_service_of ctx =
                with
                | Ok _ -> ()
                | Error error ->
-                   Printf.eprintf
-                     "opencode: failed to materialize reference: %s\n%!"
-                     (Repository_cache.error_message error))
+                   Logging.warn
+                     ("failed to materialize reference: "
+                     ^ Repository_cache.error_message error))
              ())
       in
       let schedule delay_ms callback =
@@ -3034,55 +3113,14 @@ let reference_service_of ctx =
       in
       let service =
         Reference.make_service ~repos:paths.repos ~ensure
-          ~publish:(fun () -> ()) ~schedule
+          ~publish:(fun () ->
+            match !reference_publish_hook with
+            | Some publish -> publish ()
+            | None -> ())
+          ~schedule
       in
       reference_services := (ctx, service) :: !reference_services;
-      let directory = Sys.getcwd () in
-      let infos =
-        Server_seed.references ~directory ~home:paths.home
-          ~repos:paths.repos ctx.config_entries
-      in
-      Reference.transform service (fun editor ->
-          List.iter
-            (fun item ->
-              let name =
-                Option.bind (Json.find "name" item) Json.as_string
-              in
-              let source = Json.find "source" item in
-              let field key =
-                Option.bind source (fun source ->
-                    Option.bind (Json.find key source) Json.as_string)
-              in
-              let description = field "description" in
-              let hidden =
-                match
-                  Option.bind source (fun source ->
-                      Json.find "hidden" source)
-                with
-                | Some (Json.Bool flag) -> Some flag
-                | _ -> None
-              in
-              match (name, field "type") with
-              | Some name, Some "local" -> (
-                  match field "path" with
-                  | Some path ->
-                      editor.Reference.add name
-                        (Reference.Local { path; description; hidden })
-                  | None -> ())
-              | Some name, Some "git" -> (
-                  match field "repository" with
-                  | Some repository ->
-                      editor.Reference.add name
-                        (Reference.Git
-                           {
-                             repository;
-                             branch = field "branch";
-                             description;
-                             hidden;
-                           })
-                  | None -> ())
-              | _ -> ())
-            infos);
+      register_reference_config ctx service;
       service
 
 let system_parts_for ctx agent =
@@ -11765,6 +11803,14 @@ let reload_config_now ctx ~paths ~directory =
                     ctx.config;
                 Config_wire.reload ctx.config_wire
                   loaded.Config_load.entries;
+                (match
+                   List.find_map
+                     (fun (cached, service) ->
+                       if cached == ctx then Some service else None)
+                     !reference_services
+                 with
+                | Some service -> register_reference_config ctx service
+                | None -> ());
                 (match !goal_event_producer with
                  | Some producer ->
                      Server_events.publish producer
@@ -11861,6 +11907,11 @@ let serve_with_events paths options server_ctx =
           in
           goal_event_producer := Some producer;
           serve_event_producer := Some producer;
+          reference_publish_hook :=
+            Some
+              (fun () ->
+                Server_events.publish producer
+                  ~type_:Reference.updated_event ~data:(Json.Object []));
           let last_check = ref (Unix.gettimeofday ()) in
           let replaced = ref false in
           let should_stop () =

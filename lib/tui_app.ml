@@ -332,18 +332,24 @@ let console_lines : string list ref = ref []
 let toggle_console () = console_open := not !console_open
 let console_is_open () = !console_open
 
+let console_mutex = Mutex.create ()
+
 let console_log line =
+  Mutex.lock console_mutex;
   let lines = !console_lines @ [ line ] in
   let excess = List.length lines - 200 in
   console_lines :=
-    if excess <= 0 then lines
+    (if excess <= 0 then lines
     else
       let rec drop n = function
         | [] -> []
         | _ :: rest when n > 0 -> drop (n - 1) rest
         | kept -> kept
       in
-      drop excess lines
+      drop excess lines);
+  Mutex.unlock console_mutex
+
+let console_captured () = !console_lines
 let debug_fps_is_enabled () = !debug_fps_enabled
 let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
 

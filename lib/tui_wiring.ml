@@ -1338,6 +1338,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     lines ()
   end
   else begin
+    (* renderer.console capture: seed the overlay with lines
+       logged before mount, then feed live log entries into it
+       instead of stderr (which would corrupt the frame) *)
+    List.iter Tui_app.console_log (Logging.recent ());
+    Logging.set_sink (Some Tui_app.console_log);
     let term = ref (Tui_notty.create_term ()) in
     let width, height = Notty_unix.Term.size !term in
     let state =
@@ -1768,6 +1773,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     let cleanup () =
       if not !cleaned then begin
         cleaned := true;
+        Logging.set_sink None;
         Form_present.presenter := None;
         Tui_notty.release_input_reader !reader;
         Pty.shutdown pty_registry;
