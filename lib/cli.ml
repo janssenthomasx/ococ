@@ -15108,8 +15108,10 @@ let tui_plugin_registrations :
     (string, Tui_feature.tui_plugin_registration) Hashtbl.t =
   Hashtbl.create 16
 
-(* External JS TUI plugins run in a bun/node host subprocess
-   (Tui_plugin_js): activate loads + setup, deactivate cleanup. *)
+(* External TUI plugins are OCaml executables speaking NDJSON
+   (Tui_plugin_js): activate loads + setup, deactivate cleanup.
+   JS/TS TUI entries fail load with a migration error recorded
+   in tui_plugin_failed; Bun/Node is never spawned. *)
 let tui_plugin_hosts : (string, Tui_plugin_js.loaded) Hashtbl.t =
   Hashtbl.create 16
 

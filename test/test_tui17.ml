@@ -1,5 +1,5 @@
-(* Batch24 tui17: slot-tree resolver policy + JSX layout/style
-   extraction, plugin dialog prompt/select/show + search/actions,
+(* Batch24 tui17: slot-tree resolver policy, OCaml plugin slot
+   texts, plugin dialog prompt/select/show + search/actions,
    keymap bind layer mode/priority/enabled/target/bindings,
    diff-base debounce/loading/error, terminal palette OSC. *)
 
@@ -19,7 +19,28 @@ let write_file path text =
 
 let claim placement path text = { Tui_slot.placement; path; text }
 
-let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "ocaml" (* OCaml TUI plugins only; no JS host *)
+
+(* Compile an OCaml TUI plugin fixture (NDJSON protocol, see
+   docs/PLUGIN-OCAML.md) into [dir]/tui, as a plugin author
+   would; JS TUI plugins are no longer supported. *)
+let compile_tui_plugin dir source =
+  let rec find_repo path depth =
+    if Sys.file_exists (Filename.concat path "lib/json.ml") then path
+    else if depth = 0 then failwith "repo root not found"
+    else find_repo (Filename.dirname path) (depth - 1)
+  in
+  let repo = find_repo (Sys.getcwd ()) 6 in
+  let oc = open_out (Filename.concat dir "fixture.ml") in
+  output_string oc source;
+  close_out oc;
+  let command =
+    Printf.sprintf
+      "cp %s %s && cd %s && ocamlopt -thread -o tui unix.cmxa threads.cmxa json.ml fixture.ml"
+      (Filename.quote (Filename.concat repo "lib/json.ml"))
+      (Filename.quote dir) (Filename.quote dir)
+  in
+  if Sys.command command <> 0 then failwith "compile tui plugin fixture"
 let () =
   (* --- slot resolver (plugin/structure.ts) --- *)
   let paths =
@@ -183,71 +204,277 @@ let () =
     = Some "Could not load branches. Reopen the picker to try again.");
   assert dialog.empty_error;
 
-  (* --- plugin host: JSX layout/style, dialog, layer --- *)
+  (* --- OCaml plugin: slot texts, dialog, layer --- *)
   let plugin_dir = Filename.temp_file "tui17-plugin" "" in
   Sys.remove plugin_dir;
   Unix.mkdir plugin_dir 0o755;
-  write_file
-    (Filename.concat plugin_dir "index.mjs")
-    {|export default {
-  id: "test.tui17",
-  setup(context) {
-    context.ui.dialog.set({ size: "large", centered: true });
-    context.ui.dialog.show(() => ({ type: "box", props: { children: [
-      { type: "text", props: { children: "setup dialog" } },
-    ] } }));
-    context.ui.slot({ append: "sidebar.content", render: () => ({
-      type: "box",
-      props: { flexDirection: "row", gap: 2, paddingLeft: 1, children: [
-        { type: "text", props: { fg: "#ff0000", bold: true, children: "RED" } },
-        { type: "box", props: { children: [
-          { type: "text", props: { children: "one" } },
-          { type: "text", props: { fg: "blue", children: "two" } },
-        ] } },
-      ] },
-    }) });
-    context.ui.slot({ append: "sidebar.footer", render: () => "bare" });
-    context.keymap.layer(() => ({
-      mode: "modal",
-      priority: 5,
-      bindings: ["session.list"],
-      commands: [
-        { bind: "ctrl+shift+k", title: "Inline", run: () => context.ui.toast.show({ message: "inline" }) },
-        { id: "test.off", bind: "ctrl+shift+o", enabled: false, run: () => {} },
-        { id: "test.nobind", bind: false, palette: true, title: "NoBind", run: () => {} },
-      ],
-    }));
-    context.keymap.layer(() => ({
-      mode: "custom-mode",
-      commands: [{ id: "test.custom", bind: "ctrl+shift+c", run: () => {} }],
-    }));
-    context.keymap.mode.push("custom-mode");
-    context.keymap.layer(() => ({
-      commands: [{
-        id: "test.pick",
-        title: "Pick",
-        run: async () => {
-          const pick = await context.ui.dialog.select({
-            title: "Pick one",
-            placeholder: "Filter things",
-            current: "two",
-            options: [
-              { title: "One", value: "one", category: "A", footer: "f1" },
-              { title: "Two", value: "two", category: "A", description: "second" },
-              { title: "Three", value: "three", disabled: true },
-            ],
-            search: (query, options) => options.filter((o) => o.title.toLowerCase().includes(query)),
-            actions: [
-              { bind: "ctrl+f", title: "favorite", onTrigger: (value) => context.ui.toast.show({ message: "fav=" + value }) },
-              { bind: "ctrl+n", title: "new", selection: "none", onTrigger: () => context.ui.toast.show({ message: "new" }) },
-            ],
-          });
-          context.ui.toast.show({ message: "pick=" + pick });
-        },
-      }],
-    }));
-  },
-};
+  compile_tui_plugin plugin_dir {|
+let emit json =
+  print_string (Json.to_string json ^ "\n");
+  flush stdout
+
+let field name = function
+  | Json.Object fields -> List.assoc_opt name fields
+  | _ -> None
+
+let str_field name json =
+  match field name json with Some (Json.String s) -> s | _ -> ""
+
+let read_json () =
+  match Json.parse (input_line stdin) with
+  | Ok json -> json
+  | Error _ -> Json.Null
+
+let toast message = Json.Object [ ("message", Json.String message) ]
+
+let command fields = Json.Object fields
+
+let () =
+  if Sys.getenv_opt "TUI17_BAD" = Some "1" then begin
+    emit
+      (Json.Object
+         [
+           ("type", Json.String "error");
+           ( "message",
+             Json.String "Slot claim requires exactly one placement key" );
+         ]);
+    exit 1
+  end;
+  emit
+    (Json.Object
+       [
+         ("type", Json.String "dialog_set");
+         ("size", Json.String "large");
+         ("centered", Json.Bool true);
+       ]);
+  emit
+    (Json.Object
+       [
+         ("type", Json.String "dialog");
+         ("seq", Json.Number "1");
+         ("kind", Json.String "show");
+         ("title", Json.String "");
+         ("message", Json.String "setup dialog");
+       ]);
+  emit
+    (Json.Object
+       [
+         ("type", Json.String "ready");
+         ("id", Json.String "test.tui17");
+         ( "commands",
+           Json.Array
+             [
+               command
+                 [
+                   ("key", Json.String "Inline");
+                   ("id", Json.Null);
+                   ("title", Json.String "Inline");
+                   ("bind", Json.String "ctrl+shift+k");
+                   ("mode", Json.String "modal");
+                   ("priority", Json.Number "5");
+                   ("layerEnabled", Json.Bool true);
+                 ];
+               command
+                 [
+                   ("key", Json.String "test.off");
+                   ("id", Json.String "test.off");
+                   ("bind", Json.String "ctrl+shift+o");
+                   ("enabled", Json.Bool false);
+                   ("mode", Json.String "modal");
+                   ("priority", Json.Number "5");
+                 ];
+               command
+                 [
+                   ("key", Json.String "test.nobind");
+                   ("id", Json.String "test.nobind");
+                   ("bindDisabled", Json.Bool true);
+                   ("palette", Json.Bool true);
+                   ("title", Json.String "NoBind");
+                   ("mode", Json.String "modal");
+                   ("priority", Json.Number "5");
+                 ];
+               command
+                 [
+                   ("key", Json.String "test.custom");
+                   ("id", Json.String "test.custom");
+                   ("bind", Json.String "ctrl+shift+c");
+                   ("mode", Json.String "custom-mode");
+                 ];
+               command
+                 [
+                   ("key", Json.String "test.pick");
+                   ("id", Json.String "test.pick");
+                   ("title", Json.String "Pick");
+                 ];
+             ] );
+         ( "bindings",
+           Json.Array
+             [
+               Json.Object
+                 [
+                   ("id", Json.String "session.list");
+                   ("mode", Json.String "modal");
+                   ("priority", Json.Number "5");
+                   ("enabled", Json.Bool true);
+                   ("targetActive", Json.Bool true);
+                 ];
+             ] );
+         ("modes", Json.Array [ Json.String "custom-mode" ]);
+         ("toasts", Json.Array []);
+         ( "slots",
+           Json.Array
+             [
+               Json.String "append:sidebar.content";
+               Json.String "append:sidebar.footer";
+             ] );
+         ( "slotTexts",
+           Json.Array
+             [
+               Json.Object
+                 [
+                   ("placement", Json.String "append");
+                   ("path", Json.String "sidebar.content");
+                   ( "text",
+                     Json.String
+                       " \027[38;2;255;0;0;1mRED\027[0m  one\n     \027[34mtwo\027[0m" );
+                 ];
+             ] );
+         ("pages", Json.Array []);
+       ]);
+  let values = [| "one"; "two"; "three" |] in
+  let titles = [ "One"; "Two" ] in
+  let rec loop () =
+    let msg = read_json () in
+    match str_field "type" msg with
+    | "dispatch" ->
+        emit
+          (Json.Object
+             [
+               ("type", Json.String "dialog");
+               ("seq", Json.Number "2");
+               ("kind", Json.String "select");
+               ("title", Json.String "Pick one");
+               ("placeholder", Json.String "Filter things");
+               ("currentIndex", Json.Number "1");
+               ("hasSearch", Json.Bool true);
+               ( "options",
+                 Json.Array
+                   [
+                     Json.Object
+                       [
+                         ("title", Json.String "One");
+                         ("category", Json.String "A");
+                         ("footer", Json.String "f1");
+                       ];
+                     Json.Object
+                       [
+                         ("title", Json.String "Two");
+                         ("category", Json.String "A");
+                         ("description", Json.String "second");
+                       ];
+                     Json.Object
+                       [
+                         ("title", Json.String "Three");
+                         ("disabled", Json.Bool true);
+                       ];
+                   ] );
+               ( "actions",
+                 Json.Array
+                   [
+                     Json.Object
+                       [
+                         ("bind", Json.String "ctrl+f");
+                         ("title", Json.String "favorite");
+                         ("selection", Json.String "required");
+                       ];
+                     Json.Object
+                       [
+                         ("bind", Json.String "ctrl+n");
+                         ("title", Json.String "new");
+                         ("selection", Json.String "none");
+                       ];
+                   ] );
+             ]);
+        let toasts = ref [] in
+        let rec await () =
+          let reply = read_json () in
+          match str_field "type" reply with
+          | "dialog_search" ->
+              let query =
+                String.lowercase_ascii (str_field "query" reply)
+              in
+              let contains haystack =
+                let h = String.length haystack
+                and n = String.length query in
+                let rec go i =
+                  i + n <= h
+                  && (String.sub haystack i n = query || go (i + 1))
+                in
+                n = 0 || go 0
+              in
+              let indices =
+                List.filter_map
+                  (fun (index, title) ->
+                    if contains (String.lowercase_ascii title) then
+                      Some (Json.Number (string_of_int index))
+                    else None)
+                  (List.mapi (fun index title -> (index, title)) titles)
+              in
+              emit
+                (Json.Object
+                   [
+                     ("type", Json.String "dialog_search_result");
+                     ("seq", Json.Number "2");
+                     ("indices", Json.Array indices);
+                   ]);
+              await ()
+          | "dialog_action" ->
+              let index =
+                match field "index" reply with
+                | Some (Json.Number n) -> int_of_string n
+                | _ -> -1
+              in
+              let selected =
+                match field "selected" reply with
+                | Some (Json.Number n) -> int_of_string n
+                | _ -> -1
+              in
+              if index = 0 && selected >= 0 then
+                toasts := toast ("fav=" ^ values.(selected)) :: !toasts
+              else if index = 1 then toasts := toast "new" :: !toasts;
+              emit
+                (Json.Object
+                   [
+                     ("type", Json.String "dialog_action_result");
+                     ("error", Json.Null);
+                   ]);
+              await ()
+          | "dialog_result" ->
+              let pick =
+                match field "value" reply with
+                | Some (Json.Number n) -> values.(int_of_string n)
+                | _ -> "undefined"
+              in
+              emit
+                (Json.Object
+                   [
+                     ("type", Json.String "result");
+                     ( "toasts",
+                       Json.Array
+                         (List.rev (toast ("pick=" ^ pick) :: !toasts)) );
+                     ("slotTexts", Json.Array []);
+                   ])
+          | _ -> await ()
+        in
+        await ();
+        loop ()
+    | "cleanup" ->
+        emit
+          (Json.Object
+             [ ("type", Json.String "cleaned"); ("toasts", Json.Array []) ])
+    | _ -> loop ()
+  in
+  loop ()
 |};
   (match Tui_plugin_js.load plugin_dir with
    | Error message -> failwith ("plugin load: " ^ message)
@@ -260,7 +487,8 @@ let () =
        assert (contains (Option.value pending.message ~default:"") "setup dialog");
        Tui_plugin_js.answer_pending_dialog loaded seq Json.Null;
        assert (loaded.pending_dialogs = []);
-       (* JSX row layout + style, bare text crash suppressed *)
+       (* pre-rendered slot text with ANSI style; a slot with
+          no text emits no slotTexts entry *)
        let slot_text =
          List.find_map
            (fun (placement, path, text) ->
@@ -323,18 +551,28 @@ let () =
                 (fun (t : Tui_plugin_js.toast) -> t.message = "fav=two")
                 toasts));
        Tui_plugin_js.deactivate loaded);
-  (* invalid slot claim + invalid layer command throw in setup *)
+  (* a JS TUI entry fails with the migration error, never a
+     silent skip or a Bun/Node spawn *)
   let bad_dir = Filename.temp_file "tui17-bad" "" in
   Sys.remove bad_dir;
   Unix.mkdir bad_dir 0o755;
   write_file
     (Filename.concat bad_dir "index.mjs")
-    {|export default { id: "bad", setup(context) {
-  context.ui.slot({ append: "app", prepend: "app", render: () => null });
-} };
-|};
+    "export default { id: \"bad\", setup(context) {} };\n";
   (match Tui_plugin_js.load bad_dir with
-   | Ok _ -> failwith "two placement keys should throw"
+   | Ok _ -> failwith "JS TUI plugin should not load"
+   | Error message ->
+       assert (contains message "Migrate the plugin to OCaml"));
+  (* a plugin whose setup fails reports its error line *)
+  ignore
+    (Sys.command
+       (Printf.sprintf "cp %s %s"
+          (Filename.quote (Filename.concat plugin_dir "tui"))
+          (Filename.quote (Filename.concat bad_dir "tui"))));
+  Unix.putenv "TUI17_BAD" "1";
+  (match Tui_plugin_js.load bad_dir with
+   | Ok _ -> failwith "failing setup should not load"
    | Error message ->
        assert (contains message "exactly one placement key"));
+  Unix.putenv "TUI17_BAD" "0";
   print_endline "test_tui17 ok"

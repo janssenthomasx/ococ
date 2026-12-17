@@ -1,4 +1,4 @@
-(* Batch22 tui15: shift+letter keybind matching, JS plugin dialog
+(* Batch22 tui15: shift+letter keybind matching, OCaml plugin dialog
    round-trip + slot text, diff base remote search, terminal
    palette mapping. *)
 
@@ -16,7 +16,28 @@ let write_file path text =
   output_string oc text;
   close_out oc
 
-let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "ocaml" (* OCaml TUI plugins only; no JS host *)
+
+(* Compile an OCaml TUI plugin fixture (NDJSON protocol, see
+   docs/PLUGIN-OCAML.md) into [dir]/tui, as a plugin author
+   would; JS TUI plugins are no longer supported. *)
+let compile_tui_plugin dir source =
+  let rec find_repo path depth =
+    if Sys.file_exists (Filename.concat path "lib/json.ml") then path
+    else if depth = 0 then failwith "repo root not found"
+    else find_repo (Filename.dirname path) (depth - 1)
+  in
+  let repo = find_repo (Sys.getcwd ()) 6 in
+  let oc = open_out (Filename.concat dir "fixture.ml") in
+  output_string oc source;
+  close_out oc;
+  let command =
+    Printf.sprintf
+      "cp %s %s && cd %s && ocamlopt -thread -o tui unix.cmxa threads.cmxa json.ml fixture.ml"
+      (Filename.quote (Filename.concat repo "lib/json.ml"))
+      (Filename.quote dir) (Filename.quote dir)
+  in
+  if Sys.command command <> 0 then failwith "compile tui plugin fixture"
 let () =
   (* --- shift+letter: plain "G" matches shift+g (diff.last),
      "?" matches ?, shift+? and shift+/ (diff.help) --- *)
@@ -106,34 +127,134 @@ let () =
   let limited = Tui_data.diff_branches_search dir ~search:"feature" ~limit:1 in
   assert (List.length limited = 1);
 
-  (* --- JS plugin dialog round-trip + slot text --- *)
+  (* --- OCaml plugin dialog round-trip + slot text --- *)
   let plugin_dir = Filename.temp_file "tui15-plugin" "" in
   Sys.remove plugin_dir;
   Unix.mkdir plugin_dir 0o755;
-  write_file
-    (Filename.concat plugin_dir "index.mjs")
-    {|export default {
-  id: "test.dialog",
-  setup(context) {
-    context.ui.slot({ append: "sidebar.content", render: () => ({ type: "text", props: { children: "slot hello" } }) });
-    context.keymap.layer(() => ({
-      commands: [{
-        id: "test.ask",
-        title: "Ask",
-        slash: { name: "ask" },
-        run: async () => {
-          const ok = await context.ui.dialog.confirm({ title: "Sure?", message: "really" });
-          const name = await context.ui.dialog.prompt({ title: "Name", value: "bob" });
-          const pick = await context.ui.dialog.select({
-            title: "Pick",
-            options: [{ title: "One", value: "one" }, { title: "Two", value: "two" }],
-          });
-          context.ui.toast.show({ message: `ok=${ok} name=${name} pick=${pick}` });
-        },
-      }],
-    }));
-  },
-};
+  compile_tui_plugin plugin_dir {|
+let emit json =
+  print_string (Json.to_string json ^ "\n");
+  flush stdout
+
+let field name = function
+  | Json.Object fields -> List.assoc_opt name fields
+  | _ -> None
+
+let str_field name json =
+  match field name json with Some (Json.String s) -> s | _ -> ""
+
+let read_json () =
+  match Json.parse (input_line stdin) with
+  | Ok json -> json
+  | Error _ -> Json.Null
+
+let toast message = Json.Object [ ("message", Json.String message) ]
+
+let dialog seq kind fields =
+  emit
+    (Json.Object
+       ([
+          ("type", Json.String "dialog");
+          ("seq", Json.Number (string_of_int seq));
+          ("kind", Json.String kind);
+        ]
+       @ fields));
+  match field "value" (read_json ()) with
+  | Some value -> value
+  | None -> Json.Null
+
+let () =
+  emit
+    (Json.Object
+       [
+         ("type", Json.String "ready");
+         ("id", Json.String "test.dialog");
+         ( "commands",
+           Json.Array
+             [
+               Json.Object
+                 [
+                   ("key", Json.String "test.ask");
+                   ("id", Json.String "test.ask");
+                   ("title", Json.String "Ask");
+                   ("slash", Json.String "ask");
+                 ];
+             ] );
+         ("bindings", Json.Array []);
+         ("modes", Json.Array []);
+         ("toasts", Json.Array []);
+         ("slots", Json.Array [ Json.String "append:sidebar.content" ]);
+         ( "slotTexts",
+           Json.Array
+             [
+               Json.Object
+                 [
+                   ("placement", Json.String "append");
+                   ("path", Json.String "sidebar.content");
+                   ("text", Json.String "slot hello");
+                 ];
+             ] );
+         ("pages", Json.Array []);
+       ]);
+  let rec loop () =
+    let msg = read_json () in
+    match str_field "type" msg with
+    | "dispatch" ->
+        let ok =
+          dialog 1 "confirm"
+            [
+              ("title", Json.String "Sure?");
+              ("message", Json.String "really");
+            ]
+        in
+        let name =
+          dialog 2 "prompt"
+            [ ("title", Json.String "Name"); ("value", Json.String "bob") ]
+        in
+        let pick =
+          dialog 3 "select"
+            [
+              ("title", Json.String "Pick");
+              ( "options",
+                Json.Array
+                  [
+                    Json.Object [ ("title", Json.String "One") ];
+                    Json.Object [ ("title", Json.String "Two") ];
+                  ] );
+            ]
+        in
+        let ok_text =
+          match ok with Json.Bool b -> string_of_bool b | _ -> "undefined"
+        in
+        let name_text =
+          match name with Json.String s -> s | _ -> "undefined"
+        in
+        let pick_text =
+          match pick with
+          | Json.Number n -> [| "one"; "two" |].(int_of_string n)
+          | _ -> "undefined"
+        in
+        emit
+          (Json.Object
+             [
+               ("type", Json.String "result");
+               ( "toasts",
+                 Json.Array
+                   [
+                     toast
+                       (Printf.sprintf "ok=%s name=%s pick=%s" ok_text
+                          name_text pick_text);
+                   ] );
+               ("slotTexts", Json.Array []);
+             ]);
+        loop ()
+    | "cleanup" ->
+        emit
+          (Json.Object
+             [ ("type", Json.String "cleaned"); ("toasts", Json.Array []) ])
+    | _ -> loop ()
+  in
+  loop ()
 |};
   (match Tui_plugin_js.load plugin_dir with
    | Error message -> failwith ("plugin load: " ^ message)

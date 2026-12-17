@@ -2,8 +2,8 @@
    - prompt.footer.status/file inline slots share the footer row
      and must survive truncation (they were appended past the
      full-width footer line and truncated away).
-   - TUI plugin host line reads are deadline-bounded, so a hung
-     host cannot block load/request forever (test_tui18 hang). *)
+   - TUI plugin line reads are deadline-bounded, so a hung
+     plugin cannot block load/request forever (test_tui18 hang). *)
 
 open Ocaml_opencode_lib
 

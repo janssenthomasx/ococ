@@ -1,15 +1,16 @@
-(* JS TUI plugin host (packages/plugin/src/tui/{plugin,context}.ts,
-   packages/tui/src/plugin/context.tsx): external TUI plugins are
-   real JS modules whose default export is {id, setup(context)}.
-   The original runs them in-process on Bun/Solid; this build runs
-   each in a system bun/node host subprocess (never bundled) and
-   captures the non-JSX registrations over JSON lines: keymap
-   layer commands (palette/slash/bind), toast/dialog requests,
-   slot claims, router pages, markdown renderers, storage.
-   JSX slot render output cannot cross the process boundary; the
-   claim placement is recorded and the render function stays in
-   the host. Command dispatch and cleanup round-trip to the host,
-   so setup/run/cleanup side effects are real. *)
+(* OCaml TUI plugins (packages/plugin/src/tui/{plugin,context}.ts,
+   packages/tui/src/plugin/context.tsx semantics): an external TUI
+   plugin is a compiled OCaml executable (the [tui] entry in the
+   plugin directory; see docs/PLUGIN-OCAML.md) speaking NDJSON on
+   stdin/stdout. It emits a ready line carrying its registrations
+   (keymap layer commands palette/slash/bind, bindings, modes,
+   toasts, slot claims with pre-rendered slot texts, router
+   pages), then answers dispatch/slot_render/cleanup lines;
+   toast/dialog/panel requests round-trip over the same pipe, so
+   setup/run/cleanup side effects are real. There is no JS host:
+   JS/TS TUI entries fail with an explicit migration error and
+   Bun/Node is never spawned. (Module name kept from the legacy
+   JS host this protocol replaced.) *)
 
 type command = {
   key : string;
@@ -47,7 +48,7 @@ type layer_binding = {
 
 type toast = { title : string option; message : string; variant : string option }
 
-(* ui.dialog request from the host: confirm/prompt/select/alert
+(* ui.dialog request from the plugin: confirm/prompt/select/alert
    block the plugin until the TUI answers (dialog_result). *)
 type dialog_option = {
   option_title : string;
@@ -78,7 +79,7 @@ type dialog_request = {
   actions : dialog_action list;
   size : string; (* dialog.set size, medium default *)
   centered : bool;
-  (* DialogSelectOptions.search round-trip to the host; None
+  (* DialogSelectOptions.search round-trip to the plugin; None
      keeps the built-in fuzzy filter *)
   mutable search_fn : (string -> int list option) option;
   (* DialogSelectAction onTrigger round-trip: action index,
@@ -137,519 +138,6 @@ type loaded = {
   mutable alive : bool;
 }
 
-let host_script =
-  {|const entry = process.argv[2];
-const version = process.argv[3] || "2.5.1";
-const commands = new Map();
-const layerBindings = [];
-let toasts = [];
-const slots = [];
-const slotClaims = [];
-let claimsSeq = 0;
-const modeStack = [];
-let dialogSeq = 0;
-let panelState = undefined;
-const dialogPending = new Map();
-const dialogOpts = new Map();
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
-const dialogRequest = (kind, opts) => new Promise((resolve) => {
-  const seq = ++dialogSeq;
-  dialogPending.set(seq, resolve);
-  dialogOpts.set(seq, { kind, opts });
-  send({
-    type: "dialog", seq, kind,
-    title: opts?.title ?? "",
-    message: opts?.message ?? null,
-    description: opts?.description ?? null,
-    placeholder: opts?.placeholder ?? null,
-    value: opts?.value ?? null,
-    confirmLabel: opts?.label?.confirm ?? null,
-    cancelLabel: opts?.label?.cancel ?? null,
-    currentIndex: (() => {
-      if (kind !== "select" || opts?.current === undefined) return null;
-      const index = (opts?.options || []).findIndex((o) => JSON.stringify(o.value) === JSON.stringify(opts.current));
-      return index >= 0 ? index : null;
-    })(),
-    hasSearch: kind === "select" && typeof opts?.search === "function",
-    actions: (opts?.actions || []).map((a) => ({
-      bind: a.bind ?? null,
-      title: String(a.title ?? ""),
-      side: a.side ?? null,
-      selection: a.selection ?? "required",
-    })),
-    options: (opts?.options || []).map((o) => ({
-      title: String(o.title ?? o.value ?? ""),
-      description: o.description ?? null,
-      footer: typeof o.footer === "string" ? o.footer : null,
-      category: o.category ?? null,
-      disabled: o.disabled === true,
-    })),
-  });
-});
-// JSX layout/style extraction (plugin/render.tsx + opentui box/text
-// semantics approximated as styled text lines): flexDirection row
-// joins child blocks side by side with gap, column stacks them,
-// padding/margin/width/height/justifyContent/alignItems apply,
-// fg/bg/bold/italic/underline/dim/strikethrough/inverse and the
-// TextAttributes bitmask become ANSI SGR.
-const ANSI_COLORS = { black: 0, red: 1, green: 2, yellow: 3, blue: 4, magenta: 5, cyan: 6, white: 7, gray: 8, grey: 8, brightblack: 8, brightred: 9, brightgreen: 10, brightyellow: 11, brightblue: 12, brightmagenta: 13, brightcyan: 14, brightwhite: 15 };
-const colorCode = (value, bg) => {
-  if (value == null) return null;
-  if (typeof value === "object") {
-    if (typeof value.toInts === "function") { const [r, g, b] = value.toInts().map((v) => Math.max(0, Math.min(255, Math.round(v)))); return `${bg ? 48 : 38};2;${r};${g};${b}`; }
-    if (Number.isFinite(value.r) && Number.isFinite(value.g) && Number.isFinite(value.b)) {
-      const scale = value.r <= 1 && value.g <= 1 && value.b <= 1 ? 255 : 1;
-      const ch = (v) => Math.max(0, Math.min(255, Math.round(v * scale)));
-      return `${bg ? 48 : 38};2;${ch(value.r)};${ch(value.g)};${ch(value.b)}`;
-    }
-    if (typeof value.hex === "string") value = value.hex;
-    else return null;
-  }
-  if (typeof value !== "string") return null;
-  const text = value.trim().toLowerCase();
-  const hex = text.match(/^#([0-9a-f]{6}|[0-9a-f]{3})$/);
-  if (hex) {
-    let h = hex[1];
-    if (h.length === 3) h = h.split("").map((c) => c + c).join("");
-    return `${bg ? 48 : 38};2;${parseInt(h.slice(0, 2), 16)};${parseInt(h.slice(2, 4), 16)};${parseInt(h.slice(4, 6), 16)}`;
-  }
-  const rgb = text.match(/^rgba?\((\d+)[, ]+(\d+)[, ]+(\d+)/);
-  if (rgb) { const ch = (v) => Math.max(0, Math.min(255, parseInt(v, 10))); return `${bg ? 48 : 38};2;${ch(rgb[1])};${ch(rgb[2])};${ch(rgb[3])}`; }
-  const ansi = ANSI_COLORS[text.replace(/[\s_-]/g, "")];
-  if (ansi !== undefined) return ansi < 8 ? String((bg ? 40 : 30) + ansi) : String((bg ? 100 : 90) + ansi - 8);
-  return null;
-};
-const styleCodes = (props) => {
-  const style = (props && typeof props.style === "object" && props.style) || {};
-  const get = (name) => props?.[name] ?? style[name];
-  const codes = [];
-  const fg = colorCode(get("fg") ?? get("color") ?? get("foregroundColor"), false);
-  const bg = colorCode(get("bg") ?? get("backgroundColor") ?? get("background"), true);
-  if (fg) codes.push(fg);
-  if (bg) codes.push(bg);
-  const attrs = get("attributes");
-  if (get("bold") || (attrs & 1)) codes.push("1");
-  if (get("dim") || (attrs & 2)) codes.push("2");
-  if (get("italic") || (attrs & 4)) codes.push("3");
-  if (get("underline") || (attrs & 8)) codes.push("4");
-  if (get("blink") || (attrs & 16)) codes.push("5");
-  if (get("inverse") || get("reverse") || (attrs & 32)) codes.push("7");
-  if (get("strikethrough") || (attrs & 128)) codes.push("9");
-  return codes;
-};
-const applyStyle = (text, codes) => (codes.length && text ? `\x1b[${codes.join(";")}m${text}\x1b[0m` : text);
-const visibleWidth = (text) => [...String(text).replace(/\x1b\[[0-9;]*m/g, "")].reduce((sum, ch) => sum + (ch.codePointAt(0) >= 0x1100 ? 2 : 1), 0);
-const padVisible = (text, width) => text + " ".repeat(Math.max(0, width - visibleWidth(text)));
-const num = (value) => (Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0);
-const layout = (node, depth = 0) => {
-  if (node == null || node === false || node === true || depth > 16) return [];
-  if (typeof node === "string" || typeof node === "number") return String(node).split("\n");
-  if (Array.isArray(node)) return node.flatMap((child) => layout(child, depth + 1));
-  if (typeof node === "function") { try { return layout(node(), depth + 1); } catch { return []; } }
-  if (typeof node !== "object") return [];
-  const props = node.props || node;
-  const type = String(node.type ?? node.tagName ?? node.tag ?? "");
-  // Solid control flow approximated by re-evaluating getters on
-  // every render pass (the host re-renders slots on input change
-  // and on the wiring tick, so signal reads stay current).
-  const evalProp = (v) => (typeof v === "function" ? v() : v);
-  if (type === "Show" || props.when !== undefined && (type === "" || type === "Show")) {
-    const when = evalProp(props.when);
-    if (!when) return layout(evalProp(props.fallback), depth + 1);
-    const kids0 = props.children;
-    return layout(typeof kids0 === "function" ? kids0(() => when) : kids0, depth + 1);
-  }
-  if (type === "For" || props.each !== undefined && (type === "" || type === "For")) {
-    const each = evalProp(props.each) || [];
-    const kids0 = props.children;
-    if (!each.length) return layout(evalProp(props.fallback), depth + 1);
-    return each.flatMap((item, i) => layout(typeof kids0 === "function" ? kids0(item, () => i) : kids0, depth + 1));
-  }
-  if (type === "Switch") {
-    const kids0 = Array.isArray(props.children) ? props.children : [props.children];
-    for (const child of kids0) {
-      const cp = child?.props || child || {};
-      if (evalProp(cp.when)) return layout(cp.children, depth + 1);
-    }
-    return layout(evalProp(props.fallback), depth + 1);
-  }
-  if (type === "Match") return evalProp(props.when) ? layout(props.children, depth + 1) : [];
-  if (typeof node.textContent === "string" && node.textContent && props === node && !node.children) return node.textContent.split("\n");
-  const kids = props.children ?? node.children;
-  const childNodes = kids === undefined ? [] : Array.isArray(kids) ? kids : [kids];
-  const codes = styleCodes(props);
-  let lines;
-  if (type === "text" || type === "span" || (childNodes.length && childNodes.every((c) => typeof c === "string" || typeof c === "number" || (c && (c.type === "span" || c.type === "text"))))) {
-    const inline = childNodes.map((child) => {
-      if (typeof child === "string" || typeof child === "number") return applyStyle(String(child), codes);
-      return layout(child, depth + 1).join(" ");
-    }).join("");
-    lines = inline === "" && typeof props.children === "string" ? [applyStyle(props.children, codes)] : inline.split("\n");
-  } else if (props.flexDirection === "row" || props.flex_direction === "row") {
-    const blocks = childNodes.map((child) => layout(child, depth + 1)).filter((block) => block.length);
-    const gap = num(props.gap ?? props.columnGap);
-    const height = Math.max(0, ...blocks.map((block) => block.length));
-    const widths = blocks.map((block) => Math.max(0, ...block.map(visibleWidth)));
-    lines = Array.from({ length: height }, (_, row) =>
-      blocks.map((block, i) => padVisible(block[row] ?? "", widths[i])).join(" ".repeat(gap)).replace(/\s+$/, ""));
-    if (codes.length) lines = lines.map((line) => applyStyle(line, codes));
-  } else {
-    const gap = num(props.gap ?? props.rowGap);
-    lines = [];
-    childNodes.forEach((child, index) => {
-      const block = layout(child, depth + 1);
-      if (!block.length) return;
-      if (lines.length && gap) lines.push(...Array(gap).fill(""));
-      lines.push(...block);
-    });
-    if (codes.length) lines = lines.map((line) => (line ? applyStyle(line, codes) : line));
-  }
-  const width = num(props.width);
-  if (width) {
-    lines = lines.map((line) => {
-      const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
-      if (visibleWidth(line) > width) {
-        let out = "", used = 0;
-        for (const ch of plain) { const w = ch.codePointAt(0) >= 0x1100 ? 2 : 1; if (used + w > width) break; out += ch; used += w; }
-        return applyStyle(out, codes);
-      }
-      const justify = props.justifyContent;
-      if (justify === "flex-end" || justify === "end") return " ".repeat(width - visibleWidth(line)) + line;
-      if (justify === "center") return " ".repeat(Math.floor((width - visibleWidth(line)) / 2)) + line;
-      return padVisible(line, width);
-    });
-  }
-  const height = num(props.height);
-  if (height) lines = lines.slice(0, height).concat(Array(Math.max(0, height - lines.length)).fill(""));
-  const padL = num(props.paddingLeft ?? props.padding), padR = num(props.paddingRight ?? props.padding);
-  const padT = num(props.paddingTop ?? props.padding), padB = num(props.paddingBottom ?? props.padding);
-  const marL = num(props.marginLeft ?? props.margin), marT = num(props.marginTop ?? props.margin), marB = num(props.marginBottom ?? props.margin);
-  if (padL || padR || marL) lines = lines.map((line) => " ".repeat(marL + padL) + line + " ".repeat(padR));
-  if (padT || marT) lines = Array(padT + marT).fill("").concat(lines);
-  if (padB || marB) lines = lines.concat(Array(padB + marB).fill(""));
-  return lines;
-};
-let lastSlotInput = { sessionID: "", name: "", width: 80, presentation: "panel", focused: false };
-const slotTexts = (input) => {
-  if (input) lastSlotInput = { ...lastSlotInput, ...input };
-  const current = lastSlotInput;
-  return slotClaims.map((claim) => {
-  let text = "";
-  try {
-    // panel-host.tsx Slot input: name/sessionID plain, width/
-    // presentation/focused getters, focus/close/toggleFullscreen
-    // callbacks into the host TUI.
-    const rendered = claim.render({
-      name: current.name ?? "",
-      sessionID: current.sessionID ?? "",
-      get width() { return current.width ?? 80; },
-      get presentation() { return current.presentation ?? "panel"; },
-      get focused() { return current.focused === true; },
-      focus: () => send({ type: "panel_focus" }),
-      close: () => { panelState = undefined; send({ type: "panel_close" }); },
-      toggleFullscreen: () => {
-        if (panelState) panelState = { ...panelState, presentation: panelState.presentation === "fullscreen" ? "panel" : "fullscreen" };
-        send({ type: "panel_toggle", presentation: panelState?.presentation ?? "panel" });
-      },
-    });
-    if (typeof rendered === "string" || typeof rendered === "number") {
-      if (!claim.crashed) {
-        claim.crashed = true;
-        toasts.push({ variant: "error", title: "Plugin", message: `${claim.plugin || "plugin"} crashed in slot ${claim.path}: rendered bare text; wrap it in <text>` });
-      }
-    } else text = layout(rendered).join("\n").replace(/\n+$/, "");
-  } catch (e) {
-    if (!claim.crashed) {
-      claim.crashed = true;
-      toasts.push({ variant: "error", title: "Plugin", message: `${claim.plugin || "plugin"} crashed in slot ${claim.path}: ${String(e?.message || e)}` });
-    }
-  }
-  return { placement: claim.placement, path: claim.path, text: text.trim() === "" ? "" : text };
-  });
-};
-const pages = [];
-const memoryStores = new Map();
-const proxy = () => new Proxy(function () {}, {
-  get: (t, k) => {
-    if (k === Symbol.toPrimitive) return () => "";
-    if (k === "then") return undefined;
-    return proxy();
-  },
-  apply: () => Promise.resolve(undefined),
-});
-const storage = {
-  store: (key, opts) => {
-    if (!memoryStores.has(key)) memoryStores.set(key, structuredClone(opts?.initial ?? {}));
-    const value = memoryStores.get(key);
-    return [value, async (mutate) => { mutate(value); }];
-  },
-  memory: (key, opts) => {
-    if (!memoryStores.has(key)) memoryStores.set(key, structuredClone(opts?.initial ?? {}));
-    const value = memoryStores.get(key);
-    return [value, (mutate) => { mutate(value); }];
-  },
-};
-const evalEnabled = (value) => {
-  if (value === undefined) return true;
-  if (typeof value === "function") { try { return value() !== false; } catch { return false; } }
-  return value !== false;
-};
-const layerMeta = (layer) => {
-  let target = null, targetActive = true;
-  if (typeof layer.target === "function") {
-    try {
-      const node = layer.target();
-      targetActive = node != null;
-      target = node?.id ?? node?.type ?? null;
-    } catch { targetActive = false; }
-  }
-  return {
-    mode: typeof layer.mode === "string" ? layer.mode : "base",
-    priority: Number.isFinite(layer.priority) ? layer.priority : 0,
-    enabled: evalEnabled(layer.enabled),
-    target: target == null ? null : String(target),
-    targetActive,
-  };
-};
-const validateCommands = (list) => {
-  for (const cmd of list || []) {
-    if (cmd.id !== undefined) {
-      if (!cmd.id) throw new Error("Keymap command IDs cannot be empty");
-      if (typeof cmd.bind === "string" && !cmd.bind) throw new Error("Keymap command bindings cannot be empty");
-    } else {
-      if (cmd.palette) throw new Error("Palette commands require an ID");
-      if (cmd.slash) throw new Error("Slash commands require an ID");
-      if (typeof cmd.bind !== "string") throw new Error("Inline keymap commands require bind");
-      if (!cmd.bind) throw new Error("Keymap command bindings cannot be empty");
-    }
-  }
-};
-const commandList = () => [...commands.entries()].map(([key, c]) => ({
-  key,
-  id: c.id ?? null,
-  title: c.title ?? null,
-  description: c.description ?? null,
-  group: c.group ?? null,
-  slash: c.slash?.name ?? null,
-  aliases: c.slash?.aliases ?? [],
-  arguments: c.slash?.arguments === true,
-  bind: typeof c.bind === "string" ? c.bind : null,
-  bindDisabled: c.bind === false,
-  palette: c.palette === true,
-  suggested: typeof c.suggested === "function" ? !!c.suggested() : c.suggested === true,
-  enabled: evalEnabled(c.enabled),
-  mode: c.__layer.mode,
-  priority: c.__layer.priority,
-  layerEnabled: c.__layer.enabled,
-  target: c.__layer.target,
-  targetActive: c.__layer.targetActive,
-}));
-let pluginID = entry;
-const context = {
-  options: {},
-  location: undefined,
-  app: { version, channel: "latest" },
-  renderer: proxy(),
-  client: proxy(),
-  data: proxy(),
-  attention: {
-    notify: async (opts) => ({ ok: false, notification: false, sound: false, skipped: "attention_disabled" }),
-  },
-  theme: proxy(),
-  themeMode: "dark",
-  markdown: {
-    registerCodeBlockRenderer: () => () => {},
-    registerInlineMathRenderer: () => () => {},
-  },
-  keymap: {
-    layer: (factory) => {
-      const layer = factory() || {};
-      validateCommands(layer.commands);
-      const meta = layerMeta(layer);
-      for (const cmd of layer.commands || []) {
-        const key = cmd.id || cmd.slash?.name || cmd.title || cmd.bind || String(commands.size);
-        commands.set(key, { ...cmd, __layer: meta });
-      }
-      for (const id of layer.bindings || []) layerBindings.push({ id, ...meta });
-    },
-    dispatch: (id, input) => { const c = commands.get(id); if (c) return c.run?.(input); },
-    shortcuts: () => [],
-    commands: () => [...commands.values()],
-    pending: () => [],
-    active: () => [],
-    mode: {
-      current: () => modeStack[modeStack.length - 1] || "base",
-      push: (mode) => { modeStack.push(mode); return () => { const i = modeStack.lastIndexOf(mode); if (i >= 0) modeStack.splice(i, 1); }; },
-    },
-  },
-  storage,
-  ui: {
-    dialog: {
-      show: (render, onClose) => {
-        let text = "";
-        try {
-          const rendered = typeof render === "function" ? render() : render;
-          text = layout(rendered).join("\n");
-        } catch {}
-        dialogRequest("show", { title: "", message: text }).then(() => { try { onClose?.(); } catch {} });
-      },
-      set: (opts) => { send({ type: "dialog_set", size: opts?.size ?? "medium", centered: opts?.centered === true }); },
-      clear: () => { send({ type: "dialog_clear" }); },
-      alert: async (opts) => { await dialogRequest("alert", opts); },
-      confirm: async (opts) => {
-        const answer = await dialogRequest("confirm", opts);
-        return answer === null || answer === undefined ? undefined : answer === true;
-      },
-      prompt: async (opts) => {
-        const answer = await dialogRequest("prompt", opts);
-        return typeof answer === "string" ? answer : undefined;
-      },
-      select: async (opts) => {
-        const answer = await dialogRequest("select", opts);
-        if (typeof answer !== "number") return undefined;
-        return (opts?.options || [])[answer]?.value;
-      },
-    },
-    toast: { show: (opts) => toasts.push(opts) },
-    format: { path: (v) => v },
-    router: {
-      register: (page) => { pages.push(page.name); return () => {}; },
-      navigate: () => {},
-      current: () => ({ type: "home" }),
-    },
-    panel: {
-      open: (name, options) => { panelState = { name, presentation: options?.presentation ?? "panel" }; send({ type: "panel_open", name, presentation: panelState.presentation }); return true; },
-      close: () => { panelState = undefined; send({ type: "panel_close" }); },
-      current: () => panelState ? { name: panelState.name, sessionID: lastSlotInput.sessionID ?? "" } : undefined,
-    },
-    tabs: {
-      enabled: () => true,
-      list: () => [],
-      open: () => false,
-      focus: () => false,
-      move: () => false,
-      close: () => false,
-    },
-    model: {
-      current: () => undefined,
-      variant: { list: () => [], set: () => false },
-    },
-    slot: (claim) => {
-      const kinds = ["prepend", "append", "before", "after", "replace"].filter((k) => claim[k] !== undefined);
-      if (kinds.length !== 1) throw new Error("Slot claim requires exactly one placement key");
-      const kind = kinds[0];
-      const key = `slot#${claimsSeq++}`;
-      slots.push(kind + ":" + claim[kind]);
-      const record = { key, placement: kind, path: claim[kind], render: claim.render, plugin: pluginID };
-      if (typeof claim.render === "function") slotClaims.push(record);
-      let registered = true;
-      return () => {
-        if (!registered) return;
-        registered = false;
-        const i = slotClaims.indexOf(record);
-        if (i >= 0) slotClaims.splice(i, 1);
-        const j = slots.indexOf(kind + ":" + claim[kind]);
-        if (j >= 0) slots.splice(j, 1);
-      };
-    },
-  },
-};
-let cleanup;
-try {
-  const mod = await import(entry);
-  const def = mod.default || mod.plugin || mod;
-  if (!def || typeof def.setup !== "function") throw new Error("plugin has no setup");
-  pluginID = def.id || entry;
-  cleanup = await def.setup(context);
-  send({
-    type: "ready",
-    id: pluginID,
-    commands: commandList(),
-    bindings: layerBindings,
-    modes: modeStack,
-    toasts, slots, slotTexts: slotTexts(), pages,
-  });
-  toasts = [];
-} catch (e) {
-  send({ type: "error", message: String(e?.message || e) });
-  process.exit(1);
-}
-let buffer = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", async (chunk) => {
-  buffer += chunk;
-  let at;
-  while ((at = buffer.indexOf("\n")) >= 0) {
-    const line = buffer.slice(0, at);
-    buffer = buffer.slice(at + 1);
-    if (!line.trim()) continue;
-    let msg;
-    try { msg = JSON.parse(line); } catch { continue; }
-    if (msg.type === "dialog_result") {
-      const resolve = dialogPending.get(msg.seq);
-      if (resolve) { dialogPending.delete(msg.seq); dialogOpts.delete(msg.seq); resolve(msg.value ?? null); }
-    } else if (msg.type === "dialog_search") {
-      const entry2 = dialogOpts.get(msg.seq);
-      let indices = null;
-      try {
-        const opts = entry2?.opts;
-        if (opts && typeof opts.search === "function") {
-          const enabled = (opts.options || []).map((o, i) => [o, i]).filter(([o]) => !o.disabled);
-          const results = opts.search(msg.query ?? "", enabled.map(([o]) => o)) || [];
-          indices = results.map((result) => {
-            const found = enabled.find(([o]) => o === result || JSON.stringify(o.value) === JSON.stringify(result?.value));
-            return found ? found[1] : -1;
-          }).filter((i) => i >= 0);
-        }
-      } catch { indices = null; }
-      send({ type: "dialog_search_result", seq: msg.seq, indices });
-    } else if (msg.type === "dialog_action") {
-      const entry2 = dialogOpts.get(msg.seq);
-      let error = null;
-      try {
-        const action = (entry2?.opts?.actions || [])[msg.index];
-        if (action) {
-          if (action.selection === "none") await action.onTrigger();
-          else await action.onTrigger((entry2.opts.options || [])[msg.selected]?.value);
-        }
-      } catch (e) { error = String(e?.message || e); }
-      send({ type: "dialog_action_result", seq: msg.seq, error });
-    } else if (msg.type === "slot_render") {
-      send({ type: "slot_texts_result", slotTexts: slotTexts(msg.input || {}), toasts });
-      toasts = [];
-    } else if (msg.type === "dispatch") {
-      const cmd = commands.get(msg.id)
-        || [...commands.values()].find((c) => c.slash?.name === msg.id || c.slash?.aliases?.includes(msg.id));
-      let error = null;
-      try { await cmd?.run?.(msg.input); } catch (e) { error = String(e?.message || e); }
-      send({ type: "result", toasts, slotTexts: slotTexts(), commands: commandList(), bindings: layerBindings, modes: modeStack, error });
-      toasts = [];
-    } else if (msg.type === "cleanup") {
-      try { await cleanup?.(); } catch {}
-      send({ type: "cleaned", toasts });
-      process.exit(0);
-    }
-  }
-});
-|}
-
-let find_runtime () =
-  match Bun_path.find () with
-  | Some bun -> Some bun
-  | None ->
-      let dirs =
-        match Sys.getenv_opt "PATH" with
-        | Some path -> String.split_on_char ':' path
-        | None -> []
-      in
-      List.find_map
-        (fun dir ->
-          let candidate = Filename.concat dir "node" in
-          try
-            Unix.access candidate [ Unix.X_OK ];
-            Some candidate
-          with Unix.Unix_error _ -> None)
-        dirs
 
 let string_field fields name =
   match List.assoc_opt name fields with
@@ -857,9 +345,12 @@ let strings_of_json = function
       List.filter_map (function Json.String s -> Some s | _ -> None) items
   | _ -> []
 
-(* Entry resolution: a directory plugin resolves package.json
-   exports["./tui"] / main, else index.{ts,js,mjs}; a file entry
-   is used as-is. *)
+(* Entry resolution: a directory plugin resolves its OCaml
+   [tui] executable first; failing that, package.json
+   exports["./tui"] / main, else index.{ts,js,mjs} / tui.{ts,js}
+   are still resolved so a JS entry can be named in the
+   migration error instead of silently skipped. A file entry is
+   used as-is. *)
 let resolve_entry path =
   if Sys.is_directory path then
     match Plugin_ocaml.resolve_tui_entry path with
@@ -1005,28 +496,20 @@ let load ?(version = "2.5.1") entry =
   | Some resolved -> (
       (* OCaml TUI plugin: the executable itself speaks the
          ready/dispatch/slot_render/cleanup NDJSON protocol.
-         JS entries need the legacy opt-in; otherwise an
-         explicit migration error, never a silent skip and
-         never a Bun/Node spawn. *)
+         JS/TS (and any other non-executable) entries fail with
+         an explicit migration error: never a silent skip and
+         never a Bun/Node spawn, with no legacy opt-in. *)
       let program_args =
-        match Plugin_ocaml.classify resolved with
-        | Plugin_ocaml.Ocaml_executable ->
-            Ok (resolved, [| resolved; version |])
-        | Plugin_ocaml.Ocaml_source ->
-            Error (Plugin_ocaml.source_error resolved)
-        | _ when not (Plugin_ocaml.legacy_allowed ()) ->
-            Error (Plugin_ocaml.migration_error resolved)
-        | _ -> (
-            match find_runtime () with
-            | None -> Error "no bun or node runtime for TUI plugin host"
-            | Some runtime ->
-                let script =
-                  Filename.temp_file "opencode-tui-plugin-host" ".mjs"
-                in
-                let oc_script = open_out script in
-                output_string oc_script host_script;
-                close_out oc_script;
-                Ok (runtime, [| runtime; script; resolved; version |]))
+        if not (Sys.file_exists resolved) then
+          Error ("TUI plugin entry not found: " ^ resolved)
+        else
+          match Plugin_ocaml.classify resolved with
+          | Plugin_ocaml.Ocaml_executable ->
+              Ok (resolved, [| resolved; version |])
+          | Plugin_ocaml.Ocaml_source ->
+              Error (Plugin_ocaml.source_error resolved)
+          | Plugin_ocaml.Js_entry | Plugin_ocaml.Other ->
+              Error (Plugin_ocaml.tui_migration_error resolved)
       in
       match program_args with
       | Error _ as error -> error
@@ -1138,7 +621,7 @@ let load ?(version = "2.5.1") entry =
       in
       (match read_ready () with
        | None ->
-           Error ("TUI plugin host exited loading " ^ entry)
+           Error ("TUI plugin exited loading " ^ entry)
        | Some line -> (
            match Json.parse line with
            | Ok (Json.Object fields) -> (
@@ -1201,9 +684,9 @@ let load ?(version = "2.5.1") entry =
                    Error
                      (Option.value (string_field fields "message")
                         ~default:("TUI plugin failed to load: " ^ entry)))
-           | _ -> Error ("TUI plugin host protocol error: " ^ entry))))
+           | _ -> Error ("TUI plugin protocol error: " ^ entry))))
 
-(* One host round-trip; ui.dialog requests arriving mid-run are
+(* One plugin round-trip; ui.dialog requests arriving mid-run are
    answered through [on_dialog] (None answers undefined) and the
    run continues until its result line. *)
 let send_dialog_result loaded seq answer =
@@ -1226,7 +709,7 @@ let answer_pending_dialog loaded seq answer =
     try send_dialog_result loaded seq answer with Sys_error _ -> ()
 
 let request ?on_dialog loaded payload =
-  if not loaded.alive then Error "TUI plugin host is not running"
+  if not loaded.alive then Error "TUI plugin is not running"
   else
     try
       output_string loaded.oc (Json.to_string payload ^ "\n");
@@ -1241,7 +724,7 @@ let request ?on_dialog loaded payload =
         match host_read_line loaded.ic loaded.inbuf loaded.pending_lines with
         | None ->
             loaded.alive <- false;
-            Error "TUI plugin host exited"
+            Error "TUI plugin exited"
         | Some line -> (
             match Json.parse line with
             | Ok (Json.Object fields) -> (
@@ -1402,17 +885,16 @@ let request ?on_dialog loaded payload =
                     send_dialog_result loaded seq answer;
                     read ()
                 | _ -> Ok fields)
-            | _ -> Error "TUI plugin host protocol error")
+            | _ -> Error "TUI plugin protocol error")
       in
       read ()
     with Sys_error message -> Error message
 
 (* Re-render slot claims with the real panel-host input
-   (name/sessionID/width/presentation/focused). The host
-   re-invokes render functions and re-evaluates Solid getters
-   (Show/For/Switch approximated in layout), so signal-driven
-   JSX stays current across wiring ticks. Returns fresh texts
-   plus focus/close/toggle events raised during render. *)
+   (name/sessionID/width/presentation/focused): the plugin
+   re-renders its slots for the new input and replies with
+   fresh texts plus focus/close/toggle events raised during
+   render. *)
 let render_slots loaded (input : slot_input) =
   let payload =
     Json.Object
@@ -1439,7 +921,7 @@ let render_slots loaded (input : slot_input) =
       loaded.panel_events <- [];
       (loaded.slot_texts, events)
 
-(* keymap.dispatch: run a registered command in the host,
+(* keymap.dispatch: run a registered command in the plugin,
    returning toasts it showed and any error. *)
 let dispatch ?on_dialog loaded ~id ?input () =
   let payload =
@@ -1473,7 +955,7 @@ let dispatch ?on_dialog loaded ~id ?input () =
        | Some message -> Error message
        | None -> Ok toasts)
 
-(* deactivate: run the setup cleanup in the host, then reap it. *)
+(* deactivate: run the setup cleanup in the plugin, then reap it. *)
 let deactivate loaded =
   if loaded.alive then begin
     ignore
