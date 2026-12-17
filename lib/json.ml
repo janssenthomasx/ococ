@@ -371,7 +371,19 @@ let parse input =
     end
     else fail_at start ("Expected " ^ word)
   in
+  (* Cooperative yield on large inputs: the catalog decode runs
+     on a background thread, but OCaml systhreads share one
+     runtime lock, so an 800ms multi-MB parse starves the TUI
+     draw/input thread for its whole duration (draw measured at
+     100-200ms/frame during startup catalog decode). Yielding
+     every few thousand values lets frames interleave; small
+     inputs never yield. *)
+  let values = ref 0 in
   let rec parse_value () =
+    if len > 262_144 then begin
+      incr values;
+      if !values land 0xFFF = 0 then Thread.yield ()
+    end;
     skip_space_and_comments ();
     match peek () with
     | None -> fail "Unexpected end of input"

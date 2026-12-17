@@ -563,6 +563,142 @@ let frame_rows ~width ~height image =
       Notty.Render.to_buffer buf Notty.Cap.ansi (0, y) (width, 1) image;
       strip_erase (Buffer.contents buf))
 
+(* Span diff within a changed row: a typed character changes one
+   cell of a 160-wide row, but repainting the whole row ships
+   ~350 bytes of padding spaces and truecolor SGR runs to the
+   terminal every keystroke -- on VTE (native Ubuntu) that byte
+   volume, not the ~1ms render, is what makes typing feel heavy.
+   Tokenize old/new rows (escape sequences are zero-width style
+   tokens, other tokens are single codepoints), find the common
+   prefix/suffix, and repaint only the span between them. Both
+   rows paint the full frame width, so equal prefix/suffix widths
+   imply equal span widths: the suffix already on screen stays
+   correctly placed. Style state at the span start is restored by
+   replaying the prefix escape tokens. Fall back to the full row
+   when token widths do not sum to the frame width (grapheme
+   clusters split per codepoint) or when the span ends with a
+   style change that would restyle the suffix. *)
+type row_token = { text : string; cells : int; escape : bool }
+
+let row_tokens row =
+  let len = String.length row in
+  let rec go i acc =
+    if i >= len then List.rev acc
+    else if row.[i] = '\027' && i + 1 < len && row.[i + 1] = '[' then begin
+      let rec skip j =
+        if j < len then
+          let c = Char.code row.[j] in
+          if c >= 0x40 && c <= 0x7E then j + 1 else skip (j + 1)
+        else j
+      in
+      let stop = skip (i + 2) in
+      go stop
+        ({ text = String.sub row i (stop - i); cells = 0; escape = true }
+         :: acc)
+    end
+    else begin
+      let lead = Char.code row.[i] in
+      let size =
+        if lead < 0x80 then 1
+        else if lead >= 0xF0 then 4
+        else if lead >= 0xE0 then 3
+        else if lead >= 0xC0 then 2
+        else 1
+      in
+      let size = min size (len - i) in
+      let text = String.sub row i size in
+      go (i + size)
+        ({ text; cells = Tui_util.grapheme_width text; escape = false }
+         :: acc)
+    end
+  in
+  go 0 []
+
+let row_span_output ~width ~y prev row =
+  let full_row () =
+    Printf.sprintf "\027[%d;1H" (y + 1) ^ row
+  in
+  let prev_tokens = Array.of_list (row_tokens prev) in
+  let tokens = Array.of_list (row_tokens row) in
+  let total tokens =
+    Array.fold_left (fun acc t -> acc + t.cells) 0 tokens
+  in
+  if total prev_tokens <> width || total tokens <> width then full_row ()
+  else begin
+    let np = Array.length prev_tokens and nn = Array.length tokens in
+    let prefix = ref 0 in
+    while
+      !prefix < np && !prefix < nn
+      && prev_tokens.(!prefix).text = tokens.(!prefix).text
+    do
+      incr prefix
+    done;
+    let suffix = ref 0 in
+    while
+      !suffix < np - !prefix && !suffix < nn - !prefix
+      && prev_tokens.(np - 1 - !suffix).text
+         = tokens.(nn - 1 - !suffix).text
+    do
+      incr suffix
+    done;
+    let span_stop = nn - !suffix in
+    (* A style change inside the span restyles the suffix already
+       on screen unless the SGR state at the suffix start is the
+       same as it was in the previous row. Notty SGR sequences are
+       absolute (0;...), so the last escape before the suffix
+       determines the state; the common typing case (text segment
+       then the same padding-background escape as before) keeps
+       the span small. *)
+    let last_escape tokens stop =
+      let rec go i =
+        if i < 0 then None
+        else if tokens.(i).escape then Some tokens.(i).text
+        else go (i - 1)
+      in
+      go (stop - 1)
+    in
+    let span_stop =
+      if
+        last_escape tokens span_stop
+        = last_escape prev_tokens (np - !suffix)
+      then span_stop
+      else nn
+    in
+    let prefix_cells =
+      let acc = ref 0 in
+      for i = 0 to !prefix - 1 do
+        acc := !acc + tokens.(i).cells
+      done;
+      !acc
+    in
+    let buf = Buffer.create 256 in
+    Buffer.add_string buf
+      (Printf.sprintf "\027[%d;%dH" (y + 1) (prefix_cells + 1));
+    (* replay style state: notty SGR is absolute, so only the
+       escapes from the last reset onward matter *)
+    let replay_from =
+      let rec go i =
+        if i < 0 then 0
+        else if
+          tokens.(i).escape
+          && (tokens.(i).text = "\027[0m"
+              || (String.length tokens.(i).text > 4
+                  && String.sub tokens.(i).text 0 4 = "\027[0;"))
+        then i
+        else go (i - 1)
+      in
+      go (!prefix - 1)
+    in
+    for i = replay_from to !prefix - 1 do
+      if tokens.(i).escape then Buffer.add_string buf tokens.(i).text
+    done;
+    for i = !prefix to span_stop - 1 do
+      Buffer.add_string buf tokens.(i).text
+    done;
+    let span = Buffer.contents buf in
+    if String.length span < String.length row then span else full_row ()
+  end
+
 let diff_frame_output diff ~width ~height image ~cursor =
   let rows = frame_rows ~width ~height image in
   let full =
@@ -584,8 +720,13 @@ let diff_frame_output diff ~width ~height image ~cursor =
     Buffer.add_string buf "\027[?25l";
     List.iter
       (fun y ->
-        Buffer.add_string buf (Printf.sprintf "\027[%d;1H" (y + 1));
-        Buffer.add_string buf rows.(y))
+        if full then begin
+          Buffer.add_string buf (Printf.sprintf "\027[%d;1H" (y + 1));
+          Buffer.add_string buf rows.(y)
+        end
+        else
+          Buffer.add_string buf
+            (row_span_output ~width ~y diff.prev_rows.(y) rows.(y)))
       changed;
     (match cursor with
     | Some (x, y) ->

@@ -9442,11 +9442,13 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
          do
            Thread.delay 0.05
          done;
-         push_startup_data ();
-         (* return catalog-parse heap pages after the first
-            frames, not on the startup path *)
-         Thread.delay 2.;
-         Gc.compact ())
+         push_startup_data ())
+         (* No Gc.compact here: it held the runtime lock for
+            100-200ms two seconds after startup, freezing typing
+            mid-keystroke to return catalog-parse heap pages.
+            The major GC reuses those pages for the session; RSS
+            staying at the catalog-parse high-water mark is the
+            cheaper trade on a desktop TUI. *)
        ());
   let code =
     Tui_wiring.run ?model ?provider ?variant ~auto ~directory
