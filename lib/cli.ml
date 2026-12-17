@@ -2240,6 +2240,27 @@ let load_context () =
       ~config_directory:paths.config ~entries:plugin_entries ~agents
       ~catalog ~commands:seed_commands
   in
+  (* Attribution plugins (plugin/provider/attribution.ts): stamp
+     gateway attribution headers on matching providers; llmgateway
+     only for configured+active integrations. *)
+  let catalog =
+    List.fold_left
+      (fun catalog (rule : Provider_plugins.Attribution.rule) ->
+        let configured =
+          if rule.configured_only then Some connected_ids else None
+        in
+        let providers =
+          Provider_plugins.Attribution.apply ?configured rule
+            (List.map
+               (fun (snap : Models_catalog.snapshot) -> snap.provider)
+               catalog)
+        in
+        List.map2
+          (fun (snap : Models_catalog.snapshot) provider ->
+            { snap with provider })
+          catalog providers)
+      catalog Provider_plugins.Attribution.rules
+  in
   let catalog =
     Free_models.prepare ~getenv:Sys.getenv_opt ~connected catalog
   in
@@ -9432,6 +9453,80 @@ let service_command args =
    Server_events.serve_fd so event.subscribe streams stay open and
    observe mutations published by the wrapped handlers. The
    background service reaches this through [serve --service]. *)
+(* Config watch (core/config.ts reconcileWatches + reload): poll
+   the Config_watch.plan targets, debounce, and on an input change
+   reload entries, reapply observers (Config_wire.reload) and
+   publish config.updated. Polling stands in for the native
+   watcher; plan/inputs semantics are the original's. *)
+let config_watch_snapshot sources =
+  let is_input = Config_watch.inputs sources [] in
+  let files = ref [] in
+  let rec walk depth path =
+    if depth <= 6 && List.length !files < 4000 then
+      match (try Some (Unix.stat path) with _ -> None) with
+      | None -> ()
+      | Some stat ->
+          if stat.Unix.st_kind = Unix.S_DIR then
+            if not (List.mem (Filename.basename path)
+                      Config_watch.ignored_directories) then
+              (try
+                 Array.iter
+                   (fun name -> walk (depth + 1) (Filename.concat path name))
+                   (Sys.readdir path)
+               with _ -> ())
+          else if is_input path then
+            files := (path, stat.Unix.st_mtime, stat.Unix.st_size) :: !files
+  in
+  List.iter
+    (function
+      | Config_watch.Directory { path; _ } -> walk 0 path
+      | Config_watch.Entries { path; names } ->
+          List.iter
+            (fun name ->
+              let file = Filename.concat path name in
+              if is_input file then
+                match (try Some (Unix.stat file) with _ -> None) with
+                | Some stat ->
+                    files :=
+                      (file, stat.Unix.st_mtime, stat.Unix.st_size) :: !files
+                | None -> files := (file, -1., -1) :: !files)
+            names)
+    (Config_watch.plan sources);
+  List.sort compare !files
+
+let start_config_watcher ctx ~paths ~directory =
+  ignore
+    (Thread.create
+       (fun () ->
+         let sources = ref (discover_sources paths directory) in
+         let snapshot = ref (config_watch_snapshot !sources) in
+         while true do
+           Unix.sleepf 0.5;
+           (try
+              let next_sources = discover_sources paths directory in
+              let next = config_watch_snapshot next_sources in
+              if next <> !snapshot then begin
+                (* debounce 100ms like the original reload stream *)
+                Unix.sleepf 0.1;
+                sources := next_sources;
+                snapshot := config_watch_snapshot next_sources;
+                let loaded =
+                  Config_load.load
+                    ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT")
+                    ~paths ~sources:next_sources ~start:directory ()
+                in
+                Config_wire.reload ctx.config_wire
+                  loaded.Config_load.entries;
+                (match !goal_event_producer with
+                 | Some producer ->
+                     Server_events.publish producer
+                       ~type_:"config.updated" ~data:(Json.Object [])
+                 | None -> ())
+              end
+            with _ -> ())
+         done)
+       ())
+
 let serve_with_events paths options server_ctx =
   match Service.resolve_serve paths options with
   | Error _ as error -> error
@@ -10668,6 +10763,7 @@ let serve_command args =
                        (Server_seed.entries_json ctx.config_entries)
                      ctx.store
                  in
+                 start_config_watcher ctx ~paths ~directory;
                  let result =
                    serve_with_events paths options server_ctx
                  in
@@ -13373,6 +13469,54 @@ let percent_encode value =
     value;
   Buffer.contents buf
 
+(* ServerConnection.resolve failure shape (services/server-connection.ts
+   connectError + Cause.pretty), shared by api/reload handlers;
+   chunk/definition frames differ per handler file. *)
+let server_connection_error ~handler ~chunk ~resolve_at ~definition_at message =
+  let frames =
+    Printf.sprintf
+      "\n    at cli.server-connection.resolve (/$bunfs/root/%s:%s)\n    at cli.server-connection.resolve (definition) (/$bunfs/root/chunk-11a2388v.js:2:471)\n    at cli.%s (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    at cli.%s (definition) (/$bunfs/root/%s:%s)"
+      chunk resolve_at handler handler chunk definition_at
+  in
+  if message = "--server and --standalone cannot be combined" then
+    Handler_pretty
+      ( Fail,
+        "Error: " ^ message
+        ^ "\n    at <anonymous> (/$bunfs/root/chunk-11a2388v.js:2:651)"
+        ^ frames )
+  else if String.starts_with ~prefix:"Could not reach server at " message then
+    let detail =
+      "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
+    in
+    Handler_pretty
+      ( Fail,
+        "Error: " ^ message ^ ": " ^ detail ^ frames
+        ^ " {\n  [cause]: ClientError: Transport: " ^ detail
+        ^ "\n      at <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315) {\n    [cause]: TypeError: "
+        ^ detail
+        ^ "\n        at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1031)\n        at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)\n  }\n}" )
+  else
+    (* health/unauthorized/version classes: headline is the resolve
+       message, cause is the ClientError reason when present. *)
+    let reason =
+      match String.index_opt message ':' with
+      | Some i when String.starts_with ~prefix:"Server at " message ->
+          let rest =
+            String.sub message (i + 1) (String.length message - i - 1)
+            |> String.trim
+          in
+          if String.starts_with ~prefix:"HTTP " rest then
+            "UnexpectedStatus: "
+            ^ String.sub rest 5 (String.length rest - 5)
+          else rest
+      | _ -> message
+    in
+    Handler_pretty
+      ( Fail,
+        "Error: " ^ message ^ frames ^ " {\n  [cause]: ClientError: "
+        ^ reason
+        ^ "\n      at <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)\n}" )
+
 let api_command args =
   match
     parse_command ~help:api_help ~command:"opencode api"
@@ -13425,46 +13569,10 @@ let api_command args =
                        (/$bunfs/root/chunk-x7nj3rpb.js:2:1026)" ]));
           match resolve_endpoint parsed with
           | Error message ->
-              (* server-connection resolve failure: Error + frames
-                 + ClientError cause chain (handlers/api.ts). *)
-              let detail =
-                if
-                  String.starts_with ~prefix:"Could not reach server at "
-                    message
-                then
-                  "ECONNREFUSED: Unable to connect. Is the computer \
-                   able to access the url?"
-                else message
-              in
-              let headline =
-                if detail = message then message
-                else message ^ ": " ^ detail
-              in
               raise
-                (Handler_pretty
-                   ( Fail,
-                     "Error: " ^ headline
-                     ^ "\n    at cli.server-connection.resolve \
-                        (/$bunfs/root/chunk-x7nj3rpb.js:2:1066)\n    \
-                        at cli.server-connection.resolve (definition) \
-                        (/$bunfs/root/chunk-11a2388v.js:2:471)\n    at \
-                        cli.api (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    \
-                        at cli.api (definition) \
-                        (/$bunfs/root/chunk-x7nj3rpb.js:2:1026) {\n  \
-                        [cause]: ClientError: "
-                     ^ (if detail = message then message
-                        else "Transport: " ^ detail)
-                     ^ "\n      at <anonymous> \
-                        (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      \
-                        at async <anonymous> \
-                        (/$bunfs/root/chunk-yskkk1tv.js:2:1315)"
-                     ^ (if detail = message then "\n}"
-                        else
-                          " {\n    [cause]: TypeError: " ^ detail
-                          ^ "\n        at async <anonymous> \
-                             (/$bunfs/root/chunk-yskkk1tv.js:2:1031)\n        \
-                             at async <anonymous> \
-                             (/$bunfs/root/chunk-yskkk1tv.js:2:1315)\n  }\n}")) )
+                (server_connection_error ~handler:"api"
+                   ~chunk:"chunk-x7nj3rpb.js" ~resolve_at:"2:1066"
+                   ~definition_at:"2:1026" message)
           | Ok endpoint ->
               let params =
                 parsed.values
@@ -13573,7 +13681,7 @@ let api_command args =
                                          ^ if query = "" then ""
                                            else "?" ^ query )))
                         | Error _ ->
-                            Error "Failed to load OpenAPI document: invalid JSON")
+                            Error "SyntaxError: JSON Parse error")
                     | None ->
                         Error
                           ("Could not reach server at " ^ endpoint.Service.url))
@@ -13600,8 +13708,34 @@ let api_command args =
                          "at O (/$bunfs/root/chunk-x7nj3rpb.js:2:2715)";
                          "at g (/$bunfs/root/chunk-x7nj3rpb.js:2:2154)";
                          "at <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2645)" ]
+                     else if
+                       String.starts_with
+                         ~prefix:"Failed to load OpenAPI document: HTTP "
+                         message
+                     then
+                       [ "at <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2583)" ]
+                     else if
+                       String.starts_with ~prefix:"SyntaxError: " message
+                     then
+                       [ "at <parse> (:0)"; "at json (unknown)";
+                         "at <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2658)" ]
+                     else if
+                       String.starts_with ~prefix:"Could not reach server at "
+                         message
+                     then
+                       [ "at async <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2540)" ]
                      else
                        [ "at <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2645)" ]
+                   in
+                   let cause_head =
+                     if String.starts_with ~prefix:"SyntaxError: " message
+                     then message
+                     else if
+                       String.starts_with ~prefix:"Could not reach server at "
+                         message
+                     then
+                       "TypeError: ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
+                     else "Error: " ^ message
                    in
                    raise
                      (Handler_pretty
@@ -13610,7 +13744,7 @@ let api_command args =
                           ^ "    at <anonymous> (/$bunfs/root/chunk-ezvg65an.js:24:6451)\n"
                           ^ "    at cli.api (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n"
                           ^ "    at cli.api (definition) (/$bunfs/root/chunk-x7nj3rpb.js:2:1026) {\n"
-                          ^ "  [cause]: Error: " ^ message ^ "\n"
+                          ^ "  [cause]: " ^ cause_head ^ "\n"
                           ^ String.concat "\n"
                               (List.map (fun f -> "      " ^ f) cause_frames)
                           ^ "\n}" ))
@@ -13659,9 +13793,10 @@ let api_command args =
                              ~url:(endpoint.Service.url ^ path) ~headers ~body
                          with
                          | None ->
-                             Printf.eprintf "Error: Could not reach server at %s\n%!"
-                               endpoint.Service.url;
-                             1
+                             raise
+                               (Handler_pretty
+                                  ( Fail,
+                                    "UnknownError: An error occurred in Effect.tryPromise\n    at <anonymous> (/$bunfs/root/chunk-ezvg65an.js:24:6451)\n    at cli.api (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    at cli.api (definition) (/$bunfs/root/chunk-x7nj3rpb.js:2:1026) {\n  [cause]: TypeError: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n      at async <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:1240)\n}" ))
                          | Some (status, status_text) ->
                              if status < 200 || status >= 300 then begin
                                Printf.eprintf "HTTP %d %s\n%!" status
@@ -13680,25 +13815,33 @@ let reload_command args =
       require_positionals ~help:reload_help ~max:0 parsed;
       match resolve_endpoint parsed with
       | Error message ->
-          Printf.eprintf "Error: %s\n%!" message;
-          1
+          raise
+            (server_connection_error ~handler:"reload"
+               ~chunk:"chunk-zx5wawdv.js" ~resolve_at:"2:999"
+               ~definition_at:"2:958" message)
       | Ok endpoint -> (
           match
             http_request ~method_:"POST"
               ~url:(endpoint.Service.url ^ "/api/location/reload")
               ~headers:(endpoint_headers endpoint) ~body:None
           with
-          | Some (status, _, _) when status >= 200 && status < 300 ->
+          | Some (204, _, _) ->
               print_endline "Configuration reloaded";
               0
-          | Some (status, status_text, body) ->
-              Printf.eprintf "Error: HTTP %d %s%s\n%!" status status_text
-                (if body = "" then "" else ": " ^ String.trim body);
-              1
+          | Some (status, _, _) ->
+              (* client.location.reload: non-204 is ClientError
+                 UnexpectedStatus with {status} cause. *)
+              raise
+                (Handler_pretty
+                   ( Fail,
+                     Printf.sprintf
+                       "ClientError: UnexpectedStatus: %d\n    at <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1215)\n    at cli.reload (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    at cli.reload (definition) (/$bunfs/root/chunk-zx5wawdv.js:2:958) {\n  [cause]: Error: {\"status\":%d}\n}"
+                       status status ))
           | None ->
-              Printf.eprintf "Error: Could not reach server at %s\n%!"
-                endpoint.Service.url;
-              1))
+              raise
+                (Handler_pretty
+                   ( Fail,
+                     "ClientError: Transport: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n    at <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n    at cli.reload (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    at cli.reload (definition) (/$bunfs/root/chunk-zx5wawdv.js:2:958) {\n  [cause]: TypeError: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n      at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1031)\n}" ))))
 
 let pair_command args =
   match
