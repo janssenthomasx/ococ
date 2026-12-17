@@ -9989,7 +9989,129 @@ let generate_for_session ctx ~session_id ~prompt ~payload =
           in
           Ok (Json.Object fields))
 
+(* Automation watch re-authorization + MCP follow source +
+   authorizing-agent lookup (automation.ts checkWatch /
+   AutomationEvent.follow), fed from this context's store, agent
+   registry and MCP registry. *)
+let configure_automation_hooks ctx ~mcp_registry =
+  Server_gap.set_automation_session_agent Server_gap.default_state
+    (fun session_id ->
+      match Session_store.get ctx.store session_id with
+      | None -> None
+      | Some session ->
+          Some (Option.value session.Session.agent ~default:"build"));
+  Server_gap.set_automation_watch_check Server_gap.default_state
+    (fun item server ->
+      let owner =
+        Option.bind (json_string_field item "sessionID")
+          (Session_store.get ctx.store)
+      in
+      match owner with
+      | None ->
+          Error "The session that authorized this watch moved or was deleted"
+      | Some owner ->
+          if
+            owner.Session.projectID
+            <> Option.value (json_string_field item "projectID") ~default:""
+            || owner.Session.location.directory
+               <> Option.value (json_string_field item "directory")
+                    ~default:""
+            || owner.Session.location.workspaceID <> None
+          then
+            Error
+              "The session that authorized this watch moved or was deleted"
+          else
+            let authorized =
+              match Json.find "eventPosition" item with
+              | Some position -> json_string_field position "agent"
+              | None -> None
+            in
+            let selection = Agent.select ctx.agents owner.Session.agent in
+            if selection.Agent.info = None || Some selection.Agent.id <> authorized
+            then
+              Error "The session agent that authorized this watch changed"
+            else
+              let agent = Option.get selection.Agent.info in
+              let request : Permission.request =
+                {
+                  id = "";
+                  session_id = owner.Session.id;
+                  action = "opencode_watch_mcp_event";
+                  resources = [ server ];
+                  save = None;
+                  source = None;
+                  message = None;
+                  required = false;
+                  metadata = [];
+                }
+              in
+              (match
+                 Permission.decide
+                   ~policy:(Permission.from_rules [ agent.Agent.permissions ])
+                   ~saved:[]
+                   ~unattended:
+                     [
+                       {
+                         Permission.action = "opencode_watch_mcp_event";
+                         resource = server;
+                         effect = Permission.Allow;
+                       };
+                     ]
+                   request
+               with
+               | Permission.Allowed -> Ok ()
+               | Permission.Denied blocked ->
+                   Error
+                     (Option.value blocked.Permission.reason
+                        ~default:
+                          ("Permission opencode_watch_mcp_event denied for "
+                          ^ server))
+               | Permission.Asking _ ->
+                   Error
+                     ("Permission opencode_watch_mcp_event needs approval                        for " ^ server)));
+  Server_gap.set_automation_event_source Server_gap.default_state
+    (fun server event_name arguments cursor on_update ->
+      match Mcp_wiring.events_list mcp_registry ~server with
+      | Error _ | Ok [] ->
+          Error
+            (Printf.sprintf
+               "MCP server %s is not connected or offers no events" server)
+      | Ok _ -> (
+          match
+            Mcp_wiring.events_stream mcp_registry ~server ~name:event_name
+              ?arguments ~cursor:cursor
+              ~on_message:(fun message ->
+                ignore
+                  (match message with
+                | Mcp.Event_active { cursor; truncated } ->
+                    ignore truncated;
+                    on_update
+                      (Server_gap.Watch_position { cursor })
+                | Mcp.Event_heartbeat { cursor } ->
+                    on_update (Server_gap.Watch_position { cursor })
+                | Mcp.Event_event { event_id; timestamp; data; cursor; _ } ->
+                    on_update
+                      (Server_gap.Watch_event
+                         {
+                           event =
+                             Json.Object
+                               [
+                                 ("id", Json.String event_id);
+                                 ("timestamp", Json.String timestamp);
+                                 ("data", data);
+                               ];
+                           cursor;
+                           truncated = false;
+                         })
+                   | Mcp.Event_error_message _ -> false))
+              ()
+          with
+          | Ok () -> Ok ()
+          | Error error ->
+              Error (Mcp.event_stream_error_to_string error)))
+
 let configure_server_hooks ctx ~directory ~mcp_registry =
+  configure_automation_hooks ctx ~mcp_registry;
   Server_handlers.command_hook :=
     Some
       (fun ~session_id ~name ~text ~payload ->
@@ -10247,6 +10369,8 @@ let serve_command args =
                             Mutex.unlock running_mutex)
                           ())
                  in
+                 Server_gap.set_automation_wake
+                   Server_gap.default_state prompt_wake;
                  let server_ctx =
                    Server_handlers.make_context ~directory
                      ~project_id:(project_id_of directory) ~version

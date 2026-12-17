@@ -905,7 +905,11 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
   let connections = ref [] in
   let sockets = ref [] in
   let log_connections = ref [] in
-  let last_automation_tick = ref 0. in
+  (* Automation scheduler loop (automation.ts run): doorbell +
+     nextWake sleeps, leader heartbeat, watch reconcile; runs
+     beside the serve loop for its lifetime. *)
+  Server_gap.automation_start_scheduler Server_gap.default_state
+    ~should_stop:stopped;
   let drop conn =
     Server_sse.close producer.bus conn.sub;
     (try Unix.close conn.fd with _ -> ());
@@ -1088,15 +1092,6 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
       !sockets;
     publish_registry_events ();
     let now = Unix.gettimeofday () in
-    (* Automation scheduler tick (automation.ts loop): due timers
-       run in nextDueAt order; checked once a second. *)
-    if now -. !last_automation_tick >= 1. then begin
-      last_automation_tick := now;
-      ignore
-        (Server_gap.automation_tick Server_gap.default_state
-           ~now:(int_of_float (now *. 1000.)));
-      publish_registry_events ()
-    end;
     List.iter
       (fun conn ->
         log_poll conn;

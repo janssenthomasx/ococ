@@ -184,6 +184,25 @@ type state = {
      (automation_watch_update -> bool) ->
      (unit, string) result)
     option;
+  (* Doorbell latch (automation.ts Latch): create/update/resume/
+     run-now-done/scheduled-run-done ring it; the scheduler loop
+     sleeps on it up to MAX_SLEEP/nextWake. *)
+  automation_doorbell_mutex : Mutex.t;
+  automation_doorbell_cond : Condition.t;
+  mutable automation_doorbell_open : bool;
+  (* Open watches (FiberMap watches): id -> generation; removing
+     an entry closes the watch (its delivery stops on the next
+     update, and a blocked follow is abandoned). *)
+  automation_watches : (string, int) Hashtbl.t;
+  mutable automation_watch_generation : int;
+  (* Leader heartbeat fiber (beat): claims every LEADER_TTL/3
+     while this process leads; stopped on demote/release. *)
+  mutable automation_heartbeat_stop : bool ref option;
+  (* execution.wake for rewake, fed by the session layer. *)
+  mutable automation_wake : (string -> unit) option;
+  (* Creating session's agent, fed by the session layer: a watch
+     records it as its authorizing agent (event_position.agent). *)
+  mutable automation_session_agent : (string -> string option) option;
 }
 
 and automation_watch_update =
@@ -303,6 +322,14 @@ let make_state ?(password = None) ?(machines_enabled = false)
     automation_seen = Hashtbl.create 8;
     automation_watch_check = None;
     automation_event_source = None;
+    automation_doorbell_mutex = Mutex.create ();
+    automation_doorbell_cond = Condition.create ();
+    automation_doorbell_open = false;
+    automation_watches = Hashtbl.create 8;
+    automation_watch_generation = 0;
+    automation_heartbeat_stop = None;
+    automation_wake = None;
+    automation_session_agent = None;
   }
 
 let default_state = make_state ()
@@ -6531,18 +6558,108 @@ let automation_lease state =
 
 let automation_claim state now =
   match automation_lease state with
-  | None -> true
+  | None ->
+      state.automation_leadership <- `Leader;
+      true
   | Some lease ->
       let claimed = Kv.Leader_lease.claim lease now in
       if claimed then state.automation_leadership <- `Leader
       else state.automation_leadership <- `Follower;
       claimed
 
-let automation_release_leader state =
-  (match automation_lease state with
-   | Some lease -> Kv.Leader_lease.release lease
-   | None -> ());
+(* Doorbell latch: ring opens it until the loop closes it at the
+   top of an iteration; waiting is bounded by the caller's
+   timeout (MAX_SLEEP or nextWake). *)
+let automation_ring_doorbell state =
+  Mutex.lock state.automation_doorbell_mutex;
+  state.automation_doorbell_open <- true;
+  Condition.broadcast state.automation_doorbell_cond;
+  Mutex.unlock state.automation_doorbell_mutex
+
+let automation_close_doorbell state =
+  Mutex.lock state.automation_doorbell_mutex;
+  state.automation_doorbell_open <- false;
+  Mutex.unlock state.automation_doorbell_mutex
+
+let automation_doorbell_is_open state =
+  Mutex.lock state.automation_doorbell_mutex;
+  let open_ = state.automation_doorbell_open in
+  Mutex.unlock state.automation_doorbell_mutex;
+  open_
+
+(* Latch.await with timeoutOption: true when rung. Condition has
+   no timed wait, so poll in short slices. *)
+let automation_wait_doorbell state timeout_ms =
+  let deadline = Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.) in
+  let rec loop () =
+    if automation_doorbell_is_open state then true
+    else if Unix.gettimeofday () >= deadline then false
+    else begin
+      Thread.delay 0.01;
+      loop ()
+    end
+  in
+  loop ()
+
+(* Leader heartbeat: claim every LEADER_TTL/3 for as long as this
+   process leads, so a long run cannot let the lease lapse
+   mid-run. Claim failures are ignored (the loop demotes). *)
+let automation_start_heartbeat ?(interval_ms = automation_leader_ttl_ms / 3)
+    state =
+  match state.automation_heartbeat_stop with
+  | Some _ -> ()
+  | None ->
+      let stop = ref false in
+      state.automation_heartbeat_stop <- Some stop;
+      ignore
+        (Thread.create
+           (fun () ->
+             while not !stop do
+               let deadline =
+                 Unix.gettimeofday () +. (float_of_int interval_ms /. 1000.)
+               in
+               while (not !stop) && Unix.gettimeofday () < deadline do
+                 Thread.delay 0.01
+               done;
+               if not !stop then
+                 ignore (automation_claim state (now_ms ()))
+             done)
+           ())
+
+let automation_stop_heartbeat state =
+  match state.automation_heartbeat_stop with
+  | Some stop ->
+      stop := true;
+      state.automation_heartbeat_stop <- None
+  | None -> ()
+
+(* Close one open watch (FiberMap.remove watches). *)
+let automation_close_watch state id =
+  Mutex.lock state.automation_mutex;
+  Hashtbl.remove state.automation_watches id;
+  Mutex.unlock state.automation_mutex
+
+let automation_watch_is_open state id =
+  Mutex.lock state.automation_mutex;
+  let open_ = Hashtbl.mem state.automation_watches id in
+  Mutex.unlock state.automation_mutex;
+  open_
+
+(* demote: clear watches and heartbeat, leadership follower.
+   In-flight runs are not interrupted here; their settle still
+   records (per-run claim stops new work). *)
+let automation_demote state =
+  Mutex.lock state.automation_mutex;
+  Hashtbl.clear state.automation_watches;
+  Mutex.unlock state.automation_mutex;
+  automation_stop_heartbeat state;
   state.automation_leadership <- `Follower
+
+let automation_release_leader state =
+  automation_demote state;
+  match automation_lease state with
+  | Some lease -> Kv.Leader_lease.release lease
+  | None -> ()
 
 (* Semaphore.make(RUN_CONCURRENCY) withPermit. *)
 let automation_with_slot state f =
@@ -6879,7 +6996,7 @@ let automation_watch_deliver state id update =
    (AutomationEvent.follow from the stored cursor). A source
    failure pauses the watch with the reason, as a broken stream
    does; pending/position/event updates go through delivery. *)
-let automation_watch_open state id =
+let automation_watch_open ?generation state id =
   match automation_find state id with
   | None -> Error "Automation not found"
   | Some item -> (
@@ -6939,7 +7056,18 @@ let automation_watch_open state id =
                 match
                   source server event_name (Json.find "args" trigger)
                     (automation_watch_cursor item)
-                    (automation_watch_deliver state id)
+                    (fun update ->
+                      (match generation with
+                       | None -> true
+                       | Some generation ->
+                           Mutex.lock state.automation_mutex;
+                           let current =
+                             Hashtbl.find_opt state.automation_watches id
+                             = Some generation
+                           in
+                           Mutex.unlock state.automation_mutex;
+                           current)
+                      && automation_watch_deliver state id update)
                 with
                 | Ok () -> Ok ()
                 | Error reason ->
@@ -7005,7 +7133,10 @@ let automation_tick state ~now =
                 ~finally:(fun () ->
                   Mutex.lock state.automation_mutex;
                   Hashtbl.remove state.automation_scheduled id;
-                  Mutex.unlock state.automation_mutex)
+                  Mutex.unlock state.automation_mutex;
+                  (* The next slot may be sooner than the loop's
+                     wait, which was set before this run moved it. *)
+                  automation_ring_doorbell state)
                 (fun () ->
                   automation_with_slot state (fun () ->
                       (* Claimed for each run, not once per tick. *)
@@ -7069,6 +7200,258 @@ let automation_event state ~server ~event_name ~event =
                Some updated
            | _ -> None))
     matching
+
+(* --- scheduler loop (automation.ts loop/run) --- *)
+
+let set_automation_wake state hook = state.automation_wake <- Some hook
+
+let set_automation_session_agent state hook =
+  state.automation_session_agent <- Some hook
+
+let automation_active_items state =
+  List.filter
+    (fun item -> string_field item "status" = Some "active")
+    !(collection state "automation")
+
+(* Only an active timer has a due time. *)
+let automation_has_active_timers state =
+  List.exists
+    (fun item ->
+      Option.bind (Json.find "nextDueAt" item) Json.as_int <> None)
+    (automation_active_items state)
+
+(* A process whose config turns automations off for every active
+   directory never takes the lease. A missing directory counts as
+   enabled: the leader pauses it. Directory config is the state
+   flag here (per-location config is not fed to this state). *)
+let automation_has_enabled_rows state =
+  let directories =
+    List.fold_left
+      (fun acc item ->
+        match string_field item "directory" with
+        | Some directory when not (List.mem directory acc) ->
+            directory :: acc
+        | _ -> acc)
+      [] (automation_active_items state)
+  in
+  List.exists
+    (fun directory ->
+      (not (Sys.file_exists directory))
+      || flag_enabled state "automations")
+    directories
+
+(* A run still in flight keeps leadership after its automation is
+   paused, so what it did is still recorded. *)
+let automation_has_work state =
+  Mutex.lock state.automation_mutex;
+  let inflight = Hashtbl.length state.automation_inflight > 0 in
+  Mutex.unlock state.automation_mutex;
+  inflight || automation_has_enabled_rows state
+
+(* Rows due by [from] that could not run are rechecked after at
+   most MAX_SLEEP, not in a spin. *)
+let automation_next_wake_ms state ~from =
+  let next =
+    List.fold_left
+      (fun acc item ->
+        match Option.bind (Json.find "nextDueAt" item) Json.as_int with
+        | Some at when at > from -> (
+            match acc with
+            | None -> Some at
+            | Some current -> Some (min current at))
+        | _ -> acc)
+      None (automation_active_items state)
+  in
+  match next with
+  | None -> automation_max_sleep_ms
+  | Some at -> max 0 (min automation_max_sleep_ms (at - now_ms ()))
+
+(* A crash between admission and a Session claiming the work can
+   lose the wake: re-wake sessions whose automation's last
+   admission still sits in the inbox (and no revert is staged). *)
+let automation_rewake state =
+  match state.db with
+  | None -> []
+  | Some db -> (
+      match
+        Sqlite_store.query db [ "i.session_id" ]
+          "FROM automation a JOIN session_inbox i ON i.id = \
+           a.last_message_id JOIN session_v2 s ON s.id = i.session_id \
+           WHERE s.revert IS NULL GROUP BY i.session_id"
+      with
+      | Error _ -> []
+      | Ok rows ->
+          let session_ids =
+            List.filter_map
+              (function [ Some id ] -> Some id | _ -> None)
+              rows
+          in
+          (match state.automation_wake with
+           | Some wake -> List.iter wake session_ids
+           | None -> ());
+          session_ids)
+
+let automation_disable_watch state item now =
+  automation_replace state
+    (merge
+       (Json.Object
+          [
+            ("lastOutcome", Json.String "disabled");
+            ( "retryAt",
+              Json.Number
+                (string_of_int (now + automation_disabled_retry_ms)) );
+          ])
+       item)
+
+(* The lease/doorbell loop also sees changes from other
+   processes. It never polls a producer for events: reconcile
+   opens watches that should be open, closes ones that should
+   not, and closes+defers an open watch whose directory turned
+   automations off. Returns the active watch count. *)
+let automation_reconcile_watches state ~now =
+  let active =
+    List.filter
+      (fun item ->
+        (match Option.bind (Json.find "retryAt" item) Json.as_int with
+         | Some retry -> retry <= now
+         | None -> true)
+        &&
+        match Json.find "trigger" item with
+        | Some trigger -> string_field trigger "type" = Some "event"
+        | None -> false)
+      (automation_active_items state)
+  in
+  let ids = List.filter_map (fun item -> string_field item "id") active in
+  Mutex.lock state.automation_mutex;
+  let open_ids =
+    Hashtbl.fold (fun id _ acc -> id :: acc) state.automation_watches []
+  in
+  Mutex.unlock state.automation_mutex;
+  List.iter
+    (fun id ->
+      if not (List.mem id ids) then automation_close_watch state id)
+    open_ids;
+  List.iter
+    (fun item ->
+      match string_field item "id" with
+      | None -> ()
+      | Some id ->
+          if automation_watch_is_open state id then begin
+            let directory =
+              Option.value (string_field item "directory") ~default:""
+            in
+            let enabled =
+              (not (Sys.file_exists directory))
+              || flag_enabled state "automations"
+            in
+            if not enabled then begin
+              automation_close_watch state id;
+              automation_disable_watch state item now
+            end
+          end
+          else begin
+            Mutex.lock state.automation_mutex;
+            state.automation_watch_generation <-
+              state.automation_watch_generation + 1;
+            let generation = state.automation_watch_generation in
+            Hashtbl.replace state.automation_watches id generation;
+            Mutex.unlock state.automation_mutex;
+            ignore
+              (Thread.create
+                 (fun () ->
+                   ignore (automation_watch_open ~generation state id);
+                   Mutex.lock state.automation_mutex;
+                   if
+                     Hashtbl.find_opt state.automation_watches id
+                     = Some generation
+                   then Hashtbl.remove state.automation_watches id;
+                   Mutex.unlock state.automation_mutex)
+                 ())
+          end)
+    active;
+  List.length active
+
+let automation_idle state =
+  ignore (automation_wait_doorbell state automation_max_sleep_ms)
+
+(* One scheduler loop iteration. [wait] false skips the idle/
+   nextWake sleeps (tests). *)
+let automation_scheduler_step ?(wait = true) state =
+  automation_close_doorbell state;
+  let active = automation_has_work state in
+  if (not active) && state.automation_leadership <> `Unchecked then begin
+    if state.automation_leadership = `Leader then
+      automation_release_leader state;
+    if wait then automation_idle state;
+    `Idle
+  end
+  else
+    let now = now_ms () in
+    let was_leader = state.automation_leadership = `Leader in
+    if not (automation_claim state now) then begin
+      automation_demote state;
+      if wait then automation_idle state;
+      `Follower
+    end
+    else begin
+      if not was_leader then begin
+        automation_start_heartbeat state;
+        (try ignore (automation_rewake state)
+         with exn ->
+           prerr_endline
+             ("automation rewake failed: " ^ Printexc.to_string exn))
+      end;
+      if not active then begin
+        automation_release_leader state;
+        if wait then automation_idle state;
+        `Idle
+      end
+      else if
+        automation_reconcile_watches state ~now > 0
+        && not (automation_has_active_timers state)
+      then begin
+        if wait then automation_idle state;
+        `Watching
+      end
+      else begin
+        (try ignore (automation_tick state ~now)
+         with exn ->
+           prerr_endline
+             ("automation tick failed: " ^ Printexc.to_string exn));
+        if not (automation_has_work state) then begin
+          automation_release_leader state;
+          if wait then automation_idle state;
+          `Idle
+        end
+        else begin
+          let wait_ms = automation_next_wake_ms state ~from:now in
+          if wait && wait_ms > 0 then
+            ignore (automation_wait_doorbell state wait_ms);
+          `Ran
+        end
+      end
+    end
+
+(* Forever loop: a storage failure logs and retries after
+   MAX_SLEEP instead of ending the scheduler for the life of the
+   process; release leadership on the way out. *)
+let automation_scheduler_loop state ~should_stop =
+  Fun.protect
+    ~finally:(fun () -> automation_release_leader state)
+    (fun () ->
+      while not (should_stop ()) do
+        try ignore (automation_scheduler_step state)
+        with exn ->
+          prerr_endline
+            ("automation scheduler failed: " ^ Printexc.to_string exn);
+          ignore (automation_wait_doorbell state automation_max_sleep_ms)
+      done)
+
+let automation_start_scheduler state ~should_stop =
+  ignore
+    (Thread.create
+       (fun () -> automation_scheduler_loop state ~should_stop)
+       ())
 
 let automation_handler state request operation params =
   match automations_disabled state with
@@ -7147,6 +7530,24 @@ let automation_handler state request operation params =
                             ("action", action);
                             ("status", Json.String "active");
                           ]
+                        @ (match
+                             ( string_field trigger "type",
+                               string_field payload "sessionID",
+                               state.automation_session_agent )
+                           with
+                           | Some "event", Some session_id, Some agent_of -> (
+                               match agent_of session_id with
+                               | Some agent ->
+                                   [
+                                     ( "eventPosition",
+                                       Json.Object
+                                         [
+                                           ("agent", Json.String agent);
+                                           ("cursor", Json.Null);
+                                         ] );
+                                   ]
+                               | None -> [])
+                           | _ -> [])
                         @ (match first_due with
                            | Some due ->
                                [
@@ -7166,6 +7567,7 @@ let automation_handler state request operation params =
                     in
                     automations := !automations @ [ info ];
                     persist_automation state info;
+                    automation_ring_doorbell state;
                     Some (data (automation_info state info)))
               | _ ->
                   Some
@@ -7233,9 +7635,15 @@ let automation_handler state request operation params =
                               first_due
                           in
                           replace updated;
+                          (* New row written before the old watch
+                             closes, so the loop reopens it on the
+                             new trigger. *)
+                          automation_close_watch state automation_id;
+                          automation_ring_doorbell state;
                           Some (data (automation_info state updated)))
                   | _ ->
                       replace updated;
+                      automation_ring_doorbell state;
                       Some (data (automation_info state updated)))))
       | "experimental.automation.pause"
       | "experimental.automation.resume" -> (
@@ -7300,6 +7708,9 @@ let automation_handler state request operation params =
                           else automation_set_next_due updated (Some next)
                   in
                   replace updated;
+                  if status = "paused" then
+                    automation_close_watch state automation_id
+                  else automation_ring_doorbell state;
                   Some (data (automation_info state updated))))
       | "experimental.automation.run" -> (
           match find () with
@@ -7338,7 +7749,10 @@ let automation_handler state request operation params =
                   ~finally:(fun () ->
                     Mutex.lock state.automation_mutex;
                     Hashtbl.remove state.automation_manual automation_id;
-                    Mutex.unlock state.automation_mutex)
+                    Mutex.unlock state.automation_mutex;
+                    (* A scheduled slot skipped meanwhile is
+                       still due. *)
+                    automation_ring_doorbell state)
                   (fun () ->
                 let run_count =
                   Option.value
@@ -7389,6 +7803,7 @@ let automation_handler state request operation params =
                 (fun item -> string_field item "id" <> Some automation_id)
                 !automations;
             delete_automation state automation_id;
+            automation_close_watch state automation_id;
             Some no_content
           end
       | _ -> None)

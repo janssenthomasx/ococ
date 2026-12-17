@@ -111,6 +111,10 @@ type t = {
   mutable media_blob : bool;
   mutable blob_dir : string option;
   mutable in_transaction : bool;
+  (* One sqlite3 subprocess speaks a request/response protocol on
+     its pipes; scheduler/heartbeat/watch threads share the store
+     with handlers, so scripts serialize here. *)
+  mutex : Mutex.t;
 }
 
 let close_fds store =
@@ -165,7 +169,7 @@ let spawn store =
    sentinel is therefore the error signal, with the CLI's stderr text
    (merged into stdout) as the message. A file-backed store respawns
    lazily on the next operation; [:memory:] cannot, its data is gone. *)
-let run_script store script =
+let run_script_locked store script =
   match (store.stdin_fd, store.stdout_fd) with
   | Some stdin_fd, Some stdout_fd ->
       store.counter <- store.counter + 1;
@@ -262,6 +266,12 @@ let run_script store script =
 (* Full current schema, database/schema.gen.ts verbatim (33 tables
    + indexes), with IF NOT EXISTS so opening an existing database
    only fills what is missing. *)
+let run_script store script =
+  Mutex.lock store.mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock store.mutex)
+    (fun () -> run_script_locked store script)
+
 let full_tables =
   [ "account_state"; "account"; "control_account"; "artifact"; "automation"; "blob_v2"; "codemode_repl_blob_ref"; "codemode_repl_blob"; "codemode_repl_session"; "credential"; "env_secret"; "event_sequence"; "event"; "job"; "kv"; "machine"; "permission"; "project_directory"; "project"; "blob_ref_v2"; "instruction_blob"; "instruction_entry"; "instruction_state"; "blob_ref"; "blob"; "session_asset"; "session_inbox"; "session_message"; "session_part"; "session_v2"; "space"; "workspace"; "worktree" ]
 
@@ -746,6 +756,7 @@ let open_store ?(sqlite3 = "sqlite3") ?(schema = true) path =
       media_blob = false;
       blob_dir = None;
       in_transaction = false;
+      mutex = Mutex.create ();
     }
   in
   match connect store with Ok () -> Ok store | Error e -> Error e
@@ -1503,6 +1514,93 @@ let asset_rows_sql store session_id seq message =
                         ]
                     ^ ");")))
   |> String.concat "\n"
+
+(* Session asset query surface (session/asset.ts list/get): rows a
+   session shows now, oldest first; a staged revert hides its
+   message and everything after it (seq >= revert message seq). *)
+type asset_row = {
+  asset_id : string;
+  asset_session_id : string;
+  asset_message_id : string;
+  asset_seq : int;
+  asset_position : int;
+  asset_call_id : string option;
+  asset_source : string;
+  asset_type : string;
+  asset_mime : string;
+  asset_name : string option;
+  asset_key : string;
+  asset_blob_id : string option;
+  asset_path : string option;
+  asset_environment_id : string option;
+  asset_bytes : int option;
+  asset_width : int option;
+  asset_height : int option;
+  asset_duration_ms : int option;
+  asset_text : string option;
+  asset_time_created : int64;
+  asset_time_updated : int64;
+}
+
+let asset_row_of_columns = function
+  | [ Some id; Some session_id; Some message_id; Some seq; Some position;
+      call_id; Some source; Some type_; Some mime; name; Some key; blob_id;
+      path; environment_id; bytes; width; height; duration_ms; text;
+      Some created; Some updated ] ->
+      let int_opt v = Option.bind v int_of_string_opt in
+      (match
+         ( int_of_string_opt seq,
+           int_of_string_opt position,
+           Int64.of_string_opt created,
+           Int64.of_string_opt updated )
+       with
+       | Some seq, Some position, Some created, Some updated ->
+           Some
+             {
+               asset_id = id;
+               asset_session_id = session_id;
+               asset_message_id = message_id;
+               asset_seq = seq;
+               asset_position = position;
+               asset_call_id = call_id;
+               asset_source = source;
+               asset_type = type_;
+               asset_mime = mime;
+               asset_name = name;
+               asset_key = key;
+               asset_blob_id = blob_id;
+               asset_path = path;
+               asset_environment_id = environment_id;
+               asset_bytes = int_opt bytes;
+               asset_width = int_opt width;
+               asset_height = int_opt height;
+               asset_duration_ms = int_opt duration_ms;
+               asset_text = text;
+               asset_time_created = created;
+               asset_time_updated = updated;
+             }
+       | _ -> None)
+  | _ -> None
+
+let list_session_assets store session_id =
+  let columns =
+    [
+      "id"; "session_id"; "message_id"; "seq"; "position"; "call_id";
+      "source"; "type"; "mime"; "name"; "key"; "blob_id"; "path";
+      "environment_id"; "bytes"; "width"; "height"; "duration_ms"; "text";
+      "time_created"; "time_updated";
+    ]
+  in
+  let* rows =
+    query store columns
+      ("FROM session_asset WHERE session_id = " ^ sql_text session_id
+       ^ " AND seq < COALESCE((SELECT m.seq FROM session_v2 s JOIN \
+          session_message m ON m.session_id = s.id AND m.id = \
+          json_extract(s.revert, '$.messageID') WHERE s.id = "
+       ^ sql_text session_id
+       ^ "), 9223372036854775807) ORDER BY seq ASC, position ASC")
+  in
+  Ok (List.filter_map asset_row_of_columns rows)
 
 let append_message store session_id message =
   let* present = exists store "session_v2" session_id in

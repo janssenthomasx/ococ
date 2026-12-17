@@ -1960,6 +1960,72 @@ let session_context_raw ctx params =
                 ("parts", Json.Array parts);
               ])))
 
+let session_asset_info (row : Sqlite_store.asset_row) =
+  let opt name value fields =
+    match value with
+    | Some value -> fields @ [ (name, Json.String value) ]
+    | None -> fields
+  in
+  let opt_int name value fields =
+    match value with
+    | Some value -> fields @ [ (name, Json.Number (string_of_int value)) ]
+    | None -> fields
+  in
+  let fields =
+    [
+      ("id", Json.String row.asset_id);
+      ("sessionID", Json.String row.asset_session_id);
+      ("messageID", Json.String row.asset_message_id);
+    ]
+    |> opt "callID" row.asset_call_id
+    |> fun fields ->
+    fields
+    @ [
+        ("source", Json.String row.asset_source);
+        ("type", Json.String row.asset_type);
+        ("mime", Json.String row.asset_mime);
+      ]
+    |> opt "name" row.asset_name
+    |> fun fields -> fields @ [ ("key", Json.String row.asset_key) ]
+    |> opt "blobID" row.asset_blob_id
+    |> opt "path" row.asset_path
+    |> opt "environmentID" row.asset_environment_id
+    |> opt_int "bytes" row.asset_bytes
+    |> fun fields ->
+    (match (row.asset_width, row.asset_height) with
+     | Some width, Some height ->
+         fields
+         @ [
+             ( "size",
+               Json.Object
+                 [
+                   ("width", Json.Number (string_of_int width));
+                   ("height", Json.Number (string_of_int height));
+                 ] );
+           ]
+     | _ -> fields)
+    |> opt_int "durationMs" row.asset_duration_ms
+    |> opt "text" row.asset_text
+    |> fun fields ->
+    fields
+    @ [
+        ( "time",
+          Json.Object
+            [
+              ( "created",
+                Json.Number (Int64.to_string row.asset_time_created) );
+              ( "updated",
+                Json.Number (Int64.to_string row.asset_time_updated) );
+            ] );
+      ]
+  in
+  Json.Object fields
+
+(* experimental.session.asset (session/asset.ts list): filters,
+   distinct first appearance by key, type filter, order, keyset
+   cursor (seq.position), limit default 100, counts over the
+   distinct set. Rows come from the write-time index; a staged
+   revert hides its message onward (sqlite query). *)
 let session_asset ctx request params =
   if not (Server_gap.flag_enabled Server_gap.default_state "session_asset")
   then
@@ -1968,26 +2034,138 @@ let session_asset ctx request params =
          [ ("service", Json.String "session_asset") ]
          "Session assets are off. Turn on the session_asset flag.")
   else
-    with_session ctx params (fun _session_id _session ->
+    with_session ctx params (fun session_id _session ->
+        let rows =
+          match Server_gap.db_of Server_gap.default_state with
+          | None -> []
+          | Some db -> (
+              match Sqlite_store.list_session_assets db session_id with
+              | Ok rows -> rows
+              | Error _ -> [])
+        in
+        let source = Http_server.query_param request "source" in
+        let message_id = Http_server.query_param request "messageID" in
+        let rows =
+          List.filter
+            (fun (row : Sqlite_store.asset_row) ->
+              (match source with
+               | None -> true
+               | Some source -> row.asset_source = source)
+              &&
+              match message_id with
+              | None -> true
+              | Some id -> row.asset_message_id = id)
+            rows
+        in
+        let distinct =
+          if Http_server.query_param request "distinct" = Some "true" then
+            let seen = Hashtbl.create 16 in
+            List.filter
+              (fun (row : Sqlite_store.asset_row) ->
+                if Hashtbl.mem seen row.asset_key then false
+                else begin
+                  Hashtbl.add seen row.asset_key ();
+                  true
+                end)
+              rows
+          else rows
+        in
+        let types =
+          List.filter_map
+            (fun (name, value) -> if name = "type" then Some value else None)
+            request.Http_server.query
+        in
+        let typed =
+          match types with
+          | [] -> distinct
+          | _ ->
+              List.filter
+                (fun (row : Sqlite_store.asset_row) ->
+                  List.mem row.asset_type types)
+                distinct
+        in
+        let desc = Http_server.query_param request "order" = Some "desc" in
+        let ordered = if desc then List.rev typed else typed in
+        let after =
+          match Http_server.query_param request "cursor" with
+          | Some cursor -> (
+              match String.split_on_char '.' cursor with
+              | [ seq; position ] -> (
+                  match (int_of_string_opt seq, int_of_string_opt position) with
+                  | Some seq, Some position -> Some (seq, position)
+                  | _ -> None)
+              | _ -> None)
+          | None -> None
+        in
+        let remaining =
+          match after with
+          | None -> ordered
+          | Some (seq, position) ->
+              let rec drop = function
+                | [] -> []
+                | (row : Sqlite_store.asset_row) :: rest ->
+                    let sign =
+                      compare (row.asset_seq, row.asset_position)
+                        (seq, position)
+                    in
+                    if (if desc then sign < 0 else sign > 0) then row :: rest
+                    else drop rest
+              in
+              drop ordered
+        in
+        let limit =
+          match
+            Option.bind (Http_server.query_param request "limit")
+              int_of_string_opt
+          with
+          | Some limit when limit > 0 -> limit
+          | _ -> 100
+        in
+        let page = List.filteri (fun i _ -> i < limit) remaining in
+        let more = List.length remaining > List.length page in
+        let cursor =
+          match (more, List.rev page) with
+          | true, (last : Sqlite_store.asset_row) :: _ ->
+              Json.Object
+                [
+                  ( "next",
+                    Json.String
+                      (Printf.sprintf "%d.%d" last.asset_seq
+                         last.asset_position) );
+                ]
+          | _ -> Json.Object []
+        in
         let counts =
-          Http_server.query_param request "counts" = Some "true"
+          if Http_server.query_param request "counts" = Some "true" then
+            let count type_ =
+              List.length
+                (List.filter
+                   (fun (row : Sqlite_store.asset_row) ->
+                     row.asset_type = type_)
+                   distinct)
+            in
+            [
+              ( "counts",
+                Json.Object
+                  [
+                    ("image", Json.Number (string_of_int (count "image")));
+                    ("video", Json.Number (string_of_int (count "video")));
+                    ("audio", Json.Number (string_of_int (count "audio")));
+                    ( "document",
+                      Json.Number (string_of_int (count "document")) );
+                  ] );
+            ]
+          else []
         in
         Ok
           (Http_server.json_response
              (Json.Object
-                ([ ("data", Json.Array []); ("cursor", Json.Object []) ]
-                @ if counts then
-                    [
-                      ( "counts",
-                        Json.Object
-                          [
-                            ("image", Json.Number "0");
-                            ("video", Json.Number "0");
-                            ("audio", Json.Number "0");
-                            ("document", Json.Number "0");
-                          ] );
-                    ]
-                  else []))))
+                ([
+                   ( "data",
+                     Json.Array (List.map session_asset_info page) );
+                   ("cursor", cursor);
+                 ]
+                @ counts))))
 
 let session_log_frame session_id (event : Sqlite_store.durable_event) =
   "data: "
