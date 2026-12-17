@@ -22,6 +22,8 @@ type definition = {
   permission_action : string;
   idempotent : bool;
   pinned : bool;
+  async_ : bool option;
+  native : Message.json option;
 }
 
 let effective_name definition =
@@ -53,7 +55,7 @@ let namespace_descriptions =
   ]
 
 let def ~namespace ~name ~id ~description ?permission_action
-    ?(idempotent = false) ?(pinned = false) () =
+    ?(idempotent = false) ?(pinned = false) ?async_ ?native () =
   let definition =
     {
       namespace;
@@ -63,6 +65,8 @@ let def ~namespace ~name ~id ~description ?permission_action
       permission_action = "";
       idempotent;
       pinned;
+      async_;
+      native;
     }
   in
   {

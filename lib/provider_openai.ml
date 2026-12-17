@@ -8,11 +8,21 @@ let adapter = "openai-chat"
 let default_base_url = "https://api.openai.com/v1"
 let path = "/chat/completions"
 
+(* ToolDefinition (ai schema/tools.ts): async marks a tool that may
+   answer after the model moves on (running result first, final in a
+   later message; honored only on async-capable Responses routes);
+   native present makes it a provider-hosted tool whose wire
+   declaration is native.<provider key>. *)
 type tool = {
   name : string;
   description : string;
   input_schema : Message.json;
+  async_ : bool option;
+  native : Message.json option;
 }
+
+let make_tool ~name ~description ~input_schema ?async_ ?native () =
+  { name; description; input_schema; async_; native }
 
 type tool_call = { id : string; name : string; input : Message.json }
 

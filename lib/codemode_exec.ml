@@ -5444,6 +5444,8 @@ let definition ?(mode = Codemode.plain_mode) ?(wait = false) ?entries:_ () :
     leaf_name = tool_name;
     idempotent = false;
     pinned = false;
+    async_ = None;
+    native = None;
   }
 
 let input_schema ?(mode = Codemode.plain_mode) () =

@@ -18,6 +18,8 @@ let tool : Provider_openai.tool =
               [ ("key", Message.Object [ ("type", Message.String "string") ]) ]
           );
         ];
+    async_ = None;
+    native = None;
   }
 
 let chat_request model =

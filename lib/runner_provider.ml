@@ -817,6 +817,8 @@ let direct_tool ?description (definition : Tool_loop.definition) :
           Option.value
             (List.assoc_opt definition.name tool_schemas)
             ~default:(schema [] []));
+    async_ = definition.async_;
+    native = definition.native;
   }
 
 (* Code Mode execute definition (codemode/tool.ts create): appended
@@ -834,18 +836,28 @@ let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
       List.find_opt (fun (name, _, _) -> name = "execute") Tool_wire.overrides
     with
     | Some (_, description, input_schema) ->
-        { Provider_openai.name = "execute"; description; input_schema }
+        {
+          Provider_openai.name = "execute";
+          description;
+          input_schema;
+          async_ = None;
+          native = None;
+        }
     | None ->
         {
           Provider_openai.name = definition.name;
           description = definition.description;
           input_schema = Codemode_exec.input_schema ~mode ();
+          async_ = None;
+          native = None;
         }
   else
     {
       Provider_openai.name = definition.name;
       description = definition.description;
       input_schema = Codemode_exec.input_schema ~mode ();
+      async_ = None;
+      native = None;
     }
 
 (* structured_output (tool/plugin/codemode-agents.ts): codemode:false
@@ -860,6 +872,8 @@ let structured_output_tool schema : Provider_openai.tool =
     Provider_openai.name = "structured_output";
     description = structured_output_description;
     input_schema = schema;
+    async_ = None;
+    native = None;
   }
 
 (* Tool.snapshot definitions (tool.ts snapshot + tool/model-policy.ts
@@ -2109,9 +2123,19 @@ let fold_async_history history =
         | message -> message)
       history
 
-(* Responses body async marking for an async-enabled route. *)
-let mark_async_responses_body ~settings ~history body =
-  let async_names = Ai_async_tools.async_tool_names_of_settings settings in
+(* Responses body async marking for an async-enabled route:
+   tool.async declarations from the request tools plus the
+   settings.asyncTools channel. *)
+let mark_async_responses_body ?(tools = []) ~settings ~history body =
+  let declared =
+    List.filter_map
+      (fun (tool : Provider_openai.tool) ->
+        if tool.async_ = Some true then Some tool.name else None)
+      tools
+  in
+  let async_names =
+    declared @ Ai_async_tools.async_tool_names_of_settings settings
+  in
   let running_ids = async_running_ids history in
   if async_names = [] && running_ids = [] then body
   else

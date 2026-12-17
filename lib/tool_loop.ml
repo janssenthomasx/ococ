@@ -38,10 +38,15 @@ type definition = {
   leaf_name : string;
   idempotent : bool;
   pinned : bool;
+  (* ToolDefinition.async / native (ai schema/tools.ts): async
+     tools may answer running-then-final; native present makes a
+     provider-hosted tool. Built-ins declare neither. *)
+  async_ : bool option;
+  native : Message.json option;
 }
 
 let definition ~name ~id ~description ~permission_action ~codemode
-    ?(pinned = false) () =
+    ?(pinned = false) ?async_ ?native () =
   {
     name;
     id;
@@ -52,6 +57,8 @@ let definition ~name ~id ~description ~permission_action ~codemode
     leaf_name = name;
     idempotent = false;
     pinned;
+    async_;
+    native;
   }
 
 (* Code Mode path: tools.<namespace>.<leaf>, or the bare name. *)
@@ -147,6 +154,8 @@ let registry =
           leaf_name = d.name;
           idempotent = d.idempotent;
           pinned = d.pinned;
+          async_ = d.async_;
+          native = d.native;
         })
       Tool_namespace.definitions
 

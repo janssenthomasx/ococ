@@ -146,11 +146,15 @@ let () =
               Provider_openai.name = "lookup";
               description = "Look up a city";
               input_schema = Message.Object [ ("type", Message.String "object") ];
+              async_ = None;
+              native = None;
             };
             {
               Provider_openai.name = "other";
               description = "Other operation";
               input_schema = Message.Object [];
+              async_ = None;
+              native = None;
             };
           ];
         tool_choice = Some (Provider_openai.Function "lookup");

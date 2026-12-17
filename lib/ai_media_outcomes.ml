@@ -66,6 +66,20 @@ let collect_media_response events =
     Error
       { reason = "Provider"; problem = "incomplete-stream"; retryable = true }
 
+(* collect{Image,Speech,Transcription}Response: the modality
+   wording of the incomplete-stream failure. *)
+let collect_response ~modality events =
+  match collect_media_response events with
+  | Ok events -> Ok events
+  | Error error ->
+      Error
+        {
+          error with
+          problem =
+            Printf.sprintf "The %s stream completed without a finish event"
+              modality;
+        }
+
 (* Compaction over HTTP: the compact call is not streamed, its
    checkpoint output replays verbatim as the first input item of
    the next streamed call, and a tool result follows its call. *)

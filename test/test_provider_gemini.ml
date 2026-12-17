@@ -76,6 +76,8 @@ let () =
             Provider_openai.name = "read";
             description = "Read a file";
             input_schema = Message.Object [ ("type", Message.String "object") ];
+            async_ = None;
+            native = None;
           };
         ];
       tool_choice = Some (Provider_gemini.Function "read");

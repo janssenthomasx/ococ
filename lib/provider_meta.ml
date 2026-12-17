@@ -52,7 +52,10 @@ let function_tool (tool : Provider_openai.tool) =
     name = tool.name;
     description = tool.description;
     input_schema = tool.input_schema;
-    native = None;
+    native =
+      (match tool.native with
+      | Some (Message.Object fields) -> List.assoc_opt "meta" fields
+      | _ -> None);
   }
 
 let empty_input_schema =
@@ -184,6 +187,8 @@ let lower_responses_tool tool =
              Provider_openai.name = tool.name;
              description = tool.description;
              input_schema = tool.input_schema;
+             async_ = None;
+             native = None;
            })
   | Some native -> validate_native native
 

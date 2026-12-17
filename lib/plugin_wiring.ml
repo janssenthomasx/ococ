@@ -415,6 +415,8 @@ let definitions wiring : Tool_loop.definition list =
              leaf_name = tool.info.name;
              idempotent = false;
              pinned = false;
+             async_ = None;
+             native = None;
            })
   in
   Tool_loop.registry @ extra

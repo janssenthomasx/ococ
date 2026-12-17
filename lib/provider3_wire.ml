@@ -280,6 +280,29 @@ let strip_hosted_overlay overlay =
                   else (name, value))))
   | other -> other
 
+(* Hosted declarations carried on tool definitions themselves
+   (ToolDefinition.native): native.<key> is the wire declaration
+   for that provider family (openai/alibaba/meta/...); a native
+   tool without this family's key is unsupported on the route
+   (open-responses lowerTool invalidRequest wording). *)
+let hosted_of_tools ~key ~protocol_name tools =
+  List.filter_map
+    (fun (tool : Provider_openai.tool) ->
+      match tool.native with
+      | None -> None
+      | Some (Message.Object fields) -> (
+          match List.assoc_opt key fields with
+          | Some (Message.Object _ as native) -> Some native
+          | _ ->
+              failwith
+                (Printf.sprintf "%s does not support provider-native tool %s"
+                   protocol_name tool.name))
+      | Some _ ->
+          failwith
+            (Printf.sprintf "%s does not support provider-native tool %s"
+               protocol_name tool.name))
+    tools
+
 (* --- hosted-tool protocol validation + namespace projection --- *)
 
 type hosted_kind =

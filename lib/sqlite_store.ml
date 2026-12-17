@@ -2705,6 +2705,43 @@ let instruction_values_save store session_id values =
         ])
   in
   match exec store script with Ok _ -> () | Error _ -> ()
+
+(* InstructionState.advanceEpoch (instruction-state.ts): on
+   compaction end the current values become the new epoch baseline
+   at the compaction event seq, so pre-epoch update notices drop
+   out of history/context-usage. No row: nothing to advance. *)
+let instruction_advance_epoch store session_id epoch_start =
+  let script =
+    "UPDATE instruction_state SET epoch_start = "
+    ^ string_of_int epoch_start ^ ", through_seq = "
+    ^ string_of_int epoch_start
+    ^ ", initial_values = current_values WHERE session_id = "
+    ^ sql_text session_id ^ ";"
+  in
+  match exec store script with Ok _ -> () | Error _ -> ()
+
+let instruction_epoch_start store session_id =
+  match
+    query_one store [ "epoch_start" ]
+      ("FROM instruction_state WHERE session_id = " ^ sql_text session_id)
+  with
+  | Ok (Some [ Some raw ]) -> int_of_string_opt raw
+  | _ -> None
+
+(* Advance at the session's latest durable event seq (the
+   compaction.ended projector seq in the original). *)
+let instruction_advance_epoch_current store session_id =
+  let seq =
+    match
+      query_one store [ "COALESCE(MAX(seq), 0)" ]
+        ("FROM event WHERE aggregate_id = " ^ sql_text session_id)
+    with
+    | Ok (Some [ Some raw ]) -> Option.value (int_of_string_opt raw) ~default:0
+    | _ -> 0
+  in
+  instruction_advance_epoch store session_id seq;
+  seq
+
 (* Stats SQL aggregation (session stats): compaction usage sums
    computed in SQL over the durable event log instead of
    scanning every session.usage.recorded row into memory.

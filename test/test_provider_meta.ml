@@ -109,6 +109,8 @@ let () =
         Provider_openai.name = "lookup";
         description = "Lookup";
         input_schema = Message.Object [ ("type", Message.String "object") ];
+        async_ = None;
+        native = None;
       }
   in
   let search =

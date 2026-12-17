@@ -1612,6 +1612,8 @@ let definitions registry : Tool_loop.definition list =
         leaf_name = effective_name tool;
         idempotent = false;
         pinned = false;
+        async_ = None;
+        native = None;
       })
     (model_tools registry)
 
@@ -1650,6 +1652,8 @@ let provider_tools registry : Provider_openai.tool list =
         Provider_openai.name = effective_name tool;
         description = Option.value ~default:"" tool.description;
         input_schema = message_json_of_json tool.input_schema;
+        async_ = None;
+        native = None;
       })
     (model_tools registry)
 

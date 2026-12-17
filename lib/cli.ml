@@ -6374,6 +6374,16 @@ and build_compaction_executor ctx =
         (Compaction_exec.default_ops ~summarize:(summarize ~on_delta:None)) with
         publish =
           (fun event ->
+            (match event with
+            | Compaction_exec.Compaction_ended { session_id; _ } -> (
+                (* InstructionState.advanceEpoch on compaction end. *)
+                match ctx.wired with
+                | Some wired ->
+                    ignore
+                      (Sqlite_store.instruction_advance_epoch_current
+                         (Store_wiring.db wired) session_id)
+                | None -> ())
+            | _ -> ());
             match !goal_event_producer with
             | Some producer ->
                 Server_events.publish_compaction_event producer event

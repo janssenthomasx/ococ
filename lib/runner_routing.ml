@@ -1520,7 +1520,8 @@ let body_of config (request : Session_runner.request) resolved =
   let body = RP.apply_body_overlay body (strip_hosted_overlay overlay) in
   let body =
     if async_enabled then
-      RP.mark_async_responses_body ~settings ~history:request.history body
+      RP.mark_async_responses_body ~tools:config.RP.tools ~settings
+        ~history:request.history body
     else body
   in
   match resolved.route with

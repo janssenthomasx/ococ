@@ -13,6 +13,8 @@ let tool : Provider_openai.tool =
     name = "read";
     description = "Read";
     input_schema = Message.Object [ ("type", Message.String "object") ];
+    async_ = None;
+    native = None;
   }
 
 let () =

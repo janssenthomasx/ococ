@@ -402,15 +402,42 @@ let lower_message ~provider = function
 
 (* lowerTool: function tools carry strict:false; the common tool
    definition does not express Responses strict-schema policy. *)
-let lower_tool (tool : tool) =
-  obj
-    [
-      ("type", str "function");
-      ("name", str tool.name);
-      ("description", str tool.description);
-      ("parameters", tool.input_schema);
-      ("strict", Message.Bool false);
-    ]
+let lower_tool ?(provider = "openai") (tool : tool) =
+  match tool.native with
+  | Some (Message.Object fields) -> (
+      (* Hosted declaration: native.openai is the wire tool
+         (image_generation / video_read validated in body);
+         any other native shape is not a hosted declaration this
+         protocol supports (open-responses lowerTool). *)
+      match
+        (match List.assoc_opt provider fields with
+        | Some _ as value -> value
+        | None -> List.assoc_opt "openai" fields)
+      with
+      | Some (Message.Object _ as native) -> native
+      | _ ->
+          failwith
+            (Printf.sprintf
+               "OpenAI Responses does not support provider-native tool %s"
+               tool.name))
+  | Some _ ->
+      failwith
+        (Printf.sprintf
+           "OpenAI Responses does not support provider-native tool %s"
+           tool.name)
+  | None ->
+      obj
+        ([
+           ("type", str "function");
+           ("name", str tool.name);
+           ("description", str tool.description);
+           ("parameters", tool.input_schema);
+           ("strict", Message.Bool false);
+         ]
+        @
+        (* asyncFlag: only async:true is emitted. *)
+        if tool.async_ = Some true then [ ("async", Message.Bool true) ]
+        else [])
 
 let lower_tool_choice = function
   | Provider_openai.Auto -> str "auto"
@@ -630,7 +657,8 @@ let body request =
       @ [
           ( "tools",
             Message.Array
-              (List.map lower_tool request.tools @ request.hosted_tools
+              (List.map (lower_tool ~provider:request.provider) request.tools
+              @ request.hosted_tools
               @
               if request.persistent_deadline <> None then
                 [ obj [ ("type", str "clock") ] ]

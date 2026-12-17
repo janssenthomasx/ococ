@@ -1366,6 +1366,39 @@ let generate_speech env payload =
                | Error _ -> bytes
              else bytes
            in
+           (* ElevenLabs timestamped speech streams NDJSON records;
+              collecting without a complete record/finish is the
+              retryable incomplete-stream failure, never empty
+              audio success (collectSpeechResponse). *)
+           let* bytes =
+             if route.PM.id = "elevenlabs-speech" && timestamps then
+               let records = Ai_speech.records_of_chunks [ bytes ] in
+               let events =
+                 if records = [] then []
+                 else Ai_speech.event_types_of_records records
+               in
+               match
+                 Ai_media_outcomes.collect_response ~modality:"speech" events
+               with
+               | Ok _ ->
+                   Ok
+                     (String.concat ""
+                        (List.map
+                           (fun (record : Ai_speech.record) ->
+                             PM.base64_decode record.audio_base64)
+                           records))
+               | Error error ->
+                   Error
+                     (SM.Provider_request
+                        {
+                          provider = ref.provider;
+                          reason = "provider";
+                          message = error.problem;
+                          status = None;
+                          retry_after_ms = None;
+                        })
+             else Ok bytes
+           in
            let mime =
              match
                Provider_transport.header_value "content-type" info.headers
