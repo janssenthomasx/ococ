@@ -6409,23 +6409,6 @@ let read_artifact_bundle files requested previous =
                                        (asset_files <> []);
                                  }))))
 
-(* requireSupport against the local provider ([static], audience
-   local): refuse what it cannot serve, original wording. *)
-let require_artifact_support needs visibility =
-  let lacks =
-    List.filter (fun need -> need <> "static") needs
-    @ if visibility = "local" then []
-      else [ visibility ^ " artifacts" ]
-  in
-  if lacks = [] then Ok ()
-  else
-    Error
-      (artifact_invalid ~field:"provider"
-         (Printf.sprintf
-            "Provider local can't publish this artifact: it doesn't \
-             support %s. No active provider can."
-            (String.concat ", " lacks)))
-
 (* inlineFiles: UTF-8 text up to 64 KiB a file and 256 KiB in
    all, entry first then by path; the rest are omitted by size. *)
 let inline_artifact_files files entry =
@@ -6478,6 +6461,176 @@ let artifact_snapshot_entry item =
 let artifact_info_json item =
   match Json.find "info" item with Some info -> info | None -> item
 
+
+(* --- artifact providers on the server routes (artifact.ts
+   Service over the provider registry): local serves from this
+   server; a named non-local provider, or a non-local default
+   (Console while connected), publishes through the provider.
+   The registry is the same one the artifact tools read
+   (Artifact_provider.active, filled by the CLI). --- *)
+
+let artifact_local_provider : Artifact_provider.provider =
+  {
+    id = "local";
+    name = "Local";
+    capabilities = [ "static" ];
+    audiences = [ "local" ];
+    default_audience = "local";
+    prompt = Artifact_provider.local_prompt;
+    destination = (fun () -> Ok "local");
+    create = (fun _ -> Error "local artifacts publish through the server");
+    update =
+      (fun _ _ -> Error "local artifacts publish through the server");
+    read = (fun _ -> Error "local artifacts read through the server");
+    delete = (fun _ -> Error "local artifacts delete through the server");
+  }
+
+let artifact_providers () =
+  match !Artifact_provider.active.Artifact_provider.providers with
+  | [] -> [ artifact_local_provider ]
+  | providers ->
+      if List.exists (fun p -> p.Artifact_provider.id = "local") providers
+      then providers
+      else artifact_local_provider :: providers
+
+let artifact_default_provider_id () =
+  match Artifact_provider.default_provider !Artifact_provider.active with
+  | Some provider -> provider.Artifact_provider.id
+  | None -> "local"
+
+let artifact_resolve_provider requested =
+  let target =
+    Option.value requested ~default:(artifact_default_provider_id ())
+  in
+  match
+    List.find_opt
+      (fun p -> p.Artifact_provider.id = target)
+      (artifact_providers ())
+  with
+  | Some provider -> Ok provider
+  | None ->
+      Error
+        (error "ProviderNotFoundError"
+           [ ("providerID", Json.String target) ]
+           ("Artifact provider not found: " ^ target))
+
+let artifact_provider_error (provider : Artifact_provider.provider) message =
+  unavailable provider.id message
+
+(* requireSupport: checked before any upload; the providers it
+   suggests need the chosen audience only when one was chosen. *)
+let artifact_require_support (provider : Artifact_provider.provider) needs
+    visibility chosen =
+  let fits (item : Artifact_provider.provider) audience =
+    (match audience with
+     | None -> true
+     | Some audience -> List.mem audience item.audiences)
+    && List.for_all (fun need -> List.mem need item.capabilities) needs
+  in
+  if fits provider (Some visibility) then Ok ()
+  else
+    let lacks =
+      List.filter
+        (fun need -> not (List.mem need provider.capabilities))
+        needs
+      @
+      if List.mem visibility provider.audiences then []
+      else [ visibility ^ " artifacts" ]
+    in
+    let capable =
+      List.filter (fun item -> fits item chosen) (artifact_providers ())
+    in
+    Error
+      (artifact_invalid ~field:"provider"
+         (Printf.sprintf
+            "Provider %s can't publish this artifact: it doesn't \
+             support %s. %s"
+            provider.id (String.concat ", " lacks)
+            (match capable with
+             | [] -> "No active provider can."
+             | capable ->
+                 Printf.sprintf "Active providers that can: %s."
+                   (String.concat ", "
+                      (List.map
+                         (fun p -> p.Artifact_provider.id)
+                         capable)))))
+
+(* destinationOf: saved approvals match destinations as rules, so
+   one with a wildcard would approve more than itself. *)
+let artifact_destination_of (provider : Artifact_provider.provider) =
+  match provider.destination () with
+  | Error message -> Error (artifact_provider_error provider message)
+  | Ok destination ->
+      if String.contains destination '*' || String.contains destination '?'
+      then
+        Error
+          (artifact_provider_error provider
+             (Printf.sprintf "Destination %s must not contain * or ?"
+                destination))
+      else Ok destination
+
+(* requireDestination: an artifact pinned elsewhere is never
+   changed or forgotten from here; one published before
+   destinations were pinned takes the current one only once the
+   provider reads it there. *)
+let artifact_require_destination (provider : Artifact_provider.provider)
+    item =
+  match artifact_destination_of provider with
+  | Error _ as error -> error
+  | Ok destination -> (
+      let pinned = string_field item "destination" in
+      let id =
+        Option.value (string_field (artifact_info_json item) "id")
+          ~default:""
+      in
+      match pinned with
+      | Some pinned when pinned = destination -> Ok destination
+      | None | Some "" ->
+          if
+            provider.id = "local"
+            || (match provider.read id with Ok _ -> true | Error _ -> false)
+          then Ok destination
+          else
+            Error
+              (artifact_invalid ~field:"provider"
+                 (Printf.sprintf
+                    "Provider %s couldn't confirm artifact %s at %s, \
+                     so it isn't changed or deleted there."
+                    provider.id id destination))
+      | Some pinned ->
+          Error
+            (artifact_invalid ~field:"provider"
+               (Printf.sprintf
+                  "Artifact %s was published to %s, but provider %s \
+                   now publishes to %s. Switch back to change or \
+                   delete it."
+                  id pinned provider.id destination)))
+
+(* bundle.input assets: the public assets folder stripped; with
+   no manifest every file is public except artifact.json. *)
+let artifact_bundle_assets (bundle : artifact_bundle) =
+  match bundle.manifest.assets with
+  | None ->
+      if List.mem_assoc artifact_manifest_file bundle.published then
+        List.filter
+          (fun (path, _) -> path <> artifact_manifest_file)
+          bundle.published
+      else bundle.published
+  | Some assets ->
+      let prefix = assets ^ "/" in
+      List.filter_map
+        (fun (path, content) ->
+          if
+            String.length path > String.length prefix
+            && String.sub path 0 (String.length prefix) = prefix
+          then
+            Some
+              ( String.sub path (String.length prefix)
+                  (String.length path - String.length prefix),
+                content )
+          else None)
+        bundle.published
+
 let artifact_handler state request operation params =
   let directory = location_directory state request in
   let loc value = location_data_at directory value in
@@ -6496,22 +6649,39 @@ let artifact_handler state request operation params =
       in
       match operation with
       | "experimental.artifacts.providers" ->
-          Some
-            (loc
-               (Json.Array
-                  [
-                    Json.Object
-                      [
-                        ("id", Json.String "local");
-                        ("name", Json.String "Local");
-                        ( "capabilities",
-                          Json.Array [ Json.String "static" ] );
-                        ( "audiences",
-                          Json.Array [ Json.String "local" ] );
-                        ("defaultAudience", Json.String "local");
-                        ("default", Json.Bool true);
-                      ];
-                  ]))
+          let default_id = artifact_default_provider_id () in
+          let providers =
+            artifact_providers ()
+            |> List.sort (fun a b ->
+                   match
+                     ( a.Artifact_provider.id = default_id,
+                       b.Artifact_provider.id = default_id )
+                   with
+                   | true, false -> -1
+                   | false, true -> 1
+                   | _ -> String.compare a.name b.name)
+            |> List.map (fun (provider : Artifact_provider.provider) ->
+                   Json.Object
+                     [
+                       ("id", Json.String provider.id);
+                       ("name", Json.String provider.name);
+                       ( "capabilities",
+                         Json.Array
+                           (List.map
+                              (fun c -> Json.String c)
+                              provider.capabilities) );
+                       ( "audiences",
+                         Json.Array
+                           (List.map
+                              (fun a -> Json.String a)
+                              provider.audiences) );
+                       ( "defaultAudience",
+                         Json.String provider.default_audience );
+                       ( "default",
+                         Json.Bool (provider.id = default_id) );
+                     ])
+          in
+          Some (loc (Json.Array providers))
       | "experimental.artifacts.list" ->
           let session_id = Http_server.query_param request "sessionID" in
           let provider = Http_server.query_param request "provider" in
@@ -6546,115 +6716,255 @@ let artifact_handler state request operation params =
                     (artifact_invalid ~field:"files"
                        "Artifact must include at least one file")
               | Some title, Some files -> (
-                  let provider =
-                    Option.value (string_field payload "provider")
-                      ~default:"local"
-                  in
-                  if provider <> "local" then
-                    Some
-                      (error "ProviderNotFoundError"
-                         [ ("providerID", Json.String provider) ]
-                         ("Artifact provider not found: " ^ provider))
-                  else
-                    match normalize_artifact_files files with
-                    | Error response -> Some response
-                    | Ok files -> (
-                        match
-                          read_artifact_bundle files
-                            (string_field payload "entry") None
-                        with
-                        | Error response -> Some response
-                        | Ok bundle -> (
-                            let visibility =
-                              Option.value
-                                (string_field payload "visibility")
-                                ~default:"local"
-                            in
-                            match
-                              require_artifact_support bundle.needs
-                                visibility
-                            with
-                            | Error response -> Some response
-                            | Ok () ->
-                                let id = next_id state "art" in
-                                let now = now_ms () in
-                                let info =
-                                  Json.Object
-                                    ([
-                                       ("id", Json.String id);
-                                       ("provider", Json.String provider);
-                                     ]
-                                    @ (match
-                                         string_field payload "sessionID"
-                                       with
-                                      | Some session_id ->
-                                          [
-                                            ( "sessionID",
-                                              Json.String session_id );
-                                          ]
-                                      | None -> [])
-                                    @ [
-                                        ("title", Json.String title);
-                                        ( "entry",
-                                          Json.String bundle.entry );
-                                        ( "url",
-                                          Json.String
-                                            ("/api/experimental/artifacts/"
-                                            ^ id ^ "/view/") );
-                                        ( "visibility",
-                                          Json.String visibility );
-                                        ( "time",
-                                          Json.Object
-                                            [
-                                              ( "created",
-                                                Json.Number
-                                                  (string_of_int now) );
-                                              ( "updated",
-                                                Json.Number
-                                                  (string_of_int now) );
-                                            ] );
-                                      ])
-                                in
-                                let item =
-                                  Json.Object
-                                    [
-                                      ("info", info);
-                                      ( "files",
+                  match normalize_artifact_files files with
+                  | Error response -> Some response
+                  | Ok files -> (
+                      match
+                        read_artifact_bundle files
+                          (string_field payload "entry") None
+                      with
+                      | Error response -> Some response
+                      | Ok bundle -> (
+                          match
+                            artifact_resolve_provider
+                              (string_field payload "provider")
+                          with
+                          | Error response -> Some response
+                          | Ok provider -> (
+                              let visibility =
+                                Option.value
+                                  (string_field payload "visibility")
+                                  ~default:provider.default_audience
+                              in
+                              match
+                                artifact_require_support provider
+                                  bundle.needs visibility
+                                  (string_field payload "visibility")
+                              with
+                              | Error response -> Some response
+                              | Ok () -> (
+                                  let id = next_id state "art" in
+                                  (* Non-local publish goes through
+                                     the provider first; a refusal
+                                     records nothing. *)
+                                  let published =
+                                    if provider.id = "local" then
+                                      Ok
+                                        ( "/api/experimental/artifacts/"
+                                          ^ id ^ "/view/",
+                                          "local" )
+                                    else
+                                      match
+                                        artifact_destination_of provider
+                                      with
+                                      | Error response -> Error response
+                                      | Ok destination -> (
+                                          match
+                                            provider.create
+                                              {
+                                                Artifact_provider.id;
+                                                title;
+                                                entry = bundle.entry;
+                                                assets =
+                                                  artifact_bundle_assets
+                                                    bundle;
+                                                session_id =
+                                                  string_field payload
+                                                    "sessionID";
+                                              }
+                                          with
+                                          | Ok url ->
+                                              Ok (url, destination)
+                                          | Error message ->
+                                              Error
+                                                (artifact_provider_error
+                                                   provider message))
+                                  in
+                                  match published with
+                                  | Error response -> Some response
+                                  | Ok (url, destination) ->
+                                      let now = now_ms () in
+                                      let info =
                                         Json.Object
-                                          (List.map
-                                             (fun (path, content) ->
-                                               (path, Json.String content))
-                                             bundle.published) );
-                                      ( "projectID",
-                                        Json.String state.project_id );
-                                      ("directory", Json.String directory);
-                                      ("destination", Json.String "local");
-                                      ( "manifest",
-                                        manifest_json bundle.manifest );
-                                    ]
-                                in
-                                artifacts := item :: !artifacts;
-                                persist_artifact state item;
-                                Some (loc info))))))
+                                          ([
+                                             ("id", Json.String id);
+                                             ( "provider",
+                                               Json.String provider.id );
+                                           ]
+                                          @ (match
+                                               string_field payload
+                                                 "sessionID"
+                                             with
+                                            | Some session_id ->
+                                                [
+                                                  ( "sessionID",
+                                                    Json.String session_id );
+                                                ]
+                                            | None -> [])
+                                          @ [
+                                              ("title", Json.String title);
+                                              ( "entry",
+                                                Json.String bundle.entry );
+                                              ("url", Json.String url);
+                                              ( "visibility",
+                                                Json.String visibility );
+                                              ( "time",
+                                                Json.Object
+                                                  [
+                                                    ( "created",
+                                                      Json.Number
+                                                        (string_of_int now) );
+                                                    ( "updated",
+                                                      Json.Number
+                                                        (string_of_int now) );
+                                                  ] );
+                                            ])
+                                      in
+                                      let item =
+                                        Json.Object
+                                          [
+                                            ("info", info);
+                                            ( "files",
+                                              Json.Object
+                                                (List.map
+                                                   (fun (path, content) ->
+                                                     ( path,
+                                                       Json.String content ))
+                                                   bundle.published) );
+                                            ( "projectID",
+                                              Json.String state.project_id );
+                                            ( "directory",
+                                              Json.String directory );
+                                            ( "destination",
+                                              Json.String destination );
+                                            ( "manifest",
+                                              manifest_json bundle.manifest );
+                                          ]
+                                      in
+                                      artifacts := item :: !artifacts;
+                                      persist_artifact state item;
+                                      Some (loc info))))))))
       | "experimental.artifacts.get" -> (
           match find () with
           | None -> Some (artifact_not_found artifact_id)
-          | Some item ->
-              (* the local provider has no live read: the snapshot
-                 saved at publish is what get returns *)
-              let included, omitted =
-                inline_artifact_files (artifact_files_of_item item)
-                  (artifact_snapshot_entry item)
+          | Some item -> (
+              let info = artifact_info_json item in
+              let provider_id =
+                Option.value (string_field info "provider")
+                  ~default:"local"
               in
-              Some
-                (loc
-                   (Json.Object
-                      [
-                        ("info", artifact_info_json item);
-                        ("files", Json.Object included);
-                        ("omitted", Json.Object omitted);
-                        ("source", Json.String "snapshot");
-                      ])))
+              let snapshot = artifact_files_of_item item in
+              (* A live copy pinned elsewhere is another artifact,
+                 so read the snapshot instead (artifact.ts get). *)
+              let live_provider =
+                if provider_id = "local" then None
+                else
+                  match artifact_resolve_provider (Some provider_id) with
+                  | Error _ -> None
+                  | Ok provider -> (
+                      match string_field item "destination" with
+                      | None | Some "" -> Some provider
+                      | Some pinned -> (
+                          match artifact_destination_of provider with
+                          | Ok destination when destination = pinned ->
+                              Some provider
+                          | _ -> None))
+              in
+              match live_provider with
+              | None ->
+                  if provider_id <> "local" && snapshot = [] then
+                    Some
+                      (error "ProviderNotFoundError"
+                         [ ("providerID", Json.String provider_id) ]
+                         ("Artifact provider not found: " ^ provider_id))
+                  else
+                    let included, omitted =
+                      inline_artifact_files snapshot
+                        (artifact_snapshot_entry item)
+                    in
+                    Some
+                      (loc
+                         (Json.Object
+                            [
+                              ("info", info);
+                              ("files", Json.Object included);
+                              ("omitted", Json.Object omitted);
+                              ("source", Json.String "snapshot");
+                            ]))
+              | Some provider -> (
+                  match provider.read artifact_id with
+                  | Error message ->
+                      Some (artifact_provider_error provider message)
+                  | Ok live ->
+                      (* The host serves only public assets: the
+                         live copy replaces those and keeps
+                         artifact.json and server files. *)
+                      let manifest =
+                        manifest_of_json (Json.find "manifest" item)
+                      in
+                      let kept =
+                        if
+                          List.mem_assoc artifact_manifest_file snapshot
+                        then
+                          List.filter
+                            (fun (path, _) ->
+                              match manifest.assets with
+                              | None -> false
+                              | Some assets ->
+                                  not (artifact_within assets path))
+                            snapshot
+                        else []
+                      in
+                      let live =
+                        List.map
+                          (fun (path, content) ->
+                            ( (match manifest.assets with
+                               | Some assets -> assets ^ "/" ^ path
+                               | None -> path),
+                              content ))
+                          live
+                      in
+                      let files = kept @ live in
+                      let refreshed =
+                        Json.Object
+                          (List.map
+                             (fun (key, value) ->
+                               if key = "files" then
+                                 ( key,
+                                   Json.Object
+                                     (List.map
+                                        (fun (path, content) ->
+                                          (path, Json.String content))
+                                        files) )
+                               else (key, value))
+                             (match item with
+                              | Json.Object fields -> fields
+                              | _ -> []))
+                      in
+                      artifacts :=
+                        List.map
+                          (fun candidate ->
+                            if
+                              string_field
+                                (artifact_info_json candidate) "id"
+                              = Some artifact_id
+                            then refreshed
+                            else candidate)
+                          !artifacts;
+                      persist_artifact state refreshed;
+                      let included, omitted =
+                        inline_artifact_files files
+                          (artifact_snapshot_entry item)
+                      in
+                      Some
+                        (loc
+                           (Json.Object
+                              [
+                                ("info", info);
+                                ("files", Json.Object included);
+                                ("omitted", Json.Object omitted);
+                                ("source", Json.String "live");
+                              ])))))
       | "experimental.artifacts.update" -> (
           match find () with
           | None -> Some (artifact_not_found artifact_id)
@@ -6746,30 +7056,100 @@ let artifact_handler state request operation params =
                            with
                           | Error response -> Some response
                           | Ok bundle -> (
-                              let visibility =
+                              let provider_id =
                                 Option.value
                                   (string_field
-                                     (artifact_info_json item)
-                                     "visibility")
+                                     (artifact_info_json item) "provider")
                                   ~default:"local"
                               in
                               match
-                                require_artifact_support bundle.needs
-                                  visibility
+                                artifact_resolve_provider
+                                  (Some provider_id)
                               with
                               | Error response -> Some response
-                              | Ok () ->
+                              | Ok provider -> (
+                                  (* Only a create picks the audience:
+                                     an update never publishes wider
+                                     than the artifact was. *)
+                                  let visibility =
+                                    Option.value
+                                      (string_field
+                                         (artifact_info_json item)
+                                         "visibility")
+                                      ~default:provider.default_audience
+                                  in
+                                  match
+                                    artifact_require_support provider
+                                      bundle.needs visibility
+                                      (Some visibility)
+                                  with
+                                  | Error response -> Some response
+                                  | Ok () -> (
+                                      let published =
+                                        if provider.id = "local" then
+                                          Ok (None, "local")
+                                        else
+                                          match
+                                            artifact_require_destination
+                                              provider item
+                                          with
+                                          | Error response ->
+                                              Error response
+                                          | Ok destination -> (
+                                              match
+                                                provider.update artifact_id
+                                                  {
+                                                    Artifact_provider.id =
+                                                      artifact_id;
+                                                    title;
+                                                    entry = bundle.entry;
+                                                    assets =
+                                                      artifact_bundle_assets
+                                                        bundle;
+                                                    session_id =
+                                                      (match
+                                                         string_field
+                                                           payload
+                                                           "sessionID"
+                                                       with
+                                                       | Some _ as value ->
+                                                           value
+                                                       | None ->
+                                                           string_field
+                                                             (artifact_info_json
+                                                                item)
+                                                             "sessionID");
+                                                  }
+                                              with
+                                              | Ok url ->
+                                                  Ok
+                                                    ( Some url,
+                                                      destination )
+                                              | Error message ->
+                                                  Error
+                                                    (artifact_provider_error
+                                                       provider message))
+                                      in
+                                      match published with
+                                      | Error response -> Some response
+                                      | Ok (url, destination) ->
                                   let info = artifact_info_json item in
                                   let now = now_ms () in
                                   let info =
                                     merge
                                       (Json.Object
-                                         [
+                                         ([ 
                                            ("title", Json.String title);
                                            ( "entry",
                                              Json.String bundle.entry );
                                            ( "visibility",
                                              Json.String visibility );
+                                         ]
+                                         @ (match url with
+                                            | Some url ->
+                                                [ ("url", Json.String url) ]
+                                            | None -> [])
+                                         @ [
                                            ( "time",
                                              Json.Object
                                                [
@@ -6789,7 +7169,7 @@ let artifact_handler state request operation params =
                                                    Json.Number
                                                      (string_of_int now) );
                                                ] );
-                                         ])
+                                         ]))
                                       info
                                   in
                                   let updated =
@@ -6806,12 +7186,13 @@ let artifact_handler state request operation params =
                                          ( "manifest",
                                            manifest_json bundle.manifest );
                                        ]
+                                      @ [ ("destination", Json.String destination) ]
                                       @ List.filter
                                           (fun (key, _) ->
                                             List.mem key
                                               [
                                                 "projectID"; "directory";
-                                                "destination"; "receipt";
+                                                "receipt";
                                               ])
                                           (match item with
                                            | Json.Object fields -> fields
@@ -6829,19 +7210,44 @@ let artifact_handler state request operation params =
                                         else candidate)
                                       !artifacts;
                                   persist_artifact state updated;
-                                  Some (loc info)))))))
-      | "experimental.artifacts.delete" ->
-          if find () = None then Some (artifact_not_found artifact_id)
-          else begin
-            artifacts :=
-              List.filter
-                (fun item ->
-                  string_field (artifact_info_json item) "id"
-                  <> Some artifact_id)
-                !artifacts;
-            delete_artifact state artifact_id;
-            Some no_content
-          end
+                                  Some (loc info)))))))))
+      | "experimental.artifacts.delete" -> (
+          match find () with
+          | None -> Some (artifact_not_found artifact_id)
+          | Some item -> (
+              let provider_id =
+                Option.value
+                  (string_field (artifact_info_json item) "provider")
+                  ~default:"local"
+              in
+              (* Keeps the record unless its host deleted the
+                 artifact (artifact.ts remove). *)
+              let removed =
+                if provider_id = "local" then Ok ()
+                else
+                  match artifact_resolve_provider (Some provider_id) with
+                  | Error response -> Error response
+                  | Ok provider -> (
+                      match artifact_require_destination provider item with
+                      | Error response -> Error response
+                      | Ok _ -> (
+                          match provider.delete artifact_id with
+                          | Ok () -> Ok ()
+                          | Error message ->
+                              Error
+                                (artifact_provider_error provider message)))
+              in
+              match removed with
+              | Error response -> Some response
+              | Ok () ->
+                  artifacts :=
+                    List.filter
+                      (fun candidate ->
+                        string_field (artifact_info_json candidate) "id"
+                        <> Some artifact_id)
+                      !artifacts;
+                  delete_artifact state artifact_id;
+                  Some no_content))
       | "experimental.artifacts.view" -> (
           match find () with
           | None -> Some (artifact_not_found artifact_id)

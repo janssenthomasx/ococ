@@ -446,8 +446,8 @@ and openapi_generated_response () =
    /openapi.json go to the API. Missing static assets 404
    no-store; other paths fall back to index.html with ETag
    revalidation, CSP and nosniff. The embedded bundle bytes
-   beyond the shell snapshot are not carried, so static files
-   always miss here. *)
+   beyond the shell snapshot are not carried; OPENCODE_WEB_DIR
+   disk assets (app-assets.ts) fill them in on demand. *)
 (* Embedded web assets (cli app-assets.ts): raw files plus their
    brotli-compressed variants as embedded at build time. Only the
    shell snapshot is carried by default; register_web_assets
@@ -458,6 +458,69 @@ let web_brotli_assets : (string * string) list ref = ref []
 let register_web_assets ~files ~brotli =
   web_assets := files;
   web_brotli_assets := brotli
+
+(* app-assets.ts diskAssets: OPENCODE_WEB_DIR resolves assets on
+   demand, so a running server picks up the first build, newly
+   generated snippets, removed files and overwritten bytes
+   without restarting. .br/.map never serve from disk, and the
+   target must stay under the root. Registered (embedded) assets
+   win over disk, as the embedded archive wins in load(). *)
+let web_disk_root : string option ref = ref None
+
+let register_web_disk_root root =
+  let root = String.trim root in
+  web_disk_root := if root = "" then None else Some root
+
+let load_web_bundle_from_env () =
+  match Sys.getenv_opt "OPENCODE_WEB_DIR" with
+  | Some root -> register_web_disk_root root
+  | None -> ()
+
+let web_disk_asset key =
+  let root =
+    match !web_disk_root with
+    | Some _ as root -> root
+    | None -> (
+        match Sys.getenv_opt "OPENCODE_WEB_DIR" with
+        | Some root when String.trim root <> "" -> Some (String.trim root)
+        | _ -> None)
+  in
+  match root with
+  | None -> None
+  | Some root ->
+      let ends suffix =
+        let n = String.length key and m = String.length suffix in
+        n >= m && String.sub key (n - m) m = suffix
+      in
+      if key = "" || ends ".br" || ends ".map" then None
+      else
+        (* Resolve ./ and ../ segments lexically; refuse escape. *)
+        let segments =
+          List.fold_left
+            (fun acc segment ->
+              match (acc, segment) with
+              | None, _ -> None
+              | Some [], ".." -> None
+              | Some (_ :: rest), ".." -> Some rest
+              | Some acc, ("" | ".") -> Some acc
+              | Some acc, segment -> Some (segment :: acc))
+            (Some []) (String.split_on_char '/' key)
+        in
+        (match segments with
+         | None | Some [] -> None
+         | Some segments ->
+             let target =
+               List.fold_left Filename.concat root (List.rev segments)
+             in
+             (try
+                if (Unix.stat target).Unix.st_kind <> Unix.S_REG then None
+                else
+                  let channel = open_in_bin target in
+                  let length = in_channel_length channel in
+                  let body = really_input_string channel length in
+                  close_in channel;
+                  Some body
+              with _ -> None))
 
 let web_ui_response request =
   let path = request.path in
@@ -486,7 +549,10 @@ let web_ui_response request =
     in
     let files =
       if List.mem_assoc "index.html" !web_assets then !web_assets
-      else ("index.html", shell) :: !web_assets
+      else
+        ( "index.html",
+          Option.value (web_disk_asset "index.html") ~default:shell )
+        :: !web_assets
     in
     (* serveUI: a browser that takes brotli gets the embedded
        bytes as they are; the HTML stays decoded so CSP
@@ -501,7 +567,10 @@ let web_ui_response request =
     let requested =
       match encoded with
       | Some _ as hit -> hit
-      | None -> List.assoc_opt key files
+      | None -> (
+          match List.assoc_opt key files with
+          | Some _ as hit -> hit
+          | None -> web_disk_asset key)
     in
     if Server9.is_static_asset_path key && requested = None then
       Some

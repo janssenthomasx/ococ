@@ -122,7 +122,7 @@ let gates_of ~machines ~automations ~artifacts ~session_search :
 let artifact_local_prompt = Artifact_provider.local_prompt
 
 let artifact_providers : Artifact_provider.registry ref =
-  ref (Artifact_provider.create_registry ())
+  Artifact_provider.active
 
 let artifact_create_description () =
   match

@@ -5653,9 +5653,9 @@ let maybe_generate_title ctx ~session ~model =
              ())
   | _ -> ()
 
-(* Serve SSE producer (set by serve_with_events): turn events
-   that are ephemeral on the bus (session.tool.progress) publish
-   through it while a serve turn runs. *)
+(* Serve SSE producer (set by serve_with_events): the whole serve
+   turn publishes through it (execution/status/step/text/reasoning/
+   tool events on the SSE bus, publish-stream-event.ts). *)
 let serve_event_producer : Server_events.t option ref = ref None
 
 let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
@@ -5694,29 +5694,38 @@ and wake_session ctx ?current_session_id session_id =
                     in
                     let events = ref [] in
                     (* assistantMessageID is known at step start in
-                       the original; pre-generate it so ephemeral
-                       session.tool.progress frames name the message
-                       that settles below. *)
+                       the original; pre-generate it so the bus
+                       frames name the message that settles below.
+                       Later steps rotate it in the publisher. *)
                     let assistant_message_id = Message.create_id () in
+                    let publisher =
+                      Option.map
+                        (fun producer ->
+                          Server_events.turn_publisher producer
+                            ~session_id ~agent:agent_id ~model
+                            ~assistant_message_id)
+                        !serve_event_producer
+                    in
+                    Option.iter Server_events.turn_begin publisher;
                     let emit event =
                       events := event :: !events;
-                      match event with
-                      | Turn.Tool_progress { id; metadata } -> (
-                          match !serve_event_producer with
-                          | Some producer ->
-                              Server_events.tool_progress producer
-                                ~session_id ~assistant_message_id ~id
-                                ~metadata:
-                                  (Session_cmd.json_of_message_json
-                                     (Message.Object metadata))
-                          | None -> ())
-                      | _ -> ()
+                      match (publisher, event) with
+                      | Some publisher, Turn.Step_start { index } ->
+                          Server_events.turn_step_start publisher ~index
+                      | Some publisher, event ->
+                          Server_events.turn_publish_event publisher event
+                      | None, _ -> ()
                     in
                     (match
                        stream_turn ~ask:Permission.wait_reply ctx ~session
                          ~agent_id ~model ~emit
                      with
                      | Ok () -> (
+                         Option.iter
+                           (fun publisher ->
+                             Server_events.turn_finish publisher
+                               ~outcome:(Ok ()))
+                           publisher;
                          match
                            Turn.complete (Turn.fold (List.rev !events))
                          with
@@ -5724,7 +5733,13 @@ and wake_session ctx ?current_session_id session_id =
                              ignore
                                (Session.add_message session
                                   (Message.assistant
-                                     ~id:assistant_message_id
+                                     ~id:
+                                       (match publisher with
+                                        | Some publisher ->
+                                            Server_events
+                                            .turn_assistant_message_id
+                                              publisher
+                                        | None -> assistant_message_id)
                                      ~agent:agent_id ~model
                                      ~finish:
                                        (Turn.finish_reason_to_string
@@ -5735,6 +5750,13 @@ and wake_session ctx ?current_session_id session_id =
                                ~outcome:"succeeded" ~reason:"user"
                          | Error _ -> ())
                      | Error message ->
+                         Option.iter
+                           (fun publisher ->
+                             Server_events.turn_finish publisher
+                               ~outcome:
+                                 (Error
+                                    (Message.error_of_message message)))
+                           publisher;
                          Session.record_turn_failure ~agent:agent_id ~model
                            session message);
                     persist_session ctx session
@@ -10338,6 +10360,9 @@ let start_config_watcher ctx ~paths ~directory =
 let () = config_watcher_hook := Some start_config_watcher
 
 let serve_with_events paths options server_ctx =
+  (* app-assets.ts load(): OPENCODE_WEB_DIR disk bundle registers
+     for serveUI; embedded assets win when present. *)
+  Http_server.load_web_bundle_from_env ();
   match Service.resolve_serve paths options with
   | Error _ as error -> error
   | Ok resolved -> (
@@ -11486,6 +11511,10 @@ let serve_command args =
                     turn beside the server; one turn per session at
                     a time, later prompts are picked up from history
                     by the next wake. *)
+                 (* Artifact providers for the server routes too:
+                    local plus Console while connected, Console
+                    default then (artifact.ts registry). *)
+                 ignore (refresh_artifact_providers ctx);
                  let prompt_wake = wake_session ctx in
                  compaction_wake_hook :=
                    Some

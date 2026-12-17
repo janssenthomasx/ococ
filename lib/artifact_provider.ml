@@ -46,6 +46,11 @@ type registry = {
 
 let create_registry () = { providers = []; default_id = None }
 
+(* The active registry (artifact.ts State): the CLI fills it with
+   the local provider plus plugin providers; the tool namespace
+   and the server artifact routes read the same set. *)
+let active : registry ref = ref (create_registry ())
+
 let add registry provider =
   registry.providers <-
     List.filter (fun existing -> existing.id <> provider.id) registry.providers

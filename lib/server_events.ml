@@ -139,6 +139,11 @@ let publish producer ~type_ ~data =
   | Some event -> Server_gap.push_watch Server_gap.default_state event
   | None -> ()
 
+(* JSON numbers: string_of_float 0. is "0.", invalid JSON. *)
+let json_number_float value =
+  Json.Number
+    (if Float.is_finite value then Printf.sprintf "%.17g" value else "0")
+
 let opt name value fields =
   match value with Some value -> fields @ [ (name, value) ] | None -> fields
 
@@ -333,7 +338,7 @@ let step_ended producer ~session_id ~assistant_message_id ~finish ?raw_finish
          |> opt "native" native
          |> fun fields ->
          fields
-         @ [ ("cost", Json.Number (string_of_float cost)); ("tokens", tokens) ]
+         @ [ ("cost", json_number_float cost); ("tokens", tokens) ]
          |> opt_string "snapshot" snapshot
          |> opt "files"
               (Option.map
@@ -355,7 +360,7 @@ let step_failed producer ~session_id ~assistant_message_id ~error ?finish
          |> opt_string "rawFinish" raw_finish
          |> opt "native" native
          |> opt "cost"
-              (Option.map (fun c -> Json.Number (string_of_float c)) cost)
+              (Option.map (fun c -> json_number_float c) cost)
          |> opt "tokens" tokens
          |> opt_string "snapshot" snapshot
          |> opt "files"
@@ -569,7 +574,7 @@ let compaction_ended producer ~session_id ~summary ?reason ?model
                 ])
             native_messages)
     |> opt "cost"
-         (Option.map (fun cost -> Json.Number (string_of_float cost)) cost)
+         (Option.map (fun cost -> json_number_float cost) cost)
     |> opt "tokens"
          (Option.map
             (fun tokens ->
@@ -600,7 +605,7 @@ let usage_updated producer ~session_id ~cost ~tokens =
     ~data:
       (Json.Object
          (base session_id
-         @ [ ("cost", Json.Number (string_of_float cost)); ("tokens", tokens) ]))
+         @ [ ("cost", json_number_float cost); ("tokens", tokens) ]))
 
 (* --- permission --- *)
 
@@ -714,6 +719,726 @@ let publish_multistep_event producer (event : Runner_multistep.event) =
   | Runner_multistep.Compaction_completed { session_id; summary } ->
       compaction_ended producer ~session_id ~summary ()
   | Runner_multistep.Compaction_skipped _ -> ()
+
+
+(* --- turn publisher (session/runner/publish-stream-event.ts) ---
+
+   One publisher per serve turn: provider Turn events fold into the
+   session.* stream on the SSE bus. Text/reasoning deltas batch for
+   100ms (a timer flushes held deltas; block starts/ends flush
+   first so published order matches the model's). Step.Ended is
+   deferred until local tools settle (the next step start or the
+   turn end), as step.ts publishes it after the tool fibers join.
+   Invariant violations in provider data (duplicate starts, delta
+   before start) drop the offending event instead of dying: the
+   fold in Turn already tolerates them for the settled message. *)
+
+type turn_fragment = {
+  ordinal : int;
+  mutable values : string list;
+  mutable pending : string;
+  mutable native : Turn.native;
+}
+
+type turn_tool = {
+  name : string;
+  mutable called : bool;
+  mutable settled : bool;
+  mutable provider_executed : bool;
+  mutable progress : (string * Message.json) list option;
+  mutable input_text : string list;
+  mutable input_open : bool;
+  mutable received : bool;
+  mutable malformed_raw : string option;
+}
+
+type turn_publisher = {
+  producer : t;
+  session_id : string;
+  agent : string;
+  model : Message.model_ref;
+  mutex : Mutex.t;
+  mutable assistant_message_id : string;
+  mutable step_started : bool;
+  mutable first_token : bool;
+  mutable streamed : bool;
+  mutable started_at : int64;
+  text_fragments : (string, turn_fragment) Hashtbl.t;
+  reasoning_fragments : (string, turn_fragment) Hashtbl.t;
+  mutable next_text_ordinal : int;
+  mutable next_reasoning_ordinal : int;
+  tools : (string, turn_tool) Hashtbl.t;
+  mutable pending_finish :
+    (Turn.finish_details * Turn.usage option * Turn.native) option;
+  mutable failure : Message.error option;
+  mutable closed : bool;
+}
+
+let turn_publisher producer ~session_id ~agent ~model
+    ~assistant_message_id =
+  {
+    producer;
+    session_id;
+    agent;
+    model;
+    mutex = Mutex.create ();
+    assistant_message_id;
+    step_started = false;
+    first_token = false;
+    streamed = false;
+    started_at = Message.now_ms ();
+    text_fragments = Hashtbl.create 4;
+    reasoning_fragments = Hashtbl.create 4;
+    next_text_ordinal = 0;
+    next_reasoning_ordinal = 0;
+    tools = Hashtbl.create 8;
+    pending_finish = None;
+    failure = None;
+    closed = false;
+  }
+
+let turn_assistant_message_id publisher = publisher.assistant_message_id
+
+let json_of_native = function
+  | None -> None
+  | Some fields ->
+      Some
+        (Session_cmd.json_of_message_json (Message.Object fields))
+
+let merge_native old fresh =
+  match (old, fresh) with
+  | None, fresh -> fresh
+  | old, None -> old
+  | Some old, Some fresh ->
+      Some
+        (List.filter (fun (key, _) -> not (List.mem_assoc key fresh)) old
+        @ fresh)
+
+(* Caller holds publisher.mutex. *)
+let turn_start_assistant publisher =
+  if not publisher.step_started then begin
+    publisher.step_started <- true;
+    step_started publisher.producer ~session_id:publisher.session_id
+      ~assistant_message_id:publisher.assistant_message_id
+      ~agent:publisher.agent ~model:publisher.model
+      ~started:publisher.started_at ()
+  end
+
+let turn_first_token publisher =
+  if not publisher.first_token then begin
+    publisher.first_token <- true;
+    turn_start_assistant publisher;
+    step_first_token publisher.producer ~session_id:publisher.session_id
+      ~assistant_message_id:publisher.assistant_message_id
+  end
+
+let turn_flush_pending publisher =
+  let flush fragments publish_delta =
+    Hashtbl.iter
+      (fun _ fragment ->
+        if fragment.pending <> "" then begin
+          let delta = fragment.pending in
+          fragment.pending <- "";
+          publish_delta fragment.ordinal delta
+        end)
+      fragments
+  in
+  flush publisher.text_fragments (fun ordinal delta ->
+      text_delta publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id ~ordinal
+        ~delta);
+  flush publisher.reasoning_fragments (fun ordinal delta ->
+      reasoning_delta publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id ~ordinal
+        ~delta)
+
+let turn_flush_fragments publisher =
+  turn_flush_pending publisher;
+  let end_all fragments publish_ended =
+    let ids = Hashtbl.fold (fun id _ acc -> id :: acc) fragments [] in
+    List.iter
+      (fun id ->
+        match Hashtbl.find_opt fragments id with
+        | None -> ()
+        | Some fragment ->
+            Hashtbl.remove fragments id;
+            publish_ended fragment
+              (String.concat "" (List.rev fragment.values)))
+      ids
+  in
+  end_all publisher.text_fragments (fun fragment text ->
+      text_ended publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id
+        ~ordinal:fragment.ordinal ~text
+        ?native:(json_of_native fragment.native) ());
+  end_all publisher.reasoning_fragments (fun fragment text ->
+      reasoning_ended publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id
+        ~ordinal:fragment.ordinal ~text
+        ?native:(json_of_native fragment.native) ());
+  Hashtbl.iter
+    (fun id tool ->
+      if tool.input_open then begin
+        tool.input_open <- false;
+        tool_input_ended publisher.producer
+          ~session_id:publisher.session_id
+          ~assistant_message_id:publisher.assistant_message_id ~id
+          ~text:(String.concat "" (List.rev tool.input_text))
+      end)
+    publisher.tools
+
+let turn_tokens_json (usage : Turn.usage option) =
+  let safe = function
+    | None -> 0.
+    | Some value -> if Float.is_finite value then max 0. value else 0.
+  in
+  let usage = Option.value usage ~default:Turn.empty_usage in
+  let output =
+    max 0.
+      (safe usage.outputTokens -. safe usage.reasoningTokens)
+  in
+  Session_cmd.json_of_message_json
+    (Message_json.tokens_to_json
+       {
+         Message.input = safe usage.nonCachedInputTokens;
+         output;
+         reasoning = safe usage.reasoningTokens;
+         cache_read = safe usage.cacheReadInputTokens;
+         cache_write = safe usage.cacheWriteInputTokens;
+       })
+
+(* Step.Ended / Step.Failed for the recorded finish/failure, once
+   tools have settled. Caller holds the mutex. *)
+let turn_publish_step_terminal publisher =
+  match (publisher.failure, publisher.pending_finish) with
+  | Some error, finish ->
+      publisher.failure <- None;
+      publisher.pending_finish <- None;
+      turn_start_assistant publisher;
+      let finish, raw_finish, native, cost, tokens =
+        match finish with
+        | Some (details, usage, native) ->
+            ( (if details.Turn.reason = Turn.Content_filter then
+                 Some "content-filter"
+               else None),
+              details.raw,
+              json_of_native native,
+              Option.map
+                (fun (usage : Turn.usage) ->
+                  Option.value usage.cost_usd ~default:0.)
+                usage,
+              Option.map (fun usage -> turn_tokens_json (Some usage)) usage )
+        | None -> (None, None, None, None, None)
+      in
+      step_failed publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id ~error
+        ?finish ?raw_finish ?native ?cost ?tokens ()
+  | None, Some (details, usage, native) ->
+      publisher.pending_finish <- None;
+      turn_start_assistant publisher;
+      step_ended publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id
+        ~finish:(Turn.finish_reason_to_string details.reason)
+        ?raw_finish:details.raw ?native:(json_of_native native)
+        ~cost:
+          (match usage with
+           | Some usage -> Option.value usage.cost_usd ~default:0.
+           | None -> 0.)
+        ~tokens:(turn_tokens_json usage) ()
+  | None, None -> ()
+
+let turn_fail_tool publisher id error ?metadata () =
+  match Hashtbl.find_opt publisher.tools id with
+  | Some tool when not tool.settled ->
+      tool.settled <- true;
+      let metadata =
+        match (tool.progress, metadata) with
+        | None, metadata -> metadata
+        | Some progress, None -> Some progress
+        | Some progress, Some own ->
+            Some
+              (List.filter
+                 (fun (key, _) -> not (List.mem_assoc key own))
+                 progress
+              @ own)
+      in
+      tool_failed publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id ~id ~error
+        ?metadata:
+          (Option.map
+             (fun fields ->
+               Session_cmd.json_of_message_json (Message.Object fields))
+             metadata)
+        ~executed:tool.provider_executed ()
+  | _ -> ()
+
+(* publish-stream-event INPUT_FAILURES wording. *)
+let turn_input_failure raw reason =
+  let type_, message =
+    match reason with
+    | `Malformed ->
+        ( "tool.input-json",
+          "The tool input could not be parsed as JSON, so the call \
+           was not executed. Reissue the call with valid JSON \
+           arguments." )
+    | `Length ->
+        ( "tool.input-incomplete",
+          "The tool call was not executed because the output token \
+           limit (stop reason: length) was reached before you could \
+           complete the arguments. Break large payloads into smaller \
+           tool calls and reissue the call with complete arguments." )
+    | `Incomplete ->
+        ( "tool.input-incomplete",
+          "Tool call arguments were not completed and were not \
+           executed. Reissue the call with complete arguments." )
+  in
+  let message =
+    if raw = "" then message
+    else
+      let excerpt =
+        if String.length raw > 2048 then String.sub raw 0 2048 else raw
+      in
+      Printf.sprintf
+        "%s\n\nInput excerpt (first %d of %d characters):\n%s%s" message
+        (String.length excerpt) (String.length raw) excerpt
+        (if String.length raw > String.length excerpt then "\n[truncated]"
+         else "")
+  in
+  { Message.type_; message; status = None; retryAfterMs = None }
+
+let turn_start_tool_input publisher ~id ~name ~provider_executed =
+  match Hashtbl.find_opt publisher.tools id with
+  | Some tool -> if tool.name = name then Some tool else None
+  | None ->
+      turn_start_assistant publisher;
+      let tool =
+        {
+          name;
+          called = false;
+          settled = false;
+          provider_executed;
+          progress = None;
+          input_text = [];
+          input_open = true;
+          received = false;
+          malformed_raw = None;
+        }
+      in
+      Hashtbl.replace publisher.tools id tool;
+      turn_flush_pending publisher;
+      tool_input_started publisher.producer
+        ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id ~id ~name;
+      Some tool
+
+let turn_end_tool_input publisher ~id ~value =
+  match Hashtbl.find_opt publisher.tools id with
+  | Some tool when tool.input_open ->
+      tool.input_open <- false;
+      let text =
+        Option.value value
+          ~default:(String.concat "" (List.rev tool.input_text))
+      in
+      tool_input_ended publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id ~id ~text
+  | _ -> ()
+
+(* Held deltas flush on a 100ms timer while the step runs, as the
+   original fragment timers do. One thread per publisher, ending
+   when the turn closes. *)
+let turn_arm_delta_timer publisher =
+  ignore
+    (Thread.create
+       (fun () ->
+         let rec loop () =
+           Thread.delay 0.1;
+           Mutex.lock publisher.mutex;
+           let closed = publisher.closed in
+           if not closed then turn_flush_pending publisher;
+           Mutex.unlock publisher.mutex;
+           if not closed then loop ()
+         in
+         loop ())
+       ())
+
+let turn_begin publisher =
+  Mutex.lock publisher.mutex;
+  execution_started publisher.producer ~session_id:publisher.session_id;
+  status_busy publisher.producer ~session_id:publisher.session_id;
+  Mutex.unlock publisher.mutex;
+  turn_arm_delta_timer publisher
+
+(* A new provider step: settle the previous step's terminal event,
+   then rotate the assistant message id (each step is its own
+   assistant message in the original). The first step keeps the
+   caller's id so the settled final message matches. *)
+let turn_step_start publisher ~index =
+  Mutex.lock publisher.mutex;
+  if index > 1 then begin
+    turn_flush_fragments publisher;
+    (* Malformed calls settle at the step boundary (flush). *)
+    let malformed =
+      Hashtbl.fold
+        (fun id tool acc ->
+          match tool.malformed_raw with
+          | Some raw when not tool.settled -> (id, raw) :: acc
+          | _ -> acc)
+        publisher.tools []
+    in
+    List.iter
+      (fun (id, raw) ->
+        turn_fail_tool publisher id (turn_input_failure raw `Malformed) ())
+      malformed;
+    turn_publish_step_terminal publisher;
+    publisher.assistant_message_id <- Message.create_id ();
+    publisher.step_started <- false;
+    publisher.first_token <- false;
+    publisher.streamed <- false;
+    publisher.started_at <- Message.now_ms ();
+    publisher.next_text_ordinal <- 0;
+    publisher.next_reasoning_ordinal <- 0;
+    Hashtbl.clear publisher.tools
+  end;
+  Mutex.unlock publisher.mutex
+
+let turn_publish_event publisher (event : Turn.event) =
+  Mutex.lock publisher.mutex;
+  (match event with
+   | Turn.Step_start { index } ->
+       (* Handled by turn_step_start from the caller, which knows
+          the step boundary before provider events arrive. *)
+       ignore index
+   | Turn.Text_start { id; native } ->
+       turn_first_token publisher;
+       if not (Hashtbl.mem publisher.text_fragments id) then begin
+         let ordinal = publisher.next_text_ordinal in
+         publisher.next_text_ordinal <- ordinal + 1;
+         Hashtbl.replace publisher.text_fragments id
+           { ordinal; values = []; pending = ""; native };
+         turn_flush_pending publisher;
+         turn_start_assistant publisher;
+         text_started publisher.producer ~session_id:publisher.session_id
+           ~assistant_message_id:publisher.assistant_message_id ~ordinal
+       end
+   | Turn.Text_delta { id; text; native } -> (
+       match Hashtbl.find_opt publisher.text_fragments id with
+       | Some fragment ->
+           fragment.values <- text :: fragment.values;
+           fragment.pending <- fragment.pending ^ text;
+           fragment.native <- merge_native fragment.native native
+       | None -> ())
+   | Turn.Text_end { id; text; native } -> (
+       match Hashtbl.find_opt publisher.text_fragments id with
+       | Some fragment ->
+           turn_flush_pending publisher;
+           Hashtbl.remove publisher.text_fragments id;
+           text_ended publisher.producer ~session_id:publisher.session_id
+             ~assistant_message_id:publisher.assistant_message_id
+             ~ordinal:fragment.ordinal
+             ~text:
+               (Option.value text
+                  ~default:(String.concat "" (List.rev fragment.values)))
+             ?native:
+               (json_of_native (merge_native fragment.native native))
+             ()
+       | None -> ())
+   | Turn.Reasoning_start { id; native } ->
+       turn_first_token publisher;
+       if not (Hashtbl.mem publisher.reasoning_fragments id) then begin
+         let ordinal = publisher.next_reasoning_ordinal in
+         publisher.next_reasoning_ordinal <- ordinal + 1;
+         Hashtbl.replace publisher.reasoning_fragments id
+           { ordinal; values = []; pending = ""; native };
+         turn_flush_pending publisher;
+         turn_start_assistant publisher;
+         reasoning_started publisher.producer
+           ~session_id:publisher.session_id
+           ~assistant_message_id:publisher.assistant_message_id ~ordinal
+           ?native:(json_of_native native) ()
+       end
+   | Turn.Reasoning_delta { id; text; native } -> (
+       match Hashtbl.find_opt publisher.reasoning_fragments id with
+       | Some fragment ->
+           fragment.values <- text :: fragment.values;
+           fragment.pending <- fragment.pending ^ text;
+           fragment.native <- merge_native fragment.native native
+       | None -> ())
+   | Turn.Reasoning_end { id; text; native } -> (
+       match Hashtbl.find_opt publisher.reasoning_fragments id with
+       | Some fragment ->
+           turn_flush_pending publisher;
+           Hashtbl.remove publisher.reasoning_fragments id;
+           reasoning_ended publisher.producer
+             ~session_id:publisher.session_id
+             ~assistant_message_id:publisher.assistant_message_id
+             ~ordinal:fragment.ordinal
+             ~text:
+               (Option.value text
+                  ~default:(String.concat "" (List.rev fragment.values)))
+             ?native:
+               (json_of_native (merge_native fragment.native native))
+             ()
+       | None -> ())
+   | Turn.Tool_input_start { id; name; providerExecuted; _ } ->
+       turn_first_token publisher;
+       ignore
+         (turn_start_tool_input publisher ~id ~name
+            ~provider_executed:(providerExecuted = Some true))
+   | Turn.Tool_input_delta { id; name; text; _ } -> (
+       match Hashtbl.find_opt publisher.tools id with
+       | Some tool when tool.name = name && tool.input_open ->
+           tool.received <- true;
+           tool.input_text <- text :: tool.input_text;
+           tool_input_delta publisher.producer
+             ~session_id:publisher.session_id
+             ~assistant_message_id:publisher.assistant_message_id ~id
+             ~delta:text
+       | _ -> ())
+   | Turn.Tool_input_end { id; _ } ->
+       turn_end_tool_input publisher ~id ~value:None
+   | Turn.Tool_input_error { id; name; raw; _ } ->
+       turn_first_token publisher;
+       (match
+          turn_start_tool_input publisher ~id ~name
+            ~provider_executed:false
+        with
+        | Some tool when not tool.called && not tool.settled ->
+            if tool.input_open then
+              turn_end_tool_input publisher ~id ~value:(Some raw);
+            tool.malformed_raw <- Some raw
+        | _ -> ())
+   | Turn.Tool_call { id; name; input; providerExecuted; native; _ } ->
+       turn_first_token publisher;
+       (match
+          turn_start_tool_input publisher ~id ~name
+            ~provider_executed:(providerExecuted = Some true)
+        with
+        | Some tool when tool.name = name && not tool.called ->
+            if tool.input_open then
+              turn_end_tool_input publisher ~id ~value:None;
+            tool.called <- true;
+            tool.provider_executed <- providerExecuted = Some true;
+            let input =
+              match input with
+              | Message.Object _ ->
+                  Session_cmd.json_of_message_json input
+              | other ->
+                  Json.Object
+                    [ ("value", Session_cmd.json_of_message_json other) ]
+            in
+            tool_called publisher.producer
+              ~session_id:publisher.session_id
+              ~assistant_message_id:publisher.assistant_message_id ~id
+              ~input ~executed:tool.provider_executed
+              ?native:(json_of_native native) ()
+        | _ -> ())
+   | Turn.Tool_progress { id; metadata } -> (
+       match Hashtbl.find_opt publisher.tools id with
+       | Some tool when tool.called && not tool.settled ->
+           tool.progress <- Some metadata;
+           tool_progress publisher.producer
+             ~session_id:publisher.session_id
+             ~assistant_message_id:publisher.assistant_message_id ~id
+             ~metadata:
+               (Session_cmd.json_of_message_json
+                  (Message.Object metadata))
+       | _ -> ())
+   | Turn.Tool_result { id; name; result; providerExecuted; native; metadata; _ } -> (
+       match Hashtbl.find_opt publisher.tools id with
+       | Some tool when tool.called && tool.name = name -> (
+           let executed =
+             providerExecuted = Some true || tool.provider_executed
+           in
+           let field key =
+             match result with
+             | Message.Object fields -> List.assoc_opt key fields
+             | _ -> None
+           in
+           match field "type" with
+           | Some (Message.String "error") ->
+               if not tool.settled then begin
+                 let message =
+                   match field "value" with
+                   | Some (Message.Object fields) -> (
+                       match List.assoc_opt "error" fields with
+                       | Some (Message.Object error_fields) -> (
+                           match
+                             ( List.assoc_opt "type" error_fields,
+                               List.assoc_opt "message" error_fields )
+                           with
+                           | Some (Message.String type_),
+                             Some (Message.String message) ->
+                               { Message.type_; message; status = None; retryAfterMs = None }
+                           | _ ->
+                               {
+                                 Message.type_ = "tool.execution";
+                                 message =
+                                   Json.to_string
+                                     (Session_cmd.json_of_message_json
+                                        result);
+                                 status = None;
+                                 retryAfterMs = None;
+                               })
+                       | _ ->
+                           {
+                             Message.type_ = "tool.execution";
+                             message =
+                               (match field "value" with
+                                | Some (Message.String text) -> text
+                                | Some value ->
+                                    Json.to_string
+                                      (Session_cmd.json_of_message_json
+                                         value)
+                                | None -> "");
+                             status = None;
+                             retryAfterMs = None;
+                           })
+                   | Some (Message.String text) ->
+                       {
+                         Message.type_ = "tool.execution";
+                         message = text;
+                         status = None;
+                         retryAfterMs = None;
+                       }
+                   | _ ->
+                       {
+                         Message.type_ = "tool.execution";
+                         message = "";
+                         status = None;
+                         retryAfterMs = None;
+                       }
+                 in
+                 tool.provider_executed <- executed;
+                 turn_fail_tool publisher id message ?metadata ()
+               end
+           | _ ->
+               if not tool.settled then begin
+                 tool.settled <- true;
+                 let content =
+                   match (field "type", field "value") with
+                   | Some (Message.String "content"), Some (Message.Array items) ->
+                       List.map Session_cmd.json_of_message_json items
+                   | Some (Message.String "text"), Some (Message.String text) ->
+                       [
+                         Json.Object
+                           [
+                             ("type", Json.String "text");
+                             ("text", Json.String text);
+                           ];
+                       ]
+                   | _, Some value ->
+                       [
+                         Json.Object
+                           [
+                             ("type", Json.String "text");
+                             ( "text",
+                               Json.String
+                                 (Json.to_string
+                                    (Session_cmd.json_of_message_json
+                                       value)) );
+                           ];
+                       ]
+                   | _ -> []
+                 in
+                 tool_success publisher.producer
+                   ~session_id:publisher.session_id
+                   ~assistant_message_id:publisher.assistant_message_id
+                   ~id ~content
+                   ?metadata:
+                     (Option.map
+                        (fun fields ->
+                          Session_cmd.json_of_message_json
+                            (Message.Object fields))
+                        metadata)
+                   ~executed ?native:(json_of_native native) ()
+               end)
+       | _ -> ())
+   | Turn.Step_finish { finish; usage; native; _ }
+   | Turn.Finish { finish; usage; native } ->
+       turn_start_assistant publisher;
+       turn_flush_fragments publisher;
+       if publisher.pending_finish = None then
+         publisher.pending_finish <- Some (finish, usage, native);
+       if finish.reason = Turn.Content_filter then
+         publisher.failure <-
+           Some
+             {
+               Message.type_ = "provider.content-filter";
+               message =
+                 (match finish.detail with
+                  | Some detail ->
+                      "Provider blocked the response: " ^ detail
+                  | None -> "Provider blocked the response");
+               status = None;
+               retryAfterMs = None;
+             }
+   | Turn.Compaction _ | Turn.Raw _ -> ());
+  Mutex.unlock publisher.mutex
+
+(* Turn end (step.ts settlement + llm.ts idle): streamed marker,
+   malformed/incomplete tool settlement, step terminal, then
+   execution succeeded/failed and idle status. *)
+let turn_finish publisher ~outcome =
+  Mutex.lock publisher.mutex;
+  if not publisher.closed then begin
+    publisher.closed <- true;
+    if publisher.step_started && not publisher.streamed then begin
+      publisher.streamed <- true;
+      step_streamed publisher.producer ~session_id:publisher.session_id
+        ~assistant_message_id:publisher.assistant_message_id
+    end;
+    turn_flush_fragments publisher;
+    (match outcome with
+     | Ok () ->
+         let pending =
+           Hashtbl.fold
+             (fun id tool acc ->
+               if tool.settled then acc
+               else
+                 match tool.malformed_raw with
+                 | Some raw -> (id, turn_input_failure raw `Malformed) :: acc
+                 | None ->
+                     if tool.called then acc
+                     else
+                       let raw =
+                         String.concat "" (List.rev tool.input_text)
+                       in
+                       let reason =
+                         match publisher.pending_finish with
+                         | Some (details, _, _)
+                           when details.Turn.reason = Turn.Length ->
+                             `Length
+                         | _ -> `Incomplete
+                       in
+                       (id, turn_input_failure raw reason) :: acc)
+             publisher.tools []
+         in
+         List.iter
+           (fun (id, error) -> turn_fail_tool publisher id error ())
+           pending
+     | Error error ->
+         if publisher.failure = None then publisher.failure <- Some error;
+         let uncalled =
+           Hashtbl.fold
+             (fun id tool acc ->
+               if (not tool.settled) && not tool.called then id :: acc
+               else acc)
+             publisher.tools []
+         in
+         List.iter
+           (fun id -> turn_fail_tool publisher id error ())
+           uncalled);
+    turn_publish_step_terminal publisher;
+    (match outcome with
+     | Ok () ->
+         execution_succeeded publisher.producer
+           ~session_id:publisher.session_id
+     | Error error ->
+         execution_failed publisher.producer
+           ~session_id:publisher.session_id ~error);
+    status_idle publisher.producer ~session_id:publisher.session_id
+  end;
+  Mutex.unlock publisher.mutex
 
 (* --- handler wrapper --- *)
 
