@@ -83,3 +83,65 @@ CAMLprim value ocaml_pty_resize(value fd, value cols, value rows) {
     unix_error(errno, "pty_resize", Nothing);
   CAMLreturn(Val_unit);
 }
+
+/* glibc 2.35 (Ubuntu 22.04) compatibility for binaries built on
+   newer glibc (the build host is Ubuntu 24.04, glibc 2.39).
+
+   Only two dynamic symbols in the whole binary required more than
+   GLIBC_2.35, both pulled in by the OCaml runtime (libasmrun.a,
+   compiled on the build host), not by our code:
+
+   - fmod@GLIBC_2.38: glibc 2.38 made a new fmod the default
+     version. Define fmod locally and forward via dlsym to the
+     host libm (fmod is exact, every version bit-identical).
+   - __isoc23_strtol@GLIBC_2.38: glibc 2.38 headers redirect
+     strtol to the C23 variant (0b-prefixed input in base 0).
+     Provide it locally on top of the plain strtol that every
+     glibc has, which is exactly what a native 22.04 build does.
+
+   The next-highest requirement is hypot@GLIBC_2.35, so with these
+   two handled the binary runs on Ubuntu 22.04. No docker, musl,
+   zig or cross toolchain needed, and nothing is bundled: the
+   binary still dynamically links only libc/libm.
+
+   Kept in pty_stubs.c because that object is always linked; a
+   separate stub archive member defining only these symbols is
+   not pulled by the linker (shared libc/libm satisfy the
+   references first). On a build host whose runtime references
+   neither, the definitions are harmless. */
+
+#if defined(__linux__) && defined(__GLIBC__)
+
+#include <stdlib.h>
+
+extern long ocaml_opencode_strtol(const char *, char **, int)
+    __asm__("strtol");
+
+long __isoc23_strtol(const char *nptr, char **endptr, int base)
+{
+    return ocaml_opencode_strtol(nptr, endptr, base);
+}
+
+/* Defining fmod here satisfies the runtime reference locally, so
+   no fmod@GLIBC_2.38 dynamic reference remains; forward to libm's
+   fmod (whatever version the host has) via dlsym. A .symver pin
+   does not work: it only versions references from the same object,
+   and the referencing object is the prebuilt OCaml runtime. */
+#include <dlfcn.h>
+#include <pthread.h>
+
+static double (*ocaml_opencode_real_fmod)(double, double);
+static pthread_once_t ocaml_opencode_fmod_once = PTHREAD_ONCE_INIT;
+
+static void ocaml_opencode_resolve_fmod(void)
+{
+    *(void **)(&ocaml_opencode_real_fmod) = dlsym(RTLD_NEXT, "fmod");
+}
+
+double fmod(double x, double y)
+{
+    pthread_once(&ocaml_opencode_fmod_once, ocaml_opencode_resolve_fmod);
+    return ocaml_opencode_real_fmod(x, y);
+}
+
+#endif

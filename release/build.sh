@@ -107,6 +107,21 @@ if [ ! -f "$binary" ]; then
     exit 1
 fi
 
+# Ubuntu 22.04 (glibc 2.35) is the floor: fail the release if the
+# binary picked up a newer GLIBC symbol version (lib/pty_stubs.c
+# pins the known ones; this catches future drift).
+if [ "$os" = "linux" ] && command -v objdump >/dev/null 2>&1; then
+    max_glibc=$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)
+    if [ -n "$max_glibc" ]; then
+        echo "Max GLIBC symbol version: $max_glibc"
+        if [ "$(printf '%s\nGLIBC_2.35\n' "$max_glibc" | sort -V | tail -n 1)" != "GLIBC_2.35" ]; then
+            echo "Error: binary requires $max_glibc, above the glibc 2.35 (Ubuntu 22.04) floor" >&2
+            objdump -T "$binary" | grep -E 'GLIBC_2\.(3[6-9]|[4-9][0-9])' >&2 || true
+            exit 1
+        fi
+    fi
+fi
+
 mkdir -p "$OUT_DIR"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/opencode_release_XXXXXX")
 trap 'rm -rf "$stage"' EXIT

@@ -28,6 +28,12 @@
   version，可用 `-v/--version` 或 `VERSION` 覆盖，`--out` 改输出目录。
   同时复制 `install.sh` 到 dist，并生成 `checksums.txt`
   （sha256sum 格式，含 tarball 与 install.sh）。
+- glibc 下限 2.35（Ubuntu 22.04）：构建机 24.04/glibc 2.39 产物原本最高
+  GLIBC_2.38，仅 `fmod` 与 `__isoc23_strtol` 两符号，均来自预编译 OCaml
+  runtime。`lib/pty_stubs.c` 本地定义两者（fmod 经 dlsym 转发宿主 libm，
+  __isoc23_strtol 转发普通 strtol），最高降至 hypot@GLIBC_2.35；
+  `release/build.sh` 构建后 objdump 校验，超过 2.35 直接失败。无需
+  docker/musl/zig/交叉工具链，不内嵌依赖，仍只动态链接 libc/libm。
 - `release/install.sh`：选项、安装目录、shim、PATH 处理、banner
   与原版一致；`--binary` 本地安装与原版一致。下载路径从
   `OPENCODE_RELEASE_BASE_URL` 取 `cli-<target>-<version>.tgz`，
