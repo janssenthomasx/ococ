@@ -143,14 +143,23 @@ let start_server capture_path =
                    ^ "content-type: text/event-stream\r\n\r\n"
                    ^ "data: {\"n\":9}\n\n")
               else if Provider_openai.contains_ci request "POST /redir" then
+                (* This server closes every connection after responding,
+                   so framed responses must say so: a 307 with
+                   content-length and no connection: close invites the
+                   client to reuse the socket for the redirect target,
+                   and closing with that request unread in the receive
+                   buffer resets the connection (ECONNRESET) instead of
+                   following the redirect on a fresh one. *)
                 respond fd
                   ("HTTP/1.1 307 Temporary Redirect\r\n"
                    ^ "location: /redir-target\r\n"
+                   ^ "connection: close\r\n"
                    ^ "content-length: 0\r\n\r\n")
               else if Provider_openai.contains_ci request "POST /slow-headers"
               then begin
                 Unix.sleepf 0.6;
-                respond fd "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+                respond fd
+                  "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
               end
               else if Provider_openai.contains_ci request "POST /slow-chunk"
               then begin
@@ -162,7 +171,7 @@ let start_server capture_path =
               end
               else
                 respond fd
-                  "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+                  "HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
             with _ -> ());
            (try Unix.close fd with _ -> ())
          done
