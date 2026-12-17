@@ -31,7 +31,7 @@ let chat_cache_affinity = true
 type error = Provider_openai.error
 
 let invalid_request message : error =
-  { message; problem = "invalid-request"; status = None; code = None }
+  { message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None }
 
 let obj = Provider_openai.obj
 let str = Provider_openai.str
@@ -426,7 +426,7 @@ let native_item id : Turn.native =
   Some [ (metadata_key, obj [ ("itemId", str id) ]) ]
 
 let event_error message : error =
-  { message; problem = "invalid-output"; status = None; code = None }
+  { message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None }
 
 let decode_base64 text =
   let value_of = function

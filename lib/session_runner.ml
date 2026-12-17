@@ -424,10 +424,14 @@ let retry_delay_ms ~retry_index (error : provider_error) =
   let base =
     if retry_index >= 3 then 10_000 else base
   in
-  match error.error.retryAfterMs with
-  | Some retry_after ->
+  (* model-retry.ts retryAfter: only RateLimit / Provider reasons
+     raise the gap; a quota refusal keeps the plain backoff. *)
+  match (error.error.type_, error.error.retryAfterMs) with
+  | ( ("rate-limit" | "provider.rate-limit" | "internal"
+      | "provider.internal"),
+      Some retry_after ) ->
       max base (min retry_after retry_after_max_ms)
-  | None -> base
+  | _ -> base
 
 type retry_state = {
   mutable general : int;

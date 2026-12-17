@@ -1050,6 +1050,9 @@ type error = {
   problem : string;
   status : int option;
   code : string option;
+  (* AIError.retryAfterMs: only QuotaExceeded / RateLimit /
+     Provider-internal reasons carry it (provider-error.ts). *)
+  retry_after_ms : int option;
 }
 
 let contains_ci haystack needle =
@@ -1095,6 +1098,7 @@ let classify ~message ?status ?code ?raw_body ?url ?headers ?retry_after_ms () =
     problem = Provider_error.problem_of_reason reason;
     status;
     code = (match code with Some _ -> code | None -> reason.code);
+    retry_after_ms = reason.retry_after_ms;
   }
 
 (* --- stream parser --- *)
@@ -1155,7 +1159,7 @@ let map_finish_reason = function
           message = "Provider reported an error (finish_reason: error)";
           problem = "unknown";
           status = None;
-          code = None;
+          code = None; retry_after_ms = None;
         }
   | "network_error" ->
       Error
@@ -1164,7 +1168,7 @@ let map_finish_reason = function
             "Provider reported a network error (finish_reason: network_error)";
           problem = "internal";
           status = None;
-          code = None;
+          code = None; retry_after_ms = None;
         }
   | _ -> Ok Turn.Unknown
 
@@ -1380,7 +1384,7 @@ let finish_events parser =
         message = "OpenAI Chat stream ended without finish_reason";
         problem = "incomplete-stream";
         status = None;
-        code = None;
+        code = None; retry_after_ms = None;
       }
   else begin
     let events = ref [] in
@@ -1434,7 +1438,7 @@ let step_inner parser payload =
             message = "Invalid openai-chat stream event";
             problem = "unknown";
             status = None;
-            code = None;
+            code = None; retry_after_ms = None;
           }
     | Some json -> (
         match field "error" json with

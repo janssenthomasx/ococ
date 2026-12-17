@@ -1093,7 +1093,7 @@ let reasoning_native parser item =
     ]
 
 let event_error message : error =
-  { message; problem = "invalid-output"; status = None; code = None }
+  { message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None }
 
 (* MessagePhase is intentionally strict in the original: only
    commentary/final_answer/null survive, anything else is dropped. *)

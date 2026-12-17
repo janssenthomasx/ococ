@@ -131,6 +131,40 @@ let error_of_message message =
   in
   { type_; message; status = None; retryAfterMs = None }
 
+(* to-session-error.ts legacyNames: a provider failure kind
+   (rate-limit, quota, auth, ...) becomes its session error type
+   (provider.rate-limit, ...) at every surface that records or
+   reports it; already-normalized types pass through. *)
+let normalize_error (error : error) : error =
+  let starts prefix =
+    String.length error.type_ >= String.length prefix
+    && String.sub error.type_ 0 (String.length prefix) = prefix
+  in
+  if
+    starts "provider." || starts "compaction." || starts "tool."
+    || List.mem error.type_ [ "unknown"; "aborted"; "output-limit" ]
+  then error
+  else
+    let type_ =
+      match error.type_ with
+      | "rate-limit" -> "provider.rate-limit"
+      | "quota" -> "provider.quota"
+      | "context-overflow" | "payload-too-large" | "media-limit"
+      | "invalid-reasoning" | "invalid-request" ->
+          "provider.invalid-request"
+      | "auth" -> "provider.auth"
+      | "content-policy" | "content-filter" -> "provider.content-filter"
+      | "internal" -> "provider.internal"
+      | "unknown-provider" -> "provider.unknown"
+      | "invalid-output" | "incomplete-stream" ->
+          "provider.invalid-output"
+      | "timeout" | "network" -> "provider.transport"
+      | "unsupported" -> "provider.unsupported-operation"
+      | "provider-configuration" -> "unknown"
+      | other -> "provider." ^ other
+    in
+    { error with type_ }
+
 (* TokenUsage.Info *)
 type tokens = {
   input : float;

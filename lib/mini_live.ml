@@ -28,6 +28,19 @@ type ask = Permission.request -> Permission.reply * string option
 type transport =
   request -> (Turn.event -> unit) -> ask -> (unit, string) result
 
+(* As Tui_live: the structured SessionError beside the bare
+   transport message, for the settled assistant message. *)
+let structured_error : Message.error option ref = ref None
+
+let set_structured_error error = structured_error := error
+
+let take_structured_error message =
+  let error = !structured_error in
+  structured_error := None;
+  match error with
+  | Some error when error.Message.message = message -> Some error
+  | _ -> None
+
 type state = {
   mini : Mini.state;
   queue : Mini_service.queue_state;
@@ -214,6 +227,9 @@ let on_turn_event state event =
   state
 
 let settle state ?error () =
+  let structured =
+    match error with Some text -> take_structured_error text | None -> None
+  in
   let entries = live_entries state in
   let entries =
     match (entries, error) with
@@ -232,7 +248,10 @@ let settle state ?error () =
                    {
                      m with
                      error =
-                       Some (Message.error_of_message text);
+                       Some
+                         (match structured with
+                          | Some error -> error
+                          | None -> Message.error_of_message text);
                    }
              | other -> other)
        in
@@ -766,4 +785,6 @@ let transport_of_runner ~config ~agent ?(system = []) session :
   in
   match Runner_routing.stream ~on_event:emit config runner_request with
   | Ok _events -> Ok ()
-  | Error error -> Error error.Session_runner.error.Message.message
+  | Error error ->
+      set_structured_error (Some (Message.normalize_error error.Session_runner.error));
+      Error error.Session_runner.error.Message.message

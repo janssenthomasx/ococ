@@ -779,9 +779,27 @@ let rec json_of_message = function
 
 let json_line fields = Json.to_string (Json.Object fields) ^ "\n"
 
-(* reportRunError: json error line on stdout with sessionID ("" when
-   unknown), otherwise the red UI error on stderr; exit code 1. *)
-let report_error ~sink ~format ?session_id message =
+(* The transport result is a bare message (run.ts reads the
+   SessionError off the idle marker); the cli transport parks the
+   structured error here so the json line and the recorded idle
+   marker keep type/status/retryAfterMs. *)
+let structured_error : Message.error option ref = ref None
+
+let set_structured_error error = structured_error := error
+
+let take_structured_error message =
+  let error = !structured_error in
+  structured_error := None;
+  match error with
+  | Some error when error.Message.message = message -> Some error
+  | _ -> None
+
+(* reportRunError: json error line on stdout with sessionID (""
+   when unknown), otherwise the red UI error on stderr; exit
+   code 1. The json error is the full SessionError
+   (noninteractive.ts renderer.error), unknown/message only for
+   a bare failure. *)
+let report_error ~sink ~format ?session_id ?error message =
   match format with
   | Json ->
       sink.stdout
@@ -793,10 +811,22 @@ let report_error ~sink ~format ?session_id message =
              ("sessionID", Json.String (Option.value session_id ~default:""));
              ( "error",
                Json.Object
-                 [
-                   ("type", Json.String "unknown");
-                   ("message", Json.String message);
-                 ] );
+                 (match error with
+                  | Some error ->
+                      [ ("type", Json.String error.Message.type_);
+                        ("message", Json.String error.Message.message) ]
+                      @ (match error.Message.status with
+                         | Some status ->
+                             [ ("status", Json.Number (string_of_int status)) ]
+                         | None -> [])
+                      @ (match error.Message.retryAfterMs with
+                         | Some ms ->
+                             [ ("retryAfterMs",
+                                Json.Number (string_of_int ms)) ]
+                         | None -> [])
+                  | None ->
+                      [ ("type", Json.String "unknown");
+                        ("message", Json.String message) ]) );
            ])
   | Default ->
       let message =
@@ -1293,8 +1323,10 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                       in
                       match transport request on_event with
                       | Error message ->
+                          let error = take_structured_error message in
+                          Session.record_turn_failure ?error session message;
                           report_error ~sink ~format:options.format
-                            ~session_id message;
+                            ~session_id ?error message;
                           { base_outcome with exit_code = 1 }
                       | Ok () -> (
                           match Turn.complete state with

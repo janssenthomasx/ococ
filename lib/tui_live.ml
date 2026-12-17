@@ -28,6 +28,21 @@ type ask = Permission.request -> Permission.reply * string option
 type transport =
   request -> (Turn.event -> unit) -> ask -> (unit, string) result
 
+(* The transport result is a bare message; the cli transport parks
+   the structured SessionError here so the settled assistant
+   message keeps type/status/retryAfterMs (the TUI reads
+   retryAfterMs for usage-limit resets). *)
+let structured_error : Message.error option ref = ref None
+
+let set_structured_error error = structured_error := error
+
+let take_structured_error message =
+  let error = !structured_error in
+  structured_error := None;
+  match error with
+  | Some error when error.Message.message = message -> Some error
+  | _ -> None
+
 type phase = Idle | Running
 
 type permission_footer = {
@@ -197,12 +212,15 @@ let finish_turn state =
            | None -> (state, None)))
 
 let fail_turn state message =
+  let error =
+    match take_structured_error message with
+    | Some error -> error
+    | None -> Message.error_of_message message
+  in
   match state.turn with
   | None -> ({ state with last_error = Some message }, Some message)
   | Some turn ->
-      let assistant =
-        Message.assistant
-          ~error:(Message.error_of_message message)
+      let assistant = Message.assistant ~error
           ?time_created:(started_ms state)
           ?time_first_token:turn.Turn.time_first_token
           ?time_streamed:turn.Turn.time_streamed
@@ -649,7 +667,20 @@ let drive ?(on_render = fun _ -> ()) ?(ask = fun _ -> (Permission.Reject, None))
 let transport_of_provider ~build ~stream prompt_request on_event _ask =
   match stream (build prompt_request) ~on_event with
   | Ok _ -> Ok ()
-  | Error (e : Provider_transport.error) -> Error e.message
+  | Error (e : Provider_transport.error) ->
+      set_structured_error
+        (Some
+           (Message.normalize_error
+              {
+                Message.type_ = e.problem;
+             message = e.message;
+             status = e.status;
+             retryAfterMs =
+               (match e.problem with
+                | "quota" | "rate-limit" | "internal" -> e.retry_after_ms
+                | _ -> None);
+              }));
+      Error e.message
 
 (* --- terminal run loop --- *)
 

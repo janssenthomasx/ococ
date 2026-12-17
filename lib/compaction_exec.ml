@@ -704,6 +704,7 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
                !spent
            in
            let settle_failed error =
+             let error = Message.normalize_error error in
              (match
                 List.find_opt
                   (fun message -> Message.id message = message_id)

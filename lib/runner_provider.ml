@@ -1075,14 +1075,22 @@ let is_free_usage_limit (error : Provider_transport.error) =
   || Provider_openai.contains_ci error.message "FreeUsageLimitError"
 
 let error_of_transport (error : Provider_transport.error) =
+  (* to-session-error.ts providerError: status is reason.http.status
+     and retryAfterMs exists only on QuotaExceeded / RateLimit /
+     Provider-internal reasons; other failures drop the header. *)
+  let retry_after_ms =
+    match error.problem with
+    | "quota" | "rate-limit" | "internal" -> error.retry_after_ms
+    | _ -> None
+  in
   if is_free_usage_limit error then
     make_provider_error ?code:error.code ~retryable:false
       ~type_:"provider.free-limit" ~message:free_usage_limit_message
-      ?status:error.status ?retry_after_ms:error.retry_after_ms ()
+      ?status:error.status ?retry_after_ms ()
   else
     make_provider_error ?code:error.code ~retryable:error.retryable
       ~type_:error.problem ~message:error.message ?status:error.status
-      ?retry_after_ms:error.retry_after_ms ()
+      ?retry_after_ms ()
 
 (* ---------- JSON helpers ---------- *)
 

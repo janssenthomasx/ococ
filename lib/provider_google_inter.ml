@@ -43,13 +43,14 @@ type error = {
   problem : string;
   status : int option;
   code : string option;
+  retry_after_ms : int option;
   route : string option;
   body : string option;
 }
 
-let make_error ~tag ~message ?(problem = "unknown") ?status ?code ?route ?body
-    () =
-  { tag; message; problem; status; code; route; body }
+let make_error ~tag ~message ?(problem = "unknown") ?status ?code
+    ?retry_after_ms ?route ?body () =
+  { tag; message; problem; status; code; retry_after_ms; route; body }
 
 let invalid_request message =
   make_error ~tag:"InvalidRequest" ~message ~problem:"invalid-request" ()
@@ -82,8 +83,11 @@ let contains_ci = Provider_openai.contains_ci
 
 (* classifyProviderFailure core cases, reusing Provider_openai.classify
    and mapping its problem onto the AIError reason tag. *)
-let classify_failure ~message ?status ?code ?body () =
-  let base = Provider_openai.classify ~message ?status ?code ?raw_body:body () in
+let classify_failure ~message ?status ?code ?retry_after_ms ?body () =
+  let base =
+    Provider_openai.classify ~message ?status ?code ?raw_body:body
+      ?retry_after_ms ()
+  in
   let tag =
     match base.problem with
     | "rate-limit" -> "RateLimit"
@@ -95,7 +99,16 @@ let classify_failure ~message ?status ?code ?body () =
     | "invalid-request" -> "InvalidRequest"
     | _ -> "Provider"
   in
-  { tag; message; problem = base.problem; status; code; route = None; body }
+  {
+    tag;
+    message;
+    problem = base.problem;
+    status;
+    code;
+    retry_after_ms = base.retry_after_ms;
+    route = None;
+    body;
+  }
 
 (* --- shared neutral input shapes --- *)
 
@@ -1785,7 +1798,8 @@ let xai_step_inner parser payload =
           | Error e ->
               Error
                 (make_error ~tag:"Provider" ~message:e.message
-                   ~problem:e.problem ?status:e.status ?code:e.code ())))
+                   ~problem:e.problem ?status:e.status ?code:e.code
+                   ?retry_after_ms:e.retry_after_ms ())))
   | _ -> (
       (* Grok routes deltas by output_index; the item_id may be wrong,
          so rewrite it from the output_item.added slot mapping. *)
@@ -1825,7 +1839,8 @@ let xai_step_inner parser payload =
       | Error e ->
           Error
             (make_error ~tag:"Provider" ~message:e.message ~problem:e.problem
-               ?status:e.status ?code:e.code ()))
+               ?status:e.status ?code:e.code
+               ?retry_after_ms:e.retry_after_ms ()))
 
 let xai_step parser payload =
   Turn.with_raw parser.include_raw payload (xai_step_inner parser payload)

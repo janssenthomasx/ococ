@@ -115,7 +115,7 @@ let add_system session text =
 (* Turn failure record (session-message.ts Assistant.error + Idle
    outcome "failed"): an assistant message carrying the error,
    then the idle marker. Not a system message. *)
-let record_turn_failure ?agent ?model session message =
+let record_turn_failure ?agent ?model ?error session message =
   let agent =
     match agent with
     | Some agent -> agent
@@ -128,7 +128,11 @@ let record_turn_failure ?agent ?model session message =
         Option.value session.model
           ~default:{ Message.id = ""; providerID = ""; variant = None }
   in
-  let error = Message.error_of_message message in
+  let error =
+    match error with
+    | Some error -> error
+    | None -> Message.error_of_message message
+  in
   ignore
     (add_message session
        (Message.assistant ~agent ~model ~finish:"error" ~error []));

@@ -142,7 +142,8 @@ let error_of_provider (e : Provider_openai.error) =
     ~retryable:
       (Provider_transport.retryable_of ~problem:e.problem ~status:e.status
          ~headers:[] ~message:e.message ~code:e.code)
-    ~type_:e.problem ~message:e.message ?status:e.status ()
+    ~type_:e.problem ~message:e.message ?status:e.status
+    ?retry_after_ms:e.retry_after_ms ()
 
 let auth_error message =
   RP.make_provider_error ~type_:"provider.auth" ~message ()
@@ -153,7 +154,7 @@ let incomplete_stream () =
       Provider_openai.message = "The stream ended without a finish event.";
       problem = "incomplete-stream";
       status = None;
-      code = None;
+      code = None; retry_after_ms = None;
     }
 
 (* ---------- resolved ---------- *)
@@ -1778,7 +1779,7 @@ let stream_responses ?(metadata_key = "openresponses") ?include_raw
               "The stream ended without a finish event.";
             problem = "incomplete-stream";
             status = None;
-            code = None;
+            code = None; retry_after_ms = None;
           })
     ~on_event
 
@@ -1873,7 +1874,7 @@ let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
                        "Gemini continued the response without a token";
                      problem = "invalid-output";
                      status = None;
-                     code = None;
+                     code = None; retry_after_ms = None;
                    })
             else
               let events = Provider_gemini.finish_events parser in
@@ -2034,7 +2035,7 @@ let stream ?on_event ?(include_raw = false) config request =
                         "The stream ended without a finish event.";
                       problem = "incomplete-stream";
                       status = None;
-                      code = None;
+                      code = None; retry_after_ms = None;
                     })
               ~on_event:emit
       in

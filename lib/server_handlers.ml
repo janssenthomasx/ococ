@@ -3310,9 +3310,409 @@ let register_gap_hooks ctx =
           | _ -> Error "automation prompt target is required")
       | _ -> Error "automation prompt target is required")
 
+
+(* --- payload schema validation (Effect HttpApi decode wording) ---
+   Field-level decode failures answer before the handler runs (except
+   session-location middleware routes, gated by the caller):
+   {"_tag":"InvalidRequestError","message":"Expected <type>\n  at
+   [\"field\"]","kind":"Payload"} / "Missing key\n  at [\"field\"]".
+   Schema.optional fields accept null and report "<type> | null" on a
+   type mismatch (an enum's wrong string reports just "<type>");
+   optional() helper fields reject null and report plain "<type>".
+   Verified against the v2.5.1 serve binary endpoint by endpoint. *)
+
+let pv_segs segs = String.concat "" (List.map (fun s -> "[" ^ s ^ "]") segs)
+let pv_k name = Printf.sprintf "%S" name
+
+let pv_expected expected segs =
+  Some
+    (payload_error
+       (Printf.sprintf "Expected %s\n  at %s" expected (pv_segs segs)))
+
+let pv_missing segs =
+  Some (payload_error ("Missing key\n  at " ^ pv_segs segs))
+
+let pv_first checks = List.find_map (fun check -> check) checks
+
+let pv_suffix null_ok expected =
+  if null_ok then expected ^ " | null" else expected
+
+let pv_req_string ?(expected = "string") ?(prefix = []) payload name =
+  match Json.find name payload with
+  | None -> pv_missing (prefix @ [ pv_k name ])
+  | Some (Json.String _) -> None
+  | Some _ -> pv_expected expected (prefix @ [ pv_k name ])
+
+let pv_opt_string ?(expected = "string") ?(null_ok = false) ?(prefix = [])
+    payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.String _) -> None
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+let pv_req_bool ?(expected = "boolean") payload name =
+  match Json.find name payload with
+  | None -> pv_missing [ pv_k name ]
+  | Some (Json.Bool _) -> None
+  | Some _ -> pv_expected expected [ pv_k name ]
+
+let pv_opt_bool ?(expected = "boolean") ?(null_ok = false) ?(prefix = [])
+    payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Bool _) -> None
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+let pv_req_number ?(expected = "number") ?(prefix = []) payload name =
+  match Json.find name payload with
+  | None -> pv_missing (prefix @ [ pv_k name ])
+  | Some (Json.Number _) -> None
+  | Some _ -> pv_expected expected (prefix @ [ pv_k name ])
+
+let pv_opt_number ?(expected = "number") ?(null_ok = false) payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Number _) -> None
+  | Some _ -> pv_expected (pv_suffix null_ok expected) [ pv_k name ]
+
+let pv_req_enum ~expected values payload name =
+  match Json.find name payload with
+  | None -> pv_missing [ pv_k name ]
+  | Some (Json.String value) when List.mem value values -> None
+  | Some _ -> pv_expected expected [ pv_k name ]
+
+let pv_opt_enum ~expected ?(null_ok = false) ?(prefix = []) values payload
+    name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.String value) when List.mem value values -> None
+  | Some (Json.String _) -> pv_expected expected (prefix @ [ pv_k name ])
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+let pv_req_object ?(expected = "object") payload name =
+  match Json.find name payload with
+  | None -> pv_missing [ pv_k name ]
+  | Some (Json.Object _) -> None
+  | Some _ -> pv_expected expected [ pv_k name ]
+
+let pv_opt_object ?(expected = "object") ?(null_ok = false) ?(prefix = [])
+    payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Object _) -> None
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+(* Array field; [elem] names the element schema for non-object
+   elements, [elem_string] requires string elements. *)
+let pv_array ?(expected = "array") ?elem ?(elem_string = false)
+    ?(required = false) ?(null_ok = false) ?(prefix = []) payload name =
+  match Json.find name payload with
+  | None -> if required then pv_missing (prefix @ [ pv_k name ]) else None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Array items) ->
+      List.find_map
+        (fun (index, item) ->
+          let at = prefix @ [ pv_k name; string_of_int index ] in
+          if elem_string then
+            match item with
+            | Json.String _ -> None
+            | _ -> pv_expected "string" at
+          else
+            match (elem, item) with
+            | Some elem, Json.Object _ -> (
+                match elem with
+                | "PromptInput.FileAttachment" -> (
+                    match Json.find "uri" item with
+                    | None -> pv_missing (at @ [ pv_k "uri" ])
+                    | Some (Json.String _) -> None
+                    | Some _ -> pv_expected "string" (at @ [ pv_k "uri" ]))
+                | "Form.Field" -> (
+                    match (Json.find "key" item, Json.find "type" item) with
+                    | Some (Json.String _), Some (Json.String type_)
+                      when List.mem type_
+                             [ "string"; "number"; "integer"; "boolean";
+                               "multiselect"; "external" ] ->
+                        None
+                    | _ -> pv_expected elem at)
+                | "Permission.Rule" ->
+                    pv_first
+                      [ pv_req_string ~prefix:at item "action";
+                        pv_req_string ~prefix:at item "resource";
+                        pv_opt_enum ~expected:"Permission.Effect" ~prefix:at
+                          [ "allow"; "deny"; "ask" ] item "effect";
+                        (match Json.find "effect" item with
+                         | None -> pv_missing (at @ [ pv_k "effect" ])
+                         | Some _ -> None) ]
+                | _ -> None)
+            | Some elem, _ -> pv_expected elem at
+            | None, _ -> None)
+        (List.mapi (fun index item -> (index, item)) items)
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+(* Record<string,string> field (environment variables, pty env). *)
+let pv_record ?(required = false) payload name =
+  match Json.find name payload with
+  | None -> if required then pv_missing [ pv_k name ] else None
+  | Some (Json.Object fields) ->
+      List.find_map
+        (fun (key, value) ->
+          match value with
+          | Json.String _ -> None
+          | _ -> pv_expected "string" [ pv_k name; pv_k key ])
+        fields
+  | Some _ -> pv_expected "object" [ pv_k name ]
+
+(* Model.Ref: {id, providerID, variant?}, all plain strings nested. *)
+let pv_model ?(required = false) ?(null_ok = false) payload name =
+  match Json.find name payload with
+  | None -> if required then pv_missing [ pv_k name ] else None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Object _ as model) ->
+      pv_first
+        [ pv_req_string ~prefix:[ pv_k name ] model "id";
+          pv_req_string ~prefix:[ pv_k name ] model "providerID";
+          pv_opt_string ~prefix:[ pv_k name ] model "variant" ]
+  | Some _ ->
+      pv_expected (pv_suffix null_ok "Model.Ref") [ pv_k name ]
+
+(* Location.PublicRef: {directory: AbsolutePath, ...}. *)
+let pv_location ?(required = false) ?(null_ok = false) payload name =
+  match Json.find name payload with
+  | None -> if required then pv_missing [ pv_k name ] else None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Object _ as location) ->
+      pv_req_string ~expected:"AbsolutePath" ~prefix:[ pv_k name ] location
+        "directory"
+  | Some _ ->
+      pv_expected (pv_suffix null_ok "Location.PublicRef") [ pv_k name ]
+
+let pv_delivery ?(required = false) payload =
+  if required then
+    pv_req_enum ~expected:"Session.Inbox.Delivery" [ "steer"; "queue" ]
+      payload "delivery"
+  else
+    pv_opt_enum ~expected:"Session.Inbox.Delivery" ~null_ok:true
+      [ "steer"; "queue" ] payload "delivery"
+
+(* Parse the request body for validation; [None] payload means the
+   body itself failed decode and the response is ready. *)
+let pv_payload (request : Http_server.request) =
+  match parse_body request with
+  | Ok payload -> (Some payload, None)
+  | Error response -> (None, Some response)
+
+let pv_permissions payload =
+  pv_array ~expected:"Permission.Ruleset" ~elem:"Permission.Rule"
+    ~null_ok:true payload "permissions"
+
+let pv_prompt_attachments payload =
+  [ pv_array ~elem:"PromptInput.FileAttachment" payload "files";
+    pv_array ~elem:"Prompt.AgentAttachment" payload "agents";
+    pv_array ~elem:"PromptInput.SkillAttachment" payload "skills" ]
+
+(* Payload decode table for the operations this module owns, in
+   schema field order. [None] = operation has no payload schema
+   checked here (or the payload decoded cleanly). *)
+let pv_validate operation (request : Http_server.request) =
+  let with_payload checks =
+    match pv_payload request with
+    | None, error -> error
+    | Some payload, _ -> pv_first (checks payload)
+  in
+  match operation with
+  | "session.create" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~expected:"Session.ID" ~null_ok:true p "id";
+            pv_opt_string ~expected:"Session.ID" ~null_ok:true p "parentID";
+            pv_opt_string ~null_ok:true p "title";
+            pv_opt_string ~expected:"Agent.ID" ~null_ok:true p "agent";
+            pv_model ~null_ok:true p "model";
+            pv_location ~null_ok:true p "location";
+            pv_opt_object ~expected:"Session.Metadata" ~null_ok:true p
+              "metadata";
+            pv_permissions p ])
+  | "session.update" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~null_ok:true p "title";
+            pv_opt_object ~expected:"Session.Metadata" ~null_ok:true p
+              "metadata";
+            pv_permissions p;
+            pv_opt_bool ~null_ok:true p "archived" ])
+  | "session.fork" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+              "before" ])
+  | "session.switchAgent" ->
+      with_payload (fun p -> [ pv_req_string ~expected:"Agent.ID" p "agent" ])
+  | "session.switchModel" ->
+      with_payload (fun p -> [ pv_model ~required:true p "model" ])
+  | "session.move" ->
+      with_payload (fun p ->
+          [ pv_req_string ~expected:"AbsolutePath" p "directory";
+            pv_delivery p ])
+  | "session.prompt" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+              "id";
+            pv_req_string p "text" ]
+          @ pv_prompt_attachments p
+          @ [ pv_opt_object p "metadata"; pv_delivery p;
+              pv_opt_bool ~null_ok:true p "resume" ])
+  | "session.command" ->
+      with_payload (fun p ->
+          [ pv_req_string p "name"; pv_req_string p "text" ]
+          @ pv_prompt_attachments p @ [ pv_delivery p ])
+  | "experimental.session.skill" ->
+      with_payload (fun p ->
+          [ pv_req_string ~expected:"Skill.ID" p "id";
+            pv_opt_bool ~null_ok:true p "resume" ])
+  | "session.synthetic" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+              "id";
+            pv_req_string p "text";
+            pv_opt_string ~null_ok:true p "description";
+            pv_opt_object p "metadata"; pv_delivery p;
+            pv_opt_bool ~null_ok:true p "resume" ])
+  | "session.shell" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+              "id";
+            pv_req_string p "command" ])
+  | "session.compact" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+              "id";
+            pv_delivery p ])
+  | "session.revert.stage" ->
+      with_payload (fun p ->
+          [ pv_req_string ~expected:"Session.Message.ID" p "messageID" ])
+  | "session.inbox.update" ->
+      with_payload (fun p -> [ pv_delivery ~required:true p ])
+  | "session.form.create" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~expected:"Form.ID" ~null_ok:true p "id";
+            pv_req_string p "title";
+            pv_opt_object ~expected:"Form.Metadata" p "metadata";
+            pv_array ~expected:"Form.Fields" ~elem:"Form.Field"
+              ~required:true p "fields" ])
+  | "session.form.reply" ->
+      with_payload (fun p ->
+          [ pv_req_object ~expected:"Form.Answer" p "answer" ])
+  | "session.permission.create" ->
+      with_payload (fun p ->
+          [ pv_opt_string ~expected:"Permission.ID" ~null_ok:true p "id";
+            pv_req_string p "action";
+            pv_array ~required:true ~elem_string:true p "resources";
+            pv_array ~elem_string:true p "save";
+            pv_opt_object p "metadata";
+            (match Json.find "source" p with
+             | None -> None
+             | Some (Json.Object _ as source)
+               when Json.find "type" source = Some (Json.String "tool")
+                    && (match Json.find "messageID" source with
+                        | Some (Json.String _) -> true
+                        | _ -> false)
+                    && (match Json.find "id" source with
+                        | Some (Json.String _) -> true
+                        | _ -> false) ->
+                 None
+             | Some _ -> pv_expected "Permission.Source" [ pv_k "source" ]);
+            pv_opt_string ~expected:"Agent.ID" ~null_ok:true p "agent" ])
+  | "session.permission.reply" ->
+      with_payload (fun p ->
+          [ pv_req_enum ~expected:"Permission.Reply"
+              [ "once"; "always"; "reject" ] p "decision";
+            pv_opt_string ~null_ok:true p "message" ])
+  | "session.environment" ->
+      with_payload (fun p -> [ pv_record ~required:true p "variables" ])
+  | "session.view" ->
+      with_payload (fun p -> [ pv_req_number p "idle" ])
+  | "session.generate" ->
+      with_payload (fun p ->
+          [ pv_req_string p "prompt";
+            pv_array ~elem:"PromptInput.FileAttachment" p "files";
+            pv_array ~elem:"PromptInput.SkillAttachment" p "skills" ])
+  | "experimental.session.import" ->
+      with_payload (fun p ->
+          [ (match Json.find "info" p with
+             | None -> pv_missing [ pv_k "info" ]
+             | Some (Json.Object _ as info) ->
+                 pv_first
+                   [ pv_req_string ~prefix:[ pv_k "info" ] info "id";
+                     pv_req_string ~prefix:[ pv_k "info" ] info "projectID" ]
+             | Some _ -> pv_expected "Session.Info" [ pv_k "info" ]);
+            pv_array ~required:true p "messages";
+            pv_location ~null_ok:true p "location" ])
+  | "experimental.session.instructions.entry.put" ->
+      with_payload (fun p ->
+          [ (match Json.find "value" p with
+             | None -> pv_missing [ pv_k "value" ]
+             | Some _ -> None) ])
+  | "worktree.create" ->
+      with_payload (fun p ->
+          [ pv_req_string ~expected:"Project.ID" p "projectID";
+            pv_opt_string p "name"; pv_opt_string p "branch";
+            pv_opt_string ~expected:"AbsolutePath" p "directory" ])
+  | "worktree.remove" ->
+      with_payload (fun p ->
+          [ pv_req_string ~expected:"Project.ID" p "projectID";
+            pv_req_string ~expected:"AbsolutePath" p "directory" ])
+  | "worktree.refresh" ->
+      with_payload (fun p ->
+          [ pv_req_string ~expected:"Project.ID" p "projectID" ])
+  | _ -> None
+
+(* Session-location middleware routes decode the payload only after
+   the session resolves; the rest decode first. *)
+let pv_middleware_operation = function
+  | "session.prompt" | "session.command" | "experimental.session.skill"
+  | "session.shell" | "session.revert.stage" | "session.generate"
+  | "session.form.create" | "session.form.reply"
+  | "session.permission.create" | "session.permission.reply" -> true
+  | _ -> false
+
 let handler ctx (request : Http_server.request) (route : Protocol.route)
     params =
   register_gap_hooks ctx;
+  let pv_error =
+    let inbox_param_error =
+      match (route.operation, param params "inboxID") with
+      | ("session.inbox.update" | "session.inbox.cancel"), Some inbox_id
+        when not
+               (String.length inbox_id >= 4
+               && String.sub inbox_id 0 4 = "msg_") ->
+          Some
+            (Http_server.json_response ~status:400
+               (Json.Object
+                  [ ("_tag", Json.String "InvalidRequestError");
+                    ( "message",
+                      Json.String
+                        "Expected a string starting with \"msg_\"\n  at [\"inboxID\"]" );
+                    ("kind", Json.String "Params") ]))
+      | _ -> None
+    in
+    match inbox_param_error with
+    | Some _ as error -> error
+    | None ->
+        if pv_middleware_operation route.operation then
+          match param params "sessionID" with
+          | Some session_id
+            when Session_store.get ctx.store session_id = None ->
+              (* session-location middleware resolves before payload
+                 decode (handlers/session.ts middleware). *)
+              Some (session_not_found session_id)
+          | _ -> pv_validate route.operation request
+        else pv_validate route.operation request
+  in
+  match pv_error with
+  | Some response -> Some response
+  | None ->
   let result =
     match route.operation with
     | "server.info" -> Some (server_info ctx)

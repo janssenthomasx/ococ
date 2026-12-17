@@ -151,7 +151,10 @@ let auth_headers (request : request) =
 
 (* --- retry-after (executor.ts retryAfterMs) --- *)
 
-let clamp_retry_after ms = max 0 (int_of_float (ceil ms))
+(* executor.ts clampRetryAfterMs: ceil, bounded to
+   [0, Number.MAX_SAFE_INTEGER]. *)
+let clamp_retry_after ms =
+  int_of_float (min 9007199254740991. (max 0. (ceil ms)))
 
 let month_of_name = function
   | "Jan" -> 0
@@ -353,13 +356,19 @@ let error_of_response ~url ~status ~headers body =
         | None -> None)
     | None -> None
   in
-  let retry_after = retry_after_ms headers in
+  (* executor.ts httpFailure only runs for a failed (>= 400)
+     response; a 2xx error envelope reaches the protocol parser,
+     whose classify gets no retry-after input. classify retains
+     it only on QuotaExceeded / RateLimit / Provider-internal. *)
+  let retry_after =
+    if status >= 400 then retry_after_ms headers else None
+  in
   let classified =
     Provider_openai.classify ~message ~status ?code ~raw_body:body ~url
       ~headers ?retry_after_ms:retry_after ()
   in
   make_error ~message ~problem:classified.problem ~status ?code
-    ?retry_after_ms:retry_after
+    ?retry_after_ms:classified.retry_after_ms
     ~retryable:
       (retryable_of ~problem:classified.problem ~status:(Some status)
          ~headers ~message ~code)
@@ -1004,7 +1013,7 @@ exception Provider_error of Provider_openai.error
 
 let of_provider_error (e : Provider_openai.error) =
   make_error ~message:e.message ~problem:e.problem ?status:e.status
-    ?code:e.code
+    ?code:e.code ?retry_after_ms:e.retry_after_ms
     ~retryable:
       (retryable_of ~problem:e.problem ~status:e.status ~headers:[]
          ~message:e.message ~code:e.code)

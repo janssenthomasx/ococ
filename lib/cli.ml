@@ -2764,7 +2764,7 @@ let compaction_boundary_hook : (context -> string -> unit) option ref =
   ref None
 
 let compaction_auto_hook :
-    (context -> string -> (unit, string) result) option ref =
+    (context -> string -> (unit, Message.error) result) option ref =
   ref None
 
 let compaction_overflow_hook : (context -> string -> bool) option ref =
@@ -5658,6 +5658,36 @@ let maybe_generate_title ctx ~session ~model =
    tool events on the SSE bus, publish-stream-event.ts). *)
 let serve_event_producer : Server_events.t option ref = ref None
 
+(* stream_turn's result is a bare message for its many surfaces;
+   the structured SessionError (type/status/retryAfterMs) parks
+   here per session for the surface that settles the turn: serve
+   wake records it on the idle marker, run puts it in the json
+   error line, TUI/mini settle the assistant message with it,
+   ACP reports it as service-failure data. *)
+let last_turn_errors : (string, Message.error) Hashtbl.t = Hashtbl.create 8
+
+let session_error (error : Message.error) : Message.error =
+  let starts prefix =
+    String.length error.type_ >= String.length prefix
+    && String.sub error.type_ 0 (String.length prefix) = prefix
+  in
+  if
+    starts "provider." || starts "compaction." || starts "tool."
+    || List.mem error.type_ [ "unknown"; "aborted" ]
+  then error
+  else
+    { error with type_ = Runner_provider.session_error_type error.type_ }
+
+let stash_turn_error session_id error =
+  Hashtbl.replace last_turn_errors session_id (session_error error)
+
+let take_turn_error session_id message =
+  match Hashtbl.find_opt last_turn_errors session_id with
+  | Some error when error.Message.message = message ->
+      Hashtbl.remove last_turn_errors session_id;
+      Some error
+  | _ -> None
+
 let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
   maybe_generate_title ctx ~session ~model;
   stream_turn_depth ?ask ctx ~depth:0 ~overflow_recovered:false ~session
@@ -5758,6 +5788,7 @@ and wake_session ctx ?current_session_id session_id =
                                     (Message.error_of_message message)))
                            publisher;
                          Session.record_turn_failure ~agent:agent_id ~model
+                           ?error:(take_turn_error session_id message)
                            session message);
                     persist_session ctx session
               with _ -> ());
@@ -6223,7 +6254,9 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
     Option.fold !compaction_auto_hook ~none:(Ok ())
       ~some:(fun auto -> auto ctx session.Session.id)
   with
-  | Error message -> Error message
+  | Error error ->
+      stash_turn_error session.Session.id error;
+      Error error.Message.message
   | Ok () ->
   (* precompute: near the ceiling a background summary starts
      before the step runs. *)
@@ -6490,7 +6523,9 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
       (* recoverOverflow: compacted, retry the step once. *)
       stream_turn_depth ?ask ctx ~depth ~overflow_recovered:true ~session
         ~agent_id ~model ~emit
-  | Error error -> Error error.Session_runner.error.message
+  | Error error ->
+      stash_turn_error session.Session.id error.Session_runner.error;
+      Error error.Session_runner.error.message
   | Ok _ ->
       (* Step boundary: consume a compaction control admitted
          during the step before going idle. *)
@@ -6979,7 +7014,7 @@ let () =
     Some
       (fun ctx session_id ->
         match Compaction_exec.auto (compaction_executor ctx) ~session_id with
-        | Compaction_exec.Failed error -> Error error.message
+        | Compaction_exec.Failed error -> Error error
         | _ -> Ok ());
   compaction_precompute_hook :=
     Some
@@ -7174,14 +7209,22 @@ let read_piped_input ?(grace = piped_input_grace_seconds) ~has_message fd =
 let run_transport ctx (request : Run_cmd.request) emit =
   match Session_store.get ctx.store request.session_id with
   | None -> Error ("Session not found: " ^ request.session_id)
-  | Some session ->
-      stream_turn
-        ~ask:(fun permission_request ->
-          Permission.noninteractive_reply ~auto:request.auto
-            permission_request)
-        ctx ~session ~agent_id:request.agent
-        ~model:(Option.value request.model ~default:empty_model_ref)
-        ~emit
+  | Some session -> (
+      Run_cmd.set_structured_error None;
+      match
+        stream_turn
+          ~ask:(fun permission_request ->
+            Permission.noninteractive_reply ~auto:request.auto
+              permission_request)
+          ctx ~session ~agent_id:request.agent
+          ~model:(Option.value request.model ~default:empty_model_ref)
+          ~emit
+      with
+      | Ok () -> Ok ()
+      | Error message ->
+          Run_cmd.set_structured_error
+            (take_turn_error request.session_id message);
+          Error message)
 
 (* Worktree wiring (session-target.ts + handlers/worktree.ts):
    service over the current project checkout, config worktree
@@ -7361,8 +7404,16 @@ let mini_live_terminal ctx ~options session =
                 | None -> options)
           in
           let transport (request : Mini_live.request) emit ask =
-            stream_turn ~ask ctx ~session ~agent_id:request.agent
-              ~model:request.Mini_live.model ~emit
+            Mini_live.set_structured_error None;
+            match
+              stream_turn ~ask ctx ~session ~agent_id:request.agent
+                ~model:request.Mini_live.model ~emit
+            with
+            | Ok () -> Ok ()
+            | Error message ->
+                Mini_live.set_structured_error
+                  (take_turn_error session.Session.id message);
+                Error message
           in
           let startup_start = Unix.gettimeofday () in
           let state = ref (Mini_live.create ~options session) in
@@ -7631,18 +7682,33 @@ let mini_command args =
    activation / toggle paths; home footer counts them *)
 let tui_plugin_failed : (string, string) Hashtbl.t = Hashtbl.create 16
 
+(* Set semantics of inventory.ts configured targets: first
+   occurrence wins, configured order is preserved. *)
+let dedup_targets targets =
+  List.fold_left
+    (fun kept target -> if List.mem target kept then kept else kept @ [ target ])
+    [] targets
+
 let plugins_of_ctx ctx =
   let paths = Global_paths.current () in
   let entries, _diagnostics = Plugin.entries_of_config ctx.config in
+  (* Config documents merge in load order with plugins
+     concatenated (OPENCODE_CONFIG_CONTENT last among user
+     sources), so remove operations apply across documents: an
+     env "-target" drops the file entry, a later add re-adds. *)
   let operations =
-    List.filter_map
-      (fun entry ->
-        match Plugin.operation_of_entry entry with
-        | Ok (Plugin.Add { target; _ })
-          when not (Plugin.is_skipped_target target) ->
-            Some target
-        | _ -> None)
-      entries
+    entries
+    |> List.filter_map (fun entry ->
+           match Plugin.operation_of_entry entry with
+           | Ok operation -> Some operation
+           | Error _ -> None)
+    |> Plugin.apply_operations
+    |> List.filter_map (function
+         | Plugin.Add { target; _ }
+           when not (Plugin.is_skipped_target target) ->
+             Some target
+         | _ -> None)
+    |> dedup_targets
   in
   let info_of_local path =
     if is_directory path then
@@ -7815,8 +7881,16 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         | None -> ask request
       else ask request
     in
-    stream_turn ~ask ctx ~session ~agent_id:request.agent
-      ~model:request.model ~emit
+    Tui_live.set_structured_error None;
+    match
+      stream_turn ~ask ctx ~session ~agent_id:request.agent
+        ~model:request.model ~emit
+    with
+    | Ok () -> Ok ()
+    | Error message ->
+        Tui_live.set_structured_error
+          (take_turn_error session.Session.id message);
+        Error message
   in
   let paths = Global_paths.current () in
   let tokens, cost = Tui_wiring.usage_of_session session in
@@ -9709,7 +9783,24 @@ let acp_command args =
                                    .permission_rejected_feedback )))
                      ctx ~session ~agent_id ~model ~emit:emit_event
                  with
-                 | Error message -> Error (Acp.service_failure message)
+                 | Error message -> (
+                     (* acp/translate.ts failure(): the SessionError
+                        rides as service/errorName/status/
+                        retryAfterMs data. *)
+                     match take_turn_error session_id message with
+                     | Some error
+                       when error.Message.type_ = "provider.auth" ->
+                         Error Acp.auth_required
+                     | Some error ->
+                         Error
+                           (Acp.service_failure ~service:"session"
+                              ~error_name:error.Message.type_
+                              ?status:error.Message.status
+                              ?retry_after_ms:error.Message.retryAfterMs
+                              (if error.Message.message = "" then
+                                 "OpenCode prompt failed"
+                               else error.Message.message))
+                     | None -> Error (Acp.service_failure message))
                  | Ok () ->
                      let finish, text =
                        match Turn.complete (Turn.fold (List.rev !events)) with
@@ -10495,27 +10586,63 @@ let configure_generate_ops ctx =
          with
          | Ok _ -> Ok (Buffer.contents text)
          | Error error ->
-             let message = error.Session_runner.error.message in
-             if
-               error.Session_runner.error.type_ = "provider.auth"
-               || error.Session_runner.error.type_ = "auth"
-             then
-               Error
-                 (Server_media.Unavailable
-                    {
-                      message = "Generation credentials are unavailable";
-                      service = None;
-                    })
-             else
+             (* generate.ts providerError + credentials(): a
+                missing credential (no http status) is
+                Unavailable; a provider refusal keeps its reason,
+                status and retryAfterMs. *)
+             let session_error = error.Session_runner.error in
+             let message = session_error.message in
+             let status = session_error.status in
+             let retry_after_ms = session_error.retryAfterMs in
+             let provider_request reason =
                Error
                  (Server_media.Provider_request
                     {
                       provider = model_ref.providerID;
-                      reason = "provider";
+                      reason;
                       message;
-                      status = None;
-                      retry_after_ms = None;
-                    }))
+                      status;
+                      retry_after_ms;
+                    })
+             in
+             (match session_error.type_ with
+              | "provider.auth" | "auth" when status = None ->
+                  Error
+                    (Server_media.Unavailable
+                       {
+                         message =
+                           "Generation credentials are unavailable";
+                         service = None;
+                       })
+              | "provider.auth" | "auth" ->
+                  provider_request "authentication"
+              | "rate-limit" | "provider.rate-limit" | "quota"
+              | "provider.quota" | "provider.free-limit"
+              | "provider.go-limit" | "provider.budget-limit"
+              | "provider.model-budget-limit" ->
+                  provider_request "rate_limit"
+              | "content-policy" | "content-filter"
+              | "provider.content-filter" ->
+                  provider_request "content_filter"
+              | "invalid-request" | "context-overflow"
+              | "payload-too-large" | "media-limit"
+              | "invalid-reasoning" | "provider.invalid-request" ->
+                  if status = None then
+                    Error
+                      (Server_media.Invalid_request
+                         { message; field = None })
+                  else provider_request "invalid_request"
+              | "unsupported" | "provider.unsupported-operation"
+              | "provider.no-route" | "configuration" ->
+                  Error
+                    (Server_media.Invalid_request { message; field = None })
+              | "internal" | "provider.internal" | "unknown"
+              | "provider.unknown" ->
+                  provider_request
+                    (match status with
+                     | Some (503 | 529) -> "overloaded"
+                     | _ -> "provider")
+              | _ -> provider_request "provider"))
   in
   Generate_ops.configure
     (Generate_ops.make_env ~catalog:ctx.catalog
@@ -12179,47 +12306,65 @@ let mcp_command args =
 
 (* --- plugin --- *)
 
-let plugin_list_command args =
-  if has_help args then begin
-    print_string plugin_list_help;
-    0
-  end
-  else if has_version args then print_version ()
-  else
-    match
-      parse_spec ~command:"opencode plugin list" ~value_flags:[]
-        ~bool_flags:[ "--builtin" ] args
-    with
-    | Error message -> error_exit plugin_list_help message
-    | Ok parsed ->
-        require_positionals ~help:plugin_list_help ~max:0 parsed;
-        let ctx = load_context () in
-        let plugins = plugins_of_ctx ctx in
-        print_endline
-          (Plugin.list_output ~builtin:(has_bool parsed "--builtin") plugins
-             []);
-        close_context ctx;
-        0
-
-(* --- plugin add/check/update/remove (handlers/plugin/*.ts) --- *)
-
-let mkdir_p path =
-  let rec go dir =
-    if dir = "" || dir = "." || Sys.file_exists dir then ()
-    else begin
-      go (Filename.dirname dir);
-      try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
-    end
+(* cli/src/config/config.ts Config.get, plugins field only:
+   OPENCODE_CLI_CONFIG_CONTENT is parsed as a record and deep-merged
+   over cli.json (mergeRecords), so its plugins array replaces the
+   file's array wholesale (arrays are not records; an empty array
+   clears the file list, a missing key keeps it). Content that is
+   not a record, or whose plugins value fails the Plugin schema
+   (string | {package, options?}), fails the Info decode and is
+   ignored entirely, keeping the file list. An unreadable/invalid
+   cli.json likewise drops out, leaving only the env content (the
+   service's last-good value starts as merge(content)). No {env:}
+   substitution happens on this path, unlike server config. *)
+let cli_config_plugins path =
+  let valid_entry = function
+    | Json.String _ -> true
+    | Json.Object fields -> (
+        match List.assoc_opt "package" fields with
+        | Some (Json.String _) -> (
+            match List.assoc_opt "options" fields with
+            | None | Some (Json.Object _) -> true
+            | Some _ -> false)
+        | _ -> false)
+    | _ -> false
   in
-  go path
+  (* Some (Some entries): plugins present; Some None: absent;
+     None: document invalid for the plugins field. *)
+  let plugins_field fields =
+    match List.assoc_opt "plugins" fields with
+    | None -> Some None
+    | Some (Json.Array entries) when List.for_all valid_entry entries ->
+        Some (Some entries)
+    | Some _ -> None
+  in
+  let of_text text =
+    match Json.parse text with
+    | Ok (Json.Object fields) -> plugins_field fields
+    | _ -> None
+  in
+  let file =
+    match (try Some (read_file path) with Sys_error _ -> None) with
+    | None -> Some None
+    | Some text -> of_text text
+  in
+  let content =
+    match Sys.getenv_opt "OPENCODE_CLI_CONFIG_CONTENT" with
+    | Some text when text <> "" -> of_text text
+    | _ -> Some None
+  in
+  match content with
+  | Some (Some entries) -> entries
+  | Some None | None -> (
+      match file with Some (Some entries) -> entries | _ -> [])
 
-let write_file_atomic path text =
-  mkdir_p (Filename.dirname path);
-  let temporary = path ^ ".tmp" in
-  let channel = open_out_bin temporary in
-  output_string channel text;
-  close_out channel;
-  Unix.rename temporary path
+let plugin_entry_target = function
+  | Json.String target -> Some target
+  | Json.Object fields -> (
+      match List.assoc_opt "package" fields with
+      | Some (Json.String target) -> Some target
+      | _ -> None)
+  | _ -> None
 
 (* npm-package-arg registry/git classification (util/npm.ts parse):
    registry name[@spec] or a git specifier; local paths, file: and
@@ -12295,6 +12440,118 @@ let plugin_install_dir paths spec =
   match List.rev generations with
   | latest :: _ -> Filename.concat base (string_of_int latest)
   | [] -> Filename.concat base "1"
+
+(* handlers/plugin/list.ts configured TUI rows: entries from the
+   merged cli config (file + OPENCODE_CLI_CONFIG_CONTENT); skipped
+   directives drop out, a local directory lists only with a TUI
+   entrypoint, and a package lists only when installed in the npm
+   cache with a TUI entrypoint (npm.resolve + Host.resolve). *)
+let tui_plugin_rows paths =
+  let config_path = Filename.concat paths.Global_paths.config "cli.json" in
+  cli_config_plugins config_path
+  |> List.filter_map plugin_entry_target
+  |> List.filter (fun target -> not (Plugin.is_skipped_target target))
+  |> dedup_targets
+  |> List.filter_map (fun target ->
+         let local =
+           if String.starts_with ~prefix:"file://" target then
+             Some (String.sub target 7 (String.length target - 7))
+           else if
+             String.starts_with ~prefix:"./" target
+             || String.starts_with ~prefix:"../" target
+           then Some (Filename.concat paths.Global_paths.config target)
+           else if String.starts_with ~prefix:"/" target then Some target
+           else None
+         in
+         match local with
+         | Some directory ->
+             let directory = Plugin.normalize_path directory in
+             if
+               is_directory directory
+               && (Plugin.resolve_entrypoints directory).Plugin.tui <> None
+             then
+               Some
+                 { Plugin.target = directory; version = Some "local" }
+             else None
+         | None -> (
+             match plugin_target_kind target with
+             | `Invalid -> None
+             | kind ->
+                 let name =
+                   match kind with `Registry name -> name | _ -> target
+                 in
+                 let directory =
+                   Filename.concat
+                     (Filename.concat (plugin_install_dir paths target)
+                        "node_modules")
+                     name
+                 in
+                 if
+                   not (is_directory directory)
+                   || (Plugin.resolve_entrypoints ~name directory).Plugin.tui
+                      = None
+                 then None
+                 else
+                   let version =
+                     match
+                       (try
+                          Some
+                            (read_file
+                               (Filename.concat directory "package.json"))
+                        with Sys_error _ -> None)
+                     with
+                     | Some text -> (
+                         match Json.parse text with
+                         | Ok json -> (
+                             match Json.find "version" json with
+                             | Some (Json.String version) -> Some version
+                             | _ -> None)
+                         | Error _ -> None)
+                     | None -> None
+                   in
+                   Some { Plugin.target; version }))
+
+let plugin_list_command args =
+  if has_help args then begin
+    print_string plugin_list_help;
+    0
+  end
+  else if has_version args then print_version ()
+  else
+    match
+      parse_spec ~command:"opencode plugin list" ~value_flags:[]
+        ~bool_flags:[ "--builtin" ] args
+    with
+    | Error message -> error_exit plugin_list_help message
+    | Ok parsed ->
+        require_positionals ~help:plugin_list_help ~max:0 parsed;
+        let ctx = load_context () in
+        let plugins = plugins_of_ctx ctx in
+        print_endline
+          (Plugin.list_output ~builtin:(has_bool parsed "--builtin") plugins
+             (tui_plugin_rows (Global_paths.current ())));
+        close_context ctx;
+        0
+
+(* --- plugin add/check/update/remove (handlers/plugin/*.ts) --- *)
+
+let mkdir_p path =
+  let rec go dir =
+    if dir = "" || dir = "." || Sys.file_exists dir then ()
+    else begin
+      go (Filename.dirname dir);
+      try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+    end
+  in
+  go path
+
+let write_file_atomic path text =
+  mkdir_p (Filename.dirname path);
+  let temporary = path ^ ".tmp" in
+  let channel = open_out_bin temporary in
+  output_string channel text;
+  close_out channel;
+  Unix.rename temporary path
 
 let run_capture argv =
   let out_path = Filename.temp_file "opencode-plugin-" ".log" in
@@ -12614,39 +12871,37 @@ let plugin_remove_command args =
    target follows latest/a range. *)
 let plugin_inventory ctx paths selected =
   let entries, _ = Plugin.entries_of_config ctx.config in
+  (* Server entries arrive already merged across config documents
+     in load order (global < project < OPENCODE_CONFIG_CONTENT,
+     plugins concatenated), so a later "-target" remove operation
+     from the env content drops an earlier file entry and a later
+     add re-adds it (config/plugin/source.ts operations). *)
   let server_targets =
-    List.filter_map
-      (fun entry ->
-        match Plugin.operation_of_entry entry with
-        | Ok (Plugin.Add { target; _ })
-          when not (Plugin.is_skipped_target target)
-               && plugin_target_kind target <> `Invalid ->
-            Some target
-        | _ -> None)
-      entries
+    entries
+    |> List.filter_map (fun entry ->
+           match Plugin.operation_of_entry entry with
+           | Ok operation -> Some operation
+           | Error _ -> None)
+    |> Plugin.apply_operations
+    |> List.filter_map (function
+         | Plugin.Add { target; _ }
+           when not (Plugin.is_skipped_target target)
+                && plugin_target_kind target <> `Invalid ->
+             Some target
+         | _ -> None)
+    |> dedup_targets
   in
+  (* TUI entries come from the merged cli config: the
+     OPENCODE_CLI_CONFIG_CONTENT plugins array replaces cli.json's
+     (see cli_config_plugins); "-target" here is only a skipped
+     directive, it does not remove an earlier TUI entry. *)
   let tui_targets =
-    match plugins_of_config_text (tui_config_path paths) with
-    | Ok (_, entries) ->
-        List.filter_map
-          (fun entry ->
-            let target =
-              match entry with
-              | Json.String target -> Some target
-              | Json.Object fields -> (
-                  match List.assoc_opt "package" fields with
-                  | Some (Json.String target) -> Some target
-                  | _ -> None)
-              | _ -> None
-            in
-            match target with
-            | Some target
-              when not (Plugin.is_skipped_target target)
-                   && plugin_target_kind target <> `Invalid ->
-                Some target
-            | _ -> None)
-          entries
-    | Error _ -> []
+    cli_config_plugins (tui_config_path paths)
+    |> List.filter_map plugin_entry_target
+    |> List.filter (fun target ->
+           not (Plugin.is_skipped_target target)
+           && plugin_target_kind target <> `Invalid)
+    |> dedup_targets
   in
   let item runtime target =
     let dir = plugin_install_dir paths target in
@@ -12710,8 +12965,8 @@ let plugin_inventory ctx paths selected =
     { Plugin.runtime; target; name = target; version; outdated; error }
   in
   let items =
-    List.map (item Plugin.Server) (List.sort_uniq String.compare server_targets)
-    @ List.map (item Plugin.Tui) (List.sort_uniq String.compare tui_targets)
+    List.map (item Plugin.Server) server_targets
+    @ List.map (item Plugin.Tui) tui_targets
   in
   match selected with
   | None -> Ok items

@@ -313,42 +313,66 @@ let auth_for provider secret =
         { header = "authorization"; prefix = ""; key = secret }
   | _ -> Provider_transport.api_key secret
 
+(* generate.ts providerError: reason from the AIError tag,
+   overloaded only for a Provider failure on 503/529, status from
+   reason.http, retryAfterMs only on QuotaExceeded / RateLimit /
+   Provider-internal. Unsupported / ProviderConfiguration and a
+   pre-send InvalidRequest are the caller's mistake. *)
 let provider_error provider (error : Provider_transport.error) =
   let reason =
-    match error.status with
-    | Some (401 | 403) -> "authentication"
-    | Some 429 -> "rate_limit"
-    | Some (503 | 529) -> "overloaded"
-    | Some status when status >= 400 && status < 500 -> "invalid_request"
-    | _ -> (
-        match error.problem with
-        | "authentication" -> "authentication"
-        | "rate_limit" -> "rate_limit"
-        | "content_filter" -> "content_filter"
-        | "invalid_request" -> "invalid_request"
-        | _ -> "provider")
+    match error.problem with
+    | "invalid-request" | "context-overflow" | "payload-too-large"
+    | "media-limit" | "invalid-reasoning" ->
+        Some "invalid_request"
+    | "auth" | "authentication" -> Some "authentication"
+    | "rate-limit" | "quota" -> Some "rate_limit"
+    | "content-policy" | "content-filter" -> Some "content_filter"
+    | "internal" | "unknown" ->
+        Some
+          (match error.status with
+           | Some (503 | 529) -> "overloaded"
+           | _ -> "provider")
+    | "unsupported" | "configuration" -> None
+    | _ -> Some "provider"
   in
-  (* A request rejected before it was sent is the caller's mistake. *)
-  if reason = "invalid_request" && error.status = None then
-    SM.Invalid_request { message = error.message; field = None }
-  else
-    SM.Provider_request
-      {
-        provider;
-        reason;
-        message = error.message;
-        status = error.status;
-        retry_after_ms = error.retry_after_ms;
-      }
+  match reason with
+  | None -> SM.Invalid_request { message = error.message; field = None }
+  | Some "invalid_request" when error.status = None ->
+      SM.Invalid_request { message = error.message; field = None }
+  | Some reason ->
+      SM.Provider_request
+        {
+          provider;
+          reason;
+          message = error.message;
+          status = error.status;
+          retry_after_ms =
+            (match error.problem with
+             | "quota" | "rate-limit" | "internal" -> error.retry_after_ms
+             | _ -> None);
+        }
 
-let media_error provider (error : PM.error) =
+(* A decode failure after the response arrived keeps its http
+   status (media-protocol.ts text(): InvalidOutput / ContentFilter
+   carry http); a body-build failure before sending has none and
+   is the caller's invalid request. *)
+let media_error ?status provider (error : PM.error) =
   if error.operation = "media.content_policy" then
     SM.Provider_request
       {
         provider;
         reason = "content_filter";
         message = error.message;
-        status = None;
+        status;
+        retry_after_ms = None;
+      }
+  else if status <> None then
+    SM.Provider_request
+      {
+        provider;
+        reason = "provider";
+        message = error.message;
+        status;
         retry_after_ms = None;
       }
   else SM.Invalid_request { message = error.message; field = None }
@@ -356,15 +380,15 @@ let media_error provider (error : PM.error) =
 (* Google media finish outcome (media-outcomes): MAX_TOKENS is a
    typed Incomplete with partial text, SAFETY etc. ContentFilter,
    a missing finishReason a Provider failure -- never silent
-   success with empty/partial media. *)
-let google_outcome_error provider modality json =
+   success with empty/partial media. The stream route attaches
+   the response http context, so status rides along. *)
+let google_outcome_error ?status provider modality json =
   match Ai_media_outcomes.google_media_outcome ~modality json with
   | Ok () -> None
   | Error outcome ->
       let reason =
         match outcome.Ai_media_outcomes.reason with
         | "ContentFilter" -> "content_filter"
-        | "Incomplete" -> "incomplete"
         | _ -> "provider"
       in
       let message =
@@ -379,7 +403,7 @@ let google_outcome_error provider modality json =
              provider;
              reason;
              message;
-             status = None;
+             status;
              retry_after_ms = None;
            })
 
@@ -455,7 +479,7 @@ let unsupported_route resolved kind =
              ~default:resolved.snapshot.provider.package);
     }
 
-let parse_json_body provider body =
+let parse_json_body ?status provider body =
   match Json.parse body with
   | Ok json -> Ok json
   | Error _ ->
@@ -465,7 +489,7 @@ let parse_json_body provider body =
              provider;
              reason = "provider";
              message = "Provider returned an invalid response";
-             status = None;
+             status;
              retry_after_ms = None;
            })
 
@@ -567,7 +591,7 @@ let generate_image_inner env payload =
              PM.path_of route ~model:resolved.model.model_id ~voice:""
                ~edit:(images <> [])
            in
-           let* _info, text =
+           let* info, text =
              post env resolved route ~path ~body:(Json.to_string body) secret
            in
            (* Streaming image route (native stream): fold the SSE
@@ -585,7 +609,7 @@ let generate_image_inner env payload =
                         provider = ref.provider;
                         reason = "provider";
                         message = error.problem;
-                        status = None;
+                        status = Some info.status;
                         retry_after_ms = None;
                       })
              | Ok collected ->
@@ -611,9 +635,12 @@ let generate_image_inner env payload =
                               | Some usage -> [ ("usage", usage) ]
                               | None -> []))))
            else
-           let* json = parse_json_body ref.provider text in
+           let* json =
+             parse_json_body ~status:info.status ref.provider text
+           in
            (match PM.decode_images route json with
-            | Error error -> Error (media_error ref.provider error)
+            | Error error ->
+                Error (media_error ~status:info.status ref.provider error)
             | Ok result ->
                 (* URL results are downloaded so every image comes
                    back inline. *)
@@ -894,6 +921,11 @@ let generate_decisions env payload =
               [ ("TypeSafe-Danger-Zone-Images", "true") ]
             else []
           in
+          (* Decision.error is a bare tag+message; keep the
+             structured provider failure beside it so status /
+             retryAfterMs survive to the wire (generate.ts
+             providerError). *)
+          let last_error : SM.gen_error option ref = { contents = None } in
           let send url body =
             (* Decision.generate already joined base+path; post by
                stripping the base back off. *)
@@ -914,11 +946,34 @@ let generate_decisions env payload =
               post env resolved route ~path ~headers
                 ~body:(Json.to_string body) secret
             with
-            | Error e -> Error { Decision.tag = "Provider"; message = (match e with SM.Provider_request r -> r.message | SM.Invalid_request r -> r.message | SM.Unavailable r -> r.message | SM.Model_not_found r -> r.message | SM.Unsupported_model r -> r.message | SM.Video_not_found r -> r.message) }
-            | Ok (_info, text) -> (
+            | Error e ->
+                last_error := Some e;
+                Error
+                  {
+                    Decision.tag = "Provider";
+                    message =
+                      (match e with
+                       | SM.Provider_request r -> r.message
+                       | SM.Invalid_request r -> r.message
+                       | SM.Unavailable r -> r.message
+                       | SM.Model_not_found r -> r.message
+                       | SM.Unsupported_model r -> r.message
+                       | SM.Video_not_found r -> r.message);
+                  }
+            | Ok (info, text) -> (
                 match Json.parse text with
                 | Ok json -> Ok json
                 | Error _ ->
+                    last_error :=
+                      Some
+                        (SM.Provider_request
+                           {
+                             provider = ref.provider;
+                             reason = "provider";
+                             message = "Provider returned an invalid response";
+                             status = Some info.status;
+                             retry_after_ms = None;
+                           });
                     Error
                       (Decision.invalid_output
                          "Provider returned an invalid response"))
@@ -934,9 +989,13 @@ let generate_decisions env payload =
               ~http_body:(Json.find "httpBody" payload) ~query:[]
               (decision_model_parts payload) questions
           with
-          | Error e ->
-              Error
-                (SM.Invalid_request { message = e.message; field = None })
+          | Error e -> (
+              match !last_error with
+              | Some error -> Error error
+              | None ->
+                  Error
+                    (SM.Invalid_request
+                       { message = e.message; field = None }))
           | Ok response ->
               Ok
                 (Json.Object
@@ -1128,15 +1187,7 @@ let generate_transcription env payload =
              ())
       with
       | Error e ->
-          Error
-            (SM.Provider_request
-               {
-                 provider = ref.provider;
-                 reason = String.lowercase_ascii e.tag;
-                 message = e.message;
-                 status = None;
-                 retry_after_ms = None;
-               })
+          Error (SM.Invalid_request { message = e.message; field = None })
       | Ok () ->
       let audio = Json.find "audio" payload in
       let audio_data =
@@ -1157,7 +1208,7 @@ let generate_transcription env payload =
       let path =
         PM.path_of route ~model:resolved.model.model_id ~voice:"" ~edit:false
       in
-      let finish text =
+      let finish ~status text =
         (* Streaming transcription route: fold SSE through
            collectTranscriptionResponse; no done event is the
            incomplete-stream failure. *)
@@ -1173,7 +1224,7 @@ let generate_transcription env payload =
                      provider = ref.provider;
                      reason = "provider";
                      message = error.problem;
-                     status = None;
+                     status = Some status;
                      retry_after_ms = None;
                    })
           | Ok collected ->
@@ -1196,16 +1247,16 @@ let generate_transcription env payload =
                            | Some usage -> [ ("usage", usage) ]
                            | None -> []))))
         else
-        let* json = parse_json_body ref.provider text in
+        let* json = parse_json_body ~status ref.provider text in
         match
           if route.PM.id = "google-transcription" then
-            google_outcome_error ref.provider "transcription" json
+            google_outcome_error ~status ref.provider "transcription" json
           else None
         with
         | Some error -> Error error
         | None -> (
             match PM.decode_transcription route json with
-        | Error error -> Error (media_error ref.provider error)
+        | Error error -> Error (media_error ~status ref.provider error)
         | Ok result ->
             Ok
               (Json.Object
@@ -1234,12 +1285,12 @@ let generate_transcription env payload =
              multipart_body fields
                (Some ("file", "audio", audio_mime, audio_bytes))
            in
-           let* _info, text =
+           let* info, text =
              post env resolved route ~path ~body
                ~content_type:("multipart/form-data; boundary=" ^ boundary)
                secret
            in
-           finish text
+           finish ~status:info.status text
        | "google-transcription" ->
            let body =
              PM.google_transcription_body
@@ -1251,26 +1302,28 @@ let generate_transcription env payload =
                         audio_data);
                }
            in
-           let* _info, text =
+           let* info, text =
              post env resolved route ~path ~body:(Json.to_string body) secret
            in
-           finish text
+           finish ~status:info.status text
        | "deepgram-transcription" ->
            let query = PM.deepgram_transcription_query request in
            let path = if query = "" then path else path ^ "?" ^ query in
-           let* _info, text =
+           let* info, text =
              post env resolved route ~path ~body:audio_bytes
                ~content_type:audio_mime secret
            in
-           finish text
+           finish ~status:info.status text
        | "assemblyai-transcription" ->
            (* Queued: upload, submit, poll once per second until the
               job settles (retryBeforeSecondRequest: never resubmit). *)
-           let* _info, upload_text =
+           let* info, upload_text =
              post env resolved route ~path:"/v2/upload" ~body:audio_bytes
                ~content_type:"application/octet-stream" secret
            in
-           let* upload_json = parse_json_body ref.provider upload_text in
+           let* upload_json =
+             parse_json_body ~status:info.status ref.provider upload_text
+           in
            let audio_url =
              Option.value (string_field upload_json "upload_url") ~default:""
            in
@@ -1278,18 +1331,22 @@ let generate_transcription env payload =
              PM.assemblyai_transcription_body
                { request with audio_url = Some audio_url }
            in
-           let* _info, submit_text =
+           let* info, submit_text =
              post env resolved route ~path ~body:(Json.to_string body) secret
            in
-           let* submit_json = parse_json_body ref.provider submit_text in
+           let* submit_json =
+             parse_json_body ~status:info.status ref.provider submit_text
+           in
            let id = Option.value (string_field submit_json "id") ~default:"" in
            let rec poll attempts =
-             let* _info, text =
+             let* info, text =
                get env resolved route ~path:(path ^ "/" ^ url_encode id) secret
              in
-             let* json = parse_json_body ref.provider text in
+             let* json =
+               parse_json_body ~status:info.status ref.provider text
+             in
              match PM.assemblyai_job_status json with
-             | `Completed -> finish text
+             | `Completed -> finish ~status:info.status text
              | `Failed | `Unknown ->
                  Error
                    (SM.Provider_request
@@ -1299,7 +1356,7 @@ let generate_transcription env payload =
                         message =
                           Option.value (string_field json "error")
                             ~default:"Transcription failed";
-                        status = None;
+                        status = Some info.status;
                         retry_after_ms = None;
                       })
              | `Pending ->
@@ -1410,7 +1467,7 @@ let generate_speech env payload =
                match Json.parse bytes with
                | Ok json -> (
                    match
-                     google_outcome_error ref.provider "speech" json
+                     google_outcome_error ~status:info.status ref.provider "speech" json
                    with
                    | Some error -> Error error
                    | None -> Ok ())
@@ -1473,7 +1530,7 @@ let generate_speech env payload =
                           provider = ref.provider;
                           reason = "provider";
                           message = error.problem;
-                          status = None;
+                          status = Some info.status;
                           retry_after_ms = None;
                         })
              else Ok bytes
@@ -1603,15 +1660,7 @@ let video_create env payload =
       in
       match body_result with
       | Error e ->
-          Error
-            (SM.Provider_request
-               {
-                 provider = ref.provider;
-                 reason = String.lowercase_ascii e.tag;
-                 message = e.message;
-                 status = None;
-                 retry_after_ms = None;
-               })
+          Error (SM.Invalid_request { message = e.message; field = None })
       | Ok body ->
       let request =
         Provider_transport.make_request ~url:(join_url base start_path)
@@ -1621,8 +1670,10 @@ let video_create env payload =
       in
       (match env.http request with
        | Error error -> Error (provider_error ref.provider error)
-       | Ok (_info, text) ->
-           let* json = parse_json_body ref.provider text in
+       | Ok (info, text) ->
+           let* json =
+             parse_json_body ~status:info.status ref.provider text
+           in
            let provider_id =
              match string_field json "id" with
              | Some id -> Some id
@@ -1638,7 +1689,7 @@ let video_create env payload =
                        message =
                          Printf.sprintf "%s/%s returned no video job"
                            ref.provider ref.id;
-                       status = None;
+                       status = Some info.status;
                        retry_after_ms = None;
                      })
             | Some provider_id ->
@@ -1695,8 +1746,10 @@ let video_get env id =
                         ("error", Json.String error.message);
                       ])
                else Error (provider_error ref.provider error)
-           | Ok (_info, text) ->
-               let* json = parse_json_body ref.provider text in
+           | Ok (info, text) ->
+               let* json =
+                 parse_json_body ~status:info.status ref.provider text
+               in
                (* job-outcomes: xAI/MiniMax status tables classify;
                  an unknown state is invalid output, not running
                  forever. Other providers keep the generic words. *)

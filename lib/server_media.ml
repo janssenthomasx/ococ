@@ -1271,6 +1271,274 @@ let configure ?generate_ops ?voice_ops ?db () =
    store (Server_sse.extension shape, kept dependency-free). *)
 let extension_open state stream send = space_attach state.space stream send
 
+
+(* --- payload schema validation (Effect HttpApi decode wording) ---
+   Field-level decode failures answer before the handler runs (except
+   session-location middleware routes, gated by the caller):
+   {"_tag":"InvalidRequestError","message":"Expected <type>\n  at
+   [\"field\"]","kind":"Payload"} / "Missing key\n  at [\"field\"]".
+   Schema.optional fields accept null and report "<type> | null" on a
+   type mismatch (an enum's wrong string reports just "<type>");
+   optional() helper fields reject null and report plain "<type>".
+   Verified against the v2.5.1 serve binary endpoint by endpoint. *)
+
+let pv_segs segs = String.concat "" (List.map (fun s -> "[" ^ s ^ "]") segs)
+let pv_k name = Printf.sprintf "%S" name
+
+let pv_expected expected segs =
+  Some
+    (payload_error
+       (Printf.sprintf "Expected %s\n  at %s" expected (pv_segs segs)))
+
+let pv_missing segs =
+  Some (payload_error ("Missing key\n  at " ^ pv_segs segs))
+
+let pv_first checks = List.find_map (fun check -> check) checks
+
+let pv_suffix null_ok expected =
+  if null_ok then expected ^ " | null" else expected
+
+let pv_req_string ?(expected = "string") ?(prefix = []) payload name =
+  match Json.find name payload with
+  | None -> pv_missing (prefix @ [ pv_k name ])
+  | Some (Json.String _) -> None
+  | Some _ -> pv_expected expected (prefix @ [ pv_k name ])
+
+let pv_opt_string ?(expected = "string") ?(null_ok = false) ?(prefix = [])
+    payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.String _) -> None
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+let pv_req_bool ?(expected = "boolean") payload name =
+  match Json.find name payload with
+  | None -> pv_missing [ pv_k name ]
+  | Some (Json.Bool _) -> None
+  | Some _ -> pv_expected expected [ pv_k name ]
+
+let pv_opt_bool ?(expected = "boolean") ?(null_ok = false) ?(prefix = [])
+    payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Bool _) -> None
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+let pv_req_number ?(expected = "number") ?(prefix = []) payload name =
+  match Json.find name payload with
+  | None -> pv_missing (prefix @ [ pv_k name ])
+  | Some (Json.Number _) -> None
+  | Some _ -> pv_expected expected (prefix @ [ pv_k name ])
+
+let pv_opt_number ?(expected = "number") ?(null_ok = false) payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Number _) -> None
+  | Some _ -> pv_expected (pv_suffix null_ok expected) [ pv_k name ]
+
+let pv_req_enum ~expected values payload name =
+  match Json.find name payload with
+  | None -> pv_missing [ pv_k name ]
+  | Some (Json.String value) when List.mem value values -> None
+  | Some _ -> pv_expected expected [ pv_k name ]
+
+let pv_opt_enum ~expected ?(null_ok = false) ?(prefix = []) values payload
+    name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.String value) when List.mem value values -> None
+  | Some (Json.String _) -> pv_expected expected (prefix @ [ pv_k name ])
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+let pv_req_object ?(expected = "object") payload name =
+  match Json.find name payload with
+  | None -> pv_missing [ pv_k name ]
+  | Some (Json.Object _) -> None
+  | Some _ -> pv_expected expected [ pv_k name ]
+
+let pv_opt_object ?(expected = "object") ?(null_ok = false) ?(prefix = [])
+    payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Object _) -> None
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+(* Array field; [elem] names the element schema for non-object
+   elements, [elem_string] requires string elements. *)
+let pv_array ?(expected = "array") ?elem ?(elem_string = false)
+    ?(required = false) ?(null_ok = false) ?(prefix = []) payload name =
+  match Json.find name payload with
+  | None -> if required then pv_missing (prefix @ [ pv_k name ]) else None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Array items) ->
+      List.find_map
+        (fun (index, item) ->
+          let at = prefix @ [ pv_k name; string_of_int index ] in
+          if elem_string then
+            match item with
+            | Json.String _ -> None
+            | _ -> pv_expected "string" at
+          else
+            match (elem, item) with
+            | Some elem, Json.Object _ -> (
+                match elem with
+                | "PromptInput.FileAttachment" -> (
+                    match Json.find "uri" item with
+                    | None -> pv_missing (at @ [ pv_k "uri" ])
+                    | Some (Json.String _) -> None
+                    | Some _ -> pv_expected "string" (at @ [ pv_k "uri" ]))
+                | "Form.Field" -> (
+                    match (Json.find "key" item, Json.find "type" item) with
+                    | Some (Json.String _), Some (Json.String type_)
+                      when List.mem type_
+                             [ "string"; "number"; "integer"; "boolean";
+                               "multiselect"; "external" ] ->
+                        None
+                    | _ -> pv_expected elem at)
+                | "Permission.Rule" ->
+                    pv_first
+                      [ pv_req_string ~prefix:at item "action";
+                        pv_req_string ~prefix:at item "resource";
+                        pv_opt_enum ~expected:"Permission.Effect" ~prefix:at
+                          [ "allow"; "deny"; "ask" ] item "effect";
+                        (match Json.find "effect" item with
+                         | None -> pv_missing (at @ [ pv_k "effect" ])
+                         | Some _ -> None) ]
+                | _ -> None)
+            | Some elem, _ -> pv_expected elem at
+            | None, _ -> None)
+        (List.mapi (fun index item -> (index, item)) items)
+  | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
+
+(* Record<string,string> field (environment variables, pty env). *)
+let pv_record ?(required = false) payload name =
+  match Json.find name payload with
+  | None -> if required then pv_missing [ pv_k name ] else None
+  | Some (Json.Object fields) ->
+      List.find_map
+        (fun (key, value) ->
+          match value with
+          | Json.String _ -> None
+          | _ -> pv_expected "string" [ pv_k name; pv_k key ])
+        fields
+  | Some _ -> pv_expected "object" [ pv_k name ]
+
+(* Model.Ref: {id, providerID, variant?}, all plain strings nested. *)
+let pv_model ?(required = false) ?(null_ok = false) payload name =
+  match Json.find name payload with
+  | None -> if required then pv_missing [ pv_k name ] else None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Object _ as model) ->
+      pv_first
+        [ pv_req_string ~prefix:[ pv_k name ] model "id";
+          pv_req_string ~prefix:[ pv_k name ] model "providerID";
+          pv_opt_string ~prefix:[ pv_k name ] model "variant" ]
+  | Some _ ->
+      pv_expected (pv_suffix null_ok "Model.Ref") [ pv_k name ]
+
+(* Location.PublicRef: {directory: AbsolutePath, ...}. *)
+let pv_location ?(required = false) ?(null_ok = false) payload name =
+  match Json.find name payload with
+  | None -> if required then pv_missing [ pv_k name ] else None
+  | Some Json.Null when null_ok -> None
+  | Some (Json.Object _ as location) ->
+      pv_req_string ~expected:"AbsolutePath" ~prefix:[ pv_k name ] location
+        "directory"
+  | Some _ ->
+      pv_expected (pv_suffix null_ok "Location.PublicRef") [ pv_k name ]
+
+let pv_delivery ?(required = false) payload =
+  if required then
+    pv_req_enum ~expected:"Session.Inbox.Delivery" [ "steer"; "queue" ]
+      payload "delivery"
+  else
+    pv_opt_enum ~expected:"Session.Inbox.Delivery" ~null_ok:true
+      [ "steer"; "queue" ] payload "delivery"
+
+(* Parse the request body for validation; [None] payload means the
+   body itself failed decode and the response is ready. *)
+let pv_payload (request : Http_server.request) =
+  match parse_body request with
+  | Ok payload -> (Some payload, None)
+  | Error response -> (None, Some response)
+
+(* Payload decode table for generate / voice / space operations, in
+   schema field order. Speech/transcription are not checked: the
+   v2.5.1 binary answers those routes 404. *)
+let pv_validate operation (request : Http_server.request) =
+  let with_payload checks =
+    match pv_payload request with
+    | None, error -> error
+    | Some payload, _ -> pv_first (checks payload)
+  in
+  match operation with
+  | "generate.speech" | "generate.transcription" ->
+      (* The v2.5.1 binary answers these routes 404 empty. *)
+      Some { Http_server.status = 404; headers = []; body = "" }
+  | "generate.text" | "generate.textLegacy" ->
+      with_payload (fun p ->
+          [ pv_req_string p "prompt"; pv_model ~null_ok:true p "model" ])
+  | "generate.image" ->
+      with_payload (fun p ->
+          [ pv_model ~required:true p "model"; pv_req_string p "prompt";
+            pv_opt_string p "aspect"; pv_array p "images";
+            pv_opt_number p "n" ])
+  | "generate.video.create" ->
+      with_payload (fun p ->
+          [ pv_model ~required:true p "model"; pv_req_string p "prompt";
+            (match Json.find "aspect" p with
+             | None -> None
+             | Some (Json.String aspect)
+               when aspect = "auto"
+                    || (match String.split_on_char ':' aspect with
+                        | [ w; h ] ->
+                            w <> "" && h <> ""
+                            && String.for_all
+                                 (fun c -> c >= '0' && c <= '9')
+                                 (w ^ h)
+                        | _ -> false) ->
+                 None
+             | Some _ ->
+                 pv_expected "Generate.VideoAspect" [ pv_k "aspect" ]) ])
+  | "generate.decisions" ->
+      with_payload (fun p ->
+          [ pv_model ~required:true p "model";
+            pv_array ~required:true p "input";
+            pv_array ~required:true p "questions" ])
+  | "voice.session" ->
+      with_payload (fun p ->
+          [ pv_req_string p "model";
+            (match Json.find "transport" p with
+             | None -> pv_missing [ pv_k "transport" ]
+             | Some (Json.Object _ as transport) -> (
+                 match Json.find "type" transport with
+                 | Some (Json.String "websocket") -> None
+                 | Some (Json.String "webrtc")
+                   when (match Json.find "sdp" transport with
+                         | Some (Json.String _) -> true
+                         | _ -> false) ->
+                     None
+                 | _ ->
+                     pv_expected "VoiceTransportInput" [ pv_k "transport" ])
+             | Some _ ->
+                 pv_expected "VoiceTransportInput" [ pv_k "transport" ]) ])
+  | "space.write" ->
+      with_payload (fun p ->
+          [ pv_array ~required:true ~elem:"Space.Change" p "changes" ])
+  | "space.sync" ->
+      with_payload (fun p ->
+          [ pv_array ~required:true ~elem:"object" p "spaces" ])
+  | "space.subscribe" | "space.unsubscribe" ->
+      with_payload (fun p ->
+          [ pv_req_string p "stream";
+            pv_array ~required:true ~elem:"object" p "spaces" ])
+  | _ -> None
+
 let handler state request (route : Protocol.route) params =
   let operation =
     let prefix = "experimental." in
@@ -1282,6 +1550,9 @@ let handler state request (route : Protocol.route) params =
         (String.length route.operation - String.length prefix)
     else route.operation
   in
+  match pv_validate operation request with
+  | Some response -> Some response
+  | None ->
   if
     String.length operation >= 6
     && String.sub operation 0 6 = "space."

@@ -22,29 +22,9 @@ let is_retryable e = PE.is_retryable e.reason
 
 let trim = String.trim
 
-let parse_retry_after headers =
-  let get name =
-    List.find_map
-      (fun (k, v) -> if String.lowercase_ascii k = name then Some v else None)
-      headers
-  in
-  let number value scale =
-    match value with
-    | None -> None
-    | Some raw ->
-        let raw = trim raw in
-        if raw = "" then None
-        else
-          match float_of_string_opt raw with
-          | None -> None
-          | Some n ->
-              let ms = n *. scale in
-              if ms >= 9007199254740991. then Some 9007199254740991
-              else Some (int_of_float ms)
-  in
-  match number (get "retry-after-ms") 1. with
-  | Some _ as v -> v
-  | None -> number (get "retry-after") 1000.
+(* executor.ts retryAfterMs: retry-after-ms, else retry-after
+   seconds or HTTP-date, ceil-clamped. One parser, in transport. *)
+let parse_retry_after = Provider_transport.retry_after_ms
 
 let lower_headers headers =
   List.map (fun (k, v) -> (String.lowercase_ascii k, v)) headers

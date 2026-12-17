@@ -835,6 +835,7 @@ let error_of_event json =
       problem = "invalid-output";
       status = None;
       code = None;
+      retry_after_ms = None;
     }
   else
   let type_ = string_field "type" error_json in
@@ -904,7 +905,7 @@ let step_inner parser payload =
             "Invalid anthropic/messages stream event";
           problem = "unknown";
           status = None;
-          code = None;
+          code = None; retry_after_ms = None;
         }
   | Some json -> (
       let type_ = Option.value (string_field "type" json) ~default:"" in
@@ -939,7 +940,7 @@ let step_inner parser payload =
                             index;
                         problem = "unknown";
                         status = None;
-                        code = None;
+                        code = None; retry_after_ms = None;
                       }
                 | Some id ->
                     let name =

@@ -120,7 +120,7 @@ let invalid message : ('a, Provider_openai.error) result =
       Provider_openai.message;
       problem = "invalid-request";
       status = None;
-      code = None;
+      code = None; retry_after_ms = None;
     }
 
 let bool_opt name json =
@@ -891,7 +891,7 @@ let venice_step_inner parser payload =
             Provider_openai.message = "Invalid venice-chat stream event";
             problem = "unknown";
             status = None;
-            code = None;
+            code = None; retry_after_ms = None;
           }
     | Some json -> (
         match field "error" json with

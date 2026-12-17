@@ -1593,7 +1593,7 @@ let classify ~message ?status ?code () =
     | _ -> None
   in
   match problem with
-  | Some p -> { Provider_openai.message; problem = p; status; code }
+  | Some p -> { Provider_openai.message; problem = p; status; code; retry_after_ms = None }
   | None -> Provider_openai.classify ~message ?status ?code ()
 
 (* --- AWS event-stream framing (bedrock-event-stream.ts) --- *)
@@ -1755,7 +1755,7 @@ let frame_error message =
       "Failed to decode Bedrock Converse event-stream frame: " ^ message;
     problem = "unknown";
     status = None;
-    code = None;
+    code = None; retry_after_ms = None;
   }
 
 let feed_frames decoder chunk =
@@ -1831,7 +1831,7 @@ let finish_frames decoder =
             (String.length decoder.buffer);
         problem = "incomplete-stream";
         status = None;
-        code = None;
+        code = None; retry_after_ms = None;
       }
 
 (* Wrap a frame payload under its event type, dropping the padding
@@ -1864,7 +1864,7 @@ let frame_to_json (frame : frame) =
                 "Failed to parse Bedrock Converse event-stream payload";
               problem = "unknown";
               status = None;
-              code = None;
+              code = None; retry_after_ms = None;
             })
 
 (* --- base64 (redacted reasoning content) --- *)
@@ -2121,7 +2121,7 @@ let step_inner parser json =
                                        contains invalid base64 data";
                                     problem = "unknown";
                                     status = None;
-                                    code = None;
+                                    code = None; retry_after_ms = None;
                                   })
                       in
                       match redacted_chunk with
@@ -2250,7 +2250,7 @@ let step_inner parser json =
                               "Bedrock Converse stopped with " ^ reason;
                             problem = "unknown";
                             status = None;
-                            code = None;
+                            code = None; retry_after_ms = None;
                           }
                       else begin
                         parser.finish <-

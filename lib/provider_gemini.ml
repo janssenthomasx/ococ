@@ -810,7 +810,7 @@ let step_inner parser payload =
             Printf.sprintf "Invalid %s stream event" parser.route;
           problem = "unknown";
           status = None;
-          code = None;
+          code = None; retry_after_ms = None;
         }
   | Some json -> (
       if field "error" json <> None then
@@ -827,6 +827,7 @@ let step_inner parser payload =
                 problem = "invalid-output";
                 status = None;
                 code = None;
+                retry_after_ms = None;
               }
       else
         let candidate =
@@ -862,7 +863,7 @@ let step_inner parser payload =
                      "incomplete-stream"
                    else "invalid-output");
                 status = None;
-                code = Some reason;
+                code = Some reason; retry_after_ms = None;
               }
         | _ -> (
             let content =
@@ -884,7 +885,7 @@ let step_inner parser payload =
                         Printf.sprintf "Invalid %s stream event" parser.route;
                       problem = "unknown";
                       status = None;
-                      code = None;
+                      code = None; retry_after_ms = None;
                     }
                 else
                   let parts =
@@ -1079,7 +1080,7 @@ let step_inner parser payload =
                           Printf.sprintf "Invalid %s stream event" parser.route;
                         problem = "unknown";
                         status = None;
-                        code = None;
+                        code = None; retry_after_ms = None;
                       }
                   else Ok (List.rev !events)))
 
