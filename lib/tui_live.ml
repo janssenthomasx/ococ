@@ -407,7 +407,8 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
                  (state, Continue)
                else (begin_turn ~now state prompt, Submit prompt)))
 
-(* Spinner tick (80ms cadence, spinner-frames.ts) and armed-hint
+(* Spinner tick (40ms cadence: knight-rider interval; braille
+   frames render frame/2 for their 80ms cadence) and armed-hint
    expiry. The run loop calls this on its select timeout. *)
 let tick ?(now = Unix.gettimeofday ()) state =
   let state =
@@ -440,7 +441,7 @@ let transcript_lines ?color ~width ~height state =
         (if tui.model_label <> "" then Some tui.model_label else None)
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
       ~expanded_groups:state.expanded_reasoning_groups
-      ~frame:state.frame ~width history
+      ~frame:(state.frame / 2) ~width history
     @ (match live_message state with
        | None -> []
        | Some message ->
@@ -450,14 +451,12 @@ let transcript_lines ?color ~width ~height state =
              Tui_message.message_lines ~color ~theme:tui.theme
                ~thinking:
                  (if tui.thinking_show then Tui_message.Show else Hide)
-               ~frame:state.frame ~width message
+               ~frame:(state.frame / 2) ~width message
            in
-           List.filteri (fun i _ -> i < List.length lines - 1) lines
-           @ [
-               "   "
-               ^ Tui_message.spinner_line ~color ~theme:tui.theme
-                   ~frame:state.frame "";
-             ])
+           (* no trailing spinner row: the only running animation
+              outside thinking/tool headers is the prompt footer
+              knight-rider (prompt/index.tsx) *)
+           List.filteri (fun i _ -> i < List.length lines - 1) lines)
 
 let render_lines ?color ~width ~height state =
   let width = max 1 width and height = max 1 height in

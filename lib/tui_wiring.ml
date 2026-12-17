@@ -291,7 +291,11 @@ let sidebar_of ?context_limit ?(mcp_servers = []) ~directory ~theme
   Tui_sidebar.create_sidebar
     ~title:(Option.value session.Session.title ~default:"Untitled session")
     ~title_pending:(session.title = None) ?tokens ?percent ~cost ~mcp
-    ~directory ~theme ~color_enabled ()
+    ~directory:
+      (match Tui.git_branch directory with
+       | Some branch -> directory ^ ":" ^ branch
+       | None -> directory)
+    ~theme ~color_enabled ()
 
 let data_of ?(commands = Tui_dialog.default_commands)
     ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
@@ -473,6 +477,16 @@ let refresh_data state data =
     |> fun s -> Tui_app.set_skills s data.skills
     |> fun s -> Tui_app.set_debug_entries s data.debug_entries
     |> fun s -> { s with Tui_app.model_variants = data.model_variants }
+    |> fun s ->
+    let tui = Tui_app.tui s in
+    {
+      s with
+      Tui_app.sidebar =
+        sidebar_of ?context_limit:tui.Tui.context_limit
+          ~mcp_servers:data.mcp_servers ~directory:tui.Tui.directory
+          ~theme:tui.Tui.theme ~color_enabled:tui.Tui.color_enabled
+          tui.Tui.session;
+    }
   in
   match state.Tui_app.panel with
   | Some (kind, _) -> Tui_app.open_panel state kind
@@ -688,7 +702,8 @@ let hooks_of_env (env : Tui_data.env) =
    mode, but the tty loop drives Tui_app (dialogs, sidebar, tabs,
    composer, input editing, themes) instead of the bare shell. *)
 let run ?agent ?model ?provider ?variant ?directory ?color_enabled
-    ?(data = empty_data) ?(hooks = default_hooks) ~transport session =
+    ?(auto = false) ?(data = empty_data) ?(hooks = default_hooks) ~transport
+    session =
   let directory =
     match directory with Some d -> d | None -> Sys.getcwd ()
   in
@@ -696,7 +711,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     let state =
       ref
         (create_state ?agent ?model ?provider ?variant ?color_enabled
-           ~directory ~data session)
+           ~auto ~directory ~data session)
     in
     let rec lines () =
       match input_line stdin with
@@ -720,7 +735,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     let state =
       ref
         (create_state ~width ~height ?agent ?model ?provider ?variant
-           ?color_enabled ~directory ~data session)
+           ?color_enabled ~auto ~directory ~data session)
     in
     (* Full redraw on the frames where stale cells are most visible
        (placeholder replaced by typed text, submit entering the
@@ -728,7 +743,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        placeholder text on terminals that mishandle its sequences. *)
     let prev_input_empty = ref true in
     let graphics_shown = ref false in
-    (* Spinner animation (spinner.tsx: braille frames, 80ms) runs
+    (* Spinner animation runs on a 40ms ticker: the knight-rider
+       blocks (ui/spinner.ts interval 40) advance every tick,
+       braille frames (spinner-frames.ts 80ms) every other tick *)
+    (* runs
        on a ticker thread while a turn drives synchronously, so
        the glyph keeps moving between stream events; draw is
        mutex-guarded against the drive thread's on_render.
@@ -837,7 +855,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         Thread.create
           (fun () ->
             while !animating do
-              Thread.delay 0.08;
+              Thread.delay 0.04;
               if !animating then begin
                 (* tick+draw atomically under the draw mutex: an
                    unlocked tick could overwrite a fresher stream
@@ -946,8 +964,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               in
               match List.rev history with
               | Message.Assistant { error = Some e; _ } :: _
-                when e.type_ = "provider.free-limit"
-                     && !state.panel = None && !state.dialog = None ->
+                when List.mem e.type_
+                       [ "provider.free-limit"; "provider.go-limit";
+                         "provider.go-access" ] ->
                   let path =
                     Filename.concat
                       (try Sys.getenv "HOME" with Not_found -> ".")
@@ -965,21 +984,50 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                       { Tui_screens.last_seen_at = None; dont_show = false }
                   in
                   let now_ms = Unix.gettimeofday () *. 1000. in
-                  if Tui_screens.go_upsell_should_show ~now_ms store then begin
-                    (try
-                       ignore
-                         (Sys.command
-                            ("mkdir -p "
-                            ^ Filename.quote (Filename.dirname path)));
-                       let oc = open_out path in
-                       output_string oc
-                         (Json.to_string
-                            (Tui_screens.go_upsell_store_to_json
-                               { store with last_seen_at = Some now_ms }));
-                       close_out oc
-                     with _ -> ());
-                    state := Tui_app.open_go_upsell !state
-                  end
+                  let input = !state.Tui_app.input in
+                  let decision =
+                    Tui_screens.limit_restore_decision
+                      ~error_type:e.type_
+                      ~input_empty:
+                        (String.trim input.Tui_input.text = ""
+                        && input.Tui_input.pasted = []
+                        && input.Tui_input.mentions = [])
+                      ~mode_normal:(input.Tui_input.mode = Tui_input.Normal)
+                      ~dialog_open:
+                        (!state.panel <> None || !state.dialog <> None)
+                      ~now_ms store
+                  in
+                  (match decision with
+                   | Tui_screens.Skip -> ()
+                   | Restore_only | Restore_and_offer ->
+                       (* restorePrompt: recalled user text back into
+                          the empty prompt *)
+                       state :=
+                         {
+                           !state with
+                           Tui_app.input =
+                             {
+                               input with
+                               Tui_input.text = prompt;
+                               cursor = String.length prompt;
+                               anchor = None;
+                             };
+                         };
+                       if decision = Restore_and_offer then begin
+                         (try
+                            ignore
+                              (Sys.command
+                                 ("mkdir -p "
+                                 ^ Filename.quote (Filename.dirname path)));
+                            let oc = open_out path in
+                            output_string oc
+                              (Json.to_string
+                                 (Tui_screens.go_upsell_store_to_json
+                                    { store with last_seen_at = Some now_ms }));
+                            close_out oc
+                          with _ -> ());
+                         state := Tui_app.open_go_upsell !state
+                       end)
               | _ -> ());
              draw ~force:true ();
              loop ()

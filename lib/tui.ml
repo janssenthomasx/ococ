@@ -232,6 +232,9 @@ let metadata_segments ?color state =
   | Normal ->
       let agent =
         styled ?color state ~fg:(agent_color state) (agent_label state)
+        ^ (if state.auto then
+             " " ^ styled ?color state ~fg:theme.text_muted "auto"
+           else "")
       in
       let model_part =
         if state.model = "" then ""

@@ -7423,7 +7423,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       ()
   in
   let code =
-    Tui_wiring.run ?model ?provider ?variant ~directory
+    Tui_wiring.run ?model ?provider ?variant ~auto ~directory
       ~data:(build_data ())
       ~hooks:
         {
@@ -12232,6 +12232,33 @@ let tui_plugin_registrations :
     (string, Tui_feature.tui_plugin_registration) Hashtbl.t =
   Hashtbl.create 16
 
+(* External JS TUI plugins run in a bun/node host subprocess
+   (Tui_plugin_js): activate loads + setup, deactivate cleanup. *)
+let tui_plugin_hosts : (string, Tui_plugin_js.loaded) Hashtbl.t =
+  Hashtbl.create 16
+
+let tui_plugin_entry_of_id ctx id =
+  List.find_map
+    (fun (info : Plugin.info) ->
+      if info.id = Some id then
+        match info.source with
+        | Plugin.Local path -> Some path
+        | Plugin.Package { target; _ } ->
+            let paths = Global_paths.current () in
+            let dir = plugin_install_dir paths target in
+            let name =
+              match plugin_target_kind target with
+              | `Registry name -> name
+              | _ -> target
+            in
+            Some
+              (Filename.concat
+                 (Filename.concat dir "node_modules")
+                 name)
+        | Plugin.Builtin | Plugin.Sdk -> None
+      else None)
+    (plugins_of_ctx ctx)
+
 let () =
   plugin_action_hook :=
     Some
@@ -12291,11 +12318,28 @@ let () =
           in
           let reg, _ =
             if reg.plugin_active then
-              Tui_feature.tui_plugin_deactivate reg
-                ~cleanup:(fun () -> Ok ())
+              Tui_feature.tui_plugin_deactivate reg ~cleanup:(fun () ->
+                  (match Hashtbl.find_opt tui_plugin_hosts id with
+                   | Some loaded ->
+                       Tui_plugin_js.deactivate loaded;
+                       Hashtbl.remove tui_plugin_hosts id
+                   | None -> ());
+                  Ok ())
             else
-              Tui_feature.tui_plugin_activate reg
-                ~setup:(fun () -> Ok ([], [], 0))
+              Tui_feature.tui_plugin_activate reg ~setup:(fun () ->
+                  match tui_plugin_entry_of_id ctx id with
+                  | None -> Ok ([], [], 0)
+                  | Some entry -> (
+                      match Tui_plugin_js.load entry with
+                      | Error message -> Error message
+                      | Ok loaded ->
+                          Hashtbl.replace tui_plugin_hosts id loaded;
+                          Ok
+                            ( List.filter_map
+                                (fun (c : Tui_plugin_js.command) -> c.id)
+                                loaded.commands,
+                              loaded.slots,
+                              List.length loaded.commands )))
           in
           Hashtbl.replace tui_plugin_registrations id reg;
           match plugin_entries_checked ctx paths with

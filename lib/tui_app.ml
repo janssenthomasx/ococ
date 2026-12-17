@@ -206,6 +206,11 @@ type state = {
   mouse_press : (int * int) option;
   tab_hovered : string option;
   tab_marquee_offset : int;
+  (* session-tabs.tsx drag: dragging session, preview target
+     index (ordered preview renders), didDrag suppresses click *)
+  tab_dragging : string option;
+  tab_preview : (string * int) option;
+  tab_did_drag : bool;
 }
 
 type action =
@@ -582,6 +587,9 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       mouse_press = None;
       tab_hovered = None;
       tab_marquee_offset = 0;
+      tab_dragging = None;
+      tab_preview = None;
+      tab_did_drag = false;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -1342,7 +1350,7 @@ let message_line_offset state message_id =
         else
           let lines =
             Tui_message.message_lines ~color:tui.Tui.color_enabled
-              ~theme:tui.Tui.theme ~frame:state.live.frame ~width message
+              ~theme:tui.Tui.theme ~frame:(state.live.frame / 2) ~width message
           in
           go (offset + List.length lines + 1) rest
   in
@@ -3814,7 +3822,7 @@ let content_lines_inner ?color ~width ~height state =
               ^ Tui_message.knight_rider_line
                   ~color:(Option.value color
                             ~default:(tui state).Tui.color_enabled)
-                  ~theme ~frame:(state.live.frame * 2)
+                  ~theme ~frame:state.live.frame
                   ~fg:(Tui.agent_color (tui state)) ()
               ^ " "
               ^ Tui_message.interrupt_hint
@@ -4307,7 +4315,21 @@ let render_lines ?color ~width ~height state =
       in
       let lines =
         if strip = 1 then
-          Tui_sidebar.render_tabs_horizontal ?color ?hovered:state.tab_hovered ~marquee_offset:state.tab_marquee_offset ~width state.tabs
+          Tui_sidebar.render_tabs_horizontal ?color
+            ?hovered:
+              (match state.tab_dragging with
+               | Some _ as dragging -> dragging
+               | None -> state.tab_hovered)
+            ~marquee_offset:state.tab_marquee_offset ~width
+            (match state.tab_preview with
+             | Some (session_id, index) ->
+                 {
+                   state.tabs with
+                   Tui_sidebar.tabs =
+                     Tui_sidebar.move_tab state.tabs.Tui_sidebar.tabs
+                       session_id index;
+                 }
+             | None -> state.tabs)
           :: body
         else body
       in
@@ -4479,21 +4501,89 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         let index = if y = 0 then x / cell_width else -1 in
         let hovered_tab = List.nth_opt tabs index in
         match kind with
-        | `Drag ->
-            let hovered =
-              Option.map
-                (fun t -> t.Tui_sidebar.session_id)
-                hovered_tab
+        | `Press `Left when y = 0 -> (
+            (* session-tabs.tsx onMouseDown: begin potential drag
+               (close x excluded, it closes on click) *)
+            match hovered_tab with
+            | Some tab
+              when x <> (index * cell_width) + cell_width - 2 ->
+                ( {
+                    state with
+                    tab_dragging = Some tab.Tui_sidebar.session_id;
+                    tab_did_drag = false;
+                    tab_preview = None;
+                  },
+                  Continue )
+            | _ -> (state, Continue))
+        | `Drag -> (
+            match state.tab_dragging with
+            | Some source ->
+                (* drag(): target index clamped, preview reorder *)
+                let target =
+                  max 0 (min (List.length tabs - 1) (x / cell_width))
+                in
+                let ordered =
+                  match state.tab_preview with
+                  | Some (id, at) -> Tui_sidebar.move_tab tabs id at
+                  | None -> tabs
+                in
+                let source_index =
+                  let rec go i = function
+                    | [] -> None
+                    | t :: rest ->
+                        if t.Tui_sidebar.session_id = source then Some i
+                        else go (i + 1) rest
+                  in
+                  go 0 ordered
+                in
+                ( {
+                    state with
+                    tab_did_drag = true;
+                    tab_preview =
+                      (if source_index = Some target then
+                         state.tab_preview
+                       else Some (source, target));
+                  },
+                  Continue )
+            | None ->
+                let hovered =
+                  Option.map
+                    (fun t -> t.Tui_sidebar.session_id)
+                    hovered_tab
+                in
+                ( {
+                    state with
+                    tab_hovered = hovered;
+                    tab_marquee_offset =
+                      (if hovered = state.tab_hovered then
+                         state.tab_marquee_offset
+                       else 0);
+                  },
+                  Continue ))
+        | `Release when state.tab_dragging <> None && state.tab_did_drag ->
+            (* release(): move to preview index, select source,
+               suppress the synthetic click on the drop target *)
+            let source = Option.get state.tab_dragging in
+            let tabs_state =
+              match state.tab_preview with
+              | Some (id, at) when id = source ->
+                  {
+                    state.tabs with
+                    Tui_sidebar.tabs =
+                      Tui_sidebar.move_tab state.tabs.Tui_sidebar.tabs
+                        id at;
+                  }
+              | _ -> state.tabs
             in
+            let tabs_state, _ = Tui_sidebar.activate tabs_state source in
             ( {
                 state with
-                tab_hovered = hovered;
-                tab_marquee_offset =
-                  (if hovered = state.tab_hovered then
-                     state.tab_marquee_offset
-                   else 0);
+                tabs = tabs_state;
+                tab_dragging = None;
+                tab_preview = None;
+                tab_did_drag = false;
               },
-              Continue )
+              Activate_session source )
         | `Release when plain_click && y = 0 -> (
             match hovered_tab with
             | None -> (state, Continue)
@@ -4504,7 +4594,13 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     Tui_sidebar.close_tab_by_id state.tabs
                       tab.Tui_sidebar.session_id
                   in
-                  ( { state with tabs = tabs_state; tab_hovered = None },
+                  ( {
+                      state with
+                      tabs = tabs_state;
+                      tab_hovered = None;
+                      tab_dragging = None;
+                      tab_preview = None;
+                    },
                     Command
                       ("session.tab.closed:" ^ tab.Tui_sidebar.session_id)
                   )
@@ -4513,7 +4609,12 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     Tui_sidebar.activate state.tabs
                       tab.Tui_sidebar.session_id
                   in
-                  ( { state with tabs = tabs_state },
+                  ( {
+                      state with
+                      tabs = tabs_state;
+                      tab_dragging = None;
+                      tab_preview = None;
+                    },
                     Activate_session tab.Tui_sidebar.session_id ))
         | _ -> (state, Continue)
       else

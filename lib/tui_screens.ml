@@ -1009,6 +1009,26 @@ let go_upsell_store_to_json store =
       | None -> [])
     @ if store.dont_show then [ ("dontShow", Json.Bool true) ] else [])
 
+(* routes/session/index.tsx session.step.failed handler: restore
+   the recalled prompt when free/go limit stops the turn (only
+   into an empty normal-mode prompt), and offer Go on the first
+   free-limit hit per day with no dialog open. *)
+type limit_restore = Skip | Restore_only | Restore_and_offer
+
+let limit_restore_decision ~error_type ~input_empty ~mode_normal
+    ~dialog_open ~now_ms store =
+  if
+    error_type <> "provider.free-limit"
+    && error_type <> "provider.go-limit"
+    && error_type <> "provider.go-access"
+  then Skip
+  else if not (input_empty && mode_normal) then Skip
+  else if
+    error_type = "provider.free-limit" && (not dialog_open)
+    && go_upsell_should_show ~now_ms store
+  then Restore_and_offer
+  else Restore_only
+
 type go_upsell_attempt = {
   go_url : string;
   go_instructions : string option;
