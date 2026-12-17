@@ -67,6 +67,78 @@ let image_of_line line =
   | [] -> Notty.I.empty
   | images -> Notty.I.hcat images
 
+
+(* --- hyperlinks (ui/link.tsx) ---
+   opentui marks every cell of an <a href> with its URL and emits
+   OSC 8; notty cells carry no hyperlink, so the app layer
+   resolves clicks from the rendered text (urlRanges) and the
+   OSC 8 sequence is available for line-based output. *)
+
+(* urlRanges: scheme URLs up to whitespace or angle/quote
+   delimiters, sentence punctuation and closing brackets trimmed
+   from the end; unparseable dropped. Byte ranges returned. *)
+let url_ranges text =
+  let n = String.length text in
+  let starts_with i prefix =
+    let m = String.length prefix in
+    i + m <= n && String.sub text i m = prefix
+  in
+  let is_url_char c =
+    not
+      (c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '<'
+       || c = '>' || c = '"' || c = '\'' || c = '`')
+  in
+  let is_trim c =
+    c = ')' || c = ',' || c = '.' || c = ';' || c = ':' || c = '!'
+    || c = '?' || c = ']'
+  in
+  let rec scan i acc =
+    if i >= n then List.rev acc
+    else if starts_with i "http://" || starts_with i "https://" then
+      let rec extend j =
+        if j < n && is_url_char text.[j] then extend (j + 1) else j
+      in
+      let raw_end = extend i in
+      let rec trim j =
+        if j > i && is_trim text.[j - 1] then trim (j - 1) else j
+      in
+      let stop = trim raw_end in
+      let href = String.sub text i (stop - i) in
+      (* URL.canParse: a host must follow the scheme *)
+      let host_start =
+        if starts_with i "https://" then i + 8 else i + 7
+      in
+      if stop > host_start then
+        scan raw_end ((i, stop, href) :: acc)
+      else scan raw_end acc
+    else scan (i + 1) acc
+  in
+  scan 0 []
+
+(* OSC 8 hyperlink sequence around display text *)
+let osc8 ~href text =
+  "\027]8;;" ^ href ^ "\027\\" ^ text ^ "\027]8;;\027\\"
+
+(* clickedLink over plain rendered lines: the URL whose range
+   covers cell (x, y), if any. A wrapped link resolves on any
+   row it occupies because each row's text carries its segment
+   only when the URL itself is printed there. *)
+let link_at_lines lines ~x ~y =
+  match List.nth_opt lines y with
+  | None -> None
+  | Some line ->
+      url_ranges line
+      |> List.find_map (fun (start, stop, href) ->
+             let col_start =
+               Tui.text_width (String.sub line 0 start)
+             in
+             let col_stop =
+               col_start
+               + Tui.text_width (String.sub line start (stop - start))
+             in
+             if x >= col_start && x < col_stop then Some href
+             else None)
+
 let image_of_lines lines = Notty.I.vcat (List.map image_of_line lines)
 
 (* Dialog backdrop: rgba(0,0,0,150) over the base (ui/dialog.tsx).

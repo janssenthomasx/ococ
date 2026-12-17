@@ -216,6 +216,20 @@ let copy_to_clipboard ?(emit = fun text -> output_string stdout text; flush stdo
       emit (osc52 text);
       true
 
+(* util/open openUrl: platform opener, best effort *)
+let open_url url =
+  let command =
+    if Sys.file_exists "/usr/bin/open" then Some "open"
+    else if Sys.file_exists "/usr/bin/xdg-open" then Some "xdg-open"
+    else None
+  in
+  match command with
+  | None -> false
+  | Some command ->
+      Sys.command
+        (command ^ " " ^ Filename.quote url ^ " >/dev/null 2>&1 &")
+      = 0
+
 (* --- Rename submit --- *)
 
 type rename_result =

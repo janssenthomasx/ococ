@@ -593,6 +593,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Shell_copy (_, text) | Error_copy text ->
              ignore (Tui_effects.copy_to_clipboard text);
              loop ()
+         | Open_url url | Go_connect_open url ->
+             ignore (Tui_effects.open_url url);
+             loop ()
+         | Go_upsell_action "subscribe" ->
+             ignore (Tui_effects.open_url Tui_screens.go_url);
+             loop ()
+         | Go_connect_copy text | Btw_copy text
+         | Export_result_copy text | Execute_copy (_, text) ->
+             ignore (Tui_effects.copy_to_clipboard text);
+             loop ()
+         | Go_upsell_action _ | Go_connect_cancel | Goal_command _
+         | Alert_confirm | Export_confirm _ | Export_result_close
+         | Workspace_changes_choice _ | Workspace_changes_cancel ->
+             loop ()
          | Error_investigate prompt ->
              state :=
                {

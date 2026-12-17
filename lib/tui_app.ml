@@ -31,6 +31,8 @@ type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
   | Highlights | Pair | Update | Image_preview | Shell_output
   | Error_details | Usage_model | Secret
+  | Go_upsell | Go_upsell_connect | Btw | Goal_panel | Execute_panel
+  | Alert | Export_options | Export_result | Workspace_changes
 
 (* dialog-integration.tsx subviews: account management, method
    selection, key/OAuth/command/external flows and form fields.
@@ -147,6 +149,30 @@ type state = {
   workspace_removing : string option;
   experiments_saving : bool;
   connect_view : connect_view option;
+  (* feature dialogs (dialog-go-upsell, btw, goal, dialog-execute,
+     dialog-alert, dialog-export-*, dialog-workspace-file-changes):
+     caller-fed snapshots, app layer owns keys/actions *)
+  go_selected : string;
+  go_attempt : Tui_screens.go_upsell_attempt option;
+  go_connect_title : string;
+  btw_question : string;
+  btw_answer : string;
+  btw_copied : bool;
+  goal_view : Tui_screens.goal_view option;
+  execute_view : Tui_screens.execute_view option;
+  execute_copied : Tui_screens.execute_copy option;
+  alert_title : string;
+  alert_message : string;
+  export_options : Tui_screens.export_options;
+  export_row : string;
+  export_path : string;
+  export_copied : bool;
+  workspace_changes : Tui_screens.workspace_file_change list;
+  workspace_changes_active : string;
+  workspace_changes_confirm : string * string;
+  workspace_changes_title : string option;
+  workspace_changes_message : string option;
+  mouse_press : (int * int) option;
 }
 
 type action =
@@ -201,6 +227,20 @@ type action =
   | Error_investigate of string
   | Error_back
   | Toast_action of string
+  | Open_url of string
+  | Go_upsell_action of string
+  | Go_connect_copy of string
+  | Go_connect_open of string
+  | Go_connect_cancel
+  | Btw_copy of string
+  | Goal_command of string
+  | Execute_copy of Tui_screens.execute_copy * string
+  | Alert_confirm
+  | Export_confirm of Tui_screens.export_options * string
+  | Export_result_copy of string
+  | Export_result_close
+  | Workspace_changes_choice of string
+  | Workspace_changes_cancel
 
 let tui state = state.live.app.tui
 let width state = state.live.app.width
@@ -406,6 +446,35 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       workspace_removing = None;
       experiments_saving = false;
       connect_view = None;
+      go_selected = "subscribe";
+      go_attempt = None;
+      go_connect_title = "Connect an integration";
+      btw_question = "";
+      btw_answer = "";
+      btw_copied = false;
+      goal_view = None;
+      execute_view = None;
+      execute_copied = None;
+      alert_title = "";
+      alert_message = "";
+      export_options =
+        {
+          Tui_screens.export_format = Tui_screens.Export_markdown;
+          export_location = Tui_screens.Export_project;
+          export_thinking = true;
+          export_tools = true;
+          export_sanitize = false;
+          export_active = "markdown";
+        };
+      export_row = "format";
+      export_path = "";
+      export_copied = false;
+      workspace_changes = [];
+      workspace_changes_active = "yes";
+      workspace_changes_confirm = ("confirm", "enter");
+      workspace_changes_title = None;
+      workspace_changes_message = None;
+      mouse_press = None;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -488,6 +557,7 @@ let switch_session state session =
       input = Tui_input.create ~width:state.input.width ();
       dialog = None;
       panel = None;
+      transcript_offset = None;
       queued = [];
       debug_copied = false;
       rename_text = "";
@@ -661,11 +731,159 @@ let open_panel state kind =
               ~offset:state.screen_scroll details
         | None ->
             Tui_dialogs.make_panel ~theme ~color_enabled ~title:"Error" [])
+    | Go_upsell ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:Tui_screens.go_upsell_title Tui_screens.go_upsell_body
+    | Go_upsell_connect ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:state.go_connect_title
+          [
+            (match state.go_attempt with
+             | Some _ -> "Waiting for authorization…"
+             | None -> "Starting authorization…");
+          ]
+    | Btw ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:Tui_screens.btw_title
+          (state.btw_question
+           :: String.split_on_char '\n' state.btw_answer)
+    | Goal_panel -> (
+        match state.goal_view with
+        | Some goal ->
+            Tui_dialogs.make_panel ~theme ~color_enabled
+              ~title:Tui_screens.goal_title
+              ~footer_actions:
+                (Tui_screens.goal_actions goal.goal_status)
+              [ goal.goal_objective ]
+        | None ->
+            Tui_dialogs.make_panel ~theme ~color_enabled
+              ~title:Tui_screens.goal_title [])
+    | Execute_panel -> (
+        match state.execute_view with
+        | Some view ->
+            Tui_dialogs.make_panel ~theme ~color_enabled
+              ~title:Tui_screens.execute_title
+              [ view.execute_status ]
+        | None ->
+            Tui_dialogs.make_panel ~theme ~color_enabled
+              ~title:Tui_screens.execute_title [])
+    | Alert ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:state.alert_title [ state.alert_message ]
+    | Export_options ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:Tui_screens.export_title []
+    | Export_result ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:Tui_screens.export_result_title [ state.export_path ]
+    | Workspace_changes ->
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:
+            (Option.value state.workspace_changes_title
+               ~default:Tui_screens.workspace_file_changes_title)
+          [
+            Option.value state.workspace_changes_message
+              ~default:Tui_screens.workspace_file_changes_message;
+          ]
   in
   { state with panel = Some (kind, panel); dialog = None }
 
 (* DialogUsage: structured limits open the DialogSelect; loading /
    signed-out / session lines keep the info panel. *)
+(* --- feature dialog openers (caller-fed, original props) --- *)
+
+let open_go_upsell state =
+  open_panel { state with go_selected = "subscribe" } Go_upsell
+
+let set_go_attempt state attempt =
+  { state with go_attempt = attempt }
+
+let open_go_upsell_connect ?title state =
+  open_panel
+    {
+      state with
+      go_attempt = None;
+      go_connect_title =
+        Option.value title ~default:"Connect an integration";
+    }
+    Go_upsell_connect
+
+let open_btw state ~question ~answer =
+  open_panel
+    {
+      state with
+      btw_question = question;
+      btw_answer = answer;
+      btw_copied = false;
+      screen_scroll = 0;
+    }
+    Btw
+
+(* showGoal: no goal -> info toast, else the dialog *)
+let open_goal state goal =
+  match goal with
+  | None ->
+      show_toast state
+        (Tui_screens.toast_make ~variant:Tui_screens.Toast_info
+           "No goal is set. Start one with /goal <objective>.")
+  | Some goal ->
+      open_panel { state with goal_view = Some goal; screen_scroll = 0 }
+        Goal_panel
+
+let set_goal state goal = { state with goal_view = goal }
+
+let open_execute state view =
+  open_panel
+    {
+      state with
+      execute_view = Some view;
+      execute_copied = None;
+      screen_scroll = 0;
+    }
+    Execute_panel
+
+let set_execute state view = { state with execute_view = Some view }
+
+let open_alert state ~title ~message =
+  open_panel { state with alert_title = title; alert_message = message }
+    Alert
+
+(* DialogExportOptions.show(dialog, defaultThinking=true) *)
+let open_export ?(default_thinking = true) state =
+  open_panel
+    {
+      state with
+      export_options =
+        {
+          Tui_screens.export_format = Tui_screens.Export_markdown;
+          export_location = Tui_screens.Export_project;
+          export_thinking = default_thinking;
+          export_tools = true;
+          export_sanitize = false;
+          export_active = "markdown";
+        };
+      export_row = "format";
+    }
+    Export_options
+
+let open_export_result state path =
+  open_panel { state with export_path = path; export_copied = false }
+    Export_result
+
+let open_workspace_changes ?title ?message ?confirm state files =
+  open_panel
+    {
+      state with
+      workspace_changes = files;
+      workspace_changes_active = "yes";
+      workspace_changes_confirm =
+        Option.value confirm ~default:("confirm", "enter");
+      workspace_changes_title = title;
+      workspace_changes_message = message;
+      screen_scroll = 0;
+    }
+    Workspace_changes
+
 let open_usage state =
   match state.usage_view with
   | Tui_dialogs.Usage_limits_view _ -> open_dialog state Usage_select
@@ -787,6 +1005,7 @@ let rec dispatch_command state command =
   | "opencode.status" -> (open_panel state Status, Continue)
   | "opencode.debug" -> (open_panel state Debug, Continue)
   | "usage.show" -> (open_usage state, Continue)
+  | "session.export" -> (open_export state, Continue)
   | "session.rename" ->
       let state =
         {
@@ -1325,7 +1544,11 @@ let submit_prompt state text =
   if is_running state then
     (* runtime.queue: a prompt submitted mid-turn queues, it does
        not start a parallel turn *)
-    ({ state with queued = state.queued @ [ text ] }, Continue)
+    ( { state with
+        queued = state.queued @ [ text ];
+        transcript_offset = None;
+      },
+      Continue )
   else begin
     Session.add_user (tui state).Tui.session text;
     let app = state.live.app in
@@ -1337,7 +1560,9 @@ let submit_prompt state text =
         { state.live with app = { app with tui } }
         text
     in
-    ({ state with live }, Submit text)
+    (* submitting re-sticks the transcript to the bottom
+       (routes/session toBottom on submit) *)
+    ({ state with live; transcript_offset = None }, Submit text)
   end
 
 let on_turn_event state event =
@@ -2533,6 +2758,368 @@ let step_connect_mouse state view kind ~x ~y =
                   | Some error -> [ wrap_lines error ]
                   | None -> [])))
 
+
+(* --- feature dialog key steps --- *)
+
+let go_upsell_step_selected selected by =
+  let actions = Tui_screens.go_upsell_actions in
+  let index =
+    let rec find i = function
+      | [] -> 2
+      | action :: _ when action = selected -> i
+      | _ :: rest -> find (i + 1) rest
+    in
+    find 0 actions
+  in
+  let n = List.length actions in
+  List.nth actions ((index + by + n) mod n)
+
+(* DialogGoUpsell.run: subscribe opens the Go URL and replaces
+   with the connect dialog; don't show again reports and clears;
+   dismiss just clears *)
+let go_upsell_run state action =
+  if action = "subscribe" then
+    ( open_go_upsell_connect state,
+      Go_upsell_action action )
+  else (close_dialog state, Go_upsell_action action)
+
+let go_connect_copy_value attempt =
+  match attempt.Tui_screens.go_instructions with
+  | Some instructions when Tui_screens.go_upsell_has_code instructions ->
+      (* OAUTH_CODE match text *)
+      let is_code_char c =
+        (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+      in
+      let n = String.length instructions in
+      let run i =
+        let rec go j =
+          if j < n && is_code_char instructions.[j] then go (j + 1)
+          else j
+        in
+        go i - i
+      in
+      let rec search i =
+        if i >= n then attempt.go_url
+        else if is_code_char instructions.[i] then
+          let first = run i in
+          if
+            first >= 4 && i + first < n && instructions.[i + first] = '-'
+          then
+            let second = run (i + first + 1) in
+            if second >= 4 && second <= 5 then
+              String.sub instructions i (first + 1 + second)
+            else search (i + first)
+          else search (i + first)
+        else search (i + 1)
+      in
+      search 0
+  | _ -> attempt.go_url
+
+let export_rows options =
+  [ "format"; "location" ]
+  @
+  match options.Tui_screens.export_format with
+  | Tui_screens.Export_markdown -> [ "thinking"; "tools" ]
+  | Tui_screens.Export_json -> [ "sanitize" ]
+
+let export_change options row =
+  let open Tui_screens in
+  match row with
+  | "format" ->
+      {
+        options with
+        export_format =
+          (match options.export_format with
+           | Export_markdown -> Export_json
+           | Export_json -> Export_markdown);
+      }
+  | "location" ->
+      {
+        options with
+        export_location =
+          (match options.export_location with
+           | Export_project -> Export_temp
+           | Export_temp -> Export_project);
+      }
+  | "thinking" ->
+      { options with export_thinking = not options.export_thinking }
+  | "tools" -> { options with export_tools = not options.export_tools }
+  | "sanitize" ->
+      { options with export_sanitize = not options.export_sanitize }
+  | _ -> options
+
+let export_legacy_order options =
+  (match options.Tui_screens.export_format with
+   | Tui_screens.Export_markdown ->
+       [ "markdown"; "json"; "thinking"; "tools" ]
+   | Tui_screens.Export_json -> [ "markdown"; "json"; "sanitize" ])
+  @ [ "copy"; "export" ]
+
+let cycle_in order current by =
+  let n = List.length order in
+  let index =
+    let rec find i = function
+      | [] -> 0
+      | item :: _ when item = current -> i
+      | _ :: rest -> find (i + 1) rest
+    in
+    find 0 order
+  in
+  List.nth order ((index + by + n) mod n)
+
+(* scrollbox keys shared by btw/goal/execute (useKeyboard /
+   Keymap modal layers): up/down (+j/k where the original binds
+   them), pageup/pagedown by maxHeight, home/end *)
+let panel_scroll state kind ~total ~max_height ~vim_keys key =
+  match
+    Tui_screens.scroll_step ~page:max_height ~vim_keys
+      state.screen_scroll total max_height key
+  with
+  | Some offset ->
+      (open_panel { state with screen_scroll = offset } kind, Continue)
+  | None -> (state, Continue)
+
+
+(* Rendered text of a feature panel (for mouse label/link
+   hit-testing; the pixel image is the same one image_of_state
+   shows, over a blank base) *)
+let styled ?color state =
+  Tui_theme.style
+    ~enabled:(Option.value color ~default:(tui state).Tui.color_enabled)
+
+let autocomplete_lines ?color ~width state =
+  match state.input.autocomplete with
+  | None -> []
+  | Some ac ->
+      let theme = (tui state).Tui.theme in
+      let bg = theme.background_raised_base in
+      let line fg bold visible =
+        let visible = Tui.truncate width visible in
+        styled ?color state ~fg ~bg ~bold visible
+        ^ styled ?color state ~bg
+            (String.make (max 0 (width - Tui.text_width visible)) ' ')
+      in
+      if ac.options = [] then
+        [
+          line theme.text_muted false
+            ("  " ^ Tui_input.autocomplete_empty_message ac.mode);
+        ]
+      else
+        ac.options
+        |> List.filteri (fun i _ -> i < 10)
+        |> List.mapi (fun i (option : Tui_input.completion_option) ->
+               let selected = i = ac.selected in
+               let description =
+                 match option.description with
+                 | Some description -> "  " ^ description
+                 | None -> ""
+               in
+               line
+                 (if selected then theme.text_base else theme.text_muted)
+                 selected
+                 ((if selected then "┃ " else "  ") ^ option.display
+                  ^ description))
+
+(* Prompt area from the input state: multiline textarea lines
+   (maxHeight max(6, height/3), component/prompt), metadata row,
+   bottomLeft ╹. Same border/padding/background as Tui.prompt_lines. *)
+let prompt_lines ?color ~width ~height state =
+  let tui = tui state in
+  let theme = tui.Tui.theme in
+  let padding = if width < 44 then 1 else 2 in
+  let inner = max 0 (width - 1 - padding) in
+  let bg = Tui_theme.decrease theme theme.background_raised_base 1 in
+  let border_color =
+    match state.input.mode with
+    | Tui_input.Shell -> Tui_theme.hue_get theme.hue.purple 400
+    | Tui_input.Normal -> theme.border_base
+  in
+  let line visible rendered =
+    styled ?color state ~fg:border_color ~bg "┃"
+    ^ styled ?color state ~bg
+        (String.make padding ' ' ^ rendered
+         ^ String.make (max 0 (inner - Tui.text_width visible)) ' ')
+  in
+  let max_lines = max 6 (height / 3) in
+  let text_lines =
+    if state.input.text = "" then
+      let placeholder = Tui.placeholder_text tui in
+      [
+        line
+          (Tui.truncate inner placeholder)
+          (styled ?color state ~fg:theme.text_muted ~bg
+             (Tui.truncate inner placeholder));
+      ]
+    else
+      let lines = String.split_on_char '\n' state.input.text in
+      let shown =
+        let len = List.length lines in
+        if len > max_lines then
+          List.filteri (fun i _ -> i >= len - max_lines) lines
+        else lines
+      in
+      List.map
+        (fun text ->
+          let visible = Tui.truncate inner text in
+          line visible (styled ?color state ~fg:theme.text_base ~bg visible))
+        shown
+  in
+  let metadata_visible = Tui.truncate inner (Tui.metadata_line tui) in
+  text_lines
+  @ [
+      line metadata_visible
+        (if metadata_visible = Tui.metadata_line tui then
+           Tui.metadata_segments ?color tui
+         else
+           styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
+      styled ?color state ~fg:bg "╹" ^ String.make (max 0 (width - 1)) ' ';
+    ]
+
+let content_lines ?color ~width ~height state =
+  let live_lines =
+    Tui_live.render_lines ?color ~width ~height state.live
+  in
+  if Tui_live.awaiting_permission state.live then live_lines
+  else
+    let len = List.length live_lines in
+    let footer = if len = 0 then Tui.pad width "" else List.nth live_lines (len - 1) in
+    (* independent transcript scroll state: full unsliced body,
+       windowed by transcript_offset (None = sticky bottom) *)
+    let body =
+      Tui_live.transcript_lines ?color ~width ~height state.live
+    in
+    let bottom =
+      autocomplete_lines ?color ~width state
+      @ Tui_sidebar.render_composer ?color ~width state.composer
+      @ prompt_lines ?color ~width ~height state
+      @ [ footer ]
+    in
+    let body_height = max 0 (height - List.length bottom) in
+    let body =
+      let len = List.length body in
+      if len > body_height then
+        let max_offset = len - body_height in
+        let offset =
+          match state.transcript_offset with
+          | None -> max_offset
+          | Some offset -> max 0 (min offset max_offset)
+        in
+        List.filteri
+          (fun i _ -> i >= offset && i < offset + body_height)
+          body
+      else
+        body
+        @ List.init (body_height - len) (fun _ -> Tui.pad width "")
+    in
+    body @ bottom
+
+let render_lines ?color ~width ~height state =
+  let width = max 1 width and height = max 1 height in
+  match state.panel with
+  | Some (_, panel) -> Tui_dialogs.render_panel_lines ~width ~height panel
+  | None -> (
+  match state.dialog with
+  | Some (_, dialog) -> Tui_dialog.render_lines ?color ~width ~height dialog
+  | None ->
+      let layout = layout_of ~width state in
+      let tabs_lines =
+        if layout.tabs_width = 0 then List.init height (fun _ -> "")
+        else
+          Tui_sidebar.render_tabs ?color ~width:layout.tabs_width ~height
+            state.tabs
+      in
+      let content =
+        content_lines ?color ~width:layout.content_width ~height state
+      in
+      let sidebar_lines =
+        if layout.sidebar_width = 0 then List.init height (fun _ -> "")
+        else
+          Tui_sidebar.render_sidebar ?color ~width:layout.sidebar_width
+            ~height state.sidebar
+      in
+      let lines =
+        List.init height (fun i ->
+            List.nth tabs_lines i ^ List.nth content i
+            ^ List.nth sidebar_lines i)
+      in
+      Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
+        ~color_enabled:(tui state).Tui.color_enabled ~width
+        state.toast_queue lines)
+
+(* Cell-exact notty image: every panel and select dialog renders
+   through Tui_pixel (dialog columns, button row, toast box,
+   halfblock image, help/status/debug/usage/highlights/shell/error
+   panels, DialogSelect list, DialogPrompt rename) over the
+   line-rendered base. *)
+(* Connect subview image (dialog-integration.tsx). *)
+let feature_panel_lines state kind =
+  let width = width state and height = height state in
+  let theme = (tui state).Tui.theme in
+  let nd = new_designs state in
+  let image =
+    match kind with
+    | Go_upsell ->
+        Tui_pixel.go_upsell_image ~theme ~width ~height
+          ~selected:state.go_selected ()
+    | Go_upsell_connect ->
+        Tui_pixel.go_upsell_connect_image ~new_designs:nd ~theme
+          ~width ~height ?attempt:state.go_attempt
+          ~title:state.go_connect_title ()
+    | Btw ->
+        Tui_pixel.btw_image ~new_designs:nd ~theme ~width ~height
+          ~offset:state.screen_scroll ~copied:state.btw_copied
+          ~question:state.btw_question ~answer:state.btw_answer ()
+    | Goal_panel -> (
+        match state.goal_view with
+        | Some goal ->
+            Tui_pixel.goal_image ~new_designs:nd ~theme ~width ~height
+              ~offset:state.screen_scroll goal
+        | None -> Notty.I.empty)
+    | Execute_panel -> (
+        match state.execute_view with
+        | Some view ->
+            Tui_pixel.execute_image ~new_designs:nd ~theme ~width
+              ~height ~offset:state.screen_scroll
+              ~copied:state.execute_copied view
+        | None -> Notty.I.empty)
+    | Alert ->
+        Tui_pixel.alert_image ~new_designs:nd ~theme ~width ~height
+          ~title:state.alert_title ~message:state.alert_message ()
+    | Export_options ->
+        Tui_pixel.export_options_image ~new_designs:nd ~theme ~width
+          ~height state.export_options
+    | Export_result ->
+        Tui_pixel.export_result_image ~new_designs:nd ~theme ~width
+          ~height ~copied:state.export_copied ~path:state.export_path
+          ()
+    | Workspace_changes ->
+        Tui_pixel.workspace_file_changes_image ~new_designs:nd ~theme
+          ~width ~height ?title:state.workspace_changes_title
+          ?message:state.workspace_changes_message
+          ~confirm:state.workspace_changes_confirm
+          ~active:state.workspace_changes_active
+          ~offset:state.screen_scroll state.workspace_changes
+    | _ -> Notty.I.empty
+  in
+  Tui_notty.render_to_string ~width ~height image
+  |> String.split_on_char '\n'
+
+(* first occurrence of [label] covering cell (x, y) *)
+let label_at lines label ~x ~y =
+  match List.nth_opt lines y with
+  | None -> false
+  | Some line ->
+      let n = String.length line and m = String.length label in
+      let rec search i =
+        if i + m > n then false
+        else if String.sub line i m = label then
+          let col = Tui.text_width (String.sub line 0 i) in
+          if x >= col && x < col + Tui.text_width label then true
+          else search (i + 1)
+        else search (i + 1)
+      in
+      search 0
+
 (* --- main step --- *)
 
 let rec step_term_event ?(now = Unix.gettimeofday ()) state
@@ -2568,6 +3155,14 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
           live = { state.live with app = { app with mouse = Some (x, y) } };
         }
       in
+      let state =
+        match kind with
+        | `Press `Left -> { state with mouse_press = Some (x, y) }
+        | _ -> state
+      in
+      let plain_click =
+        kind = `Release && state.mouse_press = Some (x, y)
+      in
       let w = width state and h = height state in
       let theme = (tui state).Tui.theme in
       (match state.connect_view with
@@ -2602,6 +3197,161 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           - Tui_dialog.dialog_inset)
                then (close_dialog state, Continue)
                else (state, Continue)
+           | _ -> (state, Continue))
+       | Some
+           ( ( Go_upsell | Go_upsell_connect | Btw | Goal_panel
+             | Execute_panel | Alert | Export_options | Export_result
+             | Workspace_changes ) as pkind,
+             _ ),
+           _ -> (
+           (* feature dialogs: wheel scrolls the scrollbox panels,
+              plain click opens a link (ui/link.tsx clickedLink),
+              button labels hover/click like the original
+              onMouseOver/onMouseUp, backdrop/esc closes *)
+           match kind with
+           | `Press (`Scroll direction)
+             when List.mem pkind
+                    [ Btw; Goal_panel; Execute_panel; Workspace_changes ]
+             ->
+               let delta =
+                 match direction with `Down -> 3 | `Up -> -3
+               in
+               let total =
+                 match pkind with
+                 | Btw ->
+                     List.length
+                       (String.split_on_char '\n' state.btw_answer)
+                 | Workspace_changes ->
+                     List.length state.workspace_changes
+                 | _ -> 100000
+               in
+               let max_height =
+                 match pkind with
+                 | Btw ->
+                     Tui_screens.btw_max_height ~terminal_height:h
+                 | Goal_panel ->
+                     Tui_screens.goal_max_height ~terminal_height:h
+                 | Execute_panel ->
+                     Tui_screens.execute_max_height ~terminal_height:h
+                 | _ -> min (List.length state.workspace_changes) 8
+               in
+               let offset =
+                 max 0
+                   (min (state.screen_scroll + delta)
+                      (max 0 (total - max_height)))
+               in
+               ( open_panel { state with screen_scroll = offset } pkind,
+                 Continue )
+           | `Drag | `Release ->
+               let lines = feature_panel_lines state pkind in
+               let link =
+                 if plain_click then
+                   Tui_notty.link_at_lines lines ~x ~y
+                 else None
+               in
+               (match link with
+                | Some url -> (state, Open_url url)
+                | None -> (
+                    (* button label -> key it triggers *)
+                    let buttons =
+                      match pkind with
+                      | Go_upsell ->
+                          List.map
+                            (fun action -> (action, `Go action))
+                            Tui_screens.go_upsell_actions
+                      | Workspace_changes when not (new_designs state)
+                        ->
+                          [ ("  no  ", `Workspace "no");
+                            ("  yes  ", `Workspace "yes") ]
+                      | Alert -> [ ("   ok   ", `Key 'M') ]
+                      | Export_options when not (new_designs state) ->
+                          [ ("Copy", `Export "copy");
+                            ("Export", `Export "export") ]
+                      | Btw -> [ ("copy response", `Char 'c');
+                                 ("✓ copied", `Char 'c') ]
+                      | Goal_panel ->
+                          [ ("pause", `Char 'p'); ("resume", `Char 'r');
+                            ("clear", `Char 'x') ]
+                      | Execute_panel ->
+                          [ ("copy code", `Char 'c');
+                            ("copy output", `Char 'o') ]
+                      | Export_result ->
+                          [ ("copy path", `Char 'c') ]
+                      | _ -> []
+                    in
+                    let hit =
+                      List.find_opt
+                        (fun (label, _) -> label_at lines label ~x ~y)
+                        buttons
+                    in
+                    match (kind, hit) with
+                    | `Drag, Some (_, `Go action) ->
+                        (* onMouseOver selects *)
+                        ( open_panel
+                            { state with go_selected = action } Go_upsell,
+                          Continue )
+                    | `Drag, Some (_, `Workspace choice) ->
+                        ( open_panel
+                            {
+                              state with
+                              workspace_changes_active = choice;
+                            }
+                            Workspace_changes,
+                          Continue )
+                    | `Release, Some (_, `Go action) when plain_click ->
+                        go_upsell_run
+                          { state with go_selected = action } action
+                    | `Release, Some (_, `Workspace choice)
+                      when plain_click ->
+                        ( close_dialog state,
+                          Workspace_changes_choice choice )
+                    | `Release, Some (_, `Export action)
+                      when plain_click ->
+                        ( close_dialog state,
+                          Export_confirm (state.export_options, action) )
+                    | `Release, Some (_, `Char c) when plain_click ->
+                        step_term_event ~now state
+                          (`Key (`ASCII c, []))
+                    | `Release, Some (_, `Key _) when plain_click ->
+                        step_term_event ~now state
+                          (`Key (`ASCII 'M', [ `Ctrl ]))
+                    | `Release, _ ->
+                        (* backdrop / esc label closes; workspace
+                           changes resolves as cancel *)
+                        let bw =
+                          Tui_pixel.box_width ~width:w
+                            (match pkind with
+                             | Btw -> Tui_dialog.Large
+                             | Execute_panel -> Tui_dialog.Xlarge
+                             | _ -> Tui_dialog.Medium)
+                        in
+                        let box_x = max 0 ((w - bw) / 2) in
+                        let box_y =
+                          if pkind = Go_upsell && h < 22 then 0
+                          else
+                            int_of_float
+                              (Float.ceil (float_of_int h /. 4.0))
+                        in
+                        if
+                          x < box_x || x >= box_x + bw || y < box_y
+                          || (y = box_y + 1
+                              && x
+                                 >= box_x + bw
+                                    - Tui_dialog.dialog_inset - 3
+                              && x
+                                 < box_x + bw
+                                   - Tui_dialog.dialog_inset)
+                        then
+                          if pkind = Workspace_changes then
+                            ( close_dialog state,
+                              Workspace_changes_cancel )
+                          else if pkind = Go_upsell_connect then
+                            (close_dialog state, Go_connect_cancel)
+                          else if pkind = Export_result then
+                            (close_dialog state, Export_result_close)
+                          else (close_dialog state, Continue)
+                        else (state, Continue)
+                    | _ -> (state, Continue)))
            | _ -> (state, Continue))
        | Some (_, panel), _ -> (
            (* backdrop / esc label closes the panel dialog *)
@@ -2686,6 +3436,38 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                  match direction with `Down -> 3 | `Up -> -3
                in
                (move_transcript state delta, Continue)
+           | _ when plain_click -> (
+               (* clickedLink: plain left click on a URL opens it
+                  (app.tsx onMouseUp, before copy-on-select) *)
+               match
+                 Tui_notty.link_at_lines
+                   (render_lines ~color:false ~width:w ~height:h state)
+                   ~x ~y
+               with
+               | Some url -> (state, Open_url url)
+               | None -> (
+                   match
+                     Tui_pixel.toast_box ~theme ~width:w
+                       state.toast_queue
+                   with
+                   | Some (tx, ty, tw, th)
+                     when x >= tx && x < tx + tw && y >= ty
+                          && y < ty + th ->
+                       let queue, action =
+                         Tui_screens.toast_activate
+                           ~now_ms:(now *. 1000.0) state.toast_queue
+                       in
+                       let state =
+                         {
+                           state with
+                           toast_queue = queue;
+                           toast_hovered = false;
+                         }
+                       in
+                       (match action with
+                        | Some label -> (state, Toast_action label)
+                        | None -> (state, Continue))
+                   | _ -> (state, Continue)))
            | _ -> (
            (* toast hover pauses, click activates (ui/toast.tsx) *)
            match Tui_pixel.toast_box ~theme ~width:w state.toast_queue with
@@ -2895,6 +3677,308 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                         panel_kind,
                       Continue )
                 | _ -> (state, Continue))
+            | Go_upsell -> (
+                (* modal layer: return confirm, left/up/shift+tab
+                   previous, right/down/tab next (wraps) *)
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Enter ->
+                    go_upsell_run state state.go_selected
+                | Tui_dialog.Left | Tui_dialog.Up ->
+                    ( open_panel
+                        {
+                          state with
+                          go_selected =
+                            go_upsell_step_selected state.go_selected
+                              (-1);
+                        }
+                        Go_upsell,
+                      Continue )
+                | Tui_dialog.Right | Tui_dialog.Down ->
+                    ( open_panel
+                        {
+                          state with
+                          go_selected =
+                            go_upsell_step_selected state.go_selected 1;
+                        }
+                        Go_upsell,
+                      Continue )
+                | Tui_dialog.Tab ->
+                    let by =
+                      if Tui_notty.is_shift_tab event then -1 else 1
+                    in
+                    ( open_panel
+                        {
+                          state with
+                          go_selected =
+                            go_upsell_step_selected state.go_selected by;
+                        }
+                        Go_upsell,
+                      Continue )
+                | _ -> (state, Continue))
+            | Go_upsell_connect -> (
+                match (key, state.go_attempt) with
+                | (Tui_dialog.Escape | Tui_dialog.Ctrl_c), _ ->
+                    (close_dialog state, Go_connect_cancel)
+                | Tui_dialog.Char "c", Some attempt ->
+                    ( state,
+                      Go_connect_copy (go_connect_copy_value attempt) )
+                | Tui_dialog.Enter, Some attempt when new_designs state
+                  ->
+                    (state, Go_connect_open attempt.go_url)
+                | Tui_dialog.Char "o", Some attempt
+                  when not (new_designs state) ->
+                    (state, Go_connect_open attempt.go_url)
+                | _ -> (state, Continue))
+            | Btw -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Char "c" ->
+                    ( open_panel { state with btw_copied = true } Btw,
+                      Btw_copy state.btw_answer )
+                | _ ->
+                    panel_scroll state Btw
+                      ~total:
+                        (List.length
+                           (String.split_on_char '\n' state.btw_answer))
+                      ~max_height:
+                        (Tui_screens.btw_max_height
+                           ~terminal_height:(height state))
+                      ~vim_keys:true key)
+            | Goal_panel -> (
+                let status =
+                  Option.map
+                    (fun goal -> goal.Tui_screens.goal_status)
+                    state.goal_view
+                in
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Char "p"
+                  when status = Some Tui_screens.Goal_active ->
+                    (state, Goal_command "pause")
+                | Tui_dialog.Char "r"
+                  when status = Some Tui_screens.Goal_paused ->
+                    (state, Goal_command "resume")
+                | Tui_dialog.Char "x" when status <> None ->
+                    (close_dialog state, Goal_command "clear")
+                | _ ->
+                    let total =
+                      match state.goal_view with
+                      | Some goal ->
+                          List.length
+                            (String.split_on_char '\n'
+                               goal.goal_objective)
+                          + 2
+                      | None -> 0
+                    in
+                    panel_scroll state Goal_panel ~total
+                      ~max_height:
+                        (Tui_screens.goal_max_height
+                           ~terminal_height:(height state))
+                      ~vim_keys:true key)
+            | Execute_panel -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Char "c" | Tui_dialog.Char "o" -> (
+                    match state.execute_view with
+                    | None -> (state, Continue)
+                    | Some view ->
+                        let kind, value =
+                          if key = Tui_dialog.Char "c" then
+                            ( Tui_screens.Execute_copy_code,
+                              view.execute_code )
+                          else
+                            ( Tui_screens.Execute_copy_output,
+                              view.execute_output )
+                        in
+                        (match value with
+                         | Some value when value <> "" ->
+                             ( open_panel
+                                 { state with execute_copied = Some kind }
+                                 Execute_panel,
+                               Execute_copy (kind, value) )
+                         | _ -> (state, Continue)))
+                | _ ->
+                    let total =
+                      match state.execute_view with
+                      | Some view ->
+                          let lines = function
+                            | None -> 0
+                            | Some text ->
+                                List.length
+                                  (String.split_on_char '\n' text)
+                          in
+                          lines view.execute_code
+                          + lines view.execute_output + 5
+                      | None -> 0
+                    in
+                    panel_scroll state Execute_panel ~total
+                      ~max_height:
+                        (Tui_screens.execute_max_height
+                           ~terminal_height:(height state))
+                      ~vim_keys:false key)
+            | Alert -> (
+                match key with
+                | Tui_dialog.Enter ->
+                    (close_dialog state, Alert_confirm)
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | _ -> (state, Continue))
+            | Export_options -> (
+                let options = state.export_options in
+                if new_designs state then
+                  match key with
+                  | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                      (close_dialog state, Continue)
+                  | Tui_dialog.Char "c" ->
+                      (close_dialog state, Export_confirm (options, "copy"))
+                  | Tui_dialog.Enter ->
+                      ( close_dialog state,
+                        Export_confirm (options, "export") )
+                  | Tui_dialog.Up | Tui_dialog.Ctrl_p ->
+                      ( open_panel
+                          {
+                            state with
+                            export_row =
+                              cycle_in (export_rows options)
+                                state.export_row (-1);
+                          }
+                          Export_options,
+                        Continue )
+                  | Tui_dialog.Down | Tui_dialog.Ctrl_n ->
+                      ( open_panel
+                          {
+                            state with
+                            export_row =
+                              cycle_in (export_rows options)
+                                state.export_row 1;
+                          }
+                          Export_options,
+                        Continue )
+                  | Tui_dialog.Left | Tui_dialog.Right
+                  | Tui_dialog.Char " " ->
+                      let options =
+                        export_change options state.export_row
+                      in
+                      (* format switch swaps thinking/tools for
+                         sanitize: keep the row if it still exists *)
+                      let row =
+                        if List.mem state.export_row (export_rows options)
+                        then state.export_row
+                        else "format"
+                      in
+                      ( open_panel
+                          {
+                            state with
+                            export_options = options;
+                            export_row = row;
+                          }
+                          Export_options,
+                        Continue )
+                  | _ -> (state, Continue)
+                else
+                  match key with
+                  | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                      (close_dialog state, Continue)
+                  | Tui_dialog.Tab ->
+                      let by =
+                        if Tui_notty.is_shift_tab event then -1 else 1
+                      in
+                      ( open_panel
+                          {
+                            state with
+                            export_options =
+                              {
+                                options with
+                                export_active =
+                                  cycle_in (export_legacy_order options)
+                                    options.export_active by;
+                              };
+                          }
+                          Export_options,
+                        Continue )
+                  | Tui_dialog.Enter -> (
+                      match options.export_active with
+                      | "markdown" | "json" ->
+                          ( open_panel
+                              {
+                                state with
+                                export_options =
+                                  {
+                                    options with
+                                    export_format =
+                                      (if
+                                         options.export_active
+                                         = "markdown"
+                                       then Tui_screens.Export_markdown
+                                       else Tui_screens.Export_json);
+                                  };
+                              }
+                              Export_options,
+                            Continue )
+                      | "thinking" | "tools" | "sanitize" ->
+                          ( open_panel
+                              {
+                                state with
+                                export_options =
+                                  export_change options
+                                    options.export_active;
+                              }
+                              Export_options,
+                            Continue )
+                      | ("copy" | "export") as action ->
+                          ( close_dialog state,
+                            Export_confirm (options, action) )
+                      | _ -> (state, Continue))
+                  | _ -> (state, Continue))
+            | Export_result -> (
+                match key with
+                | Tui_dialog.Enter ->
+                    (close_dialog state, Export_result_close)
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Export_result_close)
+                | Tui_dialog.Char "c" when new_designs state ->
+                    ( open_panel { state with export_copied = true }
+                        Export_result,
+                      Export_result_copy state.export_path )
+                | _ -> (state, Continue))
+            | Workspace_changes -> (
+                let choose choice =
+                  (close_dialog state, Workspace_changes_choice choice)
+                in
+                if new_designs state then
+                  let confirm_key =
+                    snd state.workspace_changes_confirm
+                  in
+                  match key with
+                  | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                      (close_dialog state, Workspace_changes_cancel)
+                  | Tui_dialog.Enter when confirm_key = "enter" ->
+                      choose "yes"
+                  | Tui_dialog.Char c when c = confirm_key ->
+                      choose "yes"
+                  | _ -> (state, Continue)
+                else
+                  match key with
+                  | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                      (close_dialog state, Workspace_changes_cancel)
+                  | Tui_dialog.Enter ->
+                      choose state.workspace_changes_active
+                  | Tui_dialog.Left ->
+                      ( open_panel
+                          { state with workspace_changes_active = "no" }
+                          Workspace_changes,
+                        Continue )
+                  | Tui_dialog.Right ->
+                      ( open_panel
+                          { state with workspace_changes_active = "yes" }
+                          Workspace_changes,
+                        Continue )
+                  | _ -> (state, Continue))
             | Status | Usage | Usage_model | Mcp_detail | Pair -> (
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
@@ -3242,10 +4326,41 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
               match tab_key_of_event event with
               | Some key -> step_tabs_key state key
               | None ->
-                  if event = `Key (`Page `Up, []) then
+                  (* session scroll bindings (config/keybind.ts):
+                     pageup/ctrl+alt+b, pagedown/ctrl+alt+f,
+                     ctrl+alt+y/e line, ctrl+alt+u/d half page,
+                     ctrl+g/home/alt+home first,
+                     ctrl+alt+g/end last. home/end are not input
+                     bindings (input.line.home is ctrl+a), so the
+                     session layer claims them. *)
+                  let ctrl_alt letter =
+                    match event with
+                    | `Key (`ASCII c, mods) ->
+                        Tui_notty.has_mod mods `Ctrl
+                        && Tui_notty.has_mod mods `Meta
+                        && Char.lowercase_ascii c = letter
+                    | _ -> false
+                  in
+                  if event = `Key (`Page `Up, []) || ctrl_alt 'b' then
                     dispatch_command state "session.page.up"
-                  else if event = `Key (`Page `Down, []) then
-                    dispatch_command state "session.page.down"
+                  else if event = `Key (`Page `Down, []) || ctrl_alt 'f'
+                  then dispatch_command state "session.page.down"
+                  else if ctrl_alt 'y' then
+                    dispatch_command state "session.line.up"
+                  else if ctrl_alt 'e' then
+                    dispatch_command state "session.line.down"
+                  else if ctrl_alt 'u' then
+                    dispatch_command state "session.half.page.up"
+                  else if ctrl_alt 'd' then
+                    dispatch_command state "session.half.page.down"
+                  else if
+                    Tui_notty.is_ctrl 'g' event
+                    && not (ctrl_alt 'g')
+                    || event = `Key (`Home, [])
+                    || event = `Key (`Home, [ `Meta ])
+                  then dispatch_command state "session.first"
+                  else if ctrl_alt 'g' || event = `Key (`End, []) then
+                    dispatch_command state "session.last"
                   else if
                     Tui_notty.is_ctrl 'p' event
                     && state.input.autocomplete = None
@@ -3299,175 +4414,6 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
 
 (* --- rendering --- *)
 
-let styled ?color state =
-  Tui_theme.style
-    ~enabled:(Option.value color ~default:(tui state).Tui.color_enabled)
-
-let autocomplete_lines ?color ~width state =
-  match state.input.autocomplete with
-  | None -> []
-  | Some ac ->
-      let theme = (tui state).Tui.theme in
-      let bg = theme.background_raised_base in
-      let line fg bold visible =
-        let visible = Tui.truncate width visible in
-        styled ?color state ~fg ~bg ~bold visible
-        ^ styled ?color state ~bg
-            (String.make (max 0 (width - Tui.text_width visible)) ' ')
-      in
-      if ac.options = [] then
-        [
-          line theme.text_muted false
-            ("  " ^ Tui_input.autocomplete_empty_message ac.mode);
-        ]
-      else
-        ac.options
-        |> List.filteri (fun i _ -> i < 10)
-        |> List.mapi (fun i (option : Tui_input.completion_option) ->
-               let selected = i = ac.selected in
-               let description =
-                 match option.description with
-                 | Some description -> "  " ^ description
-                 | None -> ""
-               in
-               line
-                 (if selected then theme.text_base else theme.text_muted)
-                 selected
-                 ((if selected then "┃ " else "  ") ^ option.display
-                  ^ description))
-
-(* Prompt area from the input state: multiline textarea lines
-   (maxHeight max(6, height/3), component/prompt), metadata row,
-   bottomLeft ╹. Same border/padding/background as Tui.prompt_lines. *)
-let prompt_lines ?color ~width ~height state =
-  let tui = tui state in
-  let theme = tui.Tui.theme in
-  let padding = if width < 44 then 1 else 2 in
-  let inner = max 0 (width - 1 - padding) in
-  let bg = Tui_theme.decrease theme theme.background_raised_base 1 in
-  let border_color =
-    match state.input.mode with
-    | Tui_input.Shell -> Tui_theme.hue_get theme.hue.purple 400
-    | Tui_input.Normal -> theme.border_base
-  in
-  let line visible rendered =
-    styled ?color state ~fg:border_color ~bg "┃"
-    ^ styled ?color state ~bg
-        (String.make padding ' ' ^ rendered
-         ^ String.make (max 0 (inner - Tui.text_width visible)) ' ')
-  in
-  let max_lines = max 6 (height / 3) in
-  let text_lines =
-    if state.input.text = "" then
-      let placeholder = Tui.placeholder_text tui in
-      [
-        line
-          (Tui.truncate inner placeholder)
-          (styled ?color state ~fg:theme.text_muted ~bg
-             (Tui.truncate inner placeholder));
-      ]
-    else
-      let lines = String.split_on_char '\n' state.input.text in
-      let shown =
-        let len = List.length lines in
-        if len > max_lines then
-          List.filteri (fun i _ -> i >= len - max_lines) lines
-        else lines
-      in
-      List.map
-        (fun text ->
-          let visible = Tui.truncate inner text in
-          line visible (styled ?color state ~fg:theme.text_base ~bg visible))
-        shown
-  in
-  let metadata_visible = Tui.truncate inner (Tui.metadata_line tui) in
-  text_lines
-  @ [
-      line metadata_visible
-        (if metadata_visible = Tui.metadata_line tui then
-           Tui.metadata_segments ?color tui
-         else
-           styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
-      styled ?color state ~fg:bg "╹" ^ String.make (max 0 (width - 1)) ' ';
-    ]
-
-let content_lines ?color ~width ~height state =
-  let live_lines =
-    Tui_live.render_lines ?color ~width ~height state.live
-  in
-  if Tui_live.awaiting_permission state.live then live_lines
-  else
-    let len = List.length live_lines in
-    let footer = if len = 0 then Tui.pad width "" else List.nth live_lines (len - 1) in
-    (* independent transcript scroll state: full unsliced body,
-       windowed by transcript_offset (None = sticky bottom) *)
-    let body =
-      Tui_live.transcript_lines ?color ~width ~height state.live
-    in
-    let bottom =
-      autocomplete_lines ?color ~width state
-      @ Tui_sidebar.render_composer ?color ~width state.composer
-      @ prompt_lines ?color ~width ~height state
-      @ [ footer ]
-    in
-    let body_height = max 0 (height - List.length bottom) in
-    let body =
-      let len = List.length body in
-      if len > body_height then
-        let max_offset = len - body_height in
-        let offset =
-          match state.transcript_offset with
-          | None -> max_offset
-          | Some offset -> max 0 (min offset max_offset)
-        in
-        List.filteri
-          (fun i _ -> i >= offset && i < offset + body_height)
-          body
-      else
-        body
-        @ List.init (body_height - len) (fun _ -> Tui.pad width "")
-    in
-    body @ bottom
-
-let render_lines ?color ~width ~height state =
-  let width = max 1 width and height = max 1 height in
-  match state.panel with
-  | Some (_, panel) -> Tui_dialogs.render_panel_lines ~width ~height panel
-  | None -> (
-  match state.dialog with
-  | Some (_, dialog) -> Tui_dialog.render_lines ?color ~width ~height dialog
-  | None ->
-      let layout = layout_of ~width state in
-      let tabs_lines =
-        if layout.tabs_width = 0 then List.init height (fun _ -> "")
-        else
-          Tui_sidebar.render_tabs ?color ~width:layout.tabs_width ~height
-            state.tabs
-      in
-      let content =
-        content_lines ?color ~width:layout.content_width ~height state
-      in
-      let sidebar_lines =
-        if layout.sidebar_width = 0 then List.init height (fun _ -> "")
-        else
-          Tui_sidebar.render_sidebar ?color ~width:layout.sidebar_width
-            ~height state.sidebar
-      in
-      let lines =
-        List.init height (fun i ->
-            List.nth tabs_lines i ^ List.nth content i
-            ^ List.nth sidebar_lines i)
-      in
-      Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
-        ~color_enabled:(tui state).Tui.color_enabled ~width
-        state.toast_queue lines)
-
-(* Cell-exact notty image: every panel and select dialog renders
-   through Tui_pixel (dialog columns, button row, toast box,
-   halfblock image, help/status/debug/usage/highlights/shell/error
-   panels, DialogSelect list, DialogPrompt rename) over the
-   line-rendered base. *)
-(* Connect subview image (dialog-integration.tsx). *)
 let connect_view_image state view =
   let width = width state and height = height state in
   let theme = (tui state).Tui.theme in
@@ -3649,6 +4595,52 @@ let image_of_state state =
         ~cursor:state.rename_cursor ()
   | Some (Mcp_detail, panel) ->
       Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height panel
+  | Some (Go_upsell, _) ->
+      Tui_pixel.go_upsell_image ~base:(base ()) ~theme ~width ~height
+        ~selected:state.go_selected ()
+  | Some (Go_upsell_connect, _) ->
+      Tui_pixel.go_upsell_connect_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ?attempt:state.go_attempt ~title:state.go_connect_title ()
+  | Some (Btw, _) ->
+      Tui_pixel.btw_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ~offset:state.screen_scroll ~copied:state.btw_copied
+        ~question:state.btw_question ~answer:state.btw_answer ()
+  | Some (Goal_panel, _) -> (
+      match state.goal_view with
+      | Some goal ->
+          Tui_pixel.goal_image ~base:(base ())
+            ~new_designs:(new_designs state) ~theme ~width ~height
+            ~offset:state.screen_scroll goal
+      | None -> base ())
+  | Some (Execute_panel, _) -> (
+      match state.execute_view with
+      | Some view ->
+          Tui_pixel.execute_image ~base:(base ())
+            ~new_designs:(new_designs state) ~theme ~width ~height
+            ~offset:state.screen_scroll ~copied:state.execute_copied view
+      | None -> base ())
+  | Some (Alert, _) ->
+      Tui_pixel.alert_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ~title:state.alert_title ~message:state.alert_message ()
+  | Some (Export_options, _) ->
+      Tui_pixel.export_options_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        state.export_options
+  | Some (Export_result, _) ->
+      Tui_pixel.export_result_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ~copied:state.export_copied ~path:state.export_path ()
+  | Some (Workspace_changes, _) ->
+      Tui_pixel.workspace_file_changes_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ?title:state.workspace_changes_title
+        ?message:state.workspace_changes_message
+        ~confirm:state.workspace_changes_confirm
+        ~active:state.workspace_changes_active
+        ~offset:state.screen_scroll state.workspace_changes
   | None -> (
       match state.dialog with
       | Some (_, dialog) ->
