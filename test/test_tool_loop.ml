@@ -77,7 +77,8 @@ let () =
     Tool_loop.names
     = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
         "question"; "subagent"; "todowrite"; "webfetch"; "websearch";
-        "skill"; "wait"; "cancel"; "request_secret" ]
+        "skill"; "wait"; "cancel"; "request_secret"; "generate_image";
+        "generate_video" ]
       @ List.map Tool_namespace.effective_name Tool_namespace.definitions);
   assert (
     List.map (fun (d : Tool_loop.definition) -> d.id) Tool_loop.registry
@@ -98,6 +99,8 @@ let () =
         "opencode.tool.wait";
         "opencode.tool.cancel";
         "opencode.tool.env-secret";
+        "opencode.tool.image-generate";
+        "opencode.tool.video-generate";
       ]
       @ List.map
           (fun (d : Tool_namespace.definition) -> d.id)

@@ -19,7 +19,8 @@ let () =
     = [
         "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
         "question"; "subagent"; "todowrite"; "webfetch"; "websearch";
-        "skill"; "wait"; "cancel"; "request_secret";
+        "skill"; "wait"; "cancel"; "request_secret"; "generate_image";
+        "generate_video";
       ]
       @ List.map Tool_namespace.effective_name Tool_namespace.definitions);
   let codemode_of name =
@@ -36,6 +37,12 @@ let () =
     (List.for_all
        (fun name -> codemode_of name = Tool_loop.Full_codemode)
        [ "read"; "edit"; "write"; "patch"; "shell"; "websearch" ]);
+  check "media codemode pinned"
+    (List.for_all
+       (fun name ->
+         codemode_of name = Tool_loop.Codemode
+         && (Option.get (Tool_loop.find name)).pinned)
+       [ "generate_image"; "generate_video" ]);
   check "todo id/action"
     ((Option.get (Tool_loop.find "todowrite")).id = "opencode.tool.todo"
     && (Option.get (Tool_loop.find "write")).permission_action = "edit");

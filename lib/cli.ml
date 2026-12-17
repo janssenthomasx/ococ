@@ -3615,6 +3615,897 @@ let namespace_handler_of ctx ~session ~run_child =
   in
   Tool_namespace_wire.handler env
 
+(* ---------- generate_image / generate_video ---------- *)
+
+(* experimental.image_generate / video_generate from the last config
+   document that sets the field (image-generate.ts setting()). *)
+let media_setting ctx kind =
+  let key = kind ^ "_generate" in
+  let value =
+    List.fold_left
+      (fun acc entry ->
+        match entry with
+        | Config_load.Document { info; _ } -> (
+            match List.assoc_opt "experimental" info.Config.extra with
+            | Some (Json.Object experimental) -> (
+                match List.assoc_opt key experimental with
+                | Some _ as value -> value
+                | None -> acc)
+            | _ -> acc)
+        | Config_load.Directory _ -> acc)
+      None ctx.config_entries
+  in
+  Tool_media.setting_of_json value
+
+(* Models.available([kind]) over connected providers, newest first. *)
+let media_models ctx kind =
+  Models_catalog.available_catalog ~getenv:Sys.getenv_opt
+    ~connected_ids:ctx.connected_ids ctx.catalog
+  |> fun catalog -> Models_catalog.available_of_types catalog [ kind ]
+
+let media_available ctx kind =
+  match media_setting ctx kind with
+  | Tool_media.Disabled -> false
+  | Tool_media.Enabled _ -> media_models ctx kind <> []
+
+let media_model_of (model : Models_catalog.model_info) : Tool_media.model =
+  {
+    provider_id = model.provider_id;
+    id = model.id;
+    variants =
+      List.map (fun (variant : Models_catalog.variant) -> variant.id)
+        model.variants;
+    input = model.capabilities.input;
+  }
+
+let media_env ctx =
+  Generate_ops.make_env ~catalog:ctx.catalog ~credentials:ctx.credentials
+    ~connected_ids:ctx.connected_ids
+    ~text_generate:(fun ~prompt:_ ~model:_ ->
+      Error
+        (Server_media.Unavailable
+           {
+             message = "Generation credentials are unavailable";
+             service = None;
+           }))
+    ~user_agent:(user_agent ()) ()
+
+let media_gen_error_message = function
+  | Server_media.Unavailable { message; _ } -> message
+  | Server_media.Provider_request { message; _ } -> message
+  | Server_media.Video_not_found { message; _ } -> message
+  | Server_media.Invalid_request { message; _ } -> message
+  | Server_media.Model_not_found { message; _ } -> message
+  | Server_media.Unsupported_model { message; _ } -> message
+
+let media_mkdir_p dir =
+  let rec go path =
+    if path <> "/" && path <> "." && path <> "" && not (Sys.file_exists path)
+    then begin
+      go (Filename.dirname path);
+      Unix.mkdir path 0o700
+    end
+  in
+  go dir
+
+let media_write_file path bytes =
+  media_mkdir_p (Filename.dirname path);
+  let channel = open_out_bin path in
+  output_string channel bytes;
+  close_out channel
+
+let media_read_file path =
+  let channel = open_in_bin path in
+  let length = in_channel_length channel in
+  let bytes = really_input_string channel length in
+  close_in channel;
+  bytes
+
+let media_is_url value =
+  String.starts_with ~prefix:"http://" value
+  || String.starts_with ~prefix:"https://" value
+
+let media_resolve_path ~cwd value =
+  if Filename.is_relative value then Filename.concat cwd value else value
+
+let media_strip_extension path =
+  let base = Filename.basename path in
+  match String.rindex_opt base '.' with
+  | Some dot when dot > 0 ->
+      Filename.concat (Filename.dirname path) (String.sub base 0 dot)
+  | _ -> path
+
+(* background-result notice into the session inbox (synthetic,
+   steer), unless wait already claimed the job inline. *)
+let deliver_media_notice ctx ~session_id ~kind ~id ~state body =
+  match Background_jobs.find session_id id with
+  | Some job when job.claimed || job.quiet_cancelled -> ()
+  | _ ->
+      let text =
+        Tool_media.background_notice ~kind ~id ~state body
+      in
+      ignore
+        (Session_deep.admit ctx.deep ~session_id
+           ~id:("msg_" ^ Message.Identifier.ascending ())
+           ~kind:"synthetic"
+           ~payload:
+             (Json.Object
+                [
+                  ("text", Json.String text);
+                  ( "metadata",
+                    Json.Object
+                      [
+                        ("source", Json.String kind);
+                        ("jobID", Json.String id);
+                        ("state", Json.String state);
+                      ] );
+                ])
+           ~delivery:"steer" ~admitted_after:0)
+
+let media_handler_of ctx ~session ~agent =
+  let cwd = Sys.getcwd () in
+  let policy = Permission.from_rules [ agent.Agent.permissions ] in
+  let denied action resource =
+    (Permission.evaluate policy action resource).effect = Permission.Deny
+  in
+  let wait =
+    flag_of ctx "full_codemode" && flag_of ctx "codemode_wait"
+    && not (flag_of ctx "subagent_join")
+  in
+  let session_provider =
+    Option.map (fun (model : Message.model_ref) -> model.providerID)
+      session.Session.model
+  in
+  let field input name =
+    match input with
+    | Message.Object fields -> List.assoc_opt name fields
+    | _ -> None
+  in
+  let string_field input name =
+    match field input name with
+    | Some (Message.String value) -> Some value
+    | _ -> None
+  in
+  let authorize_target path =
+    (* external-directory + edit on the target (and, for video, the
+       -1 sibling) when it lands outside the session directory. *)
+    let directory = Filename.dirname path in
+    let inside =
+      directory = cwd
+      || String.starts_with ~prefix:(cwd ^ "/") directory
+    in
+    if (not inside) && denied "external_directory" directory then
+      Error "Permission denied: external_directory"
+    else if denied "edit" path then Error "Permission denied: edit"
+    else Ok ()
+  in
+  let download ~source ~max_bytes =
+    if denied "webfetch" source then Error "Permission denied: webfetch"
+    else
+      let request =
+        Provider_transport.make_request ~url:source ~body:""
+          ~headers:[ ("User-Agent", user_agent ()) ] ~method_:"GET" ()
+      in
+      match Provider_transport.send_collect request with
+      | Error error ->
+          Error
+            (Printf.sprintf "Unable to download %s: %s" source
+               error.Provider_transport.message)
+      | Ok (_info, bytes) ->
+          if String.length bytes > max_bytes then
+            Error
+              (Printf.sprintf "%s is larger than %d MiB." source
+                 (max_bytes / 1024 / 1024))
+          else Ok bytes
+  in
+  let load_local ~source ~max_bytes =
+    let path = media_resolve_path ~cwd source in
+    if not (Sys.file_exists path) then
+      Error ("File not found: " ^ source)
+    else
+      let bytes = media_read_file path in
+      if String.length bytes > max_bytes then
+        Error
+          (Printf.sprintf "%s is larger than %d MiB." source
+             (max_bytes / 1024 / 1024))
+      else Ok bytes
+  in
+  let generate_image input =
+    let prompt = Option.value (string_field input "prompt") ~default:"" in
+    if prompt = "" then Error "prompt must not be empty"
+    else
+      let images =
+        match field input "images" with
+        | Some (Message.Array items) ->
+            List.filter_map
+              (function Message.String value -> Some value | _ -> None)
+              items
+        | _ -> []
+      in
+      let aspect = string_field input "aspect" in
+      match aspect with
+      | Some aspect when not (Tool_media.valid_aspect aspect) ->
+          Error
+            (Printf.sprintf
+               "Invalid aspect \"%s\". Use \"width:height\", such as \
+                \"16:9\" or \"1:1\"."
+               aspect)
+      | _ -> (
+          let configured =
+            match media_setting ctx "image" with
+            | Tool_media.Enabled configured -> configured
+            | Tool_media.Disabled -> None
+          in
+          let available =
+            List.map media_model_of (media_models ctx "image")
+          in
+          match
+            Tool_media.resolve ~kind:"image" ~available ~configured
+              ~session_provider ~images:(images <> [])
+              (string_field input "model")
+          with
+          | Error message -> Error message
+          | Ok resolved ->
+              let model_ref =
+                Tool_media.ref_string resolved.model resolved.variant
+              in
+              if denied "generate_image" model_ref then
+                Error "Permission denied: generate_image"
+              else
+                (* Load input images in the foreground so a bad
+                   source fails the call, as in the original. *)
+                let rec load acc = function
+                  | [] -> Ok (List.rev acc)
+                  | source :: rest -> (
+                      let loaded =
+                        if media_is_url source then
+                          download ~source
+                            ~max_bytes:Tool_media.Image.max_input_bytes
+                        else
+                          load_local ~source
+                            ~max_bytes:Tool_media.Image.max_input_bytes
+                      in
+                      match loaded with
+                      | Error message -> Error message
+                      | Ok bytes -> (
+                          match Mime.detect_media_type bytes with
+                          | Some mime
+                            when List.mem mime
+                                   Tool_media.Image.input_types ->
+                              load ((bytes, mime) :: acc) rest
+                          | _ ->
+                              Error
+                                (source
+                               ^ " is not a PNG, JPEG, WebP or GIF image.")))
+                in
+                (match load [] images with
+                 | Error message -> Error message
+                 | Ok loaded ->
+                     let stem =
+                       match string_field input "path" with
+                       | Some path ->
+                           media_strip_extension
+                             (media_resolve_path ~cwd path)
+                       | None ->
+                           let paths = Global_paths.current () in
+                           Filename.concat
+                             (Filename.concat
+                                (Filename.concat paths.tmp "images")
+                                session.Session.id)
+                             ("image_" ^ Message.Identifier.ascending ())
+                     in
+                     (match
+                        if string_field input "path" = None then Ok ()
+                        else authorize_target stem
+                      with
+                      | Error message -> Error message
+                      | Ok () ->
+                          let id =
+                            "image_" ^ Message.Identifier.ascending ()
+                          in
+                          let job =
+                            Background_jobs.register
+                              ~session_id:session.Session.id
+                              ~kind:Background_jobs.Image ~id ~path:stem
+                              ~model:model_ref ()
+                          in
+                          let payload =
+                            Json.Object
+                              ([
+                                 ( "model",
+                                   Json.Object
+                                     ([
+                                        ( "providerID",
+                                          Json.String
+                                            resolved.model.provider_id );
+                                        ("id", Json.String resolved.model.id);
+                                      ]
+                                     @
+                                     match resolved.variant with
+                                     | Some variant ->
+                                         [ ("variant", Json.String variant) ]
+                                     | None -> []) );
+                                 ("prompt", Json.String prompt);
+                                 ( "images",
+                                   Json.Array
+                                     (List.map
+                                        (fun (bytes, mime) ->
+                                          Json.Object
+                                            [
+                                              ( "data",
+                                                Json.String
+                                                  (Generate_ops
+                                                   .base64_encode bytes) );
+                                              ("mime", Json.String mime);
+                                            ])
+                                        loaded) );
+                               ]
+                              @ (match aspect with
+                                 | Some aspect ->
+                                     [ ("aspect", Json.String aspect) ]
+                                 | None -> [])
+                              @
+                              match string_field input "resolution" with
+                              | Some resolution ->
+                                  [ ("resolution", Json.String resolution) ]
+                              | None -> [])
+                          in
+                          let env = media_env ctx in
+                          ignore
+                            (Thread.create
+                               (fun () ->
+                                 let settle state body =
+                                   Background_jobs.settle job
+                                     (if state = "error" then
+                                        Background_jobs.Error_status
+                                      else Background_jobs.Completed)
+                                     body;
+                                   deliver_media_notice ctx
+                                     ~session_id:session.Session.id
+                                     ~kind:"image" ~id ~state body
+                                 in
+                                 match
+                                   Generate_ops.generate_image env payload
+                                 with
+                                 | Error error ->
+                                     settle "error"
+                                       (Printf.sprintf
+                                          "Image request failed for %s: %s"
+                                          (Filename.basename stem)
+                                          (media_gen_error_message error))
+                                 | Ok result -> (
+                                     let outputs =
+                                       match Json.find "images" result with
+                                       | Some (Json.Array items) -> items
+                                       | _ -> []
+                                     in
+                                     if outputs = [] then
+                                       settle "error"
+                                         (Printf.sprintf
+                                            "Image request failed for %s: \
+                                             %s returned no image."
+                                            (Filename.basename stem) model_ref)
+                                     else
+                                       let warnings =
+                                         match Json.find "warnings" result with
+                                         | Some (Json.Array items) ->
+                                             List.filter_map
+                                               (function
+                                                 | Json.String w -> Some w
+                                                 | _ -> None)
+                                               items
+                                         | _ -> []
+                                       in
+                                       let written = ref [] in
+                                       let failed = ref None in
+                                       List.iteri
+                                         (fun index output ->
+                                           if !failed = None then
+                                             let data =
+                                               Option.bind
+                                                 (Json.find "data" output)
+                                                 Json.as_string
+                                             in
+                                             let mime =
+                                               Option.bind
+                                                 (Json.find "mime" output)
+                                                 Json.as_string
+                                             in
+                                             let bytes =
+                                               Option.map
+                                                 Provider_media.base64_decode
+                                                 data
+                                             in
+                                             let extension =
+                                               let detected =
+                                                 Option.bind bytes
+                                                   Mime.detect_media_type
+                                               in
+                                               let mime =
+                                                 match detected with
+                                                 | Some _ -> detected
+                                                 | None -> mime
+                                               in
+                                               Option.value
+                                                 (Option.bind mime (fun mime ->
+                                                      List.assoc_opt mime
+                                                        Tool_media.Image
+                                                        .extensions))
+                                                 ~default:".png"
+                                             in
+                                             let file =
+                                               if index = 0 then
+                                                 stem ^ extension
+                                               else
+                                                 Printf.sprintf "%s-%d%s" stem
+                                                   index extension
+                                             in
+                                             match bytes with
+                                             | None ->
+                                                 failed :=
+                                                   Some
+                                                     ( file,
+                                                       "no image data" )
+                                             | Some bytes -> (
+                                                 try
+                                                   media_write_file file bytes;
+                                                   written :=
+                                                     !written @ [ file ]
+                                                 with error ->
+                                                   failed :=
+                                                     Some
+                                                       ( file,
+                                                         Printexc.to_string
+                                                           error )))
+                                         outputs;
+                                       if !written = [] then
+                                         settle "error"
+                                           (Printf.sprintf
+                                              "Image request failed for %s: \
+                                               %s"
+                                              (Filename.basename stem)
+                                              (match !failed with
+                                               | Some (_, reason) -> reason
+                                               | None -> "no image"))
+                                       else
+                                         settle "completed"
+                                           (Tool_media.Image.finished_output
+                                              ~written:!written
+                                              ~total:(List.length outputs)
+                                              ~ref:model_ref ~warnings
+                                              ~failed:!failed)))
+                               ());
+                          Ok
+                            ( Tool_media.Image.started_output ~id ~ref:model_ref ~stem
+                                ~note:resolved.note ~wait,
+                              None,
+                              Some
+                                [
+                                  ("path", Message.String stem);
+                                  ("model", Message.String model_ref);
+                                  ("jobID", Message.String id);
+                                ] ))))
+  in
+  let generate_video input =
+    let prompt = Option.value (string_field input "prompt") ~default:"" in
+    if prompt = "" then Error "prompt must not be empty"
+    else
+      let aspect = string_field input "aspect" in
+      match aspect with
+      | Some aspect when not (Tool_media.valid_video_aspect aspect) ->
+          Error
+            (Printf.sprintf
+               "Invalid aspect \"%s\". Use \"width:height\", such as \
+                \"16:9\", or \"auto\"."
+               aspect)
+      | _ -> (
+          let configured =
+            match media_setting ctx "video" with
+            | Tool_media.Enabled configured -> configured
+            | Tool_media.Disabled -> None
+          in
+          let available =
+            List.map media_model_of (media_models ctx "video")
+          in
+          match
+            Tool_media.resolve ~kind:"video" ~available ~configured
+              ~session_provider ~images:false (string_field input "model")
+          with
+          | Error message -> Error message
+          | Ok resolved ->
+              let model_ref =
+                Tool_media.ref_string resolved.model resolved.variant
+              in
+              if denied "generate_video" model_ref then
+                Error "Permission denied: generate_video"
+              else
+                (* Media inputs: URLs pass through after webfetch
+                   permission; local files are read inline. *)
+                let load_media ~expect value =
+                  if media_is_url value then
+                    if denied "webfetch" value then
+                      Error "Permission denied: webfetch"
+                    else
+                      Ok
+                        (Json.Object
+                           ([
+                              ("type", Json.String "url");
+                              ("url", Json.String value);
+                            ]
+                           @
+                           match Tool_media.Video.url_type value with
+                           | Some mime -> [ ("mime", Json.String mime) ]
+                           | None -> []))
+                  else
+                    match
+                      load_local ~source:value
+                        ~max_bytes:Tool_media.Video.max_input_bytes
+                    with
+                    | Error message -> Error message
+                    | Ok bytes -> (
+                        match Mime.detect_media bytes with
+                        | None ->
+                            Error
+                              (value
+                             ^ " is not a supported image, video or audio \
+                                file.")
+                        | Some mime ->
+                            let kind =
+                              match String.split_on_char '/' mime with
+                              | kind :: _ -> kind
+                              | [] -> "other"
+                            in
+                            if expect <> [] && not (List.mem kind expect)
+                            then
+                              Error
+                                (Printf.sprintf "%s must be %s." value
+                                   (String.concat ", " expect))
+                            else
+                              Ok
+                                (Json.Object
+                                   [
+                                     ("type", Json.String kind);
+                                     ( "data",
+                                       Json.String
+                                         (Generate_ops.base64_encode bytes) );
+                                     ("mime", Json.String mime);
+                                   ]))
+                in
+                let start = string_field input "start" in
+                let finish = string_field input "end" in
+                let references =
+                  match field input "references" with
+                  | Some (Message.Array items) ->
+                      List.filter_map
+                        (function Message.String v -> Some v | _ -> None)
+                        items
+                  | _ -> []
+                in
+                let rec load_all acc = function
+                  | [] -> Ok (List.rev acc)
+                  | (expect, value) :: rest -> (
+                      match load_media ~expect value with
+                      | Error message -> Error message
+                      | Ok media -> load_all (media :: acc) rest)
+                in
+                let inputs =
+                  (match start with
+                   | Some value -> [ ([ "image" ], value) ]
+                   | None -> [])
+                  @ (match finish with
+                     | Some value -> [ ([ "image" ], value) ]
+                     | None -> [])
+                  @ List.map
+                      (fun value -> ([ "image"; "video"; "audio" ], value))
+                      references
+                in
+                (match load_all [] inputs with
+                 | Error message -> Error message
+                 | Ok loaded ->
+                     let duration =
+                       match field input "duration" with
+                       | Some (Message.Int value) -> Some value
+                       | Some (Message.Float value) ->
+                           Some (int_of_float value)
+                       | _ ->
+                           Tool_media.configured_duration configured
+                             resolved.model
+                     in
+                     let file =
+                       match string_field input "path" with
+                       | Some path -> media_resolve_path ~cwd path
+                       | None ->
+                           let paths = Global_paths.current () in
+                           Filename.concat
+                             (Filename.concat
+                                (Filename.concat paths.tmp "videos")
+                                session.Session.id)
+                             ("video_" ^ Message.Identifier.ascending ()
+                            ^ ".mp4")
+                     in
+                     (match
+                        if string_field input "path" = None then Ok ()
+                        else
+                          match authorize_target file with
+                          | Error message -> Error message
+                          | Ok () ->
+                              authorize_target
+                                (media_strip_extension file ^ "-1"
+                               ^ Filename.extension file)
+                      with
+                      | Error message -> Error message
+                      | Ok () ->
+                          let payload =
+                            Json.Object
+                              ([
+                                 ( "model",
+                                   Json.Object
+                                     ([
+                                        ( "providerID",
+                                          Json.String
+                                            resolved.model.provider_id );
+                                        ("id", Json.String resolved.model.id);
+                                      ]
+                                     @
+                                     match resolved.variant with
+                                     | Some variant ->
+                                         [ ("variant", Json.String variant) ]
+                                     | None -> []) );
+                                 ("prompt", Json.String prompt);
+                                 ("media", Json.Array loaded);
+                               ]
+                              @ (match duration with
+                                 | Some duration ->
+                                     [
+                                       ( "duration",
+                                         Json.Number
+                                           (string_of_int duration) );
+                                     ]
+                                 | None -> [])
+                              @ (match aspect with
+                                 | Some aspect ->
+                                     [ ("aspect", Json.String aspect) ]
+                                 | None -> [])
+                              @ (match string_field input "resolution" with
+                                 | Some resolution ->
+                                     [ ("resolution", Json.String resolution) ]
+                                 | None -> [])
+                              @
+                              match field input "sound" with
+                              | Some (Message.Bool sound) ->
+                                  [ ("sound", Json.Bool sound) ]
+                              | _ -> [])
+                          in
+                          let env = media_env ctx in
+                          (* Submit in the foreground so a rejection
+                             fails the call. *)
+                          (match Generate_ops.video_create env payload with
+                           | Error error ->
+                               Error (media_gen_error_message error)
+                           | Ok created ->
+                               let provider_id =
+                                 Option.value
+                                   (Option.bind (Json.find "id" created)
+                                      Json.as_string)
+                                   ~default:""
+                               in
+                               let id =
+                                 "video_" ^ Message.Identifier.ascending ()
+                               in
+                               let job =
+                                 Background_jobs.register
+                                   ~session_id:session.Session.id
+                                   ~kind:Background_jobs.Video ~id ~path:file
+                                   ~model:model_ref ()
+                               in
+                               ignore
+                                 (Thread.create
+                                    (fun () ->
+                                      let settle state body =
+                                        Background_jobs.settle job
+                                          (if state = "error" then
+                                             Background_jobs.Error_status
+                                           else Background_jobs.Completed)
+                                          body;
+                                        deliver_media_notice ctx
+                                          ~session_id:session.Session.id
+                                          ~kind:"video" ~id ~state body
+                                      in
+                                      let deadline =
+                                        Unix.gettimeofday () +. 1800.
+                                      in
+                                      let rec poll () =
+                                        if
+                                          job.Background_jobs.status
+                                          <> Background_jobs.Running
+                                        then ()
+                                        else
+                                          match
+                                            Generate_ops.video_get env
+                                              provider_id
+                                          with
+                                          | Error error ->
+                                              settle "error"
+                                                (Printf.sprintf
+                                                   "Video request failed \
+                                                    for %s: %s"
+                                                   file
+                                                   (media_gen_error_message
+                                                      error))
+                                          | Ok result -> (
+                                              let status =
+                                                Option.bind
+                                                  (Json.find "status" result)
+                                                  Json.as_string
+                                              in
+                                              match status with
+                                              | Some "completed" -> (
+                                                  let videos =
+                                                    match
+                                                      Json.find "videos"
+                                                        result
+                                                    with
+                                                    | Some (Json.Array items) ->
+                                                        items
+                                                    | _ -> []
+                                                  in
+                                                  let written = ref [] in
+                                                  let failure = ref None in
+                                                  List.iteri
+                                                    (fun index video ->
+                                                      if !failure = None then
+                                                        let target =
+                                                          if index = 0 then
+                                                            file
+                                                          else
+                                                            media_strip_extension
+                                                              file
+                                                            ^ Printf.sprintf
+                                                                "-%d" index
+                                                            ^ Filename
+                                                              .extension file
+                                                        in
+                                                        let url =
+                                                          Option.bind
+                                                            (Json.find "url"
+                                                               video)
+                                                            Json.as_string
+                                                        in
+                                                        let data =
+                                                          Option.bind
+                                                            (Json.find "data"
+                                                               video)
+                                                            Json.as_string
+                                                        in
+                                                        match (data, url) with
+                                                        | Some data, _ -> (
+                                                            try
+                                                              media_write_file
+                                                                target
+                                                                (Provider_media
+                                                                 .base64_decode
+                                                                   data);
+                                                              written :=
+                                                                !written
+                                                                @ [ target ]
+                                                            with error ->
+                                                              failure :=
+                                                                Some
+                                                                  (Printexc
+                                                                   .to_string
+                                                                     error))
+                                                        | None, Some url -> (
+                                                            let request =
+                                                              Provider_transport
+                                                              .make_request
+                                                                ~url ~body:""
+                                                                ~method_:"GET"
+                                                                ()
+                                                            in
+                                                            match
+                                                              Provider_transport
+                                                              .send_collect
+                                                                request
+                                                            with
+                                                            | Ok (_info, bytes)
+                                                              -> (
+                                                                try
+                                                                  media_write_file
+                                                                    target
+                                                                    bytes;
+                                                                  written :=
+                                                                    !written
+                                                                    @ [ target ]
+                                                                with error ->
+                                                                  failure :=
+                                                                    Some
+                                                                      (Printexc
+                                                                       .to_string
+                                                                         error))
+                                                            | Error error ->
+                                                                failure :=
+                                                                  Some
+                                                                    error
+                                                                    .Provider_transport
+                                                                    .message)
+                                                        | None, None ->
+                                                            failure :=
+                                                              Some
+                                                                "no video \
+                                                                 data")
+                                                    videos;
+                                                  match (!written, !failure)
+                                                  with
+                                                  | [], Some reason ->
+                                                      settle "error"
+                                                        (Printf.sprintf
+                                                           "Video request \
+                                                            failed for %s: %s"
+                                                           file reason)
+                                                  | [], None ->
+                                                      settle "error"
+                                                        (Printf.sprintf
+                                                           "Video request \
+                                                            failed for %s: \
+                                                            %s returned no \
+                                                            video."
+                                                           file model_ref)
+                                                  | files, _ ->
+                                                      settle "completed"
+                                                        (Tool_media.Video
+                                                         .finished_output
+                                                           files))
+                                              | Some "error" ->
+                                                  settle "error"
+                                                    (Printf.sprintf
+                                                       "Video request failed \
+                                                        for %s: %s"
+                                                       file
+                                                       (Option.value
+                                                          (Option.bind
+                                                             (Json.find
+                                                                "error" result)
+                                                             Json.as_string)
+                                                          ~default:
+                                                            "generation \
+                                                             failed"))
+                                              | _ ->
+                                                  if
+                                                    Unix.gettimeofday ()
+                                                    >= deadline
+                                                  then
+                                                    settle "error"
+                                                      (Printf.sprintf
+                                                         "Video request \
+                                                          failed for %s: \
+                                                          Video generation \
+                                                          timed out after \
+                                                          30 minutes."
+                                                         file)
+                                                  else (
+                                                    Thread.delay 5.;
+                                                    poll ()))
+                                      in
+                                      poll ())
+                                    ());
+                               Ok
+                                 ( Tool_media.Video.started_output ~id ~ref:model_ref
+                                     ~model_given:
+                                       (string_field input "model" <> None)
+                                     ~file ~wait,
+                                   None,
+                                   Some
+                                     [
+                                       ("path", Message.String file);
+                                       ("model", Message.String model_ref);
+                                       ("jobID", Message.String id);
+                                     ] )))))
+  in
+  fun name input ->
+    if name = "generate_image" then generate_image input
+    else generate_video input
+
+
 (* ---------- assembled hooks ---------- *)
 
 let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
@@ -3641,6 +4532,7 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
        else None);
     namespace_handler =
       Some (namespace_handler_of ctx ~session ~run_child);
+    media_handler = Some (media_handler_of ctx ~session ~agent);
   }
 
 
@@ -3808,6 +4700,9 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
     in
     let context =
       Tool_loop.make_context ~cwd:(Sys.getcwd ()) ~session_id:session.id
+        ~policy:
+          (Permission.from_rules
+             [ (agent_info ctx agent_id).Agent.permissions ])
         ~formatter:ctx.formatter ?question_ask:hooks.question_ask
         ?subagent_handler:hooks.subagent_handler
         ?websearch_handler:hooks.websearch_handler
@@ -3815,7 +4710,8 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         ?cancel_handler:hooks.cancel_handler
         ?env_secret_handler:hooks.env_secret_handler
         ?shell_env:hooks.shell_env ?redactor:hooks.redactor
-        ?namespace_handler:hooks.namespace_handler ()
+        ?namespace_handler:hooks.namespace_handler
+        ?media_handler:hooks.media_handler ()
     in
     let handler =
       Codemode_exec.registry_handler
@@ -3828,12 +4724,55 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
       Codemode_exec.spawn
         ~entries:
           (Codemode_exec.registry_entries ~mode
+             ~input_schemas:Runner_provider.tool_schemas
              ~gates:(namespace_gates ctx)
              ~artifact_description:
                (Tool_namespace_wire.artifact_create_description ())
-             ())
+             ~image:(media_available ctx "image")
+             ~video:(media_available ctx "video") ())
         ~handler ()
     in
+    (* Durable agent()/shell phases and plugin execute hooks enter
+       the execute path (codemode/tool.ts Host wiring): agent only
+       under codemode_agents, shell over a session registry in the
+       data shell directory, hooks from the plugin wiring when one
+       is loaded. *)
+    if mode.agents then
+      Codemode_exec.set_agent_durable host
+        (Codemode_agents_wire.agent_durable env);
+    let shell_registry =
+      Shell_registry.make
+        ~output_dir:
+          (Filename.concat
+             (Filename.concat (Global_paths.current ()).data
+                Shell_registry.directory_name)
+             (let project = project_id_of (Sys.getcwd ()) in
+              if project = "" then "global" else project))
+        ~directory:(Sys.getcwd ()) ()
+    in
+    Codemode_exec.register_shell_durable host
+      (Codemode_exec.shell_durable_phases ~registry:shell_registry
+         ~authorize:(fun (request : Tool_bash.permission_request) ->
+           match
+             Tool_loop.authorize context
+               (Tool_loop.call ~id:"execute" ~name:"shell" Message.Null)
+               ~action:request.action ~resources:request.resources
+               ~save:request.save
+           with
+           | true -> Ok ()
+           | false -> Error ("Permission denied: " ^ request.action)
+           | exception Tool_loop.Blocked_call blocked ->
+               Error (Permission.blocked_message blocked)
+           | exception Tool_loop.Corrected_call feedback -> Error feedback
+           | exception Tool_loop.Declined_call ->
+               Error Permission.permission_rejected_feedback)
+         ~cwd:(Sys.getcwd ()) ~session_id:session.id
+         ~codemode_timeout:mode.full ());
+    (match ctx.plugin_wiring with
+     | Some wiring ->
+         Codemode_exec.set_hooks host
+           (Plugin_wiring.codemode_hooks wiring ~session_id:session.id)
+     | None -> ());
     Hashtbl.replace codemode_hosts session.id host;
     Codemode_exec.register ~session_id:session.id ~mode host);
   (mode, wait)
@@ -3924,7 +4863,8 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
         (Permission.is_action_denied
            (Permission.from_rules [ agent.Agent.permissions ])
            "execute")
-      ()
+      ~image:(media_available ctx "image")
+      ~video:(media_available ctx "video") ()
   in
   let history =
     match goal_of ctx with

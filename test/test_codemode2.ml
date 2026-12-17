@@ -15,6 +15,7 @@ let entry path =
     namespace_description = [];
     input_schema = None;
     output_schema = None;
+    pinned = false;
   }
 
 let entries = List.map entry [ "step"; "slow"; "read"; "job"; "a-b.work" ]

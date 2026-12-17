@@ -40,7 +40,8 @@ type definition = {
   pinned : bool;
 }
 
-let definition ~name ~id ~description ~permission_action ~codemode =
+let definition ~name ~id ~description ~permission_action ~codemode
+    ?(pinned = false) () =
   {
     name;
     id;
@@ -50,7 +51,7 @@ let definition ~name ~id ~description ~permission_action ~codemode =
     namespace = None;
     leaf_name = name;
     idempotent = false;
-    pinned = false;
+    pinned;
   }
 
 (* Code Mode path: tools.<namespace>.<leaf>, or the bare name. *)
@@ -63,63 +64,76 @@ let registry =
   [
     definition ~name:Tool_read.name ~id:Tool_read.id
       ~description:Tool_read.description ~permission_action:"read"
-      ~codemode:Full_codemode;
+      ~codemode:Full_codemode ();
     definition ~name:Tool_glob.name ~id:Tool_glob.id
       ~description:Tool_glob.description ~permission_action:"glob"
-      ~codemode:Direct;
+      ~codemode:Direct ();
     definition ~name:Tool_grep.name ~id:Tool_grep.id
       ~description:Tool_grep.description ~permission_action:"grep"
-      ~codemode:Direct;
+      ~codemode:Direct ();
     definition ~name:Tool_edit.Edit.name ~id:Tool_edit.Edit.id
       ~description:Tool_edit.Edit.description
       ~permission_action:Tool_edit.Edit.permission_action
-      ~codemode:Full_codemode;
+      ~codemode:Full_codemode ();
     definition ~name:Tool_edit.Write.name ~id:Tool_edit.Write.id
       ~description:Tool_edit.Write.description
       ~permission_action:Tool_edit.Write.permission_action
-      ~codemode:Full_codemode;
+      ~codemode:Full_codemode ();
     definition ~name:Tool_patch.name ~id:Tool_patch.id
       ~description:Tool_patch.description
       ~permission_action:Tool_patch.permission_action
-      ~codemode:Full_codemode;
+      ~codemode:Full_codemode ();
     definition ~name:Tool_bash.name ~id:Tool_bash.id
       ~description:(Tool_bash.description ()) ~permission_action:"shell"
-      ~codemode:Full_codemode;
+      ~codemode:Full_codemode ();
     (* codemode:false built-ins (tool/plugin/{question,subagent,
        todo,webfetch}.ts); todowrite only registers under the
        opt-in todo flag, filtered in Runner_provider.model_tools. *)
     definition ~name:Tool_task.Question.name ~id:Tool_task.Question.id
       ~description:Tool_task.Question.description
-      ~permission_action:"question" ~codemode:Direct;
+      ~permission_action:"question" ~codemode:Direct ();
     definition ~name:Tool_task.Subagent.name ~id:Tool_task.Subagent.id
       ~description:(Tool_task.Subagent.description ())
-      ~permission_action:"subagent" ~codemode:Direct;
+      ~permission_action:"subagent" ~codemode:Direct ();
     definition ~name:Tool_task.Todo.name ~id:Tool_task.Todo.id
       ~description:Tool_task.Todo.description
-      ~permission_action:"todowrite" ~codemode:Direct;
+      ~permission_action:"todowrite" ~codemode:Direct ();
     definition ~name:Tool_web.Webfetch.name ~id:Tool_web.Webfetch.id
       ~description:Tool_web.Webfetch.description
-      ~permission_action:"webfetch" ~codemode:Direct;
+      ~permission_action:"webfetch" ~codemode:Direct ();
     definition ~name:Tool_web.Websearch.name ~id:Tool_web.Websearch.id
       ~description:(Tool_web.Websearch.description ())
-      ~permission_action:"websearch" ~codemode:Full_codemode;
+      ~permission_action:"websearch" ~codemode:Full_codemode ();
     (* codemode:false host-hook built-ins (tool/plugin/{skill,wait,
        cancel,env-secret}.ts); wait/cancel/request_secret register
        only under their flags, filtered in
        Runner_provider.model_tools. *)
     definition ~name:Tool_hooks.Skill.name ~id:Tool_hooks.Skill.id
       ~description:Tool_hooks.Skill.description ~permission_action:"skill"
-      ~codemode:Direct;
+      ~codemode:Direct ();
     definition ~name:Tool_hooks.Wait.name ~id:Tool_hooks.Wait.id
       ~description:Tool_hooks.Wait.description ~permission_action:"wait"
-      ~codemode:Direct;
+      ~codemode:Direct ();
     definition ~name:Tool_hooks.Cancel.name ~id:Tool_hooks.Cancel.id
       ~description:Tool_hooks.Cancel.description
-      ~permission_action:"cancel" ~codemode:Direct;
+      ~permission_action:"cancel" ~codemode:Direct ();
     definition ~name:Tool_hooks.Env_secret.name
       ~id:Tool_hooks.Env_secret.id
       ~description:Tool_hooks.Env_secret.description
-      ~permission_action:"request_secret" ~codemode:Direct;
+      ~permission_action:"request_secret" ~codemode:Direct ();
+    (* codemode:{pinned:true} media tools (tool/plugin/{image,
+       video}-generate.ts); each registers only while a model of
+       its type is available and experimental.<kind>_generate is
+       not false, filtered in Runner_provider.model_tools and
+       Codemode_exec.registry_entries. *)
+    definition ~name:Tool_media.Image.name ~id:Tool_media.Image.id
+      ~description:Tool_media.Image.description
+      ~permission_action:"generate_image" ~codemode:Codemode ~pinned:true
+      ();
+    definition ~name:Tool_media.Video.name ~id:Tool_media.Video.id
+      ~description:Tool_media.Video.description
+      ~permission_action:"generate_video" ~codemode:Codemode ~pinned:true
+      ();
   ]
   @ List.map
       (fun (d : Tool_namespace.definition) ->
@@ -242,6 +256,17 @@ type context = {
      tool execute.after scrubbing. [None] when the flag is off. *)
   shell_env : (unit -> (string * string) list) option;
   redactor : (unit -> Tool_hooks.Env_secret.redactor) option;
+  (* generate_image/generate_video host: receives the tool name and
+     raw input, starts the background job and returns the started
+     wording, structured output and metadata. [None] settles with
+     the no-model-available wording. *)
+  media_handler :
+    (string ->
+    Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
@@ -252,7 +277,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
     ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
-    ?shell_env ?redactor () =
+    ?shell_env ?redactor ?media_handler () =
   {
     cwd;
     session_id;
@@ -277,6 +302,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     env_secret_handler;
     shell_env;
     redactor;
+    media_handler;
   }
 
 let format_file context path =
@@ -1394,6 +1420,18 @@ let execute_call_inner context call =
       | "wait" -> execute_wait context call
       | "cancel" -> execute_cancel context call call.input
       | "request_secret" -> execute_env_secret context call call.input
+      | ("generate_image" | "generate_video") as name -> (
+          match context.media_handler with
+          | None ->
+              failed call "tool.execution"
+                (if name = "generate_image" then
+                   "No image model is available."
+                 else "No video model is available.")
+          | Some handler -> (
+              match handler name call.input with
+              | Error message -> failed call "tool.execution" message
+              | Ok (content, output, metadata) ->
+                  completed_text call ~content ~metadata ~output))
       | "structured_output" ->
           if context.codemode then
             failed call "tool.execution"

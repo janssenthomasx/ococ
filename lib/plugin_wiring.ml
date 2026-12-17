@@ -586,6 +586,58 @@ let execute_call ?timeout_ms wiring (context : Tool_loop.context)
            after_event);
       settled
 
+(* Code Mode execute hooks (codemode/tool.ts progressHooks over the
+   registry): inner tool calls fire the plugin tool
+   execute.before/after points once. The hooks type cannot carry a
+   mutated input back, so a before-hook input rewrite is observed
+   but not applied (the direct-call path above applies it); a
+   before failure rejects the inner call. *)
+let codemode_hooks wiring ~session_id : Codemode_exec.hooks =
+  {
+    tool_before =
+      Some
+        (fun (invocation : Codemode_exec.tool_invocation) ->
+          let event =
+            Json.Object
+              [
+                ("tool", Json.String invocation.name);
+                ("sessionID", Json.String session_id);
+                ("callID", Json.String invocation.key);
+                ("input", json_of_message invocation.input);
+              ]
+          in
+          match
+            trigger wiring ~domain:"tool" ~name:"execute.before" event
+          with
+          | Ok _ -> Ok ()
+          | Error message -> Error message);
+    tool_after =
+      Some
+        (fun (invocation : Codemode_exec.tool_invocation) result ->
+          let output =
+            match result with
+            | Codemode_exec.Success_result value -> json_of_message value
+            | Codemode_exec.Failure_result diagnostic ->
+                Json.String diagnostic.message
+            | Codemode_exec.Interrupted_result ->
+                Json.String Tool_loop.declined_error.message
+          in
+          let event =
+            Json.Object
+              [
+                ("tool", Json.String invocation.name);
+                ("sessionID", Json.String session_id);
+                ("callID", Json.String invocation.key);
+                ("input", json_of_message invocation.input);
+                ("output", output);
+              ]
+          in
+          ignore
+            (trigger wiring ~domain:"tool" ~name:"execute.after" event));
+    extension_before = None;
+    extension_after = None;
+  }
+
 (* A step's calls in order, with the same decline short-circuit
    as Tool_loop.execute_calls. *)
 let execute_calls ?timeout_ms wiring context calls =

@@ -160,6 +160,50 @@ let object_schema description properties required =
       ("additionalProperties", Message.Bool false);
     ]
 
+(* generate_image / generate_video input schemas
+   (tool/plugin/{image,video}-generate.ts): prompt is required
+   minLength 1; images 1..16 non-empty strings; references
+   non-empty; duration a positive integer. *)
+let media_field name description =
+  let string_array min max =
+    Message.Object
+      ([
+         ("type", Message.String "array");
+         ("description", Message.String description);
+         ("minItems", Message.Int min);
+       ]
+      @ (match max with Some max -> [ ("maxItems", Message.Int max) ] | None -> [])
+      @ [
+          ( "items",
+            Message.Object
+              [ ("type", Message.String "string"); ("minLength", Message.Int 1) ] );
+        ])
+  in
+  match name with
+  | "prompt" ->
+      Message.Object
+        [
+          ("type", Message.String "string");
+          ("description", Message.String description);
+          ("minLength", Message.Int 1);
+        ]
+  | "images" -> string_array 1 (Some 16)
+  | "references" -> string_array 1 None
+  | "duration" ->
+      Message.Object
+        [
+          ("type", Message.String "integer");
+          ("description", Message.String description);
+          ("exclusiveMinimum", Message.Int 0);
+        ]
+  | "sound" -> boolean_schema description
+  | _ -> string_schema description
+
+let media_schema fields =
+  schema
+    (List.map (fun (name, description) -> (name, media_field name description)) fields)
+    [ "prompt" ]
+
 let tool_schemas =
   [
     ( "read",
@@ -701,6 +745,8 @@ let tool_schemas =
               ] );
         ]
         [ "name" ] );
+    ("generate_image", media_schema Tool_media.Image.field_descriptions);
+    ("generate_video", media_schema Tool_media.Video.field_descriptions);
   ]
 
 let direct_tool ?description (definition : Tool_loop.definition) :
@@ -754,7 +800,7 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?(websearch = false) ?(env_secrets = false) ?(subagent_join = false)
     ?subagent_description ?model ?(delegate = true) ?(hidden = [])
     ?(denied_actions = []) ?(gates = Tool_namespace.all_gates)
-    ?artifact_description () =
+    ?artifact_description ?(image = false) ?(video = false) () =
   let policy_hidden =
     Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
   in
@@ -768,6 +814,11 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     @ (if wait then [] else [ "wait" ])
     @ (if mode.full then [] else [ "cancel" ])
     @ (if env_secrets then [] else [ "request_secret" ])
+    (* generate_image/generate_video register only while a model of
+       their type is available and experimental.<kind>_generate is
+       not false (tool/plugin/{image,video}-generate.ts). *)
+    @ (if image then [] else [ "generate_image" ])
+    @ (if video then [] else [ "generate_video" ])
   in
   let direct =
     Tool_loop.registry

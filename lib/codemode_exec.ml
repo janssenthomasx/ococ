@@ -24,9 +24,10 @@
    run), so a host function inside a journaled result is recreated
    by replay instead of becoming LostNative (functions saved in
    repl bindings do become LostNative placeholders, and per-function
-   snapshot hooks encode/decode journaled extension results), and
-   cli has not wired program suspend, durable shell/agent phases or
-   hooks into the execute tool yet. *)
+   snapshot hooks encode/decode journaled extension results). The
+   cli wires durable shell/agent phases and plugin execute hooks
+   into the execute host (ensure_codemode); program suspend from
+   the cli surface remains unwired. *)
 
 (* ---------- diagnostics / result (codemode.ts Result) ---------- *)
 
@@ -92,13 +93,16 @@ type tool_entry = {
   namespace_description : string list;
   input_schema : Message.json option;
   output_schema : Message.json option;
+  (* codemode:{pinned:true}: the catalog lists it with a signature
+     (codemode/catalog.ts) *)
+  pinned : bool;
 }
 
 (* Build an entry; the signature is generated from the input/output
    JSON Schemas (tool-schema describeTool) unless given. *)
 let entry ~path ~description ?(signature = "") ?(freeform = false)
-    ?parameters ?(namespace_description = []) ?input_schema ?output_schema ()
-    =
+    ?parameters ?(namespace_description = []) ?input_schema ?output_schema
+    ?(pinned = false) () =
   let parameters =
     match parameters with
     | Some parameters -> parameters
@@ -126,6 +130,7 @@ let entry ~path ~description ?(signature = "") ?(freeform = false)
     namespace_description;
     input_schema;
     output_schema;
+    pinned;
   }
 
 type agents_handler = {
@@ -4669,13 +4674,15 @@ let input_schema ?(mode = Codemode.plain_mode) () =
    parameter names. Patch is freeform, as in the original. *)
 let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
     ?(output_schemas = []) ?(gates = Tool_namespace.all_gates)
-    ?artifact_description () =
+    ?artifact_description ?(image = false) ?(video = false) () =
   List.filter
     (fun (d : Tool_loop.definition) ->
       (match d.codemode with
       | Tool_loop.Direct -> false
       | Tool_loop.Codemode -> true
       | Tool_loop.Full_codemode -> mode.full)
+      && (d.name <> "generate_image" || image)
+      && (d.name <> "generate_video" || video)
       &&
       match Tool_namespace.find_effective d.name with
       | Some definition -> Tool_namespace.enabled gates definition
@@ -4703,7 +4710,7 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
         ~freeform:(d.name = "patch")
         ?input_schema:(List.assoc_opt d.name input_schemas)
         ?output_schema:(List.assoc_opt d.name output_schemas)
-        ())
+        ~pinned:d.pinned ())
 
 (* Entries from arbitrary tool schemas (MCP/plugin tools):
    (path, description, input schema, output schema, freeform) *)

@@ -13,6 +13,7 @@ let entries =
       namespace_description = [];
       input_schema = None;
       output_schema = None;
+      pinned = false;
     };
     {
       Codemode_exec.path = "github.get_issue";
@@ -23,6 +24,7 @@ let entries =
       namespace_description = [];
       input_schema = None;
       output_schema = None;
+      pinned = false;
     };
     {
       Codemode_exec.path = "github.list_issues";
@@ -33,6 +35,7 @@ let entries =
       namespace_description = [];
       input_schema = None;
       output_schema = None;
+      pinned = false;
     };
   ]
 
