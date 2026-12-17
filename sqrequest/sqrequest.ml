@@ -271,7 +271,7 @@ let parse_url s =
             String.sub authority (j + 1) (String.length authority - j - 1)
         | None -> authority
       in
-      let default_port = if scheme = "https" then 443 else 80 in
+      let default_port = if scheme = "https" || scheme = "wss" then 443 else 80 in
       let host, port =
         if String.length authority > 0 && authority.[0] = '[' then
           match String.index_opt authority ']' with
@@ -367,7 +367,7 @@ let connect_plain ~host ~port =
   }
 
 let connect url =
-  if url.scheme = "https" then
+  if url.scheme = "https" || url.scheme = "wss" then
     match Tls.connect ~host:url.host ~port:url.port with
     | Ok c ->
         Ok
@@ -378,7 +378,7 @@ let connect url =
             shutdown = c.Tls.close;
           }
     | Error e -> Error e
-  else if url.scheme = "http" then
+  else if url.scheme = "http" || url.scheme = "ws" then
     Ok (connect_plain ~host:url.host ~port:url.port)
   else Error ("sqrequest: unsupported scheme " ^ url.scheme)
 
@@ -1524,12 +1524,253 @@ let run_host () =
   in
   loop ()
 
+(* ---------- WebSocket client mode (--ws) ---------- *)
+
+(* NDJSON contract identical to the legacy Bun WS host in
+   responses_ws.ml, so the pool/continuation logic is unchanged:
+     stdin:  {"init":true,"url":"wss://..","headers":{..}}
+             {"message":"<frame text>"} | {"close":true}
+     stdout: {"ready":true} | {"frame":".."} | {"error":".."}
+             | {"closed":<code>}
+   RFC 6455 client: masked frames, fragmentation reassembly,
+   ping->pong, close handshake. wss goes through Sq_tls (Bun
+   ClientHello shape), ws is plain. *)
+
+let ws_base64 s =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let buf = Buffer.create ((String.length s + 2) / 3 * 4) in
+  let rec go i =
+    if i < String.length s then begin
+      let a = Char.code s.[i] in
+      let b = if i + 1 < String.length s then Char.code s.[i + 1] else 0 in
+      let c = if i + 2 < String.length s then Char.code s.[i + 2] else 0 in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      Buffer.add_char buf
+        (if i + 1 < String.length s then
+           alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+         else '=');
+      Buffer.add_char buf
+        (if i + 2 < String.length s then alphabet.[c land 63] else '=');
+      go (i + 3)
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+let ws_random_bytes n =
+  let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+  let buf = Bytes.create n in
+  let rec go off =
+    if off < n then go (off + Unix.read fd buf off (n - off))
+  in
+  go 0;
+  Unix.close fd;
+  Bytes.to_string buf
+
+let ws_send_frame ch opcode payload =
+  let mask = ws_random_bytes 4 in
+  let len = String.length payload in
+  let buf = Buffer.create (len + 14) in
+  Buffer.add_char buf (Char.chr (0x80 lor opcode));
+  if len < 126 then Buffer.add_char buf (Char.chr (0x80 lor len))
+  else if len <= 0xffff then begin
+    Buffer.add_char buf (Char.chr (0x80 lor 126));
+    Buffer.add_char buf (Char.chr (len lsr 8));
+    Buffer.add_char buf (Char.chr (len land 0xff))
+  end
+  else begin
+    Buffer.add_char buf (Char.chr (0x80 lor 127));
+    for i = 7 downto 0 do
+      Buffer.add_char buf (Char.chr ((len lsr (8 * i)) land 0xff))
+    done
+  end;
+  Buffer.add_string buf mask;
+  Buffer.add_string buf
+    (String.init len (fun i ->
+         Char.chr (Char.code payload.[i] lxor Char.code mask.[i mod 4])));
+  ch.write_all (Buffer.contents buf)
+
+let ws_read_exact reader n =
+  let buf = Bytes.create n in
+  let rec go off =
+    if off < n then begin
+      let got = reader_read reader buf off (n - off) in
+      if got = 0 then failwith "sqrequest ws: connection closed";
+      go (off + got)
+    end
+  in
+  go 0;
+  Bytes.to_string buf
+
+let run_ws () =
+  let stdout_mutex = Mutex.create () in
+  let emit line =
+    Mutex.lock stdout_mutex;
+    (try write_stdout (line ^ "\n") with _ -> ());
+    Mutex.unlock stdout_mutex
+  in
+  let stdin_channel =
+    {
+      read = (fun buf off len -> Unix.read Unix.stdin buf off len);
+      write_all = (fun _ -> ());
+      close = (fun () -> ());
+      shutdown = (fun () -> ());
+    }
+  in
+  let stdin_reader = make_reader stdin_channel in
+  let init_line = read_line stdin_reader in
+  let init = parse_json init_line in
+  let url_s =
+    match json_string_field init "url" with
+    | Some u -> u
+    | None -> failwith "sqrequest ws: init missing url"
+  in
+  let headers = json_headers init in
+  let url =
+    match parse_url url_s with
+    | Ok url -> url
+    | Error e -> failwith e
+  in
+  let ch =
+    match connect url with Ok ch -> ch | Error e -> failwith e
+  in
+  let key = ws_base64 (ws_random_bytes 16) in
+  let request =
+    let buf = Buffer.create 1024 in
+    Buffer.add_string buf ("GET " ^ url.path ^ " HTTP/1.1\r\n");
+    Buffer.add_string buf ("Host: " ^ url.host_header ^ "\r\n");
+    Buffer.add_string buf
+      "Upgrade: websocket\r\nConnection: Upgrade\r\n";
+    Buffer.add_string buf ("Sec-WebSocket-Key: " ^ key ^ "\r\n");
+    Buffer.add_string buf "Sec-WebSocket-Version: 13\r\n";
+    List.iter
+      (fun (k, v) ->
+        let lower = String.lowercase_ascii k in
+        if
+          not
+            (List.mem lower
+               [ "host"; "upgrade"; "connection"; "sec-websocket-key";
+                 "sec-websocket-version"; "content-length" ])
+        then Buffer.add_string buf (k ^ ": " ^ v ^ "\r\n"))
+      headers;
+    Buffer.add_string buf "\r\n";
+    Buffer.contents buf
+  in
+  ch.write_all request;
+  let reader = make_reader ch in
+  let head = read_head reader in
+  let status, _text, _resp_headers = parse_head head in
+  if status <> 101 then
+    failwith
+      (Printf.sprintf "sqrequest ws: handshake status %d" status);
+  emit "{\"ready\":true}";
+  let send_mutex = Mutex.create () in
+  let send_frame opcode payload =
+    Mutex.lock send_mutex;
+    (try ws_send_frame ch opcode payload with _ -> ());
+    Mutex.unlock send_mutex
+  in
+  (* stdin -> socket *)
+  let _stdin_thread =
+    Thread.create
+      (fun () ->
+        let rec loop () =
+          let line = read_line stdin_reader in
+          if line = "" && stdin_reader.eof && stdin_reader.len = 0 then begin
+            send_frame 8 "\x03\xe8";
+            ch.close ()
+          end
+          else begin
+            let msg = parse_json line in
+            if json_bool_field msg "close" then begin
+              send_frame 8 "\x03\xe8";
+              ch.close ();
+              exit 0
+            end;
+            (match json_string_field msg "message" with
+             | Some text -> send_frame 1 text
+             | None -> ());
+            loop ()
+          end
+        in
+        try loop () with _ -> ())
+      ()
+  in
+  (* socket -> stdout, reassembling fragmented messages *)
+  let fragment = Buffer.create 4096 in
+  let rec loop () =
+    let header = ws_read_exact reader 2 in
+    let b0 = Char.code header.[0] and b1 = Char.code header.[1] in
+    let fin = b0 land 0x80 <> 0 in
+    let opcode = b0 land 0x0f in
+    let masked = b1 land 0x80 <> 0 in
+    let short_len = b1 land 0x7f in
+    let payload_len =
+      if short_len < 126 then short_len
+      else if short_len = 126 then begin
+        let ext = ws_read_exact reader 2 in
+        (Char.code ext.[0] lsl 8) lor Char.code ext.[1]
+      end
+      else begin
+        let ext = ws_read_exact reader 8 in
+        let value = ref 0 in
+        String.iter
+          (fun c -> value := (!value lsl 8) lor Char.code c)
+          ext;
+        !value
+      end
+    in
+    if payload_len < 0 || payload_len > 64 * 1024 * 1024 then
+      failwith "sqrequest ws: frame too large";
+    let mask = if masked then ws_read_exact reader 4 else "" in
+    let payload = ws_read_exact reader payload_len in
+    let payload =
+      if masked then
+        String.init payload_len (fun i ->
+            Char.chr
+              (Char.code payload.[i] lxor Char.code mask.[i mod 4]))
+      else payload
+    in
+    (match opcode with
+     | 8 ->
+         let code =
+           if payload_len >= 2 then
+             (Char.code payload.[0] lsl 8) lor Char.code payload.[1]
+           else 1006
+         in
+         emit (Printf.sprintf "{\"closed\":%d}" code);
+         ch.close ();
+         exit 0
+     | 9 -> send_frame 10 payload
+     | 10 -> ()
+     | 0 | 1 | 2 ->
+         Buffer.add_string fragment payload;
+         if fin then begin
+           let text = Buffer.contents fragment in
+           Buffer.clear fragment;
+           emit
+             (Printf.sprintf "{\"frame\":\"%s\"}" (json_escape text))
+         end
+     | _ -> ());
+    loop ()
+  in
+  (try loop ()
+   with e ->
+     emit
+       (Printf.sprintf "{\"error\":\"%s\"}"
+          (json_escape (error_message_of e)));
+     emit "{\"closed\":1006}")
+
 let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   try
     match Array.to_list Sys.argv with
     | [ _ ] -> run_host ()
     | [ _; "--curl-compat" ] -> run_one_shot ()
+    | [ _; "--ws" ] -> run_ws ()
     | [ _; ("--help" | "-h") ] ->
         print_string
           "sqrequest — standalone Bun-fetch replacement\n\

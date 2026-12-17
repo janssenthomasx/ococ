@@ -3,9 +3,10 @@
    response.create frames over a per-session socket, continuation
    checkpoints with previous_response_id deltas, rejected-continuation
    retry-full, sticky HTTP fallback on connect failure. The socket
-   itself is carried by a system bun host subprocess (never embedded,
-   same rule as the fetch transport); without bun the caller falls
-   back to HTTP, as the pool does when no connector is available. *)
+   itself is carried by the sqrequest standalone program in --ws
+   mode (OCaml RFC 6455 client, wss via its TLS stack; 0.1.13 no
+   Bun); without sqrequest the caller falls back to HTTP, as the
+   pool does when no connector is available. *)
 
 let protocol = "open-responses.websocket.v1"
 
@@ -372,7 +373,7 @@ let observe observer frame =
             end
             else Frame)
 
-(* ---- bun host pool ---- *)
+(* ---- sqrequest ws host pool ---- *)
 
 type host = {
   pid : int;
@@ -440,21 +441,6 @@ let session_lock session =
   Mutex.unlock pool_mutex;
   lock
 
-let host_script =
-  "let ws=null,queue=[],ready=false;"
-  ^ "const out=o=>process.stdout.write(JSON.stringify(o)+'\\n');"
-  ^ "const send=m=>{if(ready)ws.send(m);else queue.push(m)};"
-  ^ "let buf='';process.stdin.on('data',d=>{buf+=d;let i;"
-  ^ "while((i=buf.indexOf('\\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);"
-  ^ "if(!line)continue;let msg;try{msg=JSON.parse(line)}catch{continue}"
-  ^ "if(msg.init){try{ws=new WebSocket(msg.url,{headers:msg.headers});}catch(e){out({error:String(e&&e.message||e)});continue}"
-  ^ "ws.onopen=()=>{ready=true;out({ready:true});for(const m of queue)ws.send(m);queue=[]};"
-  ^ "ws.onmessage=e=>out({frame:String(e.data)});"
-  ^ "ws.onerror=e=>out({error:String(e&&e.message||'WebSocket error')});"
-  ^ "ws.onclose=e=>out({closed:e.code||1006});}"
-  ^ "else if(msg.message!==undefined)send(msg.message);"
-  ^ "else if(msg.close){try{ws&&ws.close()}catch{} process.exit(0)}}});"
-
 let write_line fd text =
   let bytes = Bytes.of_string (text ^ "\n") in
   let rec go offset =
@@ -504,15 +490,15 @@ let close_host host =
   (try ignore (Unix.waitpid [ Unix.WNOHANG ] host.pid) with _ -> ())
 
 let spawn_host ~url ~headers ~affinity =
-  match Provider_transport.find_bun () with
+  match Sqrequest.find () with
   | None -> None
-  | Some bun ->
+  | Some sqrequest ->
       let to_r, to_w = Unix.pipe ~cloexec:true () in
       let from_r, from_w = Unix.pipe ~cloexec:true () in
       Unix.set_close_on_exec to_w;
       Unix.set_close_on_exec from_r;
       let pid =
-        Unix.create_process bun [| bun; "-e"; host_script |] to_r from_w
+        Unix.create_process sqrequest [| sqrequest; "--ws" |] to_r from_w
           Unix.stderr
       in
       Unix.close to_r;

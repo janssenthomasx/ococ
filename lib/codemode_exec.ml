@@ -2601,6 +2601,10 @@ let read_line host ~deadline =
   in
   find_newline ()
 
+(* 0.1.13: the JS host is legacy and starts lazily — creating a
+   codemode host must not need Bun/Node installed, because OCaml
+   programs (the default tool-call language) run in-process via
+   Codemode_ocaml. pid = -1 marks "no JS host process yet". *)
 let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
   validate_limits limits;
   let runtime =
@@ -2611,26 +2615,11 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
         | Some _ -> "bun"
         | None -> "node")
   in
-  let program =
-    match
-      if runtime = "bun" then Bun_path.find () else find_in_path runtime
-    with
-    | Some p -> p
-    | None -> runtime
-  in
-  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
-  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
-  let pid =
-    Unix.create_process program [| program; "-e"; host_script |] stdin_read
-      stdout_write Unix.stderr
-  in
-  Unix.close stdin_read;
-  Unix.close stdout_write;
   let host =
     {
-      pid;
-      stdin = stdin_write;
-      stdout = stdout_read;
+      pid = -1;
+      stdin = Unix.stdin;
+      stdout = Unix.stdout;
       next_id = 1;
       buffer = "";
       entries;
@@ -2654,19 +2643,23 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
       diffs = make_diff_collector ();
     }
   in
-  (* ready frame *)
-  ignore (read_line host ~deadline:(Unix.gettimeofday () +. 10.));
   host
 
 let shutdown host =
-  (try Unix.close host.stdin with _ -> ());
-  (try Unix.kill host.pid Sys.sigterm with _ -> ());
-  (try Unix.close host.stdout with _ -> ());
-  try ignore (Unix.waitpid [] host.pid) with _ -> ()
+  if host.pid > 0 then begin
+    (try Unix.close host.stdin with _ -> ());
+    (try Unix.kill host.pid Sys.sigterm with _ -> ());
+    (try Unix.close host.stdout with _ -> ());
+    (try ignore (Unix.waitpid [] host.pid) with _ -> ());
+    host.pid <- -1
+  end
 
 let kill_host host =
-  (try Unix.kill host.pid Sys.sigkill with _ -> ());
-  try ignore (Unix.waitpid [ Unix.WNOHANG ] host.pid) with _ -> ()
+  if host.pid > 0 then begin
+    (try Unix.kill host.pid Sys.sigkill with _ -> ());
+    (try ignore (Unix.waitpid [ Unix.WNOHANG ] host.pid) with _ -> ());
+    host.pid <- -1
+  end
 
 (* Replace a killed host process in place (same entries/handler/
    limits/kinds), so a timed-out execute leaves a usable runtime. *)
@@ -2687,13 +2680,16 @@ let respawn_host host =
   in
   Unix.close stdin_read;
   Unix.close stdout_write;
-  (try Unix.close host.stdin with _ -> ());
-  (try Unix.close host.stdout with _ -> ());
+  if host.pid > 0 then begin
+    (try Unix.close host.stdin with _ -> ());
+    (try Unix.close host.stdout with _ -> ())
+  end;
   host.pid <- pid;
   host.stdin <- stdin_write;
   host.stdout <- stdout_read;
   host.buffer <- "";
-  host.current_run <- None;
+  (* preserve current_run: lazy first start happens inside request,
+     after execute installed the run *)
   ignore (read_line host ~deadline:(Unix.gettimeofday () +. 10.))
 
 let diagnostic_json d =
@@ -3709,6 +3705,7 @@ let over_limit host run entry =
                 false))
 
 let request host ~timeout_ms method_name params =
+  if host.pid < 0 then respawn_host host;
   let id = host.next_id in
   host.next_id <- id + 1;
   send_json host
@@ -4003,6 +4000,92 @@ let inputs_of_parsed parsed =
   | Some pairs ->
       Message.Object (List.map (fun (k, v) -> (k, Message.String v)) pairs)
 
+
+(* ---------- OCaml codemode (0.1.13 default) ---------- *)
+
+(* Run an OCaml tool-call program in-process. Same handler,
+   catalog, limits and call records as the JS host path; no
+   Bun/Node process is spawned. *)
+let execute_ocaml host ~session_id parsed =
+  let logs = ref [] in
+  let calls = ref [] in
+  let call_mutex = Mutex.create () in
+  let record name status input =
+    Mutex.lock call_mutex;
+    calls := !calls @ [ { name; status; input = Some input } ];
+    Mutex.unlock call_mutex
+  in
+  let ctx : Codemode_ocaml.context =
+    {
+      call_tool =
+        (fun path input ->
+          Mutex.lock call_mutex;
+          host.call_count <- host.call_count + 1;
+          let count = host.call_count in
+          Mutex.unlock call_mutex;
+          match host.limits.max_tool_calls with
+          | Some max when count > max ->
+              record path "error" input;
+              Error
+                (Printf.sprintf "Tool call limit of %d exceeded." max)
+          | _ -> (
+              match List.find_opt (fun e -> e.path = path) host.entries with
+              | None ->
+                  record path "error" input;
+                  Error (unknown_tool host.entries path).message
+              | Some tool ->
+                  let input =
+                    if tool.freeform then
+                      match input with
+                      | Message.String s ->
+                          Message.Object [ ("input", Message.String s) ]
+                      | other -> other
+                    else input
+                  in
+                  (match host.handler.call_tool path input with
+                   | Ok json ->
+                       record path "completed" input;
+                       Ok json
+                   | Error d ->
+                       record path "error" input;
+                       Error d.message)));
+      search = (fun input -> search host.entries input);
+      inputs =
+        (match parsed.Codemode.inputs with
+         | Some pairs -> pairs
+         | None -> []);
+      session_id;
+      log = (fun message -> logs := !logs @ [ message ]);
+    }
+  in
+  host.calls <- [];
+  match
+    with_collector host.diffs (fun () ->
+        Codemode_ocaml.run ctx parsed.Codemode.code)
+  with
+  | Ok value ->
+      let value, logs, truncated =
+        truncate_output host.limits value !logs
+      in
+      host.calls <- !calls;
+      Success
+        { value; warnings = []; logs; truncated; tool_calls = !calls }
+  | Error message ->
+      host.calls <- !calls;
+      Failure
+        {
+          error = diagnostic "ExecutionFailure" message;
+          logs = !logs;
+          truncated = false;
+          tool_calls = !calls;
+        }
+
+let codemode_language code =
+  match Sys.getenv_opt "OPENCODE_CODEMODE" with
+  | Some "js" -> `Js
+  | Some "ocaml" -> `Ocaml
+  | _ -> if Codemode_ocaml.looks_like_ocaml code then `Ocaml else `Js
+
 let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings ?diffs code =
   (match diffs with Some collector -> host.diffs <- collector | None -> ());
   host.diffs.diff_calls <-
@@ -4022,6 +4105,8 @@ let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings ?diffs code
           truncated = false;
           tool_calls = [];
         }
+  | Ok parsed when codemode_language parsed.Codemode.code = `Ocaml ->
+      execute_ocaml host ~session_id parsed
   | Ok parsed ->
       let run_id = new_run_id () in
       let run = make_run_state ~run_id () in
