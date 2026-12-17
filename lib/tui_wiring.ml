@@ -636,8 +636,8 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
      settings store carries the same tui.json values, so a theme
      picked in /themes (or set for the original) is the theme
      rendered here -- default opencode, whose dialog selection is
-     background.action.primary.focused (dark blue), not the
-     classic theme's orange. *)
+     background.action.primary.focused (classic primary orange
+     #fab283 in dark mode, as shipped in v2.5.1). *)
   let setting_string path =
     match
       List.find_opt

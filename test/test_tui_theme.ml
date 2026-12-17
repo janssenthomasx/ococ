@@ -30,9 +30,9 @@ let () =
   assert (hex dark.text_feedback_error.base = "#ef6c6c");
   assert (hex dark.text_feedback_success.base = "#9ee77a");
   assert (hex dark.text_feedback_info.base = "#7699fe");
-  assert (hex dark.text_action_primary.selected = "#7699fe");
+  assert (hex dark.text_action_primary.selected = "#fab283");
   assert (hex dark.text_action_secondary.focused = "#93a2b7");
-  assert (hex dark.background_action_primary.focused = "#23344b");
+  assert (hex dark.background_action_primary.focused = "#fab283");
   assert (Tui_theme.is_transparent dark.background_action_primary.base);
   assert (hex dark.syntax.keyword = "#9d7cd8");
   assert (hex dark.markdown.strong = "#f5a742");

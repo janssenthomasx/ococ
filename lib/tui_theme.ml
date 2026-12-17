@@ -361,13 +361,23 @@ let opencode mode =
   let raised_base = neutral 700 in
   let raised_high = neutral 600 in
   let raised_max = neutral 500 in
+  (* v2.5.1 default theme action primary is the classic primary:
+     dark #fab283 (orange) with #0a0a0a text on it, light #3b7dd8
+     with white text -- the /model dialog selection highlight.
+     The newer blue interactive scale is not the shipped default. *)
+  let primary =
+    of_hex (match mode with Dark -> "#fab283" | Light -> "#3b7dd8")
+  in
+  let on_primary =
+    of_hex (match mode with Dark -> "#0a0a0a" | Light -> "#ffffff")
+  in
   let text_action_primary =
-    stateful ~focused:text_base ~selected:(interactive 400) ~disabled:text_muted
+    stateful ~focused:on_primary ~selected:primary ~disabled:text_muted
       text_base
   in
   let background_action_primary =
-    stateful ~hovered:raised_base ~focused:(interactive 600)
-      ~selected:transparent transparent
+    stateful ~hovered:raised_base ~focused:primary ~selected:transparent
+      transparent
   in
   let feedback base = { base; muted = base } in
   {
@@ -386,9 +396,8 @@ let opencode mode =
     text_action_destructive =
       stateful ~disabled:text_muted (neutral 900);
     text_formfield =
-      stateful ~hovered:(interactive 400) ~focused:(interactive 400)
-        ~pressed:(interactive 400) ~selected:(interactive 400)
-        ~disabled:text_muted text_base;
+      stateful ~hovered:primary ~focused:primary ~pressed:primary
+        ~selected:primary ~disabled:text_muted text_base;
     text_feedback_error = feedback (hue_get hue.red 400);
     text_feedback_warning =
       feedback (of_hex (match mode with Dark -> "#f5a742" | Light -> "#d68c27"));
