@@ -537,15 +537,27 @@ let elicit server params =
     | None -> Error (internal_error "no ACP client channel")
     | Some request -> request "elicitation/create" params
 
-(* session/request_permission round trip (acp/permission.ts ask):
-   options once/always/reject (always only when the ask carries
-   save patterns), toolCall pending with kind/title/locations
-   derived from the action + resources (the permission request
-   carries no tool input, matching the original's no-tool path
-   where rawInput is omitted). Selected once/always map through;
-   cancelled or anything else rejects. *)
+(* session/request_permission round trip (acp/permission.ts ask +
+   acp/tool.ts pendingToolCall/toLocations): options
+   once/always/reject (always only when the ask carries save
+   patterns); the toolCall is pending with kind/title/locations/
+   rawInput derived from the invoking tool call, and diff content
+   previews for edit/write/patch (permissionPreviews: patch hunks
+   derived from disk, edit/write from the input against disk).
+   Without a tool call the action stands in as the tool name and
+   rawInput/name are omitted, locations fall back to the ask
+   resources for path actions. Preview failures drop the preview,
+   never the ask (Effect.orElseSucceed []). *)
+
+let canonical_name name =
+  match String.lowercase_ascii name with
+  | "bash" -> "shell"
+  | "task" -> "subagent"
+  | "apply_patch" -> "patch"
+  | name -> name
+
 let permission_kind action =
-  match action with
+  match canonical_name action with
   | "shell" -> "execute"
   | "webfetch" -> "fetch"
   | "edit" | "patch" | "write" -> "edit"
@@ -556,18 +568,256 @@ let permission_kind action =
   | "subagent" -> "think"
   | _ -> "other"
 
-let permission_title (request : Permission.request) =
-  match request.action with
-  | "external_directory" | "webfetch" | "websearch" | "grep" | "glob"
-  | "read" | "edit" | "write" | "patch" ->
-      List.nth_opt request.resources 0
+let rec json_of_message = function
+  | Message.Null -> Json.Null
+  | Message.Bool value -> Json.Bool value
+  | Message.Int value -> Json.Number (string_of_int value)
+  | Message.Float value ->
+      Json.Number
+        (if Float.is_integer value && Float.abs value < 1e15 then
+           Printf.sprintf "%.0f" value
+         else Printf.sprintf "%g" value)
+  | Message.String value -> Json.String value
+  | Message.Array items -> Json.Array (List.map json_of_message items)
+  | Message.Object fields ->
+      Json.Object
+        (List.map (fun (key, value) -> (key, json_of_message value)) fields)
+
+let input_string input name =
+  match input with
+  | Some (Message.Object fields) -> (
+      match List.assoc_opt name fields with
+      | Some (Message.String value) -> Some value
+      | _ -> None)
   | _ -> None
 
-let permission_locations ~cwd (request : Permission.request) =
+let input_bool input name =
+  match input with
+  | Some (Message.Object fields) -> (
+      match List.assoc_opt name fields with
+      | Some (Message.Bool value) -> Some value
+      | _ -> None)
+  | _ -> None
+
+let absolute_path ~cwd path =
+  if Filename.is_relative path then Filename.concat cwd path else path
+
+let read_file_opt path =
+  try
+    let channel = open_in_bin path in
+    let contents =
+      really_input_string channel (in_channel_length channel)
+    in
+    close_in channel;
+    Some contents
+  with Sys_error _ | End_of_file -> None
+
+type preview = { path : string; old_text : string option; new_text : string }
+
+let diff_json preview =
+  obj
+    [
+      ("type", str "diff");
+      ("path", str preview.path);
+      ( "oldText",
+        match preview.old_text with
+        | Some text -> str text
+        | None -> Json.Null );
+      ("newText", str preview.new_text);
+    ]
+
+(* String.replace / replaceAll for the edit preview. *)
+let replace_substring ~all text needle replacement =
+  if needle = "" then None
+  else
+    let n = String.length text and m = String.length needle in
+    let rec find from =
+      if from + m > n then None
+      else if String.sub text from m = needle then Some from
+      else find (from + 1)
+    in
+    match find 0 with
+    | None -> None
+    | Some first ->
+        if not all then
+          Some
+            (String.sub text 0 first ^ replacement
+            ^ String.sub text (first + m) (n - first - m))
+        else
+          let buf = Buffer.create n in
+          let rec go from =
+            match find from with
+            | None -> Buffer.add_substring buf text from (n - from)
+            | Some at ->
+                Buffer.add_substring buf text from (at - from);
+                Buffer.add_string buf replacement;
+                go (at + m)
+          in
+          go 0;
+          Some (Buffer.contents buf)
+
+let patch_previews ~cwd input =
+  match input_string input "patchText" with
+  | None -> []
+  | Some patch_text -> (
+      match Tool_patch.parse patch_text with
+      | Error _ -> []
+      | Ok hunks ->
+          List.filter_map
+            (fun hunk ->
+              match hunk with
+              | Tool_patch.Add { path; contents } ->
+                  Some
+                    {
+                      path = absolute_path ~cwd path;
+                      old_text = None;
+                      new_text = contents;
+                    }
+              | Tool_patch.Delete { path } ->
+                  let absolute = absolute_path ~cwd path in
+                  Option.map
+                    (fun old_text ->
+                      { path = absolute; old_text = Some old_text; new_text = "" })
+                    (read_file_opt absolute)
+              | Tool_patch.Update { path; move_path; chunks } ->
+                  let absolute = absolute_path ~cwd path in
+                  (match read_file_opt absolute with
+                   | None -> None
+                   | Some old_text -> (
+                       match Tool_patch.derive path chunks old_text with
+                       | Error _ -> None
+                       | Ok (new_text, _) ->
+                           Some
+                             {
+                               path =
+                                 (match move_path with
+                                  | Some move -> absolute_path ~cwd move
+                                  | None -> absolute);
+                               old_text = Some old_text;
+                               new_text;
+                             })))
+            hunks)
+
+let permission_previews ~cwd tool_name input =
+  match canonical_name tool_name with
+  | "patch" -> patch_previews ~cwd input
+  | "edit" -> (
+      match
+        ( input_string input "path",
+          input_string input "oldString",
+          input_string input "newString" )
+      with
+      | Some path, Some old_string, Some new_string ->
+          let absolute = absolute_path ~cwd path in
+          (match read_file_opt absolute with
+           | None -> []
+           | Some old_text -> (
+               match
+                 replace_substring
+                   ~all:(input_bool input "replaceAll" = Some true)
+                   old_text old_string new_string
+               with
+               | None -> []
+               | Some new_text ->
+                   [ { path = absolute; old_text = Some old_text; new_text } ]))
+      | _ -> [])
+  | "write" -> (
+      match (input_string input "path", input_string input "content") with
+      | Some path, Some content ->
+          let absolute = absolute_path ~cwd path in
+          [
+            {
+              path = absolute;
+              old_text = read_file_opt absolute;
+              new_text = content;
+            };
+          ]
+      | _ -> [])
+  | _ -> []
+
+let permission_title tool_name input previews =
+  if List.length previews > 1 then
+    Some (Printf.sprintf "%d files" (List.length previews))
+  else
+    match canonical_name tool_name with
+    | "external_directory" -> (
+        match input_string input "description" with
+        | Some _ as value -> value
+        | None -> (
+            match input_string input "command" with
+            | Some _ as value -> value
+            | None -> input_string input "parentDir"))
+    | "webfetch" -> input_string input "url"
+    | "websearch" -> input_string input "query"
+    | "grep" | "glob" -> input_string input "pattern"
+    | "read" | "edit" | "write" | "patch" -> (
+        match input_string input "path" with
+        | Some _ as value -> value
+        | None -> (
+            match input_string input "filePath" with
+            | Some _ as value -> value
+            | None ->
+                Option.map (fun preview -> preview.path)
+                  (List.nth_opt previews 0)))
+    | _ -> None
+
+let locations_of_paths ~cwd paths =
+  paths
+  |> List.filter_map (fun path ->
+         match path with
+         | Some path when path <> "" -> Some (absolute_path ~cwd path)
+         | _ -> None)
+  |> List.sort_uniq String.compare
+  |> List.map (fun path -> obj [ ("path", str path) ])
+
+let permission_locations ~cwd tool_name input (request : Permission.request) =
+  let from_input =
+    match canonical_name tool_name with
+    | "shell" ->
+        let workdir =
+          match input_string input "workdir" with
+          | Some _ as value -> value
+          | None -> (
+              match input_string input "cwd" with
+              | Some _ as value -> value
+              | None -> Some cwd)
+        in
+        locations_of_paths ~cwd [ workdir ]
+    | "read" | "edit" | "write" ->
+        let path =
+          match input_string input "path" with
+          | Some _ as value -> value
+          | None -> input_string input "filePath"
+        in
+        locations_of_paths ~cwd [ path ]
+    | "patch" -> (
+        match input_string input "patchText" with
+        | None -> []
+        | Some patch_text -> (
+            match Tool_patch.parse patch_text with
+            | Error _ -> []
+            | Ok hunks ->
+                locations_of_paths ~cwd
+                  (List.concat_map
+                     (fun hunk ->
+                       match hunk with
+                       | Tool_patch.Add { path; _ } -> [ Some path ]
+                       | Tool_patch.Delete { path } -> [ Some path ]
+                       | Tool_patch.Update { path; move_path; _ } ->
+                           [ Some path; move_path ])
+                     hunks)))
+    | "external_directory" ->
+        locations_of_paths ~cwd [ input_string input "filepath" ]
+    | "grep" | "glob" | "context" | "context7_resolve_library_id"
+    | "context7_get_library_docs" ->
+        locations_of_paths ~cwd [ input_string input "path" ]
+    | _ -> []
+  in
   if
-    not
-      (List.mem request.action [ "read"; "edit"; "external_directory" ])
-  then []
+    from_input <> []
+    || not
+         (List.mem request.action [ "read"; "edit"; "external_directory" ])
+  then from_input
   else
     request.resources
     |> List.filter_map (fun resource ->
@@ -584,13 +834,9 @@ let permission_locations ~cwd (request : Permission.request) =
              || String.contains path '*'
              || String.contains path '?'
            then None
-           else
-             Some
-               (if Filename.is_relative path then
-                  Filename.concat cwd path
-                else path))
-    |> List.sort_uniq String.compare
-    |> List.map (fun path -> obj [ ("path", str path) ])
+           else Some path)
+    |> List.map Option.some
+    |> locations_of_paths ~cwd
 
 let permission_params ~cwd (request : Permission.request) =
   let option option_id kind name =
@@ -614,24 +860,63 @@ let permission_params ~cwd (request : Permission.request) =
     | Some source -> source.Permission.id
     | None -> request.id
   in
+  let tool_name = Option.value request.tool_name ~default:request.action in
+  let input = request.tool_input in
+  let previews = permission_previews ~cwd tool_name input in
+  (* tool.ts toolTitle: shell titles are the command; otherwise the
+     permission title, else the tool name. *)
+  let title =
+    if canonical_name tool_name = "shell" then
+      match input_string input "command" with
+      | Some _ as value -> value
+      | None -> (
+          match input_string input "cmd" with
+          | Some _ as value -> value
+          | None -> Some tool_name)
+    else
+      match permission_title tool_name input previews with
+      | Some _ as value -> value
+      | None -> Some tool_name
+  in
+  let raw_input =
+    match input with
+    | None -> None
+    | Some (Message.Object fields) ->
+        if
+          canonical_name tool_name = "shell"
+          && List.assoc_opt "cwd" fields = None
+          && List.assoc_opt "workdir" fields = None
+        then
+          Some
+            (json_of_message
+               (Message.Object (fields @ [ ("cwd", Message.String cwd) ])))
+        else Some (json_of_message (Message.Object fields))
+    | Some other -> Some (json_of_message other)
+  in
   obj
     [
       ("sessionId", str request.session_id);
       ( "toolCall",
         obj
-          ([
-             ("toolCallId", str tool_call_id);
-             ("name", str request.action);
-           ]
-          @ (match permission_title request with
+          ([ ("toolCallId", str tool_call_id) ]
+          @ (match request.tool_name with
+             | Some name -> [ ("name", str name) ]
+             | None -> [])
+          @ (match title with
              | Some title -> [ ("title", str title) ]
              | None -> [])
           @ [
-              ("kind", str (permission_kind request.action));
+              ("kind", str (permission_kind tool_name));
               ("status", str "pending");
               ( "locations",
-                arr (permission_locations ~cwd request) );
-            ]) );
+                arr (permission_locations ~cwd tool_name input request) );
+            ]
+          @ (if previews = [] then []
+             else [ ("content", arr (List.map diff_json previews)) ])
+          @
+          match (request.tool_name, raw_input) with
+          | Some _, Some raw -> [ ("rawInput", raw) ]
+          | _ -> []) );
       ("options", arr options);
     ]
 

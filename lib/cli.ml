@@ -7305,29 +7305,37 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let connect_executor =
     Option.map (fun build -> build ctx) !connect_executor_hook
   in
+  (* Panel/dialog snapshots re-feed after a turn, a shell command
+     and on panel/dialog open (the original reads reactive
+     stores); usage follows the live session. *)
+  let build_data () =
+    let tokens, cost = Tui_wiring.usage_of_session session in
+    let env = { env with Tui_data.tokens; cost } in
+    Tui_wiring.data_of ~directory
+      ~catalog:
+        (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
+           ~connected_ids:ctx.connected_ids ctx.catalog)
+      ~agents:ctx.agents ~store:ctx.store
+      ~screens:
+        (Tui_data.screens_of_env
+           ~plugin_lines:(plugin_panel_lines ctx)
+           ~plugin_infos:(plugins_of_ctx ctx)
+           ~terminal_lines:(terminal_panel_lines ()) env)
+      ~usage_view:(Tui_data.usage_view_of_env env)
+      ~settings_stored:(Tui_data.settings_stored_of_env env)
+      ~integrations:
+        (match connect_executor with
+         | Some executor -> Connect_exec.integrations executor
+         | None -> [])
+      ()
+  in
   let code =
     Tui_wiring.run ?model ?provider ?variant ~directory
-      ~data:
-        (Tui_wiring.data_of ~directory
-           ~catalog:
-             (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
-                ~connected_ids:ctx.connected_ids ctx.catalog)
-           ~agents:ctx.agents ~store:ctx.store
-           ~screens:
-             (Tui_data.screens_of_env
-                ~plugin_lines:(plugin_panel_lines ctx)
-                ~plugin_infos:(plugins_of_ctx ctx)
-                ~terminal_lines:(terminal_panel_lines ()) env)
-           ~usage_view:(Tui_data.usage_view_of_env env)
-           ~settings_stored:(Tui_data.settings_stored_of_env env)
-           ~integrations:
-             (match connect_executor with
-              | Some executor -> Connect_exec.integrations executor
-              | None -> [])
-           ())
+      ~data:(build_data ())
       ~hooks:
         {
           (Tui_wiring.hooks_of_env env) with
+          on_refresh_data = (fun () -> Some (build_data ()));
           on_connect_action =
             (fun state action ->
               match connect_executor with
@@ -10416,6 +10424,8 @@ let configure_automation_hooks ctx ~mcp_registry =
                   message = None;
                   required = false;
                   metadata = [];
+                  tool_name = None;
+                  tool_input = None;
                 }
               in
               (match

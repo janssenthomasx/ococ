@@ -5629,38 +5629,493 @@ let artifact_files payload =
            fields)
   | _ -> None
 
-let validate_artifact_files files entry =
-  let bad_path path =
-    path = "" || String.contains path '\x00'
-    || List.exists (fun part -> part = "" || part = "..")
-         (String.split_on_char '/' path)
+(* artifact.ts normalizePath/readManifest/readBundle/inlineFiles:
+   artifact.json splits published files into public assets, the
+   private server bundle + migrations, and everything else stays
+   out of the snapshot. The local provider serves the snapshot
+   (capabilities [static], audience local), so a bundle needing
+   spa/server-code/bindings/crons is refused with the original
+   requireSupport wording. *)
+let artifact_manifest_file = "artifact.json"
+
+let normalize_artifact_path raw =
+  let trimmed =
+    String.map (fun c -> if c = '\\' then '/' else c) raw
   in
-  match List.find_opt (fun (path, _) -> bad_path path) files with
-  | Some (path, _) ->
+  let rec strip_prefix prefix value =
+    if
+      String.length value >= String.length prefix
+      && String.sub value 0 (String.length prefix) = prefix
+    then
+      strip_prefix prefix
+        (String.sub value (String.length prefix)
+           (String.length value - String.length prefix))
+    else value
+  in
+  let trimmed = strip_prefix "./" trimmed in
+  let trimmed = strip_prefix "/" trimmed in
+  if trimmed = "" || String.contains trimmed '\x00' then
+    Error
+      (artifact_invalid ~field:"files"
+         (Printf.sprintf "Invalid artifact file path: %s"
+            (Json.to_string (Json.String raw))))
+  else
+    let segments = String.split_on_char '/' trimmed in
+    if
+      List.exists
+        (fun part -> part = "" || part = "." || part = "..")
+        segments
+    then
       Error
         (artifact_invalid ~field:"files"
-           (if String.length path > 0 && path.[0] = '/' then
-              Printf.sprintf "Artifact file path must stay relative: %s"
-                (Json.to_string (Json.String path))
-            else
-              Printf.sprintf "Invalid artifact file path: %s"
-                (Json.to_string (Json.String path))))
-  | None -> (
-      match entry with
-      | Some entry when not (List.mem_assoc entry files) ->
-          Error
-            (artifact_invalid ~field:"entry"
-               ("Entry file not found in files: " ^ entry))
-      | Some entry -> Ok entry
-      | None ->
-          if List.mem_assoc "index.html" files then Ok "index.html"
-          else if List.mem_assoc "index.md" files then Ok "index.md"
-          else if List.length files = 1 then Ok (fst (List.hd files))
+           (Printf.sprintf "Artifact file path must stay relative: %s"
+              (Json.to_string (Json.String raw))))
+    else Ok (String.concat "/" segments)
+
+let normalize_artifact_files files =
+  if files = [] then
+    Error
+      (artifact_invalid ~field:"files"
+         "Artifact must include at least one file")
+  else
+    let rec go acc = function
+      | [] -> Ok (List.rev acc)
+      | (path, content) :: rest -> (
+          match normalize_artifact_path path with
+          | Error _ as error -> error
+          | Ok clean ->
+              go
+                ((clean, content)
+                 :: List.filter (fun (name, _) -> name <> clean) acc)
+                rest)
+    in
+    go [] files
+
+type artifact_manifest = {
+  assets : string option;
+  spa : bool;
+  server : string option;
+  bindings : Json.t list;
+  crons : Json.t list;
+}
+
+let empty_manifest =
+  { assets = None; spa = false; server = None; bindings = []; crons = [] }
+
+let manifest_json manifest =
+  Json.Object
+    ((match manifest.assets with
+      | Some assets -> [ ("assets", Json.String assets) ]
+      | None -> [])
+    @ [ ("spa", Json.Bool manifest.spa) ]
+    @ (match manifest.server with
+       | Some server -> [ ("server", Json.String server) ]
+       | None -> [])
+    @ [
+        ("bindings", Json.Array manifest.bindings);
+        ("crons", Json.Array manifest.crons);
+      ])
+
+let manifest_of_json = function
+  | Some (Json.Object fields) ->
+      let string name =
+        match List.assoc_opt name fields with
+        | Some (Json.String value) -> Some value
+        | _ -> None
+      in
+      let array name =
+        match List.assoc_opt name fields with
+        | Some (Json.Array items) -> items
+        | _ -> []
+      in
+      {
+        assets = string "assets";
+        spa = List.assoc_opt "spa" fields = Some (Json.Bool true);
+        server = string "server";
+        bindings = array "bindings";
+        crons = array "crons";
+      }
+  | _ -> empty_manifest
+
+(* readManifest: declared artifact.json + normalized roots. *)
+let read_artifact_manifest raw =
+  let invalid_manifest message =
+    Error
+      (artifact_invalid ~field:"files"
+         ("Invalid artifact.json: " ^ message))
+  in
+  match Json.parse raw with
+  | Error message -> invalid_manifest (Json.error_to_string message)
+  | Ok (Json.Object fields) -> (
+      let opt_string name =
+        match List.assoc_opt name fields with
+        | None -> Ok None
+        | Some (Json.String value) -> Ok (Some value)
+        | Some _ -> invalid_manifest (name ^ " must be a string")
+      in
+      let opt_bool name =
+        match List.assoc_opt name fields with
+        | None -> Ok false
+        | Some (Json.Bool value) -> Ok value
+        | Some _ -> invalid_manifest (name ^ " must be a boolean")
+      in
+      let opt_array name =
+        match List.assoc_opt name fields with
+        | None -> Ok []
+        | Some (Json.Array items) -> Ok items
+        | Some _ -> invalid_manifest (name ^ " must be an array")
+      in
+      match
+        ( opt_string "assets",
+          opt_string "server",
+          opt_bool "spa",
+          opt_array "bindings",
+          opt_array "crons" )
+      with
+      | Ok assets, Ok server, Ok spa, Ok bindings, Ok crons ->
+          let normalize_opt = function
+            | None -> Ok None
+            | Some value -> (
+                match normalize_artifact_path value with
+                | Ok clean -> Ok (Some clean)
+                | Error _ as error -> error)
+          in
+          (match (normalize_opt assets, normalize_opt server) with
+           | Ok assets, Ok server ->
+               let migrations =
+                 List.concat_map
+                   (fun binding ->
+                     match binding with
+                     | Json.Object fields -> (
+                         match List.assoc_opt "migrations" fields with
+                         | Some (Json.Array items) ->
+                             List.filter_map Json.as_string items
+                         | _ -> [])
+                     | _ -> [])
+                   bindings
+               in
+               let rec normalize_all acc = function
+                 | [] -> Ok (List.rev acc)
+                 | value :: rest -> (
+                     match normalize_artifact_path value with
+                     | Ok clean -> normalize_all (clean :: acc) rest
+                     | Error _ as error -> error)
+               in
+               (match normalize_all [] migrations with
+                | Ok migrations ->
+                    Ok
+                      ( { assets; spa; server; bindings; crons },
+                        migrations )
+                | Error _ as error -> error)
+           | Error _ as error, _ -> error
+           | _, (Error _ as error) -> error)
+      | Error _ as error, _, _, _, _ -> error
+      | _, (Error _ as error), _, _, _ -> error
+      | _, _, (Error _ as error), _, _ -> error
+      | _, _, _, (Error _ as error), _ -> error
+      | _, _, _, _, (Error _ as error) -> error)
+  | Ok _ -> invalid_manifest "expected an object"
+
+let artifact_within root path =
+  path = root
+  || (String.length path > String.length root
+      && String.sub path 0 (String.length root + 1) = root ^ "/")
+
+let resolve_artifact_entry files requested =
+  match requested with
+  | Some entry -> (
+      match normalize_artifact_path entry with
+      | Error _ as error -> error
+      | Ok clean ->
+          if List.mem_assoc clean files then Ok clean
           else
             Error
               (artifact_invalid ~field:"entry"
-                 "Include \"index.html\" or \"index.md\", or specify \
-                  \"entry\" when publishing multiple files"))
+                 ("Entry file not found in files: " ^ clean)))
+  | None ->
+      if List.mem_assoc "index.html" files then Ok "index.html"
+      else if List.mem_assoc "index.md" files then Ok "index.md"
+      else if List.length files = 1 then Ok (fst (List.hd files))
+      else
+        Error
+          (artifact_invalid ~field:"entry"
+             "Include \"index.html\" or \"index.md\", or specify \
+              \"entry\" when publishing multiple files")
+
+type artifact_bundle = {
+  entry : string;
+  manifest : artifact_manifest;
+  published : (string * string) list;
+  needs : string list;
+}
+
+let bundle_needs manifest has_assets =
+  (if has_assets then [ "static" ] else [])
+  @ (if manifest.spa then [ "spa" ] else [])
+  @ (if manifest.server = None then [] else [ "server-code" ])
+  @ List.filter_map
+      (fun binding ->
+        match binding with
+        | Json.Object fields -> (
+            match List.assoc_opt "kind" fields with
+            | Some (Json.String kind) -> Some kind
+            | _ -> None)
+        | _ -> None)
+      manifest.bindings
+  @ if manifest.crons = [] then [] else [ "cron" ]
+
+(* readBundle: split into entry/manifest/published snapshot. *)
+let read_artifact_bundle files requested previous =
+  match List.assoc_opt artifact_manifest_file files with
+  | None ->
+      let requested =
+        match requested with
+        | Some _ as value -> value
+        | None -> (
+            match previous with
+            | Some entry when List.mem_assoc entry files -> Some entry
+            | _ -> None)
+      in
+      (match resolve_artifact_entry files requested with
+       | Error _ as error -> error
+       | Ok entry ->
+           Ok
+             {
+               entry;
+               manifest = empty_manifest;
+               published = files;
+               needs = bundle_needs empty_manifest true;
+             })
+  | Some raw -> (
+      match read_artifact_manifest raw with
+      | Error _ as error -> error
+      | Ok (manifest, migrations) ->
+          let invalid reason =
+            Error (artifact_invalid ~field:"files" reason)
+          in
+          if manifest.assets = None && manifest.server = None then
+            invalid
+              "artifact.json must name an assets folder, a server \
+               bundle, or both"
+          else if
+            manifest.server = None
+            && (manifest.bindings <> [] || manifest.crons <> [])
+          then
+            invalid
+              "artifact.json's bindings and crons need a server bundle"
+          else
+            let roots =
+              List.filter_map Fun.id
+                [ manifest.assets; manifest.server ]
+              @ migrations @ [ artifact_manifest_file ]
+            in
+            let rec overlap = function
+              | [] -> None
+              | root :: rest -> (
+                  match
+                    List.find_opt
+                      (fun other ->
+                        artifact_within root other
+                        || artifact_within other root)
+                      rest
+                  with
+                  | Some other -> Some (root, other)
+                  | None -> overlap rest)
+            in
+            (match overlap roots with
+             | Some (a, b) ->
+                 invalid
+                   (Printf.sprintf
+                      "artifact.json's %s and %s overlap; keep assets, \
+                       server and migrations apart"
+                      a b)
+             | None ->
+                 let asset_files =
+                   match manifest.assets with
+                   | None -> []
+                   | Some assets ->
+                       List.filter_map
+                         (fun (path, content) ->
+                           let prefix = assets ^ "/" in
+                           if
+                             String.length path > String.length prefix
+                             && String.sub path 0 (String.length prefix)
+                                = prefix
+                           then
+                             Some
+                               ( String.sub path (String.length prefix)
+                                   (String.length path
+                                   - String.length prefix),
+                                 content )
+                           else None)
+                         files
+                 in
+                 if manifest.assets <> None && asset_files = [] then
+                   invalid
+                     (Printf.sprintf
+                        "artifact.json's assets folder %s has no files"
+                        (Option.value manifest.assets ~default:""))
+                 else if
+                   manifest.server <> None
+                   && not
+                        (List.mem_assoc
+                           (Option.value manifest.server ~default:"")
+                           files)
+                 then
+                   invalid
+                     (Printf.sprintf
+                        "artifact.json's server bundle %s is missing"
+                        (Option.value manifest.server ~default:""))
+                 else
+                   let empty_migration =
+                     List.find_opt
+                       (fun root ->
+                         not
+                           (List.exists
+                              (fun (path, _) ->
+                                artifact_within root path && path <> root)
+                              files))
+                       migrations
+                   in
+                   (match empty_migration with
+                    | Some root ->
+                        invalid
+                          (Printf.sprintf
+                             "artifact.json's migrations folder %s has \
+                              no files"
+                             root)
+                    | None ->
+                        if
+                          manifest.spa
+                          && not (List.mem_assoc "index.html" asset_files)
+                        then
+                          invalid
+                            (Printf.sprintf
+                               "A single-page app needs %s/index.html"
+                               (Option.value manifest.assets
+                                  ~default:"its assets folder"))
+                        else
+                          let server_roots =
+                            List.filter_map Fun.id [ manifest.server ]
+                            @ migrations
+                          in
+                          let server_files =
+                            List.filter
+                              (fun (path, _) ->
+                                List.exists
+                                  (fun root -> artifact_within root path)
+                                  server_roots)
+                              files
+                          in
+                          let entry_result =
+                            if manifest.spa then Ok "index.html"
+                            else if manifest.assets = None then
+                              Ok
+                                (Option.value manifest.server
+                                   ~default:artifact_manifest_file)
+                            else
+                              let requested =
+                                match requested with
+                                | Some _ as value -> value
+                                | None -> (
+                                    match previous with
+                                    | Some entry
+                                      when List.mem_assoc entry asset_files
+                                      ->
+                                        Some entry
+                                    | _ -> None)
+                              in
+                              resolve_artifact_entry asset_files requested
+                          in
+                          (match entry_result with
+                           | Error _ as error -> error
+                           | Ok entry ->
+                               let published =
+                                 List.filter
+                                   (fun (path, _) ->
+                                     path = artifact_manifest_file
+                                     || (match manifest.assets with
+                                         | Some assets ->
+                                             artifact_within assets path
+                                         | None -> false)
+                                     || List.mem_assoc path server_files)
+                                   files
+                               in
+                               Ok
+                                 {
+                                   entry;
+                                   manifest;
+                                   published;
+                                   needs =
+                                     bundle_needs manifest
+                                       (asset_files <> []);
+                                 }))))
+
+(* requireSupport against the local provider ([static], audience
+   local): refuse what it cannot serve, original wording. *)
+let require_artifact_support needs visibility =
+  let lacks =
+    List.filter (fun need -> need <> "static") needs
+    @ if visibility = "local" then []
+      else [ visibility ^ " artifacts" ]
+  in
+  if lacks = [] then Ok ()
+  else
+    Error
+      (artifact_invalid ~field:"provider"
+         (Printf.sprintf
+            "Provider local can't publish this artifact: it doesn't \
+             support %s. No active provider can."
+            (String.concat ", " lacks)))
+
+(* inlineFiles: UTF-8 text up to 64 KiB a file and 256 KiB in
+   all, entry first then by path; the rest are omitted by size. *)
+let inline_artifact_files files entry =
+  let sorted =
+    List.sort
+      (fun (a, _) (b, _) ->
+        match (a = entry, b = entry) with
+        | true, false -> -1
+        | false, true -> 1
+        | _ -> String.compare a b)
+      files
+  in
+  let total = ref 0 in
+  List.fold_left
+    (fun (included, omitted) (path, content) ->
+      let size = String.length content in
+      if
+        size > 64 * 1024
+        || !total + size > 256 * 1024
+        || not (Tool_edit.is_valid_utf8 content)
+      then (included, (path, Json.Number (string_of_int size)) :: omitted)
+      else begin
+        total := !total + size;
+        ((path, Json.String content) :: included, omitted)
+      end)
+    ([], []) sorted
+  |> fun (included, omitted) -> (List.rev included, List.rev omitted)
+
+let artifact_files_of_item item =
+  match Json.find "files" item with
+  | Some (Json.Object fields) ->
+      List.filter_map
+        (fun (path, value) ->
+          match value with
+          | Json.String content -> Some (path, content)
+          | _ -> None)
+        fields
+  | _ -> []
+
+let artifact_snapshot_entry item =
+  let info =
+    match Json.find "info" item with Some info -> info | None -> item
+  in
+  let entry = Option.value (string_field info "entry") ~default:"" in
+  let manifest = manifest_of_json (Json.find "manifest" item) in
+  match manifest.assets with
+  | Some assets -> assets ^ "/" ^ entry
+  | None -> entry
 
 let artifact_info_json item =
   match Json.find "info" item with Some info -> info | None -> item
@@ -5692,11 +6147,7 @@ let artifact_handler state request operation params =
                         ("id", Json.String "local");
                         ("name", Json.String "Local");
                         ( "capabilities",
-                          Json.Array
-                            [
-                              Json.String "static";
-                              Json.String "spa";
-                            ] );
+                          Json.Array [ Json.String "static" ] );
                         ( "audiences",
                           Json.Array [ Json.String "local" ] );
                         ("defaultAudience", Json.String "local");
@@ -5724,10 +6175,10 @@ let artifact_handler state request operation params =
           match parse_body request with
           | Error response -> Some response
           | Ok payload -> (
-              match
-                ( string_field payload "title",
-                  artifact_files payload )
-              with
+              let title =
+                Option.map String.trim (string_field payload "title")
+              in
+              match (title, artifact_files payload) with
               | None, _ | Some "", _ ->
                   Some
                     (artifact_invalid ~field:"title"
@@ -5737,107 +6188,114 @@ let artifact_handler state request operation params =
                     (artifact_invalid ~field:"files"
                        "Artifact must include at least one file")
               | Some title, Some files -> (
-                  match
-                    validate_artifact_files files
-                      (string_field payload "entry")
-                  with
-                  | Error response -> Some response
-                  | Ok entry ->
-                      let provider =
-                        Option.value (string_field payload "provider")
-                          ~default:"local"
-                      in
-                      if provider <> "local" then
-                        Some
-                          (error "ProviderNotFoundError"
-                             [ ("providerID", Json.String provider) ]
-                             ("Artifact provider not found: " ^ provider))
-                      else
-                        let id = next_id state "art" in
-                        let now = now_ms () in
-                        let info =
-                          Json.Object
-                            ([
-                               ("id", Json.String id);
-                               ("provider", Json.String provider);
-                             ]
-                            @ (match string_field payload "sessionID" with
-                              | Some session_id ->
-                                  [ ("sessionID", Json.String session_id) ]
-                              | None -> [])
-                            @ [
-                                ("title", Json.String title);
-                                ("entry", Json.String entry);
-                                ( "url",
-                                  Json.String
-                                    ("/api/experimental/artifacts/" ^ id
-                                   ^ "/view/") );
-                              ]
-                            @ (match string_field payload "visibility" with
-                              | Some visibility ->
-                                  [ ("visibility", Json.String visibility) ]
-                              | None -> [])
-                            @ [
-                                ( "time",
+                  let provider =
+                    Option.value (string_field payload "provider")
+                      ~default:"local"
+                  in
+                  if provider <> "local" then
+                    Some
+                      (error "ProviderNotFoundError"
+                         [ ("providerID", Json.String provider) ]
+                         ("Artifact provider not found: " ^ provider))
+                  else
+                    match normalize_artifact_files files with
+                    | Error response -> Some response
+                    | Ok files -> (
+                        match
+                          read_artifact_bundle files
+                            (string_field payload "entry") None
+                        with
+                        | Error response -> Some response
+                        | Ok bundle -> (
+                            let visibility =
+                              Option.value
+                                (string_field payload "visibility")
+                                ~default:"local"
+                            in
+                            match
+                              require_artifact_support bundle.needs
+                                visibility
+                            with
+                            | Error response -> Some response
+                            | Ok () ->
+                                let id = next_id state "art" in
+                                let now = now_ms () in
+                                let info =
+                                  Json.Object
+                                    ([
+                                       ("id", Json.String id);
+                                       ("provider", Json.String provider);
+                                     ]
+                                    @ (match
+                                         string_field payload "sessionID"
+                                       with
+                                      | Some session_id ->
+                                          [
+                                            ( "sessionID",
+                                              Json.String session_id );
+                                          ]
+                                      | None -> [])
+                                    @ [
+                                        ("title", Json.String title);
+                                        ( "entry",
+                                          Json.String bundle.entry );
+                                        ( "url",
+                                          Json.String
+                                            ("/api/experimental/artifacts/"
+                                            ^ id ^ "/view/") );
+                                        ( "visibility",
+                                          Json.String visibility );
+                                        ( "time",
+                                          Json.Object
+                                            [
+                                              ( "created",
+                                                Json.Number
+                                                  (string_of_int now) );
+                                              ( "updated",
+                                                Json.Number
+                                                  (string_of_int now) );
+                                            ] );
+                                      ])
+                                in
+                                let item =
                                   Json.Object
                                     [
-                                      ( "created",
-                                        Json.Number (string_of_int now) );
-                                      ( "updated",
-                                        Json.Number (string_of_int now) );
-                                    ] );
-                              ])
-                        in
-                        let item =
-                          Json.Object
-                            [
-                              ("info", info);
-                              ( "files",
-                                Json.Object
-                                  (List.map
-                                     (fun (path, content) ->
-                                       (path, Json.String content))
-                                     files) );
-                              ("projectID", Json.String state.project_id);
-                              ("directory", Json.String directory);
-                            ]
-                        in
-                        artifacts := item :: !artifacts;
-                        persist_artifact state item;
-                        Some (loc info))))
+                                      ("info", info);
+                                      ( "files",
+                                        Json.Object
+                                          (List.map
+                                             (fun (path, content) ->
+                                               (path, Json.String content))
+                                             bundle.published) );
+                                      ( "projectID",
+                                        Json.String state.project_id );
+                                      ("directory", Json.String directory);
+                                      ("destination", Json.String "local");
+                                      ( "manifest",
+                                        manifest_json bundle.manifest );
+                                    ]
+                                in
+                                artifacts := item :: !artifacts;
+                                persist_artifact state item;
+                                Some (loc info))))))
       | "experimental.artifacts.get" -> (
           match find () with
           | None -> Some (artifact_not_found artifact_id)
           | Some item ->
-              let files =
-                match Json.find "files" item with
-                | Some (Json.Object fields) -> fields
-                | _ -> []
-              in
+              (* the local provider has no live read: the snapshot
+                 saved at publish is what get returns *)
               let included, omitted =
-                List.fold_left
-                  (fun (included, omitted) (path, value) ->
-                    match value with
-                    | Json.String content
-                      when String.length content <= 65536 ->
-                        ((path, value) :: included, omitted)
-                    | Json.String content ->
-                        ( included,
-                          ( path,
-                            Json.Number
-                              (string_of_int (String.length content)) )
-                          :: omitted )
-                    | _ -> (included, omitted))
-                  ([], []) files
+                inline_artifact_files (artifact_files_of_item item)
+                  (artifact_snapshot_entry item)
               in
               Some
                 (loc
                    (Json.Object
                       [
                         ("info", artifact_info_json item);
-                        ("files", Json.Object (List.rev included));
-                        ("omitted", Json.Object (List.rev omitted));
-                        ("source", Json.String "live");
+                        ("files", Json.Object included);
+                        ("omitted", Json.Object omitted);
+                        ("source", Json.String "snapshot");
                       ])))
       | "experimental.artifacts.update" -> (
           match find () with
@@ -5846,83 +6304,164 @@ let artifact_handler state request operation params =
               match parse_body request with
               | Error response -> Some response
               | Ok payload -> (
-                  match artifact_files payload with
-                  | None | Some [] ->
+                  let title =
+                    match string_field payload "title" with
+                    | Some title -> Some (String.trim title)
+                    | None ->
+                        string_field (artifact_info_json item) "title"
+                  in
+                  match (title, artifact_files payload) with
+                  | None, _ | Some "", _ ->
+                      Some
+                        (artifact_invalid ~field:"title"
+                           "Artifact title must not be empty")
+                  | Some _, None | Some _, Some [] ->
                       Some
                         (artifact_invalid ~field:"files"
                            "Artifact must include at least one file")
-                  | Some files -> (
-                      match
-                        validate_artifact_files files
-                          (string_field payload "entry")
-                      with
+                  | Some title, Some supplied -> (
+                      match normalize_artifact_files supplied with
                       | Error response -> Some response
-                      | Ok entry ->
-                          let info = artifact_info_json item in
-                          let now = now_ms () in
-                          let info =
-                            merge
-                              (Json.Object
-                                 ([
-                                    ("entry", Json.String entry);
-                                    ( "time",
-                                      Json.Object
-                                        [
-                                          ( "created",
-                                            Option.value
-                                              (Option.bind
-                                                 (Json.find "time" info)
-                                                 (fun time ->
-                                                   Json.find "created" time))
-                                              ~default:
-                                                (Json.Number
-                                                   (string_of_int now)) );
-                                          ( "updated",
-                                            Json.Number (string_of_int now) );
-                                        ] );
-                                  ]
-                                 @ match string_field payload "title" with
-                                   | Some title ->
-                                       [ ("title", Json.String title) ]
-                                   | None -> []))
-                              info
+                      | Ok supplied ->
+                          (* files a read leaves out stay unless
+                             replaced, only into the same layout *)
+                          let previous = artifact_files_of_item item in
+                          let _, omitted =
+                            inline_artifact_files previous
+                              (artifact_snapshot_entry item)
                           in
-                          let updated =
-                            Json.Object
-                              ([
-                                 ("info", info);
-                                 ( "files",
-                                   Json.Object
-                                     (List.map
-                                        (fun (path, content) ->
-                                          (path, Json.String content))
-                                        files) );
-                               ]
-                              @ List.filter
-                                  (fun (key, _) ->
-                                    List.mem key
-                                      [
-                                        "projectID"; "directory";
-                                        "destination"; "manifest";
-                                        "receipt";
-                                      ])
-                                  (match item with
-                                  | Json.Object fields -> fields
-                                  | _ -> []))
+                          let existing_manifest =
+                            manifest_of_json (Json.find "manifest" item)
                           in
-                          artifacts :=
-                            List.map
-                              (fun candidate ->
-                                if
-                                  string_field
-                                    (artifact_info_json candidate)
-                                    "id"
-                                  = Some artifact_id
-                                then updated
-                                else candidate)
-                              !artifacts;
-                          persist_artifact state updated;
-                          Some (loc info)))))
+                          let same_layout =
+                            match
+                              List.assoc_opt artifact_manifest_file
+                                supplied
+                            with
+                            | None ->
+                                not
+                                  (List.mem_assoc artifact_manifest_file
+                                     previous)
+                            | Some raw -> (
+                                List.mem_assoc artifact_manifest_file
+                                  previous
+                                && existing_manifest.assets <> None
+                                &&
+                                match read_artifact_manifest raw with
+                                | Ok (manifest, _) ->
+                                    manifest.assets
+                                    = existing_manifest.assets
+                                | Error _ -> false)
+                          in
+                          let carried =
+                            List.filter
+                              (fun (path, _) ->
+                                same_layout
+                                && List.mem_assoc path omitted
+                                && (existing_manifest.assets = None
+                                   || artifact_within
+                                        (Option.value
+                                           existing_manifest.assets
+                                           ~default:"")
+                                        path)
+                                && not (List.mem_assoc path supplied))
+                              previous
+                          in
+                          let files = carried @ supplied in
+                          let previous_entry =
+                            string_field (artifact_info_json item) "entry"
+                          in
+                          (match
+                             read_artifact_bundle files
+                               (string_field payload "entry")
+                               previous_entry
+                           with
+                          | Error response -> Some response
+                          | Ok bundle -> (
+                              let visibility =
+                                Option.value
+                                  (string_field
+                                     (artifact_info_json item)
+                                     "visibility")
+                                  ~default:"local"
+                              in
+                              match
+                                require_artifact_support bundle.needs
+                                  visibility
+                              with
+                              | Error response -> Some response
+                              | Ok () ->
+                                  let info = artifact_info_json item in
+                                  let now = now_ms () in
+                                  let info =
+                                    merge
+                                      (Json.Object
+                                         [
+                                           ("title", Json.String title);
+                                           ( "entry",
+                                             Json.String bundle.entry );
+                                           ( "visibility",
+                                             Json.String visibility );
+                                           ( "time",
+                                             Json.Object
+                                               [
+                                                 ( "created",
+                                                   Option.value
+                                                     (Option.bind
+                                                        (Json.find "time"
+                                                           info)
+                                                        (fun time ->
+                                                          Json.find
+                                                            "created" time))
+                                                     ~default:
+                                                       (Json.Number
+                                                          (string_of_int
+                                                             now)) );
+                                                 ( "updated",
+                                                   Json.Number
+                                                     (string_of_int now) );
+                                               ] );
+                                         ])
+                                      info
+                                  in
+                                  let updated =
+                                    Json.Object
+                                      ([
+                                         ("info", info);
+                                         ( "files",
+                                           Json.Object
+                                             (List.map
+                                                (fun (path, content) ->
+                                                  ( path,
+                                                    Json.String content ))
+                                                bundle.published) );
+                                         ( "manifest",
+                                           manifest_json bundle.manifest );
+                                       ]
+                                      @ List.filter
+                                          (fun (key, _) ->
+                                            List.mem key
+                                              [
+                                                "projectID"; "directory";
+                                                "destination"; "receipt";
+                                              ])
+                                          (match item with
+                                           | Json.Object fields -> fields
+                                           | _ -> []))
+                                  in
+                                  artifacts :=
+                                    List.map
+                                      (fun candidate ->
+                                        if
+                                          string_field
+                                            (artifact_info_json candidate)
+                                            "id"
+                                          = Some artifact_id
+                                        then updated
+                                        else candidate)
+                                      !artifacts;
+                                  persist_artifact state updated;
+                                  Some (loc info)))))))
       | "experimental.artifacts.delete" ->
           if find () = None then Some (artifact_not_found artifact_id)
           else begin
@@ -5983,22 +6522,24 @@ let artifact_handler state request operation params =
                            the local server"
                           artifact_id provider))
                 else
-                  let target =
-                    if relative = "" then
+                  let requested =
+                    if String.trim relative = "" then
                       Option.value (string_field info "entry") ~default:""
                     else relative
                   in
-                  if
-                    String.contains target '\x00'
-                    || List.exists
-                         (fun part -> part = ".." || part = "")
-                         (String.split_on_char '/' target)
-                  then
-                    Some
-                      (artifact_invalid ~field:"files"
-                         (Printf.sprintf "Invalid artifact file path: %s"
-                            (Json.to_string (Json.String target))))
-                  else
+                  match normalize_artifact_path requested with
+                  | Error response -> Some response
+                  | Ok requested ->
+                      (* readLocalFile: only the manifest assets
+                         folder is public *)
+                      let manifest =
+                        manifest_of_json (Json.find "manifest" item)
+                      in
+                      let target =
+                        match manifest.assets with
+                        | Some assets -> assets ^ "/" ^ requested
+                        | None -> requested
+                      in
                     let files =
                       match Json.find "files" item with
                       | Some (Json.Object fields) -> fields
@@ -6008,7 +6549,7 @@ let artifact_handler state request operation params =
                     | Some (Json.String content) ->
                         let mime =
                           Option.value
-                            (Mime.extension_media_type target)
+                            (Mime.extension_media_type requested)
                             ~default:"application/octet-stream"
                         in
                         let content_type =
@@ -6037,8 +6578,11 @@ let artifact_handler state request operation params =
                     | _ ->
                         Some
                           (error "FileNotFoundError"
-                             [ ("path", Json.String target) ]
-                             ("Artifact file not found: " ^ target))))
+                             [
+                               ("artifactID", Json.String artifact_id);
+                               ("path", Json.String requested);
+                             ]
+                             ("Artifact file not found: " ^ requested))))
       | _ -> None)
 
 (* --- automations --- *)

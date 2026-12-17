@@ -412,7 +412,7 @@ let authorize_with_metadata context call ~action ~resources ~metadata ~save =
   in
   let request =
     Permission.make_request ~session_id:context.session_id ~action ~resources
-      ?save ?source ~metadata ()
+      ?save ?source ~metadata ~tool_name:call.name ~tool_input:call.input ()
   in
   match
     Permission.decide ?unattended:context.unattended ~policy:context.policy

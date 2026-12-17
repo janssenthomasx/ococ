@@ -43,6 +43,11 @@ type request = {
   (* Permission.assert metadata (artifact_publish carries title,
      provider, destination, visibility for the prompt). *)
   metadata : (string * string) list;
+  (* The invoking tool call (acp/permission.ts Input.tool): ACP
+     permission previews/title/locations/rawInput derive from it.
+     None for asks raised outside a tool call. *)
+  tool_name : string option;
+  tool_input : Message.json option;
 }
 
 (* artifact_publish target + authorizer installed by the tool loop
@@ -58,7 +63,8 @@ let publish_authorizer : (publish_target -> (unit, string) result) option ref =
   ref None
 
 let make_request ?id ?save ?source ?message ?(required = false)
-    ?(metadata = []) ~session_id ~action ~resources () =
+    ?(metadata = []) ?tool_name ?tool_input ~session_id ~action ~resources
+    () =
   {
     id = Option.value id ~default:(create_id ());
     session_id;
@@ -69,6 +75,8 @@ let make_request ?id ?save ?source ?message ?(required = false)
     message;
     required;
     metadata;
+    tool_name;
+    tool_input;
   }
 
 (* ---------- Wildcard.match ---------- *)

@@ -379,23 +379,57 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
     ~theme_name:data.theme_name ~theme_mode:data.theme_mode tui
 
 (* Refresh the caller-fed snapshots in place (catalog/store may
-   have changed under a running turn); dialog and input survive. *)
+   have changed under a running turn); dialog and input survive.
+   The diff viewer's session-local picks (base/source/detail and
+   its loaded files) survive a refresh whose snapshot carries no
+   diff of its own, and an open panel is rebuilt from the fresh
+   data (open_panel's guards keep diff expansion, plugin
+   selection and stats scroll). *)
 let refresh_data state data =
-  state
-  |> fun s -> Tui_app.set_models s data.models
-  |> fun s -> Tui_app.set_agents s data.agents
-  |> fun s -> Tui_app.set_agent_colors s data.agent_colors
-  |> fun s -> Tui_app.set_sessions s data.sessions
-  |> fun s -> Tui_app.set_candidates s data.candidates
-  |> fun s -> Tui_app.set_commands s data.commands
-  |> fun s -> Tui_app.set_themes s data.themes
-  |> fun s -> Tui_app.set_screens s data.screens
-  |> fun s -> Tui_app.set_usage_view s data.usage_view
-  |> fun s -> Tui_app.set_settings_stored s data.settings_stored
-  |> fun s -> Tui_app.set_integrations s data.integrations
-  |> fun s -> Tui_app.set_mcp_servers s data.mcp_servers
-  |> fun s -> Tui_app.set_skills s data.skills
-  |> fun s -> Tui_app.set_debug_entries s data.debug_entries
+  let screens =
+    let fresh = data.screens and old = state.Tui_app.screens in
+    {
+      fresh with
+      Tui_screens.diff_base =
+        (match fresh.Tui_screens.diff_base with
+         | Some _ as base -> base
+         | None -> old.Tui_screens.diff_base);
+      diff_source =
+        (if fresh.Tui_screens.diff_files = [] then
+           old.Tui_screens.diff_source
+         else fresh.Tui_screens.diff_source);
+      diff_source_detail =
+        (if fresh.Tui_screens.diff_files = [] then
+           old.Tui_screens.diff_source_detail
+         else fresh.Tui_screens.diff_source_detail);
+      diff_files =
+        (if fresh.Tui_screens.diff_files = [] then
+           old.Tui_screens.diff_files
+         else fresh.Tui_screens.diff_files);
+    }
+  in
+  let state =
+    state
+    |> fun s -> Tui_app.set_models s data.models
+    |> fun s -> Tui_app.set_agents s data.agents
+    |> fun s -> Tui_app.set_agent_colors s data.agent_colors
+    |> fun s -> Tui_app.set_sessions s data.sessions
+    |> fun s -> Tui_app.set_candidates s data.candidates
+    |> fun s -> Tui_app.set_commands s data.commands
+    |> fun s -> Tui_app.set_themes s data.themes
+    |> fun s -> Tui_app.set_screens s screens
+    |> fun s -> Tui_app.set_usage_lines s data.usage_lines
+    |> fun s -> Tui_app.set_usage_view s data.usage_view
+    |> fun s -> Tui_app.set_settings_stored s data.settings_stored
+    |> fun s -> Tui_app.set_integrations s data.integrations
+    |> fun s -> Tui_app.set_mcp_servers s data.mcp_servers
+    |> fun s -> Tui_app.set_skills s data.skills
+    |> fun s -> Tui_app.set_debug_entries s data.debug_entries
+    |> fun s -> { s with Tui_app.model_variants = data.model_variants }
+  in
+  match state.Tui_app.panel with
+  | Some (kind, _) -> Tui_app.open_panel state kind
+  | None -> state
 
 (* --- terminal run loop --- *)
 
@@ -443,6 +477,11 @@ type hooks = {
   (* DiffBaseDialog onSelect: reload current source vs chosen base *)
   on_diff_base :
     Tui_app.state -> string -> Tui_feature.diff_file list * string option;
+  (* Panel/dialog data is a startup snapshot in the original's
+     reactive stores; the loop re-feeds it after a turn, a shell
+     command, and whenever a panel/dialog opens. None keeps the
+     snapshot (tests, static data). *)
+  on_refresh_data : unit -> data option;
 }
 
 let default_hooks =
@@ -482,6 +521,7 @@ let default_hooks =
     on_plugin_action = (fun _ -> Ok None);
     on_diff_source = (fun _ _ -> ([], None));
     on_diff_base = (fun _ _ -> ([], None));
+    on_refresh_data = (fun () -> None);
   }
 
 (* Real hooks over a Tui_data.env: settings/experiments persist to
@@ -784,8 +824,27 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        attempt in flight, wake every 500ms (OAuthAuto /
        CommandPending poll interval) even without terminal input. *)
     let connect_polling = ref false in
+    let refresh () =
+      match hooks.on_refresh_data () with
+      | Some data -> state := refresh_data !state data
+      | None -> ()
+    in
+    let surface_of state =
+      ( Option.map fst state.Tui_app.panel,
+        Option.map fst state.Tui_app.dialog )
+    in
+    let prev_surface = ref (surface_of !state) in
     (try
        let rec loop () =
+         (* a panel/dialog that just opened re-feeds its data
+            before it paints, like the original's reactive read *)
+         let surface = surface_of !state in
+         if surface <> !prev_surface then begin
+           prev_surface := surface;
+           match surface with
+           | None, None -> ()
+           | _ -> refresh ()
+         end;
          (* idle loop draws are never throttled: a skipped frame
             would stay stale until the next keypress *)
          draw ~force:true ();
@@ -832,10 +891,12 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                 the (blocking) transport drive starts *)
              draw ~force:true ();
              drive prompt;
+             refresh ();
              draw ~force:true ();
              loop ()
          | Shell_command command ->
              ignore (hooks.on_shell command);
+             refresh ();
              loop ()
          | Terminal_input bytes ->
              (match !pty_current with
