@@ -2221,7 +2221,8 @@ let stream ?on_event ?(include_raw = false) config request =
   let rec attempt recoveries =
     match prepare config request with
     | Error _ as error -> error
-    | Ok (Legacy _) -> RP.stream ?on_event ~include_raw config request
+    | Ok (Legacy (resolved, transport_request)) ->
+        RP.stream ?on_event ~include_raw ~prepared:(resolved, transport_request) config request
     | Ok (Extended (resolved, transport_request)) ->
       let events = ref [] in
       let emit event =

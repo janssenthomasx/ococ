@@ -2849,7 +2849,7 @@ let catalog_state_for ctx session =
       in
       (Some state, Some persist)
 
-let runner_config ?session ?tools ctx =
+let runner_config ?session ?tools ?kind ctx =
   let recent =
     Option.map
       (fun (ref : Message.model_ref) ->
@@ -2908,7 +2908,7 @@ let runner_config ?session ?tools ctx =
                Sqlite_store.instruction_values_save
                  (Store_wiring.db wired) session.id values)
        | _ -> None)
-    ~config_entries:ctx.config_entries ()
+    ?request_kind:kind ~config_entries:ctx.config_entries ()
 
 let agent_info ctx agent_id =
   match Agent.resolve ctx.agents (Some agent_id) with
@@ -6147,7 +6147,7 @@ let maybe_generate_title ctx ~session ~model =
                           | Turn.Text_delta { text = delta; _ } ->
                               Buffer.add_string text delta
                           | _ -> ())
-                        (runner_config ctx) request
+                        (runner_config ~tools:[] ~kind:"title" ctx) request
                     with
                     | Ok _ ->
                         Buffer.contents text
@@ -6575,7 +6575,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
             | Turn.Text_delta { text = delta; _ } ->
                 Buffer.add_string text delta
             | _ -> ())
-          (runner_config ~session ~tools:[] ctx)
+          (runner_config ~session ~tools:[] ~kind:"generate" ctx)
           request
       with
       | Error error ->

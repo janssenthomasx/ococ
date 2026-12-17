@@ -81,6 +81,9 @@ type config = {
   configured_model : Model_ref.t option;
   recent_model : Model_ref.t option;
   tools : Provider_openai.tool list;
+  (* model-request.ts kind: primary/compaction carry an output
+     limit; title/generate keep the provider default (no max). *)
+  request_kind : string;
   timeouts : Provider_transport.timeouts option;
   curl_path : string;
   app_name : string;
@@ -1037,7 +1040,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
       })
     ?(catalog_mode = Codemode.plain_mode) ?(catalog_image = true)
     ?(catalog_video = true) ?catalog_artifact_description ?catalog_state ?on_catalog_state
-    ?catalog_state_on_change
+    ?catalog_state_on_change ?(request_kind = "primary")
     () =
   {
     catalog;
@@ -1092,6 +1095,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     catalog_state;
     on_catalog_state;
     catalog_state_on_change;
+    request_kind;
   }
 
 (* ---------- errors ---------- *)
@@ -3208,7 +3212,11 @@ let prepare_inner config (request : Session_runner.request) =
             settings overlay
         with
         | Some value when value > 0 -> Some value
-        | _ -> Some (output_limit resolved)
+        | _ ->
+            if config.request_kind = "title"
+               || config.request_kind = "generate"
+            then None
+            else Some (output_limit resolved)
       in
       let temperature =
         if resolved.model.capabilities.temperature = Some false then None
@@ -3617,13 +3625,18 @@ let prepare config request =
     Error
       (make_provider_error ~type_:"provider.invalid-request" ~message ())
 
-let stream ?on_event ?(include_raw = false) config request =
+let stream ?on_event ?(include_raw = false) ?prepared config request =
   (* runner/{llm,step}.ts recoverMedia: a MediaLimit /
      PayloadTooLarge failure before any output records the learned
      cap and retries with trimmed media, at most
      MAX_MEDIA_RECOVERIES times. *)
   let rec attempt recoveries =
-    match prepare config request with
+    match
+      match (prepared, recoveries) with
+      | Some prepared, r when r = Media_limit_wire.max_media_recoveries ->
+          Ok prepared
+      | _ -> prepare config request
+    with
     | Error _ as error -> error
     | Ok (resolved, transport_request) ->
         let events = ref [] in

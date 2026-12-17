@@ -1148,6 +1148,7 @@ type parser = {
   include_raw : bool;
   mutable text_open : bool;
   mutable reasoning_open : bool;
+  mutable reasoning_text_observed : bool;
   mutable refused : bool;
   tools : (int, tool_state) Hashtbl.t;
   mutable latest_tool_index : int option;
@@ -1166,6 +1167,7 @@ let create_parser ?(metadata_key = "openai") ?(require_finish_reason = true)
     include_raw;
     text_open = false;
     reasoning_open = false;
+    reasoning_text_observed = false;
     refused = false;
     tools = Hashtbl.create 4;
     latest_tool_index = None;
@@ -1289,6 +1291,27 @@ let reasoning_delta delta =
       match pick "reasoning" with
       | Some _ as v -> v
       | None -> pick "reasoning_text")
+
+(* openai-chat.ts detailText: reasoning_details text/summary win
+   over the scalar field; Kimi bare summary is hidden when scalar
+   reasoning text was observed (it duplicates reasoning_content). *)
+let reasoning_detail_text delta ~hide_summary =
+  match field "reasoning_details" delta with
+  | Some (Message.Array items) ->
+      let texts =
+        List.filter_map
+          (fun item ->
+            match string_field "type" item with
+            | Some "reasoning.text" -> string_field "text" item
+            | Some "reasoning.summary" -> string_field "summary" item
+            | Some "summary" when not hide_summary ->
+                string_field "summary" item
+            | _ -> None)
+          items
+        |> List.filter (fun text -> text <> "")
+      in
+      if texts = [] then None else Some (String.concat "" texts)
+  | _ -> None
 
 let finish_tool_events parser tool =
   let id = Option.value tool.id ~default:"" in
@@ -1531,8 +1554,19 @@ let step_inner parser payload =
                   Option.bind choice (fun c -> field "delta" c)
                   |> Option.value ~default:(Message.Object [])
                 in
-                (match reasoning_delta delta with
-                 | Some (_field_name, text) ->
+                (match
+                   let scalar = reasoning_delta delta in
+                   let observed =
+                     parser.reasoning_text_observed || scalar <> None
+                   in
+                   parser.reasoning_text_observed <- observed;
+                   match
+                     reasoning_detail_text delta ~hide_summary:observed
+                   with
+                   | Some _ as detail -> detail
+                   | None -> Option.map snd scalar
+                 with
+                 | Some text ->
                      if not parser.reasoning_open then begin
                        push
                          (Turn.Reasoning_start
