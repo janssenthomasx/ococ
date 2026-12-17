@@ -353,8 +353,11 @@ let error_of_response ~url ~status ~headers body =
         | None -> None)
     | None -> None
   in
-  let classified = Provider_openai.classify ~message ~status ?code () in
   let retry_after = retry_after_ms headers in
+  let classified =
+    Provider_openai.classify ~message ~status ?code ~raw_body:body ~url
+      ~headers ?retry_after_ms:retry_after ()
+  in
   make_error ~message ~problem:classified.problem ~status ?code
     ?retry_after_ms:retry_after
     ~retryable:

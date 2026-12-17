@@ -543,7 +543,8 @@ let error_of_event json =
         | _ -> "Gemini provider error")
   in
   classify ~message ?status:(int_field "code" error_json)
-    ?code:(string_field "status" error_json) ()
+    ?code:(string_field "status" error_json)
+    ~raw_body:(Provider_openai.json_to_string json) ()
 
 (* --- finish / usage mapping --- *)
 

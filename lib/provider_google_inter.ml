@@ -83,7 +83,7 @@ let contains_ci = Provider_openai.contains_ci
 (* classifyProviderFailure core cases, reusing Provider_openai.classify
    and mapping its problem onto the AIError reason tag. *)
 let classify_failure ~message ?status ?code ?body () =
-  let base = Provider_openai.classify ~message ?status ?code () in
+  let base = Provider_openai.classify ~message ?status ?code ?raw_body:body () in
   let tag =
     match base.problem with
     | "rate-limit" -> "RateLimit"

@@ -1419,25 +1419,49 @@ let is_opencode_host base_url =
     in
     host = "opencode.ai" || ends_with ".opencode.ai" host
 
+(* ChatGPT sign-in (openai.ts / chatgpt.ts provider plugins): the
+   ChatGPT backend rejects uncompressed bodies over ~1 MiB and
+   decodes zstd, so an OAuth ChatGPT credential defaults encoding
+   to zstd unless config set a custom baseURL (which may not decode
+   it) or an explicit encoding. *)
+let chatgpt_credential config provider_id =
+  provider_id = "openai"
+  &&
+  match Credential.active_entry config.credentials "openai" with
+  | Some
+      {
+        Credential.value =
+          Credential.OAuth
+            { method_id = "chatgpt-browser" | "chatgpt-headless"; _ };
+        _;
+      } ->
+      true
+  | _ -> false
+
 let encoding_of config settings ~provider_id ~base_url =
   match
     Option.bind (json_string_field "encoding" settings)
       Ai_core.Request_encoding.of_string
   with
   | Some _ as explicit -> explicit
-  | None -> (
-      match config.getenv "OPENCODE_DISABLE_GZIP" with
-      | Some value
-        when List.mem
-               (String.lowercase_ascii value)
-               [ "1"; "true" ] ->
-          None
-      | _ ->
-          if
-            List.mem provider_id [ "opencode"; "opencode-go" ]
-            && is_opencode_host base_url
-          then Some Ai_core.Request_encoding.Gzip
-          else None)
+  | None ->
+      if
+        chatgpt_credential config provider_id
+        && json_string_field "baseURL" settings = None
+      then Some Ai_core.Request_encoding.Zstd
+      else (
+        match config.getenv "OPENCODE_DISABLE_GZIP" with
+        | Some value
+          when List.mem
+                 (String.lowercase_ascii value)
+                 [ "1"; "true" ] ->
+            None
+        | _ ->
+            if
+              List.mem provider_id [ "opencode"; "opencode-go" ]
+              && is_opencode_host base_url
+            then Some Ai_core.Request_encoding.Gzip
+            else None)
 
 let auth_for_secret route secret =
   match route with

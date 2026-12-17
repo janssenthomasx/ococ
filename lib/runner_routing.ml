@@ -30,6 +30,7 @@ type route =
   | Alibaba_responses
   | Vertex_gemini
   | Vertex_messages
+  | Vertex_mistral
   | Vertex_responses
 
 let route_to_string = function
@@ -42,6 +43,7 @@ let route_to_string = function
   | Alibaba_responses -> Provider_alibaba.responses_adapter
   | Vertex_gemini -> "google-vertex/gemini"
   | Vertex_messages -> "google-vertex/messages"
+  | Vertex_mistral -> "google-vertex/mistral"
   | Vertex_responses -> "google-vertex/responses"
 
 let route_of_package package =
@@ -92,6 +94,9 @@ let route_of_package package =
   let vertex_responses =
     [ "@opencode/ai/providers/google-vertex/responses" ]
   in
+  let vertex_mistral =
+    [ "@opencode/ai/providers/google-vertex/mistral" ]
+  in
   if package = "@opencode/ai/providers/alibaba/responses" then
     Some Alibaba_responses
   else if
@@ -107,6 +112,7 @@ let route_of_package package =
   else if List.mem package bedrock then Some Bedrock_converse
   else if List.mem package vertex_gemini then Some Vertex_gemini
   else if List.mem package vertex_messages then Some Vertex_messages
+  else if List.mem package vertex_mistral then Some Vertex_mistral
   else if List.mem package vertex_responses then Some Vertex_responses
   else None
 
@@ -699,7 +705,7 @@ let resolve config (request : Session_runner.request) =
                                  ~url:
                                    (join_path base_url
                                       Provider_responses.path)))
-                   | Vertex_gemini | Vertex_messages | Vertex_responses -> (
+                   | Vertex_gemini | Vertex_messages | Vertex_mistral | Vertex_responses -> (
                        let env =
                          env_assoc config
                            [
@@ -795,6 +801,22 @@ let resolve config (request : Session_runner.request) =
                                            ( base,
                                              join_path base
                                                (Vertex.messages_path
+                                                  model.model_id) )))
+                             | Vertex_mistral -> (
+                                 match oauth_only "Mistral" with
+                                 | Error _ as error -> error
+                                 | Ok () -> (
+                                     match
+                                       Vertex.mistral_base_url
+                                         ?base_url:configured_base ~project
+                                         ~location ()
+                                     with
+                                     | Error e -> Error (error_of_provider e)
+                                     | Ok base ->
+                                         Ok
+                                           ( base,
+                                             join_path base
+                                               (Vertex.mistral_path
                                                   model.model_id) )))
                              | Vertex_responses -> (
                                  match oauth_only "Responses" with
@@ -1307,6 +1329,35 @@ let body_of config (request : Session_runner.request) resolved =
          with
          | Ok body -> body
          | Error error -> failwith error.message)
+    | Vertex_mistral -> (
+        match
+          Vertex.mistral_body
+            {
+              (Provider_mistral.default_request
+                 ~provider:resolved.model.provider_id
+                 ~model:resolved.model.model_id
+                 (RP.mistral_messages ?paths request))
+              with
+              Provider_mistral.system =
+                List.filter (fun text -> text <> "") request.system;
+              tools;
+              max_tokens;
+              temperature;
+              top_p;
+              frequency_penalty =
+                RP.generation_float
+                  [ "frequencyPenalty"; "frequency_penalty" ]
+                  settings overlay;
+              presence_penalty =
+                RP.generation_float
+                  [ "presencePenalty"; "presence_penalty" ]
+                  settings overlay;
+              seed = RP.generation_int [ "seed" ] settings overlay;
+              stop = RP.generation_stop settings overlay;
+            }
+        with
+        | Ok body -> body
+        | Error error -> failwith error.message)
     | Vertex_messages ->
         Vertex.messages_body
           {
@@ -1334,6 +1385,7 @@ let body_of config (request : Session_runner.request) resolved =
   | Bedrock_converse ->
       body |> remove_fields [ "model"; "stream" ]
       |> set_field "modelId" (Message.String resolved.model.model_id)
+  | Vertex_mistral -> RP.force_stream_and_model body resolved.model.model_id
   | Vertex_messages ->
       body |> remove_fields [ "model" ]
       |> set_field "anthropic_version" (Message.String Vertex.anthropic_version)
@@ -1359,7 +1411,7 @@ let prepare_extended config (request : Session_runner.request) resolved =
             | Bedrock_mantle_responses | Alibaba_responses -> "responses"
             | Gemini | Vertex_gemini -> "generate-content"
             | Bedrock_converse -> "converse"
-            | Bedrock_mantle_chat -> "chat-completions"
+            | Bedrock_mantle_chat | Vertex_mistral -> "chat-completions"
             | Vertex_messages | Bedrock_mantle_messages -> "messages"))
       request.history
   in
@@ -1407,7 +1459,7 @@ let prepare_extended config (request : Session_runner.request) resolved =
         Some (Provider_bedrock.Default_chain _),
         _ ) ->
         (headers, Provider_transport.No_auth)
-    | (Vertex_gemini | Vertex_messages | Vertex_responses), _, Some plan ->
+    | (Vertex_gemini | Vertex_messages | Vertex_mistral | Vertex_responses), _, Some plan ->
         ( RP.merge_header_options
             [ Some headers; Some (Vertex.auth_headers plan) ],
           Provider_transport.No_auth )
@@ -1749,6 +1801,12 @@ let stream ?on_event ?(include_raw = false) config request =
             stream_bedrock ~include_raw transport_request ~on_event:emit
         | Vertex_messages ->
             stream_vertex_messages ~include_raw transport_request
+              ~on_event:emit
+        | Vertex_mistral ->
+            let parser = Provider_mistral.create_parser ~include_raw () in
+            stream_sse_parser transport_request
+              ~step:(Provider_mistral.step parser)
+              ~finish:(fun () -> Provider_mistral.finish_events parser)
               ~on_event:emit
         | Bedrock_mantle_responses ->
             stream_responses

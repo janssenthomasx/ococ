@@ -1139,7 +1139,7 @@ let step_inner parser payload =
               | Some (Message.Float code) -> Some (int_of_float code)
               | _ -> None
             in
-            Error (Provider_openai.classify ~message ?status ())
+            Error (Provider_openai.classify ~message ?status ~raw_body:payload ())
         | None ->
             let usage =
               match map_usage (field "usage" json) with

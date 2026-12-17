@@ -745,51 +745,270 @@ let answer_json = function
         | Some message -> [ ("message", Json.String message) ]
         | None -> [])
 
+(* Decision routing (providers/{typesafe-ai,baseten,openrouter,
+   vercel-ai-gateway,google,openai,cloudflare-workers-ai}.ts): the
+   route picks the protocol; Decision.generate shapes the body and
+   maps answers, transport goes through [post] for auth/baseURL. *)
+let decision_api_of_route route =
+  match route.PM.id with
+  | "system-one" | "baseten-system-one" | "openrouter-system-one" ->
+      Some "system-one"
+  | "google-decisions" -> Some "google-decisions"
+  | "openai-decisions" | "vercel-decisions" -> Some "openai-decisions"
+  | "cloudflare-run-decisions" -> Some "cloudflare-run-decisions"
+  | _ -> None
+
+let decision_model_parts payload : Decision.part list =
+  match Json.find "input" payload with
+  | Some (Json.Array items) ->
+      List.map
+        (fun item ->
+          match string_field item "type" with
+          | Some "text" ->
+              Decision.Text
+                (Option.value (string_field item "text") ~default:"")
+          | Some ("file" | "image" | "audio" | "video") as kind ->
+              let mime =
+                Option.value (string_field item "mime")
+                  ~default:"application/octet-stream"
+              in
+              Decision.Media_part
+                {
+                  media =
+                    {
+                      Decision.kind =
+                        (match kind with
+                         | Some "file" -> "file"
+                         | Some k -> k
+                         | None -> "file");
+                      media_type = mime;
+                      base64 = string_field item "data";
+                      url = string_field item "url";
+                      ref_provider = None;
+                      ref_id = None;
+                    };
+                  filename = string_field item "filename";
+                }
+          | _ -> Decision.Json_part item)
+        items
+  | _ -> []
+
 let generate_decisions env payload =
   let ref = Option.get (SM.model_ref payload) in
   let* resolved = resolve env ref "decision" in
   let* secret = require_secret resolved in
   match route_for resolved PM.Decision with
   | None -> Error (unsupported_route resolved PM.Decision)
-  | Some route ->
-      let questions = questions_of payload in
-      let body =
-        match route.PM.id with
-        | "cloudflare-run-decisions" ->
-            PM.cloudflare_decisions_body ~model:resolved.model.model_id
-              ~input_json:payload
-        | _ ->
-            PM.openai_decisions_body ~model:resolved.model.model_id
-              ~input:(decision_parts payload) ~questions
-              ?native:(Json.find "native" payload) ()
-      in
-      let path =
-        if route.PM.path = "" then "/" ^ resolved.model.model_id
-        else
-          PM.path_of route ~model:resolved.model.model_id ~voice:""
-            ~edit:false
-      in
-      let* _info, text =
-        post env resolved route ~path ~body:(Json.to_string body) secret
-      in
-      let* json = parse_json_body ref.provider text in
-      let json =
-        if route.PM.id = "cloudflare-run-decisions" then
-          Option.value (PM.cloudflare_decisions_unwrap json) ~default:json
-        else json
-      in
-      (match PM.decode_decisions route ~questions json with
-       | Error error -> Error (media_error ref.provider error)
-       | Ok answers ->
-           Ok
-             (Json.Object
-                ([ ( "answers",
-                     Json.Array (List.map answer_json answers) ) ]
-                @ usage_fields json
-                @
-                match Json.find "native" json with
-                | Some native -> [ ("native", native) ]
-                | None -> [])))
+  | Some route -> (
+      match decision_api_of_route route with
+      | None -> Error (unsupported_route resolved PM.Decision)
+      | Some api ->
+          let base =
+            Option.value (base_url_of resolved route) ~default:""
+          in
+          let model : Decision.model =
+            {
+              provider = resolved.model.provider_id;
+              api;
+              model_id = resolved.model.model_id;
+              base_url = base;
+              metadata_key =
+                (if resolved.model.provider_id = "typesafe-ai" then "typesafe"
+                 else resolved.model.provider_id);
+              media_input = None;
+            }
+          in
+          let headers =
+            if resolved.model.provider_id = "typesafe-ai" then
+              [ ("TypeSafe-Danger-Zone-Images", "true") ]
+            else []
+          in
+          let send url body =
+            (* Decision.generate already joined base+path; post by
+               stripping the base back off. *)
+            let path =
+              let base = trim_slashes base in
+              if
+                String.length url >= String.length base
+                && String.sub url 0 (String.length base) = base
+              then
+                String.sub url (String.length base)
+                  (String.length url - String.length base)
+              else url
+            in
+            let path =
+              if path = "" then "/" ^ resolved.model.model_id else path
+            in
+            match
+              post env resolved route ~path ~headers
+                ~body:(Json.to_string body) secret
+            with
+            | Error e -> Error { Decision.tag = "Provider"; message = (match e with SM.Provider_request r -> r.message | SM.Invalid_request r -> r.message | SM.Unavailable r -> r.message | SM.Model_not_found r -> r.message | SM.Unsupported_model r -> r.message | SM.Video_not_found r -> r.message) }
+            | Ok (_info, text) -> (
+                match Json.parse text with
+                | Ok json -> Ok json
+                | Error _ ->
+                    Error
+                      (Decision.invalid_output
+                         "Provider returned an invalid response"))
+          in
+          let questions =
+            match Json.find "questions" payload with
+            | Some (Json.Array items) -> items
+            | _ -> []
+          in
+          match
+            Decision.generate ~send model
+              ~native:(Json.find "native" payload)
+              ~http_body:(Json.find "httpBody" payload) ~query:[]
+              (decision_model_parts payload) questions
+          with
+          | Error e ->
+              Error
+                (SM.Invalid_request { message = e.message; field = None })
+          | Ok response ->
+              Ok
+                (Json.Object
+                   ([ ("answers", Json.Array response.answers) ]
+                   @ (match response.usage with
+                      | Some usage -> [ ("usage", usage) ]
+                      | None -> [])
+                   @
+                   match response.native with
+                   | Some native -> [ ("native", native) ]
+                   | None -> [])))
+
+(* ---------- embedding routing ---------- *)
+
+(* ai.embed route selection (providers/{openai,google,google-vertex,
+   cohere,openrouter,vercel-ai-gateway}.ts): provider picks the
+   protocol; Embedding.generate splits/joins per maxValues. No
+   server endpoint exposes embedding in the original; this is the
+   ai-layer entry the catalog model resolves through. *)
+let embedding_model_of resolved secret =
+  let provider = resolved.model.provider_id in
+  let model_id = resolved.model.model_id in
+  let base = setting_string resolved.model.settings "baseURL" in
+  let base =
+    match base with
+    | Some _ -> base
+    | None -> setting_string resolved.snapshot.provider.settings "baseURL"
+  in
+  match provider with
+  | "google" ->
+      let model = Embedding.google_model ~api_key:secret model_id in
+      Ok
+        (match base with
+         | Some base -> { model with Embedding.base_url = base }
+         | None -> model)
+  | "google-vertex" ->
+      Embedding.vertex_model ~api_key:secret ?base_url:base
+        ?project:(setting_string resolved.model.settings "project")
+        ?location:(setting_string resolved.model.settings "location")
+        model_id
+      |> Result.map_error (fun (e : Embedding.error) ->
+             SM.Invalid_request { message = e.message; field = None })
+  | "cohere" ->
+      Ok
+        (Embedding.openai_model ~provider:"cohere"
+           ~base_url:
+             (Option.value base
+                ~default:"https://api.cohere.com/compatibility/v1")
+           ~api_key:secret model_id)
+  | "openrouter" ->
+      Ok
+        (Embedding.openai_model ~provider:"openrouter"
+           ~base_url:
+             (Option.value base ~default:"https://openrouter.ai/api/v1")
+           ~api_key:secret model_id)
+  | "vercel-ai-gateway" ->
+      Ok
+        (Embedding.openai_model ~provider:"vercel-ai-gateway"
+           ~base_url:
+             (Option.value base ~default:"https://ai-gateway.vercel.sh/v1")
+           ~api_key:secret model_id)
+  | "openai" ->
+      Ok
+        (Embedding.openai_model ?base_url:base ~api_key:secret model_id)
+  | _ -> Error (unsupported_route resolved PM.Embedding)
+
+let generate_embedding env payload =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "embedding" in
+  let* secret = require_secret resolved in
+  let* model = embedding_model_of resolved secret in
+  let values =
+    match Json.find "values" payload with
+    | Some (Json.Array items) ->
+        List.filter_map
+          (function Json.String text -> Some (Embedding.text text) | _ -> None)
+          items
+    | _ -> (
+        match string_field payload "input" with
+        | Some text -> [ Embedding.text text ]
+        | None -> [])
+  in
+  let request =
+    Embedding.request ~model ~values
+      ?dimensions:(int_field payload "dimensions")
+      ?input_type:(string_field payload "inputType")
+      ?native:(Json.find "native" payload)
+      ?http_body:(Json.find "httpBody" payload) ()
+  in
+  let send url headers body =
+    let request =
+      Provider_transport.make_request ~url
+        ~body:(Json.to_string body)
+        ~headers:(("User-Agent", env.user_agent) :: headers)
+        ~auth:Provider_transport.No_auth ()
+    in
+    match env.http request with
+    | Error error ->
+        Error
+          (Embedding.make_error ~tag:"Provider" error.message)
+    | Ok (_info, text) -> (
+        match Json.parse text with
+        | Ok json -> Ok json
+        | Error _ ->
+            Error
+              (Embedding.make_error ~tag:"InvalidOutput"
+                 "Provider returned an invalid response"))
+  in
+  match Embedding.generate ~send request with
+  | Error e -> Error (SM.Invalid_request { message = e.message; field = None })
+  | Ok response ->
+      Ok
+        (Json.Object
+           ([ ( "embeddings",
+                Json.Array
+                  (List.map
+                     (fun vector ->
+                       Json.Array
+                         (List.map
+                            (fun v ->
+                              Json.Number (Printf.sprintf "%g" v))
+                            vector))
+                     response.embeddings) ) ]
+           @ (match response.usage with
+              | Some usage ->
+                  [
+                    ( "usage",
+                      Json.Object
+                        ((match usage.input_tokens with
+                          | Some n ->
+                              [ ("inputTokens", Json.Number (Printf.sprintf "%g" n)) ]
+                          | None -> [])
+                        @
+                        match usage.total_tokens with
+                        | Some n ->
+                            [ ("totalTokens", Json.Number (Printf.sprintf "%g" n)) ]
+                        | None -> []) );
+                  ]
+              | None -> [])
+           @
+           match response.native with
+           | Some native -> [ ("native", native) ]
+           | None -> []))
 
 (* ---------- generate.transcription ---------- *)
 

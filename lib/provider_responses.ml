@@ -1440,7 +1440,7 @@ let provider_failure json fallback =
     | Some _ as status -> status
     | None -> int_field "status_code" json
   in
-  Error (classify ~message ?status ?code ())
+  Error (classify ~message ?status ?code ~raw_body:body ())
 
 let missing_item_id event_type =
   Error (event_error (event_type ^ " is missing item_id"))

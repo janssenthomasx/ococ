@@ -93,12 +93,26 @@ let routes =
       "openai" Embedding "/embeddings";
     route ~base_url:"https://api.cohere.com/v2" "cohere-embed"
       "Cohere Embed" "cohere" Embedding "/embed";
+    route ~base_url:"https://openrouter.ai/api/v1" "openrouter-embeddings"
+      "OpenRouter Embeddings" "openrouter" Embedding "/embeddings";
+    route ~base_url:"https://ai-gateway.vercel.sh/v1" "vercel-embeddings"
+      "Vercel AI Gateway Embeddings" "vercel-ai-gateway" Embedding
+      "/embeddings";
     route "cloudflare-run-decisions" "Cloudflare Run" "cloudflare-workers-ai"
       Decision "";
     route ~base_url:google_base "google-decisions" "Google Decisions"
       "google" Decision "/decisions";
     route ~base_url:openai_base "openai-decisions" "OpenAI Decisions"
       "openai" Decision "/decisions";
+    route ~base_url:"https://api.typesafe.ai/v1" "system-one" "System One"
+      "typesafe-ai" Decision "/systemone";
+    route ~base_url:"https://inference.baseten.co/v1" "baseten-system-one"
+      "Baseten System One" "baseten" Decision "/systemone";
+    route ~base_url:"https://openrouter.ai/api/v1" "openrouter-system-one"
+      "OpenRouter System One" "openrouter" Decision "/systemone";
+    route ~base_url:"https://ai-gateway.vercel.sh/v1" "vercel-decisions"
+      "Vercel AI Gateway Decisions" "vercel-ai-gateway" Decision
+      "/decisions";
   ]
 
 let find_route id = List.find_opt (fun r -> r.id = id) routes

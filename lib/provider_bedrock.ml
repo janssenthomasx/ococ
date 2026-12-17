@@ -2414,6 +2414,38 @@ module Vertex = struct
   let messages_path model_id =
     Printf.sprintf "/%s:streamRawPredict" model_id
 
+  (* Mistral on Vertex (google-vertex.ts): Mistral chat body, model
+     included, through publishers/mistralai streamRawPredict;
+     Vertex rejects prompt_cache_key, so it is omitted. *)
+  let mistral_base_url ?base_url ~project ~location () =
+    match base_url with
+    | Some url -> Ok url
+    | None -> (
+        match project with
+        | None ->
+            Error
+              (Provider_openai.classify
+                 ~message:
+                   "Google Vertex requires a project when baseURL is not \
+                    configured"
+                 ())
+        | Some project ->
+            Ok
+              (Printf.sprintf
+                 "https://%s/v1/projects/%s/locations/%s/publishers/mistralai/models"
+                 (host location) project location))
+
+  let mistral_path model_id =
+    Printf.sprintf "/%s:streamRawPredict" model_id
+
+  let mistral_body (request : Provider_mistral.request) =
+    match Provider_mistral.body request with
+    | Ok (Message.Object fields) ->
+        Ok
+          (obj
+             (List.filter (fun (k, _) -> k <> "prompt_cache_key") fields))
+    | other -> other
+
   let openapi_base_url ~project ~location =
     Printf.sprintf
       "https://aiplatform.googleapis.com/v1/projects/%s/locations/%s/endpoints/openapi"

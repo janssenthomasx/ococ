@@ -860,12 +860,32 @@ let contains_ci haystack needle =
   in
   ln = 0 || go 0
 
-let classify ~message ?status ?code () =
+(* classifyProviderFailure with the full executor context: the raw
+   response body, http status/headers (x-amzn-errortype,
+   x-should-retry) and the parsed retry-after all feed the
+   decision, as in executor.ts. Callers that only have a streamed
+   error frame pass it as [raw_body]. *)
+let classify ~message ?status ?code ?raw_body ?url ?headers ?retry_after_ms () =
   let data =
     Option.map (fun c -> Json.Object [ ("code", Json.String c) ]) code
   in
+  let http =
+    match (status, headers) with
+    | Some status, Some headers ->
+        Some
+          {
+            Provider_error.url = Option.value url ~default:"";
+            status;
+            headers =
+              List.map
+                (fun (k, v) -> (String.lowercase_ascii k, v))
+                headers;
+          }
+    | _ -> None
+  in
   let reason =
-    Provider_error.classify_provider_failure ~message ?status ?data ()
+    Provider_error.classify_provider_failure ~message ?status ?raw_body ?data
+      ?http ?retry_after_ms ()
   in
   {
     message;
@@ -1138,7 +1158,7 @@ let step_inner parser payload =
               | Some (Message.Int i) -> (None, Some i)
               | _ -> (None, None)
             in
-            Error (classify ~message ?status ?code ())
+            Error (classify ~message ?status ?code ~raw_body:payload ())
         | None -> (
             let choice =
               match field "choices" json with

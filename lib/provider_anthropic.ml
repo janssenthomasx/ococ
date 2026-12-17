@@ -813,7 +813,7 @@ let error_of_event json =
     | Some t, None -> t
     | None, None -> "Anthropic Messages stream error"
   in
-  Provider_openai.classify ~message:text ?code:type_ ()
+  Provider_openai.classify ~message:text ?code:type_ ~raw_body:(Provider_openai.json_to_string json) ()
 
 let finish_tool_events tool =
   let raw = Buffer.contents tool.input in
