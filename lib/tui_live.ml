@@ -1378,9 +1378,12 @@ let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled
     let term = Tui_notty.create_term () in
     let width, height = Notty_unix.Term.size term in
     let state = ref (create ~width ~height tui) in
+    let frame_diff = Tui_notty.create_frame_diff () in
     let draw () =
-      Notty_unix.Term.image term (image_of_state !state);
-      Notty_unix.Term.cursor term (cursor_of_state !state)
+      let width, height = Notty_unix.Term.size term in
+      Tui_notty.write_frame
+        (Tui_notty.diff_frame_output frame_diff ~width ~height
+           (image_of_state !state) ~cursor:(cursor_of_state !state))
     in
     let cleanup () = Tui_notty.release_term term in
     (try

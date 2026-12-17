@@ -6197,6 +6197,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
               Activate_session source )
         | `Release when plain_click && y = 0 -> (
             match hit with
+            | None
+              when Tui_sidebar.add_at_horizontal ~width:w state.tabs x ->
+                dispatch_command state "session.new"
             | None -> (state, Continue)
             | Some (_, tab, close_x) ->
                 if x = close_x then

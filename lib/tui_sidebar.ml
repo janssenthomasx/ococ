@@ -1284,6 +1284,21 @@ let tab_at_horizontal ~width state x =
           in
           Some (index, tab, close_x)
 
+(* The " + " add button after the last visible cell (and after
+   the right overflow marker): session-tabs.tsx showPlus renders
+   it only when no promoted new-session (draft) tab is present,
+   onMouseUp calls tabs.add (navigate home / new session). The
+   hit test used to return None there, so the + did nothing. *)
+let add_at_horizontal ~width state x =
+  let layout = horizontal_layout ~width state in
+  let has_draft = List.exists (fun tab -> tab.draft) state.tabs in
+  if has_draft then false
+  else
+    let start =
+      layout.hl_markers + (layout.hl_cell_width * layout.hl_count)
+    in
+    x >= start && x < start + 3
+
 let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
   let width = max 1 width in
   let theme = state.theme in

@@ -1380,6 +1380,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        placeholder text on terminals that mishandle its sequences. *)
     let prev_input_empty = ref true in
     let prev_size = ref (width, height) in
+    let frame_diff = Tui_notty.create_frame_diff () in
     let graphics_shown = ref false in
     (* Spinner animation runs on a 40ms ticker: the knight-rider
        blocks (ui/spinner.ts interval 40) advance every tick,
@@ -1408,7 +1409,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       let interval = now -. !last_draw_at in
       last_draw_at := now;
       let t0 = Unix.gettimeofday () in
-      Notty_unix.Term.image !term (Tui_app.image_of_state !state);
+      (* Row-diff frame in one synchronized write; Term.image is a
+         whole-screen repaint whose per-row erase-to-EOL shows as
+         ghost bands on VTE (native Ubuntu) and drags fps down at
+         wide sizes, while Windows Terminal/WSL hides it. *)
+      let size = (Tui_app.width !state, Tui_app.height !state) in
+      let empty = !state.Tui_app.input.Tui_input.text = "" in
+      if empty <> !prev_input_empty || size <> !prev_size then
+        Tui_notty.invalidate_frame frame_diff;
+      prev_input_empty := empty;
+      prev_size := size;
+      Tui_notty.write_frame
+        (Tui_notty.diff_frame_output frame_diff ~width:(fst size)
+           ~height:(snd size) (Tui_app.image_of_state !state)
+           ~cursor:(Tui_app.cursor_of_state !state));
       (* Kitty/Sixel image preview rides over the cell frame; the
          Kitty image is deleted when the preview closes. *)
       (match Tui_app.graphics_overlay !state with
@@ -1423,18 +1437,6 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             flush stdout;
             graphics_shown := false
           end);
-      let empty = !state.Tui_app.input.Tui_input.text = "" in
-      (* resize: notty diffing leaves ghost cells where the old
-         frame painted outside the new layout (dialog over the
-         prompt, footer remnants), so repaint the whole screen
-         on the first frame at a new size, as the original
-         renderer does on resize *)
-      let size = (Tui_app.width !state, Tui_app.height !state) in
-      if empty <> !prev_input_empty || size <> !prev_size then
-        Notty_unix.Term.refresh !term;
-      prev_input_empty := empty;
-      prev_size := size;
-      Notty_unix.Term.cursor !term (Tui_app.cursor_of_state !state);
       let frame_ms = (Unix.gettimeofday () -. t0) *. 1000. in
       if frame_ms > 20. then timing_log "draw" t0;
       (* FPS overlay measures frame cadence while frames are
@@ -1818,6 +1820,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       term := Tui_notty.create_term ();
       reader := Tui_notty.create_input_reader !term;
       prev_input_empty := not (!state.Tui_app.input.Tui_input.text = "");
+      Tui_notty.invalidate_frame frame_diff;
       last_draw_at := 0.
     in
     let next_event () =

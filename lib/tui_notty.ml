@@ -492,6 +492,132 @@ let render_to_string ?(cap = Notty.Cap.dumb) ~width ~height image =
   Notty.Render.to_buffer buf cap (0, 0) (width, height) image;
   Buffer.contents buf
 
+(* --- frame diff renderer ---
+
+   Notty_unix.Term.image is a whole-screen repaint on every draw:
+   Render.to_buffer emits every row, and each row begins with
+   SGR-reset + erase-to-EOL, so the terminal first clears the row
+   to its own default background and only then paints the cells.
+   On a fast GPU terminal (Windows Terminal under WSL, ~59fps
+   measured) that is invisible; on GNOME Terminal/VTE under native
+   Ubuntu the intermediate cleared bands show as dark ghost lines
+   jumping around the logo/prompt, and processing ~20KB of
+   truecolor repaint per frame at 220x60 drags the loop to a few
+   fps. The original renderer (OpenTUI) diffs cells and wraps the
+   frame in DEC synchronized output (mode 2026) where supported.
+
+   Mirror that here at row granularity: render each row to its
+   ANSI string, emit only changed rows (cursor-addressed, no
+   erase-to-EOL anywhere), in one write wrapped in synchronized
+   output. Mode 2026 is ignored by terminals without support
+   (VTE included), so it is safe to send on any ANSI terminal;
+   the row diff is what fixes VTE. An unchanged frame emits
+   nothing at all. *)
+let synchronized_output () =
+  match Sys.getenv_opt "TERM" with
+  | None | Some ("" | "dumb" | "linux") -> false
+  | Some _ -> true
+
+type frame_diff = {
+  mutable prev_rows : string array;
+  mutable prev_size : int * int;
+  mutable prev_cursor : (int * int) option;
+  mutable force_full : bool;
+}
+
+let create_frame_diff () =
+  {
+    prev_rows = [||];
+    prev_size = (0, 0);
+    prev_cursor = None;
+    force_full = true;
+  }
+
+let invalidate_frame diff = diff.force_full <- true
+
+(* Render.line puts erase (SGR reset + ESC[K) before the final
+   text run of every row; that clear-to-default-bg is the ghost
+   band. The row paints the full frame width, so the erase is
+   never needed. *)
+let strip_erase row =
+  let len = String.length row in
+  let buf = Buffer.create len in
+  let rec go i =
+    if i < len then
+      if
+        i + 2 < len
+        && row.[i] = '\027' && row.[i + 1] = '[' && row.[i + 2] = 'K'
+      then go (i + 3)
+      else begin
+        Buffer.add_char buf row.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents buf
+
+let frame_rows ~width ~height image =
+  let buf = Buffer.create (width * 4) in
+  Array.init height (fun y ->
+      Buffer.clear buf;
+      Notty.Render.to_buffer buf Notty.Cap.ansi (0, y) (width, 1) image;
+      strip_erase (Buffer.contents buf))
+
+let diff_frame_output diff ~width ~height image ~cursor =
+  let rows = frame_rows ~width ~height image in
+  let full =
+    diff.force_full || diff.prev_size <> (width, height)
+    || Array.length diff.prev_rows <> height
+  in
+  let changed =
+    let acc = ref [] in
+    for y = height - 1 downto 0 do
+      if full || diff.prev_rows.(y) <> rows.(y) then acc := y :: !acc
+    done;
+    !acc
+  in
+  if changed = [] && cursor = diff.prev_cursor && not full then ""
+  else begin
+    let buf = Buffer.create 4096 in
+    let sync = synchronized_output () in
+    if sync then Buffer.add_string buf "\027[?2026h";
+    Buffer.add_string buf "\027[?25l";
+    List.iter
+      (fun y ->
+        Buffer.add_string buf (Printf.sprintf "\027[%d;1H" (y + 1));
+        Buffer.add_string buf rows.(y))
+      changed;
+    (match cursor with
+    | Some (x, y) ->
+        Buffer.add_string buf
+          (Printf.sprintf "\027[%d;%dH\027[?25h" (y + 1) (x + 1))
+    | None -> Buffer.add_string buf "\027[?25l");
+    if sync then Buffer.add_string buf "\027[?2026l";
+    diff.prev_rows <- rows;
+    diff.prev_size <- (width, height);
+    diff.prev_cursor <- cursor;
+    diff.force_full <- false;
+    Buffer.contents buf
+  end
+
+(* One frame, one write loop: a partial Unix.write of a large
+   frame truncates it mid-row and leaves the rest as ghost
+   residue until the next repaint. *)
+let write_frame text =
+  if text <> "" then
+    try
+      let bytes = Bytes.of_string text in
+      let rec go offset =
+        if offset < Bytes.length bytes then
+          let written =
+            Unix.write Unix.stdout bytes offset
+              (Bytes.length bytes - offset)
+          in
+          if written > 0 then go (offset + written)
+      in
+      go 0
+    with Unix.Unix_error _ -> ()
+
 (* --- notty events -> Tui / Tui_dialog keys --- *)
 
 let has_mod mods m = List.mem m mods
