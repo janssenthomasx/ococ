@@ -216,6 +216,12 @@ type state = {
   mutable closed : bool;
   mutable server_app_secret : string;
   mutable client_app_secret : string;
+  (* CCS + client Finished flight, held until the first
+     application write so it coalesces with it in one write,
+     like BoringSSL/Bun (measured 2026-12-17: Bun sends the
+     ClientHello alone, then CCS+Finished+request together;
+     sqrequest previously sent CCS right after ClientHello). *)
+  mutable pending_flight : string;
 }
 
 let hash_len cipher = if cipher = 0x1302 then 48 else 32
@@ -246,16 +252,18 @@ let read_exact_fd st n =
   go 0;
   Bytes.to_string b
 
-let send_record st typ payload =
-  let header =
-    String.make 1 (Char.chr typ) ^ u16 0x0303
-    ^ u16 (String.length payload)
-  in
-  write_raw st (header ^ payload)
+let record_bytes ?(version = 0x0303) typ payload =
+  String.make 1 (Char.chr typ) ^ u16 version
+  ^ u16 (String.length payload) ^ payload
 
-let send_ccs st = send_record st 20 "\x01"
+(* ClientHello record carries legacy version 0x0301 in
+   BoringSSL/Bun; everything after is 0x0303. *)
+let send_client_hello st ch =
+  write_raw st (record_bytes ~version:0x0301 22 ch)
 
-let encrypt_record st typ plaintext =
+let ccs_record = record_bytes 20 "\x01"
+
+let encrypted_record st typ plaintext =
   match st.send_aead with
   | None -> fail "sqrequest: encrypt before keys"
   | Some a ->
@@ -271,7 +279,10 @@ let encrypt_record st typ plaintext =
           Bear_tls_server.aes_gcm_encrypt ~key:a.key ~nonce ~aad:header
             inner
       in
-      write_raw st (header ^ ct ^ tag)
+      header ^ ct ^ tag
+
+let encrypt_record st typ plaintext =
+  write_raw st (encrypted_record st typ plaintext)
 
 let decrypt_record st header payload =
   match st.recv_aead with
@@ -525,6 +536,7 @@ let connect ~host ~port =
         closed = false;
         server_app_secret = "";
         client_app_secret = "";
+        pending_flight = "";
       }
     in
     let transcript = ref [] in
@@ -533,8 +545,7 @@ let connect ~host ~port =
     let shares = [ make_mlkem_share (); make_x25519_share () ] in
     let ch = build_client_hello ~host ~shares in
     add_transcript ch;
-    send_record st 22 ch;
-    send_ccs st;
+    send_client_hello st ch;
     (* ServerHello, with one HelloRetryRequest round if demanded. *)
     let rec read_server_hello shares =
       let typ, payload = read_record st in
@@ -564,8 +575,7 @@ let connect ~host ~port =
                   build_client_hello ~host ~shares:[ share ]
                 in
                 add_transcript ch2;
-                send_record st 22 ch2;
-                send_ccs st;
+                send_client_hello st ch2;
                 read_server_hello [ share ]
               end
               else (sh, msg, shares))
@@ -715,14 +725,17 @@ let connect ~host ~port =
     in
     st.server_app_secret <- app_keys.server_app_secret;
     st.client_app_secret <- app_keys.client_app_secret;
-    (* Client flight: [empty Certificate], Finished — still under
-       handshake keys. *)
+    (* Client flight: CCS, [empty Certificate], Finished — still
+       under handshake keys. Held in pending_flight and coalesced
+       with the first application write (Bun/BoringSSL shape). *)
+    let flight = Buffer.create 128 in
+    Buffer.add_string flight ccs_record;
     if !cert_requested then begin
       let cert_msg =
         Bear_tls_server.build_client_certificate
           ~context:!cert_context []
       in
-      encrypt_record st 22 cert_msg;
+      Buffer.add_string flight (encrypted_record st 22 cert_msg);
       add_transcript cert_msg
     end;
     let client_finished =
@@ -731,7 +744,8 @@ let connect ~host ~port =
            ~traffic_secret:hs_keys.client_hs_secret
            ~transcript_hash:(transcript_hash st.cipher !transcript))
     in
-    encrypt_record st 22 client_finished;
+    Buffer.add_string flight (encrypted_record st 22 client_finished);
+    st.pending_flight <- Buffer.contents flight;
     (* Switch to application keys. *)
     st.send_aead <-
       Some
@@ -765,7 +779,15 @@ let connect ~host ~port =
       in
       (next, { key; iv; seq = 0L })
     in
+    let flush_flight () =
+      if st.pending_flight <> "" then begin
+        let flight = st.pending_flight in
+        st.pending_flight <- "";
+        write_raw st flight
+      end
+    in
     let rec read_app buf off len =
+      if st.pending_flight <> "" then flush_flight ();
       if st.recv_plain <> "" then begin
         let n = min len (String.length st.recv_plain) in
         Bytes.blit_string st.recv_plain 0 buf off n;
@@ -826,19 +848,32 @@ let connect ~host ~port =
         read = read_app;
         write_all =
           (fun s ->
+             (* One write for the whole flight: pending CCS+Finished
+                plus every application record, like BoringSSL's
+                buffered BIO (record fragmentation at 16384 is
+                unchanged; only TCP write coalescing matches). *)
+             let buf = Buffer.create (String.length s + 1024) in
+             if st.pending_flight <> "" then begin
+               Buffer.add_string buf st.pending_flight;
+               st.pending_flight <- ""
+             end;
              let rec go off =
                if off < String.length s then begin
                  let n = min 16384 (String.length s - off) in
-                 encrypt_record st 23 (String.sub s off n);
+                 Buffer.add_string buf
+                   (encrypted_record st 23 (String.sub s off n));
                  go (off + n)
                end
              in
-             go 0);
+             go 0;
+             if Buffer.length buf > 0 then
+               write_raw st (Buffer.contents buf));
         close =
           (fun () ->
              if not st.closed then begin
                st.closed <- true;
-               (try encrypt_record st 21 "\x01\x00" with _ -> ());
+               (* Bun/BoringSSL fetch closes with a plain FIN, no
+                  close_notify record (measured). Match it. *)
                try Unix.close fd with _ -> ()
              end);
       }

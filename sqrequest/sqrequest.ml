@@ -382,45 +382,122 @@ let connect url =
     Ok (connect_plain ~host:url.host ~port:url.port)
   else Error ("sqrequest: unsupported scheme " ^ url.scheme)
 
-(* Bun fetch header shape (docs/OCAML-FETCH.md): caller headers in
-   order, then Connection, User-Agent, Accept, Host,
-   Accept-Encoding, Content-Length. Caller-supplied copies of the
-   synthesized headers are dropped so they cannot duplicate. *)
+(* Bun fetch header shape, measured against Bun 1.4.4 with a
+   recording server (2026-12-17, docs/SQDEBUG.md). Caller headers
+   are NOT sent in caller order: Bun canonicalizes known header
+   names to the casing below, merges case-insensitive duplicates
+   with ", ", and sorts by the emitted name byte-wise (so
+   Title-Case known headers precede lowercase custom ones).
+   set-cookie is emitted after the sorted block. Synthesized
+   headers follow in Connection/User-Agent/Accept/Host/
+   Accept-Encoding/Content-Length order, each only when the
+   caller did not supply it — in particular a caller User-Agent
+   (opencode/latest/2.5.1/opencode) is kept and Bun's own UA is
+   not sent. Content-Length always reflects the actual body. *)
+let bun_canonical_headers =
+  [ ("accept", "Accept"); ("accept-charset", "Accept-Charset");
+    ("accept-encoding", "Accept-Encoding");
+    ("accept-language", "Accept-Language");
+    ("accept-ranges", "Accept-Ranges");
+    ("access-control-allow-origin", "Access-Control-Allow-Origin");
+    ("access-control-request-headers",
+     "Access-Control-Request-Headers");
+    ("access-control-request-method",
+     "Access-Control-Request-Method");
+    ("age", "Age"); ("authorization", "Authorization");
+    ("cache-control", "Cache-Control");
+    ("connection", "Connection");
+    ("content-disposition", "Content-Disposition");
+    ("content-encoding", "Content-Encoding");
+    ("content-language", "Content-Language");
+    ("content-length", "Content-Length");
+    ("content-location", "Content-Location");
+    ("content-range", "Content-Range");
+    ("content-security-policy", "Content-Security-Policy");
+    ("content-type", "Content-Type"); ("cookie", "Cookie");
+    ("dnt", "DNT"); ("date", "Date"); ("etag", "ETag");
+    ("expect", "Expect"); ("expires", "Expires");
+    ("host", "Host"); ("if-match", "If-Match");
+    ("if-modified-since", "If-Modified-Since");
+    ("if-none-match", "If-None-Match"); ("if-range", "If-Range");
+    ("if-unmodified-since", "If-Unmodified-Since");
+    ("keep-alive", "Keep-Alive");
+    ("last-modified", "Last-Modified"); ("link", "Link");
+    ("location", "Location"); ("origin", "Origin");
+    ("pragma", "Pragma");
+    ("proxy-authorization", "Proxy-Authorization");
+    ("range", "Range"); ("referer", "Referer");
+    ("sec-fetch-dest", "Sec-Fetch-Dest");
+    ("sec-fetch-mode", "Sec-Fetch-Mode");
+    ("strict-transport-security", "Strict-Transport-Security");
+    ("te", "TE"); ("trailer", "Trailer");
+    ("upgrade", "Upgrade");
+    ("upgrade-insecure-requests", "Upgrade-Insecure-Requests");
+    ("user-agent", "User-Agent"); ("vary", "Vary");
+    ("via", "Via") ]
+
 let build_request ~meth ~url ~headers ~body =
-  let synthesized =
-    [ "connection"; "user-agent"; "accept"; "host"; "accept-encoding";
-      "content-length" ]
+  (* merge duplicates case-insensitively, first casing wins for
+     unknown names, canonical casing for known ones *)
+  let merged = ref [] in
+  List.iter
+    (fun (k, v) ->
+       let lower = String.lowercase_ascii k in
+       (* content-length is re-emitted from the actual body;
+          transfer-encoding is a forbidden header Bun drops *)
+       if lower <> "content-length" && lower <> "transfer-encoding"
+       then
+         match
+           List.find_opt (fun (l, _, _) -> l = lower) !merged
+         with
+         | Some _ ->
+             merged :=
+               List.map
+                 (fun (l, n, vs) ->
+                    if l = lower then (l, n, vs @ [ v ])
+                    else (l, n, vs))
+                 !merged
+         | None ->
+             let name =
+               match List.assoc_opt lower bun_canonical_headers with
+               | Some canonical -> canonical
+               | None -> k
+             in
+             merged := !merged @ [ (lower, name, [ v ]) ])
+    headers;
+  let has lower =
+    List.exists (fun (l, _, _) -> l = lower) !merged
   in
-  let headers =
-    List.filter
-      (fun (k, _) ->
-        not (List.mem (String.lowercase_ascii k) synthesized))
-      headers
+  let sorted, set_cookie =
+    List.partition (fun (l, _, _) -> l <> "set-cookie") !merged
+  in
+  let sorted =
+    List.sort
+      (fun (_, a, _) (_, b, _) -> String.compare a b)
+      sorted
   in
   let buf = Buffer.create (1024 + String.length body) in
   Buffer.add_string buf meth;
   Buffer.add_char buf ' ';
   Buffer.add_string buf url.path;
   Buffer.add_string buf " HTTP/1.1\r\n";
-  List.iter
-    (fun (k, v) ->
-      Buffer.add_string buf k;
-      Buffer.add_string buf ": ";
-      Buffer.add_string buf v;
-      Buffer.add_string buf "\r\n")
-    headers;
-  Buffer.add_string buf "Connection: keep-alive\r\n";
-  Buffer.add_string buf "User-Agent: Bun/1.4.4\r\n";
-  Buffer.add_string buf "Accept: */*\r\n";
-  Buffer.add_string buf "Host: ";
-  Buffer.add_string buf url.host_header;
-  Buffer.add_string buf "\r\n";
-  Buffer.add_string buf "Accept-Encoding: gzip, deflate, br, zstd\r\n";
-  if meth <> "GET" && meth <> "HEAD" then begin
-    Buffer.add_string buf "Content-Length: ";
-    Buffer.add_string buf (string_of_int (String.length body));
+  let emit name value =
+    Buffer.add_string buf name;
+    Buffer.add_string buf ": ";
+    Buffer.add_string buf value;
     Buffer.add_string buf "\r\n"
-  end;
+  in
+  List.iter
+    (fun (_, name, values) -> emit name (String.concat ", " values))
+    (sorted @ set_cookie);
+  if not (has "connection") then emit "Connection" "keep-alive";
+  if not (has "user-agent") then emit "User-Agent" "Bun/1.4.4";
+  if not (has "accept") then emit "Accept" "*/*";
+  if not (has "host") then emit "Host" url.host_header;
+  if not (has "accept-encoding") then
+    emit "Accept-Encoding" "gzip, deflate, br, zstd";
+  if meth <> "GET" && meth <> "HEAD" then
+    emit "Content-Length" (string_of_int (String.length body));
   Buffer.add_string buf "\r\n";
   if meth <> "GET" && meth <> "HEAD" then Buffer.add_string buf body;
   Buffer.contents buf
