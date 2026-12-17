@@ -763,6 +763,47 @@ let render_tabs ?color ?(width = sidebar_width) ~height state =
     @ List.init (height - List.length all) (fun _ ->
           line bg theme.text_base false "")
 
+(* Horizontal strip (config tabs.layout default "horizontal",
+   component/session-tabs.tsx): one row, each tab a padded title
+   cell (active raised), then the " + " add button. A fresh
+   session tab reads "New session" until titled. *)
+let render_tabs_horizontal ?color ~width state =
+  let width = max 1 width in
+  let theme = state.theme in
+  let enabled = Option.value color ~default:state.color_enabled in
+  let cell tab =
+    let selected = tab.session_id = state.active in
+    let bg =
+      if selected then theme.background_raised_high
+      else theme.background_base
+    in
+    let fg = if selected then theme.text_base else theme.text_muted in
+    let title = Option.value tab.title ~default:new_session_tab_title in
+    let visible = "   " ^ title ^ "   " in
+    Tui_theme.style ~enabled ~fg ~bg visible
+  in
+  let cells = List.map cell state.tabs in
+  let visible_width =
+    List.fold_left
+      (fun acc tab ->
+        acc
+        + text_width
+            ("   "
+            ^ Option.value tab.title ~default:new_session_tab_title
+            ^ "   "))
+      0 state.tabs
+  in
+  let add =
+    Tui_theme.style ~enabled ~fg:theme.text_muted ~bg:theme.background_base
+      " + "
+  in
+  let line = String.concat "" cells ^ add in
+  let pad = max 0 (width - visible_width - 3) in
+  truncate width
+    (line
+    ^ Tui_theme.style ~enabled ~bg:theme.background_base
+        (String.make pad ' '))
+
 (* Sidebar visibility: <leader>b toggles; escape/ctrl+c close the
    overlay form when the content column is at most 120 wide. *)
 let step_sidebar ~total_width ~tabs_width sidebar = function

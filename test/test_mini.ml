@@ -46,12 +46,13 @@ let () =
   let state = Mini.create ~options session in
   assert state.Mini.first;
   let view = Mini.render ~width:80 ~height:24 state in
-  assert (contains view "▪ oc mini v2.5.1 · /home/user/project");
+  assert (contains view "oc mini");
+  assert (contains view "v2.5.1 · /home/user/project");
   assert (contains view "Ask anything, / for commands, @ for context…");
   assert (contains view "┃");
-  assert (contains view "build");
+  assert (contains view "Build");
   assert (contains view "gpt-5 [high]");
-  assert (contains view "openai");
+  assert (contains view "OpenAI");
   assert (contains view "ctrl+p menu");
   assert (List.length (Mini.render_lines ~width:80 ~height:24 state) = 24);
   (* Submit enters scrollback with the user mark and session history *)

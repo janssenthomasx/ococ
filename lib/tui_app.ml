@@ -290,28 +290,55 @@ let new_designs state =
 
 type layout = {
   tabs_width : int;
+  tabs_horizontal : bool;
   sidebar_width : int;
   content_width : int;
 }
 
+(* config/index.tsx: tabs.layout defaults "horizontal"; the
+   vertical rail only when configured vertical (app.tsx
+   tabsVertical). Home has no session tab strip and no sidebar;
+   the session sidebar is auto only when the content column is
+   wider than 120 (component/session-frame.tsx wide). *)
+let tabs_vertical state =
+  match
+    List.find_opt
+      (fun (setting : Tui_dialogs.setting) ->
+        setting.path = [ "tabs"; "layout" ])
+      Tui_dialogs.settings
+  with
+  | Some setting -> (
+      match state.settings_stored setting with
+      | Some (Tui_dialogs.SString "vertical") -> true
+      | _ -> false)
+  | None -> false
+
+let is_home state =
+  Session.history (tui state).Tui.session = []
+  && not (is_running state)
+  && List.length state.tabs.tabs <= 1
+
 let layout_of ~width state =
   let width = max 1 width in
+  let home = is_home state in
+  let vertical = tabs_vertical state in
   let tabs_width =
-    if state.tabs.tabs = [] then 0
+    if state.tabs.tabs = [] || home || not vertical then 0
     else if Tui_sidebar.tabs_fit_vertically width then
       Tui_sidebar.sidebar_width
     else Tui_sidebar.tabs_compact_width
   in
   let sidebar_width =
     if
-      state.sidebar.visible
-      && width - tabs_width - Tui_sidebar.sidebar_width
-         >= Tui_sidebar.content_min_width
+      state.sidebar.visible && not home
+      && width - tabs_width > 120
     then Tui_sidebar.sidebar_width
     else 0
   in
   {
     tabs_width;
+    tabs_horizontal =
+      state.tabs.tabs <> [] && (not home) && not vertical;
     sidebar_width;
     content_width = max 1 (width - tabs_width - sidebar_width);
   }
@@ -707,7 +734,14 @@ let open_dialog state kind =
           if tui.Tui.model = "" then None
           else Some (tui.Tui.provider ^ "/" ^ tui.Tui.model)
         in
-        Tui_dialog.model_dialog ~theme ~color_enabled ?current state.models
+        let connected =
+          List.exists
+            (fun (model : Tui_dialog.model_entry) ->
+              not (model.free && model.provider_id = "opencode"))
+            state.models
+        in
+        Tui_dialog.model_dialog ~theme ~color_enabled ?current ~connected
+          state.models
     | Agents ->
         Tui_dialog.agent_dialog ~theme ~color_enabled
           ~current:tui.Tui.agent state.agents
@@ -3652,9 +3686,7 @@ let content_lines ?color ~width ~height state =
     in
     (* routes/home.tsx: home prompt is centered, max width 75;
        session prompt spans the content column *)
-    let home =
-      Session.history (tui state).Tui.session = [] && not (is_running state)
-    in
+    let home = is_home state in
     let prompt_width = if home then min width 75 else width in
     let prompt_left = (width - prompt_width) / 2 in
     let center_prompt lines =
@@ -3672,6 +3704,14 @@ let content_lines ?color ~width ~height state =
     let composer = Tui_sidebar.render_composer ?color ~width state.composer in
     let prompt =
       center_prompt (prompt_lines ?color ~width:prompt_width ~height state)
+    in
+    (* component/prompt footer row sits directly under the prompt:
+       location left, hints right (feature-plugins/prompt/footer) *)
+    let prompt_footer =
+      if is_running state then [ footer ]
+      else
+        center_prompt
+          [ Tui.footer_line ?color ~width:prompt_width (tui state) ]
     in
     if home then
       (* routes/home.tsx: flexGrow spacer, height-3 spacer, logo,
@@ -3709,19 +3749,41 @@ let content_lines ?color ~width ~height state =
           | None -> []
       in
       let block =
-        logo @ [ Tui.pad width "" ] @ update_line @ autocomplete @ composer
-        @ prompt
+        logo @ [ Tui.pad width ""; Tui.pad width "" ] @ update_line
+        @ autocomplete @ composer @ prompt @ prompt_footer
       in
-      let avail = max 0 (height - 1) in
+      (* feature-plugins/home/footer: paddingTop/Bottom 1 around
+         the version row at the bottom right *)
+      let version =
+        if state.screens.highlights_version = "" then "2.5.1"
+        else state.screens.highlights_version
+      in
+      let home_footer =
+        if height >= 14 && width >= 64 then
+          let label =
+            styled ?color state ~fg:(tui state).Tui.theme.text_muted version
+          in
+          Tui.pad width
+            (String.make
+               (max 0 (width - 2 - Tui.text_width version))
+               ' '
+            ^ label)
+        else Tui.pad width ""
+      in
+      let avail = max 0 (height - 3) in
       let slack = max 0 (avail - List.length block) in
       let top = min slack (max 0 ((slack - 3) / 2) + 3) in
       let bottom_spacer = slack - top in
       List.init top (fun _ -> Tui.pad width "")
       @ block
       @ List.init bottom_spacer (fun _ -> Tui.pad width "")
-      @ [ footer ]
+      @ [ Tui.pad width ""; home_footer; Tui.pad width "" ]
     else
-      let bottom = autocomplete @ composer @ prompt @ [ footer ] in
+      let bottom =
+        autocomplete @ composer @ prompt @ prompt_footer
+        @ [ Tui.pad width "" ]
+      in
+      let body = Tui.pad width "" :: body in
       let body_height = max 0 (height - List.length bottom) in
       let body =
         let len = List.length body in
@@ -4079,25 +4141,35 @@ let render_lines ?color ~width ~height state =
   | Some (_, dialog) -> Tui_dialog.render_lines ?color ~width ~height dialog
   | None ->
       let layout = layout_of ~width state in
+      let strip = if layout.tabs_horizontal then 1 else 0 in
+      let body_height = max 1 (height - strip) in
       let tabs_lines =
-        if layout.tabs_width = 0 then List.init height (fun _ -> "")
+        if layout.tabs_width = 0 then List.init body_height (fun _ -> "")
         else
-          Tui_sidebar.render_tabs ?color ~width:layout.tabs_width ~height
-            state.tabs
+          Tui_sidebar.render_tabs ?color ~width:layout.tabs_width
+            ~height:body_height state.tabs
       in
       let content =
-        content_lines ?color ~width:layout.content_width ~height state
+        content_lines ?color ~width:layout.content_width ~height:body_height
+          state
       in
       let sidebar_lines =
-        if layout.sidebar_width = 0 then List.init height (fun _ -> "")
+        if layout.sidebar_width = 0 then
+          List.init body_height (fun _ -> "")
         else
           Tui_sidebar.render_sidebar ?color ~width:layout.sidebar_width
-            ~height state.sidebar
+            ~height:body_height state.sidebar
       in
-      let lines =
-        List.init height (fun i ->
+      let body =
+        List.init body_height (fun i ->
             List.nth tabs_lines i ^ List.nth content i
             ^ List.nth sidebar_lines i)
+      in
+      let lines =
+        if strip = 1 then
+          Tui_sidebar.render_tabs_horizontal ?color ~width state.tabs
+          :: body
+        else body
       in
       Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
         ~color_enabled:(tui state).Tui.color_enabled ~width
@@ -6556,14 +6628,16 @@ let cursor_of_state state =
             | None -> 0
         in
         let block =
-          logo + 1 + update_rows + autocomplete + composer + shown + 4
+          logo + 2 + update_rows + autocomplete + composer + shown + 5
         in
-        let avail = max 0 (height state - 1) in
+        let avail = max 0 (height state - 3) in
         let slack = max 0 (avail - block) in
         let top = min slack (max 0 ((slack - 3) / 2) + 3) in
-        top + logo + 1 + update_rows + autocomplete + composer + 1
+        top + logo + 2 + update_rows + autocomplete + composer + 1
         + visible_index
-      else height state - 5 - (shown - 1 - visible_index)
+      else
+        (if layout.tabs_horizontal then 1 else 0)
+        + height state - 6 - (shown - 1 - visible_index)
     in
     let home_left = if home then (content - min content 75) / 2 else 0 in
     let x = layout.tabs_width + home_left + 1 + padding + col in

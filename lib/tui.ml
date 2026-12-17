@@ -285,6 +285,60 @@ let prompt_lines ?color ~width state =
       ("╹" ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
   ]
 
+(* component/prompt/index.tsx location label: directory[:branch],
+   branch from vcs info; here read .git/HEAD upward from the
+   directory (worktree .git file resolved via gitdir:). *)
+let git_branch directory =
+  let read_head gitdir =
+    try
+      let ic = open_in (Filename.concat gitdir "HEAD") in
+      let line = input_line ic in
+      close_in ic;
+      let prefix = "ref: refs/heads/" in
+      if
+        String.length line > String.length prefix
+        && String.sub line 0 (String.length prefix) = prefix
+      then
+        Some
+          (String.sub line (String.length prefix)
+             (String.length line - String.length prefix))
+      else None
+    with _ -> None
+  in
+  let rec up dir depth =
+    if depth > 32 || dir = "" then None
+    else
+      let git = Filename.concat dir ".git" in
+      if Sys.file_exists git then
+        if Sys.is_directory git then read_head git
+        else
+          try
+            let ic = open_in git in
+            let line = input_line ic in
+            close_in ic;
+            let prefix = "gitdir: " in
+            if
+              String.length line > String.length prefix
+              && String.sub line 0 (String.length prefix) = prefix
+            then
+              let target =
+                String.sub line (String.length prefix)
+                  (String.length line - String.length prefix)
+              in
+              let target =
+                if Filename.is_relative target then
+                  Filename.concat dir target
+                else target
+              in
+              read_head target
+            else None
+          with _ -> None
+      else
+        let parent = Filename.dirname dir in
+        if parent = dir then None else up parent (depth + 1)
+  in
+  up directory 0
+
 let footer_line ?color ~width state =
   let theme = state.theme in
   let hints_visible =
@@ -308,16 +362,24 @@ let footer_line ?color ~width state =
         ^ styled ?color state ~fg:theme.text_muted
             (if width < 44 then "shell" else "exit shell mode")
   in
+  (* prompt footer: location left, hints right *)
   let directory = state.directory in
-  if directory = "" then
-    hints ^ String.make (max 0 (width - text_width hints_visible)) ' '
-  else begin
-    let gap = width - text_width hints_visible - text_width directory in
-    if gap < 2 then
-      hints ^ String.make (max 0 (width - text_width hints_visible)) ' '
+  let location =
+    if directory = "" then ""
     else
-      hints ^ String.make gap ' '
-      ^ styled ?color state ~fg:theme.text_muted directory
+      match git_branch directory with
+      | Some branch -> directory ^ ":" ^ branch
+      | None -> directory
+  in
+  if location = "" then
+    String.make (max 0 (width - text_width hints_visible)) ' ' ^ hints
+  else begin
+    let gap = width - text_width hints_visible - text_width location in
+    if gap < 2 then
+      styled ?color state ~fg:theme.text_muted (truncate width location)
+    else
+      styled ?color state ~fg:theme.text_muted location
+      ^ String.make gap ' ' ^ hints
   end
 
 let message_lines ?color ~width state =

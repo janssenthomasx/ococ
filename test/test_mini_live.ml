@@ -53,7 +53,7 @@ let () =
   assert (contains final "› hi there");
   assert (contains final "Thinking: thinking");
   assert (contains final "Hello world");
-  assert (contains final "build");
+  assert (contains final "Build");
   (* an intermediate frame showed the partial stream *)
   assert (List.exists (fun frame -> contains frame "Hello") !frames);
   assert (Session.count session = 2);

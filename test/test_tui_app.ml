@@ -99,9 +99,10 @@ let () =
      and no sidebar column when narrow (ui/layout.ts widths) *)
   let _, state = make_state () in
   let layout = Tui_app.layout state in
-  assert (layout.tabs_width = 42);
+  assert (layout.tabs_width = 0);
+  assert layout.tabs_horizontal;
   assert (layout.sidebar_width = 42);
-  assert (layout.content_width = 76);
+  assert (layout.content_width = 118);
   let lines =
     Tui_app.render_lines ~color:false ~width:160 ~height:30 state
   in
@@ -117,9 +118,10 @@ let () =
   assert (contains text "ctrl+p commands");
   let _, narrow = make_state ~width:80 ~height:24 () in
   let layout = Tui_app.layout narrow in
-  assert (layout.tabs_width = 5);
+  assert (layout.tabs_width = 0);
+  assert layout.tabs_horizontal;
   assert (layout.sidebar_width = 0);
-  assert (layout.content_width = 75);
+  assert (layout.content_width = 80);
   assert (
     List.length
       (Tui_app.render_lines ~color:false ~width:80 ~height:24 narrow)
@@ -129,7 +131,7 @@ let () =
     Tui_app.step_term_event state (`Resize (80, 24))
   in
   assert (action = Tui_app.Continue);
-  assert ((Tui_app.layout state).content_width = 75);
+  assert ((Tui_app.layout state).content_width = 80);
   let state, _ = Tui_app.step_term_event state (`Resize (160, 30)) in
 
   (* typing + @ autocomplete: ctrl+p is autocomplete-prev while the
@@ -322,7 +324,7 @@ let () =
      input while a select dialog is open *)
   (match Tui_app.cursor_of_state state with
    | Some (x, y) ->
-       assert (x >= 42 && x < 160);
+       assert (x >= 0 && x < 160);
        assert (y >= 0 && y < 30)
    | None -> assert false);
   let state, _ = Tui_app.dispatch_command state "model.list" in

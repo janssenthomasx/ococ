@@ -250,31 +250,49 @@ type model_entry = {
    favorite marker * in the trailing slot, footer actions
    connect integration ctrl+a / favorite ctrl+f. *)
 let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
-  let options =
-    models
-    |> List.map (fun model ->
-           make_item
-             ~value:(model.provider_id ^ "/" ^ model.model_id)
-             ~title:model.name
-             ~category:
-               (if model.free && model.provider_id = "opencode" then "Free"
-                else model.provider_name)
-             ~search_description:model.provider_name
-             ?footer:(if model.favorite then Some "*" else None)
-             ~search_footer:(if model.favorite then "*" else "")
-             ~search_text:(model.provider_name ^ " " ^ model.model_id)
-             ())
-  in
-  create ?theme ?color_enabled ?current ~kind:Model ~title:"Select model"
-    ~title_placeholder:"Search models" ~flat:true ~search_in_title:true
-    ~footer_actions:
-      [
-        ( (if connected then "connect integration"
-           else "view all integrations"),
-          "ctrl+a" );
-        ("favorite", "ctrl+f");
-      ]
-    options
+  if not connected then
+    (* dialog-model-free.tsx: no connected provider -> Free models,
+       flat list, description, connect provider action *)
+    let options =
+      models
+      |> List.map (fun model ->
+             make_item
+               ~value:(model.provider_id ^ "/" ^ model.model_id)
+               ~title:model.name
+               ~search_description:model.provider_name
+               ?footer:(if model.favorite then Some "*" else None)
+               ~search_footer:(if model.favorite then "*" else "")
+               ~search_text:(model.provider_name ^ " " ^ model.model_id)
+               ())
+    in
+    create ?theme ?color_enabled ?current ~kind:Model
+      ~title:"Free models" ~title_placeholder:"Search" ~flat:true
+      ~description:"Connect a provider for access to more models"
+      ~footer_actions:
+        [ ("connect provider", "ctrl+a"); ("favorite", "ctrl+f") ]
+      options
+  else
+    let options =
+      models
+      |> List.map (fun model ->
+             make_item
+               ~value:(model.provider_id ^ "/" ^ model.model_id)
+               ~title:model.name
+               ~category:
+                 (if model.free && model.provider_id = "opencode" then "Free"
+                  else model.provider_name)
+               ~search_description:model.provider_name
+               ?footer:(if model.favorite then Some "*" else None)
+               ~search_footer:(if model.favorite then "*" else "")
+               ~search_text:(model.provider_name ^ " " ^ model.model_id)
+               ())
+    in
+    create ?theme ?color_enabled ?current ~kind:Model
+      ~title:"Select model" ~title_placeholder:"Search models" ~flat:true
+      ~search_in_title:true
+      ~footer_actions:
+        [ ("connect integration", "ctrl+a"); ("favorite", "ctrl+f") ]
+      options
 
 (* dialog-agent.tsx: title Select agent, placeholder Search agents,
    title is the agent id, description beside it, current marked. *)

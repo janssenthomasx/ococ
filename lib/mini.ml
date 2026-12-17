@@ -103,6 +103,39 @@ type state = {
 let trim = String.trim
 let lower = String.lowercase_ascii
 
+(* mini/theme.ts RunTheme tones over the default theme: splash
+   label text.base + metadata text.muted, prompt rail agent
+   categorical[400], input text.base, placeholder text.muted,
+   statusline agent colored / model+keys text.base / separators
+   and labels text.muted. Mono or NO_COLOR disables color. *)
+let mini_theme = Tui_theme.default
+
+let color_enabled state =
+  (not state.options.mono) && Sys.getenv_opt "NO_COLOR" = None
+
+let styled state fg text =
+  Tui_theme.style ~enabled:(color_enabled state) ~fg text
+
+let agent_color state =
+  let index = match state.agent with "plan" -> 1 | _ -> 0 in
+  let scales = mini_theme.categorical in
+  Tui_theme.hue_get (List.nth scales (index mod List.length scales)) 400
+
+(* footer.view labels are display names (Build · Big Pickle ·
+   OpenCode), not ids; ids arriving here are titlecased per word,
+   with the opencode provider spelled OpenCode. *)
+let display_label id =
+  match id with
+  | "opencode" -> "OpenCode"
+  | "big-pickle" -> "Big Pickle"
+  | "openai" -> "OpenAI"
+  | _ ->
+      if String.contains id '-' || String.contains id '_' then id
+      else if id = "" then id
+      else
+        String.make 1 (Char.uppercase_ascii id.[0])
+        ^ String.sub id 1 (String.length id - 1)
+
 (* prompt.shared.ts EXIT_COMMANDS / isExitCommand / isNewCommand /
    isCompactCommand *)
 let is_exit_command input =
@@ -243,7 +276,17 @@ let entry_splash_lines ~width state =
       | Some s -> s
       | None -> truncate width label
     in
-    [ pad width ""; pad width line ]
+    let colored =
+      if String.length line >= String.length label
+         && String.sub line 0 (String.length label) = label
+      then
+        styled state mini_theme.text_base label
+        ^ styled state mini_theme.text_muted
+            (String.sub line (String.length label)
+               (String.length line - String.length label))
+      else styled state mini_theme.text_base line
+    in
+    [ pad width ""; pad width colored ]
 
 (* splash.ts exitSplash: Session title + Continue command. *)
 let exit_splash_lines ~width state =
@@ -305,8 +348,17 @@ let entry_lines ~width ~mono entry =
   in
   if body = "" then []
   else
+    let enabled = (not mono) && Sys.getenv_opt "NO_COLOR" = None in
+    let fg =
+      match entry.kind with
+      | Error_entry -> mini_theme.text_feedback_error.base
+      | Reasoning | System -> mini_theme.text_muted
+      | User | Assistant | Tool -> mini_theme.text_base
+    in
     String.split_on_char '\n' body
-    |> List.map (fun line -> pad width (truncate width line))
+    |> List.map (fun line ->
+           pad width
+             (Tui_theme.style ~enabled ~fg (truncate width line)))
 
 let scrollback_lines ~width state =
   entry_splash_lines ~width state
@@ -339,7 +391,15 @@ let prompt_lines ~width ~height state =
   let lines = take_last textarea_max_rows lines in
   let body =
     List.map
-      (fun line -> pad width (rail ^ " " ^ truncate (max 0 (width - 2)) line))
+      (fun line ->
+        let fg =
+          if state.input = "" then mini_theme.text_muted
+          else mini_theme.text_base
+        in
+        pad width
+          (styled state (agent_color state) rail
+          ^ " "
+          ^ styled state fg (truncate (max 0 (width - 2)) line)))
       lines
   in
   let blank = pad width "" in
@@ -372,28 +432,42 @@ let statusline ~width state =
   in
   let details = state.options.footer_show && not takeover in
   let groups =
-    (if status = "" then [] else [ status ])
-    @ (if state.mode = Shell && not takeover then [ "esc normal" ] else [])
-    @ (if details && state.mode = Normal then [ state.agent ] else [])
+    (if status = "" then [] else [ (status, mini_theme.text_muted) ])
+    @ (if state.mode = Shell && not takeover then
+         [ ("esc normal", mini_theme.text_muted) ]
+       else [])
+    @ (if details && state.mode = Normal then
+         [ (display_label state.agent, agent_color state) ]
+       else [])
     @ (if details && state.mode = Normal && state.model <> "" then
          [
-           state.model
-           ^ match state.variant with
-             | Some variant -> " [" ^ variant ^ "]"
-             | None -> "";
+           ( display_label state.model
+             ^ (match state.variant with
+                | Some variant -> " [" ^ variant ^ "]"
+                | None -> ""),
+             mini_theme.text_base );
          ]
        else [])
     @ (if details && state.mode = Normal && state.provider <> "" then
-         [ state.provider ]
+         [ (display_label state.provider, mini_theme.text_muted) ]
        else [])
-    @ if (not takeover) && state.mode = Normal then [ "ctrl+p menu" ] else []
+    @ if (not takeover) && state.mode = Normal then
+        [ ("ctrl+p menu", mini_theme.text_base) ]
+      else []
   in
+  let plain groups = String.concat separator (List.map fst groups) in
   let rec fit groups =
-    let text = String.concat separator groups in
-    if text_width text <= width || List.length groups <= 1 then text
+    if text_width (plain groups) <= width || List.length groups <= 1 then
+      groups
     else fit (List.rev (List.tl (List.rev groups)))
   in
-  pad width (fit groups)
+  let groups = fit groups in
+  let colored =
+    groups
+    |> List.map (fun (text, fg) -> styled state fg text)
+    |> String.concat (styled state mini_theme.text_muted separator)
+  in
+  pad width colored
 
 let footer_lines ~width ~height state =
   prompt_lines ~width ~height state @ [ statusline ~width state ]
