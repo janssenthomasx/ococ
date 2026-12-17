@@ -19,37 +19,6 @@ let write_file path content =
   output_string oc content;
   close_out oc
 
-(* Compile an OCaml plugin fixture with the SDK (test_sqplugin
-   pattern); the repo root is found by walking up so this works
-   under both dune exec (cwd = repo root) and dune runtest
-   (cwd = _build/default/test). *)
-let repo_root () =
-  let rec go dir depth =
-    if
-      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
-      && Sys.file_exists (Filename.concat dir "dune-project")
-    then dir
-    else if depth = 0 then failwith "repo root not found"
-    else go (Filename.dirname dir) (depth - 1)
-  in
-  go (Sys.getcwd ()) 8
-
-let compile_plugin ~dir ~name source =
-  let repo = repo_root () in
-  write_file (Filename.concat dir (name ^ ".ml")) source;
-  let output = Filename.concat dir name in
-  let command =
-    Printf.sprintf
-      "cp %s %s %s && cd %s && ocamlopt -thread -o %s unix.cmxa \
-       threads.cmxa json.ml plugin_sdk.ml %s"
-      (Filename.quote (Filename.concat repo "lib/json.ml"))
-      (Filename.quote (Filename.concat repo "lib/plugin_sdk.ml"))
-      (Filename.quote dir) (Filename.quote dir) (Filename.quote output)
-      (Filename.quote (name ^ ".ml"))
-  in
-  if Sys.command command <> 0 then failwith ("compile plugin " ^ name);
-  output
-
 (* ---------- database.test.ts ---------- *)
 
 let modes filename =
@@ -364,34 +333,40 @@ let () =
 
 let () =
   let dir = temp_dir () in
-  let plugin =
-    compile_plugin ~dir ~name:"broken_plugin"
-      {|open Plugin_sdk
-
-let () =
-  serve_server
-    { (default_server ~id:"test.broken") with
-      rpcs =
-        [ { id = "broken";
-            methods =
-              [ "dies"; "throws"; "raw"; "undeclared"; "invalidError" ] } ];
-      on_rpc =
-        (fun ~rpc_id:_ ~method_name _ ->
-          match method_name with
-          | "dies" -> failwith "handler defect"
-          | "throws" -> failwith "handler threw"
-          | "raw" -> Error (rpc_error "rpc.internal" "RPC call failed")
-          | "undeclared" ->
-              (* undeclared error type recovers as rpc.internal *)
-              Error (rpc_error "rpc.internal" "RPC call failed")
-          | "invalidError" ->
-              (* declared error with invalid data shape *)
-              Error (rpc_error "rpc.internal" "RPC call failed")
-          | _ -> Error (rpc_error "rpc.internal" "RPC call failed")) }
+  let plugin = Filename.concat dir "broken.mjs" in
+  write_file plugin
+    {|import { Effect, Schema } from "effect";
+import { define } from "@opencode/plugin/effect/plugin";
+export default define({
+  id: "test.broken",
+  effect: (ctx) => Effect.gen(function* () {
+    yield* ctx.rpc.register(
+      { id: "broken",
+        methods: {
+          dies: { input: Schema.Undefined, output: Schema.String },
+          throws: { input: Schema.Undefined, output: Schema.String },
+          raw: { input: Schema.Undefined, output: Schema.String },
+          undeclared: { input: Schema.Undefined, output: Schema.String },
+          invalidError: {
+            input: Schema.Undefined,
+            output: Schema.String,
+            errors: { known: Schema.Struct({ count: Schema.Int }) },
+          },
+        },
+        events: {} },
+      {
+        dies: () => Effect.die(new Error("handler defect")),
+        throws: () => { throw new Error("handler threw"); },
+        raw: () => Effect.fail(new Error("raw failure")),
+        undeclared: (_input, context) => Effect.fail(context.error("unknown", "Unknown")),
+        invalidError: (_input, context) =>
+          Effect.fail(context.error("known", "Invalid count", { count: 1.5 })),
+      });
+  }),
+});
 |};
-  in
   let host =
-    match Plugin_js.spawn_ocaml ~program:plugin () with
+    match Plugin_js.spawn () with
     | Ok host -> host
     | Error message -> failwith ("spawn: " ^ message)
   in
@@ -399,7 +374,7 @@ let () =
    | Ok _ -> ()
    | Error message -> failwith ("broken load: " ^ message));
   (* every handler failure shape recovers through the typed
-     rpc.internal failure *)
+     rpc.internal failure (the host logs the cause once) *)
   List.iter
     (fun method_name ->
       match

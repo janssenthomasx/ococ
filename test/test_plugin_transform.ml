@@ -8,37 +8,6 @@ let write_file path content =
   output_string channel content;
   close_out channel
 
-(* Compile an OCaml plugin fixture with the SDK (test_sqplugin
-   pattern); the repo root is found by walking up so this works
-   under both dune exec (cwd = repo root) and dune runtest
-   (cwd = _build/default/test). *)
-let repo_root () =
-  let rec go dir depth =
-    if
-      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
-      && Sys.file_exists (Filename.concat dir "dune-project")
-    then dir
-    else if depth = 0 then failwith "repo root not found"
-    else go (Filename.dirname dir) (depth - 1)
-  in
-  go (Sys.getcwd ()) 8
-
-let compile_plugin ~dir ~name source =
-  let repo = repo_root () in
-  write_file (Filename.concat dir (name ^ ".ml")) source;
-  let output = Filename.concat dir name in
-  let command =
-    Printf.sprintf
-      "cp %s %s %s && cd %s && ocamlopt -thread -o %s unix.cmxa \
-       threads.cmxa json.ml plugin_sdk.ml %s"
-      (Filename.quote (Filename.concat repo "lib/json.ml"))
-      (Filename.quote (Filename.concat repo "lib/plugin_sdk.ml"))
-      (Filename.quote dir) (Filename.quote dir) (Filename.quote output)
-      (Filename.quote (name ^ ".ml"))
-  in
-  if Sys.command command <> 0 then failwith ("compile plugin " ^ name);
-  output
-
 let obj fields = Json.Object fields
 let str value = Json.String value
 
@@ -205,113 +174,44 @@ let () =
   check "unknown reverse rejected"
     (Result.is_error (handler "session.bogus" (obj [])));
 
-  (* --- OCaml plugin: transform snapshot + session/credential client --- *)
+  (* --- JS plugin: transform editors + session/credential client --- *)
   let dir = Filename.temp_file "plugin-transform" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
-  let plugin =
-    compile_plugin ~dir ~name:"transform_plugin"
-      {|open Plugin_sdk
-
-let obj fields = Json.Object fields
-let str value = Json.String value
-
-let () =
-  serve_server
-    { (default_server ~id:"test.transform") with
-      commands =
-        [ { name = "hello"; description = Some "Say hello";
-            run =
-              (fun invocation ->
-                let session_id =
-                  match Json.find "sessionID" invocation with
-                  | Some value -> value
-                  | None -> Json.Null
-                in
-                let prompt =
-                  match Json.find "prompt" invocation with
-                  | Some value -> value
-                  | None -> Json.Null
-                in
-                match
-                  call_host "session.prompt"
-                    (obj [ ("sessionID", session_id); ("prompt", prompt) ])
-                with
-                | Ok _ -> Ok ()
-                | Error message -> Error message) } ];
-      transforms =
-        (fun () ->
-          obj
-            [ ( "agent",
-                obj
-                  [ ( "agents",
-                      Json.Array
-                        [ obj
-                            [ ("id", str "build");
-                              ("description", str "from plugin") ];
-                          obj
-                            [ ("id", str "mine"); ("mode", str "primary") ] ] );
-                    ("default", str "mine") ] );
-              ( "command",
-                Json.Array
-                  [ obj
-                      [ ("name", str "hello");
-                        ("description", str "Say hello") ] ] );
-              ( "provider",
-                Json.Array
-                  [ obj
-                      [ ( "provider",
-                          obj [ ("id", str "acme"); ("name", str "Acme") ] );
-                        ( "models",
-                          Json.Array
-                            [ obj
-                                [ ("id", str "m1");
-                                  ("name", str "Model One") ] ] ) ] ] );
-              ( "model",
-                obj
-                  [ ( "models",
-                      obj
-                        [ ( "acme",
-                            obj
-                              [ ( "m1",
-                                  obj
-                                    [ ("id", str "m1");
-                                      ("disabled", Json.Bool true) ] ) ] );
-                          ( "ghost",
-                            obj
-                              [ ( "x",
-                                  obj
-                                    [ ("id", str "x");
-                                      ("disabled", Json.Bool true) ] ) ] )
-                        ] );
-                    ( "defaultModel",
-                      obj
-                        [ ("providerID", str "acme"); ("modelID", str "m1") ]
-                    ) ] ) ]);
-      on_load =
-        (fun _ ->
-          match call_host "session.list" (obj []) with
-          | Error message -> Error message
-          | Ok sessions -> (
-              let count =
-                match Json.find "data" sessions with
-                | Some (Json.Array items) -> List.length items
-                | _ -> 0
-              in
-              if count <> 1 then Error "session.list failed"
-              else
-                match
-                  call_host "credential.activate"
-                    (obj [ ("credentialID", str "cred_1") ])
-                with
-                | Error message -> Error message
-                | Ok _ -> (
-                    match call_host "agent.list" (obj []) with
-                    | Ok agents when Json.find "data" agents <> None -> Ok ()
-                    | Ok _ -> Error "agent.list failed"
-                    | Error message -> Error message))) }
+  let plugin = Filename.concat dir "transform.mjs" in
+  write_file plugin
+    {|export default {
+  id: "test.transform",
+  setup: async (ctx) => {
+    const reg = ctx.agent.transform((editor) => {
+      editor.update("build", (agent) => { agent.description = "from plugin"; });
+      editor.update("mine", (agent) => { agent.mode = "primary"; });
+      editor.default("mine");
+    });
+    ctx.command.transform((editor) => {
+      editor.add({ name: "hello", description: "Say hello",
+        execute: async (input) => {
+          await ctx.session.prompt({ sessionID: input.sessionID, prompt: input.prompt });
+        } });
+    });
+    ctx.provider.transform((editor) => {
+      editor.add({ info: { id: "acme", name: "Acme" }, models: [{ id: "m1" }] });
+      editor.models.update("acme", "m1", (model) => { model.name = "Model One"; });
+    });
+    ctx.model.transform((editor) => {
+      editor.update("acme", "m1", (model) => { model.disabled = true; });
+      editor.update("ghost", "x", (model) => { model.disabled = true; });
+      editor.default.set("acme", "m1");
+    });
+    const sessions = await ctx.session.list({});
+    if (!sessions.data || sessions.data.length !== 1) throw new Error("session.list failed");
+    await ctx.credential.activate({ credentialID: "cred_1" });
+    const agents = await ctx.agent.list({});
+    if (!agents.data) throw new Error("agent.list failed");
+    return async () => { await reg.dispose(); };
+  },
+};
 |};
-  in
   let reverse_calls = ref [] in
   let on_reverse method_name params =
     reverse_calls := (method_name, params) :: !reverse_calls;
@@ -325,7 +225,7 @@ let () =
         Ok Json.Null
     | _ -> Error ("Reverse RPC is not available: " ^ method_name)
   in
-  (match Plugin_js.spawn_ocaml ~on_reverse ~program:plugin () with
+  (match Plugin_js.spawn ~on_reverse () with
    | Error message -> failwith ("spawn: " ^ message)
    | Ok host ->
        let state =

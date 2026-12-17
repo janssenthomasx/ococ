@@ -6,42 +6,7 @@ open Ocaml_opencode_lib
 let check name condition =
   if not condition then failwith ("test_server16: " ^ name)
 
-let write_file path content =
-  let channel = open_out_bin path in
-  output_string channel content;
-  close_out channel
-
-(* Compile an OCaml plugin fixture with the SDK (test_sqplugin
-   pattern); the repo root is found by walking up so this works
-   under both dune exec (cwd = repo root) and dune runtest
-   (cwd = _build/default/test). *)
-let repo_root () =
-  let rec go dir depth =
-    if
-      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
-      && Sys.file_exists (Filename.concat dir "dune-project")
-    then dir
-    else if depth = 0 then failwith "repo root not found"
-    else go (Filename.dirname dir) (depth - 1)
-  in
-  go (Sys.getcwd ()) 8
-
-let compile_plugin ~dir ~name source =
-  let repo = repo_root () in
-  write_file (Filename.concat dir (name ^ ".ml")) source;
-  let output = Filename.concat dir name in
-  let command =
-    Printf.sprintf
-      "cp %s %s %s && cd %s && ocamlopt -thread -o %s unix.cmxa \
-       threads.cmxa json.ml plugin_sdk.ml %s"
-      (Filename.quote (Filename.concat repo "lib/json.ml"))
-      (Filename.quote (Filename.concat repo "lib/plugin_sdk.ml"))
-      (Filename.quote dir) (Filename.quote dir) (Filename.quote output)
-      (Filename.quote (name ^ ".ml"))
-  in
-  if Sys.command command <> 0 then failwith ("compile plugin " ^ name);
-  output
-
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* --- compaction retry hook receives session/agent/model --- *)
   let store = Session_store.create_store () in
@@ -99,6 +64,7 @@ let () =
   let loaded : Plugin_js.loaded =
     {
       id = "plug1";
+      form = Plugin_js.Promise_form;
       hooks = [];
       tools = [];
       rpcs = [];
@@ -214,73 +180,41 @@ let () =
          "env:GW_KEY";
        ]);
 
-  (* --- OCaml artifact reload refreshes wiring snapshot + listener --- *)
+  (* --- JS artifact reload refreshes wiring snapshot + listener --- *)
   let root = Filename.temp_file "server16" "" in
   Sys.remove root;
   Unix.mkdir root 0o755;
   let config_dir = Filename.concat root "config" in
-  let plugin_dir = Filename.concat config_dir "plugin/art" in
+  let plugin_dir = Filename.concat config_dir "plugin" in
   Unix.mkdir config_dir 0o755;
-  Unix.mkdir (Filename.concat config_dir "plugin") 0o755;
   Unix.mkdir plugin_dir 0o755;
-  ignore
-    (compile_plugin ~dir:plugin_dir ~name:"server"
-       {|open Plugin_sdk
-
-(* Registered as v1; during load the plugin reloads its
-   artifact providers as v2 through the artifact.reload
-   reverse RPC, refreshing the wiring snapshot. *)
-let provider version =
-  { id = "mine" ^ string_of_int version;
-    name = "Mine " ^ string_of_int version;
-    capabilities = [ "static" ]; audiences = [ "public" ];
-    default_audience = "public";
-    prompt = "v" ^ string_of_int version; has_read = false;
-    run =
-      (fun ~op ~input ->
-        let id =
-          match Json.find "id" input with
-          | Some (Json.String value) -> value
-          | _ -> ""
-        in
-        match op with
-        | "destination" ->
-            Ok (Json.Object [ ("destination", Json.String ("mine:" ^ id)) ])
-        | "create" | "update" ->
-            Ok
-              (Json.Object
-                 [ ("url", Json.String ("https://mine.example/" ^ id)) ])
-        | "delete" -> Ok Json.Null
-        | _ -> Error ("unknown artifact op: " ^ op)) }
-
-let () =
-  serve_server
-    { (default_server ~id:"test.art16") with
-      artifact_providers = [ provider 1 ];
-      artifact_default = Some "mine1";
-      on_load =
-        (fun _ ->
-          match
-            call_host "artifact.reload"
-              (Json.Object
-                 [ ("pluginID", Json.String "test.art16");
-                   ( "artifactProviders",
-                     Json.Array
-                       [ Json.Object
-                           [ ("id", Json.String "mine2");
-                             ("name", Json.String "Mine 2");
-                             ( "capabilities",
-                               Json.Array [ Json.String "static" ] );
-                             ( "audiences",
-                               Json.Array [ Json.String "public" ] );
-                             ("defaultAudience", Json.String "public");
-                             ("prompt", Json.String "v2");
-                             ("hasRead", Json.Bool false) ] ] );
-                   ("artifactDefault", Json.String "mine2") ])
-          with
-          | Ok _ -> Ok ()
-          | Error message -> Error message) }
-|});
+  let channel = open_out (Filename.concat plugin_dir "art.js") in
+  output_string channel
+    {|export default {
+  id: "test.art16",
+  setup: async (ctx) => {
+    let version = 1;
+    ctx.experimental.artifact.transform((editor) => {
+      editor.add({
+        id: "mine" + version,
+        name: "Mine " + version,
+        capabilities: ["static"],
+        audiences: ["public"],
+        defaultAudience: "public",
+        prompt: "v" + version,
+        destination: async (target) => "mine:" + target.id,
+        create: async (input) => ({ url: "https://mine.example/" + input.id }),
+        update: async (id) => ({ url: "https://mine.example/" + id }),
+        delete: async () => {},
+      });
+      editor.default.set("mine" + version);
+    });
+    version = 2;
+    await ctx.experimental.artifact.reload();
+  },
+};
+|};
+  close_out channel;
   let reloads = ref 0 in
   Plugin_wiring.on_artifact_reload (fun () -> incr reloads);
   let plan =

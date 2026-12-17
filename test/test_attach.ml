@@ -24,42 +24,12 @@ let write_file path content =
   output_string channel content;
   close_out channel
 
-(* Compile an OCaml plugin fixture with the SDK (test_sqplugin
-   pattern); the repo root is found by walking up so this works
-   under both dune exec (cwd = repo root) and dune runtest
-   (cwd = _build/default/test). *)
-let repo_root () =
-  let rec go dir depth =
-    if
-      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
-      && Sys.file_exists (Filename.concat dir "dune-project")
-    then dir
-    else if depth = 0 then failwith "repo root not found"
-    else go (Filename.dirname dir) (depth - 1)
-  in
-  go (Sys.getcwd ()) 8
-
-let compile_plugin ~dir ~name source =
-  let repo = repo_root () in
-  write_file (Filename.concat dir (name ^ ".ml")) source;
-  let output = Filename.concat dir name in
-  let command =
-    Printf.sprintf
-      "cp %s %s %s && cd %s && ocamlopt -thread -o %s unix.cmxa \
-       threads.cmxa json.ml plugin_sdk.ml %s"
-      (Filename.quote (Filename.concat repo "lib/json.ml"))
-      (Filename.quote (Filename.concat repo "lib/plugin_sdk.ml"))
-      (Filename.quote dir) (Filename.quote dir) (Filename.quote output)
-      (Filename.quote (name ^ ".ml"))
-  in
-  if Sys.command command <> 0 then failwith ("compile plugin " ^ name);
-  output
-
 let open_db path =
   match Sqlite_store.open_store path with
   | Ok db -> db
   | Error error -> failwith (Sqlite_store.error_to_string error)
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   let dir = temp_dir "attach" in
   let db_path = Filename.concat dir "opencode.db" in
@@ -254,121 +224,34 @@ let () =
   let config_dir = Filename.concat dir "config" in
   Unix.mkdir config_dir 0o755;
   Unix.mkdir (Filename.concat config_dir "plugin") 0o755;
-  let aaa_dir = Filename.concat config_dir "plugin/aaa" in
-  Unix.mkdir aaa_dir 0o755;
-  ignore
-    (compile_plugin ~dir:aaa_dir ~name:"server"
-       {|open Plugin_sdk
-
-let snapshot = ref (Json.Object [])
-
-let set_description description snapshot =
-  let map_agent = function
-    | Json.Object fields as agent ->
-        if Json.find "id" agent = Some (Json.String "build") then
-          Json.Object
-            (("description", Json.String description)
-            :: List.remove_assoc "description" fields)
-        else agent
-    | other -> other
-  in
-  match Json.find "agent" snapshot with
-  | Some (Json.Object agent_fields) ->
-      let agents =
-        match Json.find "agents" (Json.Object agent_fields) with
-        | Some (Json.Array items) -> Json.Array (List.map map_agent items)
-        | _ -> Json.Array []
-      in
-      Json.Object
-        [ ( "agent",
-            Json.Object
-              (("agents", agents) :: List.remove_assoc "agents" agent_fields)
-          ) ]
-  | _ -> snapshot
-
-let () =
-  serve_server
-    { (default_server ~id:"test.aaa") with
-      on_load =
-        (fun params ->
-          let state =
-            match Json.find "state" params with
-            | Some value -> value
-            | None -> Json.Object []
-          in
-          snapshot := set_description "first" (snapshot_of_seed state);
-          Ok ());
-      transforms = (fun () -> !snapshot) }
-|});
-  let bbb_dir = Filename.concat config_dir "plugin/bbb" in
-  Unix.mkdir bbb_dir 0o755;
-  ignore
-    (compile_plugin ~dir:bbb_dir ~name:"server"
-       {|open Plugin_sdk
-
-(* The transform depends on the seeded registry state the host
-   passes to load: the first plugin's agent description. *)
-let snapshot = ref (Json.Object [])
-
-let () =
-  serve_server
-    { (default_server ~id:"test.bbb") with
-      commands =
-        [ { name = "hello"; description = Some "Say hello";
-            run = (fun _ -> Ok ()) } ];
-      on_load =
-        (fun params ->
-          let state =
-            match Json.find "state" params with
-            | Some value -> value
-            | None -> Json.Object []
-          in
-          let seeded = snapshot_of_seed state in
-          let agents =
-            match Json.find "agent" seeded with
-            | Some agent -> (
-                match Json.find "agents" agent with
-                | Some (Json.Array items) -> items
-                | _ -> [])
-            | None -> []
-          in
-          let agents =
-            List.map
-              (function
-                | Json.Object fields as agent ->
-                    if Json.find "id" agent = Some (Json.String "build") then
-                      let description =
-                        match Json.find "description" agent with
-                        | Some (Json.String value) -> value
-                        | _ -> "unseeded"
-                      in
-                      Json.Object
-                        (("description",
-                          Json.String (description ^ "+second"))
-                        :: List.remove_assoc "description" fields)
-                    else agent
-                | other -> other)
-              agents
-          in
-          let commands =
-            match Json.find "command" seeded with
-            | Some (Json.Array items) -> items
-            | _ -> []
-          in
-          snapshot :=
-            Json.Object
-              [ ( "agent",
-                  Json.Object [ ("agents", Json.Array agents) ] );
-                ( "command",
-                  Json.Array
-                    (commands
-                    @ [ Json.Object
-                          [ ("name", Json.String "hello");
-                            ("description", Json.String "Say hello") ] ]) )
-              ];
-          Ok ());
-      transforms = (fun () -> !snapshot) }
-|});
+  write_file
+    (Filename.concat config_dir "plugin/aaa.js")
+    {|export default {
+  id: "test.aaa",
+  setup: async (ctx) => {
+    ctx.agent.transform((editor) => {
+      editor.update("build", (agent) => { agent.description = "first"; });
+    });
+  },
+};
+|};
+  write_file
+    (Filename.concat config_dir "plugin/bbb.js")
+    {|export default {
+  id: "test.bbb",
+  setup: async (ctx) => {
+    ctx.agent.transform((editor) => {
+      editor.update("build", (agent) => {
+        agent.description = (agent.description || "unseeded") + "+second";
+      });
+    });
+    ctx.command.transform((editor) => {
+      editor.add({ name: "hello", description: "Say hello",
+        execute: async () => {} });
+    });
+  },
+};
+|};
   let agents0 = Agent.registry_of (Agent.builtins ~home:dir ()) in
   let catalog0 =
     [

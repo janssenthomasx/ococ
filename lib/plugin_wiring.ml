@@ -1,7 +1,5 @@
-(* Plugin load wiring: discovery + configured entries -> OCaml
-   plugin processes (Plugin_js RPC client) -> hook dispatch +
-   tool registration into the tool loop. JS/TS entries fail
-   with Plugin_ocaml.migration_error; no JS host exists.
+(* Plugin load wiring: discovery + configured entries -> Plugin_js
+   host -> hook dispatch + tool registration into the tool loop.
 
    Semantics transcribed from the original (read as plain text):
    - core/config/plugin/source.ts: discovered plugins first,
@@ -10,7 +8,7 @@
      "file://" unwraps; a configured local path that is a file is
      warned about ("configured plugin path must be a directory")
      and skipped, while auto-discovered standalone .ts/.js files
-     are the legacy form and fail with a migration error.
+     are the legacy form and still load.
    - core/plugin/source-directory.ts: each config directory's
      "plugin"/"plugins" children, sorted by target path.
    - core/plugin/module.ts: a directory loads its server
@@ -157,7 +155,9 @@ let plan ~config_directories ~config_directory (entries : Plugin.entry list) :
 type loaded_plugin = {
   info : Plugin.info;
   loaded : Plugin_js.loaded option;
-  (* The plugin's own OCaml plugin process. *)
+  (* Process serving this plugin: its own OCaml plugin process,
+     or the shared legacy JS host for JS entries under
+     OPENCODE_PLUGIN_RUNTIME=legacy. *)
   host : Plugin_js.host option;
   plugin_target : string;
   plugin_revision : string;
@@ -165,13 +165,13 @@ type loaded_plugin = {
 }
 
 type t = {
+  host : Plugin_js.host option;
   plugins : loaded_plugin list;
   diagnostics : string list;
   registry : Plugin_transform.domain_registry;
-  (* Generation reuse (plugin supervisor): a retained wiring's
-     plugin processes survive context close and are reused by
-     the next load with an unchanged plan; only a superseding
-     generation disposes them. *)
+  (* Generation reuse (plugin supervisor): a retained wiring's host
+     survives context close and is reused by the next load with an
+     unchanged plan; only a superseding generation disposes it. *)
   retained : bool ref;
 }
 
@@ -220,6 +220,8 @@ let on_reverse method_name params =
     end
     else Error ("Unknown reverse method: " ^ method_name)
 
+let spawn_host ?runtime () = Plugin_js.spawn ?runtime ~on_reverse ()
+
 let spawn_ocaml_host ~program () =
   Plugin_js.spawn_ocaml ~on_reverse ~program ()
 
@@ -249,24 +251,22 @@ let entrypoint_of (item : plan_item) =
     Error (Plugin.entrypoint_not_found item.target)
   else if Sys.is_directory item.target then
     (* OCaml executable entry wins; a JS-only directory is an
-       explicit migration failure. *)
+       explicit migration failure unless legacy JS is opted in. *)
     match Plugin_ocaml.resolve_server_entry item.target with
     | Some path -> Ok path
     | None -> (
         match (Plugin.resolve_entrypoints ?name:item.name item.target).server with
-        | Some path -> Error (Plugin_ocaml.migration_error path)
+        | Some path ->
+            if Plugin_ocaml.legacy_allowed () then Ok path
+            else Error (Plugin_ocaml.migration_error path)
         | None -> Error (Plugin.entrypoint_not_found item.target))
   else
     match Plugin_ocaml.classify item.target with
-    | Plugin_ocaml.Js_entry ->
+    | Plugin_ocaml.Js_entry when not (Plugin_ocaml.legacy_allowed ()) ->
         Error (Plugin_ocaml.migration_error item.target)
     | Plugin_ocaml.Ocaml_source ->
         Error (Plugin_ocaml.source_error item.target)
-    | Plugin_ocaml.Other ->
-        (* Not executable and not a known source form: it cannot
-           run as an OCaml plugin. *)
-        Error (Plugin_ocaml.migration_error item.target)
-    | Plugin_ocaml.Ocaml_executable -> Ok item.target
+    | _ -> Ok item.target
 
 let features_of (item : plan_item) =
   if is_local_path item.target && Sys.file_exists item.target
@@ -297,12 +297,12 @@ let source_of (item : plan_item) =
 let installed item ~directory ~name =
   { item with target = directory; name }
 
-(* Load every planned plugin: each OCaml plugin spawns its own
-   process; JS entries fail in [entrypoint_of] with a migration
-   error. One plugin's failure is its own failed state; the
-   rest still load, in plan order. *)
-let load ?timeout_ms ?(location = Json.Object []) ?registry_seed
-    ?on_registry_event ?registry:given_registry
+(* Load every planned plugin: OCaml plugins each spawn their
+   own process; JS entries (legacy opt-in only) share one JS
+   host, spawned lazily. One plugin's failure is its own failed
+   state; the rest still load, in plan order. *)
+let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
+    ?registry_seed ?on_registry_event ?registry:given_registry
     ?(state = Json.Object []) (plan : plan) : t =
   let registry =
     match given_registry with
@@ -319,6 +319,21 @@ let load ?timeout_ms ?(location = Json.Object []) ?registry_seed
     if state = Json.Object [] then
       Plugin_transform.registry_seed_json registry
     else state
+  in
+  let host = ref given_host in
+  let host_error = ref None in
+  let ensure_host () =
+    match (!host, !host_error) with
+    | Some host, _ -> Ok host
+    | None, Some message -> Error message
+    | None, None -> (
+        match spawn_host ?runtime () with
+        | Ok spawned ->
+            host := Some spawned;
+            Ok spawned
+        | Error message ->
+            host_error := Some message;
+            Error message)
   in
   let plugins =
     List.map
@@ -364,10 +379,7 @@ let load ?timeout_ms ?(location = Json.Object []) ?registry_seed
               match Plugin_ocaml.classify path with
               | Plugin_ocaml.Ocaml_executable ->
                   spawn_ocaml_host ~program:path ()
-              | Plugin_ocaml.Js_entry | Plugin_ocaml.Other ->
-                  Error (Plugin_ocaml.migration_error path)
-              | Plugin_ocaml.Ocaml_source ->
-                  Error (Plugin_ocaml.source_error path)
+              | _ -> ensure_host ()
             in
             match host_result with
             | Error message -> failed message
@@ -377,7 +389,8 @@ let load ?timeout_ms ?(location = Json.Object []) ?registry_seed
                     ~options:(Json.Object item.options) ~location host ~path
                 with
                 | Error message ->
-                    Plugin_js.shutdown host;
+                    (if host.Plugin_js.runtime = Plugin_js.Ocaml then
+                       Plugin_js.shutdown host);
                     failed message
                 | Ok loaded ->
                     register_artifact_loaded loaded;
@@ -402,7 +415,7 @@ let load ?timeout_ms ?(location = Json.Object []) ?registry_seed
                     })))
       plan.items
   in
-  { plugins; diagnostics = plan.diagnostics; registry;
+  { host = !host; plugins; diagnostics = plan.diagnostics; registry;
     retained = ref false }
 
 let retain wiring = wiring.retained := true
@@ -417,6 +430,7 @@ let shutdown wiring =
           Plugin_js.shutdown host
       | _ -> ()
     in
+    stop wiring.host;
     List.iter (fun (plugin : loaded_plugin) -> stop (plugin : loaded_plugin).host) wiring.plugins
   end
 
@@ -563,9 +577,9 @@ let rec message_of_json : Json.t -> Message.json = function
       Message.Object
         (List.map (fun (key, value) -> (key, message_of_json value)) fields)
 
-(* experimental.artifact providers from OCaml plugins: metadata
-   registered here, callbacks invoked in the plugin process
-   through Plugin_js.artifact_call (bytes base64 on the wire). *)
+(* experimental.artifact providers from JS plugins: metadata
+   registered here, callbacks invoked in the host through
+   Plugin_js.artifact_call (bytes base64 on the wire). *)
 let artifact_providers wiring : Artifact_provider.provider list =
   List.concat_map
     (fun (plugin, (loaded : Plugin_js.loaded)) ->
@@ -1253,6 +1267,9 @@ let registry_slots registry = registry.slots
    keeps the previously running plugin with a failed info. *)
 let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
     (plan : plan) : t =
+  (* Never spawn a JS host eagerly: OCaml plugins spawn their
+     own process in load, legacy JS only on demand there. *)
+  let host = previous.host in
   let revision_of (item : plan_item) =
     match entrypoint_of item with
     | Ok path ->
@@ -1287,7 +1304,8 @@ let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
          | Some host, Some loaded ->
              ignore
                (Plugin_js.dispose ?timeout_ms host ~plugin_id:loaded.id);
-             Plugin_js.shutdown host
+             if host.Plugin_js.runtime = Plugin_js.Ocaml then
+               Plugin_js.shutdown host
          | _ -> ());
   let plugins =
     List.map
@@ -1310,7 +1328,7 @@ let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
                 previous.plugins
             in
             let fresh =
-              load ?timeout_ms ~location ~registry:previous.registry
+              load ?host ?timeout_ms ~location ~registry:previous.registry
                 { items = [ item ]; diagnostics = [] }
             in
             match fresh.plugins with
@@ -1333,12 +1351,29 @@ let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
             | _ -> assert false))
       plan.items
   in
-  { plugins; diagnostics = plan.diagnostics;
+  let host =
+    match host with
+    | Some _ as found -> found
+    | None ->
+        List.find_map
+          (fun plugin ->
+            match (plugin : loaded_plugin).host with
+            | Some h when h.Plugin_js.runtime <> Plugin_js.Ocaml ->
+                Some h
+            | _ -> None)
+          plugins
+  in
+  { host; plugins; diagnostics = plan.diagnostics;
     registry = previous.registry; retained = previous.retained }
 
-(* Process serving [rpc_id]: the plugin that registered it. *)
+(* Host serving [rpc_id]: the plugin that registered it (its
+   own OCaml process or the legacy JS host). *)
 let host_for_rpc wiring ~rpc_id =
-  List.find_map
-    (fun (plugin, (loaded : Plugin_js.loaded)) ->
-      if List.mem rpc_id loaded.rpcs then (plugin : loaded_plugin).host else None)
-    (active wiring)
+  match
+    List.find_map
+      (fun (plugin, (loaded : Plugin_js.loaded)) ->
+        if List.mem rpc_id loaded.rpcs then (plugin : loaded_plugin).host else None)
+      (active wiring)
+  with
+  | Some _ as found -> found
+  | None -> wiring.host

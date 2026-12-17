@@ -8,162 +8,69 @@ let write_file path content =
   output_string channel content;
   close_out channel
 
-(* Compile an OCaml plugin fixture with the SDK (test_sqplugin
-   pattern); the repo root is found by walking up so this works
-   under both dune exec (cwd = repo root) and dune runtest
-   (cwd = _build/default/test). *)
-let repo_root () =
-  let rec go dir depth =
-    if
-      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
-      && Sys.file_exists (Filename.concat dir "dune-project")
-    then dir
-    else if depth = 0 then failwith "repo root not found"
-    else go (Filename.dirname dir) (depth - 1)
-  in
-  go (Sys.getcwd ()) 8
-
-let compile_plugin ~dir ~name source =
-  let repo = repo_root () in
-  write_file (Filename.concat dir (name ^ ".ml")) source;
-  let output = Filename.concat dir name in
-  let command =
-    Printf.sprintf
-      "cp %s %s %s && cd %s && ocamlopt -thread -o %s unix.cmxa \
-       threads.cmxa json.ml plugin_sdk.ml %s"
-      (Filename.quote (Filename.concat repo "lib/json.ml"))
-      (Filename.quote (Filename.concat repo "lib/plugin_sdk.ml"))
-      (Filename.quote dir) (Filename.quote dir) (Filename.quote output)
-      (Filename.quote (name ^ ".ml"))
-  in
-  if Sys.command command <> 0 then failwith ("compile plugin " ^ name);
-  output
-
 let () =
   let dir = Filename.temp_file "plugin-effect" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
-  (* OCaml plugin: hooks/tools/RPC registration, reverse storage
-     and an rpc event emitted during load (on_load). *)
-  let effect_dir = Filename.concat dir "effect" in
-  Unix.mkdir effect_dir 0o755;
-  let effect_plugin =
-    compile_plugin ~dir:effect_dir ~name:"effect_plugin"
-      {|open Plugin_sdk
-
-let set_field name value = function
-  | Json.Object fields ->
-      Json.Object ((name, value) :: List.remove_assoc name fields)
-  | other -> other
-
-let () =
-  serve_server
-    { (default_server ~id:"test.effect") with
-      hooks =
-        [ { domain = "session"; name = "prompt"; provider_id = None;
-            run =
-              (fun event ->
-                match Json.find "text" event with
-                | Some (Json.String text) ->
-                    Ok (set_field "text" (Json.String (text ^ " [effect]")) event)
-                | _ -> Ok event) };
-          { domain = "tool"; name = "execute.before"; provider_id = None;
-            run =
-              (fun event ->
-                let input =
-                  match Json.find "input" event with
-                  | Some value -> value
-                  | None -> Json.Object []
-                in
-                if Json.find "block" input = Some (Json.Bool true) then
-                  Error "blocked by effect plugin"
-                else
-                  Ok
-                    (set_field "input"
-                       (set_field "seen" (Json.Bool true) input)
-                       event)) } ];
-      tools =
-        [ { name = "fxecho"; description = "Effect echo";
-            input = Some (Json.Object [ ("type", Json.String "object") ]);
-            run =
-              (fun ~input ~context:_ ->
-                Ok
-                  (Json.Object
-                     [ ( "content",
-                         Json.String
-                           ("fx:"
-                           ^ match Json.find "text" input with
-                             | Some (Json.String text) -> text
-                             | _ -> "") ) ])) } ];
-      rpcs = [ { id = "test.echo"; methods = [ "ping"; "boom" ] } ];
-      on_load =
-        (fun _ ->
-          match
-            call_host "storage.set"
-              (Json.Object
-                 [ ("key", Json.String "greeting");
-                   ("value", Json.String "hello") ])
-          with
-          | Error message -> Error message
-          | Ok _ -> (
-              match
-                call_host "storage.get"
-                  (Json.Object [ ("key", Json.String "greeting") ])
-              with
-              | Ok (Json.String "hello") ->
-                  emit_rpc_event ~rpc_id:"test.echo" ~name:"ticked"
-                    (Json.Object [ ("n", Json.Number "1") ]);
-                  Ok ()
-              | Ok _ -> Error "storage round-trip failed"
-              | Error message -> Error message));
-      on_rpc =
-        (fun ~rpc_id:_ ~method_name input ->
-          match method_name with
-          | "ping" ->
-              if Json.find "bad" input = Some (Json.Bool true) then
-                Error
-                  (rpc_error
-                     ~data:(Json.Object [ ("why", Json.Number "1") ])
-                     "echo.bad" "bad input")
-              else
-                Ok
-                  (Json.Object
-                     [ ( "pong",
-                         match Json.find "text" input with
-                         | Some value -> value
-                         | None -> Json.Null ) ])
-          | "boom" -> Error (rpc_error "rpc.internal" "RPC call failed")
-          | _ -> Error (rpc_error "rpc.internal" "RPC call failed")) }
+  (* Effect-form plugin: imports the host "effect" module, registers
+     hooks/tools/RPC inside Effect.gen, uses reverse storage. *)
+  let effect_plugin = Filename.concat dir "effect.mjs" in
+  write_file effect_plugin
+    {|import { Effect } from "effect";
+import { define } from "@opencode/plugin/effect/plugin";
+export default define({
+  id: "test.effect",
+  effect: (ctx) => Effect.gen(function* () {
+    yield* ctx.session.hook("prompt", (event) =>
+      Effect.sync(() => { event.text += " [effect]"; }));
+    yield* ctx.tool.hook("execute.before", (event) =>
+      event.input && event.input.block
+        ? Effect.fail(new Error("blocked by effect plugin"))
+        : Effect.sync(() => { event.input = { ...event.input, seen: true }; }));
+    yield* ctx.tool.transform((editor) => {
+      editor.add({
+        name: "fxecho",
+        description: "Effect echo",
+        input: { type: "object" },
+        execute: (input) => Effect.succeed({ content: "fx:" + input.text }),
+      });
+    });
+    const reg = yield* ctx.rpc.register(
+      { id: "test.echo",
+        methods: {
+          ping: { input: {}, output: {}, errors: { "echo.bad": {} } },
+          boom: { input: {}, output: {} },
+        },
+        events: { ticked: { schema: {} } } },
+      {
+        ping: (input, context) => input.bad
+          ? Effect.fail(context.error("echo.bad", "bad input", { why: 1 }))
+          : Effect.succeed({ pong: input.text }),
+        boom: () => Effect.die(new Error("kaboom")),
+      });
+    yield* ctx.storage.set("greeting", "hello");
+    const greeting = yield* ctx.storage.get("greeting");
+    if (greeting !== "hello") yield* Effect.die(new Error("storage round-trip failed"));
+    yield* reg.events.emit("ticked", { n: 1 });
+    yield* Effect.addFinalizer(() => Effect.sync(() => {}));
+  }),
+});
 |};
-  in
-  (* Second OCaml plugin calling the first plugin's RPC through
-     the host (rpc.call reverse) during its own load. *)
-  let promise_dir = Filename.concat dir "promise" in
-  Unix.mkdir promise_dir 0o755;
-  let promise_plugin =
-    compile_plugin ~dir:promise_dir ~name:"promise_plugin"
-      {|open Plugin_sdk
-
-let () =
-  serve_server
-    { (default_server ~id:"test.promise") with
-      on_load =
-        (fun _ ->
-          match
-            call_host "rpc.call"
-              (Json.Object
-                 [ ("rpcID", Json.String "test.echo");
-                   ("method", Json.String "ping");
-                   ("input", Json.Object [ ("text", Json.String "hi") ]) ])
-          with
-          | Ok reply when Json.find "pong" reply = Some (Json.String "hi") ->
-              Ok ()
-          | Ok _ -> Error "rpc client failed"
-          | Error message -> Error message) }
+  (* Promise-form plugin calling the effect plugin's RPC (client)
+     and emitting through its own registration. *)
+  let promise_plugin = Filename.concat dir "promise.mjs" in
+  write_file promise_plugin
+    {|export default {
+  id: "test.promise",
+  setup: async (ctx) => {
+    const client = ctx.rpc({ id: "test.echo", methods: { ping: {} }, events: {} });
+    const reply = await client.ping({ text: "hi" });
+    if (reply.pong !== "hi") throw new Error("rpc client failed");
+    return async () => {};
+  },
+};
 |};
-  in
   let storage = Hashtbl.create 4 in
-  let effect_host = ref None in
   let on_reverse method_name params =
     match method_name with
     | "storage.set" ->
@@ -177,41 +84,19 @@ let () =
         | Some (Json.String key) ->
             Ok (Option.value (Hashtbl.find_opt storage key) ~default:Json.Null)
         | _ -> Error "bad storage.get")
-    | "rpc.call" -> (
-        match !effect_host with
-        | None -> Error "rpc host not ready"
-        | Some host -> (
-            let rpc_id =
-              match Json.find "rpcID" params with
-              | Some (Json.String value) -> value
-              | _ -> ""
-            in
-            let method_name =
-              match Json.find "method" params with
-              | Some (Json.String value) -> value
-              | _ -> ""
-            in
-            let input =
-              match Json.find "input" params with
-              | Some value -> value
-              | None -> Json.Null
-            in
-            match Plugin_js.rpc_call host ~rpc_id ~method_name ~input with
-            | Ok result -> Ok result
-            | Error failure -> Error failure.message))
     | _ -> Error ("unknown reverse method: " ^ method_name)
   in
   let host =
-    match Plugin_js.spawn_ocaml ~on_reverse ~program:effect_plugin () with
+    match Plugin_js.spawn ~on_reverse () with
     | Ok host -> host
     | Error message -> failwith ("spawn: " ^ message)
   in
-  effect_host := Some host;
   let loaded =
     match Plugin_js.load host ~path:effect_plugin with
     | Ok loaded -> loaded
     | Error message -> failwith ("effect load: " ^ message)
   in
+  check "effect form" (loaded.form = Plugin_js.Effect_form);
   check "effect rpcs" (loaded.rpcs = [ "test.echo" ]);
   check "effect tools"
     (List.map (fun (t : Plugin_js.tool_info) -> t.name) loaded.tools
@@ -223,7 +108,7 @@ let () =
        (fun event ->
          Json.find "type" event = Some (Json.String "rpc.test.echo.ticked"))
        events);
-  (* hook + tool through plugin callbacks *)
+  (* hook + tool through effect callbacks *)
   (match
      Plugin_js.trigger_hook host ~plugin_id:"test.effect" ~domain:"session"
        ~name:"prompt" (Json.Object [ ("text", Json.String "hello") ])
@@ -291,15 +176,11 @@ let () =
          (failure.type_ = "rpc.unavailable"
           && failure.message = "RPC is unavailable: missing")
    | Ok _ -> failwith "rpc missing should fail");
-  (* second plugin uses RPC client against the first plugin *)
-  (match Plugin_js.spawn_ocaml ~on_reverse ~program:promise_plugin () with
-   | Error message -> failwith ("promise spawn: " ^ message)
-   | Ok promise_host -> (
-       (match Plugin_js.load promise_host ~path:promise_plugin with
-        | Ok loaded -> check "promise id" (loaded.id = "test.promise")
-        | Error message -> failwith ("promise load: " ^ message));
-       Plugin_js.shutdown promise_host));
-  (* dispose: RPC registration goes away *)
+  (* promise plugin uses RPC client against the effect plugin *)
+  (match Plugin_js.load host ~path:promise_plugin with
+   | Ok loaded -> check "promise form" (loaded.form = Plugin_js.Promise_form)
+   | Error message -> failwith ("promise load: " ^ message));
+  (* dispose runs scope finalizers: RPC registration goes away *)
   (match Plugin_js.dispose host ~plugin_id:"test.effect" with
    | Ok () -> ()
    | Error message -> failwith ("dispose: " ^ message));

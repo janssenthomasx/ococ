@@ -16,7 +16,8 @@ let write_file path content =
   close_out channel
 
 let () =
-  (* OCaml-only: never spawn Bun/Node for JS entries. *)
+  (* Product default: OCaml-only, never spawn Bun/Node for JS. *)
+  Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "ocaml";
   let root = Filename.temp_file "sqplugin" "" in
   Sys.remove root;
   Unix.mkdir root 0o755;
@@ -24,18 +25,7 @@ let () =
   Unix.mkdir plugin_dir 0o755;
   (* Compile the shipped example with the SDK, as a plugin
      author would. *)
-  (* Repo root by walking up: dune runtest cwd is _build/default/test. *)
-  let repo =
-    let rec go dir depth =
-      if
-      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
-      && Sys.file_exists (Filename.concat dir "dune-project")
-    then dir
-      else if depth = 0 then failwith "repo root not found"
-      else go (Filename.dirname dir) (depth - 1)
-    in
-    go (Sys.getcwd ()) 8
-  in
+  let repo = Sys.getcwd () in
   let compile source output =
     let command =
       Printf.sprintf
@@ -75,6 +65,7 @@ let () =
          (match plugin.host with
           | Some host -> host.Plugin_js.runtime = Plugin_js.Ocaml
           | None -> false);
+       check "no legacy JS host" (wiring.host = None);
        (match
           Plugin_wiring.trigger wiring ~domain:"session" ~name:"prompt"
             (Json.Object [ ("text", Json.String "hello") ])
@@ -127,7 +118,7 @@ let () =
   (match wiring.plugins with
    | [ plugin ] ->
        check "js plugin not loaded" (plugin.loaded = None);
-       check "js plugin no host" (plugin.host = None);
+       check "js plugin no host" (plugin.host = None && wiring.host = None);
        (match plugin.info.state with
         | Plugin.Failed { error; _ } ->
             check "migration error explicit"
