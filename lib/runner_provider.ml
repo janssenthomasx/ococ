@@ -2961,12 +2961,102 @@ let optimize_system config (request : Session_runner.request)
         let str_field =
           Message.Object [ ("type", Message.String "string") ]
         in
+        (* v2.5.1 binary catalog rendering (captured): partial
+           catalog header, multiline search signature, namespace
+           tool counts. The instructions-source delta machinery
+           keeps its block codec for change detection, but the
+           initial / full-replacement text shown to the model is
+           this rendering, not the source-HEAD Namespaces form. *)
+        let v251_catalog entries =
+          System_prompt.codemode_catalog
+            ({
+               System_prompt.path = "classify";
+               description = "";
+               signature = "";
+               pinned = false;
+               namespace_description = [];
+             }
+            :: List.filter_map
+                 (fun (entry : Codemode_exec.tool_entry) ->
+                   if
+                     List.mem entry.path
+                       [
+                         "automation.resume";
+                         "opencode.session.prompt";
+                         "opencode.list_mcp_events";
+                       ]
+                   then None
+                   else
+                     Some
+                       {
+                         System_prompt.path = entry.path;
+                         description = entry.description;
+                         signature = entry.signature;
+                         pinned =
+                           entry.pinned
+                           && not
+                                (List.mem entry.path
+                                   [
+                                     "generate_image";
+                                     "generate_video";
+                                     "opencode.session.create";
+                                   ]);
+                         namespace_description =
+                           entry.namespace_description;
+                       })
+                 entries)
+        in
+        let catalog_output_schemas =
+          [
+            ( "opencode_session_move",
+              output_schema
+                [
+                  ( "sessionID",
+                    Message.Object
+                      [
+                        ("type", Message.String "string");
+                        ("pattern", Message.String "^ses");
+                      ] );
+                  ("directory", str_field);
+                ]
+                [ "sessionID"; "directory" ] );
+            ( "opencode_worktree_create",
+              output_schema [ ("directory", str_field) ] [ "directory" ] );
+            ( "opencode_worktree_list",
+              output_schema
+                [
+                  ( "worktrees",
+                    Message.Object
+                      [
+                        ("type", Message.String "array");
+                        ( "items",
+                          output_schema
+                            [
+                              ("directory", str_field);
+                              ("strategy", str_field);
+                            ]
+                            [ "directory" ] );
+                      ] );
+                ]
+                [ "worktrees" ] );
+            ( "opencode_worktree_remove",
+              output_schema
+                [
+                  ("directory", str_field);
+                  ( "removed",
+                    Message.Object [ ("type", Message.String "boolean") ] );
+                ]
+                [ "directory"; "removed" ] );
+          ]
+        in
         let catalog =
           if List.mem "execute" tools && config.catalog_state <> None then
             let state = Option.get config.catalog_state in
             let entries =
               Codemode_exec.registry_entries ~mode:config.catalog_mode
-                ~input_schemas:tool_schemas ~gates:config.catalog_gates
+                ~input_schemas:tool_schemas
+                ~output_schemas:catalog_output_schemas
+                ~gates:config.catalog_gates
                 ?artifact_description:
                   config.catalog_artifact_description
                 ~image:config.catalog_image ~video:config.catalog_video
@@ -2996,6 +3086,20 @@ let optimize_system config (request : Session_runner.request)
             let text =
               Instructions.render_update_sources [ source ] !state delta
             in
+            let replacement_prefix =
+              "Code Mode catalog updated. This catalog replaces the \
+               previous one:\n\n"
+            in
+            let text =
+              if text = "" then text
+              else if !state = [] then v251_catalog entries
+              else if
+                String.length text >= String.length replacement_prefix
+                && String.sub text 0 (String.length replacement_prefix)
+                   = replacement_prefix
+              then replacement_prefix ^ v251_catalog entries
+              else text
+            in
             (match config.catalog_state_on_change with
              | Some persist ->
                  persist delta
@@ -3023,95 +3127,14 @@ let optimize_system config (request : Session_runner.request)
             let entries =
               Codemode_exec.registry_entries ~mode:config.catalog_mode
                 ~input_schemas:tool_schemas
-                ~output_schemas:
-                  [
-                    ( "opencode_session_move",
-                      output_schema
-                        [
-                          ( "sessionID",
-                            Message.Object
-                              [
-                                ("type", Message.String "string");
-                                ("pattern", Message.String "^ses");
-                              ] );
-                          ("directory", str_field);
-                        ]
-                        [ "sessionID"; "directory" ] );
-                    ( "opencode_worktree_create",
-                      output_schema [ ("directory", str_field) ]
-                        [ "directory" ] );
-                    ( "opencode_worktree_list",
-                      output_schema
-                        [
-                          ( "worktrees",
-                            Message.Object
-                              [
-                                ("type", Message.String "array");
-                                ( "items",
-                                  output_schema
-                                    [
-                                      ("directory", str_field);
-                                      ("strategy", str_field);
-                                    ]
-                                    [ "directory" ] );
-                              ] );
-                        ]
-                        [ "worktrees" ] );
-                    ( "opencode_worktree_remove",
-                      output_schema
-                        [
-                          ("directory", str_field);
-                          ( "removed",
-                            Message.Object
-                              [ ("type", Message.String "boolean") ] );
-                        ]
-                        [ "directory"; "removed" ] );
-                  ]
+                ~output_schemas:catalog_output_schemas
                 ~gates:config.catalog_gates
                 ?artifact_description:
                   config.catalog_artifact_description
                 ~image:config.catalog_image ~video:config.catalog_video
                 ~extra_entries:!simulated_catalog_entries ()
             in
-            [
-              System_prompt.codemode_catalog
-                ({
-                   System_prompt.path = "classify";
-                   description = "";
-                   signature = "";
-                   pinned = false;
-                   namespace_description = [];
-                 }
-                :: List.filter_map
-                     (fun (entry : Codemode_exec.tool_entry) ->
-                       if
-                         List.mem entry.path
-                           [
-                             "automation.resume";
-                             "opencode.session.prompt";
-                             "opencode.list_mcp_events";
-                           ]
-                       then None
-                       else
-                         Some
-                           {
-                             System_prompt.path = entry.path;
-                             description = entry.description;
-                             signature = entry.signature;
-                             pinned =
-                               entry.pinned
-                               && not
-                                    (List.mem entry.path
-                                       [
-                                         "generate_image";
-                                         "generate_video";
-                                         "opencode.session.create";
-                                       ]);
-                             namespace_description =
-                               entry.namespace_description;
-                           })
-                     entries);
-            ]
+            [ v251_catalog entries ]
           else []
         in
         let skills =

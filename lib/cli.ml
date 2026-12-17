@@ -9121,6 +9121,17 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                      (Connect_exec.integrations executor)
                    |> fun state -> Tui_app.open_dialog state Tui_app.Connect
                | None -> state));
+          on_connect_prompt_warning =
+            (fun state ->
+              (* promptModelWarning entry: DialogIntegration with
+                 no onConnected return -- signing in just closes *)
+              (match connect_executor with
+               | Some executor ->
+                   Connect_exec.set_on_connected executor None;
+                   Tui_app.set_integrations state
+                     (Connect_exec.integrations executor)
+                   |> fun state -> Tui_app.open_dialog state Tui_app.Connect
+               | None -> state));
           on_mcp_sign_in =
             (fun state integration ->
               match connect_executor with

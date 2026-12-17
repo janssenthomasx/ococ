@@ -1039,6 +1039,7 @@ type hooks = {
   on_theme_selected : string -> unit;
   on_shell : string -> (unit, string) result;
   on_connect_selected : Tui_app.state -> string -> Tui_app.state;
+  on_connect_prompt_warning : Tui_app.state -> Tui_app.state;
   (* Connect executor: performs the action and returns the next
      state (attempt fed in, toast, dialog closed, model picker);
      on_connect_poll is the 500ms attempt poll tick, returning
@@ -1115,6 +1116,7 @@ let default_hooks =
     on_theme_selected = (fun _ -> ());
     on_shell = (fun _ -> Ok ());
     on_connect_selected = (fun state _ -> state);
+    on_connect_prompt_warning = (fun state -> state);
     on_connect_action = (fun state _ -> state);
     on_connect_poll = (fun state -> (state, false));
     on_setting_changed = (fun _ _ -> ());
@@ -2790,6 +2792,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Connect_selected value ->
              state := hooks.on_connect_selected !state value;
              loop ()
+         | Connect_prompt_warning ->
+             state := hooks.on_connect_prompt_warning !state;
+             loop ()
          | ( Connect_method_selected _ | Connect_key_submit _
            | Connect_account_activate _ | Connect_account_rename _
            | Connect_account_delete _ | Connect_oauth_open _
@@ -2837,16 +2842,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               | Ok () -> ()
               | Error message ->
                   state :=
-                    Tui_app.set_toast !state
-                      (Some (Tui_dialogs.rename_error message)));
+                    Tui_app.show_toast !state
+                      (Tui_screens.toast_make
+                         ~variant:Tui_screens.Toast_error ~duration_ms:5000
+                         (Tui_dialogs.rename_error message)));
              loop ()
          | Session_delete session_id ->
              (match hooks.on_session_delete session_id with
               | Ok () -> ()
               | Error message ->
                   state :=
-                    Tui_app.set_toast !state
-                      (Some ("Failed to delete session: " ^ message)));
+                    Tui_app.show_toast !state
+                      (Tui_screens.toast_make
+                         ~variant:Tui_screens.Toast_error ~duration_ms:5000
+                         ("Failed to delete session: " ^ message)));
              loop ()
          | Session_pin_toggle session_id ->
              hooks.on_session_pin_toggle session_id;

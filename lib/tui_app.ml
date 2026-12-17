@@ -247,6 +247,7 @@ type action =
   | Composer_interrupt of Tui_sidebar.composer_tab_id * int
   | Open_editor of string
   | Connect_selected of string
+  | Connect_prompt_warning
   | Connect_method_selected of string * string
   | Connect_key_submit of string * string
   | Connect_account_activate of string
@@ -2795,7 +2796,29 @@ let submit_prompt_inner state text =
   | Some [] ->
       ( set_toast state (Some "Usage: /secret <NAME>"), Continue )
   | None ->
-  if is_running state then
+  if (tui state).Tui.model = "" then
+    (* prompt/index.tsx promptModelWarning: no model selection ->
+       warning toast (3000ms); DialogIntegration opens only when
+       no provider is connected (useConnected), and signing in
+       there just closes (no model-picker return). The prompt is
+       not submitted and no user message is added. *)
+    let connected =
+      List.exists
+        (fun (item : Connect.integration) -> item.connections <> [])
+        state.integrations
+      || List.exists
+           (fun (model : Tui_dialog.model_entry) ->
+             model.provider_id <> "opencode")
+           state.models
+    in
+    let state =
+      show_toast state
+        (Tui_screens.toast_make ~variant:Tui_screens.Toast_warning
+           ~duration_ms:3000 "Connect an integration to send prompts")
+    in
+    if connected then (state, Continue)
+    else (open_dialog state Connect, Connect_prompt_warning)
+  else if is_running state then
     (* runtime.queue: a prompt submitted mid-turn queues, it does
        not start a parallel turn *)
     ( { state with
