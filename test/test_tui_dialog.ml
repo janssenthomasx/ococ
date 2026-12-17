@@ -57,13 +57,13 @@ let () =
   let leader, action =
     Tui_dialog.global_step Tui_dialog.Idle (Tui_dialog.Char "\024")
   in
-  assert (leader = Tui_dialog.Leader_pending && action = Tui_dialog.Leader_armed);
+  assert (match leader with Tui_dialog.Leader_pending _ -> action = Tui_dialog.Leader_armed | Idle -> false);
   let leader, action =
     Tui_dialog.global_step leader (Tui_dialog.Char "m")
   in
   assert (leader = Tui_dialog.Idle && action = Tui_dialog.Run_command "model.list");
   let _, action =
-    Tui_dialog.global_step Tui_dialog.Leader_pending (Tui_dialog.Char "l")
+    Tui_dialog.global_step (Tui_dialog.Leader_pending (Unix.gettimeofday () +. 2.0)) (Tui_dialog.Char "l")
   in
   assert (action = Tui_dialog.Run_command "session.list");
   (* model dialog *)
@@ -109,14 +109,11 @@ let () =
   assert (contains text "Build agent");
   (* session dialog is large, footer actions present *)
   let dialog =
-    Tui_dialog.session_dialog ~color_enabled:false ~current:"ses_1"
+    Tui_dialog.session_dialog ~color_enabled:false ~current:"ses_1" ~tabs_enabled:false ~directory:"/tmp/proj" ~project_id:"proj1" ~project_name:"proj"
       [
-        {
-          Tui_dialog.id = "ses_1";
-          title = "Fix tests";
-          category = "Today";
-          footer = None;
-        };
+        Tui_dialog.make_session_entry ~directory:"/tmp/proj" ~project_id:"proj1" ~id:"ses_1" ~title:"Fix tests"
+          ~updated_ms:(Int64.of_float (Unix.gettimeofday () *. 1000.))
+          ();
       ]
   in
   assert (dialog.size = Tui_dialog.Large);

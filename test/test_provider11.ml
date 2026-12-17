@@ -226,8 +226,8 @@ let () =
       ~status:429 ~headers:[ ("x-provider-trace", "trace-1") ] body
   in
   check "transport retains body/url"
-    (transport_error.retained_body = Some body
-    && transport_error.retained_url = Some "https://provider.test/v1");
+    (transport_error.body = Some body
+    && (match transport_error.http with Some h -> h.url = "https://provider.test/v1" | None -> false));
   let session_error = RP.error_of_transport transport_error in
   check "session provider_error retains body/http"
     (session_error.body = Some body
@@ -239,8 +239,8 @@ let () =
     (routed.body = Some body && routed.http <> None);
   let of_provider = Provider_transport.of_provider_error classified in
   check "of_provider_error retains body/url/headers"
-    (of_provider.retained_body = Some body
-    && of_provider.retained_url = Some "https://provider.test/responses"
+    (of_provider.body = Some body
+    && (match of_provider.http with Some h -> h.url = "https://provider.test/responses" | None -> false)
     && List.assoc_opt "x-provider-trace" of_provider.headers
        = Some "trace-1");
 

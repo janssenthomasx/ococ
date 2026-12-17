@@ -129,23 +129,17 @@ let () =
   let state = Tui_live.request_permission state request in
   assert (Tui_live.awaiting_permission state);
   let footer = render state in
-  assert (contains footer "Permission required: edit");
-  assert (contains footer "src/main.ml");
-  assert (contains footer "› Allow once");
+  assert (contains footer "Permission required");
+  assert (contains footer "Edit src/main.ml");
+  assert (contains footer "Allow once");
   assert (contains footer "Always allow");
   assert (contains footer "Reject");
+  (* right cycles to Always: body switches to always patterns,
+     enter replies immediately (no Confirm stage) *)
   let state, action = Tui_live.step_term_event state right in
-  assert (action = Tui_live.Continue);
-  assert (contains (render state) "› Always allow");
-  let state, action = Tui_live.step_term_event state enter in
   assert (action = Tui_live.Continue);
   assert (contains (render state) "always allow the following patterns");
   assert (contains (render state) "- src/*");
-  assert (contains (render state) "› Confirm");
-  (* esc cancels back to the option stage *)
-  let state, _ = Tui_live.step_term_event state esc in
-  assert (contains (render state) "› Always allow");
-  let state, _ = Tui_live.step_term_event state enter in
   let state, action = Tui_live.step_term_event state enter in
   (match action with
    | Tui_live.Permission_reply reply ->
@@ -153,24 +147,14 @@ let () =
        assert (reply.request_id = request.id)
    | _ -> assert false);
   assert (not (Tui_live.awaiting_permission state));
-  (* reject stage collects feedback *)
+  (* root-session reject replies immediately, no feedback stage *)
   let state = Tui_live.request_permission state request in
   let state, _ = Tui_live.step_term_event state right in
   let state, _ = Tui_live.step_term_event state right in
-  assert (contains (render state) "› Reject");
-  let state, _ = Tui_live.step_term_event state enter in
-  let state, _ =
-    Tui_live.step_term_event state (`Key (`ASCII 'n', []))
-  in
-  let state, _ =
-    Tui_live.step_term_event state (`Key (`ASCII 'o', []))
-  in
-  assert (contains (render state) "no");
   let _, action = Tui_live.step_term_event state enter in
   (match action with
    | Tui_live.Permission_reply reply ->
-       assert (reply.decision = Permission.Reject);
-       assert (reply.message = Some "no")
+       assert (reply.decision = Permission.Reject)
    | _ -> assert false);
 
   (* mock transport drive: renders per event, permission ask mid-turn *)

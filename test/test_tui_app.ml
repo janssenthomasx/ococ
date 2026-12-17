@@ -312,7 +312,8 @@ let () =
       ~resources:[ "src/main.ml" ] ~save:[ "src/*" ] ()
   in
   let state = Tui_app.request_permission state request in
-  assert (contains (render state) "Permission required: edit");
+  assert (contains (render state) "Permission required");
+  assert (contains (render state) "Edit src/main.ml");
   let state, action = Tui_app.step_term_event state enter in
   (match action with
    | Tui_app.Permission_reply reply ->

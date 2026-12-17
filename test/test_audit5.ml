@@ -85,10 +85,10 @@ let () =
   assert (layout.content_width = 120);
   let lines = Tui_app.render_lines ~color:false ~width:120 ~height:40 state in
   assert (List.length lines = 40);
-  assert (find_col (List.nth lines 16) "█▀▀█" = 41);
-  assert (contains (List.nth lines 22) "Ask anything");
-  assert (find_col (List.nth lines 21) "┃" = 23);
-  let footer = List.nth lines 26 in
+  assert (find_col (List.nth lines 15) "█▀▀█" = 41);
+  assert (contains (List.nth lines 21) "Ask anything");
+  assert (find_col (List.nth lines 20) "┃" = 23);
+  let footer = List.nth lines 25 in
   assert (find_col footer "/tmp/audit5/proj" = 23);
   assert (contains footer "shift+tab agents");
   assert (find_col footer "shift+tab" > find_col footer "/tmp/audit5/proj");

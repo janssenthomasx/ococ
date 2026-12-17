@@ -902,7 +902,8 @@ let resolve_entry path =
 
 (* Buffered host line reader over the raw fd: input_line would
    pre-buffer bytes the dialog clear/set poll must see. *)
-let host_read_line ic inbuf pending_lines =
+let host_read_line ?(timeout_s = 120.) ic inbuf pending_lines =
+  let deadline = Unix.gettimeofday () +. timeout_s in
   let take_line () =
     match String.index_opt !inbuf '\n' with
     | Some at ->
@@ -922,14 +923,19 @@ let host_read_line ic inbuf pending_lines =
         | Some _ as line -> line
         | None ->
             let chunk = Bytes.create 4096 in
-            (match
-               Unix.read (Unix.descr_of_in_channel ic) chunk 0 4096
-             with
+            let fd = Unix.descr_of_in_channel ic in
+            let remaining = deadline -. Unix.gettimeofday () in
+            if remaining <= 0. then None
+            else
+              match Unix.select [ fd ] [] [] remaining with
+              | [], _, _ -> None
+              | _ -> (
+                  match Unix.read fd chunk 0 4096 with
              | 0 -> None
              | count ->
-                 inbuf := !inbuf ^ Bytes.sub_string chunk 0 count;
-                 go ()
-             | exception Unix.Unix_error _ -> None))
+                      inbuf := !inbuf ^ Bytes.sub_string chunk 0 count;
+                      go ()
+                  | exception Unix.Unix_error _ -> None))
   in
   go ()
 
@@ -1004,6 +1010,17 @@ let load ?(version = "2.5.1") entry =
           (Unix.environment ())
       in
       let pid = Unix.process_full_pid (ic, oc, _ec) in
+      (* drain stderr so a chatty/crashing host cannot block on a
+         full pipe while we wait for its stdout protocol lines *)
+      ignore
+        (Thread.create
+           (fun () ->
+             try
+               while true do
+                 ignore (input_line _ec)
+               done
+             with End_of_file | Sys_error _ -> ())
+           ());
       (* setup may ui.dialog.show before the TUI exists: queue
          the fire-and-forget show for the TUI to present after
          startup (the original shows it during activation).

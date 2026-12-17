@@ -23,11 +23,12 @@ let () =
       diff_source_detail = Some "vs main";
       diff_branch_search =
         (fun search ->
-          List.filter
+          Ok
+            (List.filter
             (fun name ->
-              search = ""
-              || System_prompt.contains name search)
-            branches);
+               search = ""
+               || System_prompt.contains name search)
+             branches));
     }
   in
   let tui =
@@ -39,6 +40,7 @@ let () =
     |> fun state -> Tui_app.set_screens state screens
   in
   let state = Tui_app.open_dialog state Tui_app.Diff_base in
+  let state = Tui_app.tick ~now:(Unix.gettimeofday () +. 1.) state in
   let selected state =
     match state.Tui_app.dialog with
     | Some (_, dialog) ->
@@ -68,6 +70,7 @@ let () =
   check "diff_base recorded" (state.screens.diff_base = Some "origin/dev");
   (* Typing re-searches: filter "feature" leaves one branch. *)
   let state = Tui_app.open_dialog state Tui_app.Diff_base in
+  let state = Tui_app.tick ~now:(Unix.gettimeofday () +. 1.) state in
   let type_text state text =
     String.fold_left
       (fun state c ->
@@ -75,6 +78,8 @@ let () =
       state text
   in
   let state = type_text state "feature" in
+  let state = Tui_app.tick ~now:(Unix.gettimeofday () +. 1.) state in
+  let state = Tui_app.tick ~now:(Unix.gettimeofday () +. 2.) state in
   check "filter re-searches" (selected state = Some "feature/x");
   (match state.Tui_app.dialog with
    | Some (_, dialog) ->

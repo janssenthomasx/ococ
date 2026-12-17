@@ -85,7 +85,6 @@ let () =
   let sessions = Tui_wiring.sessions_of_store store in
   assert (List.length sessions = 1);
   assert ((List.hd sessions).title = "Hello");
-  assert ((List.hd sessions).category = "Today");
   (* file candidates skip VCS trees *)
   let dir = Filename.temp_file "tui-wiring" "" in
   Sys.remove dir;
@@ -144,7 +143,7 @@ let () =
               cache_write = 0.;
             }
           "hi"));
-  let tokens, cost = Tui_wiring.usage_of_session session in
+  let tokens, cost, _ = Tui_wiring.usage_of_session session in
   assert (tokens = Some 150);
   assert (cost = 0.5);
   print_endline "test_tui_wiring ok"

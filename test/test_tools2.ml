@@ -355,20 +355,25 @@ let test_artifact () =
       Artifact_provider.id = "art_123456";
       title = "My Page";
       entry = "index.html";
+      visibility = "private";
+      destination = "console:ws";
+      manifest = Json.Object [];
       assets = [ ("index.html", "hello") ];
+      server_files = [];
+      receipt = None;
       session_id = None;
     }
   in
   (match provider.create input with
-  | Ok url -> check "console url" (url = "https://console.example/a")
+  | Ok published -> check "console url" (published.url = Some "https://console.example/a")
   | Error message -> failwith message);
   check "slug stored"
     (Hashtbl.find_opt storage "artifact-slug:art_123456"
     = Some "my-page-123456");
-  (match provider.read "art_123456" with
+  (match provider.read "art_123456" None with
   | Ok [ ("index.html", "<h1>hi</h1>") ] -> ()
   | _ -> failwith "console read");
-  (match provider.delete "art_123456" with
+  (match provider.delete "art_123456" None with
   | Ok () -> check "slug removed" (Hashtbl.find_opt storage "artifact-slug:art_123456" = None)
   | Error message -> failwith message);
   (* entry refusal *)

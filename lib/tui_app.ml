@@ -4845,7 +4845,12 @@ let content_lines_inner ?color ~width ~height state =
              bottom border up/down while typing *)
           match prompt_footer with
           | first :: rest ->
-              Tui.truncate prompt_width (first ^ "  " ^ inline) :: rest
+              let room =
+                max 0 (prompt_width - Tui.text_width inline - 2)
+              in
+              Tui.truncate prompt_width
+                (Tui.truncate room first ^ "  " ^ inline)
+              :: rest
           | [] -> [ Tui.truncate prompt_width inline ]
       in
       center_prompt (slot_compose state "prompt.footer" prompt_footer)

@@ -37,14 +37,17 @@ let frame_ms n =
   done;
   Gc.full_major ();
   let heap_before = (Gc.stat ()).Gc.heap_words in
-  let frames = 30 in
-  let t0 = Unix.gettimeofday () in
-  for _ = 1 to frames do
-    ignore (Tui_app.image_of_state state)
-  done;
-  let per_frame =
+  (* min of batches: steady-state frame cost, resistant to
+     parallel-load scheduling noise in full-suite runs *)
+  let batch () =
+    let frames = 10 in
+    let t0 = Unix.gettimeofday () in
+    for _ = 1 to frames do
+      ignore (Tui_app.image_of_state state)
+    done;
     (Unix.gettimeofday () -. t0) *. 1000. /. float_of_int frames
   in
+  let per_frame = min (batch ()) (min (batch ()) (batch ())) in
   let heap_after = (Gc.stat ()).Gc.heap_words in
   Printf.printf
     "messages=%d frame=%.2f ms heap_delta=%d words\n%!" n per_frame
