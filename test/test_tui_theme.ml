@@ -76,7 +76,9 @@ let () =
   let colored = Tui.render ~width:80 ~height:24 state in
   assert (contains colored "\027[38;2;128;128;128m");
   assert (contains colored "\027[38;2;255;255;255m");
-  assert (contains colored "\027[38;2;245;167;66m");
+  (* variant label: feedback.warning bold (metadata.tsx), one combined
+     SGR segment since the ghost-band fix *)
+  assert (contains colored "\027[1;38;2;245;167;66m");
   assert (contains colored "\027[48;2;32;32;32m");
   assert (contains colored "Ask anything…");
   let plain = Tui.render ~color:false ~width:80 ~height:24 state in

@@ -74,8 +74,10 @@ let () =
   let lines = lines_of ~width:80 ~height:40 img in
   assert (col_of (List.nth lines 11) "Search models" = 14);
   assert (col_of (List.nth lines 11) "esc" = 63);
-  assert (row_of lines "Free" = 13);
-  assert (col_of (List.nth lines 13) "Free" = 14);
+  (* favorite model heads the Favorites section and leaves the listed
+     Free group (dialog-model.tsx toOptions/listed) *)
+  assert (row_of lines "Favorites" = 13);
+  assert (col_of (List.nth lines 13) "Favorites" = 14);
   (* first row active: bar at box edge, title at list inset *)
   assert (row_of lines "Ember Free" = 14);
   assert (col_of (List.nth lines 14) "┃" = 10);
