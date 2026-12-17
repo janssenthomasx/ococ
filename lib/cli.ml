@@ -2043,6 +2043,12 @@ type context = {
      (root_tui); run once by the startup thread, merging plugin
      agents/catalog/commands into this context. *)
   deferred_plugin_load : (unit -> unit) option ref;
+  (* Catalog load deferred off the TUI first frame (root_tui):
+     decoding the models.dev snapshot (marshal cache hit included)
+     took ~0.5s before any paint. The startup thread runs this;
+     a turn submitted before it lands waits in ensure_catalog. *)
+  deferred_catalog_load : (unit -> unit) option ref;
+  catalog_mutex : Mutex.t;
   (* Session deep state (inbox/fork/move/revert/form), shared by
      the server handlers and the goal plugin's compact admission,
      attached to the database when wired. *)
@@ -2233,7 +2239,7 @@ let load_config_only () =
     (paths, loaded.Config_load.config, loaded.Config_load.entries)
   with _ -> (paths, Config.empty, [])
 
-let load_context ?(defer_plugins = false) () =
+let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
   let paths = Global_paths.current () in
   let start = Sys.getcwd () in
   let config, config_entries =
@@ -2298,15 +2304,24 @@ let load_context ?(defer_plugins = false) () =
      providers/models overlaid, then the free-model transforms so
      signed-out opencode free models are enabled with the public
      key and paid opencode models are disabled. *)
-  let catalog =
-    let base = Models_catalog.prepare (load_catalog paths) in
+  let compute_catalog () =
+    let started = Unix.gettimeofday () in
+    let raw = load_catalog paths in
+    Tui_wiring.timing_log "catalog.fetch_decode" started;
+    let started = Unix.gettimeofday () in
+    let base = Models_catalog.prepare raw in
+    Tui_wiring.timing_log "catalog.prepare" started;
     (* No synchronous Gc.compact here: it paused first frame for
        the whole major-heap compaction. The TUI startup thread
        compacts after the first frame lands (idle RSS returns
        the catalog parse pages then). *)
+    let started = Unix.gettimeofday () in
     let overlaid, _configured = Models_catalog.apply_config base config in
+    Tui_wiring.timing_log "catalog.apply_config" started;
     overlaid
   in
+  (* pre-finalize catalog the plugin transforms load over *)
+  let catalog_base = ref (if defer_catalog then [] else compute_catalog ()) in
   let agents =
     Agent.apply_config ~home:paths.home
       (Agent.registry_of (Agent.builtins ~home:paths.home ()))
@@ -2368,7 +2383,7 @@ let load_context ?(defer_plugins = false) () =
       wired;
       store;
       credentials;
-      catalog = finalize_catalog catalog;
+      catalog = finalize_catalog !catalog_base;
       connected;
       connected_ids;
       agents;
@@ -2379,13 +2394,15 @@ let load_context ?(defer_plugins = false) () =
       plugin_default_model = None;
       plugin_wiring = None;
       deferred_plugin_load = ref None;
+      deferred_catalog_load = ref None;
+      catalog_mutex = Mutex.create ();
       deep;
       config_wire;
     }
   in
   let apply_server_plugins () =
     let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
-      load_server_plugins agents catalog
+      load_server_plugins agents !catalog_base
     in
     ctx.agents <- agents;
     ctx.catalog <- finalize_catalog catalog;
@@ -2394,6 +2411,13 @@ let load_context ?(defer_plugins = false) () =
     ctx.plugin_wiring <- plugin_wiring;
     integrations_activated := true
   in
+  if defer_catalog then
+    ctx.deferred_catalog_load :=
+      Some
+        (fun () ->
+          let base = compute_catalog () in
+          catalog_base := base;
+          ctx.catalog <- finalize_catalog base);
   if defer_plugins then
     (* Server plugins (npm install + JS host setup) load off the
        first frame; the startup thread runs this and the startup
@@ -2410,6 +2434,20 @@ let run_deferred_plugins ctx =
       ctx.deferred_plugin_load := None;
       (try load () with _ -> ())
   | None -> ()
+
+(* Run a deferred catalog load exactly once; a turn submitted
+   before the startup thread lands it waits here instead of
+   routing against an empty catalog. *)
+let ensure_catalog ctx =
+  Mutex.lock ctx.catalog_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock ctx.catalog_mutex)
+    (fun () ->
+      match !(ctx.deferred_catalog_load) with
+      | Some load ->
+          ctx.deferred_catalog_load := None;
+          (try load () with _ -> ())
+      | None -> ())
 
 let close_context ctx =
   (match ctx.plugin_wiring with
@@ -8250,7 +8288,7 @@ let config_watcher_hook :
   ref None
 
 let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
-  let ctx = load_context ~defer_plugins:true () in
+  let ctx = load_context ~defer_plugins:true ~defer_catalog:true () in
   (* plugin/context.tsx: external TUI plugins activate
      asynchronously after the first frame (plugin loading never
      blocks startup); the startup refresh below lands their
@@ -8280,7 +8318,27 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let model, provider, variant =
     match default_model_ref ctx with
     | Some ref -> (Some ref.Message.id, Some ref.providerID, ref.variant)
-    | None -> (None, None, None)
+    | None -> (
+        (* catalog still loading off the first frame: configured /
+           recent / preferred-free selection needs no catalog; the
+           startup refresh fills labels and corrects the default
+           when none of these apply *)
+        match ctx.config.Config.model with
+        | Some ref ->
+            (Some ref.Model_ref.model_id, Some ref.Model_ref.provider_id,
+             ref.Model_ref.variant)
+        | None -> (
+            match recent_model ctx with
+            | Some ref -> (Some ref.Message.id, Some ref.providerID, ref.variant)
+            | None ->
+                if
+                  (not ctx.connected)
+                  && not
+                       (Free_models.disable_free ~getenv:Sys.getenv_opt)
+                then
+                  ( Some (List.hd Models_catalog.preferred_free),
+                    Some Free_models.provider_id, None )
+                else (None, None, None)))
   in
   let transport (request : Tui_live.request) emit ask =
     (* /goal server command: execute against the goal plugin, then
@@ -8320,6 +8378,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       else ask request
     in
     Tui_live.set_structured_error None;
+    ensure_catalog ctx;
     match
       stream_turn ~ask ctx ~session ~agent_id:request.agent
         ~model:request.model ~emit
@@ -8430,10 +8489,20 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         | None -> None)
     | None -> None
   in
-  let build_data ?(light = false) () =
+  (* build_data runs on the refresh/startup threads now; serialize
+     it (plugin JS hooks, MCP registry cache, session reads are not
+     safe for concurrent builds) *)
+  let build_data_mutex = Mutex.create () in
+  let build_data_inner ?(light = false) () =
+    let started = Unix.gettimeofday () in
+    let result =
     let tokens, cost, _ = Tui_wiring.usage_of_session session in
     let env = { env with Tui_data.tokens; cost } in
     Tui_wiring.data_of ~directory ~mcp_servers:(mcp_servers ())
+      ?default_model:
+        (Option.map
+           (fun (ref : Message.model_ref) -> (ref.providerID, ref.id))
+           (default_model_ref ctx))
       ~plugin_commands:
         (match !tui_plugin_commands_hook with
          | Some commands -> commands ()
@@ -8469,16 +8538,37 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
          | Some executor -> Connect_exec.integrations executor
          | None -> [])
       ()
+    in
+    Tui_wiring.timing_log
+      (if light then "build_data.light" else "build_data.full") started;
+    result
   in
-  let startup_ready = ref false in
-  let startup_delivered = ref false in
+  let build_data ?light () =
+    Mutex.lock build_data_mutex;
+    Fun.protect
+      ~finally:(fun () -> Mutex.unlock build_data_mutex)
+      (fun () -> build_data_inner ?light ())
+  in
+  (* startup snapshots built on the startup thread, delivered on
+     idle ticks: one after catalog+plugins land (model labels /
+     dialog data), one after MCP/update settle *)
+  let startup_data : Tui_wiring.data list ref = ref [] in
+  let startup_data_mutex = Mutex.create () in
+  let push_startup_data () =
+    let data = build_data () in
+    Mutex.lock startup_data_mutex;
+    startup_data := !startup_data @ [ data ];
+    Mutex.unlock startup_data_mutex
+  in
   ignore
     (Thread.create
        (fun () ->
+         ensure_catalog ctx;
          run_deferred_plugins ctx;
          (match !tui_plugin_startup_hook with
           | Some start -> (try start ctx with _ -> ())
           | None -> ());
+         push_startup_data ();
          (* wait for the MCP connect + update check started by
             the light first-frame build, bounded so a hung server
             still lands plugin state *)
@@ -8489,7 +8579,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
          do
            Thread.delay 0.05
          done;
-         startup_ready := true;
+         push_startup_data ();
          (* return catalog-parse heap pages after the first
             frames, not on the startup path *)
          Thread.delay 2.;
@@ -8504,11 +8594,16 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
           on_refresh_data = (fun () -> Some (build_data ()));
           on_startup_data =
             (fun () ->
-              if !startup_ready && not !startup_delivered then begin
-                startup_delivered := true;
-                Some (build_data ())
-              end
-              else None);
+              Mutex.lock startup_data_mutex;
+              let data =
+                match !startup_data with
+                | [] -> None
+                | data :: rest ->
+                    startup_data := rest;
+                    Some data
+              in
+              Mutex.unlock startup_data_mutex;
+              data);
           on_connect_action =
             (fun state action ->
               match connect_executor with
@@ -8548,14 +8643,22 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               | None -> ());
           on_plugin_slots =
             (fun input ->
-              match !tui_plugin_slots_hook with
-              | Some slots -> slots input
-              | None -> ([], []));
+              Mutex.lock build_data_mutex;
+              Fun.protect
+                ~finally:(fun () -> Mutex.unlock build_data_mutex)
+                (fun () ->
+                  match !tui_plugin_slots_hook with
+                  | Some slots -> slots input
+                  | None -> ([], [])));
           on_plugin_command =
             (fun on_dialog id input ->
-              match !tui_plugin_dispatch_hook with
-              | Some dispatch -> dispatch on_dialog id input
-              | None -> []);
+              Mutex.lock build_data_mutex;
+              Fun.protect
+                ~finally:(fun () -> Mutex.unlock build_data_mutex)
+                (fun () ->
+                  match !tui_plugin_dispatch_hook with
+                  | Some dispatch -> dispatch on_dialog id input
+                  | None -> []));
           on_command =
             (fun name ->
               if name = "goal" || String.starts_with ~prefix:"goal:" name

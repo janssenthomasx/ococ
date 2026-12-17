@@ -729,6 +729,29 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
 let set_candidates state candidates = { state with candidates }
 let set_commands state commands = { state with commands }
 let set_models state models = { state with models }
+
+(* Catalog lands after the first frame (async startup): fill the
+   model/provider ids when none was chosen yet and sync the
+   display labels + context limit from the catalog entry. *)
+let set_model_labels state ~provider ~model ~model_label ~provider_label
+    ~context_limit =
+  let app = state.live.app in
+  let tui = app.tui in
+  let tui =
+    {
+      tui with
+      Tui.model = (if tui.Tui.model = "" then model else tui.Tui.model);
+      provider =
+        (if tui.Tui.provider = "" then provider else tui.Tui.provider);
+      model_label;
+      provider_label;
+      context_limit =
+        (match context_limit with
+         | Some _ -> context_limit
+         | None -> tui.Tui.context_limit);
+    }
+  in
+  { state with live = { state.live with app = { app with tui } } }
 let set_agents state agents = { state with agents }
 
 (* context/local.tsx agent color: override + visible index synced

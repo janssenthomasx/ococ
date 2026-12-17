@@ -12,6 +12,8 @@
    here: [data_of] builds the snapshots, [run] is a drop-in for
    Tui_live.run with the same transport shape. *)
 
+let timing_log = Tui_util.timing_log
+
 (* --- snapshot data fed to Tui_app --- *)
 
 type data = {
@@ -37,6 +39,9 @@ type data = {
   context_limits : (string * int) list;
   plugin_commands : Tui_plugin_js.command list;
   workspace_name : string option;
+  (* default model (provider, id) once the catalog has landed;
+     fills an empty first-frame selection on refresh *)
+  default_model : (string * string) option;
 }
 
 let empty_data =
@@ -63,6 +68,7 @@ let empty_data =
     context_limits = [];
     plugin_commands = [];
     workspace_name = None;
+    default_model = None;
   }
 
 (* dialog-model.tsx entries from the usable catalog: enabled chat
@@ -497,24 +503,36 @@ let tabs_scope_of settings_stored =
   | None -> "cwd"
 
 let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_panel
+    ?default_model
     ?workspace_name
     ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
     ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
     ?(mcp_servers = []) ?plugin_failed ?(skills = Tui_dialogs.Loaded [])
     ?(debug_entries = []) ~directory ~catalog ~agents ~store () =
+  let t_models = Unix.gettimeofday () in
+  let models = models_of_catalog ?workspace_name catalog in
+  timing_log "data_of.models" t_models;
+  let t_sessions = Unix.gettimeofday () in
+  let sessions = sessions_of_store store in
+  timing_log "data_of.sessions" t_sessions;
   let agent_list = agents_of_registry agents in
   let commands =
     Option.value commands ~default:(palette_commands plugin_commands)
   in
   {
-    models = models_of_catalog ?workspace_name catalog;
+    models;
     agents = agent_list;
     agent_colors = agent_colors_of_registry agents;
-    sessions = sessions_of_store store;
+    sessions;
     candidates =
-      candidates_of ~plugin_commands ~directory ~agents:agent_list
-        ~commands;
+      (let t = Unix.gettimeofday () in
+       let result =
+         candidates_of ~plugin_commands ~directory ~agents:agent_list
+           ~commands
+       in
+       timing_log "data_of.candidates" t;
+       result);
     commands;
     themes;
     theme_name;
@@ -572,6 +590,7 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
         catalog;
     plugin_commands;
     workspace_name;
+    default_model;
   }
 
 (* sidebar/footer.tsx: getting-started card while no provider is
@@ -722,6 +741,29 @@ let refresh_data state data =
            old.Tui_screens.diff_files
          else fresh.Tui_screens.diff_files);
     }
+  in
+  let state =
+    let tui = Tui_app.tui state in
+    let provider, model =
+      if tui.Tui.model <> "" then (tui.Tui.provider, tui.Tui.model)
+      else
+        match data.default_model with
+        | Some (provider, model) -> (provider, model)
+        | None -> (tui.Tui.provider, tui.Tui.model)
+    in
+    match
+      List.find_opt
+        (fun (e : Tui_dialog.model_entry) ->
+          e.provider_id = provider && e.model_id = model)
+        data.models
+    with
+    | Some entry ->
+        Tui_app.set_model_labels state ~provider ~model
+          ~model_label:entry.Tui_dialog.name
+          ~provider_label:entry.Tui_dialog.provider_name
+          ~context_limit:
+            (List.assoc_opt (provider ^ "/" ^ model) data.context_limits)
+    | None -> state
   in
   let state =
     state
@@ -1129,6 +1171,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       prev_size := size;
       Notty_unix.Term.cursor !term (Tui_app.cursor_of_state !state);
       let frame_ms = (Unix.gettimeofday () -. t0) *. 1000. in
+      if frame_ms > 20. then timing_log "draw" t0;
       if interval > 0. && interval < 1. then begin
         let fps = 1. /. interval in
         fps_ema :=
@@ -1251,8 +1294,58 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        attempt in flight, wake every 500ms (OAuthAuto /
        CommandPending poll interval) even without terminal input. *)
     let connect_polling = ref false in
-    let refresh () =
-      match hooks.on_refresh_data () with
+    (* Data refresh runs off the render path: building the full
+       snapshot (git diff/branches, catalog projections, plugin
+       hooks) took hundreds of ms synchronously before the first
+       paint of every dialog/panel a slash command opened. The
+       dialog paints with the data already in state, the refresh
+       lands on an idle tick like the original's reactive stores.
+       Requests coalesce: one build in flight, one rerun queued. *)
+    let refresh_mutex = Mutex.create () in
+    let refresh_running = ref false in
+    let refresh_queued = ref false in
+    let refresh_pending : data option ref = ref None in
+    let rec refresh () =
+      Mutex.lock refresh_mutex;
+      if !refresh_running then begin
+        refresh_queued := true;
+        Mutex.unlock refresh_mutex
+      end
+      else begin
+        refresh_running := true;
+        Mutex.unlock refresh_mutex;
+        ignore
+          (Thread.create
+             (fun () ->
+               let started = Unix.gettimeofday () in
+               let data =
+                 try hooks.on_refresh_data () with _ -> None
+               in
+               timing_log "refresh" started;
+               Mutex.lock refresh_mutex;
+               (match data with
+                | Some _ -> refresh_pending := data
+                | None -> ());
+               refresh_running := false;
+               let queued = !refresh_queued in
+               refresh_queued := false;
+               Mutex.unlock refresh_mutex;
+               if queued then refresh ())
+             ())
+      end
+    in
+    let refresh_busy () =
+      Mutex.lock refresh_mutex;
+      let busy = !refresh_running || !refresh_pending <> None in
+      Mutex.unlock refresh_mutex;
+      busy
+    in
+    let apply_pending_refresh () =
+      Mutex.lock refresh_mutex;
+      let data = !refresh_pending in
+      refresh_pending := None;
+      Mutex.unlock refresh_mutex;
+      match data with
       | Some data -> state := refresh_data !state data
       | None -> ()
     in
@@ -1682,8 +1775,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     Form_present.presenter := Some form_presenter;
     (try
        let rec loop () =
+         apply_pending_refresh ();
          (* a panel/dialog that just opened re-feeds its data
-            before it paints, like the original's reactive read *)
+            off the render path; it paints first with the data
+            already in state, like the original's reactive read *)
          let surface = surface_of !state in
          if surface <> !prev_surface then begin
            prev_surface := surface;
@@ -1698,7 +1793,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            match Tui_app.diff_base_timeout !state with
            | Some due -> Some (min 0.5 due)
            | None ->
-               if !state.Tui_app.terminal_active then Some 0.05
+               if !state.Tui_app.terminal_active || refresh_busy ()
+               then Some 0.05
                else Some 0.5
          in
          let event = Tui_notty.reader_event ?timeout !reader !term in
@@ -1721,6 +1817,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              end;
              (* title generation lands beside the turn; pick it up
                 when it arrives instead of waiting for a keypress *)
+             apply_pending_refresh ();
              (match hooks.on_startup_data () with
               | Some data -> state := refresh_data !state data
               | None -> ());

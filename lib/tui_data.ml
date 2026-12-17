@@ -18,6 +18,34 @@
    Fetchers are injectable for tests; defaults hit the real store,
    files and HTTP endpoints. *)
 
+(* Short-TTL cache for the git scans screens_of_env runs on every
+   data refresh (diff files/lines/branches): the original reads
+   reactive vcs stores computed off the render path, while a
+   synchronous git diff + status + branch scan per dialog open
+   blocked first paint for hundreds of ms. One second coalesces
+   the startup refresh with the first dialog opens; explicit
+   diff-source switches bypass the cache. *)
+let git_cache_mutex = Mutex.create ()
+let git_cache : (string, float * Obj.t) Hashtbl.t = Hashtbl.create 8
+
+let git_cached key compute =
+  let now = Unix.gettimeofday () in
+  Mutex.lock git_cache_mutex;
+  let hit =
+    match Hashtbl.find_opt git_cache key with
+    | Some (at, value) when now -. at < 1.0 -> Some value
+    | _ -> None
+  in
+  Mutex.unlock git_cache_mutex;
+  match hit with
+  | Some value -> Obj.obj value
+  | None ->
+      let value = compute () in
+      Mutex.lock git_cache_mutex;
+      Hashtbl.replace git_cache key (Unix.gettimeofday (), Obj.repr value);
+      Mutex.unlock git_cache_mutex;
+      value
+
 (* ---------- DialogOpen ---------- *)
 
 let open_sessions_of_store ?(directory = Sys.getcwd ()) ?current_id
@@ -1120,9 +1148,40 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
   in
   (* light = first frame: diff/stats git+store scans land with
      the startup refresh, like the original reactive stores *)
+  let timed label f =
+    let started = Unix.gettimeofday () in
+    let result = f () in
+    Tui_util.timing_log label started;
+    result
+  in
   let diff_files, diff_source_detail =
     if light then ([], None)
-    else diff_files_of_source ~directory:env.directory ~mode:"branch" ()
+    else
+      timed "screens.diff_files" (fun () ->
+          git_cached ("diff_files:" ^ env.directory) (fun () ->
+              diff_files_of_source ~directory:env.directory
+                ~mode:"branch" ()))
+  in
+  let diff_lines =
+    if light then []
+    else
+      timed "screens.diff_lines" (fun () ->
+          git_cached ("diff_lines:" ^ env.directory) (fun () ->
+              diff_lines_of ~directory:env.directory))
+  in
+  let stats_lines =
+    if light then [] else timed "screens.stats_lines" (fun () -> stats_lines_of env.store)
+  in
+  let stats_input =
+    if light then None
+    else timed "screens.stats_input" (fun () -> Some (stats_input_of_store env.store))
+  in
+  let diff_branches =
+    if light then []
+    else
+      timed "screens.diff_branches" (fun () ->
+          git_cached ("diff_branches:" ^ env.directory) (fun () ->
+              diff_branches_of env.directory))
   in
   {
     Tui_screens.default_data with
@@ -1157,10 +1216,9 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
       flag_enabled_of ~config ~channel:env.channel;
     experiments_flag_source_env = flag_source_env;
     stash_entries = load_stash ~path:(stash_path env.paths);
-    diff_lines =
-      (if light then [] else diff_lines_of ~directory:env.directory);
+    diff_lines;
     plugin_lines;
-    stats_lines = (if light then [] else stats_lines_of env.store);
+    stats_lines;
     terminal_lines;
     diff_files;
     diff_source = "branch";
@@ -1170,12 +1228,10 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
         (Tui_feature.builtin_plugin_entries
            ~active:Tui_feature.builtin_tui_plugins
         @ Tui_feature.plugin_entries_of_infos plugin_infos);
-    stats_input =
-      (if light then None else Some (stats_input_of_store env.store));
+    stats_input;
     keybinds = Tui_keybind.resolve config;
     leader_timeout_ms = leader_timeout_of_config config;
-    diff_branches =
-      (if light then [] else diff_branches_of env.directory);
+    diff_branches;
     diff_branch_search =
       (fun search ->
         diff_branches_search_result env.directory ~search ~limit:100);

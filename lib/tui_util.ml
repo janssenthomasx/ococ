@@ -6,6 +6,21 @@
    packages/tui/src/routes/session/permission.ts.
    Ported unit tests live in test/test_ut_tui.ml. *)
 
+(* Debug timing (OPENCODE_DEBUG_TIMING=<file>): append one line per
+   measured section; off unless the env names a file. *)
+let timing_log label started =
+  match Sys.getenv_opt "OPENCODE_DEBUG_TIMING" with
+  | None -> ()
+  | Some path ->
+      (try
+         let oc =
+           open_out_gen [ Open_append; Open_creat; Open_text ] 0o644 path
+         in
+         Printf.fprintf oc "%s %.1fms\n" label
+           ((Unix.gettimeofday () -. started) *. 1000.);
+         close_out oc
+       with _ -> ())
+
 (* Terminal sizes are not fixed: every real size renders as-is
    (20x5 up to 500x200 and beyond). Only absurd reports are
    clamped -- some web terminals (Google Colab) report rows in
