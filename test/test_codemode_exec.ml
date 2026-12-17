@@ -182,7 +182,7 @@ let () =
             ("background", Message.Bool true);
           ])
    with
-  | Ok (text, Some job_id) ->
+  | Ok (text, Some job_id, _) ->
       assert (text = Codemode_exec.started_text ~wait:false job_id);
       (match Codemode_exec.wait_job job_id with
       | Some outcome -> assert (value_of outcome = Message.Int 9)

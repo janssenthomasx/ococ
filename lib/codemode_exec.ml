@@ -59,6 +59,89 @@ type outcome =
       tool_calls : tool_call_record list;
     }
 
+(* diffs.ts collector: changes a program made, in order, capped at
+   MAX_FILES entries and MAX_PATCH_BYTES of patch text (past the
+   budget an entry keeps only its counts). *)
+type diff_entry = {
+  file : string;
+  status : string;
+  additions : int option;
+  deletions : int option;
+  patch : string option;
+}
+
+let diff_max_files = 50
+let diff_max_patch_bytes = 200_000
+
+type diff_collector = {
+  mutable diff_entries : diff_entry list;
+  mutable diff_budget : int;
+  diff_mutex : Mutex.t;
+}
+
+let make_diff_collector () =
+  {
+    diff_entries = [];
+    diff_budget = diff_max_patch_bytes;
+    diff_mutex = Mutex.create ();
+  }
+
+let record_diff collector entry =
+  Mutex.lock collector.diff_mutex;
+  (if List.length collector.diff_entries < diff_max_files then
+     let entry =
+       match entry.patch with
+       | Some patch when String.length patch > collector.diff_budget ->
+           { entry with patch = None }
+       | Some patch ->
+           collector.diff_budget <-
+             collector.diff_budget - String.length patch;
+           entry
+       | None -> entry
+     in
+     collector.diff_entries <- collector.diff_entries @ [ entry ]);
+  Mutex.unlock collector.diff_mutex
+
+let diff_files collector = collector.diff_entries
+
+let diff_entry_json entry =
+  Message.Object
+    ([ ("file", Message.String entry.file);
+       ("status", Message.String entry.status) ]
+    @ (match entry.additions with
+       | Some n -> [ ("additions", Message.Int n) ]
+       | None -> [])
+    @ (match entry.deletions with
+       | Some n -> [ ("deletions", Message.Int n) ]
+       | None -> [])
+    @ match entry.patch with
+      | Some patch -> [ ("patch", Message.String patch) ]
+      | None -> [])
+
+(* file-mutation.ts withLock: one keyed mutex per file path, held
+   from reading the file to writing it, shared across hosts so a
+   Bun.write and an inner edit of the same file cannot interleave. *)
+let mutation_locks : (string, Mutex.t) Hashtbl.t = Hashtbl.create 16
+let mutation_locks_mutex = Mutex.create ()
+
+let with_mutation_lock path f =
+  let key =
+    if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
+    else path
+  in
+  Mutex.lock mutation_locks_mutex;
+  let mutex =
+    match Hashtbl.find_opt mutation_locks key with
+    | Some mutex -> mutex
+    | None ->
+        let mutex = Mutex.create () in
+        Hashtbl.replace mutation_locks key mutex;
+        mutex
+  in
+  Mutex.unlock mutation_locks_mutex;
+  Mutex.lock mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock mutex) f
+
 type limits = {
   timeout_ms : int option;
   max_tool_calls : int option;
@@ -1525,12 +1608,46 @@ const bootstrapSource = `(function (bridge, optsJson) {
     }
     return out;
   };
+  /* WHATWG IPv4 parser: 1-4 dot parts, each decimal/octal(0)/hex(0x);
+     last part spans the remaining bytes. Returns dotted quad, null
+     when not an IPv4 form, throws on overflow like the spec. */
+  const ipv4Number = (part) => {
+    if (part === "") return null;
+    let radix = 10, digits = part;
+    if (/^0[xX]/.test(part)) { radix = 16; digits = part.slice(2); }
+    else if (part.length > 1 && part[0] === "0") { radix = 8; digits = part.slice(1); }
+    if (digits === "") return 0;
+    const valid = radix === 16 ? /^[0-9a-fA-F]+$/ : radix === 8 ? /^[0-7]+$/ : /^[0-9]+$/;
+    if (!valid.test(digits)) return null;
+    return parseInt(digits, radix);
+  };
+  const ipv4Host = (host) => {
+    const parts = host.split(".");
+    if (parts.length > 1 && parts[parts.length - 1] === "") parts.pop();
+    if (parts.length > 4) return null;
+    const last = parts[parts.length - 1];
+    if (!(/^[0-9]+$/.test(last) || ipv4Number(last) !== null)) return null;
+    const numbers = [];
+    for (const part of parts) {
+      const n = ipv4Number(part);
+      if (n === null) return null;
+      numbers.push(n);
+    }
+    for (let i = 0; i < numbers.length - 1; i++) if (numbers[i] > 255) throw new TypeError("Invalid URL");
+    const tail = numbers[numbers.length - 1];
+    if (tail >= Math.pow(256, 5 - numbers.length)) throw new TypeError("Invalid URL");
+    let value = tail;
+    for (let i = 0; i < numbers.length - 1; i++) value += numbers[i] * Math.pow(256, 3 - i);
+    return [24, 16, 8, 0].map((shift) => Math.floor(value / Math.pow(2, shift)) % 256).join(".");
+  };
   const idnaHost = (hostname) => {
     let host = hostname;
     try { host = decodeURIComponent(host); } catch (e) { throw new TypeError("Invalid URL"); }
     host = host.replace(/[。．｡]/g, ".").toLowerCase();
     if (/[\0-\x20#%\/:<>?@\[\\\]^|]/.test(host)) throw new TypeError("Invalid URL");
     if (host.startsWith("[")) return host;
+    const ipv4 = ipv4Host(host);
+    if (ipv4 !== null) return ipv4;
     return host.split(".").map((label) => {
       if (label === "") return label;
       if (/^xn--/i.test(label)) return label.toLowerCase();
@@ -2274,6 +2391,25 @@ let with_run_lock run f =
       Mutex.unlock run.mutex;
       raise e
 
+(* fetch.ts fetchOpencode request/response: method, headers (after
+   x-opencode-directory injection in cli), body; the in-process API
+   answers with its real status/headers/body. *)
+type api_request = {
+  api_method : string;
+  api_path : string;
+  api_headers : (string * string) list;
+  api_body : string option;
+}
+
+type api_response = {
+  api_status : int;
+  api_status_text : string;
+  api_response_headers : (string * string) list;
+  api_response_body : string;
+}
+
+type api_fn = api_request -> (api_response, diagnostic) result
+
 type host = {
   mutable pid : int;
   mutable stdin : Unix.file_descr;
@@ -2285,7 +2421,7 @@ type host = {
   mutable limits : limits;
   mutable calls : tool_call_record list;
   mutable call_count : int;
-  api : (string -> (Message.json, diagnostic) result) option;
+  api : api_fn option;
   runtime : string;
   write_mutex : Mutex.t;
   kinds : (string, call_kind) Hashtbl.t;
@@ -2315,6 +2451,9 @@ type host = {
      service wired (tests); cli wires it from the session policy. *)
   mutable file_authorize :
     (action:string -> path:string -> (unit, string) result) option;
+  (* diffs.ts collector for the current execute run; reset by
+     execute_tool, read back into the result metadata.files. *)
+  mutable diffs : diff_collector;
 }
 
 (* Tool kinds by path: read and websearch are idempotent in the
@@ -2442,6 +2581,7 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
       fetch_assert_not_denied = None;
       api_authorize = None;
       file_authorize = None;
+      diffs = make_diff_collector ();
     }
   in
   (* ready frame *)
@@ -2824,33 +2964,98 @@ let bun_call host method_name params =
   | "bun_file_stat" ->
       run ~action:"read" ~syscall:"stat" (fun () -> bun_stat_json path)
   | "bun_file_delete" ->
-      run ~action:"edit" ~syscall:"unlink" (fun () ->
-          if (Unix.stat path).Unix.st_kind = Unix.S_DIR then
-            raise (Unix.Unix_error (Unix.EISDIR, "unlink", path));
-          Unix.unlink path;
-          Message.Null)
+      (* bun.ts remove: mutation lock held, change recorded
+         without counts (no diff is built). *)
+      with_mutation_lock path (fun () ->
+          run ~action:"edit" ~syscall:"unlink" (fun () ->
+              if (Unix.stat path).Unix.st_kind = Unix.S_DIR then
+                raise (Unix.Unix_error (Unix.EISDIR, "unlink", path));
+              Unix.unlink path;
+              record_diff host.diffs
+                {
+                  file = path;
+                  status = "deleted";
+                  additions = None;
+                  deletions = None;
+                  patch = None;
+                };
+              Message.Null))
   | "bun_write" ->
-      run ~action:"edit" ~syscall:"open" (fun () ->
-          let create_path =
-            field_of params "createPath" <> Some (Message.Bool false)
-          in
-          let append = field_of params "append" = Some (Message.Bool true) in
-          if create_path then bun_mkdir_p (Filename.dirname path);
-          let data = string_field params "data" in
-          let data =
-            if field_of params "dataBase64" = Some (Message.Bool true) then
-              Option.value (Catalog_fetch.base64_decode data) ~default:""
-            else data
-          in
-          let flags =
-            [ Open_wronly; Open_creat; Open_binary ]
-            @ if append then [ Open_append ] else [ Open_trunc ]
-          in
-          let channel = open_out_gen flags 0o666 path in
-          Fun.protect
-            ~finally:(fun () -> close_out_noerr channel)
-            (fun () -> output_string channel data);
-          Message.Int (String.length data))
+      (* bun.ts put: mutation lock from reading the file to writing
+         it; the diff built for the change is recorded (append
+         counts only what it adds, without reading the file). *)
+      with_mutation_lock path (fun () ->
+          run ~action:"edit" ~syscall:"open" (fun () ->
+              let create_path =
+                field_of params "createPath" <> Some (Message.Bool false)
+              in
+              let append =
+                field_of params "append" = Some (Message.Bool true)
+              in
+              let existed = Sys.file_exists path in
+              let before =
+                if append || not existed then ""
+                else try bun_read_file path with _ -> ""
+              in
+              if create_path then bun_mkdir_p (Filename.dirname path);
+              let data = string_field params "data" in
+              let data =
+                if field_of params "dataBase64" = Some (Message.Bool true)
+                then
+                  Option.value (Catalog_fetch.base64_decode data)
+                    ~default:""
+                else data
+              in
+              let flags =
+                [ Open_wronly; Open_creat; Open_binary ]
+                @ if append then [ Open_append ] else [ Open_trunc ]
+              in
+              let channel = open_out_gen flags 0o666 path in
+              Fun.protect
+                ~finally:(fun () -> close_out_noerr channel)
+                (fun () -> output_string channel data);
+              let status = if existed then "modified" else "added" in
+              (if append then
+                 let lines =
+                   if data = "" then 0
+                   else
+                     let count =
+                       String.fold_left
+                         (fun acc c -> if c = '\n' then acc + 1 else acc)
+                         1 data
+                     in
+                     if data.[String.length data - 1] = '\n' then count - 1
+                     else count
+                 in
+                 record_diff host.diffs
+                   {
+                     file = path;
+                     status;
+                     additions = Some lines;
+                     deletions = Some 0;
+                     patch = None;
+                   }
+               else
+                 let diff =
+                   Tool_edit.file_diff
+                     ~status:
+                       (if existed then Tool_edit.Modified
+                        else Tool_edit.Added)
+                     path before data
+                 in
+                 if
+                   not
+                     (existed && diff.additions = 0 && diff.deletions = 0)
+                 then
+                   record_diff host.diffs
+                     {
+                       file = path;
+                       status;
+                       additions = Some diff.additions;
+                       deletions = Some diff.deletions;
+                       patch = Some diff.patch;
+                     });
+              Message.Int (String.length data)))
   | "bun_glob" ->
       let cwd = string_field params "cwd" in
       let cwd = if cwd = "" then "." else cwd in
@@ -2967,35 +3172,83 @@ let execute_call host run entry method_name params =
               | Ok () -> (
                   match host.api with
                   | Some api -> (
-                      match api url with
-                      | Ok value ->
+                      let method_ =
+                        let given = string_field params "method" in
+                        String.uppercase_ascii
+                          (if given = "" then "GET" else given)
+                      in
+                      let headers =
+                        match field_of params "headers" with
+                        | Some (Message.Array pairs) ->
+                            List.filter_map
+                              (function
+                                | Message.Array
+                                    [ Message.String name; Message.String value ] ->
+                                    Some (name, value)
+                                | _ -> None)
+                              pairs
+                        | Some (Message.Object fields) ->
+                            List.filter_map
+                              (fun (name, value) ->
+                                match value with
+                                | Message.String value -> Some (name, value)
+                                | _ -> None)
+                              fields
+                        | _ -> []
+                      in
+                      let body =
+                        if method_ = "GET" || method_ = "HEAD" then None
+                        else
+                          match field_of params "body" with
+                          | Some (Message.String body) ->
+                              Some
+                                (if
+                                   field_of params "bodyBase64"
+                                   = Some (Message.Bool true)
+                                 then
+                                   Option.value
+                                     (Catalog_fetch.base64_decode body)
+                                     ~default:""
+                                 else body)
+                          | _ -> None
+                      in
+                      match
+                        api
+                          {
+                            api_method = method_;
+                            api_path = path;
+                            api_headers = headers;
+                            api_body = body;
+                          }
+                      with
+                      | Ok response ->
                           Ok
                             (Message.Object
                                [
                                  ( "api",
                                    Message.Object
                                      [
-                                       ("status", Message.Int 200);
-                                       ("statusText", Message.String "OK");
+                                       ( "status",
+                                         Message.Int response.api_status );
+                                       ( "statusText",
+                                         Message.String
+                                           response.api_status_text );
                                        ("url", Message.String url);
                                        ("redirected", Message.Bool false);
                                        ( "headers",
                                          Message.Array
-                                           [
-                                             Message.Array
-                                               [
-                                                 Message.String
-                                                   "content-type";
-                                                 Message.String
-                                                   "application/json";
-                                               ];
-                                           ] );
+                                           (List.map
+                                              (fun (name, value) ->
+                                                Message.Array
+                                                  [
+                                                    Message.String name;
+                                                    Message.String value;
+                                                  ])
+                                              response
+                                                .api_response_headers) );
                                        ( "body",
                                          Message.String
-                                           (match value with
-                                           | Message.String s -> s
-                                           | other ->
-                                               Codemode.json_compact other) );
+                                           response.api_response_body );
                                      ] );
                                ])
                       | Error d -> Error d)
@@ -3629,7 +3882,7 @@ type program_status =
 type program = {
   entries : tool_entry list;
   handler : handler;
-  api : (string -> (Message.json, diagnostic) result) option;
+  api : api_fn option;
   mode : Codemode.mode;
   session_id : string;
   code : string;
@@ -5542,6 +5795,105 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
 let register_shell_durable host phases =
   set_tool_kind host "shell" (Durable phases)
 
+(* diffs.ts around: inner edit/patch/write changes join the run's
+   collector. The current collector is the one execute_tool reset
+   for this run (hosts are per-session, runs serial per host). *)
+let current_diffs : diff_collector option ref = ref None
+
+let record_inner_changes name input settled =
+  match !current_diffs with
+  | None -> ()
+  | Some collector -> (
+      match settled.Tool_loop.outcome with
+      | Tool_loop.Completed { metadata; content; _ } ->
+          if name = "edit" || name = "patch" then
+            (match Option.bind metadata (List.assoc_opt "files") with
+             | Some (Message.Array files) ->
+                 List.iter
+                   (fun file ->
+                     let field key =
+                       match file with
+                       | Message.Object fields -> List.assoc_opt key fields
+                       | _ -> None
+                     in
+                     match field "file" with
+                     | Some (Message.String path) ->
+                         let int_field key =
+                           match field key with
+                           | Some (Message.Int n) -> Some n
+                           | _ -> None
+                         in
+                         record_diff collector
+                           {
+                             file = path;
+                             status =
+                               (match field "status" with
+                                | Some (Message.String status) -> status
+                                | _ -> "modified");
+                             additions = int_field "additions";
+                             deletions = int_field "deletions";
+                             patch =
+                               (match field "patch" with
+                                | Some (Message.String patch) -> Some patch
+                                | _ -> None);
+                           }
+                     | _ -> ())
+                   files
+             | _ -> ())
+          else if name = "write" then
+            let text =
+              String.concat "\n"
+                (List.filter_map
+                   (function
+                     | Message.ToolText { text } -> Some text | _ -> None)
+                   content)
+            in
+            let created = "Created file successfully: " in
+            let wrote = "Wrote file successfully: " in
+            let starts prefix =
+              String.length text >= String.length prefix
+              && String.sub text 0 (String.length prefix) = prefix
+            in
+            if starts created then
+              let file =
+                String.sub text (String.length created)
+                  (String.length text - String.length created)
+              in
+              let content_text =
+                match input with
+                | Message.Object fields -> (
+                    match List.assoc_opt "content" fields with
+                    | Some (Message.String value) -> value
+                    | _ -> "")
+                | _ -> ""
+              in
+              let diff =
+                Tool_edit.file_diff ~status:Tool_edit.Added file ""
+                  content_text
+              in
+              record_diff collector
+                {
+                  file;
+                  status = "added";
+                  additions = Some diff.additions;
+                  deletions = Some 0;
+                  patch = Some diff.patch;
+                }
+            else if starts wrote then
+              let file =
+                String.sub text (String.length wrote)
+                  (String.length text - String.length wrote)
+              in
+              record_diff collector
+                {
+                  file;
+                  status = "modified";
+                  additions = None;
+                  deletions = None;
+                  patch = None;
+                }
+      | _ -> ())
+
 let registry_handler ?agents (context : Tool_loop.context) =
   let context = { context with Tool_loop.codemode = true } in
   {
@@ -5556,6 +5908,7 @@ let registry_handler ?agents (context : Tool_loop.context) =
           Tool_loop.call ~id:("codemode:" ^ path) ~name input
         in
         let settled = Tool_loop.execute_call context call in
+        record_inner_changes name input settled;
         match settled.outcome with
         | Tool_loop.Completed { content; output; _ } -> (
             match output with
@@ -5615,6 +5968,8 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
   in
   match field "code" with
   | Some (Message.String code) ->
+      host.diffs <- make_diff_collector ();
+      current_diffs := Some host.diffs;
       if mode.full && handoff_active () then
         Error Handoff_signal.refused
       else if not mode.full then
@@ -5629,7 +5984,7 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
             ?agent_durable:host.agent_durable code
         in
         (match run_program program with
-        | Ok (Completed outcome) -> Ok (format_outcome outcome, None)
+        | Ok (Completed outcome) -> Ok (format_outcome outcome, None, diff_files host.diffs)
         | Ok (Suspended state) ->
             ignore (write_snapshot state);
             Error Handoff_signal.refused
@@ -5637,7 +5992,7 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
         | Error error -> Error error.message)
       else if field "background" = Some (Message.Bool true) then
         let job = start_job host ~session_id ~mode code in
-        Ok (started_text ~wait job.id, Some job.id)
+        Ok (started_text ~wait job.id, Some job.id, [])
       else
         let timeout_ms =
           match field "timeout" with
@@ -5653,8 +6008,8 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
          with
         | Some outcome ->
             ignore (claim_job job.id);
-            Ok (format_outcome outcome, None)
-        | None -> Ok (still_running_text ~wait ?timeout_ms job.id, Some job.id))
+            Ok (format_outcome outcome, None, diff_files host.diffs)
+        | None -> Ok (still_running_text ~wait ?timeout_ms job.id, Some job.id, diff_files host.diffs))
   | _ -> Error "execute requires a string code input."
 
 (* Hook so Tool_loop.execute_call dispatches "execute" when a host
@@ -5673,15 +6028,29 @@ let dispatch context (call : Tool_loop.call) =
         "No tool named \"execute\" is currently available. Please use a tool from the available tool list."
   | Some (host, mode) -> (
       match execute_tool host ~session_id:context.session_id ~mode call.input with
-      | Ok (text, job_id) ->
+      | Ok (text, job_id, files) ->
           Tool_loop.settle call
             (Tool_loop.Completed
                {
                  content = [ Message.ToolText { text } ];
                  metadata =
-                   Option.map
-                     (fun id -> [ ("jobID", Message.String id) ])
-                     job_id;
+                   (match
+                      (job_id, files)
+                    with
+                    | None, [] -> None
+                    | _ ->
+                        Some
+                          ((match job_id with
+                            | Some id -> [ ("jobID", Message.String id) ]
+                            | None -> [])
+                          @
+                          if files = [] then []
+                          else
+                            [
+                              ( "files",
+                                Message.Array
+                                  (List.map diff_entry_json files) );
+                            ]));
                  output = Some (Message.String text);
                })
       | Error message -> Tool_loop.failed call "tool.execution" message)

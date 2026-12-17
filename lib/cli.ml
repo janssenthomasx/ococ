@@ -2364,6 +2364,47 @@ let catalog_context_hook :
     ref =
   ref None
 
+(* core/codemode catalog delta state per session: loaded from the
+   instruction_entry rows on first use, persisted on every delta,
+   so turn N+1 sends only the catalog change (instructions.ts). *)
+let catalog_states : (string, (string * Json.t) list ref) Hashtbl.t =
+  Hashtbl.create 8
+
+let catalog_state_for ctx session =
+  match session with
+  | None -> (None, None)
+  | Some (session : Session.t) ->
+      let state =
+        match Hashtbl.find_opt catalog_states session.id with
+        | Some state -> state
+        | None ->
+            let loaded =
+              match ctx.wired with
+              | Some wired -> (
+                  match
+                    Store_wiring.instruction_entries wired session.id
+                  with
+                  | Ok entries -> entries
+                  | Error _ -> [])
+              | None -> []
+            in
+            let state = ref loaded in
+            Hashtbl.replace catalog_states session.id state;
+            state
+      in
+      let persist delta =
+        match ctx.wired with
+        | Some wired ->
+            List.iter
+              (fun (key, value) ->
+                ignore
+                  (Store_wiring.instruction_entry_put wired session.id key
+                     value))
+              delta
+        | None -> ()
+      in
+      (Some state, Some persist)
+
 let runner_config ?session ?tools ctx =
   let recent =
     Option.map
@@ -2404,6 +2445,7 @@ let runner_config ?session ?tools ctx =
     ?catalog_artifact_description:
       (Option.bind catalog_context
          (fun (_, _, _, _, description) -> description))
+    ?catalog_state_on_change:(snd (catalog_state_for ctx session))
     ?parent_session_id:
       (Option.bind session (fun (session : Session.t) -> session.parentID))
     ?catalog_state:
@@ -5496,8 +5538,74 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
            else None)
         context
     in
+    (* fetch.ts fetchOpencode: the in-process API, gated by the
+       opencode_api flag (disabled message otherwise), with
+       x-opencode-directory injected for the session directory. *)
+    let codemode_api (request : Codemode_exec.api_request) =
+      let flags =
+        Server_seed.resolve_flags ~channel:app_channel ctx.config_entries
+      in
+      let enabled =
+        match List.assoc_opt "opencode_api" flags with
+        | Some state -> state.Server_seed.enabled
+        | None -> false
+      in
+      if not enabled then
+        Error
+          (Codemode_exec.diagnostic "ExecutionFailure"
+             Codemode.api_disabled_message)
+      else
+        let directory = Sys.getcwd () in
+        let headers =
+          Codemode_fetch.opencode_headers ~directory
+            ~path:request.api_path request.api_headers
+        in
+        let path, query =
+          match String.index_opt request.api_path '?' with
+          | Some i ->
+              ( String.sub request.api_path 0 i,
+                String.sub request.api_path (i + 1)
+                  (String.length request.api_path - i - 1)
+                |> String.split_on_char '&'
+                |> List.filter_map (fun pair ->
+                       match String.index_opt pair '=' with
+                       | Some j ->
+                           Some
+                             ( Http_server.percent_decode
+                                 (String.sub pair 0 j),
+                               Http_server.percent_decode
+                                 (String.sub pair (j + 1)
+                                    (String.length pair - j - 1)) )
+                       | None -> Some (Http_server.percent_decode pair, "")) )
+          | None -> (request.api_path, [])
+        in
+        let server_ctx =
+          Server_handlers.make_context ~directory
+            ~project_id:(project_id_of directory) ~version
+            ~deep:ctx.deep
+            ~config_entries:(Server_seed.entries_json ctx.config_entries)
+            ctx.store
+        in
+        let response =
+          Http_server.handle ~handler:(Server_handlers.handler server_ctx)
+            {
+              Http_server.method_ = request.api_method;
+              path;
+              query;
+              headers;
+              body = Option.value request.api_body ~default:"";
+            }
+        in
+        Ok
+          {
+            Codemode_exec.api_status = response.status;
+            api_status_text = Http_server.reason response.status;
+            api_response_headers = response.headers;
+            api_response_body = response.body;
+          }
+    in
     let host =
-      Codemode_exec.spawn
+      Codemode_exec.spawn ~api:codemode_api
         ~entries:
           (Codemode_exec.registry_entries ~mode
              ~input_schemas:Runner_provider.tool_schemas

@@ -146,3 +146,42 @@ let origin_of url =
         in
         String.lowercase_ascii (String.sub url 0 i) ^ "://" ^ authority
       else url
+
+(* fetch.ts fetchOpencode headers: user headers normalized the way
+   Headers does (lowercase names, later wins), then
+   x-opencode-directory is injected (encodeURIComponent of the
+   session directory) unless already present or the path already
+   carries location[directory]=. *)
+let encode_uri_component value =
+  let buf = Buffer.create (String.length value) in
+  String.iter
+    (fun c ->
+      match c with
+      | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '!' | '~'
+      | '*' | '\'' | '(' | ')' ->
+          Buffer.add_char buf c
+      | c -> Printf.bprintf buf "%%%02X" (Char.code c))
+    value;
+  Buffer.contents buf
+
+let contains_sub text needle =
+  let n = String.length needle and len = String.length text in
+  let rec go i = i + n <= len && (String.sub text i n = needle || go (i + 1)) in
+  n = 0 || go 0
+
+let opencode_headers ~directory ~path headers =
+  let normalized =
+    List.fold_left
+      (fun acc (name, value) ->
+        let name = String.lowercase_ascii name in
+        (name, value) :: List.remove_assoc name acc)
+      [] headers
+    |> List.rev
+  in
+  if
+    List.mem_assoc "x-opencode-directory" normalized
+    || contains_sub path "location[directory]="
+  then normalized
+  else
+    normalized
+    @ [ ("x-opencode-directory", encode_uri_component directory) ]

@@ -85,9 +85,19 @@ let () =
   output_string oc "hello";
   close_out oc;
   let denied = ref [] in
+  let api_requests = ref [] in
   let host =
     Codemode_exec.spawn ~entries:[] ~handler
-      ~api:(fun _url -> Ok (Message.String "{\"ok\":true}"))
+      ~api:(fun (request : Codemode_exec.api_request) ->
+        api_requests := request :: !api_requests;
+        Ok
+          {
+            Codemode_exec.api_status = 200;
+            api_status_text = "OK";
+            api_response_headers =
+              [ ("content-type", "application/json") ];
+            api_response_body = "{\"ok\":true}";
+          })
       ()
   in
   Codemode_exec.set_file_authorize host (fun ~action ~path ->
@@ -160,5 +170,107 @@ let () =
         }); return 'allowed' } catch (e) { return e.message }"
     = Message.String
         "The user rejected fetching opencode:///api/session: no");
+  (* ---- gap18: URL IPv4 normalization (WHATWG) ---- *)
+  check "ipv4 hex"
+    (run "return new URL('https://0x7f.1/').hostname"
+    = Message.String "127.0.0.1");
+  check "ipv4 octal"
+    (run "return new URL('https://0177.0.0.1/').href"
+    = Message.String "https://127.0.0.1/");
+  check "ipv4 single number"
+    (run "return new URL('https://2130706433/').hostname"
+    = Message.String "127.0.0.1");
+  check "ipv4 short tail"
+    (run "return new URL('https://127.1/').hostname"
+    = Message.String "127.0.0.1");
+  check "ipv4 trailing dot"
+    (run "return new URL('https://127.0.0.1./').hostname"
+    = Message.String "127.0.0.1");
+  check "ipv4 overflow refused"
+    (run
+       "try { return new URL('https://256.0.0.1/').hostname } catch (e) { \
+        return 'invalid' }"
+    = Message.String "invalid");
+  check "ipv4-like name kept"
+    (run "return new URL('https://123.example/').hostname"
+    = Message.String "123.example");
+
+  (* ---- gap18: fetch opencode headers injection (pure) ---- *)
+  check "opencode headers inject"
+    (Codemode_fetch.opencode_headers ~directory:"/tmp/a b"
+       ~path:"/api/session" [ ("X-Test", "1") ]
+    = [ ("x-test", "1"); ("x-opencode-directory", "%2Ftmp%2Fa%20b") ]);
+  check "opencode headers present kept"
+    (Codemode_fetch.opencode_headers ~directory:"/tmp" ~path:"/api/session"
+       [ ("x-opencode-directory", "/else") ]
+    = [ ("x-opencode-directory", "/else") ]);
+  check "opencode headers location query kept"
+    (Codemode_fetch.opencode_headers ~directory:"/tmp"
+       ~path:"/api/session?location[directory]=%2Fx" []
+    = []);
+  check "fetch opencode request shape"
+    (match !api_requests with
+     | [ request ] ->
+         request.api_method = "GET" && request.api_path = "/api/session"
+         && request.api_body = None
+     | _ -> false);
+
+  (* ---- gap18: Bun.file diff record + mutation lock ---- *)
+  let diff_file = Filename.concat dir "diff.txt" in
+  host.diffs <- Codemode_exec.make_diff_collector ();
+  ignore
+    (run
+       (Printf.sprintf "await Bun.write(%S, 'one\\ntwo\\n'); return 1"
+          diff_file));
+  check "diff recorded added"
+    (match Codemode_exec.diff_files host.diffs with
+     | [ entry ] ->
+         entry.status = "added" && entry.additions = Some 2
+         && entry.deletions = Some 0 && entry.patch <> None
+     | _ -> false);
+  ignore
+    (run
+       (Printf.sprintf
+          "await Promise.all([Bun.write(%S, 'a'), Bun.write(%S, 'bb')]); \
+           return 1"
+          diff_file diff_file));
+  check "diff concurrent writes serialized"
+    (let content =
+       let ic = open_in diff_file in
+       let text = really_input_string ic (in_channel_length ic) in
+       close_in ic;
+       text
+     in
+     content = "a" || content = "bb");
+  (* ---- gap18: catalog delta state persistence rows ---- *)
+  let db_path = Filename.concat dir "opencode.db" in
+  (match Sqlite_store.open_store db_path with
+   | Error error -> failwith (Sqlite_store.error_to_string error)
+   | Ok db ->
+       let value =
+         Json.Object [ ("header", Json.String "h"); ("blocks", Json.Array []) ]
+       in
+       ignore
+         (Sqlite_store.exec db
+            (Printf.sprintf
+               "INSERT INTO project (id, worktree, time_created, time_updated, sandboxes) VALUES ('proj_5', %s, 1, 1, '[]'); INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES ('ses_5', 'proj_5', 'ses-5', %s, '2.5.1', 1, 1);"
+               (Sqlite_store.sql_text dir) (Sqlite_store.sql_text dir)));
+       (match
+          Sqlite_store.instruction_entry_put db "ses_5" "core/codemode"
+            (Some value)
+        with
+        | Ok () -> ()
+        | Error error ->
+            failwith ("put: " ^ Sqlite_store.error_to_string error));
+       check "instruction entry roundtrip"
+         (match Sqlite_store.instruction_entries db "ses_5" with
+          | Ok [ ("core/codemode", loaded) ] -> loaded = value
+          | _ -> false);
+       ignore
+         (Sqlite_store.instruction_entry_put db "ses_5" "core/codemode"
+            None);
+       check "instruction entry removed"
+         (Sqlite_store.instruction_entries db "ses_5" = Ok []);
+       Sqlite_store.close db);
   Codemode_exec.shutdown host;
   print_endline "test_codemode5 ok"

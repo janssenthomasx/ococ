@@ -244,7 +244,7 @@ let () =
              ("background", Message.Bool true);
            ])
     with
-    | Ok (_, Some id) -> id
+    | Ok (_, Some id, _) -> id
     | _ -> assert false
   in
   (match Codemode_exec.wait_job ~timeout_ms:30_000 job_id with

@@ -123,6 +123,10 @@ type config = {
   catalog_state : (string * Json.t) list ref option;
   (* Persist catalog_state after a delta (instruction-state). *)
   on_catalog_state : ((string * Json.t) list -> unit) option;
+  (* Persist the delta state after each request (instruction_entry
+     rows), so a resumed session diffs against the shown catalog. *)
+  catalog_state_on_change :
+    ((string * Json.t option) list -> unit) option;
 }
 
 (* ---------- tool definitions ---------- *)
@@ -955,6 +959,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
       })
     ?(catalog_mode = Codemode.plain_mode) ?(catalog_image = true)
     ?(catalog_video = true) ?catalog_artifact_description ?catalog_state ?on_catalog_state
+    ?catalog_state_on_change
     () =
   {
     catalog;
@@ -1008,6 +1013,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     catalog_artifact_description;
     catalog_state;
     on_catalog_state;
+    catalog_state_on_change;
   }
 
 (* ---------- errors ---------- *)
@@ -2798,6 +2804,9 @@ let optimize_system config (request : Session_runner.request)
             let text =
               Instructions.render_update_sources [ source ] !state delta
             in
+            (match config.catalog_state_on_change with
+             | Some persist -> persist delta
+             | None -> ());
             state :=
               List.fold_left
                 (fun acc (key, value) ->

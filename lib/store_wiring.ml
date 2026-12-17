@@ -404,6 +404,14 @@ let append_message store session_id message =
    | None -> ignore (get_session store session_id));
   Ok seq
 
+let instruction_entries store session_id =
+  let* () = ensure_open store in
+  lift (Sqlite_store.instruction_entries store.db session_id)
+
+let instruction_entry_put store session_id key value =
+  let* () = ensure_open store in
+  lift (Sqlite_store.instruction_entry_put store.db session_id key value)
+
 let messages store session_id ?order ?limit ?type_ () =
   let* () = ensure_open store in
   lift (Sqlite_store.messages store.db session_id ?order ?limit ?type_ ())

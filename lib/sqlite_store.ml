@@ -811,6 +811,44 @@ let exists store table id =
 
 let now_ms () = Message.now_ms ()
 
+(* instruction-entry.ts: per-session instructions state rows
+   (key -> stored value JSON text, removed flag). The codemode
+   catalog delta reads/writes its core/codemode row here so a
+   resumed session diffs against what the model was shown. *)
+let instruction_entries store session_id =
+  let* rows =
+    query store [ "key"; "value"; "removed" ]
+      ("FROM instruction_entry WHERE session_id = " ^ sql_text session_id)
+  in
+  Ok
+    (List.filter_map
+       (function
+         | [ Some key; Some value; Some removed ] ->
+             if removed = "1" || value = "" then None
+             else
+               (match Json.parse value with
+                | Ok json -> Some (key, json)
+                | Error _ -> None)
+         | _ -> None)
+       rows)
+
+let instruction_entry_put store session_id key value =
+  let now = now_ms () in
+  let value_sql, removed =
+    match value with
+    | Some json -> (sql_text (Json.to_string json), "0")
+    | None -> ("NULL", "1")
+  in
+  let* _ =
+    exec store
+      (Printf.sprintf
+         "INSERT INTO instruction_entry (session_id, key, value, removed, time_created, time_updated) VALUES (%s, %s, %s, %s, %Ld, %Ld) ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value, removed = excluded.removed, time_updated = excluded.time_updated;"
+         (sql_text session_id) (sql_text key) value_sql removed now now)
+  in
+  Ok ()
+
+
+
 (* experimental.media_blob write side (session/blob.ts): when on,
    message writes externalize inline media into <blob_dir>/<hash>
    and link blob_ref_v2 rows; off keeps media inline. *)

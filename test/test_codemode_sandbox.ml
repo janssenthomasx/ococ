@@ -333,7 +333,7 @@ let () =
             ("background", Message.Bool true);
           ])
    with
-  | Ok (text, Some job_id) ->
+  | Ok (text, Some job_id, _) ->
       assert (text = Codemode_exec.started_text ~wait:false job_id);
       assert (contains job_id "cm_");
       (match Codemode_exec.wait_job job_id with
@@ -354,13 +354,13 @@ let () =
             ("timeout", Message.Int 50);
           ])
    with
-  | Ok (text, Some job_id) ->
+  | Ok (text, Some job_id, _) ->
       assert (contains text "moved to the background");
       (match Codemode_exec.wait_job job_id with
       | Some (Codemode_exec.Success { value; _ }) ->
           assert (value = Message.Int 3)
       | _ -> assert false)
-  | Ok (text, None) -> failwith ("expected background move, got: " ^ text)
+  | Ok (text, None, _) -> failwith ("expected background move, got: " ^ text)
   | Error message -> failwith message);
   (* notice shape *)
   let description, text, _metadata =
