@@ -498,10 +498,28 @@ let json_text value =
   in
   Json.to_string (convert value)
 
+(* A new provider step after a terminal finish starts a fresh
+   assistant message (runner/llm.ts: each step settles its own
+   message; the caller persists the previous step). Content,
+   usage and finish reset so the fold holds only the current
+   step; a Step_start inside one response (no finish yet) is
+   a no-op. *)
+let reset_step state =
+  state.entries <- [];
+  Hashtbl.clear state.text_slots;
+  Hashtbl.clear state.reasoning_slots;
+  Hashtbl.clear state.tools;
+  Hashtbl.clear state.tool_input_text;
+  state.invalid <- [];
+  state.output <- false;
+  state.usage <- None;
+  state.terminal <- None
+
 let reduce state event =
   (match event with
    | Raw _ -> ()
-   | Step_start _ -> ()
+   | Step_start _ ->
+       if state.terminal <> None then reset_step state
    | _ -> state.output <- true);
   (match event with
    | Raw _ | Step_start _ -> ()

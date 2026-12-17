@@ -187,15 +187,20 @@ type context = {
   session_id : string;
   message_id : string option;
   policy : Permission.policy;
-  (* Saved "always" approvals, shared across steps of one run. *)
-  saved : (string * string) list ref;
+  (* Saved "always" approvals, shared across steps of one run.
+     Mutable so the cached codemode host context can adopt the
+     current turn's saved set (inner tools share outer approvals). *)
+  mutable saved : (string * string) list ref;
   unattended : Permission.ruleset option;
   (* Asked only when policy evaluation says ask. The reply carries
      optional feedback: reject with feedback is Corrected (the
      model continues), reject without is Declined (the turn
      stops). Callers wire prompt / --auto / noninteractive here,
      e.g. with Permission.auto_reply / noninteractive_reply. *)
-  ask : Permission.request -> Permission.reply * string option;
+  (* Mutable for the same host-adoption reason as [saved]: the
+     surface ask of the current turn, not the turn that spawned
+     the codemode host. *)
+  mutable ask : Permission.request -> Permission.reply * string option;
   last_step : bool;
   ends_turn_tool : string option;
   (* Formatter service for this location; [None] is the original's

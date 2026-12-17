@@ -537,6 +537,125 @@ let elicit server params =
     | None -> Error (internal_error "no ACP client channel")
     | Some request -> request "elicitation/create" params
 
+(* session/request_permission round trip (acp/permission.ts ask):
+   options once/always/reject (always only when the ask carries
+   save patterns), toolCall pending with kind/title/locations
+   derived from the action + resources (the permission request
+   carries no tool input, matching the original's no-tool path
+   where rawInput is omitted). Selected once/always map through;
+   cancelled or anything else rejects. *)
+let permission_kind action =
+  match action with
+  | "shell" -> "execute"
+  | "webfetch" -> "fetch"
+  | "edit" | "patch" | "write" -> "edit"
+  | "grep" | "glob" | "context" | "context7_resolve_library_id"
+  | "context7_get_library_docs" ->
+      "search"
+  | "read" -> "read"
+  | "subagent" -> "think"
+  | _ -> "other"
+
+let permission_title (request : Permission.request) =
+  match request.action with
+  | "external_directory" | "webfetch" | "websearch" | "grep" | "glob"
+  | "read" | "edit" | "write" | "patch" ->
+      List.nth_opt request.resources 0
+  | _ -> None
+
+let permission_locations ~cwd (request : Permission.request) =
+  if
+    not
+      (List.mem request.action [ "read"; "edit"; "external_directory" ])
+  then []
+  else
+    request.resources
+    |> List.filter_map (fun resource ->
+           let path =
+             if
+               String.length resource >= 2
+               && String.sub resource (String.length resource - 2) 2
+                  = "/*"
+             then String.sub resource 0 (String.length resource - 2)
+             else resource
+           in
+           if
+             path = ""
+             || String.contains path '*'
+             || String.contains path '?'
+           then None
+           else
+             Some
+               (if Filename.is_relative path then
+                  Filename.concat cwd path
+                else path))
+    |> List.sort_uniq String.compare
+    |> List.map (fun path -> obj [ ("path", str path) ])
+
+let permission_params ~cwd (request : Permission.request) =
+  let option option_id kind name =
+    obj
+      [
+        ("optionId", str option_id);
+        ("kind", str kind);
+        ("name", str name);
+      ]
+  in
+  let options =
+    option "once" "allow_once" "Allow once"
+    :: (match request.save with
+        | Some (_ :: _) ->
+            [ option "always" "allow_always" "Always allow" ]
+        | _ -> [])
+    @ [ option "reject" "reject_once" "Reject" ]
+  in
+  let tool_call_id =
+    match request.source with
+    | Some source -> source.Permission.id
+    | None -> request.id
+  in
+  obj
+    [
+      ("sessionId", str request.session_id);
+      ( "toolCall",
+        obj
+          ([
+             ("toolCallId", str tool_call_id);
+             ("name", str request.action);
+           ]
+          @ (match permission_title request with
+             | Some title -> [ ("title", str title) ]
+             | None -> [])
+          @ [
+              ("kind", str (permission_kind request.action));
+              ("status", str "pending");
+              ( "locations",
+                arr (permission_locations ~cwd request) );
+            ]) );
+      ("options", arr options);
+    ]
+
+let permission_reply_of_response response =
+  match field "outcome" response with
+  | Some outcome
+    when string_field "outcome" outcome = Some "selected" -> (
+      match string_field "optionId" outcome with
+      | Some "once" -> Permission.Once
+      | Some "always" -> Permission.Always
+      | _ -> Permission.Reject)
+  | _ -> Permission.Reject
+
+let request_permission server ~cwd request =
+  match server.request_client with
+  | None -> Error (internal_error "no ACP client channel")
+  | Some request_client -> (
+      match
+        request_client "session/request_permission"
+          (permission_params ~cwd request)
+      with
+      | Ok response -> Ok (permission_reply_of_response response)
+      | Error _ as error -> error)
+
 let attach server session cwd additional_directories =
   let attached =
     {

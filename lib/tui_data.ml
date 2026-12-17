@@ -584,7 +584,173 @@ type env = {
   cost : float;
 }
 
-let screens_of_env env =
+(* ---------- feature-plugin panels (diff/stats) ---------- *)
+
+(* diff-viewer.tsx default source "branch": file rows against the
+   merge base with the default branch (origin/HEAD), falling back
+   to HEAD when no remote default exists; untracked files list as
+   added. Rows only (file/status/+/-), no patch bodies. *)
+let diff_lines_of ~directory =
+  let git args = Worktree.git_run ~cwd:directory args in
+  let code, _, _ = git [ "rev-parse"; "--git-dir" ] in
+  if code <> 0 then []
+  else
+    let trim = Http_server.trim in
+    let base =
+      let code, stdout, _ =
+        git [ "symbolic-ref"; "--short"; "refs/remotes/origin/HEAD" ]
+      in
+      if code = 0 && trim stdout <> "" then
+        let code, stdout, _ =
+          git [ "merge-base"; trim stdout; "HEAD" ]
+        in
+        if code = 0 && trim stdout <> "" then trim stdout else "HEAD"
+      else "HEAD"
+    in
+    let has_head =
+      let code, _, _ = git [ "rev-parse"; "--verify"; "HEAD" ] in
+      code = 0
+    in
+    let ref_ =
+      if has_head then base
+      else "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    in
+    let _, name_status, _ =
+      git
+        [
+          "diff"; "--no-ext-diff"; "--no-renames"; "--name-status"; "-z";
+          ref_; "--"; ".";
+        ]
+    in
+    let _, numstat, _ =
+      git
+        [
+          "diff"; "--no-ext-diff"; "--no-renames"; "--numstat"; "-z";
+          ref_; "--"; ".";
+        ]
+    in
+    let nuls text =
+      String.split_on_char '\000' text
+      |> List.filter (fun part -> part <> "")
+    in
+    let rec pairs acc = function
+      | code :: file :: rest -> pairs ((file, code) :: acc) rest
+      | _ -> List.rev acc
+    in
+    let items = pairs [] (nuls name_status) in
+    let stats =
+      nuls numstat
+      |> List.filter_map (fun row ->
+             match String.split_on_char '\t' row with
+             | additions :: deletions :: file :: _ ->
+                 Some
+                   ( file,
+                     ( int_of_string_opt additions
+                       |> Option.value ~default:0,
+                       int_of_string_opt deletions
+                       |> Option.value ~default:0 ) )
+             | _ -> None)
+    in
+    let _, porcelain, _ =
+      git
+        [
+          "status"; "--porcelain=v1"; "--untracked-files=all";
+          "--no-renames"; "-z"; "--"; ".";
+        ]
+    in
+    let untracked =
+      nuls porcelain
+      |> List.filter_map (fun item ->
+             if
+               String.length item >= 4
+               && String.sub item 0 2 = "??"
+             then
+               let file = String.sub item 3 (String.length item - 3) in
+               if List.mem_assoc file items then None
+               else Some (file, "A")
+             else None)
+    in
+    (items @ untracked)
+    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+    |> List.map (fun (file, code) ->
+           let status =
+             if code = "" then "M" else String.sub code 0 1
+           in
+           let additions, deletions =
+             Option.value (List.assoc_opt file stats) ~default:(0, 0)
+           in
+           Printf.sprintf "%s %s +%d -%d" status file additions
+             deletions)
+
+(* stats.tsx poster metrics (stats-data.ts): tokens compact,
+   best streak, active days, sessions, over the whole store. *)
+let stats_number value =
+  let format scaled suffix =
+    let text = Printf.sprintf "%.1f" scaled in
+    let text =
+      if
+        String.length text >= 2
+        && String.sub text (String.length text - 2) 2 = ".0"
+      then String.sub text 0 (String.length text - 2)
+      else text
+    in
+    text ^ suffix
+  in
+  if value < 1000. then Printf.sprintf "%.0f" value
+  else if value < 1_000_000. then format (value /. 1000.) "K"
+  else if value < 1_000_000_000. then format (value /. 1_000_000.) "M"
+  else if value < 1_000_000_000_000. then
+    format (value /. 1_000_000_000.) "B"
+  else format (value /. 1_000_000_000_000.) "T"
+
+let stats_lines_of store =
+  let sessions = Session_store.list store ~limit:100000 () in
+  let tokens = ref 0. in
+  let days = Hashtbl.create 64 in
+  List.iter
+    (fun (session : Session.t) ->
+      List.iter
+        (function
+          | Message.Assistant message ->
+              (match message.tokens with
+               | Some t ->
+                   tokens :=
+                     !tokens +. t.Message.input +. t.output
+                     +. t.reasoning +. t.cache_read +. t.cache_write
+               | None -> ());
+              let day =
+                Int64.to_float message.base.time_created
+                /. 86_400_000.
+                |> int_of_float
+              in
+              Hashtbl.replace days day ()
+          | _ -> ())
+        (Session.history session))
+    sessions;
+  if sessions = [] then []
+  else
+    let sorted_days =
+      Hashtbl.fold (fun day () acc -> day :: acc) days []
+      |> List.sort compare
+    in
+    let best_streak =
+      let rec go best current = function
+        | [] -> max best current
+        | [ _ ] -> max best current
+        | a :: (b :: _ as rest) ->
+            if b = a + 1 then go best (current + 1) rest
+            else go (max best current) 1 rest
+      in
+      match sorted_days with [] -> 0 | _ -> go 1 1 sorted_days
+    in
+    [
+      "TOKENS " ^ stats_number !tokens;
+      Printf.sprintf "best streak %d" best_streak;
+      Printf.sprintf "active days %d" (List.length sorted_days);
+      Printf.sprintf "sessions %d" (List.length sessions);
+    ]
+
+let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
   let config = Tui_effects.load_config (tui_config_path env.paths) in
   let sessions =
     open_sessions_of_store ~directory:env.directory
@@ -620,6 +786,10 @@ let screens_of_env env =
       flag_enabled_of ~config ~channel:env.channel;
     experiments_flag_source_env = flag_source_env;
     stash_entries = load_stash ~path:(stash_path env.paths);
+    diff_lines = diff_lines_of ~directory:env.directory;
+    plugin_lines;
+    stats_lines = stats_lines_of env.store;
+    terminal_lines;
   }
 
 let usage_lines_of_env env =

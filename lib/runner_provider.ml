@@ -106,6 +106,16 @@ type config = {
      attachments decoded from stored refs, present only while the
      media_blob experimental flag is on. *)
   attachment_paths : Message.t list -> Media_lowering.attachment_paths option;
+  (* Code Mode catalog registration context (codemode/catalog.ts):
+     the same gates/mode/media the execute host registers with,
+     fed from the cli context so the system-prompt catalog counts
+     match the runtime inventory. Defaults reproduce the captured
+     default-gates request. *)
+  catalog_gates : Tool_namespace.gates;
+  catalog_mode : Codemode.mode;
+  catalog_image : bool;
+  catalog_video : bool;
+  catalog_artifact_description : string option;
 }
 
 (* ---------- tool definitions ---------- *)
@@ -928,7 +938,16 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     ?(app_channel = "unknown") ?project_id ?parent_session_id
     ?fork_session_id ?(on_event = fun _ -> ()) ?oauth_env
     ?credential_lock_dir ?persist_credential ?identity_service
-    ?config_entries ?attachment_paths () =
+    ?config_entries ?attachment_paths
+    ?(catalog_gates =
+      {
+        Tool_namespace.machines = false;
+        automations = true;
+        artifacts = false;
+        session_search = false;
+      })
+    ?(catalog_mode = Codemode.plain_mode) ?(catalog_image = true)
+    ?(catalog_video = true) ?catalog_artifact_description () =
   {
     catalog;
     credentials;
@@ -974,6 +993,11 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
                          let path = blobs ^ "/" ^ hash in
                          if Sys.file_exists path then Some (hash, path)
                          else None)));
+    catalog_gates;
+    catalog_mode;
+    catalog_image;
+    catalog_video;
+    catalog_artifact_description;
   }
 
 (* ---------- errors ---------- *)
@@ -2654,7 +2678,7 @@ let optimize_system config (request : Session_runner.request)
         let catalog =
           if List.mem "execute" tools then
             let entries =
-              Codemode_exec.registry_entries
+              Codemode_exec.registry_entries ~mode:config.catalog_mode
                 ~input_schemas:tool_schemas
                 ~output_schemas:
                   [
@@ -2700,14 +2724,11 @@ let optimize_system config (request : Session_runner.request)
                         ]
                         [ "directory"; "removed" ] );
                   ]
-                ~gates:
-                  {
-                    Tool_namespace.machines = false;
-                    automations = true;
-                    artifacts = false;
-                    session_search = false;
-                  }
-                ~image:true ~video:true ()
+                ~gates:config.catalog_gates
+                ?artifact_description:
+                  config.catalog_artifact_description
+                ~image:config.catalog_image ~video:config.catalog_video
+                ()
             in
             [
               System_prompt.codemode_catalog

@@ -2071,6 +2071,17 @@ let goal_of ctx =
           ctx.goal := Some goal;
           Some goal)
 
+(* Code Mode catalog context (gates/mode/media/artifact) for the
+   runner's system-prompt catalog; builders live below
+   (namespace_gates/media_available), filled at module load. *)
+let catalog_context_hook :
+    (context ->
+    Session.t option ->
+    Tool_namespace.gates * Codemode.mode * bool * bool * string option)
+    option
+    ref =
+  ref None
+
 let runner_config ?session ?tools ctx =
   let recent =
     Option.map
@@ -2084,6 +2095,10 @@ let runner_config ?session ?tools ctx =
   in
   let state_dir = (Global_paths.current ()).state in
   (try Unix.mkdir state_dir 0o700 with _ -> ());
+  let catalog_context =
+    Option.map (fun build -> build ctx session) !catalog_context_hook
+  in
+  let catalog_field pick = Option.map pick catalog_context in
   Runner_provider.create ~catalog:ctx.catalog ~credentials:ctx.credentials
     ~getenv:Sys.getenv_opt ?tools
     ?oauth_env:(Option.map (fun build -> build ctx) !oauth_env_hook)
@@ -2100,6 +2115,13 @@ let runner_config ?session ?tools ctx =
        | None -> ctx.plugin_default_model)
     ?recent_model:recent ~app_name:(app_name ()) ~app_version:version
     ~app_channel ~project_id:(project_id_of (Sys.getcwd ()))
+    ?catalog_gates:(catalog_field (fun (gates, _, _, _, _) -> gates))
+    ?catalog_mode:(catalog_field (fun (_, mode, _, _, _) -> mode))
+    ?catalog_image:(catalog_field (fun (_, _, image, _, _) -> image))
+    ?catalog_video:(catalog_field (fun (_, _, _, video, _) -> video))
+    ?catalog_artifact_description:
+      (Option.bind catalog_context
+         (fun (_, _, _, _, description) -> description))
     ?parent_session_id:
       (Option.bind session (fun (session : Session.t) -> session.parentID))
     ~config_entries:ctx.config_entries ()
@@ -2180,6 +2202,19 @@ let empty_model_ref : Message.model_ref =
   { id = ""; providerID = ""; variant = None }
 
 let codemode_hosts : (string, Codemode_exec.host) Hashtbl.t =
+  Hashtbl.create 8
+
+(* Inner-tool context of each cached codemode host, so each turn
+   can adopt its surface ask + saved approvals into the host
+   (execute-script tools ask through the same surface as direct
+   tools, not the default reject of the spawning turn). *)
+let codemode_contexts : (string, Tool_loop.context) Hashtbl.t =
+  Hashtbl.create 8
+
+let codemode_asks :
+    (string,
+     (Permission.request -> Permission.reply * string option) ref)
+    Hashtbl.t =
   Hashtbl.create 8
 
 (* worktree_wiring lives with the run command below; the namespace
@@ -4031,6 +4066,33 @@ let media_available ctx kind =
   | Tool_media.Disabled -> false
   | Tool_media.Enabled _ -> media_models ctx kind <> []
 
+let () =
+  catalog_context_hook :=
+    Some
+      (fun ctx session ->
+        let mode : Codemode.mode =
+          {
+            full = flag_of ctx "full_codemode";
+            agents = flag_of ctx "codemode_agents";
+            repl = flag_of ctx "codemode_repl";
+            subagent =
+              (match session with
+               | Some session -> session.Session.parentID <> None
+               | None -> false);
+          }
+        in
+        let gates = namespace_gates ctx in
+        ( gates,
+          mode,
+          media_available ctx "image",
+          media_available ctx "video",
+          (* artifact description only feeds the catalog when the
+             artifacts gate registers those tools; refreshing the
+             provider registry otherwise is wasted churn. *)
+          if gates.Tool_namespace.artifacts then
+            Some (artifact_description_of ctx)
+          else None ))
+
 let media_model_of (model : Models_catalog.model_info) : Tool_media.model =
   {
     provider_id = model.provider_id;
@@ -4926,7 +4988,30 @@ let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
 (* Code Mode execute host for this session: real agent()/llm() over
    child sessions (Codemode_agents_wire) and background-job notice
    delivery into the session, resuming it for another turn. *)
-and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
+and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
+    ~model:_model ~emit =
+  let ask_fn =
+    Option.value ask
+      ~default:(fun request ->
+        Permission.noninteractive_reply ~auto:false request)
+  in
+  let ask_ref =
+    match Hashtbl.find_opt codemode_asks session.id with
+    | Some existing ->
+        existing := ask_fn;
+        existing
+    | None ->
+        let created = ref ask_fn in
+        Hashtbl.replace codemode_asks session.id created;
+        created
+  in
+  (match Hashtbl.find_opt codemode_contexts session.id with
+   | Some context ->
+       context.Tool_loop.ask <- ask_fn;
+       (match saved with
+        | Some saved -> context.Tool_loop.saved <- saved
+        | None -> ())
+   | None -> ());
   Codemode_exec.set_notice_handler
     (fun ~session_id ~job_id ~status ~output ~error ->
       ignore
@@ -5052,7 +5137,8 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         run_turn =
           (fun child ->
             match
-              stream_turn ctx ~session:child
+              stream_turn ~ask:(fun request -> !ask_ref request) ctx
+                ~session:child
                 ~agent_id:
                   (Option.value child.Session.agent ~default:"general")
                 ~model:
@@ -5074,7 +5160,8 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
     let hooks =
       tool_hooks_of ctx ~session ~agent:(agent_info ctx agent_id) ~emit
         ~run_child:(fun child ->
-          stream_turn ctx ~session:child
+          stream_turn ~ask:(fun request -> !ask_ref request) ctx
+            ~session:child
             ~agent_id:
               (Option.value child.Session.agent ~default:"general")
             ~model:
@@ -5086,6 +5173,7 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         ~policy:
           (Permission.from_rules
              [ (agent_info ctx agent_id).Agent.permissions ])
+        ~ask:ask_fn ?saved
         ~formatter:ctx.formatter ?question_ask:hooks.question_ask
         ?subagent_handler:hooks.subagent_handler
         ?websearch_handler:hooks.websearch_handler
@@ -5187,6 +5275,7 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
            (Plugin_wiring.codemode_hooks wiring ~session_id:session.id)
      | None -> ());
     Hashtbl.replace codemode_hosts session.id host;
+    Hashtbl.replace codemode_contexts session.id context;
     Codemode_exec.register ~session_id:session.id ~mode host);
   (mode, wait)
 
@@ -5216,7 +5305,16 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
   Option.iter
     (fun precompute -> precompute ctx session.Session.id None)
     !compaction_precompute_hook;
-  let mode, wait = ensure_codemode ctx session ~agent_id ~model ~emit in
+  let ask_fn =
+    Option.value ask
+      ~default:(fun request ->
+        Permission.noninteractive_reply ~auto:false request)
+  in
+  let saved = ref [] in
+  let mode, wait =
+    ensure_codemode ~ask:ask_fn ~saved ctx session ~agent_id ~model
+      ~emit
+  in
   let agent = agent_info ctx agent_id in
   (* Tool.snapshot definitions for this session: execute appended
      unless policy denies it; structured_output only for a schema
@@ -5293,12 +5391,6 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
      and feed the next step's history until no continuation.
      Without this the turn ended at the first tool call and the
      UI sat on the running tool row forever. *)
-  let ask_fn =
-    Option.value ask
-      ~default:(fun request ->
-        Permission.noninteractive_reply ~auto:false request)
-  in
-  let saved = ref [] in
   let hooks =
     tool_hooks_of ctx ~session ~agent ~emit
       ~run_child:(fun child ->
@@ -5333,6 +5425,10 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
       events := event :: !events;
       emit event
     in
+    (* Each provider step is its own assistant message: surfaces
+       fold per step (Turn resets on Step_start after a finish),
+       intermediate steps persist below as they settle. *)
+    emit (Turn.Step_start { index = step });
     match
       Runner_routing.stream ~on_event:emit_step
         (runner_config ~session ~tools ctx) request
@@ -5418,6 +5514,12 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
                     (Turn.finish_reason_to_string turn.finish.reason)
                   ~tokens:turn.tokens settled_content
               in
+              (* Intermediate step settles into the session (and
+                 the store) now, as the original runner persists
+                 each step message; the surface fold holds only
+                 the final step, which the caller settles. *)
+              ignore (Session.add_message session assistant);
+              persist_session ctx session;
               step_loop (step + 1) (history @ [ assistant ])
             else Ok ())
   in
@@ -6536,6 +6638,75 @@ let mini_command args =
                close_context ctx;
                code)
 
+(* Installed plugin inventory (plugin list / plugins panel):
+   config entries resolved against the config directory plus
+   discovered plugin files in config and project .opencode. *)
+let plugins_of_ctx ctx =
+  let paths = Global_paths.current () in
+  let entries, _diagnostics = Plugin.entries_of_config ctx.config in
+  let operations =
+    List.filter_map
+      (fun entry ->
+        match Plugin.operation_of_entry entry with
+        | Ok (Plugin.Add { target; _ })
+          when not (Plugin.is_skipped_target target) ->
+            Some target
+        | _ -> None)
+      entries
+  in
+  let info_of_target target =
+    let resolved =
+      Plugin.resolve_target ~config_directory:paths.config target
+    in
+    let source =
+      if is_directory resolved || Sys.file_exists resolved then
+        Plugin.Local resolved
+      else
+        Plugin.Package
+          { target; version = None; outdated = false; updating = false }
+    in
+    {
+      Plugin.id = None;
+      source;
+      features = Plugin.no_features;
+      state = Plugin.Active;
+    }
+  in
+  let discovered =
+    Plugin.discover_in paths.config
+    @ Plugin.discover_in (Filename.concat (Sys.getcwd ()) ".opencode")
+  in
+  List.map info_of_target operations
+  @ List.map
+      (fun path ->
+        {
+          Plugin.id = None;
+          source = Plugin.Local path;
+          features = Plugin.no_features;
+          state = Plugin.Active;
+        })
+      discovered
+
+(* Plugins panel rows (feature-plugins/system/plugins.tsx):
+   the same inventory the plugin list command prints. *)
+let plugin_panel_lines ctx =
+  match Plugin.format_list (plugins_of_ctx ctx) [] with
+  | "" -> []
+  | output -> String.split_on_char '\n' output
+
+(* Terminal panel rows (terminals-tab.tsx): live pty terminals
+   from the server registry; empty keeps the + New terminal
+   empty state. *)
+let terminal_panel_lines () =
+  match Pty.list (Server_gap.pty_registry Server_gap.default_state) with
+  | [] -> []
+  | terminals ->
+      "+ New terminal"
+      :: List.map
+           (fun (info : Pty.info) ->
+             Printf.sprintf "%s (%s)" info.title info.status)
+           terminals
+
 let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let ctx = load_context () in
   let session =
@@ -6585,7 +6756,9 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
              }
          with
          | Ok () -> ()
-         | Error message -> Session.add_system session message)
+         | Error message ->
+             Session.record_turn_failure session message;
+             persist_session ctx session)
      | _ -> ());
     (* --auto auto-accepts non-required asks once; required asks
        still go through the permission footer. *)
@@ -6629,7 +6802,10 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
              (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
                 ~connected_ids:ctx.connected_ids ctx.catalog)
            ~agents:ctx.agents ~store:ctx.store
-           ~screens:(Tui_data.screens_of_env env)
+           ~screens:
+             (Tui_data.screens_of_env
+                ~plugin_lines:(plugin_panel_lines ctx)
+                ~terminal_lines:(terminal_panel_lines ()) env)
            ~usage_view:(Tui_data.usage_view_of_env env)
            ~settings_stored:(Tui_data.settings_stored_of_env env)
            ~integrations:
@@ -8155,6 +8331,7 @@ let acp_command args =
           (* The ACP server owns its session store; the turn closure
              reads history from it once create_server returns. *)
           let acp_store = ref None in
+          let acp_server = ref None in
           let turn ~session_id ~prompt:_ ~emit =
             let session =
               Option.bind !acp_store (fun store ->
@@ -8189,8 +8366,30 @@ let acp_command args =
                     ~default:Session.default_agent
                 in
                 (match
-                   stream_turn ctx ~session ~agent_id ~model
-                     ~emit:emit_event
+                   stream_turn
+                     ~ask:(fun request ->
+                       (* acp/permission.ts: ask the client via
+                          session/request_permission; no channel
+                          or a failed round trip rejects. *)
+                       match !acp_server with
+                       | None ->
+                           ( Permission.Reject,
+                             Some
+                               Permission
+                               .permission_rejected_feedback )
+                       | Some server -> (
+                           match
+                             Acp.request_permission server
+                               ~cwd:session.Session.location.directory
+                               request
+                           with
+                           | Ok reply -> (reply, None)
+                           | Error _ ->
+                               ( Permission.Reject,
+                                 Some
+                                   Permission
+                                   .permission_rejected_feedback )))
+                     ctx ~session ~agent_id ~model ~emit:emit_event
                  with
                  | Error message -> Error (Acp.service_failure message)
                  | Ok () ->
@@ -8216,6 +8415,7 @@ let acp_command args =
           in
           let server = Acp.create_server ~version ~turn () in
           acp_store := Some server.Acp.store;
+          acp_server := Some server;
           acp_elicit_hook :=
             Some
               (fun ~session_id ~title ~metadata ~fields ->
@@ -9714,9 +9914,13 @@ let serve_command args =
                                         (* A failed turn must be visible
                                            in the session, not swallowed:
                                            bridges read the reply (or
-                                           the error) from /message. *)
-                                        Session.add_system session
-                                          ("Error: " ^ message));
+                                           the error) from /message.
+                                           Assistant error + Idle failed,
+                                           the original turn-failure
+                                           shape, not a system message. *)
+                                        Session.record_turn_failure
+                                          ~agent:agent_id ~model session
+                                          message);
                                    persist_session ctx session
                              with _ -> ());
                             Mutex.lock running_mutex;
@@ -10375,58 +10579,7 @@ let plugin_list_command args =
     | Ok parsed ->
         require_positionals ~help:plugin_list_help ~max:0 parsed;
         let ctx = load_context () in
-        let paths = Global_paths.current () in
-        let entries, _diagnostics = Plugin.entries_of_config ctx.config in
-        let operations =
-          List.filter_map
-            (fun entry ->
-              match Plugin.operation_of_entry entry with
-              | Ok (Plugin.Add { target; _ })
-                when not (Plugin.is_skipped_target target) ->
-                  Some target
-              | _ -> None)
-            entries
-        in
-        let info_of_target target =
-          let resolved =
-            Plugin.resolve_target ~config_directory:paths.config target
-          in
-          let source =
-            if is_directory resolved || Sys.file_exists resolved then
-              Plugin.Local resolved
-            else
-              Plugin.Package
-                {
-                  target;
-                  version = None;
-                  outdated = false;
-                  updating = false;
-                }
-          in
-          {
-            Plugin.id = None;
-            source;
-            features = Plugin.no_features;
-            state = Plugin.Active;
-          }
-        in
-        let discovered =
-          Plugin.discover_in paths.config
-          @ Plugin.discover_in
-              (Filename.concat (Sys.getcwd ()) ".opencode")
-        in
-        let plugins =
-          List.map info_of_target operations
-          @ List.map
-              (fun path ->
-                {
-                  Plugin.id = None;
-                  source = Plugin.Local path;
-                  features = Plugin.no_features;
-                  state = Plugin.Active;
-                })
-              discovered
-        in
+        let plugins = plugins_of_ctx ctx in
         print_endline
           (Plugin.list_output ~builtin:(has_bool parsed "--builtin") plugins
              []);
