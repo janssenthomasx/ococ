@@ -475,6 +475,7 @@ module Databricks = struct
   let substitute_host ~base_url ~host =
     if not (contains_ci "${DATABRICKS_HOST}" base_url) then base_url
     else
+      let host = normalize_host host in
       let needle = "${DATABRICKS_HOST}" in
       let buf = Buffer.create (String.length base_url) in
       let rec go i =
@@ -777,6 +778,131 @@ module Claude_agent = struct
   let provider_id = "claude-agent"
   let integration_name = "Claude Agent"
   let setup_url = "https://code.claude.com/docs/en/setup"
+end
+
+(* ---------- attribution.ts ---------- *)
+
+module Attribution = struct
+  type user_wins = All | Keys of string list
+
+  type rule = {
+    id : string;
+    package : string;
+    base_url : string option;
+    headers : (string * string) list;
+    user_wins : user_wins;
+    configured_only : bool;
+    active_only : bool;
+  }
+
+  let referer =
+    [ ("HTTP-Referer", "https://opencode.ai/"); ("X-Title", "opencode") ]
+
+  let openai_compatible = "@opencode/ai/providers/openai-compatible"
+
+  let kilo =
+    {
+      id = "opencode.provider.kilo";
+      package = openai_compatible;
+      base_url = Some "https://api.kilo.ai/api/gateway";
+      headers = referer;
+      user_wins = Keys [];
+      configured_only = false;
+      active_only = false;
+    }
+
+  let zenmux =
+    {
+      id = "opencode.provider.zenmux";
+      package = openai_compatible;
+      base_url = Some "https://zenmux.ai/api/v1";
+      headers = referer;
+      user_wins = All;
+      configured_only = false;
+      active_only = false;
+    }
+
+  let nvidia =
+    {
+      id = "opencode.provider.nvidia";
+      package = openai_compatible;
+      base_url = Some "https://integrate.api.nvidia.com/v1";
+      headers = referer @ [ ("X-BILLING-INVOKE-ORIGIN", "OpenCode") ];
+      user_wins = Keys [ "X-BILLING-INVOKE-ORIGIN" ];
+      configured_only = false;
+      active_only = false;
+    }
+
+  let cerebras =
+    {
+      id = "opencode.provider.cerebras";
+      package = "@opencode/ai/providers/cerebras";
+      base_url = None;
+      headers = [ ("X-Cerebras-3rd-Party-Integration", "opencode") ];
+      user_wins = Keys [];
+      configured_only = false;
+      active_only = false;
+    }
+
+  let llmgateway =
+    {
+      id = "opencode.provider.llmgateway";
+      package = openai_compatible;
+      base_url = Some "https://api.llmgateway.io/v1";
+      headers = referer @ [ ("X-Source", "opencode") ];
+      user_wins = Keys [];
+      configured_only = true;
+      active_only = true;
+    }
+
+  let rules = [ kilo; zenmux; nvidia; cerebras; llmgateway ]
+
+  let base_url_of (provider : Models_catalog.provider_info) =
+    match provider.settings with
+    | Some settings -> (
+        match Json.find "baseURL" settings with
+        | Some (Json.String url) -> Some url
+        | _ -> None)
+    | None -> None
+
+  let matches ?configured rule (provider : Models_catalog.provider_info) =
+    (not (rule.active_only && provider.activation = Models_catalog.Disabled))
+    && provider.package = rule.package
+    && (match rule.base_url with
+        | None -> true
+        | Some url -> base_url_of provider = Some url)
+    && (match configured with
+        | None -> true
+        | Some ids -> List.mem provider.id ids)
+
+  (* stamp: user-configured values stay for userWins headers (all of
+     them when userWins is true); the rest are overwritten. *)
+  let stamp rule current =
+    let kept =
+      match rule.user_wins with
+      | All -> List.map fst rule.headers
+      | Keys keys -> keys
+    in
+    let current = Option.value current ~default:[] in
+    List.fold_left
+      (fun headers (key, value) ->
+        if List.mem key kept && List.mem_assoc key current then headers
+        else
+          List.map
+            (fun (k, v) -> if k = key then (k, value) else (k, v))
+            headers
+          |> fun headers ->
+          if List.mem_assoc key headers then headers
+          else headers @ [ (key, value) ])
+      current rule.headers
+
+  let apply ?configured rule providers =
+    List.map
+      (fun (provider : Models_catalog.provider_info) ->
+        if matches ?configured rule provider then
+          { provider with headers = Some (stamp rule provider.headers) }
+        else provider)
+      providers
 end
 
 (* ---------- registry ---------- *)

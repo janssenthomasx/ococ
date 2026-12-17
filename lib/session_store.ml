@@ -162,6 +162,29 @@ let rec remove store session_id =
 
 let delete = remove
 
+(* session.update (plugin/host.ts session.update, session.ts
+   archive): title replaces when given; archived true stamps
+   time.archived once (later updates keep the first stamp),
+   archived false clears it. *)
+let update store session_id ?title ?archived () =
+  match get store session_id with
+  | None -> Error (Not_found session_id)
+  | Some session ->
+      (match title with
+       | Some title -> session.Session.title <- Some title
+       | None -> ());
+      (match archived with
+       | Some true ->
+           if session.Session.time_archived = None then
+             session.Session.time_archived <- Some (Message.now_ms ())
+       | Some false -> session.Session.time_archived <- None
+       | None -> ());
+      Session.touch session;
+      Ok session
+
+let archive store session_id = update store session_id ~archived:true ()
+let unarchive store session_id = update store session_id ~archived:false ()
+
 let append_message store session_id message =
   match get store session_id with
   | None -> Error (Not_found session_id)
