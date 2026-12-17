@@ -257,26 +257,12 @@ let () =
       ~body:"{\"key\":\"secret\"}" ()
   in
   assert_eq "integration key 204" "204" (string_of_int response.status);
+  (* unknown oauth method is an authorization error, not a stub *)
   let response =
     call state "POST" "/api/integration/github/connect/oauth"
       ~body:"{\"methodID\":\"oauth\"}" ()
   in
-  assert_eq "oauth connect 200" "200" (string_of_int response.status);
-  let attempt_id = string_field "attemptID" (data_of response) in
-  assert_true "oauth attempt id" (attempt_id <> "");
-  let response =
-    call state "GET"
-      ("/api/integration/github/connect/oauth/" ^ attempt_id)
-      ()
-  in
-  assert_eq "oauth status pending" "pending"
-    (string_field "status" (data_of response));
-  let response =
-    call state "POST"
-      ("/api/integration/github/connect/oauth/" ^ attempt_id ^ "/complete")
-      ~body:"{}" ()
-  in
-  assert_eq "oauth complete 204" "204" (string_of_int response.status);
+  assert_true "oauth unknown method rejected" (response.status >= 400);
   let response =
     call state "GET" "/api/integration/github/connect/oauth/nope" ()
   in

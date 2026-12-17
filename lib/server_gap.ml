@@ -73,6 +73,28 @@ type state = {
   (* Blob bytes by id; with a database they live in
      <data>/blobs/<sha256> and this is the loaded cache. *)
   blob_bytes : (string, string) Hashtbl.t;
+  (* Real integration executor (oauth/command attempts), built
+     lazily over this state's credential store. *)
+  mutable oauth_executor : Oauth_exec.executor option;
+  (* push:sent records when no database is attached. *)
+  push_sent : (string, Json.t) Hashtbl.t;
+  mutable push_watcher : Push_sender.watcher option;
+  mutable push_session_lookup :
+    (string -> Push_sender.session_info option) option;
+  mutable push_hook :
+    (Push_sender.notification ->
+     (Push_sender.notification option, string) result)
+    option;
+  (* Automation prompt admission, registered by the session
+     handlers that own the store: automation, run number, prompt,
+     target -> (outcome, output, last_message_id) or error. *)
+  mutable automation_prompt :
+    (Json.t ->
+     int ->
+     string ->
+     Json.t ->
+     (string * string option * string option, string) result)
+    option;
 }
 
 let record_event state type_ data =
@@ -163,6 +185,12 @@ let make_state ?(password = None) ?(machines_enabled = false)
     push_devices = Hashtbl.create 8;
     push_session_bells = Hashtbl.create 8;
     blob_bytes = Hashtbl.create 16;
+    oauth_executor = None;
+    push_sent = Hashtbl.create 8;
+    push_watcher = None;
+    push_session_lookup = None;
+    push_hook = None;
+    automation_prompt = None;
   }
 
 let default_state = make_state ()
@@ -3702,6 +3730,565 @@ let attempt_status_json attempt =
       | _ -> [])
     @ [ ("time", attempt_time_json attempt) ])
 
+
+let run_capture_stdin argv stdin_text =
+  try
+    let in_r, in_w = Unix.pipe () in
+    let out_r, out_w = Unix.pipe () in
+    let err_r, err_w = Unix.pipe () in
+    let pid =
+      Unix.create_process_env argv.(0) argv (Unix.environment ()) in_r
+        out_w err_w
+    in
+    Unix.close in_r;
+    Unix.close out_w;
+    Unix.close err_w;
+    (try
+       ignore
+         (Unix.write in_w (Bytes.of_string stdin_text) 0
+            (String.length stdin_text))
+     with _ -> ());
+    Unix.close in_w;
+    let read_all fd =
+      let buffer = Buffer.create 4096 in
+      let chunk = Bytes.create 8192 in
+      let rec loop () =
+        match Unix.read fd chunk 0 (Bytes.length chunk) with
+        | 0 -> ()
+        | n ->
+            Buffer.add_subbytes buffer chunk 0 n;
+            loop ()
+      in
+      (try loop () with _ -> ());
+      Unix.close fd;
+      Buffer.contents buffer
+    in
+    let stdout = read_all out_r in
+    let stderr = read_all err_r in
+    let _, status = Unix.waitpid [] pid in
+    let exit_code = match status with Unix.WEXITED code -> code | _ -> 1 in
+    (exit_code, stdout, stderr)
+  with Unix.Unix_error _ -> (1, "", "")
+
+(* --- real integration executor over this state's credentials --- *)
+
+let oauth_answer payload =
+  match Json.find "answer" payload with
+  | Some (Json.Object fields) -> Some fields
+  | _ -> None
+
+let oauth_executor state =
+  match state.oauth_executor with
+  | Some executor -> executor
+  | None ->
+      let storage : (string, Json.t) Hashtbl.t = Hashtbl.create 8 in
+      let env : Oauth_exec.env =
+        {
+          Oauth_exec.transport = Oauth_exec.curl_transport;
+          user_agent = "opencode/latest/2.5.1/cli";
+          now_ms;
+          sleep_ms = (fun ms -> Unix.sleepf (float_of_int ms /. 1000.));
+          getenv = Sys.getenv_opt;
+          save =
+            (fun ~integration_id ~label value ->
+              store_connect_credential state ~integration_id ~label value);
+          storage_get =
+            (fun key ->
+              match state.db with
+              | Some db -> Kv.get db ("plugin-storage:" ^ key)
+              | None -> Hashtbl.find_opt storage key);
+          storage_set =
+            (fun key value ->
+              match state.db with
+              | Some db -> Kv.set db ("plugin-storage:" ^ key) value
+              | None -> Hashtbl.replace storage key value);
+          active_credential =
+            (fun integration_id ->
+              !(collection state "credential")
+              |> List.filter (fun item ->
+                     string_field item "integrationID" = Some integration_id
+                     && Json.find "active" item = Some (Json.Bool true))
+              |> function
+              | item :: _ ->
+                  Option.bind (Json.find "value" item) (fun value ->
+                      Result.to_option (Credential.value_of_json value))
+              | [] -> None);
+          command_of =
+            (fun ~integration_id ~method_id ->
+              match find_integration state integration_id with
+              | None -> None
+              | Some item -> (
+                  match Json.find "methods" item with
+                  | Some (Json.Array methods) ->
+                      List.find_map
+                        (fun method_ ->
+                          if
+                            string_field method_ "type" = Some "command"
+                            && string_field method_ "id" = Some method_id
+                          then
+                            match Json.find "command" method_ with
+                            | Some (Json.Array parts) ->
+                                let argv =
+                                  List.filter_map Json.as_string parts
+                                in
+                                if argv = [] then None else Some argv
+                            | _ -> None
+                          else None)
+                        methods
+                  | _ -> None));
+          litellm_base_url = None;
+        }
+      in
+      let executor = Oauth_exec.create env in
+      state.oauth_executor <- Some executor;
+      executor
+
+let remember_attempt ~integration_id ~kind ~attempt_id ~created ~expires
+    ~url ~instructions ~mode =
+  Hashtbl.replace connect_attempts attempt_id
+    {
+      integration_id;
+      kind;
+      status = "pending";
+      message = None;
+      created;
+      expires;
+      url;
+      instructions;
+      mode;
+    }
+
+(* --- push sender/watcher over this state's devices --- *)
+
+let push_level state (device : push_device) session_id =
+  let bell_level bell =
+    Option.bind bell (fun bell -> string_field bell "level")
+  in
+  match bell_level (List.assoc_opt session_id device.sessions) with
+  | Some level -> level
+  | None -> (
+      match
+        bell_level (Hashtbl.find_opt state.push_session_bells session_id)
+      with
+      | Some level -> level
+      | None -> device.default_level)
+
+let push_target state session_id (device : push_device) :
+    Push_sender.target =
+  {
+    Push_sender.device_id = device.id;
+    callback_url = device.callback_url;
+    secret = device.secret;
+    level = push_level state device session_id;
+    paused = device.paused;
+  }
+
+let push_post ~url ~body =
+  (* sender.ts post: manual redirect, 10s timeout, {box} JSON. *)
+  let code, stdout, _ =
+    run_capture_stdin
+      [|
+        "curl"; "-sS"; "--max-time"; "10"; "--max-redirs"; "0"; "-X";
+        "POST"; "-H"; "content-type: application/json"; "--data-binary";
+        "@-"; "-w"; "\n%{http_code}"; url;
+      |]
+      body
+  in
+  if code <> 0 then Error "push post failed"
+  else
+    match List.rev (String.split_on_char '\n' stdout) with
+    | status :: _ -> (
+        match int_of_string_opt (Http_server.trim status) with
+        | Some status -> Ok status
+        | None -> Error "push post failed")
+    | [] -> Error "push post failed"
+
+let push_sender_env state : Push_sender.env =
+  {
+    Push_sender.paused =
+      (fun () ->
+        Json.find "paused" state.push_settings = Some (Json.Bool true));
+    targets =
+      (fun ~session_id ->
+        Hashtbl.fold
+          (fun _ device acc -> push_target state session_id device :: acc)
+          state.push_devices []);
+    device =
+      (fun device_id ->
+        Option.map
+          (push_target state "")
+          (Hashtbl.find_opt state.push_devices device_id));
+    kv_get =
+      (fun key ->
+        match state.db with
+        | Some db -> Kv.get db key
+        | None -> Hashtbl.find_opt state.push_sent key);
+    kv_set =
+      (fun key value ->
+        match state.db with
+        | Some db -> Kv.set db key value
+        | None -> Hashtbl.replace state.push_sent key value);
+    kv_remove =
+      (fun key ->
+        match state.db with
+        | Some db -> Kv.remove db key
+        | None -> Hashtbl.remove state.push_sent key);
+    kv_scan =
+      (fun prefix ->
+        match state.db with
+        | Some db ->
+            Kv.scan_all db ~limit:1000. prefix
+            |> List.map (fun (entry : Kv.entry) -> (entry.key, entry.value))
+        | None ->
+            Hashtbl.fold
+              (fun key value acc ->
+                if
+                  String.length key >= String.length prefix
+                  && String.sub key 0 (String.length prefix) = prefix
+                then (key, value) :: acc
+                else acc)
+              state.push_sent []);
+    post = push_post;
+    remove_gone =
+      (fun ~device_id ~callback_url ->
+        match Hashtbl.find_opt state.push_devices device_id with
+        | Some device when device.callback_url = callback_url ->
+            Hashtbl.remove state.push_devices device_id;
+            persist_push state
+        | _ -> ());
+    sleep_ms = (fun ms -> Unix.sleepf (float_of_int ms /. 1000.));
+  }
+
+let push_send state notification =
+  Push_sender.send (push_sender_env state) notification
+
+let push_clear state ~ids ~time =
+  Push_sender.clear (push_sender_env state) ~ids ~time
+
+let push_clear_session state ~session_id ~time =
+  Push_sender.clear_session (push_sender_env state) ~session_id ~time
+
+let set_push_session_lookup state lookup =
+  state.push_session_lookup <- Some lookup;
+  state.push_watcher <- None
+
+let set_push_hook state hook =
+  state.push_hook <- Some hook;
+  state.push_watcher <- None
+
+let set_automation_prompt state hook = state.automation_prompt <- Some hook
+
+let push_watcher state =
+  match state.push_watcher with
+  | Some watcher -> watcher
+  | None ->
+      let watcher =
+        Push_sender.make_watcher
+          {
+            Push_sender.has_devices =
+              (fun () -> Hashtbl.length state.push_devices > 0);
+            lookup =
+              (fun session_id ->
+                Option.bind state.push_session_lookup (fun lookup ->
+                    lookup session_id));
+            send = push_send state;
+            clear = (fun ~ids ~time -> push_clear state ~ids ~time);
+            hook = state.push_hook;
+            now_ms;
+          }
+      in
+      state.push_watcher <- Some watcher;
+      watcher
+
+let push_watch state event = Push_sender.watch (push_watcher state) event
+
+let db_of state = state.db
+
+(* Durable bus append for session events (bus.ts publish with a
+   durable definition): aggregate is the session. *)
+let record_durable state ~type_ ~data =
+  match (state.db, Json.find "sessionID" data) with
+  | Some db, Some (Json.String session_id)
+    when Protocol.is_durable_event_type type_ ->
+      ignore
+        (Sqlite_store.event_append db ~aggregate_id:session_id ~type_
+           ~data)
+  | _ -> ()
+
+(* --- automation real execution (automation.ts run) --- *)
+
+let bounded_output text =
+  (* automation/code.ts boundedOutput: 32KiB cap with marker. *)
+  let limit = 32 * 1024 in
+  if String.length text <= limit then text
+  else
+    let marker =
+      "\n[output truncated: exceeds the 32768-byte output limit; return a \
+       smaller value]"
+    in
+    String.sub text 0 (max 0 (limit - String.length marker)) ^ marker
+
+let run_shell_capture ~directory ~command ~timeout_ms =
+  (* automation/shell.ts: fixed command in the automation
+     directory, timeout counts from launch and stops the command;
+     output is "Exit code: <exit|unknown>\n<output>". *)
+  let shell =
+    match Sys.getenv_opt "SHELL" with
+    | Some shell when shell <> "" -> shell
+    | _ -> "/bin/sh"
+  in
+  let out_r, out_w = Unix.pipe () in
+  let pid =
+    Unix.create_process_env shell
+      [| shell; "-c"; command |]
+      (Unix.environment ()) Unix.stdin out_w out_w
+  in
+  Unix.close out_w;
+  Unix.set_nonblock out_r;
+  let buffer = Buffer.create 4096 in
+  let chunk = Bytes.create 8192 in
+  let deadline =
+    Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.)
+  in
+  let status = ref None in
+  let rec loop () =
+    (try
+       match Unix.read out_r chunk 0 (Bytes.length chunk) with
+       | 0 -> ()
+       | n -> Buffer.add_subbytes buffer chunk 0 n
+     with Unix.Unix_error (Unix.EAGAIN, _, _) -> Unix.sleepf 0.01);
+    match Unix.waitpid [ Unix.WNOHANG ] pid with
+    | 0, _ ->
+        if Unix.gettimeofday () > deadline then begin
+          (try Unix.kill pid Sys.sigkill with _ -> ());
+          let _, final = Unix.waitpid [] pid in
+          status := Some final
+        end
+        else loop ()
+    | _, final -> status := Some final
+    | exception Unix.Unix_error (Unix.ECHILD, _, _) -> ()
+  in
+  ignore directory;
+  loop ();
+  (try
+     let rec drain () =
+       match Unix.read out_r chunk 0 (Bytes.length chunk) with
+       | 0 -> ()
+       | n ->
+           Buffer.add_subbytes buffer chunk 0 n;
+           drain ()
+     in
+     drain ()
+   with _ -> ());
+  Unix.close out_r;
+  let exit =
+    match !status with
+    | Some (Unix.WEXITED code) -> Some code
+    | _ -> None
+  in
+  (exit, Buffer.contents buffer)
+
+let message_json_of_json value =
+  (* Json.t -> Message.json (same shape, distinct types). *)
+  let rec go = function
+    | Json.Null -> Message.Null
+    | Json.Bool value -> Message.Bool value
+    | Json.Number raw -> (
+        match int_of_string_opt raw with
+        | Some value -> Message.Int value
+        | None ->
+            Message.Float
+              (Option.value (float_of_string_opt raw) ~default:0.))
+    | Json.String value -> Message.String value
+    | Json.Array items -> Message.Array (List.map go items)
+    | Json.Object fields ->
+        Message.Object (List.map (fun (k, v) -> (k, go v)) fields)
+  in
+  go value
+
+let json_of_message_json value =
+  let rec go = function
+    | Message.Null -> Json.Null
+    | Message.Bool value -> Json.Bool value
+    | Message.Int value -> Json.Number (string_of_int value)
+    | Message.Float value -> Json.Number (string_of_float value)
+    | Message.String value -> Json.String value
+    | Message.Array items -> Json.Array (List.map go items)
+    | Message.Object fields ->
+        Json.Object (List.map (fun (k, v) -> (k, go v)) fields)
+  in
+  go value
+
+(* Execute one automation run. Returns (outcome, output,
+   last_message_id, state_update, done) or an error message that
+   pauses/fails the run. *)
+let automation_execute state item ~run_number =
+  let action = Option.value (Json.find "action" item) ~default:Json.Null in
+  let directory =
+    Option.value (string_field item "directory") ~default:state.directory
+  in
+  let timeout_ms =
+    Option.value
+      (Option.bind (Json.find "timeout" item) Json.as_int)
+      ~default:300_000
+  in
+  match string_field action "type" with
+  | Some "shell" -> (
+      match string_field action "command" with
+      | None | Some "" -> Error "shell action command is required"
+      | Some command ->
+          if not (Sys.file_exists directory) then
+            Error ("Directory no longer exists: " ^ directory)
+          else
+            let previous = Sys.getcwd () in
+            let exit, output =
+              Fun.protect
+                ~finally:(fun () -> try Sys.chdir previous with _ -> ())
+                (fun () ->
+                  Sys.chdir directory;
+                  run_shell_capture ~directory ~command ~timeout_ms)
+            in
+            let outcome = if exit = Some 0 then "fired" else "failed" in
+            let output =
+              bounded_output
+                ("Exit code: "
+                ^ (match exit with
+                   | Some code -> string_of_int code
+                   | None -> "unknown")
+                ^ "\n" ^ output)
+            in
+            Ok (outcome, Some output, None, None, false))
+  | Some "code" -> (
+      match string_field action "code" with
+      | None -> Error "code action code is required"
+      | Some code ->
+          let owner = string_field item "sessionID" in
+          let host =
+            Codemode_exec.spawn ~entries:[]
+              ~handler:
+                {
+                  Codemode_exec.call_tool =
+                    (fun path _input ->
+                      Error
+                        (Codemode_exec.diagnostic "ToolFailure"
+                           ("tool not available in automation: " ^ path)));
+                  agents = None;
+                }
+              ~limits:
+                {
+                  Codemode_exec.timeout_ms = Some timeout_ms;
+                  max_tool_calls = None;
+                  max_output_bytes = Some (32 * 1024);
+                }
+              ()
+          in
+          let input =
+            Message.Object
+              ([
+                 ( "state",
+                   message_json_of_json
+                     (Option.value (Json.find "state" item)
+                        ~default:Json.Null) );
+                 ("now", Message.Int (now_ms ()));
+                 ("runs", Message.Int run_number);
+               ]
+              @
+              match Json.find "args" action with
+              | Some args -> [ ("args", message_json_of_json args) ]
+              | None -> [])
+          in
+          let program =
+            "const input = "
+            ^ Json.to_string (json_of_message_json input)
+            ^ ";\n" ^ code
+          in
+          (match
+             Codemode_exec.execute host
+               ~session_id:(Option.value owner ~default:"automation")
+               program
+           with
+          | Codemode_exec.Failure { error; logs; _ } ->
+              let output =
+                match logs with
+                | [] -> None
+                | logs -> Some (bounded_output (String.concat "\n" logs))
+              in
+              Ok
+                ( "failed",
+                  Some
+                    (Option.value output ~default:error.Codemode_exec.message),
+                  None, None, false )
+          | Codemode_exec.Success { value; logs; _ } -> (
+              let output =
+                match logs with
+                | [] -> None
+                | logs -> Some (bounded_output (String.concat "\n" logs))
+              in
+              match value with
+              | Message.Null -> Ok ("fired", output, None, None, false)
+              | Message.Object fields ->
+                  let state_update =
+                    Option.map json_of_message_json
+                      (List.assoc_opt "state" fields)
+                  in
+                  let done_ =
+                    List.assoc_opt "done" fields = Some (Message.Bool true)
+                  in
+                  (match List.assoc_opt "send" fields with
+                   | None ->
+                       Ok ("fired", output, None, state_update, done_)
+                   | Some (Message.Object send) -> (
+                       match List.assoc_opt "prompt" send with
+                       | Some (Message.String prompt)
+                         when String.trim prompt <> "" -> (
+                           let target =
+                             json_of_message_json
+                               (Option.value
+                                  (List.assoc_opt "to" send)
+                                  ~default:Message.Null)
+                           in
+                           match state.automation_prompt with
+                           | None ->
+                               Error
+                                 "The session that authorized this \
+                                  automation no longer exists"
+                           | Some admit -> (
+                               match admit item run_number prompt target with
+                               | Ok (_outcome, _output, message_id) ->
+                                   Ok
+                                     ( "fired", output, message_id,
+                                       state_update, done_ )
+                               | Error message -> Error message))
+                       | _ ->
+                           Error
+                             "automation send prompt must contain \
+                              non-whitespace")
+                   | Some _ -> Error "automation send must be an object")
+              | _ ->
+                  Error
+                    "automation code must return nothing or an object")))
+  | Some "prompt" -> (
+      match (string_field action "prompt", Json.find "to" action) with
+      | Some prompt, Some target -> (
+          if String.length prompt > 32 * 1024 then
+            Ok
+              ( "skipped",
+                Some "Event prompt exceeds 32 KiB",
+                None, None, false )
+          else
+            match state.automation_prompt with
+            | None ->
+                Error
+                  "The session that authorized this automation no \
+                   longer exists"
+            | Some admit -> (
+                match admit item run_number prompt target with
+                | Ok (outcome, output, message_id) ->
+                    Ok (outcome, output, message_id, None, false)
+                | Error message -> Error message))
+      | _ -> Error "prompt action prompt and to are required")
+  | _ -> Error "unknown automation action"
+
 let integration_handler state request operation params =
   let directory = location_directory state request in
   let loc value = location_data_at directory value in
@@ -3810,21 +4397,57 @@ let integration_handler state request operation params =
       | Ok payload -> (
           match string_field payload "methodID" with
           | None -> Some (invalid ~field:"methodID" "methodID is required")
-          | Some _method_id ->
-              let attempt_id, attempt =
-                new_attempt state ~integration_id ~kind:"oauth" ~url:""
-                  ~instructions:"" ~mode:"auto"
-              in
-              Some
-                (loc
-                   (Json.Object
-                      [
-                        ("attemptID", Json.String attempt_id);
-                        ("url", Json.String attempt.url);
-                        ("instructions", Json.String attempt.instructions);
-                        ("mode", Json.String attempt.mode);
-                        ("time", attempt_time_json attempt);
-                      ]))))
+          | Some method_id -> (
+              let executor = oauth_executor state in
+              match
+                executor.Oauth_exec.oauth_connect ~integration_id
+                  ~method_id ~answer:(oauth_answer payload)
+                  ~label:(string_field payload "label")
+              with
+              | Error message ->
+                  Some
+                    (invalid ~kind:"integration_authorization" message)
+              | Ok attempt ->
+                  remember_attempt ~integration_id ~kind:"oauth"
+                    ~attempt_id:attempt.Auth_login.attempt_id
+                    ~created:attempt.Auth_login.created_ms
+                    ~expires:attempt.Auth_login.expires_ms
+                    ~url:attempt.Auth_login.url
+                    ~instructions:attempt.Auth_login.instructions
+                    ~mode:attempt.Auth_login.mode;
+                  Some
+                    (loc
+                       (Json.Object
+                          ([
+                             ( "attemptID",
+                               Json.String attempt.Auth_login.attempt_id );
+                             ("url", Json.String attempt.Auth_login.url);
+                             ( "instructions",
+                               Json.String
+                                 attempt.Auth_login.instructions );
+                           ]
+                          @ (match attempt.Auth_login.notice with
+                            | Some notice ->
+                                [ ("notice", Json.String notice) ]
+                            | None -> [])
+                          @ [ ("mode", Json.String attempt.Auth_login.mode) ]
+                          @ (if attempt.Auth_login.paste then
+                               [ ("paste", Json.Bool true) ]
+                             else [])
+                          @ [
+                              ( "time",
+                                Json.Object
+                                  [
+                                    ( "created",
+                                      Json.Number
+                                        (string_of_int
+                                           attempt.Auth_login.created_ms) );
+                                    ( "expires",
+                                      Json.Number
+                                        (string_of_int
+                                           attempt.Auth_login.expires_ms) );
+                                  ] );
+                            ]))))))
   | "integration.oauth.status" | "integration.command.status" -> (
       let label =
         if operation = "integration.oauth.status" then "OAuth"
@@ -3832,7 +4455,43 @@ let integration_handler state request operation params =
       in
       match Hashtbl.find_opt connect_attempts attempt_id with
       | Some attempt when attempt.integration_id = integration_id ->
-          Some (loc (attempt_status_json attempt))
+          let executor = oauth_executor state in
+          let status, message =
+            if operation = "integration.oauth.status" then
+              match
+                executor.Oauth_exec.oauth_status ~integration_id
+                  ~attempt_id
+              with
+              | Ok Auth_login.Pending -> ("pending", None)
+              | Ok Auth_login.Complete -> ("complete", None)
+              | Ok (Auth_login.Failed message) -> ("failed", Some message)
+              | Ok Auth_login.Expired -> ("expired", None)
+              | Error _ -> ("expired", None)
+            else
+              match
+                executor.Oauth_exec.command_status ~integration_id
+                  ~attempt_id
+              with
+              | Ok (Auth_login.Command_pending message) ->
+                  ("pending", message)
+              | Ok Auth_login.Command_complete -> ("complete", None)
+              | Ok (Auth_login.Command_failed message) ->
+                  ("failed", Some message)
+              | Ok Auth_login.Command_expired -> ("expired", None)
+              | Error _ -> ("expired", None)
+          in
+          attempt.status <- status;
+          attempt.message <- message;
+          Some
+            (loc
+               (Json.Object
+                  ([ ("status", Json.String status) ]
+                  @ (match message with
+                    | Some message
+                      when status = "failed" || status = "pending" ->
+                        [ ("message", Json.String message) ]
+                    | _ -> [])
+                  @ [ ("time", attempt_time_json attempt) ])))
       | _ ->
           Some
             (error "IntegrationAttemptNotFoundError"
@@ -3855,63 +4514,89 @@ let integration_handler state request operation params =
           match parse_body request with
           | Error response -> Some response
           | Ok payload ->
-              if attempt.mode = "code" && string_field payload "code" = None
-              then
+              let code =
+                Option.value (string_field payload "code") ~default:""
+              in
+              if attempt.mode = "code" && code = "" then
                 Some
                   (invalid ~kind:"integration_code_required"
                      "Authorization code is required")
-              else begin
-                attempt.status <- "complete";
-                Some no_content
-              end))
+              else
+                let executor = oauth_executor state in
+                (match
+                   executor.Oauth_exec.oauth_complete ~integration_id
+                     ~attempt_id ~code
+                 with
+                | Ok () -> Some no_content
+                | Error message ->
+                    Some
+                      (invalid ~kind:"integration_authorization"
+                         message))))
   | "integration.oauth.cancel" | "integration.command.cancel" ->
+      let executor = oauth_executor state in
+      if operation = "integration.oauth.cancel" then
+        executor.Oauth_exec.oauth_cancel ~integration_id ~attempt_id
+      else
+        executor.Oauth_exec.command_cancel ~integration_id ~attempt_id;
       (match Hashtbl.find_opt connect_attempts attempt_id with
-      | Some attempt -> attempt.status <- "expired"
-      | None -> ());
+       | Some attempt -> attempt.status <- "expired"
+       | None -> ());
       Some no_content
   | "integration.command.connect" -> (
       match find_integration state integration_id with
       | None -> Some (integration_not_found integration_id)
-      | Some item -> (
+      | Some _item -> (
           match parse_body request with
           | Error response -> Some response
           | Ok payload -> (
               match string_field payload "methodID" with
               | None ->
                   Some (invalid ~field:"methodID" "methodID is required")
-              | Some method_id ->
-                  let methods =
-                    match Json.find "methods" item with
-                    | Some (Json.Array methods) -> methods
-                    | _ -> []
-                  in
-                  let known =
-                    List.exists
-                      (fun method_ ->
-                        string_field method_ "type" = Some "command"
-                        && string_field method_ "id" = Some method_id)
-                      methods
-                  in
-                  if not known then
-                    Some
-                      (error "IntegrationMethodNotFoundError"
-                         [
-                           ("integrationID", Json.String integration_id);
-                           ("methodID", Json.String method_id);
-                         ]
-                         ("Integration method not found: " ^ method_id))
-                  else
-                    let attempt_id, attempt =
-                      new_attempt state ~integration_id ~kind:"command"
-                        ~url:"" ~instructions:"" ~mode:"auto"
-                    in
-                    Some
-                      (loc
-                         (Json.Object
-                            [
-                              ("attemptID", Json.String attempt_id);
-                              ("time", attempt_time_json attempt);
-                            ])))))
+              | Some method_id -> (
+                  let executor = oauth_executor state in
+                  match
+                    executor.Oauth_exec.command_connect ~integration_id
+                      ~method_id
+                  with
+                  | Error message ->
+                      Some
+                        (error "IntegrationMethodNotFoundError"
+                           [
+                             ("integrationID", Json.String integration_id);
+                             ("methodID", Json.String method_id);
+                           ]
+                           message)
+                  | Ok attempt ->
+                      remember_attempt ~integration_id ~kind:"command"
+                        ~attempt_id:
+                          attempt.Auth_login.command_attempt_id
+                        ~created:attempt.Auth_login.command_created_ms
+                        ~expires:attempt.Auth_login.command_expires_ms
+                        ~url:"" ~instructions:"" ~mode:"auto";
+                      Some
+                        (loc
+                           (Json.Object
+                              [
+                                ( "attemptID",
+                                  Json.String
+                                    attempt.Auth_login.command_attempt_id );
+                                ( "time",
+                                  Json.Object
+                                    [
+                                      ( "created",
+                                        Json.Number
+                                          (string_of_int
+                                             attempt
+                                               .Auth_login
+                                               .command_created_ms) );
+                                      ( "expires",
+                                        Json.Number
+                                          (string_of_int
+                                             attempt
+                                               .Auth_login
+                                               .command_expires_ms) );
+                                    ] );
+                              ]))))))
   | _ -> None
 
 let mcp_not_found server =
@@ -5062,16 +5747,38 @@ let automation_handler state request operation params =
                     (Option.bind (Json.find "runCount" item) Json.as_int)
                     ~default:0
                 in
+                let run_number = run_count + 1 in
+                let started = now_ms () in
+                let outcome, output, message_id, state_update, done_ =
+                  match automation_execute state item ~run_number with
+                  | Ok result -> result
+                  | Error message ->
+                      ("failed", Some (bounded_output message), None, None,
+                       false)
+                in
                 let updated =
                   merge
                     (Json.Object
-                       [
-                         ( "runCount",
-                           Json.Number (string_of_int (run_count + 1)) );
-                         ( "lastRunAt",
-                           Json.Number (string_of_int (now_ms ())) );
-                         ("lastOutcome", Json.String "fired");
-                       ])
+                       ([
+                          ( "runCount",
+                            Json.Number (string_of_int run_number) );
+                          ( "lastRunAt",
+                            Json.Number (string_of_int started) );
+                          ("lastOutcome", Json.String outcome);
+                        ]
+                       @ (match output with
+                         | Some output ->
+                             [ ("lastOutput", Json.String output) ]
+                         | None -> [])
+                       @ (match message_id with
+                         | Some id -> [ ("lastMessageID", Json.String id) ]
+                         | None -> [])
+                       @ (match state_update with
+                         | Some value -> [ ("state", value) ]
+                         | None -> [])
+                       @
+                       if done_ then [ ("status", Json.String "done") ]
+                       else []))
                     item
                 in
                 replace updated;

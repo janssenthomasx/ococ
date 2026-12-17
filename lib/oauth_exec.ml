@@ -4113,3 +4113,102 @@ let remove_credential env store ~id =
       | _ -> ())
   | None -> ());
   Credential.remove store id
+
+(* curl transport shared by the CLI and server executors: status,
+   headers and body from one request; proxy CONNECT / 1xx header
+   blocks are skipped. Body goes over stdin, never argv. *)
+let curl_transport (request : http_request) =
+  let args =
+    [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; request.meth;
+      request.url ]
+    @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) request.headers
+    @ (if request.body = "" then [] else [ "--data-binary"; "@-" ])
+  in
+  let stdin_read, stdin_write = Unix.pipe () in
+  let stdout_read, stdout_write = Unix.pipe () in
+  match Unix.fork () with
+  | 0 ->
+      Unix.dup2 stdin_read Unix.stdin;
+      Unix.dup2 stdout_write Unix.stdout;
+      List.iter Unix.close
+        [ stdin_read; stdin_write; stdout_read; stdout_write ];
+      (try Unix.execvp "curl" (Array.of_list args) with _ -> ());
+      exit 127
+  | pid ->
+      Unix.close stdin_read;
+      Unix.close stdout_write;
+      (try
+         ignore
+           (Unix.write stdin_write (Bytes.of_string request.body) 0
+              (String.length request.body))
+       with _ -> ());
+      Unix.close stdin_write;
+      let buffer = Buffer.create 4096 in
+      let chunk = Bytes.create 8192 in
+      let rec loop () =
+        match Unix.read stdout_read chunk 0 (Bytes.length chunk) with
+        | 0 -> ()
+        | n ->
+            Buffer.add_subbytes buffer chunk 0 n;
+            loop ()
+      in
+      (try loop () with _ -> ());
+      Unix.close stdout_read;
+      let text = Buffer.contents buffer in
+      let _, status = Unix.waitpid [] pid in
+      (match status with
+       | Unix.WEXITED 0 ->
+           let rec split_blocks text =
+             let rec find i =
+               if i + 3 < String.length text
+                  && String.sub text i 4 = "\r\n\r\n"
+               then Some i
+               else if i < String.length text then find (i + 1)
+               else None
+             in
+             match find 0 with
+             | None -> (text, "")
+             | Some i ->
+                 let head = String.sub text 0 i in
+                 let rest =
+                   String.sub text (i + 4) (String.length text - i - 4)
+                 in
+                 let first =
+                   match String.split_on_char '\n' head with
+                   | line :: _ -> trim line
+                   | [] -> ""
+                 in
+                 if
+                   String.length first > 12
+                   && String.sub first 0 12 = "HTTP/1.1 200"
+                   && String.length rest > 5
+                   && String.sub rest 0 5 = "HTTP/"
+                 then split_blocks rest
+                 else (head, rest)
+           in
+           let head, body = split_blocks text in
+           let lines = String.split_on_char '\n' head in
+           let status =
+             match lines with
+             | first :: _ -> (
+                 match String.split_on_char ' ' (trim first) with
+                 | _ :: code :: _ ->
+                     Option.value (int_of_string_opt code) ~default:0
+                 | _ -> 0)
+             | [] -> 0
+           in
+           let headers =
+             List.filter_map
+               (fun line ->
+                 match String.index_opt line ':' with
+                 | Some i ->
+                     Some
+                       ( trim (String.sub line 0 i),
+                         trim
+                           (String.sub line (i + 1)
+                              (String.length line - i - 1)) )
+                 | None -> None)
+               (match lines with _ :: rest -> rest | [] -> [])
+           in
+           Ok { status; headers; body }
+       | _ -> Error "request failed")

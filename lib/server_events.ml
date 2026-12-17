@@ -41,7 +41,103 @@ let of_context (ctx : Server_handlers.context) bus =
 let bus producer = producer.bus
 
 let publish producer ~type_ ~data =
-  Server_sse.publish producer.bus (Server_sse.make_event ~type_ ~data ())
+  Server_gap.record_durable Server_gap.default_state ~type_ ~data;
+  Server_sse.publish producer.bus (Server_sse.make_event ~type_ ~data ());
+  (* push/watcher.ts observes the same bus. *)
+  let field name =
+    match Json.find name data with
+    | Some (Json.String value) -> Some value
+    | _ -> None
+  in
+  let session_id = Option.value (field "sessionID") ~default:"" in
+  let event =
+    match type_ with
+    | "session.step.started" ->
+        Some (Push_sender.Step_started { session_id })
+    | "session.execution.succeeded" ->
+        Some
+          (Push_sender.Execution_succeeded
+             { session_id; idle_message_id = field "idleMessageID" })
+    | "session.execution.failed" ->
+        Some
+          (Push_sender.Execution_failed
+             {
+               session_id;
+               idle_message_id = field "idleMessageID";
+               error = Json.find "error" data;
+             })
+    | "session.execution.interrupted" ->
+        Some (Push_sender.Execution_interrupted { session_id })
+    | "permission.asked" ->
+        Some
+          (Push_sender.Permission_asked
+             {
+               request_id = Option.value (field "id") ~default:"";
+               session_id;
+               action = Option.value (field "action") ~default:"";
+               resources =
+                 (match Json.find "resources" data with
+                  | Some (Json.Array items) -> items
+                  | _ -> []);
+               save =
+                 (match Json.find "save" data with
+                  | Some (Json.Array items) ->
+                      List.filter_map Json.as_string items
+                  | _ -> []);
+               message = field "message";
+               source = Json.find "source" data;
+             })
+    | "permission.replied" ->
+        Some
+          (Push_sender.Permission_replied
+             {
+               request_id = Option.value (field "requestID") ~default:"";
+               session_id;
+             })
+    | "form.created" ->
+        Some
+          (Push_sender.Form_created
+             {
+               form_id = Option.value (field "id") ~default:"";
+               session_id;
+               title = Option.value (field "title") ~default:"";
+               fields =
+                 (match Json.find "fields" data with
+                  | Some (Json.Array items) -> items
+                  | _ -> []);
+               metadata = Json.find "metadata" data;
+             })
+    | "form.replied" ->
+        Some
+          (Push_sender.Form_replied
+             { form_id = Option.value (field "formID") ~default:"" })
+    | "form.cancelled" ->
+        Some
+          (Push_sender.Form_cancelled
+             { form_id = Option.value (field "formID") ~default:"" })
+    | "session.inbox.enqueued" ->
+        if field "kind" = Some "user" then
+          Some (Push_sender.Inbox_user_enqueued { session_id })
+        else None
+    | "session.deleted" ->
+        Some (Push_sender.Session_deleted { session_id })
+    | "session.archived" ->
+        Some (Push_sender.Session_archived { session_id })
+    | "session.viewed" ->
+        Some
+          (Push_sender.Session_viewed
+             {
+               session_id;
+               created =
+                 Option.value
+                   (Option.bind (Json.find "time" data) Json.as_int)
+                   ~default:0;
+             })
+    | _ -> None
+  in
+  match event with
+  | Some event -> Server_gap.push_watch Server_gap.default_state event
+  | None -> ()
 
 let opt name value fields =
   match value with Some value -> fields @ [ (name, value) ] | None -> fields

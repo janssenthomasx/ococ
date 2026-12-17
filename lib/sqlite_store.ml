@@ -2062,3 +2062,119 @@ let worktree_remove store ~project_id ~directory =
     ("DELETE FROM worktree WHERE project_id = " ^ sql_text project_id
    ^ " AND directory = " ^ sql_text directory ^ " RETURNING "
    ^ encoded_column "directory" ^ ";")
+
+(* Durable bus log (core/src/bus.ts): per-aggregate ordered rows in
+   event_sequence/event. Seq starts at 0; appends advance the
+   sequence row in the same script. *)
+type durable_event = {
+  event_id : string;
+  aggregate_id : string;
+  seq : int;
+  created : int64;
+  type_ : string;
+  data : Json.t;
+}
+
+let event_latest_seq store aggregate_id =
+  match
+    query_one store [ "seq" ]
+      ("FROM event_sequence WHERE aggregate_id = " ^ sql_text aggregate_id)
+  with
+  | Ok (Some [ Some seq ]) -> int_of_string_opt seq
+  | _ -> None
+
+let event_append store ~aggregate_id ~type_ ~data =
+  let seq =
+    match event_latest_seq store aggregate_id with
+    | Some latest -> latest + 1
+    | None -> 0
+  in
+  let id = "evt_" ^ Message.Identifier.ascending () in
+  let created = now_ms () in
+  let script =
+    "INSERT INTO event_sequence (aggregate_id, seq) VALUES ("
+    ^ sql_text aggregate_id ^ ", " ^ sql_int seq
+    ^ ") ON CONFLICT(aggregate_id) DO UPDATE SET seq = excluded.seq;\n"
+    ^ "INSERT INTO event (id, aggregate_id, seq, created, type, data) \
+       VALUES ("
+    ^ String.concat ", "
+        [
+          sql_text id;
+          sql_text aggregate_id;
+          sql_int seq;
+          sql_int64 created;
+          sql_text type_;
+          sql_text (Json.to_string data);
+        ]
+    ^ ");"
+  in
+  match exec store script with
+  | Ok _ ->
+      Ok
+        {
+          event_id = id;
+          aggregate_id;
+          seq;
+          created;
+          type_;
+          data;
+        }
+  | Error error -> Error error
+
+let event_log_read store ~aggregate_id ~after ?(limit = 512) () =
+  match
+    query store [ "id"; "seq"; "created"; "type"; "data" ]
+      ("FROM event WHERE aggregate_id = " ^ sql_text aggregate_id
+      ^ " AND seq > " ^ sql_int after ^ " ORDER BY seq ASC LIMIT "
+      ^ sql_int limit)
+  with
+  | Error _ -> []
+  | Ok rows ->
+      List.filter_map
+        (function
+          | [ Some id; Some seq; Some created; Some type_; Some raw ] -> (
+              match (int_of_string_opt seq, Json.parse raw) with
+              | Some seq, Ok data ->
+                  Some
+                    {
+                      event_id = id;
+                      aggregate_id;
+                      seq;
+                      created =
+                        Option.value (Int64.of_string_opt created)
+                          ~default:0L;
+                      type_;
+                      data;
+                    }
+              | _ -> None)
+          | _ -> None)
+        rows
+
+let event_scan_type store ~type_ =
+  match
+    query store [ "id"; "aggregate_id"; "seq"; "created"; "data" ]
+      ("FROM event WHERE type = " ^ sql_text type_
+      ^ " ORDER BY aggregate_id ASC, seq ASC")
+  with
+  | Error _ -> []
+  | Ok rows ->
+      List.filter_map
+        (function
+          | [ Some id; Some aggregate_id; Some seq; Some created; Some raw ]
+            -> (
+              match (int_of_string_opt seq, Json.parse raw) with
+              | Some seq, Ok data ->
+                  Some
+                    {
+                      event_id = id;
+                      aggregate_id;
+                      seq;
+                      created =
+                        Option.value (Int64.of_string_opt created)
+                          ~default:0L;
+                      type_;
+                      data;
+                    }
+              | _ -> None)
+          | _ -> None)
+        rows

@@ -1769,45 +1769,74 @@ let session_asset ctx request params =
                   else []))))
 
 let session_log ctx request params =
-  with_session ctx params (fun session_id session ->
+  with_session ctx params (fun session_id _session ->
+      (* bus.ts log: replay durable rows with seq > after (default
+         -1) through the captured watermark, then one log.synced
+         marker (seq omitted when the log is empty). follow=true
+         subscribes before reading in the original; this handler
+         returns a complete body, so follow replays the same
+         watermark and the live tail rides /api/event. *)
       let after =
         Option.value
           (Option.bind (Http_server.query_param request "after")
              int_of_string_opt)
-          ~default:0
+          ~default:(-1)
       in
-      let history = Session.history session in
+      let events, watermark =
+        match Server_gap.db_of Server_gap.default_state with
+        | None -> ([], None)
+        | Some db ->
+            let watermark =
+              Sqlite_store.event_latest_seq db session_id
+            in
+            let rec read cursor acc =
+              let page =
+                Sqlite_store.event_log_read db ~aggregate_id:session_id
+                  ~after:cursor ~limit:512 ()
+              in
+              match page with
+              | [] -> List.rev acc
+              | _ ->
+                  let last = List.nth page (List.length page - 1) in
+                  let acc = List.rev_append page acc in
+                  (match watermark with
+                   | Some target when last.Sqlite_store.seq >= target ->
+                       List.rev acc
+                   | _ -> read last.Sqlite_store.seq acc)
+            in
+            (read after [], watermark)
+      in
       let frames =
-        history
-        |> List.filteri (fun i _ -> i >= after)
-        |> List.mapi (fun offset message ->
-               let seq = after + offset in
-               let event =
-                 Json.Object
+        List.map
+          (fun (event : Sqlite_store.durable_event) ->
+            "data: "
+            ^ Json.to_string
+                (Json.Object
                    [
-                     ("type", Json.String "session.message.content.updated");
+                     ("id", Json.String event.event_id);
+                     ("type", Json.String event.type_);
                      ("aggregateID", Json.String session_id);
-                     ("seq", Json.Number (string_of_int seq));
-                     ( "data",
-                       Json.Object
-                         [
-                           ("sessionID", Json.String session_id);
-                           ("messageID", Json.String (Message.id message));
-                         ] );
-                   ]
-               in
-               "data: " ^ Json.to_string event ^ "\n\n")
+                     ("seq", Json.Number (string_of_int event.seq));
+                     ( "created",
+                       Json.Number (Int64.to_string event.created) );
+                     ("data", event.data);
+                   ])
+            ^ "\n\n")
+          events
       in
       let synced =
         "data: "
         ^ Json.to_string
             (Json.Object
-               [
-                 ("type", Json.String "log.synced");
-                 ("aggregateID", Json.String session_id);
-                 ( "seq",
-                   Json.Number (string_of_int (List.length history)) );
-               ])
+               ([
+                  ("type", Json.String "log.synced");
+                  ("aggregateID", Json.String session_id);
+                ]
+               @
+               match watermark with
+               | Some seq when seq >= 0 ->
+                   [ ("seq", Json.Number (string_of_int seq)) ]
+               | _ -> []))
         ^ "\n\n"
       in
       Ok
@@ -1820,6 +1849,17 @@ let session_log ctx request params =
             ];
           body = String.concat "" frames ^ synced;
         })
+
+let stats_local_date timezone ms =
+  (* Activity day in the requested zone: TZ env + localtime. *)
+  let previous = Sys.getenv_opt "TZ" in
+  Unix.putenv "TZ" timezone;
+  let tm = Unix.localtime (float_of_int ms /. 1000.) in
+  (match previous with
+   | Some value -> Unix.putenv "TZ" value
+   | None -> Unix.putenv "TZ" "UTC");
+  Printf.sprintf "%04d-%02d-%02d" (tm.Unix.tm_year + 1900)
+    (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
 
 let session_stats ctx request =
   let timezone =
@@ -1834,153 +1874,450 @@ let session_stats ctx request =
     Error (invalid_request ("Invalid time zone: " ^ timezone))
   else
     let now = int_of_float (Unix.gettimeofday () *. 1000.) in
-    let from =
-      Option.value
-        (Option.bind (Http_server.query_param request "from")
-           int_of_string_opt)
-        ~default:0
+    let explicit_from =
+      Option.bind (Http_server.query_param request "from")
+        int_of_string_opt
     in
     let to_ =
       Option.value
         (Option.bind (Http_server.query_param request "to") int_of_string_opt)
         ~default:now
     in
-    if to_ <= from then
-      Error (invalid_request "Stats range must end after it starts")
-    else
-      let project = Http_server.query_param request "project" in
-      let sessions =
-        Session_store.list ctx.store ~limit:max_int ()
-        |> List.filter (fun session ->
-               match project with
-               | None -> true
-               | Some project -> session.Session.projectID = project)
-      in
-      let prompts = ref 0 in
-      let steps = ref 0 in
-      let tool_counts = Hashtbl.create 16 in
-      List.iter
-        (fun session ->
-          List.iter
-            (fun message ->
-              match message with
-              | Message.User _ -> incr prompts
-              | Message.Assistant assistant ->
-                  incr steps;
-                  List.iter
-                    (function
-                      | Message.Tool tool ->
-                          let count =
-                            Option.value
-                              (Hashtbl.find_opt tool_counts tool.name)
-                              ~default:0
-                          in
-                          Hashtbl.replace tool_counts tool.name (count + 1)
-                      | _ -> ())
-                    assistant.content
-              | _ -> ())
-            (Session.history session))
-        sessions;
-      let tokens =
-        List.fold_left
-          (fun (acc : Session.tokens) session ->
+    match explicit_from with
+    | Some from when from >= to_ ->
+        Error (invalid_request "Stats range must end after it starts")
+    | _ ->
+        let project = Http_server.query_param request "project" in
+        let sessions =
+          Session_store.list ctx.store ~limit:max_int ()
+          |> List.filter (fun session ->
+                 match project with
+                 | None -> true
+                 | Some project -> session.Session.projectID = project)
+        in
+        (* Fork rule: a forked session counts only messages at or
+           after its creation. *)
+        let in_scope session message =
+          match session.Session.fork with
+          | None -> true
+          | Some _ ->
+              Message.time_created message >= session.Session.time_created
+        in
+        let messages =
+          List.concat_map
+            (fun session ->
+              Session.history session
+              |> List.filter (in_scope session)
+              |> List.map (fun message -> (session, message)))
+            sessions
+        in
+        let from =
+          match explicit_from with
+          | Some from -> from
+          | None ->
+              let times =
+                List.filter_map
+                  (fun (_session, message) ->
+                    match message with
+                    | Message.User _ | Message.Assistant _ ->
+                        let time =
+                          Int64.to_int (Message.time_created message)
+                        in
+                        if time < to_ then Some time else None
+                    | _ -> None)
+                  messages
+              in
+              (match times with
+               | [] -> to_
+               | first :: rest -> List.fold_left min first rest)
+        in
+        let in_range message =
+          let time = Int64.to_int (Message.time_created message) in
+          time >= from && time < to_
+        in
+        let ranged =
+          List.filter (fun (_s, m) -> in_range m) messages
+        in
+        let session_ids = Hashtbl.create 16 in
+        let subagent_ids = Hashtbl.create 16 in
+        let prompts = ref 0 in
+        let steps = ref 0 in
+        let clamp value = max 0. value in
+        let tokens = ref Session.zero_tokens in
+        let add_tokens (value : Message.tokens) =
+          let current = !tokens in
+          tokens :=
             {
-              Session.input = acc.input + session.Session.tokens.input;
-              output = acc.output + session.Session.tokens.output;
-              reasoning = acc.reasoning + session.Session.tokens.reasoning;
-              cache_read = acc.cache_read + session.Session.tokens.cache_read;
+              Session.input =
+                current.input + int_of_float (clamp value.input);
+              output = current.output + int_of_float (clamp value.output);
+              reasoning =
+                current.reasoning + int_of_float (clamp value.reasoning);
+              cache_read =
+                current.cache_read + int_of_float (clamp value.cache_read);
               cache_write =
-                acc.cache_write + session.Session.tokens.cache_write;
-            })
-          Session.zero_tokens sessions
-      in
-      let cost =
-        List.fold_left
-          (fun acc session -> acc +. session.Session.cost)
-          0. sessions
-      in
-      let tools_mode =
-        Option.value (Http_server.query_param request "tools")
-          ~default:"summary"
-      in
-      let tool_total =
-        Hashtbl.fold (fun _ count acc -> acc + count) tool_counts 0
-      in
-      let tools =
-        if tools_mode = "none" then
-          Json.Object [ ("mode", Json.String "none") ]
-        else if tools_mode = "detail" then
+                current.cache_write
+                + int_of_float (clamp value.cache_write);
+            }
+        in
+        let cost = ref 0. in
+        let activity = Hashtbl.create 16 in
+        let models = Hashtbl.create 16 in
+        let tools = Hashtbl.create 16 in
+        List.iter
+          (fun (session, message) ->
+            match message with
+            | Message.User _ ->
+                if session.Session.parentID = None then begin
+                  Hashtbl.replace session_ids session.Session.id ();
+                  incr prompts
+                end
+                else Hashtbl.replace subagent_ids session.Session.id ()
+            | Message.Assistant assistant ->
+                if session.Session.parentID = None then
+                  Hashtbl.replace session_ids session.Session.id ()
+                else Hashtbl.replace subagent_ids session.Session.id ();
+                incr steps;
+                let day =
+                  stats_local_date timezone
+                    (Int64.to_int (Message.time_created message))
+                in
+                Hashtbl.replace activity day
+                  (Option.value (Hashtbl.find_opt activity day)
+                     ~default:0
+                  + 1);
+                let message_tokens =
+                  Option.value assistant.tokens
+                    ~default:
+                      {
+                        Message.input = 0.;
+                        output = 0.;
+                        reasoning = 0.;
+                        cache_read = 0.;
+                        cache_write = 0.;
+                      }
+                in
+                add_tokens message_tokens;
+                let message_cost = Option.value assistant.cost ~default:0. in
+                cost := !cost +. message_cost;
+                let model_key =
+                  assistant.model.providerID ^ "/" ^ assistant.model.id
+                  ^ (match assistant.model.variant with
+                     | Some variant -> "#" ^ variant
+                     | None -> "")
+                in
+                let entry =
+                  Option.value (Hashtbl.find_opt models model_key)
+                    ~default:(assistant.model, 0, Session.zero_tokens, 0.)
+                in
+                let model, model_steps, model_tokens, model_cost = entry in
+                Hashtbl.replace models model_key
+                  ( model,
+                    model_steps + 1,
+                    {
+                      Session.input =
+                        model_tokens.input
+                        + int_of_float (clamp message_tokens.input);
+                      output =
+                        model_tokens.output
+                        + int_of_float (clamp message_tokens.output);
+                      reasoning =
+                        model_tokens.reasoning
+                        + int_of_float (clamp message_tokens.reasoning);
+                      cache_read =
+                        model_tokens.cache_read
+                        + int_of_float (clamp message_tokens.cache_read);
+                      cache_write =
+                        model_tokens.cache_write
+                        + int_of_float (clamp message_tokens.cache_write);
+                    },
+                    model_cost +. message_cost );
+                List.iter
+                  (function
+                    | Message.Tool tool ->
+                        let calls, succeeded, failed, unfinished, durations =
+                          Option.value (Hashtbl.find_opt tools tool.name)
+                            ~default:(0, 0, 0, 0, [])
+                        in
+                        let status = Message.tool_state_status tool.state in
+                        let duration =
+                          match tool.time_completed with
+                          | Some completed ->
+                              let started =
+                                Option.value tool.time_ran
+                                  ~default:tool.time_created
+                              in
+                              Some
+                                (Int64.to_float
+                                   (Int64.sub completed started))
+                          | None -> None
+                        in
+                        Hashtbl.replace tools tool.name
+                          ( calls + 1,
+                            succeeded + (if status = "completed" then 1 else 0),
+                            failed + (if status = "error" then 1 else 0),
+                            unfinished
+                            + (if status <> "completed" && status <> "error"
+                               then 1
+                               else 0),
+                            (match duration with
+                             | Some duration -> duration :: durations
+                             | None -> durations) )
+                    | _ -> ())
+                  assistant.content
+            | _ -> ())
+          ranged;
+        (* Compaction usage: durable session.usage.recorded with
+           source=compaction adds tokens/cost only. *)
+        (match Server_gap.db_of Server_gap.default_state with
+         | None -> ()
+         | Some db ->
+             Sqlite_store.event_scan_type db
+               ~type_:"session.usage.recorded"
+             |> List.iter (fun (event : Sqlite_store.durable_event) ->
+                    let created = Int64.to_int event.created in
+                    if
+                      created >= from && created < to_
+                      && Json.find "source" event.data
+                         = Some (Json.String "compaction")
+                    then begin
+                      (match Json.find "tokens" event.data with
+                       | Some tokens_json ->
+                           let number name =
+                             Option.value
+                               (Option.bind (Json.find name tokens_json)
+                                  Json.as_float)
+                               ~default:0.
+                           in
+                           let cache =
+                             Option.value (Json.find "cache" tokens_json)
+                               ~default:Json.Null
+                           in
+                           let cache_number name =
+                             Option.value
+                               (Option.bind (Json.find name cache)
+                                  Json.as_float)
+                               ~default:0.
+                           in
+                           add_tokens
+                             {
+                               Message.input = number "input";
+                               output = number "output";
+                               reasoning = number "reasoning";
+                               cache_read = cache_number "read";
+                               cache_write = cache_number "write";
+                             }
+                       | None -> ());
+                      cost :=
+                        !cost
+                        +. Option.value
+                             (Option.bind (Json.find "cost" event.data)
+                                Json.as_float)
+                             ~default:0.
+                    end));
+        let activity_list =
+          Hashtbl.fold (fun day steps acc -> (day, steps) :: acc) activity []
+          |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+        in
+        let streak =
+          let day_number date =
+            match
+              ( int_of_string_opt (String.sub date 0 4),
+                int_of_string_opt (String.sub date 5 2),
+                int_of_string_opt (String.sub date 8 2) )
+            with
+            | Some year, Some month, Some day ->
+                let tm =
+                  {
+                    Unix.tm_sec = 0;
+                    tm_min = 0;
+                    tm_hour = 12;
+                    tm_mday = day;
+                    tm_mon = month - 1;
+                    tm_year = year - 1900;
+                    tm_wday = 0;
+                    tm_yday = 0;
+                    tm_isdst = false;
+                  }
+                in
+                int_of_float (fst (Unix.mktime tm) /. 86400.)
+            | _ -> 0
+          in
+          let rec go best current previous = function
+            | [] -> max best current
+            | (date, _) :: rest ->
+                let number = day_number date in
+                let current =
+                  if previous = Some (number - 1) then current + 1 else 1
+                in
+                go (max best current) current (Some number) rest
+          in
+          go 0 0 None activity_list
+        in
+        let tokens_json (value : Session.tokens) =
           Json.Object
             [
-              ("mode", Json.String "detail");
-              ( "totals",
+              ("input", Json.Number (string_of_int value.input));
+              ("output", Json.Number (string_of_int value.output));
+              ("reasoning", Json.Number (string_of_int value.reasoning));
+              ( "cache",
                 Json.Object
-                  [ ("calls", Json.Number (string_of_int tool_total)) ] );
-              ( "usage",
-                Json.Array
-                  (Hashtbl.fold
-                     (fun name count acc ->
-                       Json.Object
-                         [
-                           ("name", Json.String name);
-                           ("calls", Json.Number (string_of_int count));
-                         ]
-                       :: acc)
-                     tool_counts []) );
+                  [
+                    ("read", Json.Number (string_of_int value.cache_read));
+                    ( "write",
+                      Json.Number (string_of_int value.cache_write) );
+                  ] );
             ]
-        else
+        in
+        let tools_mode =
+          Option.value (Http_server.query_param request "tools")
+            ~default:"summary"
+        in
+        let tool_totals =
+          Hashtbl.fold
+            (fun _ (calls, succeeded, failed, unfinished, _) acc ->
+              let c, s, f, u = acc in
+              (c + calls, s + succeeded, f + failed, u + unfinished))
+            tools (0, 0, 0, 0)
+        in
+        let totals_json =
+          let calls, succeeded, failed, unfinished = tool_totals in
           Json.Object
             [
-              ("mode", Json.String "summary");
-              ( "totals",
-                Json.Object
-                  [ ("calls", Json.Number (string_of_int tool_total)) ] );
+              ("calls", Json.Number (string_of_int calls));
+              ("succeeded", Json.Number (string_of_int succeeded));
+              ("failed", Json.Number (string_of_int failed));
+              ("unfinished", Json.Number (string_of_int unfinished));
             ]
-      in
-      Ok
-        (data_response
-           (Json.Object
+        in
+        let median durations =
+          match List.sort compare durations with
+          | [] -> None
+          | sorted ->
+              let count = List.length sorted in
+              if count mod 2 = 1 then Some (List.nth sorted (count / 2))
+              else
+                Some
+                  ((List.nth sorted ((count / 2) - 1)
+                   +. List.nth sorted (count / 2))
+                  /. 2.)
+        in
+        let tools_json =
+          if tools_mode = "none" then
+            Json.Object [ ("mode", Json.String "none") ]
+          else if tools_mode = "detail" then
+            Json.Object
               [
-                ( "range",
-                  Json.Object
-                    [
-                      ("from", Json.Number (string_of_int from));
-                      ("to", Json.Number (string_of_int to_));
-                    ] );
-                ("sessions", Json.Number (string_of_int (List.length sessions)));
-                ( "subagents",
-                  Json.Number
-                    (string_of_int
-                       (List.length
-                          (List.filter
-                             (fun session ->
-                               session.Session.parentID <> None)
-                             sessions))) );
-                ("prompts", Json.Number (string_of_int !prompts));
-                ("steps", Json.Number (string_of_int !steps));
-                ( "tokens",
-                  Json.Object
-                    [
-                      ("input", Json.Number (string_of_int tokens.input));
-                      ("output", Json.Number (string_of_int tokens.output));
-                      ( "reasoning",
-                        Json.Number (string_of_int tokens.reasoning) );
-                      ( "cache",
-                        Json.Object
-                          [
-                            ( "read",
-                              Json.Number (string_of_int tokens.cache_read) );
-                            ( "write",
-                              Json.Number (string_of_int tokens.cache_write) );
-                          ] );
-                    ] );
-                ("cost", Json.Number (Printf.sprintf "%g" cost));
-                ("tools", tools);
-                ("activeDays", Json.Number "0");
-                ("streak", Json.Number "0");
-                ("activity", Json.Array []);
-                ("models", Json.Array []);
-              ]))
+                ("mode", Json.String "detail");
+                ("totals", totals_json);
+                ( "usage",
+                  Json.Array
+                    (Hashtbl.fold
+                       (fun name (calls, succeeded, failed, unfinished, durations)
+                            acc ->
+                         ( calls,
+                           Json.Object
+                             ([
+                                ("name", Json.String name);
+                                ("calls", Json.Number (string_of_int calls));
+                                ( "succeeded",
+                                  Json.Number (string_of_int succeeded) );
+                                ( "failed",
+                                  Json.Number (string_of_int failed) );
+                                ( "unfinished",
+                                  Json.Number (string_of_int unfinished) );
+                              ]
+                             @
+                             match median durations with
+                             | Some value ->
+                                 [
+                                   ( "durationP50",
+                                     Json.Number (Printf.sprintf "%g" value)
+                                   );
+                                 ]
+                             | None -> []) )
+                         :: acc)
+                       tools []
+                    |> List.sort (fun (a, _) (b, _) -> compare b a)
+                    |> List.map snd) );
+              ]
+          else
+            Json.Object
+              [
+                ("mode", Json.String "summary");
+                ("totals", totals_json);
+              ]
+        in
+        let models_json =
+          Hashtbl.fold
+            (fun _ ((model : Message.model_ref), steps, model_tokens, model_cost) acc ->
+              let total =
+                model_tokens.Session.input + model_tokens.output
+                + model_tokens.reasoning + model_tokens.cache_read
+                + model_tokens.cache_write
+              in
+              ( total,
+                Json.Object
+                  [
+                    ( "model",
+                      Json.Object
+                        ([
+                           ("id", Json.String model.id);
+                           ( "providerID",
+                             Json.String model.providerID );
+                         ]
+                        @
+                        match model.variant with
+                        | Some variant ->
+                            [ ("variant", Json.String variant) ]
+                        | None -> []) );
+                    ("steps", Json.Number (string_of_int steps));
+                    ("tokens", tokens_json model_tokens);
+                    ("cost", Json.Number (Printf.sprintf "%g" model_cost));
+                  ] )
+              :: acc)
+            models []
+          |> List.sort (fun (a, _) (b, _) -> compare b a)
+          |> List.map snd
+        in
+        Ok
+          (data_response
+             (Json.Object
+                [
+                  ( "range",
+                    Json.Object
+                      [
+                        ("from", Json.Number (string_of_int from));
+                        ("to", Json.Number (string_of_int to_));
+                      ] );
+                  ( "sessions",
+                    Json.Number (string_of_int (Hashtbl.length session_ids))
+                  );
+                  ( "subagents",
+                    Json.Number
+                      (string_of_int (Hashtbl.length subagent_ids)) );
+                  ("prompts", Json.Number (string_of_int !prompts));
+                  ("steps", Json.Number (string_of_int !steps));
+                  ("tokens", tokens_json !tokens);
+                  ("cost", Json.Number (Printf.sprintf "%g" !cost));
+                  ("tools", tools_json);
+                  ( "activeDays",
+                    Json.Number (string_of_int (List.length activity_list))
+                  );
+                  ("streak", Json.Number (string_of_int streak));
+                  ( "activity",
+                    Json.Array
+                      (List.map
+                         (fun (date, steps) ->
+                           Json.Object
+                             [
+                               ("date", Json.String date);
+                               ("steps", Json.Number (string_of_int steps));
+                             ])
+                         activity_list) );
+                  ("models", Json.Array models_json);
+                ]))
+
 
 let instruction_entries : (string, (string * Json.t) list) Hashtbl.t =
   Hashtbl.create 16
@@ -2152,8 +2489,140 @@ let session_diff ctx request params =
 
 (* --- dispatch --- *)
 
+
+(* Push watcher session lookup + automation prompt admission over
+   this context's store, registered for the gap handlers. *)
+let register_gap_hooks ctx =
+  Server_gap.set_push_session_lookup Server_gap.default_state
+    (fun session_id ->
+      match Session_store.get ctx.store session_id with
+      | None -> None
+      | Some session ->
+          let history = Session.history session in
+          let last_assistant =
+            List.fold_left
+              (fun acc message ->
+                match message with
+                | Message.Assistant _ -> Some message
+                | _ -> acc)
+              None history
+          in
+          Some
+            {
+              Push_sender.id = session.Session.id;
+              parent_id = session.Session.parentID;
+              title = Option.value session.Session.title ~default:"";
+              directory = session.Session.location.directory;
+              last_text =
+                Option.map Message.text_of last_assistant;
+              last_message_id = Option.map Message.id last_assistant;
+              background = [];
+              subagent_running = false;
+            });
+  Server_gap.set_automation_prompt Server_gap.default_state
+    (fun automation run_number prompt target ->
+      let automation_id =
+        Option.value
+          (match Json.find "id" automation with
+           | Some (Json.String id) -> Some id
+           | _ -> None)
+          ~default:""
+      in
+      let message_id =
+        "msg_" ^ automation_id ^ "_" ^ string_of_int run_number
+      in
+      let admit session =
+        let metadata =
+          Json.Object
+            [
+              ( "source",
+                Json.Object
+                  [
+                    ("type", Json.String "automation");
+                    ("id", Json.String automation_id);
+                    ( "name",
+                      Json.String
+                        (Option.value
+                           (match Json.find "name" automation with
+                            | Some (Json.String name) -> Some name
+                            | _ -> None)
+                           ~default:"") );
+                    ("run", Json.Number (string_of_int run_number));
+                  ] );
+            ]
+        in
+        ignore
+          (Session_deep.admit ctx.deep
+             ~session_id:session.Session.id ~id:message_id
+             ~kind:"synthetic"
+             ~payload:
+               (Json.Object
+                  [
+                    ("text", Json.String prompt);
+                    ("metadata", metadata);
+                  ])
+             ~delivery:"steer"
+             ~admitted_after:(Session.count session));
+        Ok ("fired", None, Some message_id)
+      in
+      match target with
+      | Json.Object fields -> (
+          match
+            ( List.assoc_opt "session" fields,
+              List.assoc_opt "subagent" fields )
+          with
+          | Some (Json.String session_id), _ -> (
+              match Session_store.get ctx.store session_id with
+              | None ->
+                  Error
+                    ("Automation target session no longer exists: "
+                    ^ session_id)
+              | Some session ->
+                  if session.Session.time_archived <> None then
+                    Error "Automation target session is archived"
+                  else admit session)
+          | _, Some (Json.String agent) -> (
+              let owner_id =
+                match Json.find "sessionID" automation with
+                | Some (Json.String id) -> Some id
+                | _ -> None
+              in
+              match
+                Option.bind owner_id (Session_store.get ctx.store)
+              with
+              | None ->
+                  Error
+                    "The session that created this automation no                      longer exists"
+              | Some owner ->
+                  let child_id =
+                    "ses_" ^ automation_id ^ "_"
+                    ^ string_of_int run_number
+                  in
+                  let model =
+                    Option.bind
+                      (match List.assoc_opt "model" fields with
+                       | Some (Json.String model) -> Some model
+                       | _ -> None)
+                      (fun model ->
+                        try Some (Message.parse_model_ref model)
+                        with _ -> None)
+                  in
+                  (match
+                     Session_store.create ctx.store ~id:child_id
+                       ~parentID:owner.Session.id
+                       ~projectID:owner.Session.projectID ~agent
+                       ?model ~location:owner.Session.location ()
+                   with
+                   | Ok child -> admit child
+                   | Error _ ->
+                       Error
+                         "Automation subagent session could not be                           created"))
+          | _ -> Error "automation prompt target is required")
+      | _ -> Error "automation prompt target is required")
+
 let handler ctx (request : Http_server.request) (route : Protocol.route)
     params =
+  register_gap_hooks ctx;
   let result =
     match route.operation with
     | "server.info" -> Some (server_info ctx)
