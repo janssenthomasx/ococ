@@ -1402,17 +1402,31 @@ let transcript_bottom_height ~width ~height state =
   let prompt_text =
     (prompt_visual ~prompt_width:width ~height state).pv_shown
   in
-  autocomplete + composer + prompt_text + 4 + 1
+  (* prompt box (text + padding/metadata/border 4) + footer row
+     + trailing pad row, matching content_lines_inner bottom *)
+  autocomplete + composer + prompt_text + 4 + 1 + 1
+
+(* Session column inner width: content_lines pads 2 each side
+   (1 under width 44); transcript wraps at the inner width. *)
+let transcript_inner_width state =
+  let content = (layout state).content_width in
+  let pad = if content < 44 then 1 else 2 in
+  max 1 (content - (2 * pad))
 
 let transcript_metrics state =
-  let width = (layout state).content_width in
+  let width = transcript_inner_width state in
   let height = height state in
+  (* body window total includes the leading pad row *)
   let total =
-    List.length
-      (Tui_live.transcript_lines ~width ~height state.live)
+    1
+    + List.length
+        (Tui_live.transcript_lines ~width ~height state.live)
   in
+  let strip = if (layout state).tabs_horizontal then 1 else 0 in
   let view =
-    max 1 (height - transcript_bottom_height ~width ~height state)
+    max 1
+      (height - strip
+      - transcript_bottom_height ~width ~height state)
   in
   let max_offset = max 0 (total - view) in
   let offset =
@@ -1443,7 +1457,7 @@ let transcript_last state = { state with transcript_offset = None }
    message's first row is at the viewport top. Timeline/Fork
    onMove preview and Message Actions Jump to share this. *)
 let message_line_offset state message_id =
-  let width = (layout state).content_width in
+  let width = transcript_inner_width state in
   let tui = tui state in
   let rec go offset = function
     | [] -> None
@@ -7368,7 +7382,7 @@ let image_of_state state =
               else
                 Tui_pixel.overlay
                   ~x:(layout.tabs_width + layout.content_width - 1)
-                  ~y:0
+                  ~y:(if layout.tabs_horizontal then 1 else 0)
                   (Tui_pixel.scrollbar_image ~theme ~height:view ~total
                      ~view ~offset)
                   base

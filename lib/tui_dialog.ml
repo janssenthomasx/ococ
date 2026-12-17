@@ -217,6 +217,18 @@ let default_commands =
     cmd "help.show" "Help" "System";
     cmd "docs.open" "Open docs" "System";
     cmd ~shortcut:"ctrl+c" "app.exit" "Exit the app" "System";
+    (* routes/session globalCommands (palette: undefined = shown) *)
+    cmd ~shortcut:"pageup" "session.page.up" "Page up" "Session";
+    cmd ~shortcut:"pagedown" "session.page.down" "Page down" "Session";
+    cmd ~shortcut:"ctrl+alt+y" "session.line.up" "Line up" "Session";
+    cmd ~shortcut:"ctrl+alt+e" "session.line.down" "Line down" "Session";
+    cmd ~shortcut:"ctrl+alt+u" "session.half.page.up" "Half page up"
+      "Session";
+    cmd ~shortcut:"ctrl+alt+d" "session.half.page.down" "Half page down"
+      "Session";
+    cmd ~shortcut:"ctrl+g" "session.first" "First message" "Session";
+    cmd ~shortcut:"ctrl+alt+g" "session.last" "Last message" "Session";
+    cmd "session.toggle.scrollbar" "Toggle session scrollbar" "Session";
   ]
 
 let command_palette ?theme ?color_enabled ?(commands = default_commands) () =
