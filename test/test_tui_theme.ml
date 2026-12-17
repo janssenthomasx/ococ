@@ -81,7 +81,7 @@ let () =
   assert (contains colored "Ask anything…");
   let plain = Tui.render ~color:false ~width:80 ~height:24 state in
   assert (not (contains plain "\027["));
-  assert (contains plain "build · gpt-5 OpenAI · high");
+  assert (contains plain "Build · gpt-5 OpenAI · high");
   let light_state =
     Tui.create ~theme:Tui_theme.opencode_light ~directory:"~/project" session
   in

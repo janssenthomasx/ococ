@@ -1311,6 +1311,12 @@ type data = {
   images : image_item list;
   shell_view : shell_view option;
   error_details : error_details option;
+  (* feature-plugin panels (diff-viewer/plugins/stats) and the
+     terminal pane: caller-fed rendered lines, empty = empty state *)
+  diff_lines : string list;
+  plugin_lines : string list;
+  stats_lines : string list;
+  terminal_lines : string list;
 }
 
 let default_data =
@@ -1336,4 +1342,8 @@ let default_data =
     images = [];
     shell_view = None;
     error_details = None;
+    diff_lines = [];
+    plugin_lines = [];
+    stats_lines = [];
+    terminal_lines = [];
   }

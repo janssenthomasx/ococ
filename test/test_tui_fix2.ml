@@ -40,18 +40,27 @@ let () =
   in
   assert (List.length lines = 40);
   List.iter (fun line -> assert (Tui.text_width line = 120)) lines;
-  (* prompt input row is height-5 (0-based), blank rows either side *)
-  let input_row = List.nth lines 35 in
-  assert (contains input_row "Ask anything");
-  assert (contains (List.nth lines 34) "┃");
-  assert (contains (List.nth lines 36) "┃");
-  assert (contains (List.nth lines 38) "╹▀▀");
+  (* home prompt block vertically centered (routes/home.tsx):
+     input row above the bottom, blank rows either side *)
+  let input_index =
+    let rec go i = function
+      | [] -> -1
+      | line :: rest ->
+          if contains line "Ask anything" then i else go (i + 1) rest
+    in
+    go 0 lines
+  in
+  assert (input_index > 10 && input_index < 34);
+  let input_row = List.nth lines input_index in
+  assert (contains (List.nth lines (input_index - 1)) "┃");
+  assert (contains (List.nth lines (input_index + 1)) "┃");
+  assert (contains (List.nth lines (input_index + 3)) "╹▀▀");
   (* home prompt centered max 75 inside the content column:
      tabs 42 + (78-75)/2 = 43 *)
   assert (String.sub input_row 43 3 = "┃");
   (match Tui_app.cursor_of_state state with
    | Some (x, y) ->
-       assert (y = 35);
+       assert (y = input_index);
        assert (x = 43 + 1 + 2)
    | None -> assert false);
   (* typing replaces the placeholder entirely *)
@@ -61,10 +70,10 @@ let () =
   let lines =
     Tui_app.render_lines ~color:false ~width:120 ~height:40 state
   in
-  assert (contains (List.nth lines 35) "┃  hi");
+  assert (contains (List.nth lines input_index) "┃  hi");
   (match Tui_app.cursor_of_state state with
    | Some (x, y) ->
-       assert (y = 35);
+       assert (y = input_index);
        assert (x = 43 + 1 + 2 + 2)
    | None -> assert false);
   (* submit: user message enters the transcript waterfall, input

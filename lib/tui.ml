@@ -11,6 +11,10 @@ type state = {
   agent : string;
   model : string;
   provider : string;
+  (* promptDisplay labels (component/prompt/index.tsx): catalog
+     display names, empty falls back to the id *)
+  model_label : string;
+  provider_label : string;
   variant : string option;
   directory : string;
   placeholder_index : int;
@@ -44,22 +48,52 @@ let footer_hints = "shift+tab agents  ctrl+p commands"
 let shell_footer_hints width =
   if width < 44 then "esc shell" else "esc exit shell mode"
 
-(* component/prompt/metadata.tsx: agent · model provider · variant *)
+(* util/locale.ts titlecase: uppercase each word-boundary letter *)
+let titlecase s =
+  let buf = Buffer.create (String.length s) in
+  let boundary = ref true in
+  String.iter
+    (fun c ->
+      let word =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c = '_'
+      in
+      Buffer.add_char buf
+        (if !boundary && word then Char.uppercase_ascii c else c);
+      boundary := not word)
+    s;
+  Buffer.contents buf
+
+let agent_label state = titlecase state.agent
+
+let model_label state =
+  if state.model_label <> "" then state.model_label else state.model
+
+let provider_label state =
+  if state.provider_label <> "" then state.provider_label
+  else state.provider
+
+(* component/prompt/metadata.tsx: agent · model provider · variant,
+   labels are display names (Build · Big Pickle OpenCode) *)
 let metadata_line state =
   match state.mode with
   | Shell -> "Shell"
   | Normal ->
+      let agent = agent_label state in
       let base =
-        if state.model = "" then state.agent
+        if state.model = "" then agent
         else if state.provider = "" then
-          Printf.sprintf "%s · %s" state.agent state.model
-        else Printf.sprintf "%s · %s %s" state.agent state.model state.provider
+          Printf.sprintf "%s · %s" agent (model_label state)
+        else
+          Printf.sprintf "%s · %s %s" agent (model_label state)
+            (provider_label state)
       in
       (match state.variant with
        | None -> base
        | Some variant -> base ^ " · " ^ variant)
 
-let create ?(agent = "build") ?(model = "") ?(provider = "") ?variant
+let create ?(agent = "build") ?(model = "") ?(provider = "")
+    ?(model_label = "") ?(provider_label = "") ?variant
     ?(directory = "") ?(theme = Tui_theme.default) ?(color_enabled = true)
     session =
   {
@@ -69,6 +103,8 @@ let create ?(agent = "build") ?(model = "") ?(provider = "") ?variant
     agent;
     model;
     provider;
+    model_label;
+    provider_label;
     variant;
     directory;
     placeholder_index = 0;
@@ -152,14 +188,19 @@ let metadata_segments ?color state =
   match state.mode with
   | Shell -> styled ?color state ~fg:theme.text_base "Shell"
   | Normal ->
-      let agent = styled ?color state ~fg:theme.text_base state.agent in
+      let agent =
+        styled ?color state ~fg:theme.text_base (agent_label state)
+      in
       let model_part =
         if state.model = "" then ""
         else
           styled ?color state ~fg:theme.text_muted " · "
-          ^ styled ?color state ~fg:theme.text_base state.model
+          ^ styled ?color state ~fg:theme.text_base (model_label state)
           ^ (if state.provider = "" then ""
-             else " " ^ styled ?color state ~fg:theme.text_muted state.provider)
+             else
+               " "
+               ^ styled ?color state ~fg:theme.text_muted
+                   (provider_label state))
       in
       let variant_part =
         match state.variant with

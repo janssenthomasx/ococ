@@ -101,6 +101,11 @@ let () =
     (fun cmd ->
       let _, action = Tui_app.submit_prompt (fresh ()) cmd in
       match action with Tui_app.Command _ -> () | _ -> assert false)
-    [ "/compact"; "/undo"; "/redo"; "/copy"; "/terminal"; "/diff";
-      "/plugins"; "/stats"; "/reload" ];
+    [ "/undo"; "/redo"; "/copy"; "/reload" ];
+  (* compact/diff/plugins/stats/terminal open dedicated panels *)
+  List.iter
+    (fun cmd ->
+      let state, _ = Tui_app.submit_prompt (fresh ()) cmd in
+      assert (state.Tui_app.panel <> None))
+    [ "/compact"; "/terminal"; "/diff"; "/plugins"; "/stats" ];
   print_endline "test_slash_audit ok"

@@ -19,7 +19,7 @@ let () =
   let home = Tui.render ~color:false ~width:80 ~height:24 state in
   assert (contains home "█▀▀█");
   assert (contains home "Ask anything…");
-  assert (contains home "build · gpt-5 OpenAI");
+  assert (contains home "Build · gpt-5 OpenAI");
   assert (contains home "shift+tab agents");
   assert (contains home "ctrl+p commands");
   assert (contains home "~/project");

@@ -26,6 +26,7 @@ type dialog_kind =
   | Palette | Models | Agents | Sessions | Themes | Connect
   | Variants | Mcps | Skills | Settings
   | Open | Workspaces | Experiments | Stash | Usage_select
+  | Timeline | Fork | Message_actions
 
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
@@ -33,6 +34,7 @@ type panel_kind =
   | Error_details | Usage_model | Secret
   | Go_upsell | Go_upsell_connect | Btw | Goal_panel | Execute_panel
   | Alert | Export_options | Export_result | Workspace_changes
+  | Compact | Diff | Plugins | Stats | Terminal
 
 (* dialog-integration.tsx subviews: account management, method
    selection, key/OAuth/command/external flows and form fields.
@@ -170,6 +172,7 @@ type state = {
   workspace_changes : Tui_screens.workspace_file_change list;
   workspace_changes_active : string;
   workspace_changes_confirm : string * string;
+  message_target : string option;
   workspace_changes_title : string option;
   workspace_changes_message : string option;
   mouse_press : (int * int) option;
@@ -472,6 +475,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       workspace_changes = [];
       workspace_changes_active = "yes";
       workspace_changes_confirm = ("confirm", "enter");
+      message_target = None;
       workspace_changes_title = None;
       workspace_changes_message = None;
       mouse_press = None;
@@ -578,6 +582,31 @@ let switch_session state session =
 
 (* --- dialogs --- *)
 
+(* dialog-timeline/dialog-fork options: user messages only,
+   newest first, footer is the locale time (util/locale.ts time) *)
+let user_message_options state =
+  Session.history (tui state).Tui.session
+  |> List.filter (fun m -> Message.type_name m = "user")
+  |> List.rev
+  |> List.map (fun m ->
+         let tm =
+           Unix.localtime
+             (Int64.to_float (Message.time_created m) /. 1000.)
+         in
+         let hour12 =
+           let h = tm.Unix.tm_hour mod 12 in
+           if h = 0 then 12 else h
+         in
+         Tui_dialog.make_item ~value:(Message.id m)
+           ~title:
+             (String.map
+                (fun c -> if c = '\n' then ' ' else c)
+                (Message.text_of m))
+           ~footer:
+             (Printf.sprintf "%d:%02d %s" hour12 tm.Unix.tm_min
+                (if tm.Unix.tm_hour < 12 then "AM" else "PM"))
+           ())
+
 let open_dialog state kind =
   let tui = tui state in
   let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
@@ -667,6 +696,36 @@ let open_dialog state kind =
         | _ ->
             Tui_dialogs.usage_dialog ~theme ~color_enabled
               ~description:"" [])
+    | Timeline ->
+        (* dialog-timeline.tsx: user messages newest first, title is
+           the text with newlines flattened, footer Locale.time *)
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Sessions
+          ~title:"Timeline" ~title_placeholder:"Search timeline"
+          ~size:Tui_dialog.Large ~search_in_title:true ~flat:true
+          (user_message_options state)
+    | Fork ->
+        (* dialog-fork.tsx: Full session first, then user messages
+           newest first *)
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Sessions
+          ~title:"Fork session" ~title_placeholder:"Search messages"
+          ~size:Tui_dialog.Large ~search_in_title:true ~flat:true
+          (Tui_dialog.make_item ~value:"" ~title:"Full session" ()
+           :: user_message_options state)
+    | Message_actions ->
+        (* dialog-message.tsx: Jump to / Revert / Copy / Fork *)
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
+          ~title:"Message Actions" ~title_placeholder:"Search actions"
+          ~search_in_title:true ~flat:true
+          [
+            Tui_dialog.make_item ~value:"message.jump" ~title:"Jump to"
+              ~description:"view message in session" ();
+            Tui_dialog.make_item ~value:"session.revert" ~title:"Revert"
+              ~description:"undo messages and file changes" ();
+            Tui_dialog.make_item ~value:"message.copy" ~title:"Copy"
+              ~description:"message text to clipboard" ();
+            Tui_dialog.make_item ~value:"session.fork" ~title:"Fork"
+              ~description:"create a new session" ();
+          ]
   in
   { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
 
@@ -799,6 +858,52 @@ let open_panel state kind =
             Option.value state.workspace_changes_message
               ~default:Tui_screens.workspace_file_changes_message;
           ]
+    | Compact ->
+        (* routes/session session.compact: confirm panel, enter runs
+           the compaction admission through the caller *)
+        let count = List.length (Session.history tui.Tui.session) in
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:"Compact session"
+          ~footer_actions:[ ("compact", "enter") ]
+          [
+            Printf.sprintf "%d messages in this session" count;
+            "Older context is summarized to free space.";
+          ]
+    | Diff ->
+        (* feature-plugins/system/diff-viewer.tsx *)
+        Tui_dialogs.make_panel ~theme ~color_enabled ~title:"Diff"
+          (if state.screens.diff_lines = [] then
+             [ "No changes to show" ]
+           else state.screens.diff_lines)
+    | Plugins ->
+        (* feature-plugins/system/plugins.tsx *)
+        Tui_dialogs.make_panel ~theme ~color_enabled ~title:"Plugins"
+          ~footer_actions:
+            [
+              ("show internal", "ctrl+a");
+              ("check for updates", "ctrl+u");
+            ]
+          (if state.screens.plugin_lines = [] then
+             [ "No plugins installed" ]
+           else state.screens.plugin_lines)
+    | Stats ->
+        (* feature-plugins/system/stats.tsx: usage poster lines,
+           caller-fed stats first, session usage as fallback *)
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:"opencode / stats"
+          (if state.screens.stats_lines <> [] then
+             state.screens.stats_lines
+           else if state.usage_lines <> [] then state.usage_lines
+           else [ "No usage yet" ])
+    | Terminal ->
+        (* component/session-frame.tsx session.terminal /
+           routes/session/composer/terminals-tab.tsx *)
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:"New terminal"
+          ~footer_actions:[ ("new terminal", "enter") ]
+          (if state.screens.terminal_lines = [] then
+             [ "+ New terminal" ]
+           else state.screens.terminal_lines)
   in
   { state with panel = Some (kind, panel); dialog = None }
 
@@ -999,8 +1104,13 @@ let rec dispatch_command state command =
       in
       ( set_toast (switch_session state fresh) (Some "New session"),
         Continue )
-  | "session.timeline" | "session.fork" ->
-      (open_dialog state Sessions, Continue)
+  | "session.timeline" -> (open_dialog state Timeline, Continue)
+  | "session.fork" -> (open_dialog state Fork, Continue)
+  | "session.compact" -> (open_panel state Compact, Continue)
+  | "diff.open" -> (open_panel state Diff, Continue)
+  | "plugins.list" -> (open_panel state Plugins, Continue)
+  | "stats.open" -> (open_panel state Stats, Continue)
+  | "session.terminal" -> (open_panel state Terminal, Continue)
   | "session.find" ->
       (set_toast state (Some "Find in session"), Continue)
   | "command.palette.show" -> (open_dialog state Palette, Continue)
@@ -1402,8 +1512,24 @@ let select_dialog state kind value =
                 (String.length value - index - 1) )
         | None -> ("", value)
       in
+      let entry =
+        List.find_opt
+          (fun (e : Tui_dialog.model_entry) ->
+            e.provider_id = provider && e.model_id = model)
+          state.models
+      in
       let app = state.live.app in
-      let tui = { app.tui with Tui.provider; model } in
+      let tui =
+        {
+          app.tui with
+          Tui.provider;
+          model;
+          model_label =
+            (match entry with Some e -> e.name | None -> "");
+          provider_label =
+            (match entry with Some e -> e.provider_name | None -> "");
+        }
+      in
       ( { state with live = { state.live with app = { app with tui } } },
         Model_selected value )
   | Agents ->
@@ -1414,6 +1540,20 @@ let select_dialog state kind value =
   | Sessions ->
       let tabs, _ = Tui_sidebar.activate state.tabs value in
       ({ state with tabs }, Activate_session value)
+  | Timeline ->
+      (* onSelect replaces with DialogMessage (dialog-timeline) *)
+      (open_dialog { state with message_target = Some value }
+         Message_actions, Continue)
+  | Fork ->
+      ( state,
+        Command
+          (if value = "" then "session.fork"
+           else "session.fork:" ^ value) )
+  | Message_actions -> (
+      let target = Option.value state.message_target ~default:"" in
+      match value with
+      | "session.fork" -> (open_dialog state Fork, Continue)
+      | _ -> (state, Command (value ^ ":" ^ target)))
   | Themes -> set_theme state value
   | Connect -> open_connect_integration state value
   | Variants ->
@@ -3075,30 +3215,57 @@ let content_lines ?color ~width ~height state =
             ^ String.make (max 0 (width - prompt_left - prompt_width)) ' ')
           lines
     in
-    let bottom =
+    let autocomplete =
       center_prompt (autocomplete_lines ?color ~width:prompt_width state)
-      @ Tui_sidebar.render_composer ?color ~width state.composer
-      @ center_prompt (prompt_lines ?color ~width:prompt_width ~height state)
+    in
+    let composer = Tui_sidebar.render_composer ?color ~width state.composer in
+    let prompt =
+      center_prompt (prompt_lines ?color ~width:prompt_width ~height state)
+    in
+    if home then
+      (* routes/home.tsx: flexGrow spacer, height-3 spacer, logo,
+         height-1 spacer, update slot, prompt (paddingTop 1),
+         flexGrow spacer, footer. The logo+prompt block is
+         vertically centered, not pinned to the bottom. *)
+      let logo =
+        if height < 12 then []
+        else
+          List.mapi
+            (fun index _ ->
+              Tui.logo_line ?color ~width (tui state) index)
+            Tui.logo_left
+      in
+      let block =
+        logo @ [ Tui.pad width "" ] @ autocomplete @ composer @ prompt
+      in
+      let avail = max 0 (height - 1) in
+      let slack = max 0 (avail - List.length block) in
+      let top = min slack (max 0 ((slack - 3) / 2) + 3) in
+      let bottom_spacer = slack - top in
+      List.init top (fun _ -> Tui.pad width "")
+      @ block
+      @ List.init bottom_spacer (fun _ -> Tui.pad width "")
       @ [ footer ]
-    in
-    let body_height = max 0 (height - List.length bottom) in
-    let body =
-      let len = List.length body in
-      if len > body_height then
-        let max_offset = len - body_height in
-        let offset =
-          match state.transcript_offset with
-          | None -> max_offset
-          | Some offset -> max 0 (min offset max_offset)
-        in
-        List.filteri
-          (fun i _ -> i >= offset && i < offset + body_height)
+    else
+      let bottom = autocomplete @ composer @ prompt @ [ footer ] in
+      let body_height = max 0 (height - List.length bottom) in
+      let body =
+        let len = List.length body in
+        if len > body_height then
+          let max_offset = len - body_height in
+          let offset =
+            match state.transcript_offset with
+            | None -> max_offset
+            | Some offset -> max 0 (min offset max_offset)
+          in
+          List.filteri
+            (fun i _ -> i >= offset && i < offset + body_height)
+            body
+        else
           body
-      else
-        body
-        @ List.init (body_height - len) (fun _ -> Tui.pad width "")
-    in
-    body @ bottom
+          @ List.init (body_height - len) (fun _ -> Tui.pad width "")
+      in
+      body @ bottom
 
 let render_lines ?color ~width ~height state =
   let width = max 1 width and height = max 1 height in
@@ -4208,6 +4375,21 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                              Shell_output,
                            Continue )
                      | None -> (state, Continue)))
+            | (Compact | Terminal) as panel_kind -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Enter ->
+                    ( close_dialog state,
+                      Command
+                        (if panel_kind = Compact then "session.compact"
+                         else "session.terminal") )
+                | _ -> (state, Continue))
+            | Diff | Plugins | Stats -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
+                    (close_dialog state, Continue)
+                | _ -> (state, Continue))
             | Error_details -> (
                 match key with
                 | Tui_dialog.Escape ->
@@ -4728,6 +4910,8 @@ let image_of_state state =
         ~confirm:state.workspace_changes_confirm
         ~active:state.workspace_changes_active
         ~offset:state.screen_scroll state.workspace_changes
+  | Some ((Compact | Diff | Plugins | Stats | Terminal), _) ->
+      base_lines state
   | None -> (
       match state.dialog with
       | Some (_, dialog) ->
@@ -4885,13 +5069,24 @@ let cursor_of_state state =
       List.length
         (Tui_sidebar.render_composer ~width:content state.composer)
     in
-    ignore (autocomplete, composer);
-    let row = height state - 5 - (shown - 1 - visible_index) in
-    let home_left =
-      if Session.history (tui state).Tui.session = [] && not (is_running state)
-      then (content - min content 75) / 2
-      else 0
+    let home =
+      Session.history (tui state).Tui.session = [] && not (is_running state)
     in
+    let row =
+      if home then
+        (* routes/home.tsx centered block: spacer + logo + gap +
+           autocomplete/composer + prompt padding row *)
+        let logo = if height state < 12 then 0 else 4 in
+        let block =
+          logo + 1 + autocomplete + composer + shown + 4
+        in
+        let avail = max 0 (height state - 1) in
+        let slack = max 0 (avail - block) in
+        let top = min slack (max 0 ((slack - 3) / 2) + 3) in
+        top + logo + 1 + autocomplete + composer + 1 + visible_index
+      else height state - 5 - (shown - 1 - visible_index)
+    in
+    let home_left = if home then (content - min content 75) / 2 else 0 in
     let x = layout.tabs_width + home_left + 1 + padding + col in
     Some
       ( min x (max 0 (width state - 1)),

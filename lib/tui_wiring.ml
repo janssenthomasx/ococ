@@ -243,9 +243,23 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
     | Ok theme -> theme
     | Error _ -> Tui_theme.default
   in
+  (* promptDisplay labels from the catalog (context/local.tsx
+     parsed): model/provider display names for the metadata row *)
+  let entry =
+    match (provider, model) with
+    | Some provider_id, Some model_id ->
+        List.find_opt
+          (fun (e : Tui_dialog.model_entry) ->
+            e.provider_id = provider_id && e.model_id = model_id)
+          data.models
+    | _ -> None
+  in
   let tui =
-    Tui.create ?agent ?model ?provider ?variant ~directory ~theme
-      ?color_enabled session
+    Tui.create ?agent ?model ?provider
+      ?model_label:(Option.map (fun e -> e.Tui_dialog.name) entry)
+      ?provider_label:
+        (Option.map (fun e -> e.Tui_dialog.provider_name) entry)
+      ?variant ~directory ~theme ?color_enabled session
   in
   let sidebar =
     sidebar_of ~directory ~theme ~color_enabled:tui.color_enabled session
