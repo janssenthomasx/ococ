@@ -329,13 +329,27 @@ let keys_for bindings name =
 let leader_key bindings =
   match keys_for bindings "leader" with key :: _ -> key | [] -> leader_default
 
+(* Shift is carried by the character itself on a plain keypress:
+   the terminal reports "G" with no modifier, while bindings are
+   written "shift+g" (diff.last) and "shift+?"/"shift+/" for the
+   "?" key (diff.help lists all three spellings). Normalize both
+   sides so every spelling of the same physical key compares
+   equal; ctrl/alt/super combos already arrive canonical. *)
+let normalize_key key =
+  if String.length key = 1 && key.[0] >= 'A' && key.[0] <= 'Z' then
+    "shift+" ^ String.make 1 (Char.lowercase_ascii key.[0])
+  else if key = "shift+?" || key = "shift+/" then "?"
+  else key
+
+let key_equal a b = normalize_key a = normalize_key b
+
 (* A binding key matches a canonical event key ("ctrl+p", "shift+tab",
    "return", "escape", "pageup", a plain character, ...). Leader
    bindings only match in the leader layer, via [leader_command]. *)
 let matches bindings name key =
   List.exists
     (fun bound ->
-      bound = key
+      key_equal bound key
       && not (String.length bound >= 8 && String.sub bound 0 8 = "<leader>"))
     (keys_for bindings name)
 
@@ -348,10 +362,15 @@ let leader_command bindings key =
     (fun (definition : definition) ->
       if
         List.exists
-          (fun bound -> bound = "<leader>" ^ key)
+          (fun bound ->
+            String.length bound >= 8
+            && String.sub bound 0 8 = "<leader>"
+            && key_equal
+                 (String.sub bound 8 (String.length bound - 8))
+                 key)
           (keys_for bindings definition.name)
       then Some definition.name
       else None)
     definitions
 
-let is_leader_key bindings key = leader_key bindings = key
+let is_leader_key bindings key = key_equal (leader_key bindings) key

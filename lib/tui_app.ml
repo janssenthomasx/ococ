@@ -27,6 +27,7 @@ type dialog_kind =
   | Variants | Mcps | Skills | Settings
   | Open | Workspaces | Experiments | Stash | Usage_select
   | Timeline | Fork | Message_actions | Diff_source | Diff_base
+  | Plugin_dialog
 
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
@@ -688,6 +689,13 @@ let set_toast state toast =
 let mcp_settled state name =
   { state with mcp_loading = Tui_effects.mcp_settle state.mcp_loading name }
 let set_debug_entries state debug_entries = { state with debug_entries }
+
+(* External JS plugin ui.dialog: caller-built dialog shown while
+   the host run blocks awaiting the answer. *)
+let open_plugin_dialog state dialog =
+  { state with dialog = Some (Plugin_dialog, dialog); panel = None }
+
+let close_plugin_dialog state = { state with dialog = None }
 let set_themes state themes = { state with themes }
 let update_sidebar state update = { state with sidebar = update state.sidebar }
 let set_composer state composer = { state with composer }
@@ -797,6 +805,10 @@ let open_dialog state kind =
   let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
   let dialog =
     match kind with
+    | Plugin_dialog ->
+        (* built by the caller (open_plugin_dialog) *)
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
+          ~title:"" ~title_placeholder:"" []
     | Palette ->
         Tui_dialog.command_palette ~theme ~color_enabled
           ~commands:state.commands ()
@@ -931,7 +943,7 @@ let open_dialog state kind =
         Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
           ~title:"Base branch"
           ~title_placeholder:"Search local and remote branches"
-          ~search_in_title:true ~flat:true
+          ~search_in_title:true ~flat:true ~skip_filter:true
           ~empty_view:"No branches found"
           (List.map
              (fun name ->
@@ -2064,6 +2076,7 @@ let open_connect_integration state integration_id =
 let select_dialog state kind value =
   let state = close_dialog state in
   match kind with
+  | Plugin_dialog -> (state, Continue)
   | Palette -> dispatch_command state value
   | Models ->
       let provider, model =
@@ -3901,6 +3914,14 @@ let prompt_lines ?color ~width ~height state =
         ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
     ]
 
+(* External plugin slot text lines for one anchor path
+   (append/prepend/before/after; replace suppresses nothing here
+   and renders its text at the anchor). *)
+let slot_text_lines state path =
+  state.screens.plugin_slot_texts
+  |> List.filter (fun (_, p, _) -> p = path)
+  |> List.concat_map (fun (_, _, text) -> String.split_on_char '\n' text)
+
 let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
      computing it unconditionally rendered the whole transcript
@@ -4092,7 +4113,11 @@ let content_lines_inner ?color ~width ~height state =
             ^ styled ?color state ~fg:theme.text_muted version_visible)
         else Tui.pad width ""
       in
-      let avail = max 0 (height - 3) in
+      let slot_lines =
+        slot_text_lines state "home.footer"
+        |> List.map (fun line -> Tui.pad width ("  " ^ line))
+      in
+      let avail = max 0 (height - 3 - List.length slot_lines) in
       let slack = max 0 (avail - List.length block) in
       let top = min slack (max 0 ((slack - 3) / 2) + 4) in
       let bottom_spacer = slack - top in
@@ -4100,6 +4125,7 @@ let content_lines_inner ?color ~width ~height state =
         List.init top (fun _ -> Tui.pad width "")
         @ block
         @ List.init bottom_spacer (fun _ -> Tui.pad width "")
+        @ slot_lines
         @ [ Tui.pad width ""; home_footer; Tui.pad width "" ]
       in
       (* routes/home.tsx: full-screen background.base *)
@@ -4437,7 +4463,11 @@ let terminal_pane_lines ~width ~height state =
     | Some failure -> [ failure ]
     | None -> (
         match state.terminal_screen with
-        | Some screen -> Tui_feature.vt_styled_lines screen
+        | Some screen ->
+            let palette, fg, bg =
+              Tui_theme.terminal_palette (tui state).Tui.theme
+            in
+            Tui_feature.vt_styled_lines_palette palette fg bg screen
         | None -> [])
   in
   let lines = ("┃ " ^ title) :: List.map (fun line -> " " ^ line) body in
@@ -4489,8 +4519,23 @@ let render_lines ?color ~width ~height state =
         if layout.sidebar_width = 0 then
           List.init body_height (fun _ -> "")
         else
-          Tui_sidebar.render_sidebar ?color ~width:layout.sidebar_width
-            ~height:body_height state.sidebar
+          let lines =
+            Tui_sidebar.render_sidebar ?color
+              ~width:layout.sidebar_width ~height:body_height
+              state.sidebar
+          in
+          let slot_lines =
+            (slot_text_lines state "sidebar.content"
+            @ slot_text_lines state "sidebar.footer")
+            |> List.map (fun line ->
+                   pad_line layout.sidebar_width (" " ^ line))
+          in
+          if slot_lines = [] then lines
+          else
+            let keep =
+              max 0 (body_height - List.length slot_lines)
+            in
+            List.filteri (fun i _ -> i < keep) lines @ slot_lines
       in
       let body =
         List.init body_height (fun i ->
@@ -6629,6 +6674,26 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                 (event_key_string event) dialog
                 (Tui_notty.dialog_key_of_event event)
             in
+            (* DiffBaseDialog onFilter: skipFilter, the branch list
+               re-searches (vcs.branch.list) on every filter change *)
+            let dialog =
+              if kind = Diff_base && action = Tui_dialog.Continue then
+                {
+                  dialog with
+                  Tui_dialog.options =
+                    List.map
+                      (fun name ->
+                        Tui_dialog.make_item ~value:name ~title:name
+                          ~current:
+                            (state.screens.diff_base = Some name
+                            || (state.screens.diff_base = None
+                               && state.screens.diff_source_detail
+                                  = Some ("vs " ^ name)))
+                          ())
+                      (state.screens.diff_branch_search dialog.filter);
+                }
+              else dialog
+            in
             match action with
             | Tui_dialog.Continue ->
                 let state =
@@ -6726,7 +6791,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                      | Some key ->
                          List.exists
                            (fun (c : Tui_dialog.command) ->
-                             c.shortcut = key
+                             Tui_keybind.key_equal c.shortcut key
                              && not
                                   (List.exists
                                      (fun (d : Tui_dialog.command) ->
@@ -6741,7 +6806,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     (match
                        List.find_opt
                          (fun (c : Tui_dialog.command) ->
-                           c.shortcut = key)
+                           Tui_keybind.key_equal c.shortcut key)
                          state.commands
                      with
                      | Some command -> dispatch_command state command.id

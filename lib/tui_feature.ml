@@ -1266,6 +1266,72 @@ let vt_styled_lines vt =
          in
          if trim_end (String.length plain) = 0 then "" else line)
 
+(* SGR parameters recolored through the theme terminal palette
+   (terminalPalette OSC 4/10/11): ANSI 0-15 become truecolor,
+   default fg/bg become the palette foreground/background, other
+   attributes and 256/truecolor sequences pass through. *)
+let sgr_through_palette palette fg bg sgr =
+  let colors = Array.of_list palette in
+  let truecolor prefix (c : Tui_theme.color) =
+    Printf.sprintf "%s;2;%d;%d;%d" prefix c.r c.g c.b
+  in
+  let params =
+    if sgr = "" then []
+    else
+      String.split_on_char ';' sgr
+      |> List.map (fun p -> if p = "" then 0 else int_of_string_opt p |> Option.value ~default:0)
+  in
+  let rec go acc = function
+    | [] -> List.rev acc
+    | n :: rest when n >= 30 && n <= 37 ->
+        go (truecolor "38" colors.(n - 30) :: acc) rest
+    | n :: rest when n >= 90 && n <= 97 ->
+        go (truecolor "38" colors.(n - 90 + 8) :: acc) rest
+    | n :: rest when n >= 40 && n <= 47 ->
+        go (truecolor "48" colors.(n - 40) :: acc) rest
+    | n :: rest when n >= 100 && n <= 107 ->
+        go (truecolor "48" colors.(n - 100 + 8) :: acc) rest
+    | 38 :: 5 :: n :: rest when n < 16 ->
+        go (truecolor "38" colors.(n) :: acc) rest
+    | 48 :: 5 :: n :: rest when n < 16 ->
+        go (truecolor "48" colors.(n) :: acc) rest
+    | 38 :: 5 :: n :: rest -> go (Printf.sprintf "38;5;%d" n :: acc) rest
+    | 48 :: 5 :: n :: rest -> go (Printf.sprintf "48;5;%d" n :: acc) rest
+    | 38 :: 2 :: r :: g :: b :: rest ->
+        go (Printf.sprintf "38;2;%d;%d;%d" r g b :: acc) rest
+    | 48 :: 2 :: r :: g :: b :: rest ->
+        go (Printf.sprintf "48;2;%d;%d;%d" r g b :: acc) rest
+    | 39 :: rest -> go (truecolor "38" fg :: acc) rest
+    | 49 :: rest -> go (truecolor "48" bg :: acc) rest
+    | n :: rest -> go (string_of_int n :: acc) rest
+  in
+  String.concat ";" (go [] params)
+
+let vt_styled_lines_palette palette fg bg vt =
+  Array.to_list vt.grid
+  |> List.map (fun row ->
+         let buf = Buffer.create 128 in
+         let current = ref "" in
+         Array.iter
+           (fun (text, sgr) ->
+             if sgr <> !current then begin
+               Buffer.add_string buf
+                 (if sgr = "" then "\027[0m"
+                  else
+                    "\027[0;" ^ sgr_through_palette palette fg bg sgr
+                    ^ "m");
+               current := sgr
+             end;
+             Buffer.add_string buf text)
+           row;
+         if !current <> "" then Buffer.add_string buf "\027[0m";
+         let line = Buffer.contents buf in
+         let plain = String.concat "" (Array.to_list (Array.map fst row)) in
+         let rec trim_end i =
+           if i > 0 && plain.[i - 1] = ' ' then trim_end (i - 1) else i
+         in
+         if trim_end (String.length plain) = 0 then "" else line)
+
 let vt_cursor vt = (vt.cx, vt.cy)
 
 (* Key press -> bytes for the pty (EmbeddedTerminalRenderable

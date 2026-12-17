@@ -479,3 +479,87 @@ let style ?(enabled = true) ?fg ?bg ?(bold = false) ?(dim = false)
       ^ (match bg with Some c -> bg_code c | None -> "")
     in
     if codes = "" then text else codes ^ text ^ reset
+
+(* --- terminal pane palette (component/terminal-pane.tsx
+   terminalPalette): the 16 ANSI colors the embedded terminal
+   renders with, derived from the theme tokens; OSC 4/10/11 in
+   the original, SGR truecolor mapping here. --- *)
+
+(* rgbToOklch hue/chroma (theme package oklch conversion). *)
+let oklch_hue_chroma (c : color) =
+  let lin v =
+    let v = float_of_int v /. 255. in
+    if v <= 0.04045 then v /. 12.92 else ((v +. 0.055) /. 1.055) ** 2.4
+  in
+  let r = lin c.r and g = lin c.g and b = lin c.b in
+  let l = (0.4122214708 *. r) +. (0.5363325363 *. g) +. (0.0514459929 *. b) in
+  let m = (0.2119034982 *. r) +. (0.6806995451 *. g) +. (0.1073969566 *. b) in
+  let s = (0.0883024619 *. r) +. (0.2817188376 *. g) +. (0.6299787005 *. b) in
+  let cbrt x = if x >= 0. then x ** (1. /. 3.) else -.((-.x) ** (1. /. 3.)) in
+  let l' = cbrt l and m' = cbrt m and s' = cbrt s in
+  let a =
+    (1.9779984951 *. l') -. (2.4285922050 *. m') +. (0.4505937099 *. s')
+  in
+  let b_ =
+    (0.0259040371 *. l') +. (0.7827717662 *. m') -. (0.8086757660 *. s')
+  in
+  let chroma = sqrt ((a *. a) +. (b_ *. b_)) in
+  let hue = atan2 b_ a *. 180. /. Float.pi in
+  ((if hue < 0. then hue +. 360. else hue), chroma)
+
+let terminal_hue theme target =
+  let scales =
+    [
+      theme.hue.gray; theme.hue.blue; theme.hue.orange; theme.hue.purple;
+      theme.hue.red; theme.hue.green; theme.hue.accent;
+      theme.hue.interactive; theme.hue.neutral;
+    ]
+  in
+  let nearest =
+    List.fold_left
+      (fun best scale ->
+        let color = hue_get scale 400 in
+        let hue, chroma = oklch_hue_chroma color in
+        if color.a = 0 || chroma < 0.03 then best
+        else
+          let distance =
+            let d = abs_float (hue -. target) in
+            min d (360. -. d)
+          in
+          match best with
+          | Some (_, best_distance) when best_distance <= distance -> best
+          | _ -> Some (color, distance))
+      None scales
+  in
+  match nearest with
+  | Some (color, distance) when distance <= 30. -> color
+  | _ -> hue_get theme.hue.accent 400
+
+(* Returns (ansi16, foreground, background). *)
+let terminal_palette theme =
+  let dark = theme.mode = Dark in
+  let black = hue_get theme.hue.neutral (if dark then 800 else 200) in
+  let white = hue_get theme.hue.neutral (if dark then 200 else 800) in
+  let bright_white = hue_get theme.hue.neutral (if dark then 100 else 900) in
+  let blue = terminal_hue theme (fst (oklch_hue_chroma (rgb 0 0 255))) in
+  let magenta =
+    terminal_hue theme (fst (oklch_hue_chroma (rgb 255 0 255)))
+  in
+  let normal =
+    [
+      theme.text_feedback_error.base;
+      theme.text_feedback_success.base;
+      theme.text_feedback_warning.base;
+      blue;
+      magenta;
+      theme.text_feedback_info.base;
+      white;
+    ]
+  in
+  let bright =
+    List.map (fun color -> decrease theme color 1)
+      (List.filteri (fun i _ -> i < 6) normal)
+  in
+  ( [ black ] @ normal @ [ theme.text_muted ] @ bright @ [ bright_white ],
+    theme.text_base,
+    theme.background_raised_base )

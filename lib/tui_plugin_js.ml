@@ -27,12 +27,26 @@ type command = {
 
 type toast = { title : string option; message : string; variant : string option }
 
+(* ui.dialog request from the host: confirm/prompt/select/alert
+   block the plugin until the TUI answers (dialog_result). *)
+type dialog_request = {
+  kind : string;
+  title : string;
+  message : string option;
+  placeholder : string option;
+  value : string option;
+  confirm_label : string option;
+  cancel_label : string option;
+  options : (string * string option) list; (* title, description *)
+}
+
 type loaded = {
   plugin_id : string;
   entry : string;
   commands : command list;
   toasts : toast list;
   slots : string list; (* "placement:path" claims *)
+  mutable slot_texts : (string * string * string) list;
   pages : string list;
   oc : out_channel;
   ic : in_channel;
@@ -46,8 +60,45 @@ const entry = process.argv[2];
 const version = process.argv[3] || "2.5.1";
 const commands = new Map();
 let toasts = [];
-let dialogs = [];
 const slots = [];
+const slotClaims = [];
+let dialogSeq = 0;
+const dialogPending = new Map();
+const dialogRequest = (kind, opts) => new Promise((resolve) => {
+  const seq = ++dialogSeq;
+  dialogPending.set(seq, resolve);
+  send({
+    type: "dialog", seq, kind,
+    title: opts?.title ?? "",
+    message: opts?.message ?? null,
+    placeholder: opts?.placeholder ?? null,
+    value: opts?.value ?? null,
+    confirmLabel: opts?.label?.confirm ?? null,
+    cancelLabel: opts?.label?.cancel ?? null,
+    options: (opts?.options || []).map((o) => ({
+      title: String(o.title ?? o.value ?? ""),
+      description: o.description ?? null,
+      disabled: o.disabled === true,
+    })),
+  });
+});
+const textOf = (node, depth = 0) => {
+  if (node == null || depth > 12) return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map((n) => textOf(n, depth + 1)).join("");
+  if (typeof node === "function") { try { return textOf(node(), depth + 1); } catch { return ""; } }
+  if (typeof node === "object") {
+    if (typeof node.textContent === "string" && node.textContent) return node.textContent;
+    const kids = node.children ?? node.props?.children;
+    if (kids !== undefined) return textOf(kids, depth + 1);
+  }
+  return "";
+};
+const slotTexts = () => slotClaims.map((claim) => {
+  let text = "";
+  try { text = textOf(claim.render({ sessionID: "" })); } catch {}
+  return { placement: claim.placement, path: claim.path, text: String(text).trim() };
+});
 const pages = [];
 const memoryStores = new Map();
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
@@ -108,10 +159,20 @@ const context = {
       show: () => {},
       set: () => {},
       clear: () => {},
-      alert: async (opts) => { dialogs.push({ kind: "alert", ...opts }); },
-      confirm: async (opts) => { dialogs.push({ kind: "confirm", ...opts }); return undefined; },
-      prompt: async (opts) => { dialogs.push({ kind: "prompt", ...opts }); return undefined; },
-      select: async (opts) => { dialogs.push({ kind: "select", title: opts.title }); return undefined; },
+      alert: async (opts) => { await dialogRequest("alert", opts); },
+      confirm: async (opts) => {
+        const answer = await dialogRequest("confirm", opts);
+        return answer === null || answer === undefined ? undefined : answer === true;
+      },
+      prompt: async (opts) => {
+        const answer = await dialogRequest("prompt", opts);
+        return typeof answer === "string" ? answer : undefined;
+      },
+      select: async (opts) => {
+        const answer = await dialogRequest("select", opts);
+        if (typeof answer !== "number") return undefined;
+        return (opts?.options || [])[answer]?.value;
+      },
     },
     toast: { show: (opts) => toasts.push(opts) },
     format: { path: (v) => v },
@@ -135,7 +196,11 @@ const context = {
     },
     slot: (claim) => {
       for (const k of ["prepend", "append", "before", "after", "replace"])
-        if (claim[k]) slots.push(k + ":" + claim[k]);
+        if (claim[k]) {
+          slots.push(k + ":" + claim[k]);
+          if (typeof claim.render === "function")
+            slotClaims.push({ placement: k, path: claim[k], render: claim.render });
+        }
       return () => {};
     },
   },
@@ -162,9 +227,9 @@ try {
       palette: c.palette === true,
       suggested: c.suggested === true,
     })),
-    toasts, dialogs, slots, pages,
+    toasts, slots, slotTexts: slotTexts(), pages,
   });
-  toasts = []; dialogs = [];
+  toasts = [];
 } catch (e) {
   send({ type: "error", message: String(e?.message || e) });
   process.exit(1);
@@ -180,16 +245,19 @@ process.stdin.on("data", async (chunk) => {
     if (!line.trim()) continue;
     let msg;
     try { msg = JSON.parse(line); } catch { continue; }
-    if (msg.type === "dispatch") {
+    if (msg.type === "dialog_result") {
+      const resolve = dialogPending.get(msg.seq);
+      if (resolve) { dialogPending.delete(msg.seq); resolve(msg.value ?? null); }
+    } else if (msg.type === "dispatch") {
       const cmd = commands.get(msg.id)
         || [...commands.values()].find((c) => c.slash?.name === msg.id || c.slash?.aliases?.includes(msg.id));
       let error = null;
       try { await cmd?.run?.(msg.input); } catch (e) { error = String(e?.message || e); }
-      send({ type: "result", toasts, dialogs, error });
-      toasts = []; dialogs = [];
+      send({ type: "result", toasts, slotTexts: slotTexts(), error });
+      toasts = [];
     } else if (msg.type === "cleanup") {
       try { await cleanup?.(); } catch {}
-      send({ type: "cleaned", toasts, dialogs });
+      send({ type: "cleaned", toasts });
       process.exit(0);
     }
   }
@@ -278,6 +346,47 @@ let commands_of_json = function
         items
   | _ -> []
 
+let slot_texts_of_json = function
+  | Json.Array items ->
+      List.filter_map
+        (function
+          | Json.Object fields -> (
+              match
+                ( string_field fields "placement",
+                  string_field fields "path",
+                  string_field fields "text" )
+              with
+              | Some placement, Some path, Some text when text <> "" ->
+                  Some (placement, path, text)
+              | _ -> None)
+          | _ -> None)
+        items
+  | _ -> []
+
+let dialog_request_of_fields fields =
+  {
+    kind = Option.value (string_field fields "kind") ~default:"alert";
+    title = Option.value (string_field fields "title") ~default:"";
+    message = string_field fields "message";
+    placeholder = string_field fields "placeholder";
+    value = string_field fields "value";
+    confirm_label = string_field fields "confirmLabel";
+    cancel_label = string_field fields "cancelLabel";
+    options =
+      (match List.assoc_opt "options" fields with
+       | Some (Json.Array items) ->
+           List.filter_map
+             (function
+               | Json.Object option ->
+                   Some
+                     ( Option.value (string_field option "title")
+                         ~default:"",
+                       string_field option "description" )
+               | _ -> None)
+             items
+       | _ -> []);
+  }
+
 let strings_of_json = function
   | Json.Array items ->
       List.filter_map (function Json.String s -> Some s | _ -> None) items
@@ -340,7 +449,35 @@ let load ?(version = "2.5.1") entry =
           (Unix.environment ())
       in
       let pid = Unix.process_full_pid (ic, oc, _ec) in
-      (match (try Some (input_line ic) with End_of_file -> None) with
+      (* setup may await ui.dialog before the TUI exists: answer
+         undefined (the original shows it; no surface yet here) *)
+      let rec read_ready () =
+        match (try Some (input_line ic) with End_of_file -> None) with
+        | Some line -> (
+            match Json.parse line with
+            | Ok (Json.Object fields)
+              when string_field fields "type" = Some "dialog" ->
+                let seq =
+                  match List.assoc_opt "seq" fields with
+                  | Some (Json.Number n) ->
+                      int_of_string_opt n |> Option.value ~default:0
+                  | _ -> 0
+                in
+                output_string oc
+                  (Json.to_string
+                     (Json.Object
+                        [
+                          ("type", Json.String "dialog_result");
+                          ("seq", Json.Number (string_of_int seq));
+                          ("value", Json.Null);
+                        ])
+                  ^ "\n");
+                flush oc;
+                read_ready ()
+            | _ -> Some line)
+        | None -> None
+      in
+      (match read_ready () with
        | None ->
            Error ("TUI plugin host exited loading " ^ entry)
        | Some line -> (
@@ -369,6 +506,11 @@ let load ?(version = "2.5.1") entry =
                            (Option.value
                               (List.assoc_opt "slots" fields)
                               ~default:Json.Null);
+                       slot_texts =
+                         slot_texts_of_json
+                           (Option.value
+                              (List.assoc_opt "slotTexts" fields)
+                              ~default:Json.Null);
                        pages =
                          strings_of_json
                            (Option.value
@@ -385,25 +527,57 @@ let load ?(version = "2.5.1") entry =
                         ~default:("TUI plugin failed to load: " ^ entry)))
            | _ -> Error ("TUI plugin host protocol error: " ^ entry)))
 
-let request loaded payload =
+(* One host round-trip; ui.dialog requests arriving mid-run are
+   answered through [on_dialog] (None answers undefined) and the
+   run continues until its result line. *)
+let request ?on_dialog loaded payload =
   if not loaded.alive then Error "TUI plugin host is not running"
   else
     try
       output_string loaded.oc (Json.to_string payload ^ "\n");
       flush loaded.oc;
-      match (try Some (input_line loaded.ic) with End_of_file -> None) with
-      | None ->
-          loaded.alive <- false;
-          Error "TUI plugin host exited"
-      | Some line -> (
-          match Json.parse line with
-          | Ok (Json.Object fields) -> Ok fields
-          | _ -> Error "TUI plugin host protocol error")
+      let rec read () =
+        match (try Some (input_line loaded.ic) with End_of_file -> None) with
+        | None ->
+            loaded.alive <- false;
+            Error "TUI plugin host exited"
+        | Some line -> (
+            match Json.parse line with
+            | Ok (Json.Object fields) -> (
+                match string_field fields "type" with
+                | Some "dialog" ->
+                    let seq =
+                      match List.assoc_opt "seq" fields with
+                      | Some (Json.Number n) ->
+                          int_of_string_opt n |> Option.value ~default:0
+                      | _ -> 0
+                    in
+                    let answer =
+                      match on_dialog with
+                      | Some handler ->
+                          handler (dialog_request_of_fields fields)
+                      | None -> Json.Null
+                    in
+                    output_string loaded.oc
+                      (Json.to_string
+                         (Json.Object
+                            [
+                              ("type", Json.String "dialog_result");
+                              ("seq", Json.Number (string_of_int seq));
+                              ("value", answer);
+                            ])
+                      ^ "\n");
+                    flush loaded.oc;
+                    read ()
+                | _ -> Ok fields)
+            | _ -> Error "TUI plugin host protocol error")
+      in
+      read ()
     with Sys_error message -> Error message
 
 (* keymap.dispatch: run a registered command in the host,
    returning toasts it showed and any error. *)
-let dispatch loaded ~id ?input () =
+let dispatch ?on_dialog loaded ~id ?input () =
   let payload =
     Json.Object
       ([ ("type", Json.String "dispatch"); ("id", Json.String id) ]
@@ -412,9 +586,12 @@ let dispatch loaded ~id ?input () =
       | Some input -> [ ("input", Json.String input) ]
       | None -> [])
   in
-  match request loaded payload with
+  match request ?on_dialog loaded payload with
   | Error _ as error -> error
   | Ok fields ->
+      (match List.assoc_opt "slotTexts" fields with
+       | Some texts -> loaded.slot_texts <- slot_texts_of_json texts
+       | None -> ());
       let toasts =
         toasts_of_json
           (Option.value (List.assoc_opt "toasts" fields) ~default:Json.Null)

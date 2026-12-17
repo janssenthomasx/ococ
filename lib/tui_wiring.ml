@@ -370,7 +370,8 @@ let tabs_scope_of settings_stored =
       | _ -> "cwd")
   | None -> "cwd"
 
-let data_of ?commands ?(plugin_commands = []) ?workspace_name
+let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = [])
+    ?workspace_name
     ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
     ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
@@ -392,7 +393,11 @@ let data_of ?commands ?(plugin_commands = []) ?workspace_name
     themes;
     theme_name;
     theme_mode;
-    screens = Option.value screens ~default:Tui_screens.default_data;
+    screens =
+      {
+        (Option.value screens ~default:Tui_screens.default_data) with
+        Tui_screens.plugin_slot_texts;
+      };
     usage_lines;
     usage_view =
       Option.value usage_view
@@ -690,7 +695,11 @@ type hooks = {
     string -> (Tui_feature.plugin_entry list option, string) result;
   (* external TUI plugin keymap command dispatch: id -> input ->
      toast messages shown by the host run *)
-  on_plugin_command : string -> string option -> string list;
+  on_plugin_command :
+    (Tui_plugin_js.dialog_request -> Json.t) ->
+    string ->
+    string option ->
+    string list;
   (* diff-viewer source switch: files + source detail *)
   on_diff_source :
     Tui_app.state -> string -> Tui_feature.diff_file list * string option;
@@ -739,7 +748,7 @@ let default_hooks =
               (Tui_feature.message_copy_text message)
         | None -> false);
     on_plugin_action = (fun _ -> Ok None);
-    on_plugin_command = (fun _ _ -> []);
+    on_plugin_command = (fun _ _ _ -> []);
     on_diff_source = (fun _ _ -> ([], None));
     on_diff_base = (fun _ _ -> ([], None));
     on_refresh_data = (fun () -> None);
@@ -1412,7 +1421,93 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                             (String.length rest - i - 1)) )
                  | None -> (rest, None)
                in
-               let toasts = hooks.on_plugin_command id input in
+               (* ui.dialog round-trip: show the plugin dialog and
+                  block on keys until answered, then the host run
+                  resumes with the value *)
+               let on_dialog (request : Tui_plugin_js.dialog_request) =
+                 let theme = (!state).live.app.tui.Tui.theme in
+                 let color_enabled =
+                   (!state).live.app.tui.Tui.color_enabled
+                 in
+                 let item value title ?description () =
+                   Tui_dialog.make_item ~value ~title ?description ()
+                 in
+                 let options, initial_filter =
+                   match request.kind with
+                   | "confirm" ->
+                       ( [
+                           item "true"
+                             (Option.value request.confirm_label
+                                ~default:"Confirm")
+                             ();
+                           item "false"
+                             (Option.value request.cancel_label
+                                ~default:"Cancel")
+                             ();
+                         ],
+                         "" )
+                   | "select" ->
+                       ( List.mapi
+                           (fun i (title, description) ->
+                             item (string_of_int i) title ?description ())
+                           request.options,
+                         "" )
+                   | "prompt" ->
+                       ( [
+                           item "__prompt__"
+                             (Option.value request.placeholder
+                                ~default:"Type and press enter")
+                             ();
+                         ],
+                         Option.value request.value ~default:"" )
+                   | _ -> ([ item "ok" "OK" () ], "")
+                 in
+                 let dialog =
+                   {
+                     (Tui_dialog.create ~theme ~color_enabled
+                        ~kind:Tui_dialog.Commands ~title:request.title
+                        ~title_placeholder:
+                          (Option.value request.placeholder
+                             ~default:request.title)
+                        ?description:request.message ~search_in_title:true
+                        ~flat:true ~skip_filter:true options)
+                     with
+                     Tui_dialog.filter = initial_filter;
+                   }
+                 in
+                 state := Tui_app.open_plugin_dialog !state dialog;
+                 let rec wait dialog =
+                   state := Tui_app.open_plugin_dialog !state dialog;
+                   draw ~force:true ();
+                   let event = next_event () in
+                   let dialog, action =
+                     match event with
+                     | `End -> (dialog, Tui_dialog.Close)
+                     | `Resize _ -> (dialog, Tui_dialog.Continue)
+                     | #Notty.Unescape.event as event ->
+                         Tui_dialog.step dialog
+                           (Tui_notty.dialog_key_of_event event)
+                   in
+                   match action with
+                   | Tui_dialog.Continue -> wait dialog
+                   | Tui_dialog.Close -> Json.Null
+                   | Tui_dialog.Select value -> (
+                       match request.kind with
+                       | "confirm" -> Json.Bool (value = "true")
+                       | "select" ->
+                           Json.Number
+                             (string_of_int
+                                (int_of_string_opt value
+                                |> Option.value ~default:0))
+                       | "prompt" -> Json.String dialog.filter
+                       | _ -> Json.Null)
+                 in
+                 let answer = wait dialog in
+                 state := Tui_app.close_plugin_dialog !state;
+                 draw ~force:true ();
+                 answer
+               in
+               let toasts = hooks.on_plugin_command on_dialog id input in
                (match toasts with
                 | [] -> ()
                 | messages ->

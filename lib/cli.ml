@@ -2431,8 +2431,17 @@ let tui_plugin_commands_hook :
     (unit -> Tui_plugin_js.command list) option ref =
   ref None
 
+let tui_plugin_slots_hook :
+    (unit -> (string * string * string) list) option ref =
+  ref None
+
 let tui_plugin_dispatch_hook :
-    (string -> string option -> string list) option ref =
+    ((Tui_plugin_js.dialog_request -> Json.t) ->
+     string ->
+     string option ->
+     string list)
+    option
+    ref =
   ref None
 
 let identity_service_of ctx =
@@ -7771,6 +7780,10 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         (match !tui_plugin_commands_hook with
          | Some commands -> commands ()
          | None -> [])
+      ~plugin_slot_texts:
+        (match !tui_plugin_slots_hook with
+         | Some slots -> slots ()
+         | None -> [])
       ?workspace_name
       ~catalog:
         (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
@@ -7824,9 +7837,9 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               | Some action -> action ctx command
               | None -> Ok None);
           on_plugin_command =
-            (fun id input ->
+            (fun on_dialog id input ->
               match !tui_plugin_dispatch_hook with
-              | Some dispatch -> dispatch id input
+              | Some dispatch -> dispatch on_dialog id input
               | None -> []);
           on_command =
             (fun name ->
@@ -12797,9 +12810,16 @@ let () =
           (fun _ (loaded : Tui_plugin_js.loaded) acc ->
             if loaded.alive then loaded.commands @ acc else acc)
           tui_plugin_hosts []);
+  tui_plugin_slots_hook :=
+    Some
+      (fun () ->
+        Hashtbl.fold
+          (fun _ (loaded : Tui_plugin_js.loaded) acc ->
+            if loaded.alive then loaded.slot_texts @ acc else acc)
+          tui_plugin_hosts []);
   tui_plugin_dispatch_hook :=
     Some
-      (fun id input ->
+      (fun on_dialog id input ->
         let host =
           Hashtbl.fold
             (fun _ (loaded : Tui_plugin_js.loaded) acc ->
@@ -12820,7 +12840,9 @@ let () =
         match host with
         | None -> []
         | Some loaded -> (
-            match Tui_plugin_js.dispatch loaded ~id ?input () with
+            match
+              Tui_plugin_js.dispatch ~on_dialog loaded ~id ?input ()
+            with
             | Ok toasts ->
                 List.map
                   (fun (toast : Tui_plugin_js.toast) -> toast.message)

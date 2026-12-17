@@ -825,34 +825,52 @@ let diff_base_of directory =
         | _ -> None)
     candidates
 
-(* DiffBaseDialog branch list (vcs.branch.list limit 100): local
-   and remote branch names, refs/heads|remotes stripped. *)
-let diff_branches_of directory =
+(* DiffBaseDialog branch list (vcs.branch.list, plugin/vcs/git.ts
+   branches): local and remote names with the refs/heads|remotes
+   namespace stripped, symbolic refs (remote HEAD) excluded,
+   newest committerdate first, search is a trimmed case-insensitive
+   substring and the limit applies after filtering. *)
+let diff_branches_search directory ~search ~limit =
+  let search = String.lowercase_ascii (String.trim search) in
   let code, stdout, _ =
     Worktree.git_run ~cwd:directory
-      [ "for-each-ref"; "--format=%(refname)"; "refs/heads"; "refs/remotes" ]
+      [
+        "for-each-ref";
+        "--sort=refname";
+        "--sort=-committerdate";
+        "--format=%(refname:lstrip=2)%00%(symref)";
+        "refs/heads";
+        "refs/remotes";
+      ]
   in
   if code <> 0 then []
   else
+    let contains haystack needle =
+      let h = String.length haystack and n = String.length needle in
+      let rec go i =
+        i + n <= h && (String.sub haystack i n = needle || go (i + 1))
+      in
+      n = 0 || go 0
+    in
     String.split_on_char '\n' stdout
     |> List.filter_map (fun line ->
-           let line = String.trim line in
-           let strip prefix =
-             if String.starts_with ~prefix line then
-               Some
-                 (String.sub line (String.length prefix)
-                    (String.length line - String.length prefix))
-             else None
-           in
-           match strip "refs/heads/" with
-           | Some name -> Some name
-           | None -> (
-               match strip "refs/remotes/" with
-               | Some "origin/HEAD" -> None
-               | other -> other))
-    |> List.filter (fun name -> name <> "")
-    |> List.sort_uniq String.compare
-    |> List.filteri (fun i _ -> i < 100)
+           match String.index_opt line '\000' with
+           | None -> None
+           | Some sep ->
+               let name = String.sub line 0 sep in
+               let symref =
+                 String.sub line (sep + 1) (String.length line - sep - 1)
+               in
+               if name = "" || symref <> "" then None
+               else if
+                 search <> ""
+                 && not (contains (String.lowercase_ascii name) search)
+               then None
+               else Some name)
+    |> List.filteri (fun i _ -> i < limit)
+
+let diff_branches_of directory =
+  diff_branches_search directory ~search:"" ~limit:100
 
 let diff_files_of_source ~directory ~mode ?(turn_files = []) ?base () =
   let patch args =
@@ -1084,6 +1102,9 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     stats_input = Some (stats_input_of_store env.store);
     keybinds = Tui_keybind.resolve config;
     diff_branches = diff_branches_of env.directory;
+    diff_branch_search =
+      (fun search ->
+        diff_branches_search env.directory ~search ~limit:100);
   }
 
 let usage_lines_of_env env =

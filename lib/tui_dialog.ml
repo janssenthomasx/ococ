@@ -86,13 +86,14 @@ type state = {
   search_in_title : bool;
   render_filter : bool;
   empty_view : string option; (* replaces "No items available" *)
+  skip_filter : bool; (* DialogSelect skipFilter: caller searches *)
   theme : Tui_theme.t;
   color_enabled : bool;
 }
 
 let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     ?(footer_actions = []) ?description ?(search_in_title = false) ?(render_filter = true)
-    ?empty_view ?(theme = Tui_theme.default)
+    ?empty_view ?(skip_filter = false) ?(theme = Tui_theme.default)
     ?(color_enabled = true) ~kind ~title ~title_placeholder options =
   let selected =
     match current with
@@ -122,6 +123,7 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     search_in_title;
     render_filter;
     empty_view;
+    skip_filter;
     theme;
     color_enabled;
   }
@@ -148,7 +150,8 @@ let visible_scored needle threshold items =
    then all commands grouped; filtering flattens. *)
 let visible_options (state : state) =
   let enabled = List.filter (fun item -> not item.disabled) state.options in
-  if state.filter = "" then
+  if state.skip_filter then enabled
+  else if state.filter = "" then
     match state.kind with
     | Commands ->
         let suggested =
