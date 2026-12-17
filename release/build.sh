@@ -104,8 +104,10 @@ if [ "$os" = "linux" ]; then
     # ocamlopt links -Wl,-E (export-dynamic, for Dynlink) into a PIE
     # by default: ~39k dynamic symbols plus 193k R_X86_64_RELATIVE
     # relocations cost ~7.7MB and startup time. The app never uses
-    # Dynlink (plugins are JS), so link non-PIE without exported
-    # symbols for the release profile only. GNU-ld specific, hence
+    # Dynlink (plugins are JS), so link without exported symbols
+    # for the release profile only, keeping PIE/ASLR (non-PIE
+    # would save ~4.7MB more; revisit when mature). GNU-ld
+    # specific, hence
     # linux-only and via a generated workspace file.
     workspace_file=$(mktemp "${TMPDIR:-/tmp}/opencode_dune_workspace_XXXXXX")
     trap 'rm -f "$workspace_file"' EXIT
@@ -113,7 +115,7 @@ if [ "$os" = "linux" ]; then
 (lang dune 3.0)
 (env
  (release
-  (link_flags -ccopt -no-pie -ccopt -Wl,--no-export-dynamic
+  (link_flags -ccopt -Wl,--no-export-dynamic
   -ccopt -Wl,--no-as-needed -cclib -l:libdl.so.2 -cclib -l:libpthread.so.0
   -cclib -l:libutil.so.1)))
 WORKSPACE
