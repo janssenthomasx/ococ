@@ -102,6 +102,15 @@ let () =
   let status = Store_wiring.migration_status store in
   assert (not status.Store_wiring.bootstrapped);
   assert (status.Store_wiring.pending = []);
+  (* Lazy: reopening loads no session; listing returns metadata
+     without caching it or its history. *)
+  assert (Session_store.cached_count (Store_wiring.sessions store) = 0);
+  let listed =
+    Session_store.list (Store_wiring.sessions store) ~limit:max_int ()
+  in
+  assert (List.length listed = 1);
+  assert (Session.history (List.hd listed) = []);
+  assert (Session_store.cached_count (Store_wiring.sessions store) = 0);
   let loaded = get_ok (Store_wiring.get_session store "ses_persist") in
   (match loaded with
    | Some session ->
@@ -140,6 +149,166 @@ let () =
   assert (
     (Store_wiring.migration_status store).Store_wiring.unknown
     = [ "20990101000000_future" ]);
+  Store_wiring.close store;
+  remove_db path;
+
+  (* --- lazy loading: many sessions with history, reopen --- *)
+  let path = temp_db "lazy" in
+  remove_db path;
+  let store = get_ok (Store_wiring.open_store path) in
+  let probe_message = Message.user "probe history" in
+  for i = 0 to 9 do
+    let id = Printf.sprintf "ses_lazy_%d" i in
+    ignore
+      (get_ok
+         (Store_wiring.create_session store ~id
+            ~title:(Printf.sprintf "Lazy %d" i) ()));
+    for j = 0 to 2 do
+      ignore
+        (get_ok
+           (Store_wiring.append_message store id
+              (if i = 6 && j = 0 then probe_message
+               else Message.user (Printf.sprintf "m%d-%d" i j))))
+    done
+  done;
+  ignore
+    (get_ok
+       (Store_wiring.create_session store ~id:"ses_lazy_parent"
+          ~title:"Lazy parent" ()));
+  ignore
+    (get_ok
+       (Store_wiring.create_session store ~id:"ses_lazy_child"
+          ~parentID:"ses_lazy_parent" ~title:"Lazy child" ()));
+  ignore
+    (get_ok
+       (Store_wiring.append_message store "ses_lazy_child"
+          (Message.user "child history")));
+  Store_wiring.close store;
+  let store = get_ok (Store_wiring.open_store path) in
+  let sessions = Store_wiring.sessions store in
+  (* Opening loads no session and no history. *)
+  assert (Session_store.cached_count sessions = 0);
+  (* List returns all 12 as metadata, caching none of them. *)
+  let listed = Session_store.list sessions ~limit:max_int () in
+  assert (List.length listed = 12);
+  assert (List.for_all (fun s -> Session.history s = []) listed);
+  assert (Session_store.cached_count sessions = 0);
+  (* Children likewise: metadata only, nothing cached. *)
+  let kids = Session_store.children sessions "ses_lazy_parent" in
+  assert (List.map Session.id kids = [ "ses_lazy_child" ]);
+  assert (Session.history (List.hd kids) = []);
+  assert (Session_store.cached_count sessions = 0);
+  (* Message-owner lookup finds an unloaded session's message
+     without materializing it. *)
+  (match Session_store.find_message_owner sessions (Message.id probe_message) with
+   | Some (owner, _) -> assert (owner = "ses_lazy_6")
+   | None -> assert false);
+  assert (Session_store.cached_count sessions = 0);
+  (* get loads exactly one session, with its history; identity is
+     stable afterwards. *)
+  let one =
+    match Session_store.get sessions "ses_lazy_0" with
+    | Some session -> session
+    | None -> assert false
+  in
+  assert (List.length (Session.history one) = 3);
+  assert (Session_store.cached_count sessions = 1);
+  assert (
+    match Session_store.get sessions "ses_lazy_0" with
+    | Some again -> again == one
+    | None -> false);
+  (* Unknown id: None, cache untouched. *)
+  assert (Session_store.get sessions "ses_lazy_missing" = None);
+  assert (Session_store.cached_count sessions = 1);
+  (* Cached copy wins in list: unsaved title/time mutations are
+     what filters and ordering see, with no duplicate row. *)
+  one.Session.title <- Some "ZZZ mutated";
+  one.Session.time_updated <- Int64.max_int;
+  let searched = Session_store.list sessions ~search:"ZZZ" () in
+  assert (List.map Session.id searched = [ "ses_lazy_0" ]);
+  assert ((List.hd searched) == one);
+  let top = Session_store.list sessions ~limit:1 () in
+  assert (List.map Session.id top = [ "ses_lazy_0" ]);
+  assert (List.length (Session_store.list sessions ~limit:max_int ()) = 12);
+  (* Create with an unloaded parent inherits from its metadata
+     without materializing the parent. *)
+  let draft_child =
+    match
+      Session_store.create sessions ~parentID:"ses_lazy_parent"
+        ~title:"draft child" ()
+    with
+    | Ok session -> session
+    | Error _ -> assert false
+  in
+  assert (not (Session_store.is_cached sessions "ses_lazy_parent"));
+  assert (draft_child.Session.parentID = Some "ses_lazy_parent");
+  (* Missing parent still errors. *)
+  assert (
+    match Session_store.create sessions ~parentID:"ses_nope" () with
+    | Error (Session_store.Not_found "ses_nope") -> true
+    | _ -> false);
+  (* update / append_message / messages on unloaded sessions. *)
+  (match Session_store.update sessions "ses_lazy_1" ~title:"Renamed" () with
+   | Ok session ->
+       assert (session.Session.title = Some "Renamed");
+       assert (List.length (Session.history session) = 3)
+   | Error _ -> assert false);
+  (match
+     Session_store.append_message sessions "ses_lazy_2" (Message.user "fourth")
+   with
+   | Ok _ -> ()
+   | Error _ -> assert false);
+  (match Session_store.messages sessions "ses_lazy_2" ~order:Session_store.Asc () with
+   | Ok messages -> assert (List.length messages = 4)
+   | Error _ -> assert false);
+  (match Session_store.messages sessions "ses_lazy_3" () with
+   | Ok messages -> assert (List.length messages = 3)
+   | Error _ -> assert false);
+  (* Write-through append to an unloaded session stays unloaded and
+     loads exactly once afterwards (no duplicated message). *)
+  assert (not (Session_store.is_cached sessions "ses_lazy_5"));
+  ignore
+    (get_ok
+       (Store_wiring.append_message store "ses_lazy_5"
+          (Message.user "via wiring")));
+  assert (not (Session_store.is_cached sessions "ses_lazy_5"));
+  (match Session_store.get sessions "ses_lazy_5" with
+   | Some session -> assert (List.length (Session.history session) = 4)
+   | None -> assert false);
+  (* Remove of an unloaded session deletes it and its unloaded
+     child persistently: neither resurrects via get or list. *)
+  assert (not (Session_store.is_cached sessions "ses_lazy_parent"));
+  assert (not (Session_store.is_cached sessions "ses_lazy_child"));
+  (match Session_store.remove sessions "ses_lazy_parent" with
+   | Ok () -> ()
+   | Error _ -> assert false);
+  assert (Session_store.get sessions "ses_lazy_parent" = None);
+  assert (Session_store.get sessions "ses_lazy_child" = None);
+  assert (Session_store.get sessions (Session.id draft_child) = None);
+  assert (
+    not
+      (List.exists
+         (fun s -> Session.id s = "ses_lazy_child")
+         (Session_store.list sessions ~limit:max_int ())));
+  assert (
+    match Session_store.remove sessions "ses_lazy_parent" with
+    | Error (Session_store.Not_found _) -> true
+    | _ -> false);
+  (* sync drops persisted cached copies (next get reloads) but
+     keeps cache-only drafts. *)
+  let draft =
+    match Session_store.create sessions ~title:"cache only draft" () with
+    | Ok session -> session
+    | Error _ -> assert false
+  in
+  ignore (Session_store.get sessions "ses_lazy_4");
+  assert (Session_store.is_cached sessions "ses_lazy_4");
+  get_ok (Store_wiring.sync store);
+  assert (not (Session_store.is_cached sessions "ses_lazy_4"));
+  assert (Session_store.is_cached sessions (Session.id draft));
+  (match Session_store.get sessions "ses_lazy_4" with
+   | Some session -> assert (List.length (Session.history session) = 3)
+   | None -> assert false);
   Store_wiring.close store;
   remove_db path;
 

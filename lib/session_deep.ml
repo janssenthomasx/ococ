@@ -956,11 +956,7 @@ let admit_compaction state store ~session_id ?id ?(delivery = "steer") () =
        | Some _ -> Compaction_conflict input_id
        | None ->
            let message_owner =
-             Session_store.list store ~limit:max_int ()
-             |> List.exists (fun other ->
-                    Session.history other
-                    |> List.exists (fun message ->
-                           Message.id message = input_id))
+             Session_store.find_message_owner store input_id <> None
            in
            if message_owner then Compaction_conflict input_id
            else

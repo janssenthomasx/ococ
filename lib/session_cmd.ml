@@ -428,11 +428,9 @@ let import_into store text =
            another session would make id-keyed prompt/message
            lookups resolve across conversations. *)
         let owned_elsewhere =
-          Session_store.list store ~limit:max_int ()
-          |> List.exists (fun session ->
-                 Session.history session
-                 |> List.exists (fun message ->
-                        List.mem (Message.id message) ids))
+          List.exists
+            (fun id -> Session_store.find_message_owner store id <> None)
+            ids
         in
         if has_dup [] ids || owned_elsewhere then
           Error

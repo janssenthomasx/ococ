@@ -201,11 +201,7 @@ let find_inbox runner id =
   List.find_opt (fun item -> item.id = id) !(runner.inbox)
 
 let find_history_owner runner id =
-  Session_store.list runner.store ~limit:max_int ()
-  |> List.find_map (fun session ->
-         Session.history session
-         |> List.find_opt (fun message -> Message.id message = id)
-         |> Option.map (fun message -> (Session.id session, message)))
+  Session_store.find_message_owner runner.store id
 
 (* Admission is idempotent by message id: the first admission
    wins, and the same id under another session conflicts with the
