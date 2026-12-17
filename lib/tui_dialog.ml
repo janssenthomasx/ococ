@@ -492,35 +492,231 @@ let agent_dialog ?theme ?color_enabled ?current agents =
 type session_entry = {
   id : string;
   title : string;
-  category : string; (* Pinned / Today / date *)
+  directory : string;
+  project_id : string;
+  subpath : string option;
+  parent_id : string option;
+  archived : bool;
+  created_ms : int64;
+  updated_ms : int64;
   footer : string option;
+  gutter : string option;
 }
 
-(* dialog-session-list.tsx: title Sessions, placeholder Search
-   sessions, large size, footer pin/unpin ctrl+f, delete ctrl+d,
-   rename ctrl+r, all projects ctrl+a. *)
-let session_dialog ?theme ?color_enabled ?current ?(project = None) sessions =
-  let options =
-    sessions
-    |> List.map (fun session ->
-           make_item ~value:session.id ~title:session.title
-             ~category:session.category ?footer:session.footer
-             ~search_text:session.id ())
+let make_session_entry ?(directory = "") ?(project_id = "") ?subpath
+    ?parent_id ?(archived = false) ?(created_ms = 0L) ?(updated_ms = 0L)
+    ?footer ?gutter ~id ~title () =
+  {
+    id;
+    title;
+    directory;
+    project_id;
+    subpath;
+    parent_id;
+    archived;
+    created_ms;
+    updated_ms;
+    footer;
+    gutter;
+  }
+
+(* dialog-session-list.tsx: server list limit 50 desc, parentID
+   null, archived false, scoped to the picker project/directory
+   unless allProjects; exact session id prepends even a child or
+   archived session; pins are global (tabs disabled only) and
+   lead under Pinned; remaining group Today or Date.toDateString;
+   search matches the fallback title or id, case-insensitive. *)
+let session_date_category ~now_ms updated_ms =
+  let day ms =
+    let tm = Unix.localtime (Int64.to_float ms /. 1000.) in
+    (tm.Unix.tm_year, tm.tm_yday)
   in
-  create ?theme ?color_enabled ?current ~kind:Sessions ~title:"Sessions"
-    ~title_placeholder:
-      (match project with
-       | Some name -> "Search sessions in " ^ name
-       | None -> "Search sessions")
-    ~size:Large ~search_in_title:true
-    ~footer_actions:
-      [
-        ("pin/unpin", "ctrl+f");
+  if day updated_ms = day now_ms then "Today"
+  else
+    let tm = Unix.localtime (Int64.to_float updated_ms /. 1000.) in
+    let weekday =
+      [| "Sun"; "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat" |].(tm.tm_wday)
+    in
+    let month =
+      [|
+        "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep";
+        "Oct"; "Nov"; "Dec";
+      |].(tm.tm_mon)
+    in
+    Printf.sprintf "%s %s %02d %04d" weekday month tm.tm_mday
+      (tm.tm_year + 1900)
+
+let session_contains haystack needle =
+  let haystack = String.lowercase_ascii haystack in
+  let needle = String.lowercase_ascii needle in
+  let rec go index =
+    index + String.length needle <= String.length haystack
+    && (String.sub haystack index (String.length needle) = needle
+       || go (index + 1))
+  in
+  needle = "" || go 0
+
+let session_matches query (session : session_entry) =
+  let query = String.trim query in
+  query = "" || session_contains session.title query
+  || session_contains session.id query
+
+let session_exact_id query =
+  let query = String.trim query in
+  if
+    String.length query > 4
+    && String.sub query 0 4 = "ses_"
+    && not (String.contains query ' ')
+  then Some query
+  else None
+
+let session_options ?theme ?(now_ms = Message.now_ms ()) ?(all_projects = false)
+    ?(tabs_enabled = true) ?(pinned = []) ?to_delete ~directory ~project_id
+    ~filter sessions =
+  let query = String.trim filter in
+  let exact =
+    match session_exact_id query with
+    | Some id -> List.find_opt (fun (s : session_entry) -> s.id = id) sessions
+    | None -> None
+  in
+  let scoped (session : session_entry) =
+    all_projects || session.directory = directory
+    || (project_id <> "" && session.project_id = project_id)
+  in
+  let listed =
+    sessions
+    |> List.filter (fun (session : session_entry) ->
+           session.parent_id = None && not session.archived
+           && scoped session && session_matches query session)
+    |> List.sort (fun a b ->
+           let by = Int64.compare b.updated_ms a.updated_ms in
+           if by <> 0 then by else String.compare b.id a.id)
+  in
+  let listed =
+    let rec take n = function
+      | [] -> []
+      | _ when n <= 0 -> []
+      | item :: rest -> item :: take (n - 1) rest
+    in
+    take 50 listed
+  in
+  let listed =
+    match exact with
+    | Some session ->
+        session
+        :: List.filter (fun (s : session_entry) -> s.id <> session.id) listed
+    | None -> listed
+  in
+  let pinned_sessions =
+    if tabs_enabled then []
+    else
+      pinned
+      |> List.filter_map (fun id ->
+             List.find_opt
+               (fun (s : session_entry) ->
+                 s.id = id && s.parent_id = None && not s.archived
+                 && session_matches query s)
+               sessions)
+  in
+  let pinned_ids = List.map (fun (s : session_entry) -> s.id) pinned_sessions in
+  let slot_of id =
+    if tabs_enabled then None
+    else
+      let slots =
+        pinned
+        |> List.filter (fun id ->
+               List.exists
+                 (fun (s : session_entry) ->
+                   s.id = id && s.parent_id = None && not s.archived)
+                 sessions)
+        |> fun ids ->
+        let rec take n = function
+          | [] -> []
+          | _ when n <= 0 -> []
+          | item :: rest -> item :: take (n - 1) rest
+        in
+        take 9 ids
+      in
+      let rec go index = function
+        | [] -> None
+        | item :: rest ->
+            if item = id then Some (index + 1) else go (index + 1) rest
+      in
+      go 0 slots
+  in
+  let option category (session : session_entry) =
+    let deleting = to_delete = Some session.id in
+    make_item ~value:session.id
+      ~title:
+        (if deleting then "Press ctrl+d again to confirm"
+         else session.title)
+      ~category ?footer:session.footer
+      ?gutter:
+        (match session.gutter with
+         | Some _ as gutter -> gutter
+         | None -> Option.map string_of_int (slot_of session.id))
+      ?row_bg:
+        (if deleting then
+           Option.map
+             (fun (theme : Tui_theme.t) ->
+               theme.background_action_destructive.base)
+             theme
+         else None)
+      ?row_fg:
+        (if deleting then
+           Option.map
+             (fun (theme : Tui_theme.t) ->
+               theme.text_action_destructive.base)
+             theme
+         else None)
+      ~search_text:session.id ()
+  in
+  List.map (option "Pinned") pinned_sessions
+  @ (listed
+     |> List.filter (fun (s : session_entry) ->
+            not (List.mem s.id pinned_ids))
+     |> List.map (fun (session : session_entry) ->
+            option
+              (session_date_category ~now_ms session.updated_ms)
+              session))
+
+let session_dialog ?theme ?color_enabled ?current ?(all_projects = false)
+    ?(tabs_enabled = true) ?(pinned = []) ?to_delete ?(filter = "")
+    ?(selected = 0) ?(navigated = false) ~directory ~project_id
+    ?project_name sessions =
+  let options =
+    session_options ?theme ~all_projects ~tabs_enabled ~pinned ?to_delete
+      ~directory ~project_id ~filter sessions
+  in
+  let footer_actions =
+    (if tabs_enabled then [] else [ ("pin/unpin", "ctrl+f") ])
+    @ [
         ("delete", "ctrl+d");
         ("rename", "ctrl+r");
-        ("all projects", "ctrl+a");
+        ((if all_projects then "current directory" else "all projects"), "ctrl+a");
       ]
-    options
+  in
+  let dialog =
+    create ?theme ?color_enabled ~kind:Sessions ~title:"Sessions"
+      ~title_placeholder:
+        (match (all_projects, project_name) with
+         | false, Some name when name <> "" ->
+             "Search sessions in " ^ name
+         | _ -> "Search sessions")
+      ~size:Large ~search_in_title:true ~skip_filter:true
+      ~empty_view:
+        (if String.trim filter = "" then "No sessions available"
+         else "No sessions found")
+      ~footer_actions options
+  in
+  {
+    dialog with
+    filter;
+    selected =
+      max 0 (min selected (max 0 (List.length options - 1)));
+    current;
+    navigated;
+  }
 
 (* --- key handling --- *)
 

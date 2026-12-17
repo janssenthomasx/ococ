@@ -6743,6 +6743,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
                   | Some wake -> wake session_id
                   | None -> ()))
             ~config_entries:(Server_seed.entries_json ctx.config_entries)
+            ~persist_session:(persist_session ctx)
             ctx.store
         in
         let response =
@@ -8970,6 +8971,36 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               in
               Mutex.unlock startup_data_mutex;
               data);
+          on_rename_submit =
+            (fun session_id title ->
+              match Session_store.get ctx.store session_id with
+              | None -> Error ("Session not found: " ^ session_id)
+              | Some target ->
+                  target.Session.title <- Some title;
+                  Session.touch target;
+                  persist_session ctx target;
+                  Ok ());
+          on_session_delete =
+            (fun session_id ->
+              let result =
+                match ctx.wired with
+                | Some wired ->
+                    Result.map_error Store_wiring.error_to_string
+                      (Store_wiring.remove_session wired session_id)
+                | None -> (
+                    match Session_store.remove ctx.store session_id with
+                    | Ok () -> Ok ()
+                    | Error (Session_store.Not_found id) ->
+                        Error ("Session not found: " ^ id))
+              in
+              (match result with
+               | Ok () ->
+                   Tui_wiring.save_pinned
+                     (List.filter
+                        (fun pinned -> pinned <> session_id)
+                        (Tui_wiring.load_pinned ()))
+               | Error _ -> ());
+              result);
           on_connect_action =
             (fun state action ->
               match connect_executor with
@@ -12686,6 +12717,17 @@ let serve_command args =
                          session_id)
                      ~config_entries:
                        (Server_seed.entries_json ctx.config_entries)
+                     ~persist_session:(persist_session ctx)
+                     ~remove_session:(fun session_id ->
+                       match ctx.wired with
+                       | Some wired ->
+                           Result.map_error Store_wiring.error_to_string
+                             (Store_wiring.remove_session wired session_id)
+                       | None -> (
+                           match Session_store.remove ctx.store session_id with
+                           | Ok () -> Ok ()
+                           | Error (Session_store.Not_found id) ->
+                               Error ("Session not found: " ^ id)))
                      ctx.store
                  in
                  start_config_watcher ctx ~paths ~directory;

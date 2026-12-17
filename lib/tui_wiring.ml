@@ -21,6 +21,9 @@ type data = {
   agents : (string * string option) list;
   agent_colors : (string * string option) list;
   sessions : Tui_dialog.session_entry list;
+  session_all_projects : bool;
+  session_pinned : string list;
+  session_tabs_enabled : bool;
   candidates : Tui_input.candidates;
   commands : Tui_dialog.command list;
   themes : Tui_themes.registry;
@@ -50,6 +53,9 @@ let empty_data =
     agents = [];
     agent_colors = [];
     sessions = [];
+    session_all_projects = false;
+    session_pinned = [];
+    session_tabs_enabled = true;
     candidates = Tui_input.no_candidates;
     commands = Tui_dialog.default_commands;
     themes = Tui_themes.empty_registry;
@@ -164,29 +170,138 @@ let agent_colors_of_registry registry =
          | None -> None
          | Some agent -> Some (agent.id, agent.color))
 
-(* dialog-session-list.tsx categories: Today, else the date. *)
-let session_category ~now_ms (session : Session.t) =
-  let day ms =
-    let tm = Unix.localtime (Int64.to_float ms /. 1000.) in
-    (tm.Unix.tm_year, tm.tm_yday)
-  in
-  if day session.time_updated = day now_ms then "Today"
-  else
-    let tm =
-      Unix.localtime (Int64.to_float session.time_updated /. 1000.)
-    in
-    Printf.sprintf "%04d-%02d-%02d" (tm.tm_year + 1900) (tm.tm_mon + 1)
-      tm.tm_mday
+(* util/session-title-fallback withTimestampedFallback *)
+let session_title_fallback (session : Session.t) =
+  match session.title with
+  | Some title -> title
+  | None ->
+      let tm =
+        Unix.gmtime (Int64.to_float session.time_created /. 1000.)
+      in
+      Printf.sprintf "%s session - %04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+        (if session.parentID = None then "New" else "Child")
+        (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min
+        tm.tm_sec
+        (Int64.to_int (Int64.rem session.time_created 1000L))
 
-let sessions_of_store ?(now_ms = Message.now_ms ()) ?(limit = 50) store =
-  Session_store.list store ~parent:Session_store.Root ~limit ()
+(* dialog-session-list.tsx snapshot: every session the picker can
+   reach (scoped list, global pins, exact-id lookup); the dialog
+   applies scope/search/order/limit. Footer is the relative
+   directory basename (truncated 25) when the session root is
+   outside the current directory. *)
+let sessions_of_store ?directory ?(limit = 500) store =
+  Session_store.list store ~limit ()
   |> List.map (fun (session : Session.t) ->
-         {
-           Tui_dialog.id = session.id;
-           title = Option.value session.title ~default:"Untitled session";
-           category = session_category ~now_ms session;
-           footer = None;
-         })
+         let footer =
+           match directory with
+           | Some current
+             when session.location.directory <> ""
+                  && session.location.directory <> current ->
+               let base = Filename.basename session.location.directory in
+               Some
+                 (if String.length base > 25 then
+                    String.sub base 0 25
+                  else base)
+           | _ -> None
+         in
+         let gutter =
+           if
+             List.exists
+               (fun request ->
+                 request.Permission.session_id = session.id)
+               (Permission.pending_requests ())
+           then Some "!"
+           else if Session_execution.is_active session.id then Some "◐"
+           else None
+         in
+         Tui_dialog.make_session_entry ~id:session.id
+           ~title:(session_title_fallback session)
+           ~directory:session.location.directory
+           ~project_id:session.projectID ?subpath:session.subpath
+           ?parent_id:session.parentID
+           ~archived:(session.time_archived <> None)
+           ~created_ms:session.time_created
+           ~updated_ms:session.time_updated ?footer ?gutter ())
+
+(* context/storage.tsx session-list prefs + context/local.tsx
+   pinned sessions: state/latest/tui/session-list.json
+   {"allProjects":bool}, state/session.json {"pinned":[...]} *)
+let session_list_path () =
+  Filename.concat
+    (Global_paths.current ()).state
+    "latest/tui/session-list.json"
+
+let pinned_path () =
+  Filename.concat (Global_paths.current ()).state "session.json"
+
+let read_json_file path =
+  try
+    let channel = open_in_bin path in
+    let text = really_input_string channel (in_channel_length channel) in
+    close_in channel;
+    (match Json.parse text with Ok json -> Some json | Error _ -> None)
+  with _ -> None
+
+let write_json_file path json =
+  try
+    let dir = Filename.dirname path in
+    let rec mkdir_p dir =
+      if dir <> "" && dir <> "." && not (Sys.file_exists dir) then begin
+        mkdir_p (Filename.dirname dir);
+        try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ()
+      end
+    in
+    mkdir_p dir;
+    let tmp = path ^ ".tmp" in
+    let channel = open_out_bin tmp in
+    output_string channel (Json.to_string json);
+    close_out channel;
+    Sys.rename tmp path
+  with _ -> ()
+
+let load_session_all_projects ~tabs_scope =
+  match read_json_file (session_list_path ()) with
+  | Some json -> (
+      match Json.find "allProjects" json with
+      | Some (Json.Bool value) -> value
+      | _ -> tabs_scope <> "cwd")
+  | None -> tabs_scope <> "cwd"
+
+let save_session_all_projects value =
+  write_json_file (session_list_path ())
+    (Json.Object [ ("allProjects", Json.Bool value) ])
+
+let load_pinned () =
+  match read_json_file (pinned_path ()) with
+  | Some json -> (
+      match Json.find "pinned" json with
+      | Some (Json.Array items) ->
+          List.filter_map
+            (function Json.String id -> Some id | _ -> None)
+            items
+      | _ -> [])
+  | None -> []
+
+let save_pinned pinned =
+  write_json_file (pinned_path ())
+    (Json.Object
+       [
+         ( "pinned",
+           Json.Array (List.map (fun id -> Json.String id) pinned) );
+       ])
+
+let tabs_enabled_of settings_stored =
+  match
+    List.find_opt
+      (fun (setting : Tui_dialogs.setting) ->
+        setting.path = [ "tabs"; "mode" ])
+      Tui_dialogs.settings
+  with
+  | Some setting -> (
+      match settings_stored setting with
+      | Some (Tui_dialogs.SString "off") -> false
+      | _ -> true)
+  | None -> true
 
 (* @file candidates: walk the project directory, skipping VCS and
    dependency trees, capped so a huge tree cannot stall startup.
@@ -381,19 +496,7 @@ let limit_of_usage usage_view provider model =
         rows
   | _ -> None
 
-(* util/session-title-fallback withTimestampedFallback *)
-let sidebar_title session =
-  match session.Session.title with
-  | Some title -> title
-  | None ->
-      let tm =
-        Unix.gmtime (Int64.to_float session.Session.time_created /. 1000.)
-      in
-      Printf.sprintf "%s session - %04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
-        (if session.Session.parentID = None then "New" else "Child")
-        (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min
-        tm.tm_sec
-        (Int64.to_int (Int64.rem session.Session.time_created 1000L))
+let sidebar_title = session_title_fallback
 
 let sidebar_of ?context_limit ?(context_limits = []) ?usage_view
     ?provider ?model ?previous ?(mcp_servers = [])
@@ -514,7 +617,7 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
   let models = models_of_catalog ?workspace_name catalog in
   timing_log "data_of.models" t_models;
   let t_sessions = Unix.gettimeofday () in
-  let sessions = sessions_of_store store in
+  let sessions = sessions_of_store ~directory store in
   timing_log "data_of.sessions" t_sessions;
   let agent_list = agents_of_registry agents in
   let commands =
@@ -525,6 +628,10 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
     agents = agent_list;
     agent_colors = agent_colors_of_registry agents;
     sessions;
+    session_all_projects =
+      load_session_all_projects ~tabs_scope:(tabs_scope_of settings_stored);
+    session_pinned = load_pinned ();
+    session_tabs_enabled = tabs_enabled_of settings_stored;
     candidates =
       (let t = Unix.gettimeofday () in
        let result =
@@ -695,7 +802,11 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
   Tui_app.create ?width ?height ~sidebar ~tabs ~candidates:data.candidates
     ~commands:data.commands ~models:data.models ~agents:data.agents
     ~agent_colors:data.agent_colors
-    ~sessions:data.sessions ~integrations:data.integrations
+    ~sessions:data.sessions
+    ~session_all_projects:data.session_all_projects
+    ~session_pinned:data.session_pinned
+    ~session_tabs_enabled:data.session_tabs_enabled
+    ~integrations:data.integrations
     ~mcp_servers:data.mcp_servers ~plugin_failed:data.plugin_failed ~skills:data.skills
     ~settings_stored:data.settings_stored ~usage_lines:data.usage_lines
     ~usage_view:data.usage_view
@@ -771,6 +882,9 @@ let refresh_data state data =
     |> fun s -> Tui_app.set_agents s data.agents
     |> fun s -> Tui_app.set_agent_colors s data.agent_colors
     |> fun s -> Tui_app.set_sessions s data.sessions
+    |> fun s ->
+    Tui_app.set_session_prefs s ~pinned:data.session_pinned
+      ~tabs_enabled:data.session_tabs_enabled
     |> fun s -> Tui_app.set_candidates s data.candidates
     |> fun s -> Tui_app.set_commands s data.commands
     |> fun s -> Tui_app.set_themes s data.themes
@@ -866,6 +980,9 @@ type hooks = {
   on_mcp_sign_in : string -> unit;
   on_debug_copy : string -> bool;
   on_rename_submit : string -> string -> (unit, string) result;
+  on_session_delete : string -> (unit, string) result;
+  on_session_pin_toggle : string -> unit;
+  on_session_all_projects : bool -> unit;
   on_secret_submit : string -> string -> (unit, string) result;
   on_secret_remove : string -> (unit, string) result;
   on_open_selected : Tui_screens.open_target -> Session.t option;
@@ -935,6 +1052,9 @@ let default_hooks =
     on_mcp_sign_in = (fun _ -> ());
     on_debug_copy = (fun text -> Tui_effects.copy_to_clipboard text);
     on_rename_submit = (fun _ _ -> Ok ());
+    on_session_delete = (fun _ -> Ok ());
+    on_session_pin_toggle = (fun _ -> ());
+    on_session_all_projects = (fun _ -> ());
     on_secret_submit = (fun _ _ -> Ok ());
     on_secret_remove = (fun _ -> Ok ());
     on_open_selected = (fun _ -> None);
@@ -973,6 +1093,23 @@ let hooks_of_env (env : Tui_data.env) =
   {
     default_hooks with
     on_activate_session = (fun id -> Session_store.get env.store id);
+    on_session_delete =
+      (fun id ->
+        match Session_store.remove env.store id with
+        | Ok () ->
+            save_pinned
+              (List.filter (fun pinned -> pinned <> id) (load_pinned ()));
+            Ok ()
+        | Error (Session_store.Not_found id) ->
+            Error ("Session not found: " ^ id));
+    on_session_pin_toggle =
+      (fun id ->
+        let pinned = load_pinned () in
+        save_pinned
+          (if List.mem id pinned then
+             List.filter (fun pinned -> pinned <> id) pinned
+           else pinned @ [ id ]));
+    on_session_all_projects = save_session_all_projects;
     on_open_selected =
       (function
        | Tui_screens.Open_session id -> Session_store.get env.store id
@@ -2585,6 +2722,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                   state :=
                     Tui_app.set_toast !state
                       (Some (Tui_dialogs.rename_error message)));
+             loop ()
+         | Session_delete session_id ->
+             (match hooks.on_session_delete session_id with
+              | Ok () -> ()
+              | Error message ->
+                  state :=
+                    Tui_app.set_toast !state
+                      (Some ("Failed to delete session: " ^ message)));
+             loop ()
+         | Session_pin_toggle session_id ->
+             hooks.on_session_pin_toggle session_id;
+             loop ()
+         | Session_all_projects all_projects ->
+             hooks.on_session_all_projects all_projects;
              loop ()
          | Secret_submit (name, value) ->
              (match hooks.on_secret_submit name value with

@@ -126,6 +126,11 @@ type state = {
   agents : (string * string option) list;
   agent_colors : (string * string option) list;
   sessions : Tui_dialog.session_entry list;
+  session_all_projects : bool;
+  session_pinned : string list;
+  session_tabs_enabled : bool;
+  session_to_delete : string option;
+  rename_target : string option;
   integrations : Connect.integration list;
   themes : Tui_themes.registry;
   theme_name : string;
@@ -257,6 +262,9 @@ type action =
   | Mcp_sign_in of string
   | Debug_copy of string
   | Rename_submit of string * string (* session id, title *)
+  | Session_delete of string
+  | Session_pin_toggle of string
+  | Session_all_projects of bool
   | Secret_submit of string * string (* name, value (masked entry) *)
   | Secret_remove of string (* name *)
   | Open_selected of Tui_screens.open_target
@@ -578,7 +586,8 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(candidates = Tui_input.no_candidates)
     ?(commands = Tui_dialog.default_commands) ?(models = []) ?(agents = [])
     ?(agent_colors = [])
-    ?(sessions = []) ?(integrations = []) ?(variants = []) ?variant_current
+    ?(sessions = []) ?(session_all_projects = false)
+    ?(session_pinned = []) ?(session_tabs_enabled = true) ?(integrations = []) ?(variants = []) ?variant_current
     ?(model_variants = [])
     ?(mcp_servers = []) ?(plugin_failed = 0) ?(skills = Tui_dialogs.Loaded [])
     ?(settings_stored = fun _ -> None) ?(usage_lines = []) ?usage_view
@@ -647,6 +656,11 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       agents;
       agent_colors;
       sessions;
+      session_all_projects;
+      session_pinned;
+      session_tabs_enabled;
+      session_to_delete = None;
+      rename_target = None;
       integrations;
       themes;
       theme_name;
@@ -808,6 +822,9 @@ let sync_agent_color state =
 let set_agent_colors state agent_colors =
   sync_agent_color { state with agent_colors }
 let set_sessions state sessions = { state with sessions }
+
+let set_session_prefs state ~pinned ~tabs_enabled =
+  { state with session_pinned = pinned; session_tabs_enabled = tabs_enabled }
 let set_integrations state integrations = { state with integrations }
 let set_variants state variants variant_current =
   { state with variants; variant_current }
@@ -878,9 +895,13 @@ let set_usage state ?tokens ?percent ?cost () =
 
 (* Caller performed the session switch effect: point the shell at
    the new session, retitle the sidebar, activate its tab. *)
-let switch_session state session =
+let switch_session state (session : Session.t) =
   let app = state.live.app in
-  let tui = { app.tui with Tui.session; input = "" } in
+  let directory =
+    if session.location.directory = "" then app.tui.directory
+    else session.location.directory
+  in
+  let tui = { app.tui with Tui.session; input = ""; directory } in
   let state =
     {
       state with
@@ -898,6 +919,14 @@ let switch_session state session =
       rename_text = "";
       rename_cursor = 0;
       secret_name = "";
+      session_to_delete = None;
+      rename_target = None;
+      screens =
+        {
+          state.screens with
+          workspace_project_id = session.projectID;
+          workspace_current_directory = Some directory;
+        };
     }
   in
   let state =
@@ -1059,22 +1088,16 @@ let open_dialog state kind =
         Tui_dialog.agent_dialog ~theme ~color_enabled
           ~current:tui.Tui.agent state.agents
     | Sessions ->
-        let sessions =
-          if state.sessions = [] then
-            [
-              {
-                Tui_dialog.id = Session.id tui.Tui.session;
-                title =
-                  Option.value tui.Tui.session.Session.title
-                    ~default:"Untitled session";
-                category = "Today";
-                footer = None;
-              };
-            ]
-          else state.sessions
-        in
         Tui_dialog.session_dialog ~theme ~color_enabled
-          ~current:(Session.id tui.Tui.session) sessions
+          ~current:(Session.id tui.Tui.session)
+          ~all_projects:state.session_all_projects
+          ~tabs_enabled:state.session_tabs_enabled
+          ~pinned:state.session_pinned
+          ?to_delete:state.session_to_delete
+          ~directory:tui.Tui.directory
+          ~project_id:state.screens.workspace_project_id
+          ~project_name:(Filename.basename tui.Tui.directory)
+          state.sessions
     | Connect ->
         Connect.dialog ~theme ~color_enabled state.integrations
     | Variants ->
@@ -1193,6 +1216,30 @@ let open_dialog state kind =
       diff_base_due = Some (Unix.gettimeofday (), "", true);
     }
   else state
+
+(* dialog-session-list.tsx rebuilds its options from the search
+   signal, scope preference, pins and delete arm; preserve the
+   filter and selection across those rebuilds. *)
+let rebuild_sessions_dialog state =
+  match state.dialog with
+  | Some (Sessions, dialog) ->
+      let tui = tui state in
+      let rebuilt =
+        Tui_dialog.session_dialog ~theme:tui.Tui.theme
+          ~color_enabled:tui.Tui.color_enabled
+          ~current:(Session.id tui.Tui.session)
+          ~all_projects:state.session_all_projects
+          ~tabs_enabled:state.session_tabs_enabled
+          ~pinned:state.session_pinned
+          ?to_delete:state.session_to_delete ~filter:dialog.filter
+          ~selected:dialog.selected ~navigated:dialog.navigated
+          ~directory:tui.Tui.directory
+          ~project_id:state.screens.workspace_project_id
+          ~project_name:(Filename.basename tui.Tui.directory)
+          state.sessions
+      in
+      { state with dialog = Some (Sessions, rebuilt) }
+  | _ -> state
 
 let close_dialog state =
   {
@@ -1925,6 +1972,7 @@ let rec dispatch_command state command =
       let state =
         {
           state with
+          rename_target = None;
           rename_text =
             Option.value (tui state).Tui.session.title ~default:"";
           rename_cursor =
@@ -2437,7 +2485,8 @@ let select_dialog state kind value =
         Agent_selected value )
   | Sessions ->
       let tabs, _ = Tui_sidebar.activate state.tabs value in
-      ({ state with tabs }, Activate_session value)
+      ( { state with tabs; session_to_delete = None },
+        Activate_session value )
   | Timeline ->
       (* onSelect: onMove preview, then replace with
          DialogMessage (dialog-timeline.tsx) *)
@@ -6613,9 +6662,24 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     | Tui_effects.Rename_noop -> (state, Continue)
                     | Rename_submit title ->
                         let session_id =
-                          Session.id (tui state).Tui.session
+                          Option.value state.rename_target
+                            ~default:(Session.id (tui state).Tui.session)
                         in
-                        ( close_dialog state,
+                        let sessions =
+                          List.map
+                            (fun (entry : Tui_dialog.session_entry) ->
+                              if entry.id = session_id then
+                                { entry with title }
+                              else entry)
+                            state.sessions
+                        in
+                        ( close_dialog
+                            {
+                              state with
+                              sessions;
+                              rename_target = None;
+                              rename_text = "";
+                            },
                           Rename_submit (session_id, title) ))
                 | Tui_dialog.Backspace ->
                     let cursor =
@@ -7727,6 +7791,87 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                         }
                         Stash,
                       Stash_delete id )))
+        | Some (Sessions, _dialog) when Tui_notty.is_ctrl 'a' event ->
+            let all_projects = not state.session_all_projects in
+            ( rebuild_sessions_dialog
+                {
+                  state with
+                  session_all_projects = all_projects;
+                  session_to_delete = None;
+                },
+              Session_all_projects all_projects )
+        | Some (Sessions, dialog)
+          when bound state "session.delete" event -> (
+            match Tui_dialog.selected_option dialog with
+            | None -> (state, Continue)
+            | Some item ->
+                if state.session_to_delete <> Some item.value then
+                  ( rebuild_sessions_dialog
+                      { state with session_to_delete = Some item.value },
+                    Continue )
+                else
+                  let sessions =
+                    List.filter
+                      (fun (entry : Tui_dialog.session_entry) ->
+                        entry.id <> item.value)
+                      state.sessions
+                  in
+                  let pinned =
+                    List.filter (fun id -> id <> item.value)
+                      state.session_pinned
+                  in
+                  ( rebuild_sessions_dialog
+                      {
+                        state with
+                        sessions;
+                        session_pinned = pinned;
+                        session_to_delete = None;
+                      },
+                    Session_delete item.value ))
+        | Some (Sessions, dialog)
+          when (not state.session_tabs_enabled)
+               && bound state "session.pin.toggle" event -> (
+            match Tui_dialog.selected_option dialog with
+            | None -> (state, Continue)
+            | Some item ->
+                let pinned =
+                  if List.mem item.value state.session_pinned then
+                    List.filter (fun id -> id <> item.value)
+                      state.session_pinned
+                  else state.session_pinned @ [ item.value ]
+                in
+                ( rebuild_sessions_dialog
+                    {
+                      state with
+                      session_pinned = pinned;
+                      session_to_delete = None;
+                    },
+                  Session_pin_toggle item.value ))
+        | Some (Sessions, dialog)
+          when bound state "session.rename" event -> (
+            match Tui_dialog.selected_option dialog with
+            | None -> (state, Continue)
+            | Some item ->
+                let title =
+                  match
+                    List.find_opt
+                      (fun (entry : Tui_dialog.session_entry) ->
+                        entry.id = item.value)
+                      state.sessions
+                  with
+                  | Some entry -> entry.title
+                  | None -> item.title
+                in
+                ( open_panel
+                    {
+                      state with
+                      rename_target = Some item.value;
+                      rename_text = title;
+                      rename_cursor = String.length title;
+                      session_to_delete = None;
+                    }
+                    Rename,
+                  Continue ))
         | Some (Models, dialog)
           when bound state "model.dialog.favorite" event -> (
             (* dialog-model.tsx footer action ctrl+f toggleFavorite *)
@@ -7822,6 +7967,26 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                   dialog_on_move
                     { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
                     kind dialog
+                in
+                let state =
+                  if kind = Sessions then
+                    (* search/scope rebuild; moving selection
+                       disarms delete (dialog-session-list.tsx
+                       onMove) *)
+                    let selected =
+                      match Tui_dialog.selected_option dialog with
+                      | Some item -> Some item.value
+                      | None -> None
+                    in
+                    rebuild_sessions_dialog
+                      {
+                        state with
+                        session_to_delete =
+                          (if state.session_to_delete = selected then
+                             state.session_to_delete
+                           else None);
+                      }
+                  else state
                 in
                 (state, Continue)
             | Tui_dialog.Close -> (close_dialog state, Continue)

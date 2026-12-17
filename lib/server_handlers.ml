@@ -59,6 +59,11 @@ type context = {
      publish session.inbox.delivered for it. *)
   prompt_wake_inbox :
     (session_id:string -> inbox_id:string -> unit) option;
+  (* durable session writes (create/update/remove/switch): the
+     in-memory store alone loses serve-created sessions on exit,
+     so /sessions history must persist through the wired store *)
+  persist_session : (Session.t -> unit) option;
+  remove_session : (string -> (unit, string) result) option;
 }
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
@@ -67,7 +72,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
     ?compaction_wake ?prompt_wake ?on_inbox_enqueued ?prompt_wake_inbox
-    store =
+    ?persist_session ?remove_session store =
   {
     store;
     directory;
@@ -88,6 +93,8 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     prompt_wake;
     on_inbox_enqueued;
     prompt_wake_inbox;
+    persist_session;
+    remove_session;
   }
 
 (* --- envelopes --- *)
@@ -573,7 +580,9 @@ let session_create ctx request =
   match
     Session_store.create ctx.store ?id ?parentID ?agent ?model ?title ()
   with
-  | Ok session -> Ok (data_response (info_json ctx session))
+  | Ok session ->
+      Option.iter (fun persist -> persist session) ctx.persist_session;
+      Ok (data_response (info_json ctx session))
   | Error (Session_store.Not_found parent_id) ->
       Error (session_not_found parent_id)
 
@@ -593,9 +602,16 @@ let session_remove ctx params =
   match param params "sessionID" with
   | None -> Error (invalid_request "sessionID is required")
   | Some session_id -> (
-      match Session_store.remove ctx.store session_id with
-      | Ok () -> Ok no_content
-      | Error (Session_store.Not_found id) -> Error (session_not_found id))
+      match ctx.remove_session with
+      | Some remove -> (
+          match remove session_id with
+          | Ok () -> Ok no_content
+          | Error _ -> Error (session_not_found session_id))
+      | None -> (
+          match Session_store.remove ctx.store session_id with
+          | Ok () -> Ok no_content
+          | Error (Session_store.Not_found id) ->
+              Error (session_not_found id)))
 
 let session_update ctx request params =
   with_session ctx params (fun _ session ->
@@ -604,7 +620,9 @@ let session_update ctx request params =
       (match title with
        | Some title when title <> "" ->
            session.Session.title <- Some title;
-           Session.touch session
+           Session.touch session;
+           Option.iter (fun persist -> persist session)
+             ctx.persist_session
        | _ -> ());
       Ok no_content)
 
@@ -616,6 +634,8 @@ let session_switch_agent ctx request params =
       | Some agent ->
           session.Session.agent <- Some agent;
           Session.touch session;
+          Option.iter (fun persist -> persist session)
+            ctx.persist_session;
           Ok no_content
       | None ->
           Error (invalid_request ~field:"agent" "agent is required"))
@@ -628,6 +648,8 @@ let session_switch_model ctx request params =
       | Some model ->
           session.Session.model <- Some model;
           Session.touch session;
+          Option.iter (fun persist -> persist session)
+            ctx.persist_session;
           Ok no_content
       | None ->
           Error (invalid_request ~field:"model" "model is required"))
@@ -3180,7 +3202,9 @@ let session_import ctx request =
                    Session_store.create ctx.store ~id ?parentID:parent_id
                      ?title ()
                  with
-                | Ok session -> Ok (data_response (info_json ctx session))
+                | Ok session ->
+      Option.iter (fun persist -> persist session) ctx.persist_session;
+      Ok (data_response (info_json ctx session))
                 | Error (Session_store.Not_found parent) ->
                     Error (session_not_found parent)))
       | _ -> Error (invalid_request ~field:"info" "info.id is required"))
