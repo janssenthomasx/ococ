@@ -7899,7 +7899,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         Error message
   in
   let paths = Global_paths.current () in
-  let tokens, cost = Tui_wiring.usage_of_session session in
+  let tokens, cost, _ = Tui_wiring.usage_of_session session in
   let env : Tui_data.env =
     {
       paths;
@@ -7999,7 +7999,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
     | None -> None
   in
   let build_data ?(light = false) () =
-    let tokens, cost = Tui_wiring.usage_of_session session in
+    let tokens, cost, _ = Tui_wiring.usage_of_session session in
     let env = { env with Tui_data.tokens; cost } in
     Tui_wiring.data_of ~directory ~mcp_servers:(mcp_servers ())
       ~plugin_commands:

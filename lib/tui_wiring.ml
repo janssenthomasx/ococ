@@ -278,29 +278,131 @@ let candidates_of ~plugin_commands ~directory ~agents ~commands =
   }
 
 (* Sidebar usage from the session history: last assistant tokens
-   and summed cost (routes/session/sidebar context section). *)
+   and summed cost (routes/session/sidebar context section).
+   contextUsage (util/session.ts): last assistant with usage,
+   tokens <= 0 hides, percent from that assistant's model limit. *)
 let usage_of_session session =
-  let tokens = ref None and cost = ref 0. in
+  let tokens = ref None and cost = ref 0. and model = ref None in
   List.iter
     (function
-      | Message.Assistant { tokens = Some t; cost = c; _ } ->
-          tokens :=
-            Some
-              (int_of_float
-                 (t.Message.input +. t.output +. t.reasoning
-                +. t.cache_read +. t.cache_write));
+      | Message.Assistant { tokens = Some t; cost = c; model = m; _ } ->
+          let total =
+            int_of_float
+              (t.Message.input +. t.output +. t.reasoning
+             +. t.cache_read +. t.cache_write)
+          in
+          tokens := (if total > 0 then Some total else None);
+          model := Some m;
           cost := !cost +. Option.value c ~default:0.
       | Message.Assistant { cost = c; _ } ->
           cost := !cost +. Option.value c ~default:0.
       | _ -> ())
     (Session.history session);
-  (!tokens, !cost)
+  (!tokens, !cost, !model)
 
-let sidebar_of ?context_limit ?(mcp_servers = []) ?(onboarding = false)
-    ~directory ~theme ~color_enabled session =
-  let tokens, cost = usage_of_session session in
+(* util/todo.ts sessionTodos: last completed todowrite input. *)
+let todos_of_session session =
+  let found = ref [] in
+  List.iter
+    (function
+      | Message.Assistant { content; _ } ->
+          List.iter
+            (function
+              | Message.Tool
+                  {
+                    name = "todowrite";
+                    state = Message.Completed { input; _ };
+                    _;
+                  } -> (
+                  match List.assoc_opt "todos" input with
+                  | Some (Message.Array items) ->
+                      found :=
+                        List.filter_map
+                          (fun item ->
+                            let field name =
+                              match item with
+                              | Message.Object fields ->
+                                  List.assoc_opt name fields
+                              | _ -> None
+                            in
+                            match (field "content", field "status") with
+                            | Some (Message.String content), status ->
+                                Some
+                                  {
+                                    Tui_sidebar.content;
+                                    status =
+                                      (match status with
+                                       | Some (Message.String "in_progress") ->
+                                           Tui_sidebar.In_progress
+                                       | Some (Message.String "completed") ->
+                                           Tui_sidebar.Completed
+                                       | Some (Message.String "cancelled") ->
+                                           Tui_sidebar.Cancelled
+                                       | _ -> Tui_sidebar.Pending);
+                                  }
+                            | _ -> None)
+                          items
+                  | _ -> ())
+              | _ -> ())
+            content
+      | _ -> ())
+    (Session.history session);
+  !found
+
+(* feature-plugins/sidebar/limit.tsx: workspace limit row for the
+   selected model from the usage snapshot ("$X left" footer). *)
+let limit_of_usage usage_view provider model =
+  match usage_view with
+  | Tui_dialogs.Usage_limits_view { rows; _ } ->
+      let value = provider ^ "/" ^ model in
+      List.find_map
+        (fun (row : Tui_dialogs.usage_row) ->
+          if row.usage_value <> value then None
+          else
+            match row.usage_footer with
+            | Some footer
+              when String.length footer > 6
+                   && String.sub footer 0 1 = "$"
+                   && String.sub footer (String.length footer - 5) 5
+                      = " left" ->
+                let amount =
+                  String.sub footer 1 (String.length footer - 6)
+                in
+                (match float_of_string_opt amount with
+                 | Some left -> Some (left, row.usage_footer_danger)
+                 | None -> None)
+            | _ -> None)
+        rows
+  | _ -> None
+
+(* util/session-title-fallback withTimestampedFallback *)
+let sidebar_title session =
+  match session.Session.title with
+  | Some title -> title
+  | None ->
+      let tm =
+        Unix.gmtime (Int64.to_float session.Session.time_created /. 1000.)
+      in
+      Printf.sprintf "%s session - %04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+        (if session.Session.parentID = None then "New" else "Child")
+        (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min
+        tm.tm_sec
+        (Int64.to_int (Int64.rem session.Session.time_created 1000L))
+
+let sidebar_of ?context_limit ?(context_limits = []) ?usage_view
+    ?provider ?model ?previous ?(mcp_servers = [])
+    ?(onboarding = false) ~directory ~theme ~color_enabled session =
+  let tokens, cost, last_model = usage_of_session session in
+  let limit =
+    match last_model with
+    | Some m ->
+        List.assoc_opt (m.Message.providerID ^ "/" ^ m.Message.id)
+          context_limits
+    | None -> None
+  in
+  let limit = match limit with Some _ -> limit | None -> context_limit in
   let percent =
-    match (tokens, context_limit) with
+    match (tokens, limit) with
     | Some tokens, Some limit when limit > 0 ->
         Some
           (int_of_float
@@ -322,9 +424,24 @@ let sidebar_of ?context_limit ?(mcp_servers = []) ?(onboarding = false)
         })
       mcp_servers
   in
-  Tui_sidebar.create_sidebar
-    ~title:(Option.value session.Session.title ~default:"Untitled session")
-    ~title_pending:(session.title = None) ?tokens ?percent ~cost ~mcp
+  let limit_left, limit_danger =
+    match (usage_view, provider, model) with
+    | Some view, Some provider, Some model -> (
+        match limit_of_usage view provider model with
+        | Some (left, danger) -> (Some left, danger)
+        | None -> (None, false))
+    | _ -> (None, false)
+  in
+  let visible, mcp_open, todo_open =
+    match previous with
+    | Some (prev : Tui_sidebar.sidebar) ->
+        (prev.visible, prev.mcp_open, prev.todo_open)
+    | None -> (true, true, true)
+  in
+  Tui_sidebar.create_sidebar ~visible ~mcp_open ~todo_open
+    ~title:(sidebar_title session)
+    ~title_pending:(session.title = None) ?tokens ?percent ~cost
+    ?limit_left ~limit_danger ~mcp ~todos:(todos_of_session session)
     ~onboarding
     ~directory:
       (let shown =
@@ -517,7 +634,9 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
   in
   let sidebar =
     sidebar_of
-      ?context_limit:tui.context_limit ~mcp_servers:data.mcp_servers
+      ?context_limit:tui.context_limit ~context_limits:data.context_limits
+      ~usage_view:data.usage_view ?provider ?model
+      ~mcp_servers:data.mcp_servers
       ~onboarding:(onboarding_of data) ~directory ~theme
       ~color_enabled:tui.color_enabled session
   in
@@ -659,7 +778,9 @@ let refresh_data state data =
       Tui_app.tabs = { s.Tui_app.tabs with Tui_sidebar.tabs };
       Tui_app.sidebar =
         sidebar_of ?context_limit:tui.Tui.context_limit
-          ~mcp_servers:data.mcp_servers
+          ~context_limits:data.context_limits ~usage_view:data.usage_view
+          ~provider:tui.Tui.provider ~model:tui.Tui.model
+          ~previous:s.Tui_app.sidebar ~mcp_servers:data.mcp_servers
           ~onboarding:(onboarding_of data) ~directory:tui.Tui.directory
           ~theme:tui.Tui.theme ~color_enabled:tui.Tui.color_enabled
           tui.Tui.session;

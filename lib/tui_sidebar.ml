@@ -251,7 +251,7 @@ let mcp_section ?color ~width s =
     let header =
       (if many then (if s.mcp_open then "▼ " else "▶ ") else "")
       ^ "MCP"
-      ^ (if many && not s.mcp_open then
+      ^ (if not s.mcp_open then
            Printf.sprintf " (%d active%s)" on
              (if bad > 0 then
                 Printf.sprintf ", %d error%s" bad
