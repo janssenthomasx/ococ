@@ -113,14 +113,14 @@ let () =
       audiences = [ "private" ];
       default_audience = "private";
       prompt = "console prompt";
-      destination = (fun () -> Ok "workspace");
+      destination = (fun _target -> Ok "workspace");
       create =
         (fun input ->
           published := input.id :: !published;
-          Ok ("https://console.example/" ^ input.id));
-      update = (fun id _ -> Ok ("https://console.example/" ^ id));
-      read = (fun _ -> Ok [ ("index.html", "<h1>hi</h1>") ]);
-      delete = (fun _ -> Ok ());
+          Ok { Artifact_provider.url = Some ("https://console.example/" ^ input.id); receipt = None });
+      update = (fun id _ -> Ok { Artifact_provider.url = Some ("https://console.example/" ^ id); receipt = None });
+      read = (fun _ _ -> Ok [ ("index.html", "<h1>hi</h1>") ]);
+      delete = (fun _ _ -> Ok ());
     }
   in
   let providers = Artifact_provider.create_registry () in

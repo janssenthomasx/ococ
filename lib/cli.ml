@@ -4401,13 +4401,25 @@ let refresh_artifact_providers ctx =
       audiences = [ "local" ];
       default_audience = "local";
       prompt = Artifact_provider.local_prompt;
-      destination = (fun () -> Ok "local");
+      destination = (fun _target -> Ok "local");
       create =
-        (fun _ -> Error "local artifacts publish through the server");
+        (fun input ->
+          Ok
+            {
+              Artifact_provider.url =
+                Some ("/api/experimental/artifacts/" ^ input.id ^ "/view/");
+              receipt = None;
+            });
       update =
-        (fun _ _ -> Error "local artifacts publish through the server");
-      read = (fun _ -> Error "local artifacts read through the server");
-      delete = (fun _ -> Error "local artifacts delete through the server");
+        (fun id _input ->
+          Ok
+            {
+              Artifact_provider.url =
+                Some ("/api/experimental/artifacts/" ^ id ^ "/view/");
+              receipt = None;
+            });
+      read = (fun _ _ -> Error "local artifacts read through the server");
+      delete = (fun _ _ -> Ok ());
     }
   in
   Artifact_provider.add registry local;
@@ -5554,6 +5566,13 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
    codemode fetch opencode:// session.prompt (fetch.ts), so an
    admitted prompt actually runs its turn. *)
 
+(* Inbox items admitted while their session's turn is running:
+   promoted (session.inbox.delivered) by the next drain. *)
+let wake_pending_inbox : (string, string list) Hashtbl.t =
+  Hashtbl.create 16
+
+let wake_mutex = Mutex.create ()
+
 (* Compaction wake: codemode fetch reads it through these hooks.
    The ctx form is installed with the other compaction hooks
    below, so a session.compact admitted through fetch inside a
@@ -5725,19 +5744,32 @@ let take_turn_error session_id message =
       Some error
   | _ -> None
 
-let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
+let rec stream_turn ?ask ?on_retry ctx ~session ~agent_id ~model ~emit =
   maybe_generate_title ctx ~session ~model;
-  stream_turn_depth ?ask ctx ~depth:0 ~overflow_recovered:false ~session
-    ~agent_id ~model ~emit
+  stream_turn_depth ?ask ?on_retry ctx ~depth:0 ~overflow_recovered:false
+    ~session ~agent_id ~model ~emit
 
 (* Wake a session for an admitted prompt: run its turn beside the
    caller. A prompt admitted to the session whose turn is already
    running (codemode fetch from inside that turn) coalesces into
    the active drain, which reloads history each step. *)
 and wake_session ctx ?current_session_id session_id =
-  if current_session_id = Some session_id then ()
+  wake_session_ids ctx ?current_session_id ~inbox_ids:[] session_id
+
+and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
+  if current_session_id = Some session_id && inbox_ids = [] then ()
   else (
-    if Session_execution.begin_drain session_id then
+    let already = not (Session_execution.begin_drain session_id) in
+    if already then begin
+      Mutex.lock wake_mutex;
+      let pending =
+        Option.value (Hashtbl.find_opt wake_pending_inbox session_id)
+          ~default:[]
+      in
+      Hashtbl.replace wake_pending_inbox session_id (pending @ inbox_ids);
+      Mutex.unlock wake_mutex
+    end;
+    if not already then
       ignore
         (Thread.create
            (fun () ->
@@ -5764,12 +5796,64 @@ and wake_session ctx ?current_session_id session_id =
                     let publisher =
                       Option.map
                         (fun producer ->
+                          (* step.ts Input: resolved credential,
+                             catalog pricing, snapshot service. *)
+                          let credential_id =
+                            match
+                              List.find_opt
+                                (fun
+                                  (snapshot : Models_catalog.snapshot) ->
+                                  snapshot.provider.id = model.providerID)
+                                ctx.catalog
+                            with
+                            | None -> None
+                            | Some snapshot ->
+                                Option.map
+                                  (fun (entry : Credential.entry) ->
+                                    entry.id)
+                                  (Credential.active_entry ctx.credentials
+                                     (Runner_provider.integration_id
+                                        snapshot))
+                          in
+                          let costs =
+                            match
+                              Models_catalog.find_model ctx.catalog
+                                model.providerID model.id
+                            with
+                            | Some info ->
+                                List.map
+                                  (fun (cost : Models_catalog.cost) ->
+                                    {
+                                      Session_usage.tier_context_size =
+                                        Option.map float_of_int
+                                          cost.tier_size;
+                                      input = cost.input;
+                                      output = cost.output;
+                                      cache_read = cost.cache_read;
+                                      cache_write = cost.cache_write;
+                                    })
+                                  info.cost
+                            | None -> []
+                          in
+                          let snapshot =
+                            ctx.config_wire.Config_wire.snapshot
+                          in
                           Server_events.turn_publisher producer
                             ~session_id ~agent:agent_id ~model
-                            ~assistant_message_id)
+                            ~assistant_message_id ?credential_id ~costs
+                            ~capture_snapshot:(fun () ->
+                              Snapshot.capture snapshot)
+                            ~snapshot_files:(fun ~from ~to_ ->
+                              match Snapshot.files snapshot ~from ~to_ with
+                              | Ok files -> Some files
+                              | Error _ -> None)
+                            ())
                         !serve_event_producer
                     in
-                    Option.iter Server_events.turn_begin publisher;
+                    Option.iter
+                      (fun publisher ->
+                        Server_events.turn_begin publisher ~inbox_ids ())
+                      publisher;
                     let emit event =
                       events := event :: !events;
                       match (publisher, event) with
@@ -5780,8 +5864,16 @@ and wake_session ctx ?current_session_id session_id =
                       | None, _ -> ()
                     in
                     (match
-                       stream_turn ~ask:Permission.wait_reply ctx ~session
-                         ~agent_id ~model ~emit
+                       stream_turn ~ask:Permission.wait_reply
+                         ?on_retry:
+                           (Option.map
+                              (fun publisher ~attempt ~delay_ms ~error
+                                   ~fresh_assistant ->
+                                Server_events.turn_retry_scheduled
+                                  publisher ~attempt ~delay_ms ~error
+                                  ~fresh_assistant)
+                              publisher)
+                         ctx ~session ~agent_id ~model ~emit
                      with
                      | Ok () -> (
                          Option.iter
@@ -5825,7 +5917,17 @@ and wake_session ctx ?current_session_id session_id =
                            session message);
                     persist_session ctx session
               with _ -> ());
-             Session_execution.finish_drain session_id)
+             Session_execution.finish_drain session_id;
+             Mutex.lock wake_mutex;
+             let pending =
+               Option.value
+                 (Hashtbl.find_opt wake_pending_inbox session_id)
+                 ~default:[]
+             in
+             Hashtbl.remove wake_pending_inbox session_id;
+             Mutex.unlock wake_mutex;
+             if pending <> [] then
+               wake_session_ids ctx ~inbox_ids:pending session_id)
            ()))
 
 (* Code Mode execute host for this session: real agent()/llm() over
@@ -6266,8 +6368,8 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
     Codemode_exec.register ~session_id:session.id ~mode host);
   (mode, wait)
 
-and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
-    ~model ~emit =
+and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
+    ~agent_id ~model ~emit =
   (* advanceToStep boundary: a compaction control admitted since
      the last step owns this boundary before the model runs. *)
   Option.iter
@@ -6415,7 +6517,14 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
        errors before any step starts, so run prints no
        "> agent · model" header for it, matching the original. *)
     let step_started = ref false in
+    let output_started = ref false in
     let emit_step event =
+      (match event with
+       | Turn.Text_start _ | Turn.Reasoning_start _
+       | Turn.Tool_input_start _ | Turn.Tool_input_error _
+       | Turn.Tool_call _ ->
+           output_started := true
+       | _ -> ());
       if not !step_started then begin
         step_started := true;
         emit (Turn.Step_start { index = step })
@@ -6423,10 +6532,37 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
       events := event :: !events;
       emit event
     in
-    match
-      Runner_routing.stream ~on_event:emit_step
-        (runner_config ~session ~tools ctx) request
-    with
+    (* runner/{step,retry}.ts: a retryable provider failure before
+       any output retries the same step on the same assistant
+       message, RetryScheduled published before the wait. After
+       output the failure settles here (the fresh-assistant retry
+       needs the surface fold to split messages). *)
+    let retry_state : Session_runner.retry_state =
+      { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
+    in
+    let rec attempt_loop attempt =
+      events := [];
+      output_started := false;
+      match
+        Runner_routing.stream ~on_event:emit_step
+          (runner_config ~session ~tools ctx)
+          { request with attempt }
+      with
+      | Error error when not !output_started -> (
+          match Session_runner.retry_decision retry_state error with
+          | Some delay_ms ->
+              Option.iter
+                (fun on_retry ->
+                  on_retry ~attempt:(attempt + 1) ~delay_ms
+                    ~error:(session_error error.error)
+                    ~fresh_assistant:false)
+                on_retry;
+              Thread.delay (float_of_int delay_ms /. 1000.);
+              attempt_loop (attempt + 1)
+          | None -> Error error)
+      | result -> result
+    in
+    match attempt_loop 1 with
     | Error _ as error -> error
     | Ok _ -> (
         match Turn.complete (Turn.fold (List.rev !events)) with
@@ -6552,7 +6688,8 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
          && Option.fold !compaction_overflow_hook ~none:false
               ~some:(fun recover -> recover ctx session.Session.id) ->
       (* recoverOverflow: compacted, retry the step once. *)
-      stream_turn_depth ?ask ctx ~depth ~overflow_recovered:true ~session
+      stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered:true
+        ~session
         ~agent_id ~model ~emit
   | Error error ->
       stash_turn_error session.Session.id error.Session_runner.error;
@@ -6580,7 +6717,7 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
            Goal_wire.idle goal ~session_id:session.Session.id
              ~background:[];
            if Session.count session > before then
-             stream_turn_depth ?ask ctx ~depth:(depth + 1)
+             stream_turn_depth ?ask ?on_retry ctx ~depth:(depth + 1)
               ~overflow_recovered:false ~session ~agent_id ~model ~emit
            else Ok ()
        | _ -> Ok ())
@@ -11711,6 +11848,15 @@ let serve_command args =
                        Compaction_exec.wake (compaction_executor ctx)
                          ~session_id ())
                      ~prompt_wake
+                     ~on_inbox_enqueued:(fun ~session_id ~inbox_id ~item ->
+                       Option.iter
+                         (fun producer ->
+                           Server_events.inbox_enqueued producer
+                             ~session_id ~inbox_id ~item)
+                         !serve_event_producer)
+                     ~prompt_wake_inbox:(fun ~session_id ~inbox_id ->
+                       wake_session_ids ctx ~inbox_ids:[ inbox_id ]
+                         session_id)
                      ~config_entries:
                        (Server_seed.entries_json ctx.config_entries)
                      ctx.store

@@ -1430,6 +1430,70 @@ let asset_basename path =
   in
   go (String.length path - 1)
 
+(* asset.ts CHECK_TIMEOUT ("10 seconds"): placement and each
+   findFile candidate scan are bounded by it; a check that times
+   out or fails with Environment.Failed is unchecked, never
+   absent. Missing/not-a-file/refused (too long, unreadable,
+   looping) names no file and the next candidate is tried. *)
+let asset_check_timeout_ms = 10_000
+
+let asset_file_check candidate =
+  (* `Found (path,size) | `Absent | `Failed *)
+  match Unix.stat candidate with
+  | stat when stat.Unix.st_kind = Unix.S_REG ->
+      `Found (candidate, stat.Unix.st_size)
+  | _ -> `Absent
+  | exception
+      Unix.Unix_error
+        ( ( Unix.ENOENT | Unix.ENOTDIR | Unix.EACCES | Unix.EPERM
+          | Unix.ELOOP | Unix.ENAMETOOLONG | Unix.EINVAL ),
+          _,
+          _ ) ->
+      `Absent
+  | exception Unix.Unix_error _ -> `Failed
+
+type asset_find =
+  | Asset_found of (string * int)
+  | Asset_absent
+  | Asset_unchecked
+
+(* The whole candidate scan races CHECK_TIMEOUT, as in the
+   original findFile timeoutTo(CHECK_TIMEOUT, none). A scan that
+   loses the race is abandoned; its result is never read. *)
+let find_asset_file_with ~check ~timeout_ms candidates =
+  let result = ref None in
+  let _thread =
+    Thread.create
+      (fun () ->
+        let rec go = function
+          | [] -> result := Some Asset_absent
+          | candidate :: rest -> (
+              match check candidate with
+              | `Found found -> result := Some (Asset_found found)
+              | `Absent -> go rest
+              | `Failed -> result := Some Asset_unchecked
+              | exception _ -> result := Some Asset_unchecked)
+        in
+        go candidates)
+      ()
+  in
+  let deadline = Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.) in
+  let rec wait () =
+    match !result with
+    | Some found -> found
+    | None ->
+        if Unix.gettimeofday () >= deadline then Asset_unchecked
+        else begin
+          Thread.delay 0.005;
+          wait ()
+        end
+  in
+  wait ()
+
+let find_asset_file candidates =
+  find_asset_file_with ~check:asset_file_check
+    ~timeout_ms:asset_check_timeout_ms candidates
+
 let asset_rows_sql store session_id seq message =
   let directory, workspace_id =
     match
@@ -1458,18 +1522,47 @@ let asset_rows_sql store session_id seq message =
            | Some candidates ->
                if not local then None (* unchecked *)
                else
-                 Some
-                   (List.find_map
-                      (fun candidate ->
-                        match Unix.stat candidate with
-                        | stat when stat.Unix.st_kind = Unix.S_REG ->
-                            Some (candidate, stat.Unix.st_size)
-                        | _ -> None
-                        | exception Unix.Unix_error _ -> None)
-                      candidates)
+                 match find_asset_file candidates with
+                 | Asset_found found -> Some (Some found)
+                 | Asset_absent -> Some None
+                 | Asset_unchecked -> None
          in
-         match file with
-         | None when draft.hash = None -> None
+         (* asset.ts write: an unchecked draft keeps the existing
+            path row; it never falls back to a bytes-only row.
+            The row is captured now because every caller deletes
+            before inserting in the same script. *)
+         let preserved =
+           match file with
+           | Some _ -> None
+           | None -> (
+               match
+                 query_one store
+                   [
+                     "id"; "session_id"; "message_id"; "seq"; "position";
+                     "call_id"; "source"; "type"; "mime"; "name"; "key";
+                     "blob_id"; "path"; "environment_id"; "bytes"; "width";
+                     "height"; "duration_ms"; "text"; "time_created";
+                     "time_updated";
+                   ]
+                   ("FROM session_asset WHERE id = "
+                   ^ sql_text (Message.id message ^ ":" ^ draft.slot)
+                   ^ " AND path IS NOT NULL")
+               with
+               | Ok (Some values) ->
+                   Some
+                     ("INSERT OR REPLACE INTO session_asset (id, \
+                       session_id, message_id, seq, position, call_id, \
+                       source, type, mime, name, key, blob_id, path, \
+                       environment_id, bytes, width, height, \
+                       duration_ms, text, time_created, time_updated) \
+                       VALUES ("
+                     ^ String.concat ", " (List.map sql_text_opt values)
+                     ^ ");")
+               | _ -> None)
+         in
+         match (file, preserved) with
+         | None, Some preserved -> Some preserved
+         | None, None when draft.hash = None -> None
          | _ ->
              let file = Option.value file ~default:None in
              let key =
@@ -1761,6 +1854,54 @@ let asset_follow_watermarks : (string * string, int * int) Hashtbl.t =
 let asset_follow_watermark store session_id =
   Hashtbl.find_opt asset_follow_watermarks ((store : t).path, session_id)
 
+let session_unchecked_message_ids store session_id =
+  let directory, workspace_id =
+    match
+      query_one store [ "directory"; "workspace_id" ]
+        ("FROM session_v2 WHERE id = " ^ sql_text session_id)
+    with
+    | Ok (Some [ Some directory; workspace_id ]) -> (directory, workspace_id)
+    | _ -> (Sys.getcwd (), None)
+  in
+  let local = workspace_id = None in
+  let home = Sys.getenv_opt "HOME" in
+  match
+    query store [ "id"; "session_id"; "type"; "seq"; "data" ]
+      ("FROM session_message WHERE session_id = " ^ sql_text session_id
+       ^ " ORDER BY seq ASC")
+  with
+  | Error _ -> []
+  | Ok rows ->
+      List.filter_map
+        (fun row ->
+          match row with
+          | [ Some id; _; _; _; _ ] -> (
+              match decode_message_row store row with
+              | Error _ -> None (* corrupt: checked, shows nothing *)
+              | Ok message ->
+                  let drafts =
+                    Session_asset.extract ?home message directory
+                  in
+                  let pending_home =
+                    Message.type_name message = "assistant" && home = None
+                  in
+                  let unchecked =
+                    pending_home
+                    || List.exists
+                         (fun (draft : Session_asset.draft) ->
+                           match draft.candidates with
+                           | None -> false
+                           | Some candidates ->
+                               if not local then true (* cold sandbox *)
+                               else
+                                 find_asset_file candidates
+                                 = Asset_unchecked)
+                         drafts
+                  in
+                  if unchecked then Some id else None)
+          | _ -> None)
+        rows
+
 let catch_up_session_assets store session_id =
   let before = all_session_assets store session_id in
   let total_count =
@@ -1809,6 +1950,25 @@ let catch_up_session_assets store session_id =
     with
     | Ok rows -> rows
     | Error _ -> []
+  in
+  (* asset.ts catchUp also reindexes the unchecked messages
+     (RETRY_AFTER follow): with no new messages past the
+     watermark, an unchecked message still gets a fresh check
+     instead of the early return. *)
+  let follow_from, message_rows =
+    if
+      message_rows = [] && follow_from <> None
+      && session_unchecked_message_ids store session_id <> []
+    then
+      ( None,
+        match
+          query store [ "id"; "session_id"; "type"; "seq"; "data" ]
+            ("FROM session_message WHERE session_id = "
+            ^ sql_text session_id ^ " ORDER BY seq ASC")
+        with
+        | Ok rows -> rows
+        | Error _ -> [] )
+    else (follow_from, message_rows)
   in
   let undecodable =
     List.exists
@@ -2992,21 +3152,6 @@ let stats_compaction_usage store ~session_ids ~from_ms ~to_ms =
      is unchecked (findFile Environment.Failed/timeout);
    - an assistant message while no home is known is unchecked
      (pendingHome: ~/... names produce no candidates yet). *)
-let asset_file_check candidate =
-  (* `Found (path,size) | `Absent | `Failed *)
-  match Unix.stat candidate with
-  | stat when stat.Unix.st_kind = Unix.S_REG ->
-      `Found (candidate, stat.Unix.st_size)
-  | _ -> `Absent
-  | exception
-      Unix.Unix_error
-        ( ( Unix.ENOENT | Unix.ENOTDIR | Unix.EACCES | Unix.EPERM
-          | Unix.ELOOP | Unix.ENAMETOOLONG | Unix.EINVAL ),
-          _,
-          _ ) ->
-      `Absent
-  | exception Unix.Unix_error _ -> `Failed
-
 (* Placement environment: a workspace session's sandbox is cold
    here (no environment answering), a local session's is ready. *)
 let session_environment_ready store session_id =
@@ -3017,63 +3162,6 @@ let session_environment_ready store session_id =
   | Ok (Some [ None ]) -> true
   | Ok (Some [ Some _ ]) -> false
   | _ -> true
-
-let session_unchecked_message_ids store session_id =
-  let directory, workspace_id =
-    match
-      query_one store [ "directory"; "workspace_id" ]
-        ("FROM session_v2 WHERE id = " ^ sql_text session_id)
-    with
-    | Ok (Some [ Some directory; workspace_id ]) -> (directory, workspace_id)
-    | _ -> (Sys.getcwd (), None)
-  in
-  let local = workspace_id = None in
-  let home = Sys.getenv_opt "HOME" in
-  match
-    query store [ "id"; "session_id"; "type"; "seq"; "data" ]
-      ("FROM session_message WHERE session_id = " ^ sql_text session_id
-       ^ " ORDER BY seq ASC")
-  with
-  | Error _ -> []
-  | Ok rows ->
-      List.filter_map
-        (fun row ->
-          match row with
-          | [ Some id; _; _; _; _ ] -> (
-              match decode_message_row store row with
-              | Error _ -> None (* corrupt: checked, shows nothing *)
-              | Ok message ->
-                  let drafts =
-                    Session_asset.extract ?home message directory
-                  in
-                  let pending_home =
-                    Message.type_name message = "assistant" && home = None
-                  in
-                  let unchecked =
-                    pending_home
-                    || List.exists
-                         (fun (draft : Session_asset.draft) ->
-                           match draft.candidates with
-                           | None -> false
-                           | Some candidates ->
-                               if not local then true (* cold sandbox *)
-                               else
-                                 List.exists
-                                   (fun candidate ->
-                                     asset_file_check candidate = `Failed)
-                                   candidates
-                                 && not
-                                      (List.exists
-                                         (fun candidate ->
-                                           match asset_file_check candidate with
-                                           | `Found _ -> true
-                                           | _ -> false)
-                                         candidates))
-                         drafts
-                  in
-                  if unchecked then Some id else None)
-          | _ -> None)
-        rows
 
 (* Stats main aggregation in SQL (session/stats.ts): sessions /
    subagents / prompts / steps / tokens / cost over

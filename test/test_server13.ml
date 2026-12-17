@@ -39,9 +39,9 @@ let () =
   in
   let publisher =
     Server_events.turn_publisher producer ~session_id:"ses_1"
-      ~agent:"build" ~model ~assistant_message_id:"msg_1"
+      ~agent:"build" ~model ~assistant_message_id:"msg_1" ()
   in
-  Server_events.turn_begin publisher;
+  Server_events.turn_begin publisher ();
   Server_events.turn_step_start publisher ~index:1;
   let publish = Server_events.turn_publish_event publisher in
   publish (Turn.Reasoning_start { id = "r1"; native = None });
@@ -170,9 +170,9 @@ let () =
   let sub = Server_sse.subscribe bus () in
   let publisher =
     Server_events.turn_publisher producer ~session_id:"ses_2"
-      ~agent:"build" ~model ~assistant_message_id:"msg_2"
+      ~agent:"build" ~model ~assistant_message_id:"msg_2" ()
   in
-  Server_events.turn_begin publisher;
+  Server_events.turn_begin publisher ();
   Server_events.turn_publish_event publisher
     (Turn.Text_start { id = "t1"; native = None });
   Server_events.turn_finish publisher
@@ -247,22 +247,22 @@ let () =
       audiences = [ "private"; "public" ];
       default_audience = "private";
       prompt = "cloud prompt";
-      destination = (fun () -> Ok !destination);
+      destination = (fun _target -> Ok !destination);
       create =
         (fun input ->
           Hashtbl.replace store input.id input.assets;
-          Ok ("https://cloud.example/" ^ input.id));
+          Ok { Artifact_provider.url = Some ("https://cloud.example/" ^ input.id); receipt = None });
       update =
         (fun id input ->
           Hashtbl.replace store id input.assets;
-          Ok ("https://cloud.example/" ^ id ^ "/v2"));
+          Ok { Artifact_provider.url = Some ("https://cloud.example/" ^ id ^ "/v2"); receipt = None });
       read =
-        (fun id ->
+        (fun id _receipt ->
           match Hashtbl.find_opt store id with
           | Some assets -> Ok assets
           | None -> Error "gone");
       delete =
-        (fun id ->
+        (fun id _receipt ->
           Hashtbl.remove store id;
           Ok ());
     }

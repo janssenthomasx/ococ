@@ -1144,8 +1144,9 @@ let artifact_provider_for_id id =
 
 (* artifact.ts destinationOf: where publishing goes; a wildcard
    would approve more than itself as a saved rule. *)
-let destination_of (provider : Artifact_provider.provider) =
-  match provider.destination () with
+let destination_of (provider : Artifact_provider.provider)
+    (target : Artifact_provider.target) =
+  match provider.destination target with
   | Error message ->
       Error
         (Printf.sprintf "Artifact provider %s failed: %s" provider.id message)
@@ -1170,7 +1171,9 @@ let require_destination (provider : Artifact_provider.provider) ~id record
       if record.destination = destination then Ok destination
       else if
         record.destination = ""
-        && (match provider.read id with Ok _ -> true | Error _ -> false)
+        && (match provider.read id record.receipt with
+           | Ok _ -> true
+           | Error _ -> false)
       then Ok destination
       else if record.destination = "" then
         Error
@@ -1393,7 +1396,7 @@ let artifact_via_provider (env : env) path input =
       (Printf.sprintf "Artifact provider %s failed: %s" provider.id message)
   in
   let record_of (provider : Artifact_provider.provider) ~title ~url ~entry
-      ~visibility ~destination ~existing
+      ~visibility ~destination ~existing ~receipt
       (bundle : Server_gap.artifact_bundle) : artifact_record =
     let now = Message.now_ms () in
     {
@@ -1412,7 +1415,12 @@ let artifact_via_provider (env : env) path input =
       files = bundle.published;
       manifest = Server_gap.manifest_json bundle.manifest;
       receipt =
-        (match existing with Some record -> record.receipt | None -> None);
+        (match receipt with
+         | Some _ as receipt -> receipt
+         | None -> (
+             match existing with
+             | Some record -> record.receipt
+             | None -> None));
     }
   in
   match path with
@@ -1448,7 +1456,17 @@ let artifact_via_provider (env : env) path input =
                        with
                        | Error message -> fail message
                        | Ok () -> (
-                           match destination_of provider with
+                           let id =
+                             "art_" ^ Message.Identifier.ascending ()
+                           in
+                           match
+                             destination_of provider
+                               {
+                                 Artifact_provider.id;
+                                 title;
+                                 receipt = None;
+                               }
+                           with
                            | Error message -> fail message
                            | Ok destination -> (
                                match
@@ -1457,10 +1475,6 @@ let artifact_via_provider (env : env) path input =
                                with
                                | Error message -> fail message
                                | Ok () -> (
-                                   let id =
-                                     "art_"
-                                     ^ Message.Identifier.ascending ()
-                                   in
                                    match
                                      provider.create
                                        (artifact_publish_input env ~bundle
@@ -1468,11 +1482,19 @@ let artifact_via_provider (env : env) path input =
                                    with
                                    | Error message ->
                                        provider_failed provider message
-                                   | Ok url ->
+                                   | Ok published ->
+                                       let url =
+                                         Option.value published.url
+                                           ~default:
+                                             ("/api/experimental/artifacts/"
+                                             ^ id ^ "/view/")
+                                       in
                                        let record =
                                          record_of provider ~title ~url
                                            ~entry:bundle.entry ~visibility
-                                           ~destination ~existing:None bundle
+                                           ~destination ~existing:None
+                                           ~receipt:published.receipt
+                                           bundle
                                        in
                                        artifact_record_save id record;
                                        ok
@@ -1592,7 +1614,17 @@ let artifact_via_provider (env : env) path input =
                            with
                            | Error message -> fail message
                            | Ok () -> (
-                               match destination_of provider with
+                               match
+                                 destination_of provider
+                                   {
+                                     Artifact_provider.id;
+                                     title;
+                                     receipt =
+                                       (match existing with
+                                        | Some record -> record.receipt
+                                        | None -> None);
+                                   }
+                               with
                                | Error message -> fail message
                                | Ok destination -> (
                                    match
@@ -1622,12 +1654,25 @@ let artifact_via_provider (env : env) path input =
                                            | Error message ->
                                                provider_failed provider
                                                  message
-                                           | Ok url ->
+                                           | Ok published ->
+                                               let url =
+                                                 Option.value published.url
+                                                   ~default:
+                                                     (match existing with
+                                                      | Some record ->
+                                                          record.url
+                                                      | None ->
+                                                          "/api/experimental/artifacts/"
+                                                          ^ id ^ "/view/")
+                                               in
                                                let record =
                                                  record_of provider ~title
                                                    ~url ~entry:bundle.entry
                                                    ~visibility ~destination
-                                                   ~existing bundle
+                                                   ~existing
+                                                   ~receipt:
+                                                     published.receipt
+                                                   bundle
                                                in
                                                artifact_record_save id record;
                                                ok
@@ -1649,15 +1694,22 @@ let artifact_via_provider (env : env) path input =
                 pinned elsewhere, the snapshot answers. *)
              let live =
                match existing with
-               | None -> Some (provider.read id)
+               | None -> Some (provider.read id None)
                | Some record -> (
-                   match destination_of provider with
+                   match
+                     destination_of provider
+                       {
+                         Artifact_provider.id;
+                         title = record.title;
+                         receipt = record.receipt;
+                       }
+                   with
                    | Error message -> Some (Error message)
                    | Ok destination ->
                        if
                          record.destination = ""
                          || record.destination = destination
-                       then Some (provider.read id)
+                       then Some (provider.read id record.receipt)
                        else None)
              in
              let snapshot =
@@ -1780,13 +1832,31 @@ let artifact_via_provider (env : env) path input =
       | Some provider ->
           Some
             (let existing = artifact_record_load id in
-             match destination_of provider with
+             match
+               destination_of provider
+                 {
+                   Artifact_provider.id;
+                   title =
+                     (match existing with
+                      | Some record -> record.title
+                      | None -> id);
+                   receipt =
+                     (match existing with
+                      | Some record -> record.receipt
+                      | None -> None);
+                 }
+             with
              | Error message -> fail message
              | Ok destination -> (
                  match require_destination provider ~id existing destination with
                  | Error message -> fail message
                  | Ok _ -> (
-                     match provider.delete id with
+                     match
+                       provider.delete id
+                         (match existing with
+                          | Some record -> record.receipt
+                          | None -> None)
+                     with
                      | Error message -> provider_failed provider message
                      | Ok () ->
                          artifact_record_remove id;

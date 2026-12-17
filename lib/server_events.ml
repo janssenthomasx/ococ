@@ -28,11 +28,16 @@ type t = {
   directory : string;
   project_id : string;
   version : string;
+  (* inbox.enqueued already published by the admission hook, so
+     the handler wrapper does not publish it again after the
+     response (admission publishes before the wake, as in
+     session.ts prompt -> execution.wake). *)
+  enqueued_seen : (string * string, unit) Hashtbl.t;
 }
 
 let create ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(version = "unknown") bus =
-  { bus; directory; project_id; version }
+  { bus; directory; project_id; version; enqueued_seen = Hashtbl.create 16 }
 
 let of_context (ctx : Server_handlers.context) bus =
   create ~directory:ctx.directory ~project_id:ctx.project_id
@@ -140,9 +145,17 @@ let publish producer ~type_ ~data =
   | None -> ()
 
 (* JSON numbers: string_of_float 0. is "0.", invalid JSON. *)
+(* JS JSON.stringify number rendering: shortest round-trip. *)
 let json_number_float value =
   Json.Number
-    (if Float.is_finite value then Printf.sprintf "%.17g" value else "0")
+    (if not (Float.is_finite value) then "0"
+     else
+       let rec go precision =
+         let text = Printf.sprintf "%.*g" precision value in
+         if precision >= 17 || float_of_string_opt text = Some value then text
+         else go (precision + 1)
+       in
+       go 15)
 
 let opt name value fields =
   match value with Some value -> fields @ [ (name, value) ] | None -> fields
@@ -219,6 +232,9 @@ let session_permissions producer ~session_id ~permissions =
 (* --- inbox --- *)
 
 let inbox_enqueued producer ~session_id ~inbox_id ~item =
+  if Hashtbl.length producer.enqueued_seen > 1024 then
+    Hashtbl.clear producer.enqueued_seen;
+  Hashtbl.replace producer.enqueued_seen (session_id, inbox_id) ();
   publish producer ~type_:"session.inbox.enqueued"
     ~data:
       (Json.Object
@@ -552,7 +568,7 @@ let compaction_delta producer ~session_id ~text =
     ~data:(Json.Object (base session_id @ [ ("text", Json.String text) ]))
 
 let compaction_ended producer ~session_id ~summary ?reason ?model
-    ?native_messages ?cost ?tokens () =
+    ?credential_id ?native_messages ?cost ?tokens () =
   let fields =
     base session_id
     @ [ ("text", Json.String summary) ]
@@ -563,6 +579,7 @@ let compaction_ended producer ~session_id ~summary ?reason ?model
               Session_cmd.json_of_message_json
                 (Message_json.model_ref_to_json model))
             model)
+    |> opt_string "credentialID" credential_id
     |> opt "native"
          (Option.map
             (fun messages ->
@@ -673,7 +690,8 @@ let inbox_item_json (item : Session_runner.inbox_item) =
         Json.String (Session_runner.delivery_to_string item.delivery) );
     ]
 
-let publish_runner_event producer (event : Session_runner.event) =
+let publish_runner_event producer ?(assistant_message_id = "")
+    (event : Session_runner.event) =
   match event with
   | Session_runner.Prompt_admitted item ->
       inbox_enqueued producer ~session_id:item.session_id ~inbox_id:item.id
@@ -684,7 +702,7 @@ let publish_runner_event producer (event : Session_runner.event) =
       status_busy producer ~session_id:item.session_id
   | Session_runner.Step_started _ -> ()
   | Session_runner.Retry_scheduled { session_id; attempt; delay_ms; error } ->
-      retry_scheduled producer ~session_id ~assistant_message_id:"" ~attempt
+      retry_scheduled producer ~session_id ~assistant_message_id ~attempt
         ~at:(Int64.add (Message.now_ms ()) (Int64.of_int delay_ms))
         ~error
   | Session_runner.Assistant_message { session_id; message } ->
@@ -708,10 +726,11 @@ let publish_runner_event producer (event : Session_runner.event) =
        | _ -> ());
       status_idle producer ~session_id)
 
-let publish_multistep_event producer (event : Runner_multistep.event) =
+let publish_multistep_event producer ?assistant_message_id
+    (event : Runner_multistep.event) =
   match event with
   | Runner_multistep.Runner runner_event ->
-      publish_runner_event producer runner_event
+      publish_runner_event producer ?assistant_message_id runner_event
   | Runner_multistep.Permission_asked request ->
       permission_asked producer request
   | Runner_multistep.Compaction_started { session_id; reason } ->
@@ -772,10 +791,23 @@ type turn_publisher = {
     (Turn.finish_details * Turn.usage option * Turn.native) option;
   mutable failure : Message.error option;
   mutable closed : bool;
+  (* step.ts Input: the resolved credential and catalog pricing
+     (SessionUsage.record), and the snapshot service capture/files
+     (pendingSnapshot awaited before Step.Started; the end capture
+     and its file diff ride Step.Ended/Failed). *)
+  credential_id : string option;
+  costs : Session_usage.cost list;
+  capture_snapshot : (unit -> string option) option;
+  snapshot_files :
+    (from:string -> to_:string -> string list option) option;
+  mutable start_snapshot : string option;
+  mutable start_snapshot_thread : Thread.t option;
+  start_snapshot_result : string option ref;
 }
 
 let turn_publisher producer ~session_id ~agent ~model
-    ~assistant_message_id =
+    ~assistant_message_id ?credential_id ?(costs = [])
+    ?capture_snapshot ?snapshot_files () =
   {
     producer;
     session_id;
@@ -795,6 +827,13 @@ let turn_publisher producer ~session_id ~agent ~model
     pending_finish = None;
     failure = None;
     closed = false;
+    credential_id;
+    costs;
+    capture_snapshot;
+    snapshot_files;
+    start_snapshot = None;
+    start_snapshot_thread = None;
+    start_snapshot_result = ref None;
   }
 
 let turn_assistant_message_id publisher = publisher.assistant_message_id
@@ -814,13 +853,40 @@ let merge_native old fresh =
         (List.filter (fun (key, _) -> not (List.mem_assoc key fresh)) old
         @ fresh)
 
+(* step.ts pendingStartSnapshot: capture forks at the attempt
+   start so it overlaps the provider request; Step.Started awaits
+   it. Caller holds publisher.mutex for the join. *)
+let turn_fork_start_snapshot publisher =
+  publisher.start_snapshot <- None;
+  publisher.start_snapshot_result := None;
+  publisher.start_snapshot_thread <-
+    Option.map
+      (fun capture ->
+        Thread.create
+          (fun () ->
+            publisher.start_snapshot_result :=
+              (try capture () with _ -> None))
+          ())
+      publisher.capture_snapshot
+
+let turn_join_start_snapshot publisher =
+  (match publisher.start_snapshot_thread with
+   | Some thread ->
+       Thread.join thread;
+       publisher.start_snapshot_thread <- None;
+       publisher.start_snapshot <- !(publisher.start_snapshot_result)
+   | None -> ());
+  publisher.start_snapshot
+
 (* Caller holds publisher.mutex. *)
 let turn_start_assistant publisher =
   if not publisher.step_started then begin
+    let snapshot = turn_join_start_snapshot publisher in
     publisher.step_started <- true;
     step_started publisher.producer ~session_id:publisher.session_id
       ~assistant_message_id:publisher.assistant_message_id
       ~agent:publisher.agent ~model:publisher.model
+      ?credential_id:publisher.credential_id ?snapshot
       ~started:publisher.started_at ()
   end
 
@@ -887,25 +953,47 @@ let turn_flush_fragments publisher =
       end)
     publisher.tools
 
-let turn_tokens_json (usage : Turn.usage option) =
-  let safe = function
-    | None -> 0.
-    | Some value -> if Float.is_finite value then max 0. value else 0.
-  in
+(* SessionUsage.record(usage, model.cost): provider-reported cost
+   wins, catalog pricing is the fallback, tokens are context-sized.
+   A finish without usage records zero cost/tokens (step.ts). *)
+let turn_recorded publisher (usage : Turn.usage option) =
   let usage = Option.value usage ~default:Turn.empty_usage in
-  let output =
-    max 0.
-      (safe usage.outputTokens -. safe usage.reasoningTokens)
-  in
+  Session_usage.record
+    {
+      Session_usage.non_cached_input_tokens = usage.nonCachedInputTokens;
+      cache_read_input_tokens = usage.cacheReadInputTokens;
+      cache_write_input_tokens = usage.cacheWriteInputTokens;
+      output_tokens = usage.outputTokens;
+      reasoning_tokens = usage.reasoningTokens;
+      context_tokens = usage.contextTokens;
+      cost_usd = usage.cost_usd;
+      cost_source = usage.cost_source;
+      native = [];
+    }
+    publisher.costs
+
+let turn_tokens_json_of recorded =
   Session_cmd.json_of_message_json
-    (Message_json.tokens_to_json
-       {
-         Message.input = safe usage.nonCachedInputTokens;
-         output;
-         reasoning = safe usage.reasoningTokens;
-         cache_read = safe usage.cacheReadInputTokens;
-         cache_write = safe usage.cacheWriteInputTokens;
-       })
+    (Message_json.tokens_to_json recorded.Session_usage.tokens)
+
+(* step.ts terminal snapshot: capture at settlement; files is the
+   start->end diff, [] when unchanged, omitted when either capture
+   is missing or the diff fails. Caller holds the mutex. *)
+let turn_end_snapshot publisher =
+  let start = turn_join_start_snapshot publisher in
+  let snapshot =
+    match publisher.capture_snapshot with
+    | Some capture -> (try capture () with _ -> None)
+    | None -> None
+  in
+  let files =
+    match (start, snapshot, publisher.snapshot_files) with
+    | Some from, Some to_, Some files ->
+        if from = to_ then Some []
+        else (try files ~from ~to_ with _ -> None)
+    | _ -> None
+  in
+  (snapshot, files)
 
 (* Step.Ended / Step.Failed for the recorded finish/failure, once
    tools have settled. Caller holds the mutex. *)
@@ -915,36 +1003,34 @@ let turn_publish_step_terminal publisher =
       publisher.failure <- None;
       publisher.pending_finish <- None;
       turn_start_assistant publisher;
+      let snapshot, files = turn_end_snapshot publisher in
       let finish, raw_finish, native, cost, tokens =
         match finish with
         | Some (details, usage, native) ->
+            let recorded = turn_recorded publisher usage in
             ( (if details.Turn.reason = Turn.Content_filter then
                  Some "content-filter"
                else None),
               details.raw,
               json_of_native native,
-              Option.map
-                (fun (usage : Turn.usage) ->
-                  Option.value usage.cost_usd ~default:0.)
-                usage,
-              Option.map (fun usage -> turn_tokens_json (Some usage)) usage )
+              Some recorded.cost,
+              Some (turn_tokens_json_of recorded) )
         | None -> (None, None, None, None, None)
       in
       step_failed publisher.producer ~session_id:publisher.session_id
         ~assistant_message_id:publisher.assistant_message_id ~error
-        ?finish ?raw_finish ?native ?cost ?tokens ()
+        ?finish ?raw_finish ?native ?cost ?tokens ?snapshot ?files ()
   | None, Some (details, usage, native) ->
       publisher.pending_finish <- None;
       turn_start_assistant publisher;
+      let snapshot, files = turn_end_snapshot publisher in
+      let recorded = turn_recorded publisher usage in
       step_ended publisher.producer ~session_id:publisher.session_id
         ~assistant_message_id:publisher.assistant_message_id
         ~finish:(Turn.finish_reason_to_string details.reason)
         ?raw_finish:details.raw ?native:(json_of_native native)
-        ~cost:
-          (match usage with
-           | Some usage -> Option.value usage.cost_usd ~default:0.
-           | None -> 0.)
-        ~tokens:(turn_tokens_json usage) ()
+        ~cost:recorded.cost ~tokens:(turn_tokens_json_of recorded)
+        ?snapshot ?files ()
   | None, None -> ()
 
 let turn_fail_tool publisher id error ?metadata () =
@@ -1061,12 +1147,64 @@ let turn_arm_delta_timer publisher =
          loop ())
        ())
 
-let turn_begin publisher =
+(* execution.ts started, then the drain promotes the admitted
+   inbox items (session.inbox.delivered, inbox.ts publish) before
+   the first step. *)
+let turn_begin publisher ?(inbox_ids = []) () =
   Mutex.lock publisher.mutex;
   execution_started publisher.producer ~session_id:publisher.session_id;
   status_busy publisher.producer ~session_id:publisher.session_id;
+  List.iter
+    (fun inbox_id ->
+      inbox_delivered publisher.producer ~session_id:publisher.session_id
+        ~inbox_id)
+    inbox_ids;
+  turn_fork_start_snapshot publisher;
   Mutex.unlock publisher.mutex;
   turn_arm_delta_timer publisher
+
+(* Steers promoted at a step boundary while the turn runs. *)
+let turn_inbox_delivered publisher inbox_ids =
+  Mutex.lock publisher.mutex;
+  List.iter
+    (fun inbox_id ->
+      inbox_delivered publisher.producer ~session_id:publisher.session_id
+        ~inbox_id)
+    inbox_ids;
+  Mutex.unlock publisher.mutex
+
+let turn_rotate_assistant publisher =
+  publisher.assistant_message_id <- Message.create_id ();
+  publisher.step_started <- false;
+  publisher.first_token <- false;
+  publisher.streamed <- false;
+  publisher.started_at <- Message.now_ms ();
+  publisher.next_text_ordinal <- 0;
+  publisher.next_reasoning_ordinal <- 0;
+  Hashtbl.clear publisher.tools;
+  turn_fork_start_snapshot publisher
+
+(* runner/retry.ts wait: RetryScheduled at now+delay for the
+   attempt about to run. Before output the same assistant message
+   carries the retry (Step.Started first, step.ts); after output
+   the step terminal settles and a fresh assistant message takes
+   over, the schedule still naming the settled one. *)
+let turn_retry_scheduled publisher ~attempt ~delay_ms ~error
+    ~fresh_assistant =
+  Mutex.lock publisher.mutex;
+  let assistant_message_id = publisher.assistant_message_id in
+  if fresh_assistant then begin
+    turn_flush_fragments publisher;
+    if publisher.failure = None then publisher.failure <- Some error;
+    turn_publish_step_terminal publisher
+  end
+  else turn_start_assistant publisher;
+  retry_scheduled publisher.producer ~session_id:publisher.session_id
+    ~assistant_message_id ~attempt
+    ~at:(Int64.add (Message.now_ms ()) (Int64.of_int delay_ms))
+    ~error;
+  if fresh_assistant then turn_rotate_assistant publisher;
+  Mutex.unlock publisher.mutex
 
 (* A new provider step: settle the previous step's terminal event,
    then rotate the assistant message id (each step is its own
@@ -1090,14 +1228,7 @@ let turn_step_start publisher ~index =
         turn_fail_tool publisher id (turn_input_failure raw `Malformed) ())
       malformed;
     turn_publish_step_terminal publisher;
-    publisher.assistant_message_id <- Message.create_id ();
-    publisher.step_started <- false;
-    publisher.first_token <- false;
-    publisher.streamed <- false;
-    publisher.started_at <- Message.now_ms ();
-    publisher.next_text_ordinal <- 0;
-    publisher.next_reasoning_ordinal <- 0;
-    Hashtbl.clear publisher.tools
+    turn_rotate_assistant publisher
   end;
   Mutex.unlock publisher.mutex
 
@@ -1493,12 +1624,19 @@ let handler ctx producer (request : Http_server.request)
                session_model_selected producer ~session_id:id ~model
                  ?previous:previous_model ()
            | _ -> ())
-       | "session.prompt", Some id -> (
+       | ("session.prompt" | "session.synthetic"), Some id -> (
            match response_data response with
            | Some item -> (
                match Json.find "id" item with
                | Some (Json.String inbox_id) ->
-                   inbox_enqueued producer ~session_id:id ~inbox_id ~item
+                   (* Admission already published it before the wake
+                      when the hook is wired; publish here otherwise. *)
+                   if Hashtbl.mem producer.enqueued_seen (id, inbox_id)
+                   then
+                     Hashtbl.remove producer.enqueued_seen (id, inbox_id)
+                   else
+                     inbox_enqueued producer ~session_id:id ~inbox_id
+                       ~item
                | _ -> ())
            | None -> ())
        | _ -> ())

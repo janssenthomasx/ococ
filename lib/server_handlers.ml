@@ -50,6 +50,15 @@ type context = {
   (* execution.wake after a prompt admission (resume not false):
      starts the agent turn for the session. *)
   prompt_wake : (string -> unit) option;
+  (* session.ts prompt/synthetic admission: inbox.enqueued is
+     published at admission, before execution.wake, so the bus
+     order is enqueued -> execution.started -> inbox.delivered. *)
+  on_inbox_enqueued :
+    (session_id:string -> inbox_id:string -> item:Json.t -> unit) option;
+  (* execution.wake naming the admitted item, so the drain can
+     publish session.inbox.delivered for it. *)
+  prompt_wake_inbox :
+    (session_id:string -> inbox_id:string -> unit) option;
 }
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
@@ -57,7 +66,8 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(models = []) ?default_model ?(providers = []) ?(all_providers = [])
     ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
-    ?compaction_wake ?prompt_wake store =
+    ?compaction_wake ?prompt_wake ?on_inbox_enqueued ?prompt_wake_inbox
+    store =
   {
     store;
     directory;
@@ -76,6 +86,8 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     deep;
     compaction_wake;
     prompt_wake;
+    on_inbox_enqueued;
+    prompt_wake_inbox;
   }
 
 (* --- envelopes --- *)
@@ -749,6 +761,24 @@ let session_prompt ctx request params =
                   | Some value -> [ ("metadata", value) ]
                   | None -> []
                 in
+                let item_json =
+                  Json.Object
+                    [
+                      ("id", Json.String (Message.id message));
+                      ("sessionID", Json.String session_id);
+                      ( "time",
+                        Json.Object
+                          [
+                            ( "created",
+                              Json.Number
+                                (Int64.to_string
+                                   (Message.time_created message)) );
+                          ] );
+                      ("type", Json.String "user");
+                      ("payload", Json.Object payload_fields);
+                      ("delivery", Json.String delivery);
+                    ]
+                in
                 if Json.find "resume" payload = Some (Json.Bool false) then
                   (* Admit-only: stays in the inbox until the session
                      next runs. *)
@@ -758,30 +788,28 @@ let session_prompt ctx request params =
                       ~payload:(Json.Object payload_fields) ~delivery
                       ~admitted_after:(Session.count session)
                   in
+                  (match ctx.on_inbox_enqueued with
+                   | Some publish ->
+                       publish ~session_id
+                         ~inbox_id:(Message.id message)
+                         ~item:(Session_deep.inbox_item_json item)
+                   | None -> ());
                   Ok (data_response (Session_deep.inbox_item_json item))
                 else begin
                   ignore (Session.add_message session message);
-                  (match ctx.prompt_wake with
-                   | Some wake -> wake session_id
+                  (match ctx.on_inbox_enqueued with
+                   | Some publish ->
+                       publish ~session_id
+                         ~inbox_id:(Message.id message) ~item:item_json
                    | None -> ());
-                  Ok
-                  (data_response
-                     (Json.Object
-                        [
-                          ("id", Json.String (Message.id message));
-                          ("sessionID", Json.String session_id);
-                          ( "time",
-                            Json.Object
-                              [
-                                ( "created",
-                                  Json.Number
-                                    (Int64.to_string
-                                       (Message.time_created message)) );
-                              ] );
-                          ("type", Json.String "user");
-                          ("payload", Json.Object payload_fields);
-                          ("delivery", Json.String delivery);
-                        ]))
+                  (match ctx.prompt_wake_inbox with
+                   | Some wake ->
+                       wake ~session_id ~inbox_id:(Message.id message)
+                   | None -> (
+                       match ctx.prompt_wake with
+                       | Some wake -> wake session_id
+                       | None -> ()));
+                  Ok (data_response item_json)
                 end)))
 
 (* --- messages --- *)
@@ -1676,10 +1704,18 @@ let session_synthetic ctx request params =
                   ~kind:"synthetic" ~payload:synthetic_payload ~delivery
                   ~admitted_after:(List.length (Session.history session))
               in
+              (match ctx.on_inbox_enqueued with
+               | Some publish ->
+                   publish ~session_id ~inbox_id:id
+                     ~item:(Session_deep.inbox_item_json item)
+               | None -> ());
               if Json.find "resume" payload <> Some (Json.Bool false) then
-                (match ctx.prompt_wake with
-                 | Some wake -> wake session_id
-                 | None -> ());
+                (match ctx.prompt_wake_inbox with
+                 | Some wake -> wake ~session_id ~inbox_id:id
+                 | None -> (
+                     match ctx.prompt_wake with
+                     | Some wake -> wake session_id
+                     | None -> ()));
               Ok (data_response (Session_deep.inbox_item_json item))))
 
 (* ShellResult.userNotification (core/shell/result.ts): the

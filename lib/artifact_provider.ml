@@ -23,6 +23,14 @@ type publish_input = {
   session_id : string option;
 }
 
+(* plugin/effect/artifact.ts ArtifactTarget: where publishing
+   would go for this artifact right now. *)
+type target = { id : string; title : string; receipt : Json.t option }
+
+(* ArtifactPublished: the url, and the receipt saved with the
+   artifact and passed back to every later call. *)
+type published = { url : string option; receipt : Json.t option }
+
 type provider = {
   id : string;
   name : string;
@@ -32,11 +40,11 @@ type provider = {
   prompt : string;
   (* Where publishing goes, for the artifact_publish permission
      resource [<destination>:<visibility>]. *)
-  destination : unit -> (string, string) result;
-  create : publish_input -> (string, string) result;
-  update : string -> publish_input -> (string, string) result;
-  read : string -> ((string * string) list, string) result;
-  delete : string -> (unit, string) result;
+  destination : target -> (string, string) result;
+  create : publish_input -> (published, string) result;
+  update : string -> publish_input -> (published, string) result;
+  read : string -> Json.t option -> ((string * string) list, string) result;
+  delete : string -> Json.t option -> (unit, string) result;
 }
 
 type registry = {
@@ -389,7 +397,7 @@ let console_provider ~transport ~credential ~storage_get ~storage_set
     prompt =
       "Artifacts are private pages the workspace's members open and comment on inside OpenCode Console. Each needs an index.html or index.md at its root."
       ^ if wakes then " Comments wake this session." else "";
-    destination = (fun () -> workspace_of (credential ()));
+    destination = (fun _target -> workspace_of (credential ()));
     create =
       (fun input ->
         (* A suffix from the ID, so two artifacts with one title
@@ -427,17 +435,21 @@ let console_provider ~transport ~credential ~storage_get ~storage_set
         | Error _ as error -> error
         | Ok url ->
             storage_set (slug_key input.id) slug;
-            Ok url);
+            Ok { url = Some url; receipt = None });
     update =
       (fun id input ->
         match slug_of id with
         | Error _ as error -> error
-        | Ok slug ->
-            console_publish transport ~slug ~replace:true
-              ~wakes_session:(if wakes then input.session_id else None)
-              input);
+        | Ok slug -> (
+            match
+              console_publish transport ~slug ~replace:true
+                ~wakes_session:(if wakes then input.session_id else None)
+                input
+            with
+            | Error _ as error -> error
+            | Ok url -> Ok { url = Some url; receipt = None }));
     read =
-      (fun id ->
+      (fun id _receipt ->
         match slug_of id with
         | Error _ as error -> error
         | Ok slug -> (
@@ -491,7 +503,7 @@ let console_provider ~transport ~credential ~storage_get ~storage_set
                     in
                     collect [] files)));
     delete =
-      (fun id ->
+      (fun id _receipt ->
         match slug_of id with
         | Error _ as error -> error
         | Ok slug -> (

@@ -392,17 +392,17 @@ let () =
       audiences = [ "private" ];
       default_audience = "private";
       prompt = "console prompt";
-      destination = (fun () -> Ok "console:org_1");
-      create = (fun input -> Ok ("https://console.example/" ^ input.id));
-      update = (fun id _ -> Ok ("https://console.example/" ^ id));
+      destination = (fun _target -> Ok "console:org_1");
+      create = (fun input -> Ok { Artifact_provider.url = Some ("https://console.example/" ^ input.id); receipt = None });
+      update = (fun id _ -> Ok { Artifact_provider.url = Some ("https://console.example/" ^ id); receipt = None });
       read =
-        (fun _ ->
+        (fun _ _ ->
           Ok
             [
               ("index.html", "<h1>hi</h1>");
               ("blob.bin", "\xff\xfe\x00\x01");
             ]);
-      delete = (fun _ -> Ok ());
+      delete = (fun _ _ -> Ok ());
     }
   in
   let providers = Artifact_provider.create_registry () in

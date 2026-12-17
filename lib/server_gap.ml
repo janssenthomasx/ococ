@@ -6477,12 +6477,25 @@ let artifact_local_provider : Artifact_provider.provider =
     audiences = [ "local" ];
     default_audience = "local";
     prompt = Artifact_provider.local_prompt;
-    destination = (fun () -> Ok "local");
-    create = (fun _ -> Error "local artifacts publish through the server");
+    destination = (fun _target -> Ok "local");
+    create =
+      (fun input ->
+        Ok
+          {
+            Artifact_provider.url =
+              Some ("/api/experimental/artifacts/" ^ input.id ^ "/view/");
+            receipt = None;
+          });
     update =
-      (fun _ _ -> Error "local artifacts publish through the server");
-    read = (fun _ -> Error "local artifacts read through the server");
-    delete = (fun _ -> Error "local artifacts delete through the server");
+      (fun id _input ->
+        Ok
+          {
+            Artifact_provider.url =
+              Some ("/api/experimental/artifacts/" ^ id ^ "/view/");
+            receipt = None;
+          });
+    read = (fun _ _ -> Error "local artifacts read through the server");
+    delete = (fun _ _ -> Ok ());
   }
 
 let artifact_providers () =
@@ -6557,8 +6570,9 @@ let artifact_require_support (provider : Artifact_provider.provider) needs
 
 (* destinationOf: saved approvals match destinations as rules, so
    one with a wildcard would approve more than itself. *)
-let artifact_destination_of (provider : Artifact_provider.provider) =
-  match provider.destination () with
+let artifact_destination_of (provider : Artifact_provider.provider)
+    (target : Artifact_provider.target) =
+  match provider.destination target with
   | Error message -> Error (artifact_provider_error provider message)
   | Ok destination ->
       if String.contains destination '*' || String.contains destination '?'
@@ -6575,20 +6589,31 @@ let artifact_destination_of (provider : Artifact_provider.provider) =
    provider reads it there. *)
 let artifact_require_destination (provider : Artifact_provider.provider)
     item =
-  match artifact_destination_of provider with
+  let id =
+    Option.value (string_field (artifact_info_json item) "id") ~default:""
+  in
+  let receipt = Json.find "receipt" item in
+  let target : Artifact_provider.target =
+    {
+      id;
+      title =
+        Option.value (string_field (artifact_info_json item) "title")
+          ~default:"";
+      receipt;
+    }
+  in
+  match artifact_destination_of provider target with
   | Error _ as error -> error
   | Ok destination -> (
       let pinned = string_field item "destination" in
-      let id =
-        Option.value (string_field (artifact_info_json item) "id")
-          ~default:""
-      in
       match pinned with
       | Some pinned when pinned = destination -> Ok destination
       | None | Some "" ->
           if
             provider.id = "local"
-            || (match provider.read id with Ok _ -> true | Error _ -> false)
+            || (match provider.read id receipt with
+               | Ok _ -> true
+               | Error _ -> false)
           then Ok destination
           else
             Error
@@ -6630,6 +6655,20 @@ let artifact_bundle_assets (bundle : artifact_bundle) =
                 content )
           else None)
         bundle.published
+
+(* bundle.input serverFiles: published files outside the assets
+   folder, the manifest itself excluded (artifact.ts readBundle). *)
+let artifact_bundle_server_files (bundle : artifact_bundle) =
+  let assets = artifact_bundle_assets bundle in
+  List.filter
+    (fun (path, _) ->
+      path <> artifact_manifest_file
+      && not (List.mem_assoc path assets)
+      &&
+      match bundle.manifest.assets with
+      | None -> false
+      | Some folder -> not (artifact_within folder path))
+    bundle.published
 
 let artifact_handler state request operation params =
   let directory = location_directory state request in
@@ -6744,52 +6783,61 @@ let artifact_handler state request operation params =
                               | Error response -> Some response
                               | Ok () -> (
                                   let id = next_id state "art" in
-                                  (* Non-local publish goes through
-                                     the provider first; a refusal
-                                     records nothing. *)
+                                  (* artifact.ts create: destination
+                                     for {id, title}, then the
+                                     provider publishes; a refusal
+                                     records nothing. The returned
+                                     receipt is saved with the row. *)
                                   let published =
-                                    if provider.id = "local" then
-                                      Ok
-                                        ( "/api/experimental/artifacts/"
-                                          ^ id ^ "/view/",
-                                          "local" )
-                                    else
-                                      match
-                                        artifact_destination_of provider
-                                      with
-                                      | Error response -> Error response
-                                      | Ok destination -> (
-                                          match
-                                            provider.create
-                                              {
-                                                Artifact_provider.id;
-                                                title;
-                                                entry = bundle.entry;
-                                                visibility;
-                                                destination;
-                                                manifest =
-                                                  manifest_json
-                                                    bundle.manifest;
-                                                assets =
-                                                  artifact_bundle_assets
-                                                    bundle;
-                                                server_files = [];
-                                                receipt = None;
-                                                session_id =
-                                                  string_field payload
-                                                    "sessionID";
-                                              }
-                                          with
-                                          | Ok url ->
-                                              Ok (url, destination)
-                                          | Error message ->
-                                              Error
-                                                (artifact_provider_error
-                                                   provider message))
+                                    match
+                                      artifact_destination_of provider
+                                        {
+                                          Artifact_provider.id;
+                                          title;
+                                          receipt = None;
+                                        }
+                                    with
+                                    | Error response -> Error response
+                                    | Ok destination -> (
+                                        match
+                                          provider.create
+                                            {
+                                              Artifact_provider.id;
+                                              title;
+                                              entry = bundle.entry;
+                                              visibility;
+                                              destination;
+                                              manifest =
+                                                manifest_json
+                                                  bundle.manifest;
+                                              assets =
+                                                artifact_bundle_assets
+                                                  bundle;
+                                              server_files =
+                                                artifact_bundle_server_files
+                                                  bundle;
+                                              receipt = None;
+                                              session_id =
+                                                string_field payload
+                                                  "sessionID";
+                                            }
+                                        with
+                                        | Ok published ->
+                                            Ok
+                                              ( Option.value published.url
+                                                  ~default:
+                                                    ("/api/experimental/artifacts/"
+                                                    ^ id ^ "/view/"),
+                                                destination,
+                                                published.receipt )
+                                        | Error message ->
+                                            Error
+                                              (artifact_provider_error
+                                                 provider message))
                                   in
                                   match published with
                                   | Error response -> Some response
-                                  | Ok (url, destination) ->
+                                  | Ok (url, destination, receipt) ->
                                       let now = now_ms () in
                                       let info =
                                         Json.Object
@@ -6829,7 +6877,7 @@ let artifact_handler state request operation params =
                                       in
                                       let item =
                                         Json.Object
-                                          [
+                                          ([
                                             ("info", info);
                                             ( "files",
                                               Json.Object
@@ -6847,6 +6895,11 @@ let artifact_handler state request operation params =
                                             ( "manifest",
                                               manifest_json bundle.manifest );
                                           ]
+                                          @
+                                          (match receipt with
+                                           | Some receipt ->
+                                               [ ("receipt", receipt) ]
+                                           | None -> []))
                                       in
                                       artifacts := item :: !artifacts;
                                       persist_artifact state item;
@@ -6872,7 +6925,17 @@ let artifact_handler state request operation params =
                       match string_field item "destination" with
                       | None | Some "" -> Some provider
                       | Some pinned -> (
-                          match artifact_destination_of provider with
+                          match
+                            artifact_destination_of provider
+                              {
+                                Artifact_provider.id = artifact_id;
+                                title =
+                                  Option.value
+                                    (string_field info "title")
+                                    ~default:"";
+                                receipt = Json.find "receipt" item;
+                              }
+                          with
                           | Ok destination when destination = pinned ->
                               Some provider
                           | _ -> None))
@@ -6899,7 +6962,7 @@ let artifact_handler state request operation params =
                               ("source", Json.String "snapshot");
                             ]))
               | Some provider -> (
-                  match provider.read artifact_id with
+                  match provider.read artifact_id (Json.find "receipt" item) with
                   | Error message ->
                       Some (artifact_provider_error provider message)
                   | Ok live ->
@@ -7093,66 +7156,61 @@ let artifact_handler state request operation params =
                                   | Error response -> Some response
                                   | Ok () -> (
                                       let published =
-                                        if provider.id = "local" then
-                                          Ok (None, "local")
-                                        else
-                                          match
-                                            artifact_require_destination
-                                              provider item
-                                          with
-                                          | Error response ->
-                                              Error response
-                                          | Ok destination -> (
-                                              match
-                                                provider.update artifact_id
-                                                  {
-                                                    Artifact_provider.id =
-                                                      artifact_id;
-                                                    title;
-                                                    entry = bundle.entry;
-                                                    visibility =
-                                                      Option.value
-                                                        (string_field payload
-                                                           "visibility")
-                                                        ~default:
-                                                          provider
-                                                            .default_audience;
-                                                    destination;
-                                                    manifest =
-                                                      manifest_json
-                                                        bundle.manifest;
-                                                    assets =
-                                                      artifact_bundle_assets
-                                                        bundle;
-                                                    server_files = [];
-                                                    receipt = None;
-                                                    session_id =
-                                                      (match
+                                        match
+                                          artifact_require_destination
+                                            provider item
+                                        with
+                                        | Error response ->
+                                            Error response
+                                        | Ok destination -> (
+                                            match
+                                              provider.update artifact_id
+                                                {
+                                                  Artifact_provider.id =
+                                                    artifact_id;
+                                                  title;
+                                                  entry = bundle.entry;
+                                                  visibility;
+                                                  destination;
+                                                  manifest =
+                                                    manifest_json
+                                                      bundle.manifest;
+                                                  assets =
+                                                    artifact_bundle_assets
+                                                      bundle;
+                                                  server_files =
+                                                    artifact_bundle_server_files
+                                                      bundle;
+                                                  receipt =
+                                                    Json.find "receipt"
+                                                      item;
+                                                  session_id =
+                                                    (match
+                                                       string_field payload
+                                                         "sessionID"
+                                                     with
+                                                     | Some _ as value ->
+                                                         value
+                                                     | None ->
                                                          string_field
-                                                           payload
-                                                           "sessionID"
-                                                       with
-                                                       | Some _ as value ->
-                                                           value
-                                                       | None ->
-                                                           string_field
-                                                             (artifact_info_json
-                                                                item)
-                                                             "sessionID");
-                                                  }
-                                              with
-                                              | Ok url ->
-                                                  Ok
-                                                    ( Some url,
-                                                      destination )
-                                              | Error message ->
-                                                  Error
-                                                    (artifact_provider_error
-                                                       provider message))
+                                                           (artifact_info_json
+                                                              item)
+                                                           "sessionID");
+                                                }
+                                            with
+                                            | Ok published ->
+                                                Ok
+                                                  ( published.url,
+                                                    destination,
+                                                    published.receipt )
+                                            | Error message ->
+                                                Error
+                                                  (artifact_provider_error
+                                                     provider message))
                                       in
                                       match published with
                                       | Error response -> Some response
-                                      | Ok (url, destination) ->
+                                      | Ok (url, destination, receipt) ->
                                   let info = artifact_info_json item in
                                   let now = now_ms () in
                                   let info =
@@ -7207,13 +7265,19 @@ let artifact_handler state request operation params =
                                            manifest_json bundle.manifest );
                                        ]
                                       @ [ ("destination", Json.String destination) ]
+                                      @ (match
+                                           match receipt with
+                                           | Some _ as receipt -> receipt
+                                           | None ->
+                                               Json.find "receipt" item
+                                         with
+                                         | Some receipt ->
+                                             [ ("receipt", receipt) ]
+                                         | None -> [])
                                       @ List.filter
                                           (fun (key, _) ->
                                             List.mem key
-                                              [
-                                                "projectID"; "directory";
-                                                "receipt";
-                                              ])
+                                              [ "projectID"; "directory" ])
                                           (match item with
                                            | Json.Object fields -> fields
                                            | _ -> []))
@@ -7251,7 +7315,7 @@ let artifact_handler state request operation params =
                       match artifact_require_destination provider item with
                       | Error response -> Error response
                       | Ok _ -> (
-                          match provider.delete artifact_id with
+                          match provider.delete artifact_id (Json.find "receipt" item) with
                           | Ok () -> Ok ()
                           | Error message ->
                               Error
