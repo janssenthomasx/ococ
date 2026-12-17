@@ -4380,7 +4380,6 @@ let content_lines_inner ?color ~width ~height state =
                  - String.length hints)
         in
         [
-            [
               " "
               ^ Tui_message.knight_rider_line
                   ~color:(Option.value color
@@ -4395,11 +4394,9 @@ let content_lines_inner ?color ~width ~height state =
                   ~armed:(state.live.interrupt_armed_at <> None) ()
               ^ String.make gap ' '
               ^ styled ?color state ~fg:theme.text_muted hints;
-            ]
-          |> List.hd;
         ]
       else
-        [ Tui.footer_line ?color ~width:prompt_width (tui state) ]
+          [ Tui.footer_line ?color ~width:prompt_width (tui state) ]
       in
       let status_inline =
         slot_compose_inline state "prompt.footer.status" []
@@ -4413,11 +4410,14 @@ let content_lines_inner ?color ~width ~height state =
       let prompt_footer =
         if inline = "" then prompt_footer
         else
-          (* status/file segments (prompt/index.tsx Slot
-             prompt.footer.status + prompt.footer.file) render as
-             their own row under the footer row in the text
-             approximation, so they never truncate the hints *)
-          prompt_footer @ [ inline ]
+          (* prompt/index.tsx footer box is height 1: status and
+             file slots share the footer row (flexShrink/truncate),
+             never a second row -- an extra row moved the prompt
+             bottom border up/down while typing *)
+          match prompt_footer with
+          | first :: rest ->
+              Tui.truncate prompt_width (first ^ "  " ^ inline) :: rest
+          | [] -> [ Tui.truncate prompt_width inline ]
       in
       center_prompt (slot_compose state "prompt.footer" prompt_footer)
     in
@@ -5284,8 +5284,16 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         | `Press `Left -> { state with mouse_press = Some (x, y) }
         | _ -> state
       in
+      (* onMouseUp semantics with a small movement tolerance:
+         a real trackpad click often releases a cell or two from
+         the press cell, and requiring the exact cell made card
+         and link clicks silently do nothing *)
       let plain_click =
-        kind = `Release && state.mouse_press = Some (x, y)
+        kind = `Release
+        &&
+        match state.mouse_press with
+        | Some (px, py) -> abs (x - px) <= 2 && abs (y - py) <= 1
+        | None -> false
       in
       let w = width state and h = height state in
       let theme = (tui state).Tui.theme in
@@ -5819,7 +5827,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                    match find_row "Getting started" with
                    | Some row
                      when y = row
-                          && x = sidebar_x + layout.sidebar_width - 3 ->
+                          && x >= sidebar_x + layout.sidebar_width - 5
+                          && x < sidebar_x + layout.sidebar_width ->
                        Some `Dismiss
                    | _ -> (
                        match find_row "Connect provider" with
@@ -7938,27 +7947,46 @@ let cursor_of_state state =
             y )
     | None -> None
   else
+    (* Geometry shared with render_lines/content_lines_inner:
+       tab strip row, body height, session column padding, home
+       centering, footer/slot row counts. The old formula used
+       the full height for the home block (ignoring the strip)
+       and added the strip again for sessions, landing the
+       cursor one row below the input text. *)
     let layout = layout state in
     let content = layout.content_width in
-    let home_prompt = is_home state in
-    let prompt_width = if home_prompt then min content 75 else content in
-    let padding = if prompt_width < 44 then 1 else 2 in
-    let visual =
-      prompt_visual ~prompt_width ~height:(height state) state
+    let strip = if layout.tabs_horizontal then 1 else 0 in
+    let body_height = max 1 (height state - strip) in
+    let home = is_home state in
+    let session_pad = if home then 0 else if content < 44 then 1 else 2 in
+    let inner_width =
+      if home then content else max 1 (content - (2 * session_pad))
     in
+    let prompt_width = if home then min inner_width 75 else inner_width in
+    let prompt_left = (inner_width - prompt_width + 1) / 2 in
+    let padding = if prompt_width < 44 then 1 else 2 in
+    let visual = prompt_visual ~prompt_width ~height:body_height state in
     let col = visual.pv_cursor_col in
     let shown = visual.pv_shown in
     let visible_index = visual.pv_cursor_row - visual.pv_start in
     let composer =
       List.length
-        (Tui_sidebar.render_composer ~width:content state.composer)
+        (Tui_sidebar.render_composer ~width:inner_width state.composer)
     in
-    let home = home_prompt in
-    let row =
+    let footer_rows =
+      List.length (slot_compose state "prompt.footer" [ "" ])
+    in
+    let app_shift =
+      let slot = Tui_slot.slotted_for (slot_resolved state) "app" in
+      if slot.Tui_slot.replace <> None then 0
+      else
+        List.length
+          (Tui_slot.lines_of_claims
+             (slot.Tui_slot.before @ slot.Tui_slot.prepend))
+    in
+    let row, excess =
       if home then
-        (* routes/home.tsx centered block: spacer + logo + gap +
-           autocomplete/composer + prompt padding row *)
-        let logo = if height state < 12 then 0 else 4 in
+        let logo = if body_height < 12 then 0 else 4 in
         let update_rows =
           if
             state.update_dismissed
@@ -7976,19 +8004,40 @@ let cursor_of_state state =
                 else 0
             | None -> 0
         in
-        let block = logo + 2 + update_rows + composer + shown + 5 in
-        let avail = max 0 (height state - 3) in
+        let slot_lines =
+          max 0
+            (List.length (slot_compose state "home.footer" [ "" ]) - 1)
+        in
+        (* block: logo + 2 gap + update + composer + prompt
+           (pad + shown + pad + metadata + border) + footer *)
+        let block =
+          logo + 2 + update_rows + composer + shown + 4 + footer_rows
+        in
+        let avail = max 0 (body_height - 3 - slot_lines) in
         let slack = max 0 (avail - block) in
         let top = min slack (max 0 ((slack - 3) / 2) + 4) in
-        top + logo + 2 + update_rows + composer + 1 + visible_index
+        let total = top + block + (slack - top) + slot_lines + 3 in
+        ( strip + top + logo + 2 + update_rows + composer + 1
+          + visible_index,
+          max 0 (total - body_height) )
       else
-        (if layout.tabs_horizontal then 1 else 0)
-        + height state - 6 - (shown - 1 - visible_index)
+        let composer_top =
+          List.length (slot_compose state "session.composer.top" [])
+        in
+        let bottom =
+          composer_top + composer + shown + 4 + footer_rows + 1
+        in
+        (* rows below the cursor text row: remaining text rows,
+           pad, metadata, bottom border, footer, trailing pad.
+           Bottom-anchored: the tab strip is already inside
+           [height], never added again. *)
+        ( height state - 5 - footer_rows - (shown - 1 - visible_index),
+          max 0 (bottom - body_height) )
     in
-    let home_left =
-      if home then (content - min content 75 + 1) / 2 else 0
+    let row = row + app_shift - excess in
+    let x =
+      layout.tabs_width + session_pad + prompt_left + 1 + padding + col
     in
-    let x = layout.tabs_width + home_left + 1 + padding + col in
     Some
       ( min x (max 0 (width state - 1)),
         max 0 (min row (height state - 1)) )

@@ -83,10 +83,10 @@ let () =
   assert (contains rendered "https://github.com/layola13/ococ/releases/");
   (match Tui_app.cursor_of_state state with
   | Some (x, y) ->
-      (* session prompt width 80: border+padding 3, inner=77;
-         url 87 chars wraps 77+10, cursor col 10 *)
-      assert (x = 1 + 2 + 10);
-      assert (y > 0 && y < 40)
+      (* session column pad 2, prompt width 76, border+padding 3,
+         textarea inner 73; url 87 chars wraps 73+14, col 14 *)
+      assert (x = 2 + 1 + 2 + 14);
+      assert (y = 34)
   | None -> assert false);
 
   (* up/down move by visual row within one logical line *)

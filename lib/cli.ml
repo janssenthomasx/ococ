@@ -9167,7 +9167,7 @@ let auth_client ctx : Auth_login.client =
                           * 1000)
                       in
                       device :=
-                        Some (server, device_code, ref interval_ms);
+                        Some (server, device_code, ref interval_ms, ref 0);
                       (match
                          Connect.console_verification_url ~server
                            verification
@@ -9202,8 +9202,16 @@ let auth_client ctx : Auth_login.client =
         | None -> (
             match !device with
         | None -> executor.Oauth_exec.oauth_status ~integration_id ~attempt_id
-        | Some (server, device_code, interval) -> (
-            Unix.sleepf (float_of_int !interval /. 1000.);
+        | Some (server, device_code, interval, next_poll_ms) -> (
+            (* Never sleep here: the TUI wiring loop calls this on
+               its idle tick, and sleeping the device interval
+               (5s+) froze mouse/key handling in the dialog --
+               link/button clicks and ESC appeared dead. Gate by
+               time instead and report Pending until due. *)
+            let now_ms = int_of_float (Unix.gettimeofday () *. 1000.) in
+            if now_ms < !next_poll_ms then Ok Auth_login.Pending
+            else (
+              next_poll_ms := now_ms + !interval;
             let url, body =
               Connect.console_device_token_request ~server ~device_code
             in
@@ -9218,6 +9226,7 @@ let auth_client ctx : Auth_login.client =
                         interval :=
                           Connect.device_next_interval_ms
                             ~interval_ms:!interval Connect.Device_slow_down;
+                        next_poll_ms := now_ms + !interval;
                         Ok Auth_login.Pending
                     | Connect.Device_failed message ->
                         Ok (Auth_login.Failed message)
@@ -9260,7 +9269,7 @@ let auth_client ctx : Auth_login.client =
                          with
                          | Ok () -> Ok Auth_login.Complete
                          | Error message -> Ok (Auth_login.Failed message))
-                    | _ -> Ok Auth_login.Pending)))));
+                    | _ -> Ok Auth_login.Pending))))));
     oauth_complete =
       (fun ~integration_id ~attempt_id ~code ->
         match !identity_attempt with
