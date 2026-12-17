@@ -84,6 +84,31 @@ let sanitize_segment ~col text =
   done;
   (Buffer.contents buf, !col)
 
+(* Balanced pairwise concatenation: Notty.I.vcat/hcat pair up
+   neighbours with a non-tail-recursive accum, so a frame with
+   tens of thousands of lines (absurd terminal height, long
+   panel) overflowed the stack in List.map/accum before a cell
+   was drawn. Pairing iteratively keeps both the construction
+   and the resulting image tree at log depth. *)
+let cat_balanced empty join images =
+  let rec pair acc = function
+    | [] -> List.rev acc
+    | [ x ] -> List.rev (x :: acc)
+    | a :: b :: rest -> pair (join a b :: acc) rest
+  in
+  let rec go = function
+    | [] -> empty
+    | [ x ] -> x
+    | xs -> go (pair [] xs)
+  in
+  go images
+
+let vcat_balanced images =
+  cat_balanced Notty.I.empty Notty.I.( <-> ) images
+
+let hcat_balanced images =
+  cat_balanced Notty.I.empty Notty.I.( <|> ) images
+
 let image_of_line line =
   let len = String.length line in
   let col = ref 0 in
@@ -150,7 +175,7 @@ let image_of_line line =
   flush len;
   match List.rev !segments with
   | [] -> Notty.I.empty
-  | images -> Notty.I.hcat images
+  | images -> hcat_balanced images
 
 
 (* --- hyperlinks (ui/link.tsx) ---
@@ -224,7 +249,8 @@ let link_at_lines lines ~x ~y =
              if x >= col_start && x < col_stop then Some href
              else None)
 
-let image_of_lines lines = Notty.I.vcat (List.map image_of_line lines)
+let image_of_lines lines =
+  vcat_balanced (Tui_util.map_tail image_of_line lines)
 
 (* Dialog backdrop: rgba(0,0,0,150) over the base (ui/dialog.tsx).
    notty cells have no alpha, so scale every truecolor fg/bg in
@@ -277,7 +303,7 @@ let dim_line line =
   scan 0;
   Buffer.contents buf
 
-let dim_lines lines = List.map dim_line lines
+let dim_lines lines = Tui_util.map_tail dim_line lines
 
 let dim_image_of_lines lines = image_of_lines (dim_lines lines)
 
@@ -451,6 +477,7 @@ type app_action =
 type term_event = [ Notty.Unescape.event | `Resize of (int * int) | `End ]
 
 let create_app ?(width = 80) ?(height = 24) tui =
+  let width, height = Tui_util.clamp_terminal_size width height in
   {
     tui;
     dialog = None;

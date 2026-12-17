@@ -554,7 +554,7 @@ let transcript_body_window ?color ~width ~height ~offset state =
         Tui.pad width "")
 
 let render_lines ?color ~width ~height state =
-  let width = max 1 width and height = max 1 height in
+  let width, height = Tui_util.clamp_terminal_size width height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
   match state.app.dialog with

@@ -6,6 +6,32 @@
    packages/tui/src/routes/session/permission.ts.
    Ported unit tests live in test/test_ut_tui.ml. *)
 
+(* Terminal sizes are not fixed: every real size renders as-is
+   (20x5 up to 500x200 and beyond). Only absurd reports are
+   clamped -- some web terminals (Google Colab) report rows in
+   the tens of thousands or 0, and a frame built at that height
+   is a list with that many lines, whose non-tail-recursive
+   List.map in the render chain overflowed the stack on open.
+   2000x1000 is far past any physical display. *)
+let clamp_terminal_size width height =
+  (max 1 (min 2000 width), max 1 (min 1000 height))
+
+(* Tail-recursive List.map for frame-sized lists. *)
+let map_tail f xs =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | x :: rest -> go (f x :: acc) rest
+  in
+  go [] xs
+
+let take_tail n xs =
+  let rec go acc n = function
+    | [] -> List.rev acc
+    | _ when n <= 0 -> List.rev acc
+    | x :: rest -> go (x :: acc) (n - 1) rest
+  in
+  go [] n xs
+
 let starts_with prefix s =
   String.length s >= String.length prefix
   && String.sub s 0 (String.length prefix) = prefix

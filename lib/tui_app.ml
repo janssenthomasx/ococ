@@ -511,6 +511,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(debug_entries = []) ?(screens = Tui_screens.default_data)
     ?(themes = Tui_themes.empty_registry)
     ?(theme_name = "opencode") ?(theme_mode = Tui_theme.Dark) tui =
+  let width, height = Tui_util.clamp_terminal_size width height in
   let session_id = Session.id tui.Tui.session in
   let sidebar =
     match sidebar with
@@ -4820,8 +4821,13 @@ let fork_pending_lines ~width ~height _state =
         pad_line width "")
 
 let render_lines ?color ~width ~height state =
-  let width = max 1 width and height = max 1 height in
-  if state.fork_pending then fork_pending_lines ~width ~height state
+  let width, height = Tui_util.clamp_terminal_size width height in
+  (* A frame is exactly the terminal height: panel/dialog
+     renderers that hand back more rows than the screen (long
+     diff/plugin lists) are windowed here, so image_of_lines
+     never maps over an unbounded list. *)
+  Tui_util.take_tail height
+    (if state.fork_pending then fork_pending_lines ~width ~height state
   else if state.terminal_active && state.panel = None && state.dialog = None
   then terminal_pane_lines ~width ~height state
   else
@@ -4963,7 +4969,7 @@ let render_lines ?color ~width ~height state =
                   ~fg:theme.Tui_theme.text_feedback_warning.base
                   ~bg:theme.Tui_theme.background_raised_base label
               in
-              (Tui.pad (width - label_w) first ^ styled_label) :: rest)
+              (Tui.pad (width - label_w) first ^ styled_label) :: rest))
 
 (* Cell-exact notty image: every panel and select dialog renders
    through Tui_pixel (dialog columns, button row, toast box,
@@ -5045,6 +5051,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
     (event : Tui_notty.term_event) =
   match event with
   | `Resize (width, height) ->
+      let width, height = Tui_util.clamp_terminal_size width height in
       let app = state.live.app in
       let state =
         {

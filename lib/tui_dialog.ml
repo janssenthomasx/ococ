@@ -893,7 +893,7 @@ let mouse_step ~width ~height (state : state) kind ~x ~y =
 
 let render_lines ?color ~width ~height (state : state) =
   let theme = state.theme in
-  let width = max 1 width and height = max 1 height in
+  let width, height = Tui_util.clamp_terminal_size width height in
   let box_width = min (dialog_width state.size) (max 1 (width - 2)) in
   let left = max 0 ((width - box_width) / 2) in
   let top = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
@@ -1009,8 +1009,12 @@ let render_lines ?color ~width ~height (state : state) =
       ]
     else begin
       let index = ref 0 in
+      (* thousands of model options: tail-recursive row building,
+         the List.concat_map/List.map form overflowed small
+         thread stacks *)
       grouped state
-      |> List.concat_map (fun (category, items) ->
+      |> List.fold_left
+           (fun acc (category, items) ->
              let header_lines =
                if category = "" then []
                else
@@ -1019,12 +1023,14 @@ let render_lines ?color ~width ~height (state : state) =
              in
              let rows =
                items
-               |> List.map (fun item ->
+               |> Tui_util.map_tail (fun item ->
                       let line = row !index item in
                       incr index;
                       line)
              in
-             header_lines @ rows)
+             List.rev_append (List.rev_append header_lines rows) acc)
+           []
+      |> List.rev
     end
   in
   let footer_lines =

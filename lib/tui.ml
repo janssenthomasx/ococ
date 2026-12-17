@@ -473,7 +473,7 @@ let message_lines ?color ~width state =
                     ' '))
 
 let render_lines ?color ~width ~height state =
-  let width = max 1 width and height = max 1 height in
+  let width, height = Tui_util.clamp_terminal_size width height in
   let prompt = prompt_lines ?color ~width state in
   let footer = footer_line ?color ~width state in
   let bottom = prompt @ [ footer ] in
@@ -556,14 +556,16 @@ let terminal_size () =
      and never track a window resize, so mini painted at the
      startup width forever. Env stays as the non-tty fallback. *)
   match Notty_unix.winsize Unix.stdout with
-  | Some (width, height) when width > 0 && height > 0 -> (width, height)
+  | Some (width, height) when width > 0 && height > 0 ->
+      Tui_util.clamp_terminal_size width height
   | _ ->
       let env_int name fallback =
         match Sys.getenv_opt name with
         | Some value -> (try int_of_string value with _ -> fallback)
         | None -> fallback
       in
-      (env_int "COLUMNS" 80, env_int "LINES" 24)
+      Tui_util.clamp_terminal_size (env_int "COLUMNS" 80)
+        (env_int "LINES" 24)
 
 let read_key fd =
   let buf = Bytes.create 1 in
