@@ -6,8 +6,8 @@
 #
 # Known remaining diffs (probed 2026-12-17, not covered by cases
 # here): handler errors outside service get+set+unset / mcp add /
-# session import lack the original's stack traces (plugin
-# check+update recorded earlier). OPENCODE_PRINT_LOGS=1 log lines
+# session import / pair / serve / api header+shape / plugin
+# check+update still lack the original's stack traces. OPENCODE_PRINT_LOGS=1 log lines
 # carry per-process timestamps/run ids, so they are unit-tested
 # (test_audit3) rather than byte-compared here.
 # Integer-flag schema ranges/safe-integer wording and normalized
@@ -569,6 +569,19 @@ run_case mcp-add-no-url-stack mcp add x
 run_case mcp-add-invalid-url-stack mcp add x --url notaurl
 run_case session-import-missing-file-stack session import /nonexistent-xyz.json
 run_case session-import-directory-stack session import /tmp
+run_case pair-remote-url-stack pair --remote --url http://x
+run_case serve-service-stdio-stack serve --service --stdio
+run_case stats-combine-bare stats --days 1 --all
+run_case machine-update-no-name machine update
+run_case machine-update-both machine update foo --all
+run_case mcp-add-both-stack mcp add x --url http://x -- cmd
+run_case mcp-add-env-remote-stack mcp add x --url http://x --env A=1
+run_case mcp-add-header-local-stack mcp add x --header A=b -- cmd
+run_case mcp-add-env-keyvalue mcp add x --env bad -- cmd
+run_case mcp-add-env-empty-value mcp add x --env k= -- cmd
+run_case api-header-invalid-stack api GET /x --header badheader
+run_case api-shape-invalid-stack api foo bar
+run_case api-param-keyvalue api GET /x --param bad
 run_case_env root-version-env-ignored "OPENCODE_VERSION=9.9.9" --version
 run_case_env root-channel-env-ignored "OPENCODE_CHANNEL=beta" --version
 

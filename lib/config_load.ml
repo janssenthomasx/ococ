@@ -1103,14 +1103,14 @@ let normalize_legacy value =
         | Some (Json.Array items) ->
             let values =
               List.filter_map
-                (fun item ->
+                (fun (index, item) ->
                   match item with
                   | Json.String value -> Some (provider_id value)
                   | _ ->
-                      diagnose Invalid [ name ]
+                      diagnose Invalid [ name; string_of_int index ]
                         "skipped malformed recognized value";
                       None)
-                items
+                (List.mapi (fun index item -> (index, item)) items)
             in
             (true, items <> [], values)
         | Some _ ->
@@ -1179,14 +1179,14 @@ let normalize_legacy value =
             set name
               (Json.Array
                  (List.filter_map
-                    (fun item ->
+                    (fun (index, item) ->
                       match item with
                       | Json.String _ -> Some item
                       | _ ->
-                          diagnose Invalid [ name ]
+                          diagnose Invalid [ name; string_of_int index ]
                             "skipped malformed recognized value";
                           None)
-                    items))
+                    (List.mapi (fun index item -> (index, item)) items)))
         | Some _ ->
             diagnose Invalid [ name ] "skipped malformed recognized value";
             remove name
@@ -1201,7 +1201,7 @@ let normalize_legacy value =
        | Some (Json.Array rules) ->
            let kept =
              List.filter_map
-               (fun item ->
+               (fun (index, item) ->
                  match item with
                  | Json.Object _ -> (
                      match
@@ -1212,14 +1212,15 @@ let normalize_legacy value =
                      | Some _, Some _, Some effect when valid_effect effect ->
                          Some item
                      | _ ->
-                         diagnose Invalid [ "permissions" ]
+                         diagnose Invalid
+                           [ "permissions"; string_of_int index ]
                            "skipped malformed recognized value";
                          None)
                  | _ ->
-                     diagnose Invalid [ "permissions" ]
+                     diagnose Invalid [ "permissions"; string_of_int index ]
                        "skipped malformed recognized value";
                      None)
-               rules
+               (List.mapi (fun index item -> (index, item)) rules)
            in
            if kept = [] then remove "permissions"
            else set "permissions" (Json.Array kept)
@@ -1718,6 +1719,181 @@ let normalize_legacy value =
              "skipped malformed recognized value";
            remove "compaction"
        | None -> ());
+      (* --- nested atomic schemas (schema/config/*.ts): invalid
+         leaves drop with a diagnostic, valid siblings stay.
+         media/tool_output PositiveInt leaves, websearch
+         false|{provider}, worktree {directory non-empty trimmed},
+         warming bool|{prompt,interval,duration}, references
+         entries string|Git|Local, enterprise {url}. --- *)
+      let positive_int = function
+        | Json.Number text -> (
+            match float_of_string_opt text with
+            | Some value ->
+                value >= 1. && Float.is_integer value
+                && abs_float value <= 9007199254740991.
+            | None -> false)
+        | _ -> false
+      in
+      let leaf_filter path spec fields =
+        List.filter
+          (fun (key, value) ->
+            match List.assoc_opt key spec with
+            | None -> true
+            | Some valid ->
+                if valid value then true
+                else begin
+                  diagnose Invalid (path @ [ key ])
+                    "skipped malformed recognized value";
+                  false
+                end)
+          fields
+      in
+      let bool_leaf = function Json.Bool _ -> true | _ -> false in
+      let string_leaf = function Json.String _ -> true | _ -> false in
+      (match get "media" with
+       | Some (Json.Object media) -> (
+           match List.assoc_opt "image" media with
+           | Some (Json.Object image) ->
+               let image =
+                 leaf_filter [ "media"; "image" ]
+                   [ ("auto_resize", bool_leaf);
+                     ("max_width", positive_int);
+                     ("max_height", positive_int);
+                     ("max_base64_bytes", positive_int) ]
+                   image
+               in
+               set "media"
+                 (Json.Object
+                    (("image", Json.Object image)
+                     :: List.remove_assoc "image" media))
+           | Some _ ->
+               diagnose Invalid [ "media"; "image" ]
+                 "skipped malformed recognized value";
+               set "media" (Json.Object (List.remove_assoc "image" media))
+           | None -> ())
+       | Some _ ->
+           diagnose Invalid [ "media" ] "skipped malformed recognized value";
+           remove "media"
+       | None -> ());
+      (match get "tool_output" with
+       | Some (Json.Object fields) ->
+           set "tool_output"
+             (Json.Object
+                (leaf_filter [ "tool_output" ]
+                   [ ("max_lines", positive_int);
+                     ("max_bytes", positive_int) ]
+                   fields))
+       | Some _ ->
+           diagnose Invalid [ "tool_output" ]
+             "skipped malformed recognized value";
+           remove "tool_output"
+       | None -> ());
+      (match get "websearch" with
+       | Some (Json.Bool false) | None -> ()
+       | Some (Json.Object fields) -> (
+           match List.assoc_opt "provider" fields with
+           | Some (Json.String _) -> ()
+           | _ ->
+               diagnose Invalid [ "websearch" ]
+                 "skipped malformed recognized value";
+               remove "websearch")
+       | Some _ ->
+           diagnose Invalid [ "websearch" ]
+             "skipped malformed recognized value";
+           remove "websearch");
+      (match get "worktree" with
+       | Some (Json.Object fields) -> (
+           match List.assoc_opt "directory" fields with
+           | Some (Json.String directory)
+             when String.trim directory <> "" ->
+               set "worktree"
+                 (Json.Object
+                    [ ("directory", Json.String (String.trim directory)) ])
+           | _ ->
+               diagnose Invalid [ "worktree" ]
+                 "skipped malformed recognized value";
+               remove "worktree")
+       | Some _ ->
+           diagnose Invalid [ "worktree" ]
+             "skipped malformed recognized value";
+           remove "worktree"
+       | None -> ());
+      (match get "warming" with
+       | Some (Json.Bool _) | None -> ()
+       | Some (Json.Object fields) ->
+           let duration = function
+             | Json.String text ->
+                 (* Effect DurationFromString: "<n> <unit>" forms. *)
+                 let parts = String.split_on_char ' ' (String.trim text) in
+                 (match parts with
+                  | [ number; unit ] ->
+                      float_of_string_opt number <> None
+                      && List.mem unit
+                           [ "millisecond"; "milliseconds"; "ms"; "second";
+                             "seconds"; "s"; "minute"; "minutes"; "m";
+                             "hour"; "hours"; "h"; "day"; "days"; "d";
+                             "week"; "weeks"; "w" ]
+                  | _ -> false)
+             | _ -> false
+           in
+           set "warming"
+             (Json.Object
+                (leaf_filter [ "warming" ]
+                   [ ("prompt", string_leaf);
+                     ( "interval",
+                       fun value ->
+                         value = Json.String "auto" || duration value );
+                     ("duration", duration) ]
+                   fields))
+       | Some _ ->
+           diagnose Invalid [ "warming" ]
+             "skipped malformed recognized value";
+           remove "warming");
+      (match get "references" with
+       | Some (Json.Object entries) ->
+           let valid_entry = function
+             | Json.String _ -> true
+             | Json.Object fields ->
+                 let has_string key =
+                   match List.assoc_opt key fields with
+                   | Some (Json.String _) -> true
+                   | _ -> false
+                 in
+                 let optional_ok key valid =
+                   match List.assoc_opt key fields with
+                   | None -> true
+                   | Some value -> valid value
+                 in
+                 (has_string "repository" || has_string "path")
+                 && optional_ok "branch" string_leaf
+                 && optional_ok "description" string_leaf
+                 && optional_ok "hidden" bool_leaf
+             | _ -> false
+           in
+           let kept =
+             List.filter
+               (fun (name, entry) ->
+                 if valid_entry entry then true
+                 else begin
+                   diagnose Invalid [ "references"; name ]
+                     "skipped malformed recognized value";
+                   false
+                 end)
+               entries
+           in
+           if entries <> [] && kept = [] then remove "references"
+           else set "references" (Json.Object kept)
+       | _ -> ());
+      (match get "enterprise" with
+       | Some (Json.Object fields) -> (
+           match List.assoc_opt "url" fields with
+           | Some (Json.String _) | None -> ()
+           | Some _ ->
+               diagnose Invalid [ "enterprise"; "url" ]
+                 "skipped malformed recognized value";
+               set "enterprise"
+                 (Json.Object (List.remove_assoc "url" fields)))
+       | _ -> ());
       (Json.Object !fields, List.rev !diagnostics)
   | _ ->
       ( Json.Object [],

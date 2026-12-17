@@ -1015,12 +1015,12 @@ let import_text store text =
   let* json =
     match Json.parse text with
     | Ok json -> Ok json
-    | Error error -> Error (Json.error_to_string error)
+    | Error _ -> Error "Expected a valid JSON string"
   in
   let* items =
     match json with
     | Json.Array items -> Ok items
-    | _ -> Error "expected an array of credentials"
+    | _ -> Error "Expected array"
   in
   let* credentials =
     List.fold_left

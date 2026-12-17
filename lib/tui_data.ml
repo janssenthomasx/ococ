@@ -139,6 +139,14 @@ let curl_fetch url =
    returns {version, package?}; same version = current, newer =
    available, fetch/parse failure = check-failed wording. *)
 let update_state_of_check check =
+  (* services/updater.ts inspect: OPENCODE_DISABLE_AUTOUPDATE
+     1/true skips the check entirely (no notification). *)
+  if
+    match Sys.getenv_opt "OPENCODE_DISABLE_AUTOUPDATE" with
+    | Some value -> List.mem (String.lowercase_ascii value) [ "1"; "true" ]
+    | None -> false
+  then Tui_screens.Update_current
+  else
   let url =
     Stats_debug.release_url ~channel:check.channel ~artifact:"cli"
       ~method_:None ~current:check.current ~brew_core:false

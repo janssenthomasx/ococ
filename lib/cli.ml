@@ -1071,6 +1071,20 @@ let log_args args =
       (List.map (fun arg -> "\\\"" ^ json_escape arg ^ "\\\"") args)
   ^ "]"
 
+(* util/observability/logging.ts minimumLogLevel: OPENCODE_LOG_LEVEL
+   DEBUG/INFO/WARN/ERROR (any case), anything else means INFO.
+   The cli starting line is INFO, cli process failed is ERROR. *)
+let log_level_rank () =
+  match Sys.getenv_opt "OPENCODE_LOG_LEVEL" with
+  | Some value -> (
+      match String.uppercase_ascii value with
+      | "DEBUG" -> 0
+      | "INFO" -> 1
+      | "WARN" -> 2
+      | "ERROR" -> 3
+      | _ -> 1)
+  | None -> 1
+
 let print_logs_start args =
   if Sys.getenv_opt "OPENCODE_PRINT_LOGS" = Some "1" then begin
     let seed =
@@ -1078,7 +1092,8 @@ let print_logs_start args =
     in
     let run_id = Printf.sprintf "%08x" (seed land 0xffffffff) in
     print_logs_state := Some (run_id, args);
-    Printf.eprintf
+    if log_level_rank () <= 1 then
+      Printf.eprintf
       "timestamp=%s level=INFO run=%s message=\"cli starting\" \
        version=%s channel=%s local=false args=\"%s\" role=cli\n"
       (log_timestamp ()) run_id version app_channel (log_args args)
@@ -1087,15 +1102,23 @@ let print_logs_start args =
 let print_logs_failed cause =
   match !print_logs_state with
   | None -> ()
-  | Some (run_id, args) ->
+  | Some (run_id, args) when log_level_rank () <= 3 ->
       Printf.eprintf
         "timestamp=%s level=ERROR run=%s message=\"cli process \
          failed\" cause=\"%s\" args=\"%s\" role=cli\n"
         (log_timestamp ()) run_id cause (log_args args)
+  | Some _ -> ()
 
 (* Handler failure with the original's stack frames (Cause.pretty
-   shape); caught in [run]'s guard. *)
-exception Handler_error of string * string list
+   shape); caught in [run]'s guard. The kind mirrors Effect:
+   Effect.fail is Fail, a thrown error is Die; it only shows in
+   the OPENCODE_PRINT_LOGS cause. *)
+type handler_cause = Fail | Die
+
+exception Handler_error of handler_cause * string * string list
+
+let handler_fail message frames = Handler_error (Fail, message, frames)
+let handler_die message frames = Handler_error (Die, message, frames)
 
 let error_exit help message =
   print_string help;
@@ -1485,6 +1508,29 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
                "Missing value for flag --server. Expected an http(s) \
                 server URL or a host such as example.com";
              ]
+     | canonical, value
+       when expected_of_flag ~command canonical = "key=value" -> (
+         match String.index_opt value '=' with
+         | None ->
+             validation :=
+               !validation
+               @ [
+                   Printf.sprintf
+                     "Invalid value for flag %s: %S. Expected: Invalid \
+                      key=value format. Expected format: key=value, got: %s"
+                     canonical value value;
+                 ]
+         | Some i when i = 0 || i = String.length value - 1 ->
+             validation :=
+               !validation
+               @ [
+                   Printf.sprintf
+                     "Invalid value for flag %s: %S. Expected: Invalid \
+                      key=value format. Both key and value must be \
+                      non-empty. Got: %s"
+                     canonical value value;
+                 ]
+         | Some _ -> ())
      | canonical, value when is_int_flag canonical -> (
          match parse_int_flag canonical value with
          | Ok _ -> ()
@@ -1998,6 +2044,27 @@ let truthy_env name =
   | Some value -> value = "1" || String.lowercase_ascii value = "true"
   | None -> false
 
+(* server-process.ts config/instructions env gates. *)
+let project_config_enabled () =
+  not
+    (truthy_env "OPENCODE_CONFIG_PROJECT_DISABLE"
+    || truthy_env "OPENCODE_DISABLE_PROJECT_CONFIG")
+
+let claude_skills_enabled () =
+  not
+    (truthy_env "OPENCODE_DISABLE_CLAUDE_CODE"
+    || truthy_env "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS")
+
+let claude_prompt_enabled () =
+  not
+    (truthy_env "OPENCODE_DISABLE_CLAUDE_CODE"
+    || truthy_env "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT")
+
+let discover_sources paths start =
+  Config_discovery.discover ~paths ~start
+    ~project_enabled:(project_config_enabled ())
+    ~claude_enabled:(claude_skills_enabled ()) ()
+
 let env_nonempty name =
   match Sys.getenv_opt name with
   | Some value when value <> "" -> Some value
@@ -2059,7 +2126,7 @@ let load_config_only () =
   let paths = Global_paths.current () in
   let start = Sys.getcwd () in
   try
-    let sources = Config_discovery.discover ~paths ~start () in
+    let sources = discover_sources paths start in
     let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
     (paths, loaded.Config_load.config, loaded.Config_load.entries)
   with _ -> (paths, Config.empty, [])
@@ -2069,7 +2136,7 @@ let load_context () =
   let start = Sys.getcwd () in
   let config, config_entries =
     try
-      let sources = Config_discovery.discover ~paths ~start () in
+      let sources = discover_sources paths start in
       let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
       (loaded.Config_load.config, loaded.Config_load.entries)
     with _ -> (Config.empty, [])
@@ -2363,6 +2430,9 @@ let system_parts_for ctx agent =
   let discovery =
     match
       Instructions.load ~paths ~start:directory ~root:directory
+        ~options:
+          { Instructions.default_options with
+            claude = claude_prompt_enabled () }
         ~configured:
           (Option.value ctx.config.Config.instructions ~default:[])
         ()
@@ -8214,7 +8284,11 @@ let auth_import_command args =
                           (in_channel_length channel) in
                       close_in channel;
                       Ok text
-                  | exception Sys_error message -> Error message)
+                  | exception Sys_error _ ->
+                      Error
+                        (Printf.sprintf
+                           "ENOENT: no such file or directory, open '%s'"
+                           path))
               | None -> Ok (read_fd_all Unix.stdin)
             in
             (match text_result with
@@ -8562,12 +8636,11 @@ let session_import_command args =
             match text with
             | Error message ->
                 raise
-                  (Handler_error
-                     ( message,
+                  (handler_fail message
                        [ "at cli.session.import \
                           (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
                          "at cli.session.import (definition) \
-                          (/$bunfs/root/chunk-zmzz6gph.js:2:1538)" ] ))
+                          (/$bunfs/root/chunk-zmzz6gph.js:2:1538)" ])
             | Ok text ->
                 let ctx = load_context () in
                 let result = Session_cmd.import_into ctx.store text in
@@ -8993,7 +9066,11 @@ let stats_command args =
               }
             in
             match Stats_debug.validate_stats_options options with
-            | Error message -> error_exit stats_help message
+            | Error message ->
+                (* handlers/stats.ts catches its own failure: bare
+                   message on stderr, exitCode 1, no failed log. *)
+                prerr_endline message;
+                1
             | Ok options ->
                 require_positionals ~help:stats_help ~max:0 parsed;
                 let ctx = load_context () in
@@ -9105,7 +9182,7 @@ let service_get_command args =
             print_endline output;
             0
         | Error message ->
-            raise (Handler_error (message, service_error_frames "get")))
+            raise (handler_die message (service_error_frames "get")))
 
 let service_set_command args =
   if has_help args then begin
@@ -9136,7 +9213,7 @@ let service_set_command args =
             with
             | Ok () -> 0
             | Error message ->
-                raise (Handler_error (message, service_error_frames "set"))))
+                raise (handler_die message (service_error_frames "set"))))
 
 let service_unset_command args =
   if has_help args then begin
@@ -9163,7 +9240,7 @@ let service_unset_command args =
             | Ok () -> 0
             | Error message ->
                 raise
-                  (Handler_error (message, service_error_frames "unset"))))
+                  (handler_die message (service_error_frames "unset"))))
 
 let service_command args =
   parent_dispatch ~help:service_help ~command:"opencode service"
@@ -10243,7 +10320,11 @@ let serve_command args =
               }
             in
             (match Service.validate_serve_options options with
-             | Error message -> error_exit serve_help message
+             | Error message ->
+                 raise
+                   (handler_fail message
+                      [ "at <anonymous> \
+                         (/$bunfs/root/chunk-myhqv5h9.js:3:9409)" ])
              | Ok () ->
                  require_positionals ~help:serve_help ~max:0 parsed;
                  let ctx = load_context () in
@@ -10483,17 +10564,19 @@ let mcp_add_command args =
              | Error message ->
                  let site =
                    if String.length message >= 11 && String.sub message 0 11 = "Invalid URL" then "2:733"
+                   else if message = "Provide either --url <url> or a command after --, not both" then "2:542"
+                   else if message = "--env is only valid for local MCP servers" then "2:784"
+                   else if message = "--header is only valid for remote MCP servers" then "2:859"
                    else "2:636"
                  in
                  raise
-                   (Handler_error
-                      ( message,
+                   (handler_fail message
                         [ "at <anonymous> (/$bunfs/root/chunk-8zpbk6kj.js:"
                           ^ site ^ ")";
                           "at cli.mcp.add \
                            (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
                           "at cli.mcp.add (definition) \
-                           (/$bunfs/root/chunk-8zpbk6kj.js:2:352)" ] ))
+                           (/$bunfs/root/chunk-8zpbk6kj.js:2:352)" ])
              | Ok server ->
                  let directory =
                    if input.global then (Global_paths.current ()).config
@@ -11483,8 +11566,18 @@ let plugin_check_command args =
         close_context ctx;
         (match result with
         | Error message ->
-            prerr_endline ("Error: " ^ message);
-            1
+            raise
+              (handler_fail message
+                 [ "at <anonymous> \
+                    (/$bunfs/root/chunk-93ndear0.js:2:1642)";
+                   "at cli.plugin.inspect \
+                    (/$bunfs/root/chunk-93jmm3pb.js:2:1360)";
+                   "at cli.plugin.inspect (definition) \
+                    (/$bunfs/root/chunk-93ndear0.js:2:339)";
+                   "at cli.plugin.check \
+                    (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+                   "at cli.plugin.check (definition) \
+                    (/$bunfs/root/chunk-93jmm3pb.js:2:1312)" ])
         | Ok items ->
             print_endline (Plugin.check_output items);
             if List.exists (fun (i : Plugin.inventory_item) -> i.error <> None) items
@@ -11514,8 +11607,18 @@ let plugin_update_command args =
         close_context ctx;
         (match result with
         | Error message ->
-            prerr_endline ("Error: " ^ message);
-            1
+            raise
+              (handler_fail message
+                 [ "at <anonymous> \
+                    (/$bunfs/root/chunk-93ndear0.js:2:1642)";
+                   "at cli.plugin.inspect \
+                    (/$bunfs/root/chunk-j8trqj22.js:2:1385)";
+                   "at cli.plugin.inspect (definition) \
+                    (/$bunfs/root/chunk-93ndear0.js:2:339)";
+                   "at cli.plugin.update \
+                    (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+                   "at cli.plugin.update (definition) \
+                    (/$bunfs/root/chunk-j8trqj22.js:2:1336)" ])
         | Ok items ->
             List.iter
               (fun (item : Plugin.inventory_item) ->
@@ -12873,6 +12976,40 @@ let api_command args =
       | [] -> error_exit api_help "Missing required argument: operation | method path"
       | _ -> (
           require_positionals ~help:api_help ~max:2 parsed;
+          (* handlers/api.ts: header shape and the operation/method
+             shape are handler failures (Effect.fail + stack). *)
+          List.iter
+            (fun (name, value) ->
+              if name = "--header" then
+                match String.index_opt value ':' with
+                | Some i when i >= 1 -> ()
+                | _ ->
+                    raise
+                      (handler_fail
+                         ("Invalid header, expected name:value: " ^ value)
+                         [ "at <anonymous> \
+                            (/$bunfs/root/chunk-x7nj3rpb.js:2:1246)";
+                           "at cli.api \
+                            (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+                           "at cli.api (definition) \
+                            (/$bunfs/root/chunk-x7nj3rpb.js:2:1026)" ]))
+            parsed.values;
+          (match parsed.positionals with
+           | [ _ ] -> ()
+           | [ method_; path ]
+             when List.mem (String.lowercase_ascii method_) api_methods
+                  && String.length path > 0 && path.[0] = '/' -> ()
+           | _ ->
+               raise
+                 (handler_fail
+                    "Expected an operation name or an HTTP method and path"
+                    [ "at y (/$bunfs/root/chunk-x7nj3rpb.js:2:2410)";
+                      "at <anonymous> \
+                       (/$bunfs/root/chunk-x7nj3rpb.js:2:1130)";
+                      "at cli.api \
+                       (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+                      "at cli.api (definition) \
+                       (/$bunfs/root/chunk-x7nj3rpb.js:2:1026)" ]));
           match resolve_endpoint parsed with
           | Error message ->
               Printf.eprintf "Error: %s\n%!" message;
@@ -13121,15 +13258,22 @@ let pair_command args =
       in
       let remote = has_bool parsed "--remote" in
       let url = value_of parsed "--url" in
-      if config.Service.disabled = Some true then begin
-        Printf.eprintf
-          "Error: Pairing requires the background service; run `opencode service unset disabled` first\n%!";
-        1
-      end
-      else if remote && url <> None then begin
-        Printf.eprintf "Error: --remote cannot be combined with --url\n%!";
-        1
-      end
+      if config.Service.disabled = Some true then
+        raise
+          (handler_fail
+             "Pairing requires the background service; run `opencode \
+              service unset disabled` first"
+             [ "at <anonymous> (/$bunfs/root/chunk-92shg3re.js:2:1070)";
+               "at cli.pair (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+               "at cli.pair (definition) \
+                (/$bunfs/root/chunk-92shg3re.js:2:988)" ])
+      else if remote && url <> None then
+        raise
+          (handler_fail "--remote cannot be combined with --url"
+             [ "at <anonymous> (/$bunfs/root/chunk-92shg3re.js:2:1203)";
+               "at cli.pair (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+               "at cli.pair (definition) \
+                (/$bunfs/root/chunk-92shg3re.js:2:988)" ])
       else
         let consent =
           if (not remote) || config.Service.remote_route <> None then Ok true
@@ -13589,6 +13733,18 @@ let machine_update_command args =
       let name =
         match parsed.positionals with [] -> None | name :: _ -> Some name
       in
+      (* handlers/machine/update.ts validates name/--all before
+         touching the server (bare message, exitCode 1). *)
+      if name <> None && has_bool parsed "--all" then begin
+        prerr_endline "Pass a machine name or --all, not both.";
+        1
+      end
+      else if name = None && not (has_bool parsed "--all") then begin
+        prerr_endline
+          "Pass a machine name, or --all to update every online machine.";
+        1
+      end
+      else
       match machine_client parsed with
       | Error error -> machine_report_error ?name error
       | Ok client -> (
@@ -13908,9 +14064,11 @@ let rec run argv =
     with
     | Cli_exit code -> code
     | Sys.Break -> 130
-    | Handler_error (message, frames) ->
+    | Handler_error (kind, message, frames) ->
         print_logs_failed
-          (Printf.sprintf "Cause([Die(Error: %s)])" message);
+          (Printf.sprintf "Cause([%s(Error: %s)])"
+             (match kind with Fail -> "Fail" | Die -> "Die")
+             message);
         prerr_endline
           (String.concat "\n"
              (("Error: " ^ message)

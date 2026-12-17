@@ -65,8 +65,8 @@ let dedup list =
 
 let system_directory = "/etc/opencode"
 
-let discover ?(global_enabled = true) ?explicit ~(paths : Global_paths.t)
-    ~start () =
+let discover ?(global_enabled = true) ?(project_enabled = true)
+    ?(claude_enabled = true) ?explicit ~(paths : Global_paths.t) ~start () =
   let global_directory = paths.config in
   let global_claude = join paths.home ".claude" in
   let global_agents = join paths.home ".agents" in
@@ -128,18 +128,24 @@ let discover ?(global_enabled = true) ?explicit ~(paths : Global_paths.t)
     global = (if global_enabled then Some global_directory else None);
     explicit = Option.map normalize explicit;
     direct =
-      visible
+      if not project_enabled then []
+      else
+        visible
       |> List.filter (fun item ->
              not (List.mem (basename item) [ ".agents"; ".claude"; ".opencode" ]))
       |> List.rev;
     project =
-      visible_entries
+      if not project_enabled then []
+      else
+        visible_entries
       |> List.filter (fun (item, _, _) -> basename item = ".opencode")
       |> List.rev
       |> List.map (fun (item, _, missing) ->
              (item, if missing then false else is_dir item));
     claude =
-      dedup
+      if not claude_enabled then []
+      else
+        dedup
         ((if global_enabled then [ global_claude ] else [])
         @ (visible
            |> List.filter (fun item -> basename item = ".claude")
