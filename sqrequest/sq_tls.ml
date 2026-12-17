@@ -1,0 +1,850 @@
+(* sqrequest TLS 1.3 client — pure OCaml, Bun-shaped ClientHello.
+   Replaces the Bun fetch host's TLS stack (0.1.13: no Bun installed).
+   Fingerprint shape measured from Bun 1.4.4 (docs/OCAML-FETCH.md,
+   docs/SQPROBE.md): 17 ciphers, extensions
+   0,23,65281,10,11,35,16,5,13,18,51,45,43, groups 4588/29/23/24,
+   key_share X25519MLKEM768 + X25519, ALPN http/1.1 only.
+   Crypto primitives are bear's ocaml-sci components vendored beside
+   this file (bear_mlkem, bear_chacha, bear_tls_server for
+   SHA-2/X25519/AES-GCM/HKDF/X.509). Not constant-time throughout
+   (same posture as bear's cores); Finished/tag comparisons are
+   constant-time. Certificate verification is strict and fails
+   loudly: system CA bundle, serverAuth EKU, SAN hostname, validity,
+   CertificateVerify signature. No insecure mode. *)
+
+exception Tls_error of string
+
+let fail fmt = Printf.ksprintf (fun s -> raise (Tls_error s)) fmt
+
+let random_bytes n =
+  let ic = open_in_bin "/dev/urandom" in
+  let b = Bytes.create n in
+  really_input ic b 0 n;
+  close_in ic;
+  Bytes.to_string b
+
+(* ---------- wire helpers ---------- *)
+
+let u16 n =
+  String.init 2 (fun i -> Char.chr ((n lsr (8 * (1 - i))) land 0xff))
+
+let u24 n =
+  String.init 3 (fun i -> Char.chr ((n lsr (8 * (2 - i))) land 0xff))
+
+let vec16 s = u16 (String.length s) ^ s
+let vec8 s = String.make 1 (Char.chr (String.length s)) ^ s
+let list16 xs = vec16 (String.concat "" (List.map u16 xs))
+let ext ty body = u16 ty ^ vec16 body
+let get16 s i = (Char.code s.[i] lsl 8) lor Char.code s.[i + 1]
+let get24 s i =
+  (Char.code s.[i] lsl 16) lor (Char.code s.[i + 1] lsl 8)
+  lor Char.code s.[i + 2]
+
+let ct_equal a b =
+  if String.length a <> String.length b then false
+  else begin
+    let acc = ref 0 in
+    for i = 0 to String.length a - 1 do
+      acc := !acc lor (Char.code a.[i] lxor Char.code b.[i])
+    done;
+    !acc = 0
+  end
+
+let bun_ciphers =
+  [ 4865; 4866; 4867; 49195; 49199; 49196; 49200; 52393; 52392; 49161;
+    49171; 49162; 49172; 156; 157; 47; 53 ]
+
+let bun_groups = [ 4588; 29; 23; 24 ]
+
+let bun_sigalgs =
+  [ 1027; 2052; 1025; 1283; 2053; 1281; 2054; 1537; 2055; 1539; 513 ]
+
+(* ---------- key shares ---------- *)
+
+type share = {
+  group : int;
+  public : string;
+  (* server share payload -> shared secret *)
+  agree : string -> string;
+}
+
+let x25519_base =
+  String.make 1 '\x09' ^ String.make 31 '\x00'
+
+let make_x25519_share () =
+  let scalar = random_bytes 32 in
+  let public = Bear_tls_server.x25519 ~scalar ~u:x25519_base in
+  {
+    group = 29;
+    public;
+    agree =
+      (fun peer ->
+        if String.length peer <> 32 then
+          fail "sqrequest: bad X25519 server share";
+        let ss = Bear_tls_server.x25519 ~scalar ~u:peer in
+        if ct_equal ss (String.make 32 '\x00') then
+          fail "sqrequest: X25519 small-order peer key";
+        ss);
+  }
+
+let make_mlkem_share () =
+  let ek, dk =
+    Bear_mlkem.keygen ~d:(random_bytes 32) ~z:(random_bytes 32)
+  in
+  let x = make_x25519_share () in
+  {
+    group = 4588;
+    public = ek ^ x.public;
+    agree =
+      (fun peer ->
+        (* server share: ML-KEM-768 ciphertext (1088) || X25519 (32);
+           combiner per draft-ietf-tls-ecdhe-mlkem: ML-KEM secret
+           first, then X25519 secret. *)
+        if String.length peer <> Bear_mlkem.ct_len + 32 then
+          fail "sqrequest: bad X25519MLKEM768 server share";
+        let ct = String.sub peer 0 Bear_mlkem.ct_len in
+        let xpeer =
+          String.sub peer Bear_mlkem.ct_len 32
+        in
+        let mlkem_ss =
+          try Bear_mlkem.decaps ~dk ~ct
+          with Invalid_argument msg ->
+            fail "sqrequest: ML-KEM decaps failed: %s" msg
+        in
+        mlkem_ss ^ x.agree xpeer);
+  }
+
+let make_p256_share () =
+  match
+    Bear_tls_server.ecdhe_p256_keypair ~rng:random_bytes
+  with
+  | None -> fail "sqrequest: P-256 keypair failed"
+  | Some (priv, public) ->
+      {
+        group = 23;
+        public;
+        agree =
+          (fun peer ->
+            match Bear_tls_server.ecdhe_p256_shared ~priv peer with
+            | Some ss -> ss
+            | None -> fail "sqrequest: bad P-256 server share");
+      }
+
+let make_share = function
+  | 4588 -> make_mlkem_share ()
+  | 29 -> make_x25519_share ()
+  | 23 -> make_p256_share ()
+  | g -> fail "sqrequest: unsupported key_share group %d" g
+
+(* ---------- ClientHello (Bun shape) ---------- *)
+
+let build_client_hello ~host ~shares =
+  let is_ip =
+    String.length host > 0
+    && (let ok = ref true in
+        String.iter
+          (fun c ->
+             if not ((c >= '0' && c <= '9') || c = '.' || c = ':') then
+               ok := false)
+          host;
+        !ok)
+  in
+  let sni_ext =
+    (* BoringSSL omits SNI for IP literals; extension order of the
+       remaining extensions is unchanged. *)
+    if is_ip then ""
+    else ext 0 (vec16 (String.make 1 '\x00' ^ vec16 host))
+  in
+  let key_share =
+    ext 51
+      (vec16
+         (String.concat ""
+            (List.map
+               (fun s -> u16 s.group ^ vec16 s.public)
+               shares)))
+  in
+  let extensions =
+    String.concat ""
+      [ sni_ext;
+        ext 23 "";
+        ext 65281 "\x00";
+        ext 10 (list16 bun_groups);
+        ext 11 (vec8 "\x00");
+        ext 35 "";
+        ext 16 (vec16 (vec8 "http/1.1"));
+        ext 5 "\x01\x00\x00\x00\x00";
+        ext 13 (list16 bun_sigalgs);
+        ext 18 "";
+        key_share;
+        ext 45 (vec8 "\x01");
+        ext 43 (vec8 (u16 772 ^ u16 771)) ]
+  in
+  let body =
+    u16 771 ^ random_bytes 32 ^ vec8 (random_bytes 32)
+    ^ list16 bun_ciphers ^ vec8 "\x00" ^ vec16 extensions
+  in
+  "\x01" ^ u24 (String.length body) ^ body
+
+(* ---------- record layer ---------- *)
+
+type conn = {
+  read : Bytes.t -> int -> int -> int;
+  write_all : string -> unit;
+  close : unit -> unit;
+}
+
+type aead = { key : string; iv : string; mutable seq : int64 }
+
+let nonce_of iv seq =
+  let b = Bytes.of_string iv in
+  for i = 0 to 7 do
+    let idx = Bytes.length b - 1 - i in
+    let byte =
+      Int64.to_int (Int64.shift_right_logical seq (8 * i)) land 0xff
+    in
+    Bytes.set b idx
+      (Char.chr (Char.code (Bytes.get b idx) lxor byte))
+  done;
+  Bytes.to_string b
+
+type state = {
+  fd : Unix.file_descr;
+  cipher : int;
+  mutable send_aead : aead option;
+  mutable recv_aead : aead option;
+  mutable recv_plain : string; (* decrypted app data leftover *)
+  mutable closed : bool;
+  mutable server_app_secret : string;
+  mutable client_app_secret : string;
+}
+
+let hash_len cipher = if cipher = 0x1302 then 48 else 32
+
+let hash cipher s =
+  if cipher = 0x1302 then Bear_tls_server.sha384 s
+  else Bear_tls_server.sha256 s
+
+let transcript_hash cipher msgs = hash cipher (String.concat "" msgs)
+
+let write_raw st s =
+  let b = Bytes.unsafe_of_string s in
+  let rec go off =
+    if off < Bytes.length b then
+      go (off + Unix.write st.fd b off (Bytes.length b - off))
+  in
+  go 0
+
+let read_exact_fd st n =
+  let b = Bytes.create n in
+  let rec go off =
+    if off < n then begin
+      let r = Unix.read st.fd b off (n - off) in
+      if r = 0 then fail "sqrequest: connection closed by peer";
+      go (off + r)
+    end
+  in
+  go 0;
+  Bytes.to_string b
+
+let send_record st typ payload =
+  let header =
+    String.make 1 (Char.chr typ) ^ u16 0x0303
+    ^ u16 (String.length payload)
+  in
+  write_raw st (header ^ payload)
+
+let send_ccs st = send_record st 20 "\x01"
+
+let encrypt_record st typ plaintext =
+  match st.send_aead with
+  | None -> fail "sqrequest: encrypt before keys"
+  | Some a ->
+      let inner = plaintext ^ String.make 1 (Char.chr typ) in
+      let cipher_len = String.length inner + 16 in
+      let header = "\x17" ^ u16 0x0303 ^ u16 cipher_len in
+      let nonce = nonce_of a.iv a.seq in
+      a.seq <- Int64.succ a.seq;
+      let ct, tag =
+        if st.cipher = 0x1303 then
+          Bear_chacha.aead_encrypt ~key:a.key ~nonce ~aad:header inner
+        else
+          Bear_tls_server.aes_gcm_encrypt ~key:a.key ~nonce ~aad:header
+            inner
+      in
+      write_raw st (header ^ ct ^ tag)
+
+let decrypt_record st header payload =
+  match st.recv_aead with
+  | None -> fail "sqrequest: encrypted record before keys"
+  | Some a ->
+      if String.length payload < 17 then
+        fail "sqrequest: short encrypted record";
+      let ct_len = String.length payload - 16 in
+      let ct = String.sub payload 0 ct_len in
+      let tag = String.sub payload ct_len 16 in
+      let nonce = nonce_of a.iv a.seq in
+      a.seq <- Int64.succ a.seq;
+      let plain =
+        if st.cipher = 0x1303 then begin
+          let pt, expected =
+            Bear_chacha.aead_decrypt ~key:a.key ~nonce ~aad:header ct
+          in
+          if ct_equal expected tag then Some pt else None
+        end
+        else
+          Bear_tls_server.aes_gcm_decrypt ~key:a.key ~nonce ~aad:header
+            ~ciphertext:ct ~tag
+      in
+      (match plain with
+       | None -> fail "sqrequest: record authentication failed"
+       | Some pt ->
+           (* strip zero padding, last nonzero byte is inner type *)
+           let i = ref (String.length pt - 1) in
+           while !i >= 0 && pt.[!i] = '\x00' do
+             decr i
+           done;
+           if !i < 0 then fail "sqrequest: empty inner plaintext";
+           (Char.code pt.[!i], String.sub pt 0 !i))
+
+(* Read one record; returns (type, payload), decrypting app-data
+   records when keys are installed. CCS is returned as type 20. *)
+let read_record st =
+  let header = read_exact_fd st 5 in
+  let typ = Char.code header.[0] in
+  let len = get16 header 3 in
+  if len > 18432 then fail "sqrequest: oversized TLS record";
+  let payload = read_exact_fd st len in
+  if typ = 23 && st.recv_aead <> None then
+    decrypt_record st header payload
+  else (typ, payload)
+
+let alert_name desc =
+  match desc with
+  | 0 -> "close_notify"
+  | 10 -> "unexpected_message"
+  | 20 -> "bad_record_mac"
+  | 40 -> "handshake_failure"
+  | 42 -> "bad_certificate"
+  | 43 -> "unsupported_certificate"
+  | 44 -> "certificate_revoked"
+  | 45 -> "certificate_expired"
+  | 46 -> "certificate_unknown"
+  | 47 -> "illegal_parameter"
+  | 48 -> "unknown_ca"
+  | 49 -> "access_denied"
+  | 50 -> "decode_error"
+  | 51 -> "decrypt_error"
+  | 70 -> "protocol_version"
+  | 71 -> "insufficient_security"
+  | 80 -> "internal_error"
+  | 86 -> "inappropriate_fallback"
+  | 90 -> "user_canceled"
+  | 109 -> "missing_extension"
+  | 110 -> "unsupported_extension"
+  | 112 -> "unrecognized_name"
+  | 113 -> "bad_certificate_status_response"
+  | 115 -> "bad_certificate_hash_value"
+  | 116 -> "certificate_required"
+  | 120 -> "no_application_protocol"
+  | n -> Printf.sprintf "alert_%d" n
+
+(* ---------- handshake parsing ---------- *)
+
+let split_handshake buf =
+  let rec go acc pos =
+    if pos + 4 > String.length buf then
+      (List.rev acc, String.sub buf pos (String.length buf - pos))
+    else begin
+      let len = get24 buf (pos + 1) in
+      if pos + 4 + len > String.length buf then
+        (List.rev acc, String.sub buf pos (String.length buf - pos))
+      else
+        go (String.sub buf pos (4 + len) :: acc) (pos + 4 + len)
+    end
+  in
+  go [] 0
+
+type server_hello = {
+  sh_cipher : int;
+  sh_group : int;
+  sh_share : string;
+  sh_is_hrr : bool;
+  sh_cookie : string option;
+}
+
+let hrr_random =
+  "\xCF\x21\xAD\x74\xE5\x9A\x61\x11\xBE\x1D\x8C\x02\x1E\x65\xB8\x91\
+   \xC2\xA2\x11\x16\x7A\xBB\x8C\x5E\x07\x9E\x09\xE2\xC8\xA8\x33\x9C"
+
+let parse_server_hello msg =
+  if String.length msg < 4 || msg.[0] <> '\x02' then
+    fail "sqrequest: expected ServerHello";
+  let body = String.sub msg 4 (String.length msg - 4) in
+  if String.length body < 38 then fail "sqrequest: short ServerHello";
+  let random = String.sub body 2 32 in
+  let pos = ref 34 in
+  let sid_len = Char.code body.[!pos] in
+  pos := !pos + 1 + sid_len;
+  if !pos + 3 > String.length body then
+    fail "sqrequest: short ServerHello";
+  let cipher = get16 body !pos in
+  pos := !pos + 2;
+  incr pos (* compression *);
+  if not (List.mem cipher [ 0x1301; 0x1302; 0x1303 ]) then
+    fail "sqrequest: server chose non-TLS1.3 cipher 0x%04x" cipher;
+  let ext_len = get16 body !pos in
+  pos := !pos + 2;
+  let stop = min (String.length body) (!pos + ext_len) in
+  let group = ref 0 and share = ref "" and cookie = ref None in
+  let version_ok = ref false in
+  while !pos + 4 <= stop do
+    let ty = get16 body !pos in
+    let len = get16 body (!pos + 2) in
+    let data = String.sub body (!pos + 4) len in
+    (match ty with
+     | 43 ->
+         if len = 2 && get16 data 0 = 772 then version_ok := true
+     | 51 ->
+         (* ServerHello: group + vec16 share. HelloRetryRequest:
+            group only (2 bytes), no share. *)
+         if len = 2 then group := get16 data 0
+         else if len >= 4 then begin
+           group := get16 data 0;
+           let slen = get16 data 2 in
+           share := String.sub data 4 (min slen (len - 4))
+         end
+     | 44 -> cookie := Some data
+     | _ -> ());
+    pos := !pos + 4 + len
+  done;
+  if not !version_ok then
+    fail "sqrequest: server did not negotiate TLS 1.3";
+  {
+    sh_cipher = cipher;
+    sh_group = !group;
+    sh_share = !share;
+    sh_is_hrr = ct_equal random hrr_random;
+    sh_cookie = !cookie;
+  }
+
+let parse_extensions body pos =
+  (* body[pos..] = vec16 extensions; returns (type,data) list *)
+  if pos + 2 > String.length body then []
+  else begin
+    let total = get16 body pos in
+    let stop = min (String.length body) (pos + 2 + total) in
+    let p = ref (pos + 2) in
+    let acc = ref [] in
+    while !p + 4 <= stop do
+      let ty = get16 body !p in
+      let len = get16 body (!p + 2) in
+      acc := (ty, String.sub body (!p + 4) len) :: !acc;
+      p := !p + 4 + len
+    done;
+    List.rev !acc
+  end
+
+let parse_certificate msg =
+  (* returns DER list, leaf first *)
+  let body = String.sub msg 4 (String.length msg - 4) in
+  if String.length body < 4 then fail "sqrequest: short Certificate";
+  let ctx_len = Char.code body.[0] in
+  let pos = ref (1 + ctx_len) in
+  let list_len = get24 body !pos in
+  pos := !pos + 3;
+  let stop = min (String.length body) (!pos + list_len) in
+  let ders = ref [] in
+  while !pos + 3 <= stop do
+    let cert_len = get24 body !pos in
+    pos := !pos + 3;
+    if !pos + cert_len > String.length body then
+      fail "sqrequest: truncated certificate";
+    ders := String.sub body !pos cert_len :: !ders;
+    pos := !pos + cert_len;
+    (* per-entry extensions vec16 *)
+    if !pos + 2 <= String.length body then begin
+      let elen = get16 body !pos in
+      pos := !pos + 2 + elen
+    end
+  done;
+  List.rev !ders
+
+let ca_anchors_pem () =
+  let read_file path =
+    try
+      let ic = open_in_bin path in
+      let len = in_channel_length ic in
+      let s = really_input_string ic len in
+      close_in ic;
+      Some s
+    with _ -> None
+  in
+  match Sys.getenv_opt "SQREQUEST_CA_FILE" with
+  | Some path -> (
+      match read_file path with
+      | Some pem -> Some pem
+      | None ->
+          fail "sqrequest: SQREQUEST_CA_FILE %s unreadable" path)
+  | None -> (
+      match Sys.getenv_opt "SSL_CERT_FILE" with
+      | Some path -> read_file path
+      | None -> None)
+
+(* ---------- connect ---------- *)
+
+let connect ~host ~port =
+  try
+    let addrs =
+      Unix.getaddrinfo host (string_of_int port)
+        [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+    in
+    if addrs = [] then fail "sqrequest: cannot resolve %s" host;
+    let rec try_connect = function
+      | [] -> fail "sqrequest: cannot connect to %s" host
+      | { Unix.ai_addr; _ } :: rest ->
+          let fd =
+            Unix.socket (Unix.domain_of_sockaddr ai_addr)
+              Unix.SOCK_STREAM 0
+          in
+          Unix.set_close_on_exec fd;
+          (try
+             Unix.connect fd ai_addr;
+             fd
+           with Unix.Unix_error _ ->
+             Unix.close fd;
+             try_connect rest)
+    in
+    let fd = try_connect addrs in
+    let st =
+      {
+        fd;
+        cipher = 0x1301;
+        send_aead = None;
+        recv_aead = None;
+        recv_plain = "";
+        closed = false;
+        server_app_secret = "";
+        client_app_secret = "";
+      }
+    in
+    let transcript = ref [] in
+    let add_transcript msg = transcript := !transcript @ [ msg ] in
+    (* ClientHello with MLKEM + X25519 shares (Bun shape). *)
+    let shares = [ make_mlkem_share (); make_x25519_share () ] in
+    let ch = build_client_hello ~host ~shares in
+    add_transcript ch;
+    send_record st 22 ch;
+    send_ccs st;
+    (* ServerHello, with one HelloRetryRequest round if demanded. *)
+    let rec read_server_hello shares =
+      let typ, payload = read_record st in
+      match typ with
+      | 20 -> read_server_hello shares
+      | 21 ->
+          if String.length payload >= 2 then
+            fail "sqrequest: TLS alert from server: %s"
+              (alert_name (Char.code payload.[1]))
+          else fail "sqrequest: TLS alert from server"
+      | 22 -> (
+          let msgs, _ = split_handshake payload in
+          match msgs with
+          | [] -> read_server_hello shares
+          | msg :: _ ->
+              let sh = parse_server_hello msg in
+              if sh.sh_is_hrr then begin
+                (* transcript becomes message_hash(CH) || HRR || CH2 *)
+                let cipher = sh.sh_cipher in
+                let ch_hash = transcript_hash cipher !transcript in
+                let message_hash =
+                  "\xFE" ^ u24 (hash_len cipher) ^ ch_hash
+                in
+                transcript := [ message_hash; msg ];
+                let share = make_share sh.sh_group in
+                let ch2 =
+                  build_client_hello ~host ~shares:[ share ]
+                in
+                add_transcript ch2;
+                send_record st 22 ch2;
+                send_ccs st;
+                read_server_hello [ share ]
+              end
+              else (sh, msg, shares))
+      | _ -> fail "sqrequest: unexpected record type %d" typ
+    in
+    let sh, sh_msg, shares = read_server_hello shares in
+    let st = { st with cipher = sh.sh_cipher } in
+    add_transcript sh_msg;
+    let share =
+      match List.find_opt (fun s -> s.group = sh.sh_group) shares with
+      | Some s -> s
+      | None ->
+          fail "sqrequest: server chose group %d we did not share"
+            sh.sh_group
+    in
+    let shared = share.agree sh.sh_share in
+    let hs_keys =
+      Bear_tls_server.derive_handshake_keys ~cipher:st.cipher ~shared
+        ~transcript_hash:(transcript_hash st.cipher !transcript)
+    in
+    st.recv_aead <-
+      Some
+        { key = hs_keys.server_hs_key; iv = hs_keys.server_hs_iv; seq = 0L };
+    st.send_aead <-
+      Some
+        { key = hs_keys.client_hs_key; iv = hs_keys.client_hs_iv; seq = 0L };
+    (* Encrypted flight: EE, [CertReq], Cert, CertVerify, Finished. *)
+    let cert_ders = ref [] in
+    let cert_requested = ref false in
+    let cert_context = ref "" in
+    let server_finished = ref false in
+    let hs_buf = ref "" in
+    let transcript_before_cv = ref "" in
+    while not !server_finished do
+      let typ, payload = read_record st in
+      match typ with
+      | 20 -> ()
+      | 21 ->
+          if String.length payload >= 2 then
+            fail "sqrequest: TLS alert from server: %s"
+              (alert_name (Char.code payload.[1]))
+          else fail "sqrequest: TLS alert from server"
+      | 22 ->
+          hs_buf := !hs_buf ^ payload;
+          let msgs, leftover = split_handshake !hs_buf in
+          hs_buf := leftover;
+          List.iter
+            (fun msg ->
+               if String.length msg < 4 then
+                 fail "sqrequest: short handshake message";
+               match Char.code msg.[0] with
+               | 8 ->
+                   (* EncryptedExtensions *)
+                   let body =
+                     String.sub msg 4 (String.length msg - 4)
+                   in
+                   List.iter
+                     (fun (ty, data) ->
+                        if ty = 16 then begin
+                          (* ALPN: vec16 of vec8 *)
+                          if
+                            String.length data < 3
+                            || String.sub data 3
+                                 (Char.code data.[2])
+                               <> "http/1.1"
+                          then
+                            fail
+                              "sqrequest: server ALPN is not http/1.1"
+                        end)
+                     (parse_extensions body 0);
+                   add_transcript msg
+               | 13 ->
+                   (* CertificateRequest: no client cert; answer
+                      with empty Certificate after server Finished. *)
+                   cert_requested := true;
+                   let body =
+                     String.sub msg 4 (String.length msg - 4)
+                   in
+                   if String.length body >= 1 then
+                     cert_context :=
+                       String.sub body 1 (Char.code body.[0]);
+                   add_transcript msg
+               | 11 ->
+                   cert_ders := parse_certificate msg;
+                   add_transcript msg
+               | 15 ->
+                   (* CertificateVerify: transcript is CH..Cert *)
+                   transcript_before_cv :=
+                     transcript_hash st.cipher !transcript;
+                   let body =
+                     String.sub msg 4 (String.length msg - 4)
+                   in
+                   if String.length body < 4 then
+                     fail "sqrequest: short CertificateVerify";
+                   let sigalg = get16 body 0 in
+                   let sig_len = get16 body 2 in
+                   let signature = String.sub body 4 sig_len in
+                   (match !cert_ders with
+                    | [] ->
+                        fail
+                          "sqrequest: CertificateVerify without \
+                           certificate"
+                    | leaf :: _ ->
+                        if
+                          not
+                            (Bear_tls_server.verify_certificate_verify
+                               ~leaf_der:leaf ~sigalg
+                               ~transcript_hash:!transcript_before_cv
+                               ~signature)
+                        then
+                          fail
+                            "sqrequest: CertificateVerify signature \
+                             invalid");
+                   add_transcript msg
+               | 20 ->
+                   let expected =
+                     Bear_tls_server.finished_verify_data
+                       ~cipher:st.cipher
+                       ~traffic_secret:hs_keys.server_hs_secret
+                       ~transcript_hash:
+                         (transcript_hash st.cipher !transcript)
+                   in
+                   let body =
+                     String.sub msg 4 (String.length msg - 4)
+                   in
+                   if not (ct_equal body expected) then
+                     fail "sqrequest: server Finished verify failed";
+                   add_transcript msg;
+                   server_finished := true
+               | other ->
+                   fail "sqrequest: unexpected handshake type %d" other)
+            msgs
+      | _ -> fail "sqrequest: unexpected record type %d" typ
+    done;
+    (* Certificate chain + hostname, strict. *)
+    (match
+       Bear_tls_server.verify_server_chain
+         ~anchors_pem:(ca_anchors_pem ()) ~host !cert_ders
+     with
+     | Ok () -> ()
+     | Error e -> raise (Tls_error e));
+    (* Application keys from transcript CH..server Finished. *)
+    let app_keys =
+      Bear_tls_server.derive_application_keys ~cipher:st.cipher
+        ~handshake_secret:hs_keys.handshake_secret
+        ~transcript_hash:(transcript_hash st.cipher !transcript)
+    in
+    st.server_app_secret <- app_keys.server_app_secret;
+    st.client_app_secret <- app_keys.client_app_secret;
+    (* Client flight: [empty Certificate], Finished — still under
+       handshake keys. *)
+    if !cert_requested then begin
+      let cert_msg =
+        Bear_tls_server.build_client_certificate
+          ~context:!cert_context []
+      in
+      encrypt_record st 22 cert_msg;
+      add_transcript cert_msg
+    end;
+    let client_finished =
+      Bear_tls_server.build_finished
+        (Bear_tls_server.finished_verify_data ~cipher:st.cipher
+           ~traffic_secret:hs_keys.client_hs_secret
+           ~transcript_hash:(transcript_hash st.cipher !transcript))
+    in
+    encrypt_record st 22 client_finished;
+    (* Switch to application keys. *)
+    st.send_aead <-
+      Some
+        {
+          key = app_keys.client_app_key;
+          iv = app_keys.client_app_iv;
+          seq = 0L;
+        };
+    st.recv_aead <-
+      Some
+        {
+          key = app_keys.server_app_key;
+          iv = app_keys.server_app_iv;
+          seq = 0L;
+        };
+    let update_keys secret =
+      let next =
+        Bear_tls_server.hkdf_expand_label ~cipher:st.cipher ~secret
+          ~label:"traffic upd" ~context:"" ~len:(hash_len st.cipher)
+      in
+      let key_len =
+        match st.cipher with 0x1301 -> 16 | _ -> 32
+      in
+      let key =
+        Bear_tls_server.hkdf_expand_label ~cipher:st.cipher
+          ~secret:next ~label:"key" ~context:"" ~len:key_len
+      in
+      let iv =
+        Bear_tls_server.hkdf_expand_label ~cipher:st.cipher
+          ~secret:next ~label:"iv" ~context:"" ~len:12
+      in
+      (next, { key; iv; seq = 0L })
+    in
+    let rec read_app buf off len =
+      if st.recv_plain <> "" then begin
+        let n = min len (String.length st.recv_plain) in
+        Bytes.blit_string st.recv_plain 0 buf off n;
+        st.recv_plain <-
+          String.sub st.recv_plain n
+            (String.length st.recv_plain - n);
+        n
+      end
+      else if st.closed then 0
+      else begin
+        (* Abrupt TCP close without close_notify is EOF at the
+           application layer (close-delimited HTTP bodies rely on
+           it; truncation is judged by HTTP framing above). *)
+        let typ, payload =
+          try read_record st
+          with Tls_error _ ->
+            st.closed <- true;
+            (21, "")
+        in
+        match typ with
+        | 23 ->
+            st.recv_plain <- payload;
+            read_app buf off len
+        | 20 -> read_app buf off len
+        | 21 ->
+            st.closed <- true;
+            0
+        | 22 ->
+            (* post-handshake: NewSessionTicket (ignore, no PSK
+               resumption yet), KeyUpdate (rotate + ack if asked) *)
+            let msgs, _ = split_handshake payload in
+            List.iter
+              (fun msg ->
+                 match Char.code msg.[0] with
+                 | 4 -> () (* NewSessionTicket *)
+                 | 24 ->
+                     let next, aead = update_keys st.server_app_secret in
+                     st.server_app_secret <- next;
+                     st.recv_aead <- Some aead;
+                     if
+                       String.length msg >= 5 && msg.[4] = '\x01'
+                     then begin
+                       encrypt_record st 22 "\x18\x00\x00\x01\x00";
+                       let next, aead =
+                         update_keys st.client_app_secret
+                       in
+                       st.client_app_secret <- next;
+                       st.send_aead <- Some aead
+                     end
+                 | _ -> ())
+              msgs;
+            read_app buf off len
+        | _ -> fail "sqrequest: unexpected record type %d" typ
+      end
+    in
+    Ok
+      {
+        read = read_app;
+        write_all =
+          (fun s ->
+             let rec go off =
+               if off < String.length s then begin
+                 let n = min 16384 (String.length s - off) in
+                 encrypt_record st 23 (String.sub s off n);
+                 go (off + n)
+               end
+             in
+             go 0);
+        close =
+          (fun () ->
+             if not st.closed then begin
+               st.closed <- true;
+               (try encrypt_record st 21 "\x01\x00" with _ -> ());
+               try Unix.close fd with _ -> ()
+             end);
+      }
+  with
+  | Tls_error msg -> Error msg
+  | Unix.Unix_error (err, _, _) ->
+      Error ("sqrequest: " ^ Unix.error_message err)
+  | Failure msg -> Error ("sqrequest: " ^ msg)
+  | Invalid_argument msg -> Error ("sqrequest: " ^ msg)

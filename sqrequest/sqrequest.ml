@@ -37,26 +37,12 @@
    We advertise Bun's exact Accept-Encoding, so all four must be
    decodable.
 
-   Plain HTTP/1.1 is implemented here. HTTPS goes through [Tls]
-   below: the interface where bear's ocaml-sci components plug in
-   (shaped_profile for the Bun ClientHello/JA3 shape, mlkem for
-   X25519MLKEM768, chacha / AES-GCM record layer). Until
-   Tls.connect lands, https fails loudly instead of silently
-   downgrading. *)
+   Plain HTTP/1.1 is implemented here. HTTPS goes through [Sq_tls]:
+   pure-OCaml TLS 1.3 with Bun's ClientHello shape, using bear's
+   ocaml-sci components vendored beside this file. SA is reserved
+   for crypto/ASM hot paths only if profiling shows a need. *)
 
-module Tls = struct
-  type conn = {
-    read : Bytes.t -> int -> int -> int;
-    write_all : string -> unit;
-    close : unit -> unit;
-    shutdown : unit -> unit;
-  }
-
-  let connect ~host:_ ~port:_ : (conn, string) result =
-    Error
-      "sqrequest: https not yet implemented (TLS shaped-profile \
-       handshake pending; bear ocaml-sci mlkem/shaped_profile)"
-end
+module Tls = Sq_tls
 
 (* dlopen-based brotli/zstd streaming decode (sq_stubs.c):
    [decode_dl kind read write] pulls compressed bytes through
@@ -338,25 +324,27 @@ type channel = {
 }
 
 let connect_plain ~host ~port =
-  let addr =
-    match
-      Unix.getaddrinfo host (string_of_int port)
-        [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
-    with
-    | { Unix.ai_addr; _ } :: _ -> ai_addr
-    | [] -> failwith ("sqrequest: cannot resolve " ^ host)
+  let addrs =
+    Unix.getaddrinfo host (string_of_int port)
+      [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
   in
-  let family =
-    match addr with
-    | Unix.ADDR_INET _ -> Unix.PF_INET
-    | Unix.ADDR_UNIX _ -> Unix.PF_UNIX
+  if addrs = [] then failwith ("sqrequest: cannot resolve " ^ host);
+  let rec try_connect = function
+    | [] -> failwith ("sqrequest: cannot connect to " ^ host)
+    | { Unix.ai_addr; _ } :: rest ->
+        let fd =
+          Unix.socket (Unix.domain_of_sockaddr ai_addr)
+            Unix.SOCK_STREAM 0
+        in
+        Unix.set_close_on_exec fd;
+        (try
+           Unix.connect fd ai_addr;
+           fd
+         with Unix.Unix_error _ ->
+           Unix.close fd;
+           try_connect rest)
   in
-  let fd = Unix.socket family Unix.SOCK_STREAM 0 in
-  Unix.set_close_on_exec fd;
-  (try Unix.connect fd addr
-   with e ->
-     Unix.close fd;
-     raise e);
+  let fd = try_connect addrs in
   let closed = ref false in
   {
     read = (fun buf off len -> Unix.read fd buf off len);
@@ -387,7 +375,7 @@ let connect url =
             read = c.Tls.read;
             write_all = c.Tls.write_all;
             close = c.Tls.close;
-            shutdown = c.Tls.shutdown;
+            shutdown = c.Tls.close;
           }
     | Error e -> Error e
   else if url.scheme = "http" then

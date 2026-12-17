@@ -61,24 +61,36 @@ four:
 
 ## Status
 
-- HTTP/1.1 plain: done. Streaming, chunked, redirects, all four
-  content-encodings, host multiplexing + cancel, error frames:
-  tested against a local server (test/test_sqhttp.ml plus a
-  25-case local harness: 8MB bodies per encoding, drip-feed
-  first-byte, concurrent ids, cancel, conn-refused error frame).
-- HTTPS: `Tls.connect` interface in sqrequest.ml, not yet
-  implemented — fails loudly, never downgrades. This is where
-  bear's shaped_profile (Bun ClientHello/JA3 shape, ALPN http/1.1
-  only), mlkem (X25519MLKEM768) and the record layer plug in.
-- Size/RSS (measured 2026-12-17): 1.10MB stripped PIE;
-  host idle RSS 3.2MB, 5.5MB after serving a 16MB gzip body;
-  one-shot peak ~12MB on the same body. Bun fetch host was
-  ~25.6MB max RSS plus bun itself (~90MB) installed.
-- glibc: 2.31 floor via the same shims as the main binary
-  (sq_stubs.c, lib/pty_stubs.c precedent); build.sh links
-  DT_NEEDED libdl/libpthread/libutil and fails the build if any
-  GLIBC_ symbol above 2.31 remains. Measured max: GLIBC_2.29.
-  DT_NEEDED is only libdl/libpthread/libutil/libm/libc.
+- HTTP/1.1 plain: done, end-to-end tested against a local server
+  (POST echo, chunked response, 307 redirect preserving body).
+- HTTPS: pure-OCaml TLS 1.3 client in sq_tls.ml with Bun's
+  ClientHello shape (17 ciphers, extension order, groups
+  4588/29/23/24, X25519MLKEM768 + X25519 key shares, ALPN
+  http/1.1 only), HelloRetryRequest, AES-GCM/ChaCha20-Poly1305
+  records, KeyUpdate, strict certificate verification (system CA
+  bundle, serverAuth EKU, SAN hostname, CertificateVerify).
+  Crypto/X.509 primitives are bear's ocaml-sci components vendored
+  as bear_mlkem/bear_chacha/bear_tls_server (bear-ocaml-asm
+  2894ee5; server-chain exports added locally, marked [sqrequest]).
+  `SQREQUEST_CA_FILE` / `SSL_CERT_FILE` override the CA bundle
+  (for local test CAs); there is no insecure mode. Verified
+  end-to-end against openssl s_server (RSA + ECDSA leaves, all
+  three TLS 1.3 ciphers, forced P-256 HRR, wrong-CA rejection)
+  and a local HTTPS POST echo. MLKEM hybrid agree path is not yet
+  exercised against a live MLKEM server (local OpenSSL 3.0 has
+  none; the free-model gateway is the real test). No PSK/session
+  resumption yet (tickets are read and discarded; Bun's psk_modes
+  extension is sent for shape, first connect does not use it).
+- Size/RSS (measured 2026-12-17): 1.63MB stripped PIE with TLS;
+  ~11MB max RSS on an HTTPS request.
+  Bun fetch host same test: ~25.6MB max RSS, plus bun itself
+  must be installed (~90MB) — sqrequest removes that.
+  SA-compiled hello-world for comparison: 23KB, but SA's
+  sa_io_read is broken on pipe stdin (recvfrom syscall) and
+  string/JSON handling would all be hand-rolled byte loops.
+- glibc: currently references up to GLIBC_2.38 symbols from the
+  OCaml runtime; needs the same shims as the main binary
+  (lib/pty_stubs.c precedent) to reach the 2.31 floor.
 
 ## Build
 

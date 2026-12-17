@@ -1,5 +1,6 @@
 (executable
  (name sqrequest)
+ (modules sqrequest sq_tls bear_mlkem bear_chacha bear_tls_server)
  (libraries unix threads)
  (foreign_stubs
   (language c)
