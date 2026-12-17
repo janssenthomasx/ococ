@@ -2779,6 +2779,118 @@ let websearch_transport ~url ~accept ~headers ~body =
             else ": " ^ String.trim errors))
   | _ -> Error "Web search request failed"
 
+(* Generic method/body curl transport (Console artifact calls):
+   headers in a 0600 curl config, body on stdin, status + body out. *)
+let http_method_transport ~method_ ~url ~headers ~body =
+  let config_path, config_channel =
+    Filename.open_temp_file ~mode:[ Open_wronly ] "opencode-http-" ".curl"
+  in
+  Unix.chmod config_path 0o600;
+  let escape value =
+    let buffer = Buffer.create (String.length value) in
+    String.iter
+      (fun c ->
+        match c with
+        | '"' -> Buffer.add_string buffer "\\\""
+        | '\\' -> Buffer.add_string buffer "\\\\"
+        | '\n' | '\r' -> ()
+        | c -> Buffer.add_char buffer c)
+      value;
+    Buffer.contents buffer
+  in
+  List.iter
+    (fun (name, value) ->
+      Printf.fprintf config_channel "header = \"%s: %s\"\n" name
+        (escape value))
+    headers;
+  close_out config_channel;
+  let body_text = Option.value body ~default:"" in
+  let body_r, body_w = Unix.pipe () in
+  let out_r, out_w = Unix.pipe () in
+  let err_r, err_w = Unix.pipe () in
+  let args =
+    [|
+      "curl"; "-sS"; "-i"; "--max-time"; "25"; "-K"; config_path; "-X";
+      method_; "--data-binary"; "@-"; url;
+    |]
+  in
+  match
+    (try Ok (Unix.create_process "curl" args body_r out_w err_w)
+     with Unix.Unix_error (error, _, _) -> Error error)
+  with
+  | Error error ->
+      List.iter Unix.close [ body_r; body_w; out_r; out_w; err_r; err_w ];
+      (try Unix.unlink config_path with _ -> ());
+      Error (Unix.error_message error)
+  | Ok pid ->
+      Unix.close body_r;
+      Unix.close out_w;
+      Unix.close err_w;
+      (try
+         let rec write_all pos =
+           if pos < String.length body_text then
+             let written =
+               Unix.write_substring body_w body_text pos
+                 (String.length body_text - pos)
+             in
+             write_all (pos + written)
+         in
+         write_all 0
+       with Unix.Unix_error _ -> ());
+      Unix.close body_w;
+      let read_all fd =
+        let buffer = Buffer.create 4096 in
+        let chunk = Bytes.create 4096 in
+        let rec go () =
+          match Unix.read fd chunk 0 (Bytes.length chunk) with
+          | 0 -> ()
+          | count ->
+              Buffer.add_subbytes buffer chunk 0 count;
+              go ()
+        in
+        (try go () with Unix.Unix_error _ -> ());
+        Unix.close fd;
+        Buffer.contents buffer
+      in
+      let output = read_all out_r in
+      let _errors = read_all err_r in
+      let _, status = Unix.waitpid [] pid in
+      (try Unix.unlink config_path with _ -> ());
+      (match status with
+      | Unix.WEXITED 0 ->
+          let rec split text =
+            let separator =
+              let rec find i =
+                if i + 3 >= String.length text then None
+                else if String.sub text i 4 = "\r\n\r\n" then Some (i, 4)
+                else if String.sub text i 2 = "\n\n" then Some (i, 2)
+                else find (i + 1)
+              in
+              find 0
+            in
+            match separator with
+            | None -> (0, text)
+            | Some (index, width) ->
+                let block = String.sub text 0 index in
+                let rest =
+                  String.sub text (index + width)
+                    (String.length text - index - width)
+                in
+                let code =
+                  match String.split_on_char ' ' block with
+                  | _ :: code :: _ ->
+                      Option.value (int_of_string_opt (String.trim code))
+                        ~default:0
+                  | _ -> 0
+                in
+                if code >= 100 && code < 200 then split rest
+                else (code, rest)
+          in
+          Ok (split output)
+      | Unix.WEXITED code ->
+          Error (Printf.sprintf "Console request failed (curl exit %d)" code)
+      | _ -> Error "Console request failed")
+
 let websearch_service ctx =
   let configured =
     match List.assoc_opt "websearch" ctx.config.Config.extra with
@@ -2801,17 +2913,39 @@ let websearch_service ctx =
     | Some db -> Kv.remove db Tool_hooks.Websearch.provider_key
     | None -> ()
   in
+  (* Integration connection resolution: the active credential
+     (key/OAuth/external), else the provider's env key method. *)
   let credential (provider : Tool_hooks.Websearch.provider) =
     match Credential.active_entry ctx.credentials provider.id with
-    | Some entry -> (
-        match entry.Credential.value with
-        | Credential.Key { key; _ } -> Some key
-        | _ -> Sys.getenv_opt provider.env)
-    | None -> Sys.getenv_opt provider.env
+    | Some entry -> Some entry.Credential.value
+    | None ->
+        Option.map
+          (fun key -> Credential.Key { key; metadata = None })
+          (Sys.getenv_opt provider.env)
+  in
+  (* Hosted OpenCode Web Search is offered only while the Console
+     config selects it and a Console connection is active
+     (plugin/provider/opencode.ts); the merged config selection and
+     an active non-external opencode credential are that signal
+     here. *)
+  let hosted =
+    configured = Some (Tool_hooks.Websearch.Provider "opencode")
+    &&
+    match Credential.active_entry ctx.credentials "opencode" with
+    | Some { Credential.value = Credential.External _; _ } -> false
+    | Some _ -> true
+    | None -> Sys.getenv_opt "OPENCODE_API_KEY" <> None
+  in
+  let providers =
+    if hosted then
+      Tool_hooks.Websearch.providers
+      @ [ Tool_hooks.Websearch.hosted_provider ]
+    else Tool_hooks.Websearch.providers
   in
   Tool_hooks.Websearch.make_service ~configured ~kv_get ~kv_set ~kv_remove
+    ~providers
     ~execute:(fun provider ~query ->
-      Tool_hooks.Websearch.execute_provider websearch_transport
+      Tool_hooks.Websearch.execute_provider_credential websearch_transport
         ~user_agent:
           (Printf.sprintf "opencode/%s/%s/cli" app_channel version)
         ~credential:(credential provider) provider ~query)
@@ -2842,7 +2976,9 @@ let websearch_select_provider ctx ~session_id =
   match Tool_hooks.Websearch.default_provider service with
   | Ok (Some _) -> Ok Tool_web.Websearch.Random
   | _ -> (
-      let providers = Tool_hooks.Websearch.providers_sorted in
+      let providers =
+        Tool_hooks.Websearch.sort_providers service.providers
+      in
       match providers with
       | [] -> Error "Unable to search the web"
       | first :: _ -> (
@@ -2994,6 +3130,41 @@ let websearch_handler_of ctx ~session ~agent =
 
 (* ---------- skill resolution ---------- *)
 
+(* MCP-origin skills (plugin/mcp-skill.ts) over the connected MCP
+   registry, when one exists: listed skills register as
+   server:name, confirmed ones resolve by SKILL.md URI. *)
+let mcp_skill_registry () =
+  match !namespace_mcp_registry with
+  | None -> None
+  | Some registry ->
+      Some
+        (Mcp_skill.create
+           ~read_skill:(fun ~server ~entry ~file ->
+             match
+               Mcp_wiring.read_skill registry ~server entry ?ref:file ()
+             with
+             | Ok (file : Mcp.skill_file) ->
+                 let bytes =
+                   match (file.text, file.blob) with
+                   | Some text, _ -> text
+                   | None, Some blob -> blob
+                   | None, None -> ""
+                 in
+                 Ok { Mcp_skill.body = file.text; bytes }
+             | Error (`Mismatch mismatch) ->
+                 Error
+                   (`Mismatch
+                      ( (match mismatch.Mcp.check with
+                        | `Unlisted -> "unlisted"
+                        | `Size -> "size"
+                        | `Digest -> "digest"
+                        | `Frontmatter -> "frontmatter"),
+                        mismatch.Mcp.message ))
+             | Error (`Failed message) -> Error (`Failed message))
+           ~get_skill:(fun ~server ~uri ->
+             Mcp_wiring.get_skill registry ~server ~uri)
+           (Mcp_wiring.skills registry))
+
 let skills_of ctx =
   let paths = Global_paths.current () in
   let directory = Sys.getcwd () in
@@ -3004,14 +3175,43 @@ let skills_of ctx =
       ~configured:(Option.value ctx.config.Config.skills ~default:[])
       ~home:paths.home ~location:directory
   in
-  Instructions.load_skills sources
+  let local = Instructions.load_skills sources in
+  match mcp_skill_registry () with
+  | None -> local
+  | Some registry ->
+      let mcp =
+        Mcp_skill.skills registry
+        |> List.filter (fun (skill : Instructions.skill) ->
+               not
+                 (List.exists
+                    (fun (existing : Instructions.skill) ->
+                      existing.id = skill.id)
+                    local))
+      in
+      local @ mcp
 
 let skill_resolve_of ctx =
   fun id ->
-    Ok
-      (List.find_opt
-         (fun (skill : Instructions.skill) -> skill.id = id)
-         (skills_of ctx))
+    match
+      List.find_opt
+        (fun (skill : Instructions.skill) -> skill.id = id)
+        (skills_of ctx)
+    with
+    | Some _ as found -> Ok found
+    | None -> (
+        (* server:SKILL.md-uri addresses confirm through skills/get. *)
+        match mcp_skill_registry () with
+        | None -> Ok None
+        | Some registry -> (
+            match Mcp_skill.resolve registry id with
+            | Error message -> Error message
+            | Ok None -> Ok None
+            | Ok (Some resolved) ->
+                Ok
+                  (List.find_opt
+                     (fun (skill : Instructions.skill) ->
+                       skill.id = resolved)
+                     (Mcp_skill.skills registry))))
 
 (* ---------- wait / cancel ---------- *)
 
@@ -3521,7 +3721,91 @@ let namespace_gates ctx =
     ~artifacts:(flag_of ctx "artifacts")
     ~session_search:(flag_of ctx "sqlite_fts")
 
+(* Artifact provider registry (artifact.ts + opencode-artifacts.ts):
+   local always, Console while an opencode credential is active
+   (the x-opencode-artifacts sync signal), Console default then. *)
+let refresh_artifact_providers ctx =
+  let registry = Artifact_provider.create_registry () in
+  let local : Artifact_provider.provider =
+    {
+      id = "local";
+      name = "Local";
+      capabilities = [ "static" ];
+      audiences = [ "local" ];
+      default_audience = "local";
+      prompt = Artifact_provider.local_prompt;
+      destination = (fun () -> Ok "local");
+      create =
+        (fun _ -> Error "local artifacts publish through the server");
+      update =
+        (fun _ _ -> Error "local artifacts publish through the server");
+      read = (fun _ -> Error "local artifacts read through the server");
+      delete = (fun _ -> Error "local artifacts delete through the server");
+    }
+  in
+  Artifact_provider.add registry local;
+  (match Credential.active_entry ctx.credentials "opencode" with
+  | Some { Credential.value = Credential.External _; _ } -> ()
+  | Some entry ->
+      let credential () = Some entry.Credential.value in
+      let metadata =
+        Option.value
+          (match entry.Credential.value with
+          | Credential.Key { metadata; _ } -> metadata
+          | Credential.OAuth { metadata; _ } -> metadata
+          | Credential.External { metadata; _ } -> metadata)
+          ~default:[]
+      in
+      let server = Connect.console_server metadata in
+      let token =
+        match entry.Credential.value with
+        | Credential.OAuth { access; _ } -> access
+        | Credential.Key { key; _ } -> key
+        | Credential.External _ -> ""
+      in
+      let transport ~method_ ~path ~body =
+        http_method_transport ~method_ ~url:(server ^ path)
+          ~headers:
+            (("Authorization", "Bearer " ^ token)
+            :: ("Accept", "application/json")
+            ::
+            (match List.assoc_opt "orgID" metadata with
+            | Some (Json.String org_id) -> [ ("x-org-id", org_id) ]
+            | _ -> []))
+          ~body
+      in
+      let db = Option.map Store_wiring.db ctx.wired in
+      Artifact_provider.add registry
+        (Artifact_provider.console_provider ~transport ~credential
+           ~storage_get:(fun key ->
+             match db with
+             | Some db -> (
+                 match Kv.get db key with
+                 | Some (Json.String slug) -> Some slug
+                 | _ -> None)
+             | None -> None)
+           ~storage_set:(fun key slug ->
+             match db with
+             | Some db -> Kv.set db key (Json.String slug)
+             | None -> ())
+           ~storage_remove:(fun key ->
+             match db with
+             | Some db -> Kv.remove db key
+             | None -> ())
+           ~wakes:false);
+      Artifact_provider.set_default registry
+        Artifact_provider.console_provider_id
+  | None -> ());
+  Tool_namespace_wire.artifact_providers := registry;
+  registry
+
+let artifact_description_of ctx =
+  ignore (refresh_artifact_providers ctx);
+  Tool_namespace_wire.artifact_create_description ()
+
 let namespace_handler_of ctx ~session ~run_child =
+  Tool_namespace_wire.search_db :=
+    Option.map Store_wiring.db ctx.wired;
   let env : Tool_namespace_wire.env =
     {
       session_id = session.Session.id;
@@ -4759,7 +5043,7 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
              ~input_schemas:Runner_provider.tool_schemas
              ~gates:(namespace_gates ctx)
              ~artifact_description:
-               (Tool_namespace_wire.artifact_create_description ())
+               (artifact_description_of ctx)
              ~image:(media_available ctx "image")
              ~video:(media_available ctx "video") ())
         ~handler ()
@@ -4890,7 +5174,7 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
          else None)
       ~gates:(namespace_gates ctx)
       ~artifact_description:
-        (Tool_namespace_wire.artifact_create_description ())
+        (artifact_description_of ctx)
       ~execute_denied:
         (Permission.is_action_denied
            (Permission.from_rules [ agent.Agent.permissions ])

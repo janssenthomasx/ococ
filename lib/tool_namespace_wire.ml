@@ -115,18 +115,25 @@ let gates_of ~machines ~automations ~artifacts ~session_search :
   { machines; automations; artifacts; session_search }
 
 (* artifact_create description rendered from the active providers
-   (artifact.ts renderCreateDescription + the local provider). The
-   replica registers only the local provider; plugin providers are
-   not in a registry the CLI can read yet. *)
-let artifact_local_prompt =
-  "Artifacts are served as HTML by this OpenCode server under a path of its \
-   own, so link assets relatively (./app.js, Vite's base: './'). Only people \
-   who can reach this server can open them."
+   (artifact.ts renderCreateDescription). The CLI fills
+   [artifact_providers] with the local provider plus any plugin
+   providers (the Console provider while connected); the default
+   is the registry default. *)
+let artifact_local_prompt = Artifact_provider.local_prompt
+
+let artifact_providers : Artifact_provider.registry ref =
+  ref (Artifact_provider.create_registry ())
 
 let artifact_create_description () =
-  Tool_namespace.artifact_create_description
-    ~default_provider:(("local", [ "static" ], [ "local" ]), artifact_local_prompt)
-    ~others:[]
+  match
+    Artifact_provider.render_create_description !artifact_providers
+  with
+  | Some description -> description
+  | None ->
+      Tool_namespace.artifact_create_description
+        ~default_provider:
+          (("local", [ "static" ], [ "local" ]), artifact_local_prompt)
+        ~others:[]
 
 (* ---------- session helpers ---------- *)
 
@@ -487,10 +494,38 @@ let snippet text terms =
   let length = min (String.length text - start) 240 in
   String.sub text start length
 
-(* SessionSearch over the in-memory store: same output shape and
-   ranking intent (more matching messages first, then recency);
-   the FTS index itself is the sqlite_fts gate's concern. *)
-let session_search env input =
+(* The wired database, when the CLI has one: session search then
+   runs over the FTS5 index (session/search.ts), building it first
+   if needed. Without a database the in-memory scan below answers. *)
+let search_db : Sqlite_store.t option ref = ref None
+
+let session_search_fts env input =
+  match !search_db with
+  | None -> None
+  | Some db -> (
+      match Session_search.build_all db with
+      | Error message -> Some (fail message)
+      | Ok () -> (
+          let scope_all = string_field input "scope" = Some "all" in
+          match
+            Session_search.search db
+              {
+                Session_search.query = string_field input "query";
+                project_id =
+                  (if scope_all then None else Some env.project_id);
+                session_id = string_field input "sessionID";
+                directory = string_field input "directory";
+                subagents = bool_field input "subagents";
+                limit = int_field input "limit";
+                offset = int_field input "offset";
+              }
+          with
+          | Ok output -> Some (output_only output)
+          | Error message -> Some (fail message)))
+
+(* SessionSearch over the in-memory store when no database is wired:
+   same output shape, ranking by matching messages then recency. *)
+let session_search_memory env input =
   let query = string_field input "query" in
   let scope_all = string_field input "scope" = Some "all" in
   let only_session = string_field input "sessionID" in
@@ -1451,7 +1486,10 @@ let handler env path input : outcome =
       | "opencode.models" -> models env input
       | "opencode.session.create" -> session_create env input
       | "opencode.session.prompt" -> session_prompt env input
-      | "opencode.session.search" -> session_search env input
+      | "opencode.session.search" -> (
+          match session_search_fts env input with
+          | Some outcome -> outcome
+          | None -> session_search_memory env input)
       | "opencode.session.read" -> session_read env input
       | "opencode.session.interrupt" -> session_interrupt env input
       | "opencode.artifact_create" | "opencode.artifact_read"

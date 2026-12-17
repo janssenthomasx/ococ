@@ -968,9 +968,19 @@ module Websearch = struct
       { id = "tinyfish"; name = "TinyFish"; env = "TINYFISH_API_KEY" };
     ]
 
+  (* The hosted OpenCode Web Search provider (plugin/provider/
+     opencode.ts): offered only while the Console config selects it
+     and a Console connection is active, so it is not in the static
+     list; the host adds it through [make_service ~providers]. *)
+  let hosted_provider =
+    { id = "opencode"; name = "OpenCode Web Search"; env = "OPENCODE_API_KEY" }
+
   (* providers() sorts by name (localeCompare). *)
   let providers_sorted =
     List.sort (fun a b -> String.compare a.name b.name) providers
+
+  let sort_providers list =
+    List.sort (fun a b -> String.compare a.name b.name) list
 
   let provider_key = "websearch:provider"
 
@@ -1017,6 +1027,7 @@ module Websearch = struct
     { status; retry_after; mcp_message; message }
 
   type service = {
+    providers : provider list;
     (* Configured selection (editor.default), wins over kv when it
        is false/random/a known provider, as selection() reads. *)
     configured : selection option;
@@ -1033,9 +1044,11 @@ module Websearch = struct
   }
 
   let make_service ~configured ~kv_get ~kv_set ~kv_remove ~execute
+      ?(providers = providers)
       ?(now_ms = fun () -> int_of_float (Unix.gettimeofday () *. 1000.))
       ?(random = fun () -> Random.float 1.0) () =
     {
+      providers;
       configured;
       kv_get;
       kv_set;
@@ -1047,12 +1060,16 @@ module Websearch = struct
       cooldowns = Hashtbl.create 8;
     }
 
-  let known id = List.exists (fun provider -> provider.id = id) providers
+  let known_in list id =
+    List.exists (fun provider -> provider.id = id) list
+
+  let known id = known_in providers id
 
   let selection service =
     match service.configured with
     | Some (Disabled | Random) as configured -> configured
-    | Some (Provider id) when known id -> service.configured
+    | Some (Provider id) when known_in service.providers id ->
+        service.configured
     | _ -> (
         match service.kv_get () with
         | None -> None
@@ -1078,15 +1095,15 @@ module Websearch = struct
         in
         let provider =
           match active with
-          | Some id -> List.find_opt (fun p -> p.id = id) providers
+          | Some id -> List.find_opt (fun p -> p.id = id) service.providers
           | None -> None
         in
         Ok
           (match provider with
           | Some _ as provider -> provider
-          | None -> List.nth_opt providers 0)
+          | None -> List.nth_opt service.providers 0)
     | Some (Provider id) ->
-        Ok (List.find_opt (fun provider -> provider.id = id) providers)
+        Ok (List.find_opt (fun provider -> provider.id = id) service.providers)
     | None -> Ok None
 
   (* ISO-8601 / RFC-822 date to epoch ms (Date.parse subset:
@@ -1206,11 +1223,12 @@ module Websearch = struct
     let now = service.now_ms () in
     Hashtbl.filter_map_inplace
       (fun id (until, error) ->
-        if until <= now || not (known id) then None else Some (until, error))
+        if until <= now || not (known_in service.providers id) then None
+        else Some (until, error))
       service.cooldowns;
     let current =
       match !affinity with
-      | Some id -> List.find_opt (fun p -> p.id = id) providers
+      | Some id -> List.find_opt (fun p -> p.id = id) service.providers
       | None -> None
     in
     match current with
@@ -1224,7 +1242,7 @@ module Websearch = struct
             (fun provider ->
               (not (Hashtbl.mem service.cooldowns provider.id))
               && not (List.mem provider.id attempted))
-            providers
+            service.providers
         in
         (match available with
         | [] -> None
@@ -1245,7 +1263,7 @@ module Websearch = struct
     let initial =
       match provider_id with
       | Some id -> (
-          match List.find_opt (fun p -> p.id = id) providers with
+          match List.find_opt (fun p -> p.id = id) service.providers with
           | Some provider -> Ok (Some provider)
           | None -> Error (Tool_web.Websearch.Provider_not_found id))
       | None -> default_provider service
@@ -1849,4 +1867,125 @@ module Websearch = struct
     | _ ->
         Error
           (execute_error ("Unknown web search provider: " ^ provider.id))
+
+  (* Hosted OpenCode Web Search (plugin/provider/opencode.ts
+     search()): POST {console}/api/websearch with the Console
+     credential (OAuth access token or API key; external credentials
+     do not resolve), x-org-id when the sign-in chose one, 25s cap
+     in the transport. The response must name the same provider. *)
+  let execute_hosted transport ~credential ~query =
+    match credential with
+    | None | Some (Credential.External _) ->
+        Error (execute_error "OpenCode Console is not connected")
+    | Some value ->
+        let token, metadata =
+          match value with
+          | Credential.OAuth { access; metadata; _ } -> (access, metadata)
+          | Credential.Key { key; metadata } -> (key, metadata)
+          | Credential.External _ -> ("", None)
+        in
+        let metadata = Option.value metadata ~default:[] in
+        let server = Connect.console_server metadata in
+        (match Connect.normalize_server server with
+        | Error message -> Error (execute_error message)
+        | Ok server ->
+            let headers =
+              ("Authorization", "Bearer " ^ token)
+              ::
+              (match List.assoc_opt "orgID" metadata with
+              | Some (Json.String org_id) -> [ ("x-org-id", org_id) ]
+              | _ -> [])
+            in
+            (match
+               transport ~url:(server ^ "/api/websearch")
+                 ~accept:"application/json" ~headers
+                 ~body:
+                   (Json.Object
+                      [
+                        ("query", Json.String query);
+                        ("providerID", Json.String hosted_provider.id);
+                      ])
+             with
+            | Error message -> Error (execute_error message)
+            | Ok (status, response_headers, body) ->
+                if status < 200 || status >= 300 then
+                  Error
+                    (execute_error ~status
+                       ?retry_after:
+                         (header_value response_headers "retry-after")
+                       (Printf.sprintf
+                          "OpenCode web search request failed (HTTP %d)"
+                          status))
+                else
+                  (match Json.parse body with
+                  | Ok json -> (
+                      match Json.find "providerID" json with
+                      | Some (Json.String returned)
+                        when returned <> hosted_provider.id ->
+                          Error
+                            (execute_error
+                               (Printf.sprintf
+                                  "OpenCode web search returned provider %s instead of %s"
+                                  returned hosted_provider.id))
+                      | _ -> (
+                          match Json.find "results" json with
+                          | Some (Json.Array items) ->
+                              Ok
+                                (List.filter_map
+                                   (fun item ->
+                                     match item with
+                                     | Json.Object fields -> (
+                                         match
+                                           json_string_field fields "url"
+                                         with
+                                         | Some url ->
+                                             let published =
+                                               match
+                                                 List.assoc_opt "time" fields
+                                               with
+                                               | Some (Json.Object time) -> (
+                                                   match
+                                                     List.assoc_opt "published"
+                                                       time
+                                                   with
+                                                   | Some (Json.Number text) ->
+                                                       float_of_string_opt text
+                                                   | _ -> None)
+                                               | _ -> None
+                                             in
+                                             Some
+                                               (make_result ~url
+                                                  ?title:
+                                                    (non_empty
+                                                       (json_string_field
+                                                          fields "title"))
+                                                  ?content:
+                                                    (non_empty
+                                                       (json_string_field
+                                                          fields "content"))
+                                                  ?published ())
+                                         | None -> None)
+                                     | _ -> None)
+                                   items)
+                          | _ -> Ok []))
+                  | Error _ ->
+                      Error
+                        (execute_error
+                           "OpenCode web search returned an invalid response"))))
+
+  (* Provider execution with the resolved integration credential:
+     key credentials feed the API-key providers, OAuth access tokens
+     feed only the hosted provider, external credentials resolve to
+     no key (provider.ts: credential?.type === "key"). *)
+  let execute_provider_credential transport ~user_agent ~credential
+      (provider : provider) ~query =
+    if provider.id = hosted_provider.id then
+      execute_hosted transport ~credential ~query
+    else
+      let key =
+        match credential with
+        | Some (Credential.Key { key; _ }) -> Some key
+        | _ -> None
+      in
+      execute_provider transport ~user_agent ~credential:key provider ~query
 end
