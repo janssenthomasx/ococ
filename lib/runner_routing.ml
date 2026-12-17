@@ -1124,7 +1124,8 @@ let body_of config (request : Session_runner.request) resolved =
       hosted_items
   in
   let async_enabled =
-    Ai_async_tools.async_enabled_for
+    Ai_async_tools.async_enabled_for_catalog
+      ~catalog_async:resolved.model.capabilities.tools_async
       ~protocol_async_tools:
         (match resolved.route with
          | Openai_responses | Vertex_responses | Bedrock_mantle_responses

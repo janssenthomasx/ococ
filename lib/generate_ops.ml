@@ -353,6 +353,36 @@ let media_error provider (error : PM.error) =
       }
   else SM.Invalid_request { message = error.message; field = None }
 
+(* Google media finish outcome (media-outcomes): MAX_TOKENS is a
+   typed Incomplete with partial text, SAFETY etc. ContentFilter,
+   a missing finishReason a Provider failure -- never silent
+   success with empty/partial media. *)
+let google_outcome_error provider modality json =
+  match Ai_media_outcomes.google_media_outcome ~modality json with
+  | Ok () -> None
+  | Error outcome ->
+      let reason =
+        match outcome.Ai_media_outcomes.reason with
+        | "ContentFilter" -> "content_filter"
+        | "Incomplete" -> "incomplete"
+        | _ -> "provider"
+      in
+      let message =
+        match outcome.partial with
+        | Some partial when partial <> "" ->
+            Printf.sprintf "%s: %s" outcome.reason partial
+        | _ -> outcome.reason
+      in
+      Some
+        (SM.Provider_request
+           {
+             provider;
+             reason;
+             message;
+             status = None;
+             retry_after_ms = None;
+           })
+
 let base_url_of resolved route =
   match setting_string resolved.model.settings "baseURL" with
   | Some url when url <> "" -> Some url
@@ -1063,7 +1093,14 @@ let generate_transcription env payload =
       in
       let finish text =
         let* json = parse_json_body ref.provider text in
-        match PM.decode_transcription route json with
+        match
+          if route.PM.id = "google-transcription" then
+            google_outcome_error ref.provider "transcription" json
+          else None
+        with
+        | Some error -> Error error
+        | None -> (
+            match PM.decode_transcription route json with
         | Error error -> Error (media_error ref.provider error)
         | Ok result ->
             Ok
@@ -1080,7 +1117,7 @@ let generate_transcription env payload =
                  @
                  match Json.find "native" json with
                  | Some native -> [ ("native", native) ]
-                 | None -> []))
+                 | None -> [])))
       in
       (match route.PM.id with
        | "openai-transcription" | "elevenlabs-transcription" ->
@@ -1262,6 +1299,19 @@ let generate_speech env payload =
            let* info, bytes =
              post env resolved route ~path ~body:(Json.to_string body)
                ~headers secret
+           in
+           (* Google media finish outcome gates success. *)
+           let* () =
+             if route.PM.id = "google-speech" then
+               match Json.parse bytes with
+               | Ok json -> (
+                   match
+                     google_outcome_error ref.provider "speech" json
+                   with
+                   | Some error -> Error error
+                   | None -> Ok ())
+               | Error _ -> Ok ()
+             else Ok ()
            in
            (* Google returns base64 audio in JSON. *)
            let bytes =

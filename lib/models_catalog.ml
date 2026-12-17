@@ -39,6 +39,10 @@ type capabilities = {
      compatibility.supportsEffortUpdates, which may also turn it
      off. None keeps the protocol's model-id detection. *)
   reasoning_updates : bool option;
+  (* capabilities.tools.async: catalog tools.async or config
+     compatibility.supportsAsyncTools. None keeps model-id
+     detection (gpt-6). *)
+  tools_async : bool option;
 }
 
 type variant = {
@@ -155,7 +159,7 @@ let empty_model provider_id id =
     headers = None;
     body = None;
     capabilities =
-      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None };
+      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; tools_async = None };
     variants = [];
     released = 0.;
     cost = [];
@@ -1029,6 +1033,9 @@ let decode_source_model ~collect ~today ~provider_id value =
                          temperature =
                            field_bool "temperature" capabilities_json;
                          reasoning_updates = route.effort_updates;
+                         tools_async =
+                           Option.bind (field "tools" capabilities_json)
+                             (field_bool "async");
                        };
                      variants;
                      released = released_ms release_date;
@@ -1442,6 +1449,7 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
              | Some _ as value -> value
              | None -> model.capabilities.temperature);
           reasoning_updates = model.capabilities.reasoning_updates;
+          tools_async = model.capabilities.tools_async;
         }
     | None -> model.capabilities
   in
@@ -1453,6 +1461,14 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
         (field_bool "supportsEffortUpdates")
     with
     | Some _ as updates -> { capabilities with reasoning_updates = updates }
+    | None -> capabilities
+  in
+  let capabilities =
+    match
+      Option.bind (field "compatibility" config)
+        (field_bool "supportsAsyncTools")
+    with
+    | Some _ as async_ -> { capabilities with tools_async = async_ }
     | None -> capabilities
   in
   let limit = field "limit" config in
@@ -2296,6 +2312,9 @@ let model_of_json value =
               reasoning_updates =
                 Option.bind (field "compatibility" value)
                   (field_bool "supportsEffortUpdates");
+              tools_async =
+                Option.bind (field "compatibility" value)
+                  (field_bool "supportsAsyncTools");
             };
           variants =
             (match field "variants" value with

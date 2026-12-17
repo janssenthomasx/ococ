@@ -386,6 +386,7 @@ let () =
                   output = [ "text" ];
                   temperature = None;
           reasoning_updates = None;
+          tools_async = None;
                 };
             }
           in
@@ -480,6 +481,7 @@ let () =
           output = [ "text" ];
           temperature = None;
           reasoning_updates = None;
+          tools_async = None;
         };
     }
   in
@@ -493,6 +495,7 @@ let () =
           output = [ "video" ];
           temperature = None;
           reasoning_updates = None;
+          tools_async = None;
         };
     }
   in
@@ -506,6 +509,7 @@ let () =
           output = [ "text" ];
           temperature = None;
           reasoning_updates = None;
+          tools_async = None;
         };
     }
   in
@@ -639,6 +643,7 @@ let () =
           output = [ "text" ];
           temperature = None;
           reasoning_updates = None;
+          tools_async = None;
         };
     }
   in

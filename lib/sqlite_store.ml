@@ -2526,3 +2526,68 @@ let event_scan_type store ~type_ =
               | _ -> None)
           | _ -> None)
         rows
+
+(* InstructionState (core/session/instruction-state.ts): per-session
+   instruction values persisted as key -> hash in instruction_state
+   plus hash -> JSON value blobs in instruction_blob. Load returns
+   the dereferenced key -> value map; save replaces current_values
+   (initial_values/epoch kept from first insert) and upserts blobs. *)
+let instruction_values_load store session_id =
+  match
+    query_one store [ "current_values" ]
+      ("FROM instruction_state WHERE session_id = " ^ sql_text session_id)
+  with
+  | Error _ | Ok None -> []
+  | Ok (Some [ Some raw ]) -> (
+      match Json.parse raw with
+      | Ok (Json.Object fields) ->
+          List.filter_map
+            (fun (key, hash) ->
+              match hash with
+              | Json.String hash -> (
+                  match
+                    query_one store [ "value" ]
+                      ("FROM instruction_blob WHERE hash = "
+                      ^ sql_text hash)
+                  with
+                  | Ok (Some [ Some value ]) -> (
+                      match Json.parse value with
+                      | Ok json -> Some (key, json)
+                      | Error _ -> None)
+                  | _ -> None)
+              | _ -> None)
+            fields
+      | _ -> [])
+  | Ok (Some _) -> []
+
+let instruction_values_save store session_id values =
+  let hashes =
+    List.map
+      (fun (key, value) -> (key, Instructions.instruction_hash value))
+      values
+  in
+  let current =
+    Json.to_string
+      (Json.Object
+         (List.map (fun (key, hash) -> (key, Json.String hash)) hashes))
+  in
+  let blob_inserts =
+    List.map2
+      (fun (_, value) (_, hash) ->
+        "INSERT OR REPLACE INTO instruction_blob (hash, value) VALUES ("
+        ^ sql_text hash ^ ", " ^ sql_text (Json.to_string value) ^ ");")
+      values hashes
+  in
+  let script =
+    String.concat "\n"
+      (blob_inserts
+      @ [
+          "INSERT INTO instruction_state (session_id, epoch_start, \
+           through_seq, initial_values, current_values) VALUES ("
+          ^ sql_text session_id ^ ", 0, 0, " ^ sql_text current ^ ", "
+          ^ sql_text current
+          ^ ") ON CONFLICT(session_id) DO UPDATE SET current_values = \
+             excluded.current_values;";
+        ])
+  in
+  match exec store script with Ok _ -> () | Error _ -> ()

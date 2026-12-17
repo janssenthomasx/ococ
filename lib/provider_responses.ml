@@ -476,6 +476,30 @@ let body request =
     @ List.concat_map (lower_message ~provider:request.provider) request.messages
     @ request.hosted_items
   in
+  (* Persistent timing items (reasoning_deadline/current_time_reminder/
+     clock_call/clock_call_output) only go while persistent reasoning
+     stays on; OpenAI treats a history holding them as persistent. *)
+  let input =
+    if request.persistent_deadline <> None then input
+    else
+      List.filter
+        (fun item ->
+          match item with
+          | Message.Object fields -> (
+              match List.assoc_opt "type" fields with
+              | Some (Message.String type_) ->
+                  not
+                    (List.mem type_
+                       [
+                         "reasoning_deadline";
+                         "current_time_reminder";
+                         "clock_call";
+                         "clock_call_output";
+                       ])
+              | _ -> true)
+          | _ -> true)
+        input
+  in
   (* Consecutive configuration_updates coalesce, newest wins. *)
   let input =
     List.fold_left

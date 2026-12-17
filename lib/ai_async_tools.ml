@@ -402,7 +402,7 @@ let catalog_model_async ~provider ~model_id =
 (* Runner wiring: protocol lowers async tools (Responses) and the
    model takes them — settings compatibility.supportsAsyncTools
    overrides the bundled catalog capability either way. *)
-let async_enabled_for ~protocol_async_tools ~provider ~model_id ~settings =
+let async_enabled_for_catalog ~catalog_async ~protocol_async_tools ~provider ~model_id ~settings =
   let override =
     match settings with
     | Some (Json.Object fields) -> (
@@ -417,7 +417,10 @@ let async_enabled_for ~protocol_async_tools ~provider ~model_id ~settings =
   let model_async =
     match override with
     | Some value -> value
-    | None -> catalog_model_async ~provider ~model_id = Some true
+    | None -> (
+        match catalog_async with
+        | Some value -> value
+        | _ -> catalog_model_async ~provider ~model_id = Some true)
   in
   async_tools_enabled ~protocol_async_tools ~model_async
 
@@ -493,3 +496,7 @@ let mark_responses_body ~async_names ~running_ids body =
              | _ -> (key, value))
            fields)
   | other -> other
+
+let async_enabled_for ~protocol_async_tools ~provider ~model_id ~settings =
+  async_enabled_for_catalog ~catalog_async:None ~protocol_async_tools
+    ~provider ~model_id ~settings

@@ -121,6 +121,8 @@ type config = {
      the instructions entry (initial full, then changed/removed
      delta) instead of the captured default rendering. *)
   catalog_state : (string * Json.t) list ref option;
+  (* Persist catalog_state after a delta (instruction-state). *)
+  on_catalog_state : ((string * Json.t) list -> unit) option;
 }
 
 (* ---------- tool definitions ---------- *)
@@ -952,7 +954,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
         session_search = false;
       })
     ?(catalog_mode = Codemode.plain_mode) ?(catalog_image = true)
-    ?(catalog_video = true) ?catalog_artifact_description ?catalog_state
+    ?(catalog_video = true) ?catalog_artifact_description ?catalog_state ?on_catalog_state
     () =
   {
     catalog;
@@ -1005,6 +1007,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     catalog_video;
     catalog_artifact_description;
     catalog_state;
+    on_catalog_state;
   }
 
 (* ---------- errors ---------- *)
@@ -2802,6 +2805,9 @@ let optimize_system config (request : Session_runner.request)
                   | None -> List.remove_assoc key acc
                   | Some json -> (key, json) :: List.remove_assoc key acc)
                 !state delta;
+            (match config.on_catalog_state with
+             | Some persist -> persist !state
+             | None -> ());
             if text = "" then [] else [ text ]
           else if List.mem "execute" tools then
             let entries =

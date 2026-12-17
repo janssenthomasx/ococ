@@ -2406,6 +2406,22 @@ let runner_config ?session ?tools ctx =
          (fun (_, _, _, _, description) -> description))
     ?parent_session_id:
       (Option.bind session (fun (session : Session.t) -> session.parentID))
+    ?catalog_state:
+      (match (session, ctx.wired) with
+       | Some (session : Session.t), Some wired ->
+           Some
+             (ref
+                (Sqlite_store.instruction_values_load
+                   (Store_wiring.db wired) session.id))
+       | _ -> None)
+    ?on_catalog_state:
+      (match (session, ctx.wired) with
+       | Some (session : Session.t), Some wired ->
+           Some
+             (fun values ->
+               Sqlite_store.instruction_values_save
+                 (Store_wiring.db wired) session.id values)
+       | _ -> None)
     ~config_entries:ctx.config_entries ()
 
 let agent_info ctx agent_id =
