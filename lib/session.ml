@@ -182,10 +182,14 @@ let opt name value fields =
 
 let int64_json value = Json.Number (Int64.to_string value)
 
+(* session/info.ts fromRow: variant defaults to "default" in Info *)
 let model_json (ref : Message.model_ref) =
   Json.Object
-    ([ ("id", Json.String ref.id); ("providerID", Json.String ref.providerID) ]
-    |> opt "variant" (Option.map (fun v -> Json.String v) ref.variant))
+    [
+      ("id", Json.String ref.id);
+      ("providerID", Json.String ref.providerID);
+      ("variant", Json.String (Option.value ref.variant ~default:"default"));
+    ]
 
 let fork_json fork =
   Json.Object

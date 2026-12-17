@@ -2124,6 +2124,8 @@ let fff_enabled () =
    the service graph for the simulation backend. *)
 let simulation_enabled () = truthy_env "OPENCODE_SIMULATE"
 
+let integrations_activated = ref false
+
 (* mini-host.ts startup.showTiming: OPENCODE_SHOW_TTFD 1/true. *)
 let show_ttfd () = truthy_env "OPENCODE_SHOW_TTFD"
 
@@ -2176,7 +2178,17 @@ let catalog_fetch_of (paths : Global_paths.t) =
 let load_catalog (paths : Global_paths.t) =
   (* Simulation backend (simulation/src/backend): the models route
      answers an empty catalog; providers come from seeded config. *)
-  if simulation_enabled () then []
+  if simulation_enabled () then begin
+    (* OPENCODE_DRIVE set: DriveManifest.resolve runs at backend
+       startup; an invalid manifest aborts with its message. *)
+    (match Sys.getenv_opt "OPENCODE_DRIVE" with
+    | Some _ -> (
+        match Drive_manifest.resolve () with
+        | Ok _ -> ()
+        | Error error -> failwith error.Drive_manifest.message)
+    | None -> ());
+    []
+  end
   else
   let options, fetch = catalog_fetch_of paths in
   match Catalog_fetch.get fetch with
@@ -2379,7 +2391,8 @@ let load_context ?(defer_plugins = false) () =
     ctx.catalog <- finalize_catalog catalog;
     ctx.plugin_commands <- plugin_commands;
     ctx.plugin_default_model <- plugin_default_model;
-    ctx.plugin_wiring <- plugin_wiring
+    ctx.plugin_wiring <- plugin_wiring;
+    integrations_activated := true
   in
   if defer_plugins then
     (* Server plugins (npm install + JS host setup) load off the
@@ -8393,7 +8406,11 @@ let auth_connections ctx id =
 (* integration.list equivalent: built-in console/plan/plugin
    integrations, then catalog/configured/credential-only providers
    with key+env methods. Names prefer config, then catalog. *)
-let auth_integrations_of ~config ~entries ~catalog ~credentials :
+(* models-dev plugin activation registers catalog integrations
+   (plugin/models-dev.ts integration.transform); before activation
+   only builtin/configured/credential integrations exist, so e.g.
+   anthropic is IntegrationNotFound until plugins load. *)
+let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
     Auth_login.integration list =
   let configured = Option.value config.Config.providers ~default:[] in
   let env_names id =
@@ -8431,10 +8448,13 @@ let auth_integrations_of ~config ~entries ~catalog ~credentials :
   let known = List.map (fun item -> item.Auth_login.id) builtin in
   let extra_ids =
     List.sort_uniq String.compare
-      (known_provider_ids
-      @ List.map
-         (fun (snapshot : Models_catalog.snapshot) -> snapshot.provider.id)
-         catalog
+      ((if activated then
+          known_provider_ids
+          @ List.map
+              (fun (snapshot : Models_catalog.snapshot) ->
+                snapshot.provider.id)
+              catalog
+        else [])
       @ List.map fst configured
       @ List.map
           (fun (entry : Credential.entry) -> entry.integration_id)
@@ -8459,7 +8479,7 @@ let auth_integrations_of ~config ~entries ~catalog ~credentials :
         extra_ids)
 
 let auth_integrations ctx =
-  auth_integrations_of ~config:ctx.config ~entries:ctx.config_entries
+  auth_integrations_of ~activated:!integrations_activated ~config:ctx.config ~entries:ctx.config_entries
     ~catalog:ctx.catalog ~credentials:ctx.credentials
 
 let auth_credential_create ctx ?label ?activate ~integration_id value =
@@ -9333,7 +9353,7 @@ let auth_export_command args =
           let result =
             Auth_login.export_output ~tty:(Unix.isatty Unix.stdout)
               ~integrations:
-                (auth_integrations_of ~config ~entries ~catalog
+                (auth_integrations_of ~activated:!integrations_activated ~config ~entries ~catalog
                    ~credentials)
               ~target:
                 (match parsed.positionals with

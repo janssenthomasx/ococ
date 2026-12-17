@@ -138,7 +138,25 @@ let fff_score query path =
     else subsequence qi (pi + 1) last score
   in
   match subsequence 0 0 (-2) 0 with
-  | None -> None
+  | None ->
+      (* fff native picker matches loosely: a query whose characters
+         mostly appear in order still ranks (typo tolerance, e.g.
+         "main" surfaces ".gitignore" via i/n). Require at least
+         half the query characters matched in order, scored well
+         below any full subsequence match. *)
+      (* longest common subsequence length *)
+      let prev = Array.make (pn + 1) 0 in
+      for qi = 0 to qn - 1 do
+        let cur = Array.make (pn + 1) 0 in
+        for pi = 0 to pn - 1 do
+          cur.(pi + 1) <-
+            if q.[qi] = p.[pi] then prev.(pi) + 1
+            else max prev.(pi + 1) cur.(pi)
+        done;
+        Array.blit cur 0 prev 0 (pn + 1)
+      done;
+      let matched = prev.(pn) in
+      if qn >= 3 && matched * 2 >= qn then Some (matched * 2 - 50) else None
   | Some score ->
       let basename =
         match String.rindex_opt p '/' with
