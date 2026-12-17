@@ -2088,11 +2088,25 @@ let truthy_env name =
   | Some value -> value = "1" || String.lowercase_ascii value = "true"
   | None -> false
 
+(* server-process.ts: `truthy(A ?? B)` — when A is set at all
+   (even to a non-truthy value) B is ignored. *)
+let truthy_env_fallback first second =
+  match Sys.getenv_opt first with
+  | Some _ -> truthy_env first
+  | None -> truthy_env second
+
 (* server-process.ts config/instructions env gates. *)
 let project_config_enabled () =
   not
-    (truthy_env "OPENCODE_CONFIG_PROJECT_DISABLE"
-    || truthy_env "OPENCODE_DISABLE_PROJECT_CONFIG")
+    (truthy_env_fallback "OPENCODE_CONFIG_PROJECT_DISABLE"
+       "OPENCODE_DISABLE_PROJECT_CONFIG")
+
+(* fs.filewatcher gate: OPENCODE_FILEWATCHER_DISABLE ??
+   OPENCODE_DISABLE_FILEWATCHER (server-process.ts, tui watch.ts). *)
+let filewatcher_enabled () =
+  not
+    (truthy_env_fallback "OPENCODE_FILEWATCHER_DISABLE"
+       "OPENCODE_DISABLE_FILEWATCHER")
 
 let claude_skills_enabled () =
   not
@@ -2104,15 +2118,17 @@ let claude_prompt_enabled () =
     (truthy_env "OPENCODE_DISABLE_CLAUDE_CODE"
     || truthy_env "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT")
 
-let discover_sources paths start =
-  Config_discovery.discover ~paths ~start
-    ~project_enabled:(project_config_enabled ())
-    ~claude_enabled:(claude_skills_enabled ()) ()
-
 let env_nonempty name =
   match Sys.getenv_opt name with
   | Some value when value <> "" -> Some value
   | _ -> None
+
+let discover_sources paths start =
+  Config_discovery.discover ~paths ~start
+    ~project_enabled:(project_config_enabled ())
+    ~claude_enabled:(claude_skills_enabled ())
+    (* server-process.ts config.file: OPENCODE_CONFIG explicit file *)
+    ?explicit:(env_nonempty "OPENCODE_CONFIG") ()
 
 (* Models catalog through Catalog_fetch, wired as server-process.ts
    wires ModelsDev options: OPENCODE_MODELS_URL source,
@@ -9855,6 +9871,8 @@ let config_watch_snapshot sources =
   List.sort compare !files
 
 let start_config_watcher ctx ~paths ~directory =
+  if not (filewatcher_enabled ()) then ()
+  else
   ignore
     (Thread.create
        (fun () ->
@@ -11721,8 +11739,14 @@ let mcp_logout_command args =
                 print_endline message;
                 0
             | Error message ->
-                prerr_endline ("Error: " ^ message);
-                1))
+                raise
+                  (handler_fail message
+                     [ "at <anonymous> \
+                        (/$bunfs/root/chunk-c44mwh5r.js:2:1066)";
+                       "at cli.mcp.logout \
+                        (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+                       "at cli.mcp.logout (definition) \
+                        (/$bunfs/root/chunk-c44mwh5r.js:2:1303)" ])))
 
 let mcp_command args =
   parent_dispatch ~help:mcp_help ~command:"opencode mcp"
@@ -12789,36 +12813,11 @@ let debug_agents_command args =
 let config_entry_json = function
   | Config_load.Document { path; info } ->
       Json.Object
-        ([
-           ("type", Json.String "document");
-           ( "info",
-             Json.Object
-               (info.Config.extra
-               @ (match info.model with
-                  | Some ref ->
-                      [
-                        ( "model",
-                          Json.String
-                            (ref.provider_id ^ "/" ^ ref.model_id
-                            ^
-                            match ref.variant with
-                            | Some variant -> "#" ^ variant
-                            | None -> "") );
-                      ]
-                  | None -> [])
-               @
-               (match info.plugins with
-                | Some plugins -> [ ("plugins", Json.Array plugins) ]
-                | None -> [])
-               @
-               match info.policies with
-               | Some policies -> [ ("policies", Json.Array policies) ]
-               | None -> []) );
-         ]
-        @
-        match path with
-        | Some path -> [ ("path", Json.String path) ]
-        | None -> [])
+        ([ ("type", Json.String "document") ]
+        @ (match path with
+           | Some path -> [ ("path", Json.String path) ]
+           | None -> [])
+        @ [ ("info", Config.info_to_json info) ])
   | Config_load.Directory path ->
       Json.Object
         [ ("type", Json.String "directory"); ("path", Json.String path) ]

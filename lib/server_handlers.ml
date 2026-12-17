@@ -124,6 +124,15 @@ let invalid_request ?field message =
      | None -> [])
     message
 
+(* Payload decode failures (Effect HttpApi): message first, then
+   kind:"Payload" — verified against v2.5.1 api command. *)
+let payload_error message =
+  Http_server.json_response ~status:400
+    (Json.Object
+       [ ("_tag", Json.String "InvalidRequestError");
+         ("message", Json.String message);
+         ("kind", Json.String "Payload") ])
+
 let invalid_cursor message = error "InvalidCursorError" [] message
 
 (* --- base64url (message/list cursors) --- *)
@@ -186,9 +195,8 @@ let parse_body (request : Http_server.request) =
   else
     match Json.parse body with
     | Ok (Json.Object _ as value) -> Ok value
-    | Ok _ -> Error (invalid_request "Request body must be a JSON object")
-    | Error parse_error ->
-        Error (invalid_request (Json.error_to_string parse_error))
+    | Ok _ -> Error (payload_error "Expected object")
+    | Error _ -> Error (payload_error "Expected a valid JSON body")
 
 let string_field payload name =
   match Json.find name payload with

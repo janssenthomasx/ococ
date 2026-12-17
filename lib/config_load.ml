@@ -1661,24 +1661,11 @@ let normalize_legacy value =
            remove "watcher"
        | None -> ());
       (match get "identities" with
-       | Some (Json.Object entries) ->
-           let kept =
-             List.filter
-               (fun (name, entry) ->
-                 match entry with
-                 | Json.Object _ -> true
-                 | _ ->
-                     diagnose Invalid [ "identities"; name ]
-                       "skipped malformed recognized value";
-                     false)
-               entries
-           in
-           set "identities" (Json.Object kept)
+       | Some (Json.Object _) | None -> ()
        | Some _ ->
            diagnose Invalid [ "identities" ]
              "skipped malformed recognized value";
-           remove "identities"
-       | None -> ());
+           remove "identities");
       (match get "skills" with
        | Some (Json.Object _) | Some (Json.Array _) | None -> ()
        | Some _ ->
@@ -1849,50 +1836,240 @@ let normalize_legacy value =
            diagnose Invalid [ "warming" ]
              "skipped malformed recognized value";
            remove "warming");
-      (match get "references" with
-       | Some (Json.Object entries) ->
-           let valid_entry = function
-             | Json.String _ -> true
-             | Json.Object fields ->
-                 let has_string key =
-                   match List.assoc_opt key fields with
-                   | Some (Json.String _) -> true
-                   | _ -> false
-                 in
-                 let optional_ok key valid =
-                   match List.assoc_opt key fields with
-                   | None -> true
-                   | Some value -> valid value
-                 in
-                 (has_string "repository" || has_string "path")
-                 && optional_ok "branch" string_leaf
-                 && optional_ok "description" string_leaf
-                 && optional_ok "hidden" bool_leaf
-             | _ -> false
-           in
-           let kept =
-             List.filter
-               (fun (name, entry) ->
-                 if valid_entry entry then true
-                 else begin
-                   diagnose Invalid [ "references"; name ]
-                     "skipped malformed recognized value";
-                   false
-                 end)
-               entries
-           in
-           if entries <> [] && kept = [] then remove "references"
-           else set "references" (Json.Object kept)
-       | _ -> ());
       (match get "enterprise" with
        | Some (Json.Object fields) -> (
+           (* Schema.Struct: unknown keys stripped; an invalid url
+              drops the whole enterprise object (verified against
+              v2.5.1 debug config). *)
            match List.assoc_opt "url" fields with
-           | Some (Json.String _) | None -> ()
+           | Some (Json.String _ as url) ->
+               set "enterprise" (Json.Object [ ("url", url) ])
+           | None -> set "enterprise" (Json.Object [])
            | Some _ ->
                diagnose Invalid [ "enterprise"; "url" ]
                  "skipped malformed recognized value";
-               set "enterprise"
-                 (Json.Object (List.remove_assoc "url" fields)))
+               remove "enterprise")
+       | Some _ ->
+           diagnose Invalid [ "enterprise" ]
+             "skipped malformed recognized value";
+           remove "enterprise"
+       | None -> ());
+      (* --- entry-level schemas (schema/config/{command,plugin,
+         identity,reference}.ts): a malformed entry drops whole
+         (not leaf-wise), unknown keys are stripped, and an empty
+         collection is kept. Verified against v2.5.1 debug config:
+         commands {} / references {} / plugins [] / identities {}
+         all survive when every entry is invalid. --- *)
+      let keep_keys keys fields =
+        List.filter (fun (key, _) -> List.mem key keys) fields
+      in
+      let optional_string fields key =
+        match List.assoc_opt key fields with
+        | None | Some (Json.String _) -> true
+        | Some _ -> false
+      in
+      let optional_bool fields key =
+        match List.assoc_opt key fields with
+        | None | Some (Json.Bool _) -> true
+        | Some _ -> false
+      in
+      let no_chars chars text =
+        text <> ""
+        && String.for_all (fun c -> not (String.contains chars c)) text
+      in
+      let selection_ok = function
+        | Json.Object fields ->
+            (match List.assoc_opt "providerID" fields with
+             | Some (Json.String provider) -> no_chars "/#" provider
+             | _ -> false)
+            && (match List.assoc_opt "model" fields with
+                | Some (Json.String model) -> no_chars "#" model
+                | _ -> false)
+            && (match List.assoc_opt "variant" fields with
+                | None -> true
+                | Some (Json.String variant) -> no_chars "#" variant
+                | Some _ -> false)
+        | _ -> false
+      in
+      (match get "commands" with
+       | Some (Json.Object entries) ->
+           let kept =
+             List.filter_map
+               (fun (name, entry) ->
+                 match entry with
+                 | Json.Object fields
+                   when (match List.assoc_opt "template" fields with
+                         | Some (Json.String _) -> true
+                         | _ -> false)
+                        && optional_string fields "description"
+                        && optional_string fields "agent"
+                        && optional_bool fields "subagent"
+                        && optional_bool fields "subtask"
+                        && (match List.assoc_opt "model" fields with
+                            | None -> true
+                            | Some model -> selection_ok model) ->
+                     Some
+                       ( name,
+                         Json.Object
+                           (keep_keys
+                              [ "template"; "description"; "agent";
+                                "model"; "subagent"; "subtask" ]
+                              fields) )
+                 | _ ->
+                     diagnose Invalid [ "commands"; name ]
+                       "skipped malformed recognized value";
+                     None)
+               entries
+           in
+           set "commands" (Json.Object kept)
+       | _ -> ());
+      (match get "plugins" with
+       | Some (Json.Array items) ->
+           let kept =
+             List.filter_map
+               (fun (index, item) ->
+                 match item with
+                 | Json.String _ -> Some item
+                 | Json.Object fields
+                   when (match List.assoc_opt "package" fields with
+                         | Some (Json.String _) -> true
+                         | _ -> false)
+                        && (match List.assoc_opt "options" fields with
+                            | None | Some (Json.Object _) -> true
+                            | Some _ -> false) ->
+                     Some
+                       (Json.Object
+                          (keep_keys [ "package"; "options" ] fields))
+                 | _ ->
+                     diagnose Invalid [ "plugins"; string_of_int index ]
+                       "skipped malformed recognized value";
+                     None)
+               (List.mapi (fun index item -> (index, item)) items)
+           in
+           set "plugins" (Json.Array kept)
+       | Some _ ->
+           diagnose Invalid [ "plugins" ]
+             "skipped malformed recognized value";
+           remove "plugins"
+       | None -> ());
+      (match get "identities" with
+       | Some (Json.Object entries) ->
+           let required_string fields key =
+             match List.assoc_opt key fields with
+             | Some (Json.String _) -> true
+             | _ -> false
+           in
+           let kept =
+             List.filter_map
+               (fun (name, entry) ->
+                 let valid =
+                   match entry with
+                   | Json.Object fields -> (
+                       match List.assoc_opt "type" fields with
+                       | Some (Json.String "oidc") ->
+                           required_string fields "name"
+                           && required_string fields "issuer"
+                           && required_string fields "client_id"
+                           && optional_string fields "client_secret"
+                           && optional_string fields "scope"
+                           && optional_string fields "redirect_uri"
+                           && (match List.assoc_opt "token" fields with
+                               | None
+                               | Some
+                                   (Json.String ("access" | "id")) ->
+                                   true
+                               | Some _ -> false)
+                           && (match
+                                 List.assoc_opt "callback_port" fields
+                               with
+                               | None -> true
+                               | Some (Json.Number text) -> (
+                                   match float_of_string_opt text with
+                                   | Some value ->
+                                       Float.is_integer value
+                                       && value >= 1. && value <= 65535.
+                                   | None -> false)
+                               | Some _ -> false)
+                       | Some (Json.String "command") ->
+                           required_string fields "name"
+                           && (match List.assoc_opt "command" fields with
+                               | Some (Json.Array items) ->
+                                   List.for_all
+                                     (function
+                                       | Json.String _ -> true
+                                       | _ -> false)
+                                     items
+                               | _ -> false)
+                       | _ -> false)
+                   | _ -> false
+                 in
+                 if valid then
+                   match entry with
+                   | Json.Object fields ->
+                       Some
+                         ( name,
+                           Json.Object
+                             (keep_keys
+                                [ "type"; "name"; "issuer"; "client_id";
+                                  "client_secret"; "scope"; "token";
+                                  "callback_port"; "redirect_uri";
+                                  "command" ]
+                                fields) )
+                   | _ -> None
+                 else begin
+                   diagnose Invalid [ "identities"; name ]
+                     "skipped malformed recognized value";
+                   None
+                 end)
+               entries
+           in
+           set "identities" (Json.Object kept)
+       | _ -> ());
+      (match get "references" with
+       | Some (Json.Object entries) ->
+           (* Union order String | Git | Local: an entry with both
+              repository and path decodes as Git, path stripped. *)
+           let kept =
+             List.filter_map
+               (fun (name, entry) ->
+                 let decoded =
+                   match entry with
+                   | Json.String _ -> Some entry
+                   | Json.Object fields
+                     when (match List.assoc_opt "repository" fields with
+                           | Some (Json.String _) -> true
+                           | _ -> false)
+                          && optional_string fields "branch"
+                          && optional_string fields "description"
+                          && optional_bool fields "hidden" ->
+                       Some
+                         (Json.Object
+                            (keep_keys
+                               [ "repository"; "branch"; "description";
+                                 "hidden" ]
+                               fields))
+                   | Json.Object fields
+                     when (match List.assoc_opt "path" fields with
+                           | Some (Json.String _) -> true
+                           | _ -> false)
+                          && optional_string fields "description"
+                          && optional_bool fields "hidden" ->
+                       Some
+                         (Json.Object
+                            (keep_keys
+                               [ "path"; "description"; "hidden" ]
+                               fields))
+                   | _ -> None
+                 in
+                 match decoded with
+                 | Some value -> Some (name, value)
+                 | None ->
+                     diagnose Invalid [ "references"; name ]
+                       "skipped malformed recognized value";
+                     None)
+               entries
+           in
+           set "references" (Json.Object kept)
        | _ -> ());
       (* --- deep schemas: experimental / agents / providers
          (schema/config/{experimental,agent,provider}.ts).

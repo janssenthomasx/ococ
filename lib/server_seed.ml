@@ -935,31 +935,8 @@ let seed state input = seed_with_mcp_prompts state input []
 let entry_json = function
   | Config_load.Document { path; info } ->
       obj
-        ([ ("type", str "document");
-           ( "info",
-             obj
-               (info.Config.extra
-               @ (match info.model with
-                  | Some ref ->
-                      [
-                        ( "model",
-                          str
-                            (ref.provider_id ^ "/" ^ ref.model_id
-                            ^
-                            match ref.variant with
-                            | Some variant -> "#" ^ variant
-                            | None -> "") );
-                      ]
-                  | None -> [])
-               @ (match info.plugins with
-                  | Some plugins -> [ ("plugins", Json.Array plugins) ]
-                  | None -> [])
-               @
-               match info.policies with
-               | Some policies ->
-                   [ ("policies", Json.Array (List.filter_map normalize_policy policies)) ]
-               | None -> []) ) ]
-        @ opt_string "path" path)
+        ([ ("type", str "document") ] @ opt_string "path" path
+        @ [ ("info", Config.info_to_json info) ])
   | Config_load.Directory path ->
       obj [ ("type", str "directory"); ("path", str path) ]
 

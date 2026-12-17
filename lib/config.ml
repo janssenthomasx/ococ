@@ -122,6 +122,7 @@ let empty =
 
 let extra_fields =
   [
+    "enterprise";
     "watcher";
     "formatter";
     "lsp";
@@ -680,3 +681,152 @@ let merge entries =
         [] entries
       |> List.rev;
   }
+
+
+(* Config.Info encode in schema field order (schema/config.ts),
+   for debug config / config.get entry documents. The model
+   selection encodes in explicit {providerID, model, variant}
+   form, as the original's Selection decode produces. *)
+let selection_to_json (ref : Model_ref.t) =
+  Json.Object
+    ([ ("providerID", Json.String ref.provider_id);
+       ("model", Json.String ref.model_id) ]
+    @
+    match ref.variant with
+    | Some variant -> [ ("variant", Json.String variant) ]
+    | None -> [])
+
+let permission_rule_to_json rule =
+  Json.Object
+    [ ("action", Json.String rule.action);
+      ("resource", Json.String rule.resource);
+      ( "effect",
+        Json.String
+          (match rule.effect with
+           | Allow -> "allow"
+           | Deny -> "deny"
+           | Ask -> "ask") ) ]
+
+let info_to_json info =
+  let opt name value = match value with Some v -> [ (name, v) ] | None -> [] in
+  let opt_string name value =
+    opt name (Option.map (fun v -> Json.String v) value)
+  in
+  let opt_bool name value = opt name (Option.map (fun v -> Json.Bool v) value) in
+  let opt_strings name value =
+    opt name
+      (Option.map
+         (fun items -> Json.Array (List.map (fun v -> Json.String v) items))
+         value)
+  in
+  let extra name = List.assoc_opt name info.extra in
+  let agent_to_json (agent : agent) =
+    Json.Object
+      (opt "model" (Option.map selection_to_json agent.model)
+      @ opt "request" agent.request
+      @ opt_string "system" agent.system
+      @ opt_string "description" agent.description
+      @ opt_string "mode" agent.mode
+      @ opt_bool "hidden" agent.hidden
+      @ opt_string "color" agent.color
+      @ opt "steps"
+          (Option.map (fun v -> Json.Number (string_of_int v)) agent.steps)
+      @ opt_bool "disabled" agent.disabled
+      @ opt "permissions"
+          (Option.map
+             (fun rules -> Json.Array (List.map permission_rule_to_json rules))
+             agent.permissions))
+  in
+  let provider_to_json (provider : provider) =
+    Json.Object
+      (opt_string "canonical" provider.canonical
+      @ opt_string "name" provider.name
+      @ opt_strings "env" provider.env
+      @ opt_string "package" provider.package
+      @ opt "compatibility" provider.compatibility
+      @ opt "settings" provider.settings
+      @ opt "headers"
+          (Option.map
+             (fun fields ->
+               Json.Object
+                 (List.map (fun (k, v) -> (k, Json.String v)) fields))
+             provider.headers)
+      @ opt "body" provider.body
+      @ opt_string "identity" provider.identity
+      @ opt "discovery" provider.discovery
+      @ opt "models"
+          (Option.map (fun models -> Json.Object models) provider.models))
+  in
+  let formatter_to_json = function
+    | Formatter_bool value -> Json.Bool value
+    | Formatter_entries entries ->
+        Json.Object
+          (List.map
+             (fun (name, entry) ->
+               ( name,
+                 Json.Object
+                   (opt_bool "disabled" entry.disabled
+                   @ opt_strings "command" entry.command
+                   @ opt "environment"
+                       (Option.map
+                          (fun fields ->
+                            Json.Object
+                              (List.map
+                                 (fun (k, v) -> (k, Json.String v))
+                                 fields))
+                          entry.environment)
+                   @ opt_strings "extensions" entry.extensions) ))
+             entries)
+  in
+  Json.Object
+    (opt_string "$schema" info.schema
+    @ opt_string "shell" info.shell
+    @ opt "model" (Option.map selection_to_json info.model)
+    @ opt_string "default_agent" info.default_agent
+    @ opt_string "update" info.update
+    @ opt_string "share" info.share
+    @ opt "enterprise" (extra "enterprise")
+    @ opt_string "username" info.username
+    @ opt_string "timezone" info.timezone
+    @ opt_bool "automations" info.automations
+    @ opt "permissions"
+        (Option.map
+           (fun rules -> Json.Array (List.map permission_rule_to_json rules))
+           info.permissions)
+    @ opt "policies"
+        (Option.map (fun items -> Json.Array items) info.policies)
+    @ opt "agents"
+        (Option.map
+           (fun agents ->
+             Json.Object
+               (List.map (fun (name, a) -> (name, agent_to_json a)) agents))
+           info.agents)
+    @ opt_bool "snapshots" info.snapshots
+    @ opt "watcher" (extra "watcher")
+    @ opt "formatter" (Option.map formatter_to_json info.formatter)
+    @ opt "lsp" (extra "lsp")
+    @ opt "media" (extra "media")
+    @ opt "tool_output" (extra "tool_output")
+    @ opt "mcp" (extra "mcp")
+    @ opt "compaction" (extra "compaction")
+    @ opt_strings "skills" info.skills
+    @ opt "commands"
+        (Option.map (fun entries -> Json.Object entries) info.commands)
+    @ opt_strings "instructions" info.instructions
+    @ opt "references" (extra "references")
+    @ opt "websearch" (extra "websearch")
+    @ opt "plugins"
+        (Option.map (fun items -> Json.Array items) info.plugins)
+    @ opt "worktree" (extra "worktree")
+    @ opt "warming" (extra "warming")
+    @ opt "providers"
+        (Option.map
+           (fun providers ->
+             Json.Object
+               (List.map
+                  (fun (name, p) -> (name, provider_to_json p))
+                  providers))
+           info.providers)
+    @ opt "identities"
+        (Option.map (fun entries -> Json.Object entries) info.identities)
+    @ opt "experimental" (extra "experimental"))

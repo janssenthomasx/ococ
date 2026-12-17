@@ -48,14 +48,22 @@ let unavailable ?service message =
      | None -> [])
     message
 
+(* Payload decode failures: message first, then kind:"Payload". *)
+let payload_error message =
+  json ~status:400
+    (Json.Object
+       [ ("_tag", Json.String "InvalidRequestError");
+         ("message", Json.String message);
+         ("kind", Json.String "Payload") ])
+
 let parse_body (request : Http_server.request) =
   let body = Http_server.trim request.body in
   if body = "" then Ok (Json.Object [])
   else
     match Json.parse body with
     | Ok (Json.Object _ as value) -> Ok value
-    | Ok _ -> Error (invalid "Request body must be a JSON object")
-    | Error parse_error -> Error (invalid (Json.error_to_string parse_error))
+    | Ok _ -> Error (payload_error "Expected object")
+    | Error _ -> Error (payload_error "Expected a valid JSON body")
 
 let string_field payload name =
   match Json.find name payload with
