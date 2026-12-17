@@ -15,8 +15,8 @@ let () =
   check "mode sqrequest"
     (Sqrequest.mode_of_string (Some "sqrequest")
      = Sqrequest.Sqrequest_only);
-  check "mode bun case"
-    (Sqrequest.mode_of_string (Some "BUN") = Sqrequest.Bun_only);
+  check "mode bun removed, behaves as auto"
+    (Sqrequest.mode_of_string (Some "BUN") = Sqrequest.Auto);
   check "mode unknown auto"
     (Sqrequest.mode_of_string (Some "wat") = Sqrequest.Auto);
   (* frame codec *)
@@ -72,44 +72,17 @@ let () =
   (match Provider_transport.send_collect request with
    | Error _ -> ()
    | Ok _ -> check "missing sqrequest must fail" false);
-  (* auto: failing sqrequest falls back pre-chunk (bun or curl)
-     against a loopback server *)
+  (* auto: a failing sqrequest is final, no fallback retry on
+     another engine *)
   let bad_sq = Filename.concat dir "sqrequest-bad" in
   write_script bad_sq "#!/bin/sh\ncat >/dev/null\necho boom >&2\nexit 1\n";
   Unix.putenv "OPENCODE_SQREQUEST" bad_sq;
   Unix.putenv "OPENCODE_TRANSPORT" "auto";
-  let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  Unix.setsockopt sock Unix.SO_REUSEADDR true;
-  Unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
-  Unix.listen sock 4;
-  let port =
-    match Unix.getsockname sock with
-    | Unix.ADDR_INET (_, port) -> port
-    | _ -> failwith "getsockname"
-  in
-  (match Unix.fork () with
-   | 0 ->
-       let client, _ = Unix.accept sock in
-       let buf = Bytes.create 65536 in
-       let _ = Unix.read client buf 0 (Bytes.length buf) in
-       let response =
-         "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\
-          content-length: 2\r\nconnection: close\r\n\r\nok"
-       in
-       ignore
-         (Unix.write_substring client response 0
-            (String.length response));
-       Unix.close client;
-       exit 0
-   | pid ->
-       Unix.close sock;
-       let request =
-         Provider_transport.make_request
-           ~url:(Printf.sprintf "http://127.0.0.1:%d/" port)
-           ~body:"{}" ()
-       in
-       (match Provider_transport.send_collect request with
-        | Ok (_, body) -> check "fallback body" (body = "ok")
-        | Error e -> check ("fallback send: " ^ e.message) false);
-       ignore (Unix.waitpid [] pid));
+  (match Provider_transport.send_collect request with
+   | Error _ -> ()
+   | Ok _ -> check "failing sqrequest must not fall back" false);
+  check "engine stays sqrequest after failure"
+    (match !Sqrequest.last_engine with
+     | Some (Sqrequest.Sqrequest _) -> true
+     | _ -> false);
   print_endline "test_sqinteg ok"

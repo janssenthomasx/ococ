@@ -416,30 +416,21 @@ let error_of_response ~url ~status ~headers body =
    Bun's fetch TLS/HTTP fingerprint. The opencode free gateway
    keys its usage limit on that fingerprint: the identical
    request (URL, headers, body) sent through curl or Node fetch
-   is refused with FreeUsageLimitError while Bun fetch succeeds
-   (verified by replaying captured requests through all three).
-   So when a system [bun] is available the request goes through a
-   Bun fetch host subprocess, exactly like the codemode/plugin JS
-   host; otherwise it falls back to curl. The secret never
-   appears in argv either way: the fetch host reads a JSON meta
-   line (url, method, headers) plus the body from stdin and
-   streams back a curl -i shaped response. *)
-
-let bun_path_cache : string option option ref = ref None
-
-let find_bun () =
-  match !bun_path_cache with
-  | Some cached -> cached
-  | None ->
-      let found = Bun_path.find () in
-      bun_path_cache := Some found;
-      found
+   is refused with FreeUsageLimitError while the Bun-shaped
+   request succeeds (verified by replaying captured requests
+   through all three). So provider requests go through
+   sqrequest, the standalone OCaml program that reproduces
+   that request shape, when it is found; otherwise they fall
+   back to system curl. The secret never appears in argv
+   either way: sqrequest reads a JSON meta line (url, method,
+   headers) plus the body from stdin and streams back a
+   curl -i shaped response. *)
 
 (* Falling back to curl for an opencode free model must not be
-   silent: the gateway keys the free limit on Bun's fingerprint,
-   so a curl request can hang in headers until the 300s timeout
-   with no output (field report: run CLI hung 60s+ while serve,
-   whose PATH had bun, worked). Warn once, visibly. *)
+   silent: the gateway keys the free limit on the Bun-shaped
+   fingerprint sqrequest reproduces, so a curl request can hang
+   in headers until the 300s timeout with no output. Warn once,
+   visibly. *)
 let free_fallback_warned = ref false
 
 let is_free_request (request : request) =
@@ -463,7 +454,9 @@ let warn_free_fallback request =
   if (not !free_fallback_warned) && is_free_request request then begin
     free_fallback_warned := true;
     Printf.eprintf
-      "opencode: bun not found (searched PATH, ~/.bun/bin, ~/.local/bin,        /usr/local/bin); falling back to curl. Free models need bun and may        hang or hit the free usage limit without it. Install bun:        https://bun.sh\n%!"
+      "opencode: using curl for a free model; free models need \
+       sqrequest (bundled next to the executable) and may hang or \
+       hit the free usage limit over curl.\n%!"
   end
 
 (* Effect's HttpClient tracer headers, present on every original
@@ -483,27 +476,6 @@ let trace_headers () =
     ("b3", Printf.sprintf "%s-%s-1-%s" trace_id span_id parent_id);
     ("traceparent", Printf.sprintf "00-%s-%s-01" trace_id span_id);
   ]
-
-let fetch_host_script =
-  "(async()=>{const chunks=[];for await(const c of process.stdin)chunks.push(c);"
-  ^ "const buf=Buffer.concat(chunks);const nl=buf.indexOf(10);"
-  ^ "const meta=JSON.parse(buf.subarray(0,nl).toString());"
-  ^ "const body=buf.subarray(nl+1);"
-  ^ "const init={method:meta.method,headers:meta.headers};"
-  ^ "if(meta.method!=='GET'&&meta.method!=='HEAD')init.body=body;"
-  ^ "let res;try{res=await fetch(meta.url,init);}"
-  ^ "catch(e){const code=(e&&e.cause&&e.cause.code)||(e&&e.code)||'';"
-  ^ "process.stderr.write(String((e&&e.message)||e)+(code?' ('+code+')':''));"
-  ^ "process.exit(1);}"
-  ^ "let head='HTTP/1.1 '+res.status+' '+(res.statusText||'')+'\\r\\n';"
-  ^ "res.headers.forEach((v,k)=>{head+=k+': '+v+'\\r\\n';});"
-  ^ "head+='\\r\\n';process.stdout.write(head);"
-  ^ "if(res.body){const reader=res.body.getReader();"
-  ^ "for(;;){const{done,value}=await reader.read();if(done)break;"
-  ^ "if(!process.stdout.write(Buffer.from(value)))"
-  ^ "await new Promise(r=>process.stdout.once('drain',r));}}"
-  ^ "})().catch(e=>{process.stderr.write(String((e&&e.message)||e));"
-  ^ "process.exit(1);});"
 
 let json_escape value =
   let buf = Buffer.create (String.length value + 8) in
@@ -538,536 +510,12 @@ let fetch_meta (request : request) headers =
     (json_escape request.url) (json_escape request.method_)
     (fetch_headers_fields headers)
 
-(* --- resident Bun fetch host (multiplexed) ---
-
-   One long-lived [bun -e] host serves every provider request
-   instead of spawning Bun per request (50-100ms and a fresh
-   ~14MB RSS each time, title/main/compaction alike). The fetch
-   itself is byte-identical to the one-off host above, so the
-   free-model Bun TLS fingerprint path is unchanged; only the
-   framing around it differs:
-
-     OCaml -> host : {"id":N,"url":..,"method":..,"headers":{..},
-                      "body_len":M}\n <M raw body bytes>
-                     {"id":N,"cancel":true}\n
-     host -> OCaml : {"id":N,"type":"head","status":S,
-                      "headers":[[k,v],..]}\n
-                     {"id":N,"type":"chunk","len":M}\n <M raw bytes>
-                     {"id":N,"type":"end"}\n
-                     {"id":N,"type":"error","message":..}\n
-
-   A reader thread demultiplexes frames into per-request queues;
-   the requesting thread consumes its queue through the same
-   response state machine as the spawn engine. Memory is bounded
-   for low-spec machines: one host process, at most
-   [pool_max_active] concurrent requests (overflow falls back to
-   a one-off spawn), and at most [pool_queue_cap] queued response
-   bytes per request before the reader applies backpressure.
-   OPENCODE_BUN_HOST=0 disables pooling (one-off spawn per
-   request, the previous behaviour). *)
-
-let pool_enabled () =
-  match Sys.getenv_opt "OPENCODE_BUN_HOST" with
-  | Some ("0" | "false") -> false
-  | _ -> true
-
-let pool_max_active = 8
-let pool_queue_cap = 4 * 1024 * 1024
-
-let pool_host_script =
-  {js|(async()=>{
-const controllers=new Map();
-let buf=Buffer.alloc(0);
-let writeChain=Promise.resolve();
-function send(obj,payload){
-  const head=Buffer.from(JSON.stringify(obj)+"\n");
-  const data=payload?Buffer.concat([head,payload]):head;
-  writeChain=writeChain.then(()=>new Promise(r=>{
-    if(process.stdout.write(data))r();
-    else process.stdout.once('drain',r);
-  }));
-  return writeChain;
-}
-async function handle(meta,body){
-  const ctl=new AbortController();
-  controllers.set(meta.id,ctl);
-  try{
-    const init={method:meta.method,headers:meta.headers,signal:ctl.signal};
-    if(meta.method!=='GET'&&meta.method!=='HEAD')init.body=body;
-    const res=await fetch(meta.url,init);
-    const headers=[];
-    res.headers.forEach((v,k)=>headers.push([k,v]));
-    await send({id:meta.id,type:'head',status:res.status,statusText:res.statusText||'',headers});
-    if(res.body){
-      const reader=res.body.getReader();
-      for(;;){
-        const{done,value}=await reader.read();
-        if(done)break;
-        await send({id:meta.id,type:'chunk',len:value.length},Buffer.from(value));
-      }
-    }
-    await send({id:meta.id,type:'end'});
-  }catch(e){
-    if(!ctl.signal.aborted){
-      const code=(e&&e.cause&&e.cause.code)||(e&&e.code)||'';
-      await send({id:meta.id,type:'error',
-        message:String((e&&e.message)||e)+(code?' ('+code+')':'')});
-    }
-  }finally{
-    controllers.delete(meta.id);
-  }
-}
-process.stdin.on('data',chunk=>{
-  buf=Buffer.concat([buf,chunk]);
-  for(;;){
-    const nl=buf.indexOf(10);
-    if(nl<0)break;
-    let meta;
-    try{meta=JSON.parse(buf.subarray(0,nl).toString());}
-    catch{process.exit(2);}
-    const need=nl+1+(meta.body_len||0);
-    if(buf.length<need)break;
-    const body=Buffer.from(buf.subarray(nl+1,need));
-    buf=buf.subarray(need);
-    if(meta.cancel){
-      const ctl=controllers.get(meta.id);
-      if(ctl)ctl.abort();
-      continue;
-    }
-    handle(meta,body);
-  }
-});
-process.stdin.on('end',()=>process.exit(0));
-})();|js}
-
-type pool_item = Pool_chunk of string | Pool_end | Pool_failed of string
-
-type pool_entry = {
-  id : int;
-  queue : pool_item Queue.t;
-  mutable queue_bytes : int;
-  wake_r : Unix.file_descr;
-  wake_w : Unix.file_descr;
-  mutable cancelled : bool;
-  mutable closed : bool;
-  mutable head_seen : bool;
-  mutable fetch_error : bool;
-  mutable host_died : bool;
-}
-
-type pool_host = {
-  pid : int;
-  stdin_w : Unix.file_descr;
-  stdout_r : Unix.file_descr;
-  err_fd : Unix.file_descr;
-  write_mutex : Mutex.t;
-  entries : (int, pool_entry) Hashtbl.t;
-  entries_mutex : Mutex.t;
-  queue_cond : Condition.t;
-  mutable next_id : int;
-  mutable dead : bool;
-}
-
-let pool_state : pool_host option ref = ref None
-let pool_state_mutex = Mutex.create ()
-let pool_script_override : string option ref = ref None
-
-let pool_write_all fd text =
+let write_all fd text =
   let rec go pos =
     if pos < String.length text then
       go (pos + Unix.write_substring fd text pos (String.length text - pos))
   in
   go 0
-
-(* Enqueue one demultiplexed item and wake its consumer. Chunk
-   items apply backpressure at [pool_queue_cap] queued bytes so a
-   slow consumer cannot grow memory without bound; the wait is
-   released by the consumer draining, cancelling, or the host
-   dying. The wake byte is written under [entries_mutex] so it
-   cannot race the consumer closing the wake pipe. *)
-let pool_enqueue host entry item =
-  Mutex.lock host.entries_mutex;
-  (match item with
-   | Pool_chunk text ->
-       while
-         entry.queue_bytes > pool_queue_cap
-         && (not entry.cancelled) && not host.dead
-       do
-         Condition.wait host.queue_cond host.entries_mutex
-       done;
-       entry.queue_bytes <- entry.queue_bytes + String.length text
-   | Pool_end | Pool_failed _ -> ());
-  if (not entry.cancelled) && not entry.closed then begin
-    Queue.add item entry.queue;
-    (try ignore (Unix.write entry.wake_w (Bytes.of_string "x") 0 1)
-     with Unix.Unix_error _ -> ())
-  end;
-  Mutex.unlock host.entries_mutex
-
-let pool_lookup host id =
-  Mutex.lock host.entries_mutex;
-  let entry = Hashtbl.find_opt host.entries id in
-  Mutex.unlock host.entries_mutex;
-  entry
-
-let pool_remove host entry =
-  Mutex.lock host.entries_mutex;
-  Hashtbl.remove host.entries entry.id;
-  Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex
-
-let pool_err_tail host =
-  try
-    ignore (Unix.lseek host.err_fd 0 Unix.SEEK_SET);
-    let buf = Buffer.create 256 in
-    let chunk = Bytes.create 1024 in
-    let rec go () =
-      match Unix.read host.err_fd chunk 0 (Bytes.length chunk) with
-      | 0 -> Buffer.contents buf
-      | n ->
-          Buffer.add_subbytes buf chunk 0 n;
-          go ()
-    in
-    String.trim (go ())
-  with _ -> ""
-
-(* Host stdout EOF or a protocol break: fail every pending
-   request, reap the process, and clear the pool so the next
-   request starts a fresh host. Requests that never saw a head
-   frame are retried by the caller through a one-off spawn. *)
-let pool_host_died host =
-  Mutex.lock pool_state_mutex;
-  (match !pool_state with
-   | Some current when current == host -> pool_state := None
-   | _ -> ());
-  Mutex.unlock pool_state_mutex;
-  Mutex.lock host.entries_mutex;
-  let already = host.dead in
-  host.dead <- true;
-  let pending =
-    Hashtbl.fold (fun _ entry acc -> entry :: acc) host.entries []
-  in
-  Hashtbl.clear host.entries;
-  Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex;
-  if not already then begin
-    Mutex.lock host.write_mutex;
-    (try Unix.close host.stdin_w with _ -> ());
-    Mutex.unlock host.write_mutex;
-    (try Unix.close host.stdout_r with _ -> ());
-    (try ignore (Unix.waitpid [] host.pid) with _ -> ());
-    let tail = pool_err_tail host in
-    (try Unix.close host.err_fd with _ -> ());
-    let message =
-      if tail = "" then "bun fetch host exited"
-      else "bun fetch host exited: " ^ tail
-    in
-    List.iter
-      (fun entry ->
-        entry.host_died <- true;
-        pool_enqueue host entry (Pool_failed message))
-      pending
-  end
-
-let pool_frame_field name fields =
-  List.assoc_opt name fields
-
-let pool_frame_int name fields =
-  match pool_frame_field name fields with
-  | Some (Message.Int n) -> Some n
-  | Some (Message.Float f) -> Some (int_of_float f)
-  | _ -> None
-
-let pool_frame_string name fields =
-  match pool_frame_field name fields with
-  | Some (Message.String s) -> Some s
-  | _ -> None
-
-let pool_reader host =
-  let buf = ref "" in
-  let pos = ref 0 in
-  let refill () =
-    let chunk = Bytes.create 65536 in
-    match Unix.read host.stdout_r chunk 0 (Bytes.length chunk) with
-    | 0 -> false
-    | n ->
-        buf :=
-          String.sub !buf !pos (String.length !buf - !pos)
-          ^ Bytes.sub_string chunk 0 n;
-        pos := 0;
-        true
-  in
-  let read_line () =
-    let rec go () =
-      match String.index_from_opt !buf !pos '\n' with
-      | Some i ->
-          let line = String.sub !buf !pos (i - !pos) in
-          pos := i + 1;
-          line
-      | None -> if refill () then go () else raise End_of_file
-    in
-    go ()
-  in
-  let read_exact n =
-    let out = Buffer.create n in
-    let rec go () =
-      let available = String.length !buf - !pos in
-      if Buffer.length out >= n then Buffer.contents out
-      else if available > 0 then begin
-        let take = min available (n - Buffer.length out) in
-        Buffer.add_substring out !buf !pos take;
-        pos := !pos + take;
-        go ()
-      end
-      else if refill () then go ()
-      else raise End_of_file
-    in
-    go ()
-  in
-  (try
-     while true do
-       let line = read_line () in
-       match Stream.Json.parse_opt line with
-       | Some (Message.Object fields) -> (
-           match
-             (pool_frame_int "id" fields, pool_frame_string "type" fields)
-           with
-           | Some id, Some "head" ->
-               let status =
-                 Option.value (pool_frame_int "status" fields) ~default:0
-               in
-               let headers =
-                 match pool_frame_field "headers" fields with
-                 | Some (Message.Array pairs) ->
-                     List.filter_map
-                       (function
-                         | Message.Array [ Message.String k; Message.String v ]
-                           ->
-                             Some (k, v)
-                         | _ -> None)
-                       pairs
-                 | _ -> []
-               in
-               let reason =
-                 Option.value (pool_frame_string "statusText" fields)
-                   ~default:""
-                 |> String.map (fun c ->
-                        if c = '\r' || c = '\n' then ' ' else c)
-               in
-               let head =
-                 Printf.sprintf "HTTP/1.1 %d %s\r\n%s\r\n" status reason
-                   (headers
-                   |> List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n")
-                   |> String.concat "")
-               in
-               (match pool_lookup host id with
-                | Some entry ->
-                    entry.head_seen <- true;
-                    pool_enqueue host entry (Pool_chunk head)
-                | None -> ())
-           | Some id, Some "chunk" ->
-               let len =
-                 Option.value (pool_frame_int "len" fields) ~default:0
-               in
-               let payload = read_exact len in
-               (match pool_lookup host id with
-                | Some entry -> pool_enqueue host entry (Pool_chunk payload)
-                | None -> ())
-           | Some id, Some "end" -> (
-               match pool_lookup host id with
-               | Some entry ->
-                   pool_remove host entry;
-                   pool_enqueue host entry Pool_end
-               | None -> ())
-           | Some id, Some "error" -> (
-               let message =
-                 Option.value (pool_frame_string "message" fields)
-                   ~default:"fetch failed"
-               in
-               match pool_lookup host id with
-               | Some entry ->
-                   entry.fetch_error <- true;
-                   pool_remove host entry;
-                   pool_enqueue host entry (Pool_failed message)
-               | None -> ())
-           | _ -> raise End_of_file)
-       | _ -> raise End_of_file
-     done
-   with _ -> ());
-  pool_host_died host
-
-let pool_start bun =
-  let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
-  let stdout_r, stdout_w = Unix.pipe ~cloexec:true () in
-  let err_path = Filename.temp_file "opencode-bunhost-" ".err" in
-  let err_fd =
-    Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600
-  in
-  Unix.unlink err_path;
-  let script = Option.value !pool_script_override ~default:pool_host_script in
-  let pid =
-    try Unix.create_process bun [| bun; "-e"; script |] stdin_r stdout_w err_fd
-    with exn ->
-      List.iter
-        (fun fd -> try Unix.close fd with _ -> ())
-        [ stdin_r; stdin_w; stdout_r; stdout_w; err_fd ];
-      raise exn
-  in
-  Unix.close stdin_r;
-  Unix.close stdout_w;
-  let host =
-    {
-      pid;
-      stdin_w;
-      stdout_r;
-      err_fd;
-      write_mutex = Mutex.create ();
-      entries = Hashtbl.create 16;
-      entries_mutex = Mutex.create ();
-      queue_cond = Condition.create ();
-      next_id = 1;
-      dead = false;
-    }
-  in
-  ignore (Thread.create pool_reader host);
-  host
-
-let pool_acquire bun =
-  Mutex.lock pool_state_mutex;
-  let result =
-    match !pool_state with
-    | Some host when not host.dead -> Some host
-    | _ -> (
-        pool_state := None;
-        try
-          let host = pool_start bun in
-          pool_state := Some host;
-          Some host
-        with _ -> None)
-  in
-  Mutex.unlock pool_state_mutex;
-  result
-
-(* Register and dispatch one request. [None] means the caller
-   should fall back to a one-off spawn: pool full, host dead, or
-   the frame could not be written. *)
-let pool_submit host (request : request) headers =
-  Mutex.lock host.entries_mutex;
-  if host.dead || Hashtbl.length host.entries >= pool_max_active then begin
-    Mutex.unlock host.entries_mutex;
-    None
-  end
-  else begin
-    let id = host.next_id in
-    host.next_id <- id + 1;
-    let wake_r, wake_w = Unix.pipe ~cloexec:true () in
-    Unix.set_nonblock wake_r;
-    Unix.set_nonblock wake_w;
-    let entry =
-      {
-        id;
-        queue = Queue.create ();
-        queue_bytes = 0;
-        wake_r;
-        wake_w;
-        cancelled = false;
-        closed = false;
-        head_seen = false;
-        fetch_error = false;
-        host_died = false;
-      }
-    in
-    Hashtbl.add host.entries id entry;
-    Mutex.unlock host.entries_mutex;
-    let meta =
-      Printf.sprintf
-        "{\"id\":%d,\"url\":\"%s\",\"method\":\"%s\",\"headers\":{%s},\"body_len\":%d}\n"
-        id (json_escape request.url) (json_escape request.method_)
-        (fetch_headers_fields headers)
-        (String.length request.body)
-    in
-    Mutex.lock host.write_mutex;
-    let written =
-      (not host.dead)
-      &&
-      try
-        pool_write_all host.stdin_w meta;
-        pool_write_all host.stdin_w request.body;
-        true
-      with Unix.Unix_error _ -> false
-    in
-    Mutex.unlock host.write_mutex;
-    if written then Some entry
-    else begin
-      pool_remove host entry;
-      Mutex.lock host.entries_mutex;
-      entry.closed <- true;
-      Mutex.unlock host.entries_mutex;
-      (try Unix.close wake_r with _ -> ());
-      (try Unix.close wake_w with _ -> ());
-      None
-    end
-  end
-
-let pool_cancel host entry =
-  Mutex.lock host.entries_mutex;
-  entry.cancelled <- true;
-  Hashtbl.remove host.entries entry.id;
-  Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex;
-  Mutex.lock host.write_mutex;
-  if not host.dead then
-    (try
-       pool_write_all host.stdin_w
-         (Printf.sprintf "{\"id\":%d,\"cancel\":true}\n" entry.id)
-     with Unix.Unix_error _ -> ());
-  Mutex.unlock host.write_mutex
-
-let pool_finish_entry host entry =
-  pool_remove host entry;
-  Mutex.lock host.entries_mutex;
-  let already = entry.closed in
-  entry.closed <- true;
-  Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex;
-  if not already then begin
-    (try Unix.close entry.wake_r with _ -> ());
-    (try Unix.close entry.wake_w with _ -> ())
-  end
-
-let pool_pop host entry =
-  Mutex.lock host.entries_mutex;
-  let item =
-    if Queue.is_empty entry.queue then None
-    else begin
-      let item = Queue.pop entry.queue in
-      (match item with
-       | Pool_chunk text ->
-           entry.queue_bytes <- entry.queue_bytes - String.length text;
-           Condition.broadcast host.queue_cond
-       | Pool_end | Pool_failed _ -> ());
-      Some item
-    end
-  in
-  Mutex.unlock host.entries_mutex;
-  item
-
-(* Test hooks: observe/kill the resident host and swap its script
-   to exercise crash recovery and spawn fallback. *)
-let pool_pid_for_test () =
-  match !pool_state with
-  | Some host when not host.dead -> Some host.pid
-  | _ -> None
-
-let pool_kill_for_test () =
-  match !pool_state with
-  | Some host -> (try Unix.kill host.pid Sys.sigkill with _ -> ())
-  | None -> ()
-
-let pool_set_script_for_test script =
-  pool_script_override := script;
-  pool_kill_for_test ()
-
 
 let validate_timeouts timeouts =
   let bad = function Some ms -> ms < 0 | None -> false in
@@ -1149,14 +597,13 @@ let simulation_enabled () =
   | Some value -> value = "1" || String.lowercase_ascii value = "true"
   | None -> false
 
-(* Response state machine shared by both engines: the spawn
-   engine (curl or one-off Bun host) and the resident pooled Bun
-   host. [poll wait] yields the next raw curl -i shaped bytes,
-   [`Eof] at end of stream, [`Again] when [wait] elapsed with no
-   data, or [`Failed message] for a transport-level failure
-   (pooled fetch error / host death). [abort] stops the transfer
-   (kill the child / cancel the pooled request); [finish] reaps
-   and returns the exit status plus captured stderr. *)
+(* Response state machine shared by both spawn engines
+   (sqrequest one-shot and curl). [poll wait] yields the next
+   raw curl -i shaped bytes, [`Eof] at end of stream, [`Again]
+   when [wait] elapsed with no data, or [`Failed message] for a
+   transport-level failure. [abort] stops the transfer (kills
+   the child); [finish] reaps and returns the exit status plus
+   captured stderr. *)
 let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
   let started = Unix.gettimeofday () in
   let deadline_of = function
@@ -1418,9 +865,7 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
                    ~message:"Connection lost while reading the response"
                    ~problem:"network" ~retryable:true ())))
 
-(* Spawn engine: one curl or one-off Bun fetch host process per
-   request. This is also the fallback when pooling is disabled,
-   the pool is full, or the resident host died before answering. *)
+(* Spawn engine: one sqrequest or curl process per request. *)
 let send_stream_spawn ?on_info ~engine (request : request) headers ~on_chunk =
   let config_r, config_w = Unix.pipe ~cloexec:false () in
   (* Parent ends must not leak into curl: a leaked write end
@@ -1436,14 +881,13 @@ let send_stream_spawn ?on_info ~engine (request : request) headers ~on_chunk =
   Unix.set_close_on_exec err_fd;
   let request =
     match engine with
-    | Sqrequest.Bun _ | Sqrequest.Sqrequest _ ->
+    | Sqrequest.Sqrequest _ ->
         { request with body = fetch_meta request headers ^ request.body }
     | Sqrequest.Curl -> request
   in
   let program, args =
     match engine with
     | Sqrequest.Sqrequest path -> (path, [| path; "--curl-compat" |])
-    | Sqrequest.Bun bun -> (bun, [| bun; "-e"; fetch_host_script |])
     | Sqrequest.Curl ->
         ( request.curl_path,
           [|
@@ -1483,7 +927,7 @@ let send_stream_spawn ?on_info ~engine (request : request) headers ~on_chunk =
   Unix.close out_w;
   (* Config first: curl reads it before sending. *)
   let config = curl_config headers in
-  (try pool_write_all config_w config with Unix.Unix_error _ -> ());
+  (try write_all config_w config with Unix.Unix_error _ -> ());
   Unix.close config_w;
   Unix.set_nonblock out_r;
   Unix.set_nonblock body_w;
@@ -1548,53 +992,6 @@ let send_stream_spawn ?on_info ~engine (request : request) headers ~on_chunk =
   in
   run_source ?on_info request ~on_chunk ~poll ~abort ~finish
 
-(* Pooled engine: dispatch on the resident host. [`Retry_spawn]
-   means the request never reached a head frame because the host
-   died or could not take it, so the caller replays it through a
-   one-off spawn; a fetch-level error or a death after the head
-   is a real result and is not replayed. *)
-let send_stream_pooled ?on_info ~bun (request : request) headers ~on_chunk =
-  match pool_acquire bun with
-  | None -> `Retry_spawn
-  | Some host -> (
-      match pool_submit host request headers with
-      | None -> `Retry_spawn
-      | Some entry ->
-          let poll wait =
-            match pool_pop host entry with
-            | Some (Pool_chunk text) -> `Data text
-            | Some Pool_end -> `Eof
-            | Some (Pool_failed message) -> `Failed message
-            | None -> (
-                match Unix.select [ entry.wake_r ] [] [] wait with
-                | exception Unix.Unix_error (Unix.EINTR, _, _) -> `Again
-                | [], _, _ -> `Again
-                | _ ->
-                    let buf = Bytes.create 256 in
-                    (try
-                       while Unix.read entry.wake_r buf 0 (Bytes.length buf) > 0
-                       do
-                         ()
-                       done
-                     with Unix.Unix_error (Unix.EAGAIN, _, _) -> ());
-                    match pool_pop host entry with
-                    | Some (Pool_chunk text) -> `Data text
-                    | Some Pool_end -> `Eof
-                    | Some (Pool_failed message) -> `Failed message
-                    | None -> `Again)
-          in
-          let abort () = pool_cancel host entry in
-          let finish () =
-            pool_finish_entry host entry;
-            (Unix.WEXITED 0, "")
-          in
-          let result =
-            run_source ?on_info request ~on_chunk ~poll ~abort ~finish
-          in
-          if entry.host_died && (not entry.head_seen) && not entry.fetch_error
-          then `Retry_spawn
-          else `Done result)
-
 let prepare_request (request : request) =
   (* compressBodyAsync + buildJsonPost: only JSON bodies compress;
      failure or a missing compressor falls back to plain JSON. *)
@@ -1656,70 +1053,30 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
     | Error e -> Error e
     | Ok (request, headers) ->
         (* Engine selection (Sqrequest.resolve): auto prefers
-           sqrequest (one-shot, sharing run_source), then the
-           resident pooled Bun fetch host, then curl; a custom
-           curl_path pins curl, OPENCODE_TRANSPORT=sqrequest
-           forbids fallback (see send_stream wrapper below),
-           =bun uses the pooled host. *)
-        let engine =
-          Sqrequest.resolve ~curl_path:request.curl_path ~find_bun
-        in
+           sqrequest (one-shot, sharing run_source), else curl;
+           a custom curl_path pins curl and
+           OPENCODE_TRANSPORT=sqrequest forbids the curl
+           fallback. *)
+        let engine = Sqrequest.resolve ~curl_path:request.curl_path in
         (match engine with
          | Sqrequest.Curl -> warn_free_fallback request
-         | Sqrequest.Bun _ | Sqrequest.Sqrequest _ -> ());
-        match engine with
-        | Sqrequest.Bun bun when pool_enabled () -> (
-            match send_stream_pooled ?on_info ~bun request headers ~on_chunk with
-            | `Done result -> result
-            | `Retry_spawn ->
-                send_stream_spawn ?on_info ~engine request headers ~on_chunk)
-        | _ -> send_stream_spawn ?on_info ~engine request headers ~on_chunk
+         | Sqrequest.Sqrequest _ -> ());
+        send_stream_spawn ?on_info ~engine request headers ~on_chunk
 
-(* Auto-mode fallback: a sqrequest failure before any chunk
-   reaches the caller (spawn failure, fetch-level error, dead
-   host pre-head) retries once on Bun, then curl -- the same
-   pre-head fallback semantics as the resident Bun host.
-   Failures after chunks were delivered are never replayed.
-   OPENCODE_TRANSPORT=sqrequest disables the fallback so
-   acceptance runs prove no Bun was involved; 0.1.13 removes
-   the fallback entirely. *)
+(* A sqrequest failure is final: no fallback retry on another
+   engine. A spawn failure (e.g. OPENCODE_TRANSPORT=sqrequest
+   with the binary missing) surfaces as a network error rather
+   than an exception. *)
 let send_stream ?on_info (request : request) ~on_chunk =
-  let delivered = ref false in
-  let on_chunk chunk =
-    delivered := true;
-    on_chunk chunk
-  in
-  let attempt () =
-    try send_stream_once ?on_info request ~on_chunk
-    with Unix.Unix_error (err, _, program) as exn ->
-      (match !Sqrequest.last_engine with
-       | Some (Sqrequest.Sqrequest _) -> ()
-       | _ -> raise exn);
-      Error
-        (make_error
-           ~message:
-             (Printf.sprintf "%s: %s" program (Unix.error_message err))
-           ~problem:"network" ~retryable:true ())
-  in
-  match attempt () with
-  | Error _ as failure
-    when (not !delivered)
-         && Sqrequest.mode () = Sqrequest.Auto
-         && (match !Sqrequest.last_engine with
-             | Some (Sqrequest.Sqrequest _) -> true
-             | _ -> false) ->
-      Sqrequest.forced :=
-        Some
-          (match find_bun () with
-           | Some bun -> Sqrequest.Bun bun
-           | None -> Sqrequest.Curl);
-      Fun.protect
-        ~finally:(fun () -> Sqrequest.forced := None)
-        (fun () ->
-          match attempt () with
-          | Ok _ as ok -> ok
-          | Error _ -> failure)
-  | result -> result
+  try send_stream_once ?on_info request ~on_chunk
+  with Unix.Unix_error (err, _, program) as exn ->
+    (match !Sqrequest.last_engine with
+     | Some (Sqrequest.Sqrequest _) -> ()
+     | _ -> raise exn);
+    Error
+      (make_error
+         ~message:(Printf.sprintf "%s: %s" program (Unix.error_message err))
+         ~problem:"network" ~retryable:true ())
 
 (* SSE over [send_stream]: chunks feed Stream framing incrementally,
    payloads are delivered as each event completes. *)
