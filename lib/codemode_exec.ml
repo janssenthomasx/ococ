@@ -3697,7 +3697,7 @@ let truncate_output limits value logs =
       let text = Codemode.json_compact value in
       if String.length text <= max then (value, logs, false)
       else
-        ( Message.String (String.sub text 0 max),
+        ( Message.String (Tui_util.utf8_byte_prefix text max),
           logs,
           true )
 
@@ -5609,7 +5609,7 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
       | [] -> ""
     in
     let shown =
-      if String.length line > 80 then String.sub line 0 80 ^ "\xe2\x80\xa6"
+      if Tui_util.utf8_length line > 80 then Tui_util.utf8_prefix line 80 ^ "\xe2\x80\xa6"
       else line
     in
     String.concat "\n\n"

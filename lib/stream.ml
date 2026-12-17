@@ -213,6 +213,32 @@ module Json = struct
                    let hex = String.sub input (!pos + 1) 4 in
                    let code = int_of_string ("0x" ^ hex) in
                    pos := !pos + 4;
+                   (* Surrogate pairs combine into one code point;
+                      a lone surrogate is U+FFFD. Encoding each
+                      half as 3-byte CESU is malformed UTF-8 and
+                      crashed the TUI renderer. *)
+                   let code =
+                     if code >= 0xd800 && code <= 0xdbff then
+                       if
+                         !pos + 6 < len
+                         && input.[!pos + 1] = '\\'
+                         && input.[!pos + 2] = 'u'
+                       then begin
+                         let low =
+                           int_of_string
+                             ("0x" ^ String.sub input (!pos + 3) 4)
+                         in
+                         if low >= 0xdc00 && low <= 0xdfff then begin
+                           pos := !pos + 6;
+                           0x10000 + ((code - 0xd800) lsl 10)
+                           + (low - 0xdc00)
+                         end
+                         else 0xfffd
+                       end
+                       else 0xfffd
+                     else if code >= 0xdc00 && code <= 0xdfff then 0xfffd
+                     else code
+                   in
                    if code < 0x80 then Buffer.add_char buf (Char.chr code)
                    else if code < 0x800 then begin
                      Buffer.add_char buf
@@ -220,9 +246,19 @@ module Json = struct
                      Buffer.add_char buf
                        (Char.chr (0x80 lor (code land 0x3f)))
                    end
-                   else begin
+                   else if code < 0x10000 then begin
                      Buffer.add_char buf
                        (Char.chr (0xe0 lor (code lsr 12)));
+                     Buffer.add_char buf
+                       (Char.chr (0x80 lor ((code lsr 6) land 0x3f)));
+                     Buffer.add_char buf
+                       (Char.chr (0x80 lor (code land 0x3f)))
+                   end
+                   else begin
+                     Buffer.add_char buf
+                       (Char.chr (0xf0 lor (code lsr 18)));
+                     Buffer.add_char buf
+                       (Char.chr (0x80 lor ((code lsr 12) land 0x3f)));
                      Buffer.add_char buf
                        (Char.chr (0x80 lor ((code lsr 6) land 0x3f)));
                      Buffer.add_char buf

@@ -44,6 +44,12 @@ let attr_of_sgr current params =
    any segment reaches Notty.I.string. Column tracking counts
    code points of the visible text so far in this line. *)
 let sanitize_segment ~col text =
+  (* notty also rejects malformed UTF-8: a lone lead byte (half a
+     streamed Chinese character cut by a byte budget) raised
+     Invalid_argument and killed the TUI. Legalize first: invalid
+     bytes become U+FFFD, a truncated tail sequence is dropped
+     until its remaining bytes arrive. *)
+  let text = Tui_util.utf8_sanitize text in
   let buf = Buffer.create (String.length text + 8) in
   let col = ref col in
   let i = ref 0 in

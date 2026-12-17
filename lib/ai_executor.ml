@@ -121,7 +121,7 @@ let status_error_message ~method_ ~url ~status ~body =
           (strip_query_fragment url)
       else
         let shown =
-          if String.length body > 2000 then String.sub body 0 2000 ^ "…" else body
+          if Tui_util.utf8_length body > 2000 then Tui_util.utf8_prefix body 2000 ^ "…" else body
         in
         Printf.sprintf "Provider request failed with HTTP %d: %s" status shown
 
@@ -320,7 +320,7 @@ let receive_frame conn = function
         Error
           (ws_error ~message:"WebSocket message too large"
              ~code:"message-too-large" ~phase:"receive"
-             ~body:(String.sub text 0 2000) ()))
+             ~body:(Tui_util.utf8_prefix text 2000) ()))
       else Ok text
 
 type observation =

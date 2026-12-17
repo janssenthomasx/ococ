@@ -12,23 +12,7 @@ let neg = Float.neg_infinity
 
 (* --- UTF-8 decode / encode, JS whitespace, lowercase --- *)
 
-let decode s i =
-  let c = Char.code s.[i] in
-  if c < 0x80 then (c, 1)
-  else if c < 0xE0 && i + 1 < String.length s then
-    (((c land 0x1F) lsl 6) lor (Char.code s.[i + 1] land 0x3F), 2)
-  else if c < 0xF0 && i + 2 < String.length s then
-    ( ((c land 0x0F) lsl 12)
-      lor ((Char.code s.[i + 1] land 0x3F) lsl 6)
-      lor (Char.code s.[i + 2] land 0x3F),
-      3 )
-  else if i + 3 < String.length s then
-    ( ((c land 0x07) lsl 18)
-      lor ((Char.code s.[i + 1] land 0x3F) lsl 12)
-      lor ((Char.code s.[i + 2] land 0x3F) lsl 6)
-      lor (Char.code s.[i + 3] land 0x3F),
-      4 )
-  else (c, 1)
+let decode = Tui_util.decode
 
 let codepoints s =
   let rec go i acc =

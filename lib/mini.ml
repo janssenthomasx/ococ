@@ -533,18 +533,9 @@ type action =
   | Variant_cycle
   | Status of string
 
-let codepoints s =
-  let rec go i acc =
-    if i >= String.length s then List.rev acc
-    else
-      let c = Char.code s.[i] in
-      let step =
-        if c < 0x80 then 1 else if c < 0xE0 then 2 else if c < 0xF0 then 3 else 4
-      in
-      let step = min step (String.length s - i) in
-      go (i + step) (String.sub s i step :: acc)
-  in
-  go 0 []
+(* Strict decode via Tui_util: invalid bytes become U+FFFD
+   instead of a lone lead byte reaching the renderer. *)
+let codepoints s = List.map snd (Tui_util.codepoints s)
 
 let insert_at_cursor state text =
   let chars = codepoints state.input in

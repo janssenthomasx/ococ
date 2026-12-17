@@ -622,8 +622,8 @@ let clean_text value =
 
 (* truncate: at most [max] characters, ellipsis when cut. *)
 let truncate_text value max =
-  if String.length value <= max then value
-  else String.sub value 0 (max - 1) ^ "\xe2\x80\xa6"
+  if Tui_util.utf8_length value <= max then value
+  else Tui_util.utf8_prefix value (max - 1) ^ "\xe2\x80\xa6"
 
 let json_string fields key =
   match List.assoc_opt key fields with

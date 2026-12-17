@@ -732,20 +732,22 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        on a ticker thread while a turn drives synchronously, so
        the glyph keeps moving between stream events; draw is
        mutex-guarded against the drive thread's on_render.
-       Streaming renders are throttled to ~30fps (opentui frame
-       coalescing): token bursts otherwise repaint the full
-       transcript per token, which reads as stutter and churns
-       allocations. Forced draws always paint. *)
+       Streaming renders are throttled to ~60fps (opentui frame
+       coalescing): at 100 tok/s a 30fps cap merged 3-4 tokens
+       per frame and the typewriter effect read as chunky;
+       frames cost ~0.1ms since the width-table fix, so 60fps
+       keeps per-token growth visible without repaint churn.
+       Forced draws always paint. *)
     let draw_mutex = Mutex.create () in
     let last_draw_at = ref 0. in
     let fps_ema = ref 0. in
-    (* Caller holds draw_mutex. [force] bypasses the 30fps stream
+    (* Caller holds draw_mutex. [force] bypasses the 60fps stream
        throttle only; a full Term.refresh (whole-screen repaint)
        happens solely on the placeholder<->typed transition, not
        on every spinner tick. *)
     let draw_locked ?(force = false) () =
       let now = Unix.gettimeofday () in
-      if (not force) && now -. !last_draw_at < 0.033 then ()
+      if (not force) && now -. !last_draw_at < 0.016 then ()
       else begin
       let interval = now -. !last_draw_at in
       last_draw_at := now;

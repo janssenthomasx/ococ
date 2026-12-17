@@ -44,7 +44,7 @@ let title_of prompt =
     | first :: _ -> first
     | [] -> ""
   in
-  if String.length line > 60 then String.sub line 0 59 ^ "…" else line
+  if Tui_util.utf8_length line > 60 then Tui_util.utf8_prefix line 59 ^ "…" else line
 
 let frame prompt structured =
   String.concat "\n"
