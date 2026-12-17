@@ -306,6 +306,30 @@ let debug_fps_enabled =
 
 let debug_fps_stats = ref (0., 0.)
 let toggle_debug_fps () = debug_fps_enabled := not !debug_fps_enabled
+
+(* Renderer console (app.tsx app.console -> renderer.console
+   .toggle()): an overlay of captured log lines over the bottom
+   of the frame. Lines are fed through console_log by the wiring
+   / cli log path; toggling clears any open dialog, as the
+   original command does. *)
+let console_open = ref false
+let console_lines : string list ref = ref []
+
+let toggle_console () = console_open := not !console_open
+let console_is_open () = !console_open
+
+let console_log line =
+  let lines = !console_lines @ [ line ] in
+  let excess = List.length lines - 200 in
+  console_lines :=
+    if excess <= 0 then lines
+    else
+      let rec drop n = function
+        | [] -> []
+        | _ :: rest when n > 0 -> drop (n - 1) rest
+        | kept -> kept
+      in
+      drop excess lines
 let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
 
 let width state = state.live.app.width
@@ -1809,7 +1833,9 @@ let rec dispatch_command state command =
   | "theme.switch" -> (open_dialog state Themes, Continue)
   | "provider.connect" -> (open_dialog state Connect, Continue)
   | "docs.open" -> (state, Open_url "https://opencode.ai/docs")
-  | "app.console" -> (state, Command "app.console")
+  | "app.console" ->
+      toggle_console ();
+      (close_dialog state, Continue)
   | "service.restart" -> (state, Command "service.restart")
   | "location.reload" -> (state, Command "location.reload")
   | "session.aside" ->
@@ -5200,6 +5226,44 @@ let render_lines ?color ~width ~height state =
         Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
           ~color_enabled:(tui state).Tui.color_enabled ~width
           state.toast_queue lines
+      in
+      let lines =
+        if not !console_open then lines
+        else
+          let theme = (tui state).Tui.theme in
+          let enabled =
+            Option.value color
+              ~default:(tui state).Tui.color_enabled
+          in
+          let rows = max 1 (min (height / 3) (List.length lines)) in
+          let shown =
+            let all = "Console" :: !console_lines in
+            let excess = List.length all - rows in
+            if excess <= 0 then all
+            else
+              let rec drop n = function
+                | [] -> []
+                | _ :: rest when n > 0 -> drop (n - 1) rest
+                | kept -> kept
+              in
+              drop excess all
+          in
+          let overlay =
+            List.map
+              (fun line ->
+                Tui_theme.style ~enabled
+                  ~fg:theme.Tui_theme.text_muted
+                  ~bg:theme.Tui_theme.background_raised_base
+                  (pad_line width line))
+              shown
+          in
+          let keep = max 0 (List.length lines - List.length overlay) in
+          let rec take n = function
+            | [] -> []
+            | _ when n <= 0 -> []
+            | line :: rest -> line :: take (n - 1) rest
+          in
+          take keep lines @ overlay
       in
       if not !debug_fps_enabled then lines
       else

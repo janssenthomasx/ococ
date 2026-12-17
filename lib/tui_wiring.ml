@@ -844,6 +844,11 @@ let refresh_data state data =
 
 type hooks = {
   on_command : string -> bool;
+  (* app.tsx service.restart / location.reload: async client
+     calls; the wiring shows the info toast, runs these off the
+     render path, then success/error toast + refresh. *)
+  on_service_restart : unit -> (unit, string) result;
+  on_location_reload : unit -> (unit, string) result;
   on_activate_session : string -> Session.t option;
   on_model_selected : string -> unit;
   on_agent_selected : string -> unit;
@@ -915,6 +920,8 @@ type hooks = {
 let default_hooks =
   {
     on_command = (fun _ -> true);
+    on_service_restart = (fun () -> Ok ());
+    on_location_reload = (fun () -> Ok ());
     on_activate_session = (fun _ -> None);
     on_model_selected = (fun _ -> ());
     on_agent_selected = (fun _ -> ());
@@ -1294,6 +1301,32 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        attempt in flight, wake every 500ms (OAuthAuto /
        CommandPending poll interval) even without terminal input. *)
     let connect_polling = ref false in
+    (* service.restart / location.reload in flight: (success
+       message, result slot) landed on idle ticks *)
+    let async_command_mutex = Mutex.create () in
+    let async_commands :
+        (string * (unit, string) result option ref) list ref =
+      ref []
+    in
+    let run_async_command ~info ~success action =
+      state :=
+        Tui_app.show_toast !state
+          (Tui_screens.toast_make ~variant:Tui_screens.Toast_info
+             ~duration_ms:30000 info);
+      draw ~force:true ();
+      let slot = ref None in
+      Mutex.lock async_command_mutex;
+      async_commands := !async_commands @ [ (success, slot) ];
+      Mutex.unlock async_command_mutex;
+      ignore
+        (Thread.create
+           (fun () ->
+             slot :=
+               Some
+                 (try action ()
+                  with e -> Error (Printexc.to_string e)))
+           ())
+    in
     (* Data refresh runs off the render path: building the full
        snapshot (git diff/branches, catalog projections, plugin
        hooks) took hundreds of ms synchronously before the first
@@ -1348,6 +1381,30 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       match data with
       | Some data -> state := refresh_data !state data
       | None -> ()
+    in
+    let apply_async_commands () =
+      Mutex.lock async_command_mutex;
+      let pending = !async_commands in
+      let done_, waiting =
+        List.partition (fun (_, slot) -> !slot <> None) pending
+      in
+      async_commands := waiting;
+      Mutex.unlock async_command_mutex;
+      List.iter
+        (fun (success, slot) ->
+          match !slot with
+          | Some (Ok ()) ->
+              state :=
+                Tui_app.show_toast !state
+                  (Tui_screens.toast_make
+                     ~variant:Tui_screens.Toast_success success);
+              refresh ()
+          | Some (Error message) ->
+              state :=
+                Tui_app.show_toast !state
+                  (Tui_screens.toast_error message)
+          | None -> ())
+        done_
     in
     let surface_of state =
       ( Option.map fst state.Tui_app.panel,
@@ -1818,6 +1875,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              (* title generation lands beside the turn; pick it up
                 when it arrives instead of waiting for a keypress *)
              apply_pending_refresh ();
+             apply_async_commands ();
              (match hooks.on_startup_data () with
               | Some data -> state := refresh_data !state data
               | None -> ());
@@ -2177,6 +2235,19 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                       Tui_app.set_toast !state
                         (Some (List.hd (List.rev messages))));
                draw ~force:true ();
+               loop ()
+             end
+             else if command = "service.restart" then begin
+               state := Tui_app.close_dialog !state;
+               run_async_command ~info:"Restarting service\xe2\x80\xa6"
+                 ~success:"Service restarted" hooks.on_service_restart;
+               loop ()
+             end
+             else if command = "location.reload" then begin
+               state := Tui_app.close_dialog !state;
+               run_async_command ~info:"Reloading configuration\xe2\x80\xa6"
+                 ~success:"Configuration reloaded"
+                 hooks.on_location_reload;
                loop ()
              end
              else begin

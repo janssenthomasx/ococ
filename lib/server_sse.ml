@@ -109,6 +109,10 @@ let random_uuid () =
 type subscription = {
   id : string;
   types : string list option;
+  (* Ambient Location scope (bus.ts local()): None is the global
+     event.subscribe feed across all locations; Some restricts
+     delivery to that location plus broadcasts. *)
+  scope : Bus.Routing.location option;
   queue : string Queue.t;
   mutable failure : error option;
   mutable closed : bool;
@@ -122,12 +126,22 @@ type bus = {
   capacity : int;
   encode : Json.t -> string;
   extensions : extension list;
+  routing : Bus.Routing.t;
   mutable subscribers : subscription list;
 }
 
 let create_bus ?(capacity = subscriber_capacity) ?(encode = frame)
     ?(extensions = []) () =
-  { capacity; encode; extensions; subscribers = [] }
+  {
+    capacity;
+    encode;
+    extensions;
+    routing = Bus.Routing.create ();
+    subscribers = [];
+  }
+
+let seed_session bus session_id location =
+  Bus.Routing.seed bus.routing session_id location
 
 let subscriber_count bus = List.length bus.subscribers
 
@@ -152,12 +166,31 @@ let offer bus sub encoded =
   else Queue.add encoded sub.queue
 
 let publish bus event =
+  (* Routing snapshot + ownership transition run for every bus
+     event, public or not (bus.ts prepareRoutes); scoped
+     subscribers filter on the snapshot, global ones see all. *)
+  let scopes =
+    match event_type event with
+    | Some type_ ->
+        let data =
+          Option.value (Json.find "data" event) ~default:Json.Null
+        in
+        let location =
+          Option.bind (Json.find "location" event)
+            Bus.Routing.location_of_json
+        in
+        Bus.Routing.route ?location bus.routing ~type_ data
+    | None -> [ None ]
+  in
   if is_public_event event then begin
     let encoded = ref None in
     let failed = ref false in
     List.iter
       (fun sub ->
-        if not !failed then
+        if
+          (not !failed)
+          && Bus.Routing.scope_matches scopes sub.scope
+        then
           match sub.types with
           | Some types
             when not (List.mem (Option.get (event_type event)) types) ->
@@ -182,7 +215,7 @@ let publish bus event =
       bus.subscribers
   end
 
-let subscribe bus ?types () =
+let subscribe bus ?types ?scope () =
   let types =
     match types with
     | None | Some [] -> None
@@ -192,6 +225,7 @@ let subscribe bus ?types () =
     {
       id = random_uuid ();
       types;
+      scope;
       queue = Queue.create ();
       failure = None;
       closed = false;

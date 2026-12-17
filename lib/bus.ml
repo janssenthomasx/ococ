@@ -148,22 +148,14 @@ module Routing = struct
     String.length type_ >= 8 && String.sub type_ 0 8 = "session."
 
   (* Delivery scopes for one publish: [None] in the list means
-     broadcast to every scoped subscriber. *)
-  let publish ?id ?location t ~type_ data =
-    t.next_id <- t.next_id + 1;
-    let event =
-      {
-        id = Option.value id ~default:(Printf.sprintf "evt_%d" t.next_id);
-        type_;
-        data;
-        location;
-      }
-    in
+     broadcast to every scoped subscriber. Snapshot taken before
+     the ownership transition, so a slow subscriber still drains
+     events queued before a move or deletion (bus.ts routes). *)
+  let scopes_of ?location t ~type_ data : location option list =
     let session_id = string_field "sessionID" data in
     let owner =
       Option.bind session_id (Hashtbl.find_opt t.owners)
     in
-    let scopes : location option list =
       match location with
       | Some explicit ->
           (* A moved event also reaches the destination owner. *)
@@ -200,7 +192,55 @@ module Routing = struct
             match owner with
             | Some owner -> [ Some owner ]
             | None -> [ None ]
+
+  let apply_transition t ~type_ data =
+    let session_id = string_field "sessionID" data in
+    match (type_, session_id) with
+    | "session.created", Some session_id -> (
+        match Option.bind (Json.find "location" data) location_of_json with
+        | Some created -> Hashtbl.replace t.owners session_id created
+        | None -> ())
+    | "session.moved", Some session_id -> (
+        match Option.bind (Json.find "location" data) location_of_json with
+        | Some destination -> Hashtbl.replace t.owners session_id destination
+        | None -> ())
+    | "session.forked", Some session_id -> (
+        match
+          Option.bind (string_field "parentID" data)
+            (Hashtbl.find_opt t.owners)
+        with
+        | Some parent -> Hashtbl.replace t.owners session_id parent
+        | None -> ())
+    | "session.deleted", Some session_id ->
+        Hashtbl.remove t.owners session_id
+    | _ -> ()
+
+  (* Route one event for an external feed (server SSE): snapshot
+     scopes, apply the ownership transition, return the scopes
+     for per-subscriber filtering. *)
+  let route ?location t ~type_ data =
+    let scopes = scopes_of ?location t ~type_ data in
+    apply_transition t ~type_ data;
+    scopes
+
+  let scope_matches scopes = function
+    | None -> true
+    | Some scope ->
+        List.exists
+          (function None -> true | Some target -> target = scope)
+          scopes
+
+  let publish ?id ?location t ~type_ data =
+    t.next_id <- t.next_id + 1;
+    let event =
+      {
+        id = Option.value id ~default:(Printf.sprintf "evt_%d" t.next_id);
+        type_;
+        data;
+        location;
+      }
     in
+    let scopes = scopes_of ?location t ~type_ data in
     List.iter
       (fun subscriber ->
         let type_ok =
@@ -221,25 +261,7 @@ module Routing = struct
       t.subscribers;
     List.iter (fun listener -> listener event) t.listeners;
     (* Ownership transitions apply after delivery snapshot. *)
-    (match (type_, session_id) with
-     | "session.created", Some session_id -> (
-         match Option.bind (Json.find "location" data) location_of_json with
-         | Some created -> Hashtbl.replace t.owners session_id created
-         | None -> ())
-     | "session.moved", Some session_id -> (
-         match Option.bind (Json.find "location" data) location_of_json with
-         | Some destination -> Hashtbl.replace t.owners session_id destination
-         | None -> ())
-     | "session.forked", Some session_id -> (
-         match
-           Option.bind (string_field "parentID" data)
-             (Hashtbl.find_opt t.owners)
-         with
-         | Some parent -> Hashtbl.replace t.owners session_id parent
-         | None -> ())
-     | "session.deleted", Some session_id ->
-         Hashtbl.remove t.owners session_id
-     | _ -> ());
+    apply_transition t ~type_ data;
     event
 
   let publish_all t inputs =

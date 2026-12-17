@@ -8287,6 +8287,15 @@ let config_watcher_hook :
     option ref =
   ref None
 
+(* location.reload (app.tsx): synchronous config reload over the
+   same domain rebuild the watcher performs; installed where the
+   watcher is defined below. *)
+let config_reload_hook :
+    (context -> paths:Global_paths.t -> directory:string ->
+     (unit, string) result)
+    option ref =
+  ref None
+
 let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let ctx = load_context ~defer_plugins:true ~defer_catalog:true () in
   (* plugin/context.tsx: external TUI plugins activate
@@ -8659,6 +8668,23 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                   match !tui_plugin_dispatch_hook with
                   | Some dispatch -> dispatch on_dialog id input
                   | None -> []));
+          on_service_restart =
+            (fun () ->
+              match
+                Service.restart ~version
+                  ~command:
+                    [ Sys.executable_name; "serve"; "--service" ]
+                  ()
+              with
+              | Ok _endpoint -> Ok ()
+              | Error message -> Error message);
+          on_location_reload =
+            (fun () ->
+              match !config_reload_hook with
+              | Some reload ->
+                  reload ctx ~paths:(Global_paths.current ())
+                    ~directory
+              | None -> Ok ());
           on_command =
             (fun name ->
               if name = "goal" || String.starts_with ~prefix:"goal:" name
@@ -10965,24 +10991,9 @@ let config_watch_snapshot sources =
     (Config_watch.plan sources);
   List.sort compare !files
 
-let start_config_watcher ctx ~paths ~directory =
-  if not (filewatcher_enabled ()) then ()
-  else
-  ignore
-    (Thread.create
-       (fun () ->
-         let sources = ref (discover_sources paths directory) in
-         let snapshot = ref (config_watch_snapshot !sources) in
-         while true do
-           Unix.sleepf 0.5;
-           (try
-              let next_sources = discover_sources paths directory in
-              let next = config_watch_snapshot next_sources in
-              if next <> !snapshot then begin
-                (* debounce 100ms like the original reload stream *)
-                Unix.sleepf 0.1;
-                sources := next_sources;
-                snapshot := config_watch_snapshot next_sources;
+let reload_config_now ctx ~paths ~directory =
+  try
+    let next_sources = discover_sources paths directory in
                 let loaded =
                   Config_load.load
                     ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT")
@@ -11037,13 +11048,37 @@ let start_config_watcher ctx ~paths ~directory =
                  | Some producer ->
                      Server_events.publish producer
                        ~type_:"config.updated" ~data:(Json.Object [])
-                 | None -> ())
+                 | None -> ());
+    Ok ()
+  with e -> Error (Printexc.to_string e)
+
+let start_config_watcher ctx ~paths ~directory =
+  if not (filewatcher_enabled ()) then ()
+  else
+  ignore
+    (Thread.create
+       (fun () ->
+         let sources = ref (discover_sources paths directory) in
+         let snapshot = ref (config_watch_snapshot !sources) in
+         while true do
+           Unix.sleepf 0.5;
+           (try
+              let next_sources = discover_sources paths directory in
+              let next = config_watch_snapshot next_sources in
+              if next <> !snapshot then begin
+                (* debounce 100ms like the original reload stream *)
+                Unix.sleepf 0.1;
+                sources := next_sources;
+                snapshot := config_watch_snapshot next_sources;
+                ignore (reload_config_now ctx ~paths ~directory)
               end
             with _ -> ())
          done)
        ())
 
-let () = config_watcher_hook := Some start_config_watcher
+let () =
+  config_watcher_hook := Some start_config_watcher;
+  config_reload_hook := Some reload_config_now
 
 let serve_with_events paths options server_ctx =
   (* app-assets.ts load(): OPENCODE_WEB_DIR disk bundle registers
