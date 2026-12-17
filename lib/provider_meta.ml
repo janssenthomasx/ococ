@@ -711,3 +711,23 @@ let parse_sse ?include_raw ?custom_tools body =
         | Error e -> Error e)
   in
   go [] payloads
+
+(* --- Messages stream parser (meta-messages.ts extends
+   AnthropicMessages; hosted web_search arrives as
+   server_tool_use + web_search_tool_result blocks) --- *)
+
+type messages_parser = { inner : Provider_anthropic.parser }
+
+let create_messages_parser ?include_raw () =
+  {
+    inner =
+      Provider_anthropic.create_parser ~metadata_key ?include_raw ();
+  }
+
+let messages_step parser payload =
+  Provider_anthropic.step parser.inner payload
+
+let messages_parse_sse ?include_raw body =
+  Provider_anthropic.parse_sse ~metadata_key ?include_raw body
+
+let messages_finished parser = parser.inner.Provider_anthropic.finished

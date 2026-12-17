@@ -2248,7 +2248,7 @@ let openai_messages ?paths ?(exclude_result_ids = [])
   system @ history
 
 let anthropic_messages ?paths ?(keep_effort_markers = false)
-    (request : Session_runner.request) =
+    ?(metadata_key = "anthropic") (request : Session_runner.request) =
   let request =
     { request with history = fold_async_history request.history }
   in
@@ -2278,11 +2278,83 @@ let anthropic_messages ?paths ?(keep_effort_markers = false)
                   { text; thinking; signature; tool_calls = calls };
               ]
           in
+          (* Hosted server tools replay inside the assistant
+             message (lowerServerToolCall/Result), not as user
+             tool_result blocks. Payload prefers
+             native[metadata_key].result, else the stored JSON
+             text / error message. *)
+          let hosted =
+            let executed =
+              List.filter_map
+                (function
+                  | Message.Tool
+                      { id; name; executed = Some true; native; state; _ } ->
+                      Some (id, name, native, state)
+                  | _ -> None)
+                content
+            in
+            if executed = [] then []
+            else
+              [
+                Provider_anthropic.Assistant_hosted
+                  {
+                    calls =
+                      List.map
+                        (fun (id, name, native, state) ->
+                          {
+                            Provider_openai.id;
+                            name;
+                            input = tool_input_of_state state;
+                            native;
+                          })
+                        executed;
+                    results =
+                      List.filter_map
+                        (fun (id, name, native, state) ->
+                          let payload =
+                            match native with
+                            | Some fields -> (
+                                match List.assoc_opt metadata_key fields with
+                                | Some (Message.Object meta) ->
+                                    List.assoc_opt "result" meta
+                                | _ -> None)
+                            | None -> None
+                          in
+                          match (payload, state) with
+                          | Some payload, _ -> Some (id, name, payload)
+                          | None, Message.Completed { content; _ } ->
+                              let text = text_of_tool_content content in
+                              let value =
+                                match Json.parse text with
+                                | Ok json -> message_json_of_json json
+                                | Error _ -> Message.String text
+                              in
+                              Some (id, name, value)
+                          | None, Message.Error { error; _ } ->
+                              Some (id, name, Message.String error.message)
+                          | None, _ -> None)
+                        executed;
+                  };
+              ]
+          in
+          let results =
+            List.filter
+              (fun (id, _, _, _) ->
+                not
+                  (List.exists
+                     (function
+                       | Message.Tool
+                           { id = tool_id; executed = Some true; _ } ->
+                           tool_id = id
+                       | _ -> false)
+                     content))
+              results
+          in
           List.map
             (fun (provider, _id, _encrypted, text) ->
               Provider_anthropic.Assistant_compaction { provider; text })
             (compaction_parts content)
-          @ assistant
+          @ assistant @ hosted
           @ List.map
               (fun (id, content, is_error, parts) ->
                 match parts with

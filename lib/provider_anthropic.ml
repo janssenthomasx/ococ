@@ -36,6 +36,15 @@ type message =
       is_error : bool;
     }
   | Assistant_content of part list
+  (* Hosted server tools (anthropic-messages.ts lowerServerToolCall/
+     lowerServerToolResult): provider-executed call + typed result
+     blocks stay inside the assistant message, payload round-trips
+     verbatim from native[metadataKey].result. *)
+  | Assistant_hosted of {
+      calls : Provider_openai.tool_call list;
+      results : (string * string * Message.json) list;
+      (* id, name, payload *)
+    }
   | Assistant_compaction of {
       provider : string;
       text : string option;
@@ -240,6 +249,44 @@ let lower_message ?(provider = "anthropic") = function
                      | _ -> None)
                    parts) );
           ]
+  | Assistant_hosted { calls; results } ->
+      let result_type name =
+        match name with
+        | "web_search" -> "web_search_tool_result"
+        | "code_execution" -> "code_execution_tool_result"
+        | "web_fetch" -> "web_fetch_tool_result"
+        | other ->
+            failwith
+              (Printf.sprintf
+                 "Anthropic Messages does not know how to round-trip \
+                  server tool result for %s"
+                 other)
+      in
+      obj
+        [
+          ("role", str "assistant");
+          ( "content",
+            Message.Array
+              (List.map
+                 (fun (call : Provider_openai.tool_call) ->
+                   obj
+                     [
+                       ("type", str "server_tool_use");
+                       ("id", str call.id);
+                       ("name", str call.name);
+                       ("input", call.input);
+                     ])
+                 calls
+              @ List.map
+                  (fun (id, name, payload) ->
+                    obj
+                      [
+                        ("type", str (result_type name));
+                        ("tool_use_id", str id);
+                        ("content", payload);
+                      ])
+                  results) );
+        ]
   | Assistant_compaction { provider = part_provider; text } ->
       (* anthropic-messages.ts: a compaction block replays only
          to its originating provider and API, with its text. *)
@@ -335,6 +382,7 @@ let lower_message_cached ?provider marker_of = function
                  parts) );
         ]
   | Assistant_content _ as message -> lower_message ?provider message
+  | Assistant_hosted _ as message -> lower_message ?provider message
   | Assistant_compaction _ as message -> lower_message ?provider message
   | Effort_update _ as message -> lower_message ?provider message
   | Assistant { text; thinking; signature; tool_calls } ->
@@ -485,6 +533,14 @@ let abstract_message = function
               | Ai_core.Content_part.Text _ -> abstract_part "text"
               | Ai_core.Content_part.Media _ -> abstract_part "media")
             parts;
+        marker = false;
+      }
+  | Assistant_hosted { calls; results } ->
+      {
+        Cache.role = "assistant";
+        content =
+          List.map (fun _ -> abstract_part "tool-call") calls
+          @ List.map (fun _ -> abstract_part "tool-result") results;
         marker = false;
       }
   | Assistant_compaction _ ->

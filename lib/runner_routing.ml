@@ -1586,7 +1586,8 @@ let body_of config (request : Session_runner.request) resolved =
                (Provider_anthropic.default_request
                   ~provider:Provider_meta.provider_id
                   ~model:resolved.model.model_id
-                  (RP.anthropic_messages ?paths ~keep_effort_markers request))
+                  (RP.anthropic_messages ?paths ~keep_effort_markers
+                     ~metadata_key:Provider_meta.metadata_key request))
                with
                Provider_anthropic.system = RP.anthropic_system request;
                cache = RP.cache_policy_of_settings settings;
@@ -2203,14 +2204,27 @@ let stream ?on_event ?(include_raw = false) config request =
                       http = None; cause = None;
                     })
               ~on_event:emit
-        | Meta_messages -> (
-            match
-              Provider_transport.stream_anthropic
-                ~metadata_key:Provider_meta.metadata_key ~include_raw
-                transport_request ~on_event:emit
-            with
-            | Ok _ -> Ok ()
-            | Error error -> Error (RP.error_of_transport error))
+        | Meta_messages ->
+            let parser =
+              Provider_meta.create_messages_parser ~include_raw ()
+            in
+            stream_sse_parser transport_request
+              ~step:(Provider_meta.messages_step parser)
+              ~finish:(fun () ->
+                if Provider_meta.messages_finished parser then Ok []
+                else
+                  Error
+                    {
+                      Provider_openai.message =
+                        "The stream ended without a finish event.";
+                      problem = "incomplete-stream";
+                      status = None;
+                      code = None;
+                      retry_after_ms = None;
+                      body = None;
+                      http = None; cause = None;
+                    })
+              ~on_event:emit
         | Alibaba_responses ->
             let parser =
               Provider_alibaba.create_responses_parser ~include_raw ~custom_tools ()
