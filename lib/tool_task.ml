@@ -47,6 +47,20 @@ module Subagent = struct
   (* experimental.subagent_depth default (session/subagent-depth.ts). *)
   let default_depth_limit = 2
 
+  (* experimental.subagent_depth from config: a non-negative
+     integer overrides the default; anything else (absent,
+     malformed, negative) keeps it. Config decoding already
+     drops invalid values, this is the read side. *)
+  let depth_limit_of_experimental = function
+    | Some (Json.Object fields) -> (
+        match List.assoc_opt "subagent_depth" fields with
+        | Some value -> (
+            match Json.as_int value with
+            | Some limit when limit >= 0 -> limit
+            | _ -> default_depth_limit)
+        | None -> default_depth_limit)
+    | _ -> default_depth_limit
+
   type input = {
     agent : string;
     description : string;

@@ -3337,6 +3337,26 @@ let flag_of ctx key =
   |> Option.map (fun (state : Server_seed.flag_state) -> state.enabled)
   |> Option.value ~default:false
 
+(* experimental.subagent_depth from the last config document
+   that sets it (same read as media_setting); the error wording
+   has always told users to raise it, so honor it everywhere a
+   depth check runs. *)
+let subagent_depth_limit ctx =
+  let experimental =
+    List.fold_left
+      (fun acc entry ->
+        match entry with
+        | Config_load.Document { info; _ } -> (
+            match List.assoc_opt "experimental" info.Config.extra with
+            | Some (Json.Object fields as value)
+              when List.mem_assoc "subagent_depth" fields ->
+                Some value
+            | _ -> acc)
+        | Config_load.Directory _ -> acc)
+      None ctx.config_entries
+  in
+  Tool_task.Subagent.depth_limit_of_experimental experimental
+
 (* True while serving: form asks wait for an external client reply
    instead of prompting/cancelling locally. *)
 let form_client_attached = ref false
@@ -3929,7 +3949,8 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
         in
         (match
            Tool_task.Subagent.execute ~store:ctx.store ~agents:ctx.agents
-             ~authorize ~parent_session_id:session.Session.id ~wait ~join
+             ~authorize ~parent_session_id:session.Session.id
+             ~depth_limit:(subagent_depth_limit ctx) ~wait ~join
              ~is_running ~start_job tool_input
          with
         | Error message -> Error message
@@ -5172,6 +5193,7 @@ let namespace_handler_of ctx ~session ~run_child =
     Option.map Store_wiring.db ctx.wired;
   Tool_namespace_wire.artifact_record_db :=
     Option.map Store_wiring.db ctx.wired;
+  Tool_namespace_wire.depth_limit := subagent_depth_limit ctx;
   let env : Tool_namespace_wire.env =
     {
       session_id = session.Session.id;
@@ -6902,7 +6924,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         agents = ctx.agents;
         catalog = ctx.catalog;
         parent_id = session.id;
-        depth_limit = Tool_task.Subagent.default_depth_limit;
+        depth_limit = subagent_depth_limit ctx;
         authorize =
           (fun agent ->
             let info = agent_info ctx agent_id in
@@ -7286,7 +7308,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
       ~delegate:
         (not (Permission.is_action_denied policy "subagent")
         && Tool_task.Subagent.depth_reached ~store:ctx.store
-             ~limit:Tool_task.Subagent.default_depth_limit session
+             ~limit:(subagent_depth_limit ctx) session
            = None)
       ~denied_actions:
         (List.filter

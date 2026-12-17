@@ -139,13 +139,17 @@ let artifact_create_description () =
 
 let session_not_found session_id = "Session not found: " ^ session_id
 
+(* experimental.subagent_depth, installed by the CLI wiring
+   (same pattern as search_db); default until then. *)
+let depth_limit = ref Tool_task.Subagent.default_depth_limit
+
 let caller env =
   match Session_store.get env.store env.session_id with
   | None -> Error (session_not_found env.session_id)
   | Some session -> (
       match
         Tool_task.Subagent.depth_reached ~store:env.store
-          ~limit:Tool_task.Subagent.default_depth_limit session
+          ~limit:!depth_limit session
       with
       | Some limit -> Error (Tool_namespace.depth_limit_reached limit)
       | None -> Ok session)
