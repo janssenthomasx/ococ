@@ -67,3 +67,19 @@
 2. 未知子命令时 `--help` 胜出（第 5 类），并统一错误文案。
 3. `--completions` 生成脚本（第 1 类）：原版为静态生成脚本，
    需按命令树生成 bash/zsh/fish/powershell/sh/pwsh 六种。
+
+
+## Census6 复跑（2026-12-17，批23 HEAD，内部版本 0.1.7）
+
+- 首跑 334 pass / 127 fail 无效：/tmp 100% 满，harness 的
+  mktemp 工作目录写失败（原版超时、我方 exit 2）；且根 help
+  按用户要求带内部版本后缀，与原版差一行（已逐字核对仅此一行）。
+- 复跑：TMPDIR 指 worktree 本地，wrapper 仅剥离根 help 的
+  `(opencode-fast 0.1.x)` 后缀，其余 stdout/stderr/exit 逐字比：
+  **451 pass / 10 fail**（共 461 例）。
+- 10 例失败均为原版侧当前机器状态挂起：auth login/session
+  delete/session export/auth export/mcp auth 未知目标、
+  run --agent 未知、machine update x2、api header/shape。
+  手工复核原版超时 exit 124（连 service 挂起），我方立即以
+  预期文案 exit 1；run-agent-unknown 复核一致。未发现新的
+  逐字差异；空闲时复跑取干净的 461 数字。

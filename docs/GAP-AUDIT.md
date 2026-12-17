@@ -1,18 +1,33 @@
-# Gap audit (2026-12-17, updated through gap batch 22 + user-test fixes)
+# Gap audit (2026-12-17, updated through gap batch 23 + user-test fixes)
 
-Full-surface census of `lib/*.ml` (239 modules, ~251k lines, 284
-test files, ~89k test lines) for stub/TODO/FIXME/not-implemented/
+Full-surface census of `lib/*.ml` (239 modules, ~255k lines, 293
+test files, ~91k test lines, all 293 registered in test/dune)
+for stub/TODO/FIXME/not-implemented/
 not-wired/approximation/subset markers (excluding the bundled
 catalog snapshot and generated completions), cross-checked against
 the original source read as plain text and the section reports of
-gap batches 5-22 plus the user-test fix lines. Marker search finds
-no TODO/FIXME (hits are the todowrite tool/table and the HTTP 501
-reason phrase) and no command stub.
+gap batches 5-23 plus the user-test fix lines. Marker search finds
+no TODO/FIXME (only hit is the home placeholder suggestion
+"Fix a TODO in the codebase") and no command stub.
 Conformance vs the original v2.5.1 binary: 461/461 cases verified
 byte-identical (stdout+stderr+exit code) in the batch-20 audit
-line, all 46 help entries identical. Releases v2.5.1-0.1.0 through
-v2.5.1-0.1.5 published (0.1.6 internal version in --help,
-release pending batch 23) (opencode-fast-linux-x64, no binaries in
+line, all 46 help entries identical. Census6 rerun (2026-12-17,
+batch-23 HEAD, under parallel batch-24 load): first run
+334 pass/127 fail was invalid - /tmp was 100% full so the
+harness mktemp workdir writes failed (orig timeouts, ours
+exit 2), and root-help-bearing cases differ by the user-ordered
+internal-version line in root --help (verified single-line
+diff). Rerun with TMPDIR in the worktree and a wrapper stripping
+only that suffix: 451 pass/10 fail. The 10 (auth-login/
+session-delete/session-export/auth-export/mcp-auth unknown,
+run-agent-unknown, machine-update x2, api header/shape stack)
+are original-side hangs in current machine state: manual
+recheck shows the original timing out (exit 124, service
+connection) where the replica errors immediately with the
+expected wording; run-agent-unknown rechecked identical.
+No new byte diff found; rerun idle for a clean 461 figure. Releases v2.5.1-0.1.0 through
+v2.5.1-0.1.7 published (batch 23 + wrap/resize user fixes,
+293 registered tests) (opencode-fast-linux-x64, no binaries in
 chat); each completed binary is also copied to InstaBox main for
 testing (free quota on that egress IP exhausted for
 muse-ember-1.1-free - known IP limit, not a code defect;
@@ -29,23 +44,22 @@ transport, the no-bun fingerprint host is 0.2 scope.
 Progress estimate (evidence-based, 2026-12-17): observable
 behavior ~96% (conformance 461/461, 46/46 help, 217/217 protocol
 routes with handlers, free-model inference, screenshot-driven TUI
-fixes through full-screen sidebar/tabs/footer, resize follow,
-async startup, 429 upsell crash fix), deep semantic
+fixes through full-screen sidebar/tabs/footer, resize follow
+incl. dialog/mini, prompt soft wrap + cursor row/col +
+shift/ctrl/alt+enter newline, async startup + catalog decoded
+cache, 429 upsell crash fix), deep semantic
 coverage ~89% (only a subset of the original 624 ai+core
 unit-test files is ported and the pure-layer/wiring gaps in
 section A remain).
-Full runtest evidence (census5, 2026-12-17, this worktree,
-under parallel batch load): dune build bin/main.exe passes
-(--help shows opencode-fast 0.1.6); dune runtest exits 1 with
-269 tests printing ok of 284 registered, 7 failures: 3 compile
-errors from batch-21/22 record-field additions
-(test_run_cmd metadata, test_provider7/test_provider9
-freeform) and 4 runtime failures (test_system_prompt
-assertion, test_mcp_prompts prompts relisted,
-test_machine_mux output has hello, test_tui9 assertion).
-Down from 24 failures at census4; the remaining 7 are
-stale-assertion/record-field debt for the next fix line, not
-census regressions (docs only in this line).
+Full runtest evidence (census5, 2026-12-17): 269 ok of 284
+registered, 7 failures (3 compile: test_run_cmd metadata,
+test_provider7/test_provider9 freeform; 4 runtime:
+test_system_prompt, test_mcp_prompts, test_machine_mux,
+test_tui9), down from 24 at census4. Batch 23 added 9 tests
+(293 registered) without a full-runtest rerun; clearing the 7
+and rerunning full is the batch-24 fix line. Census6 verified
+dune build bin/main.exe passes (--help shows opencode-fast
+0.1.7) and reran conformance (451/461 normalized, above).
 
 ## Cleared since the gap-4 audit
 
@@ -280,6 +294,28 @@ census regressions (docs only in this line).
   session-view execution wiring, asset unchecked categories,
   web brotli variants; ai/core unit-test ports.
 
+- Gap batch 23 + user-test fixes: reference guidance wired into
+  system prompt before skills + file-mutation/ripgrep test ports;
+  custom_tools for Alibaba/Meta/xAI Responses, native header +
+  itemId replay (Mistral/Cohere function-only verified); codemode
+  progress on inner start/settle with input cap, ACP child
+  projection + load replay, artifact publish_input manifest/
+  serverFiles/visibility/destination/receipt; ai unit-test ports
+  (image-detail/missing-tool-input/empty-tool-choice/
+  error-retention) + native media detail + named tool-choice
+  validation; catalog decoded Marshal disk cache (cold decode
+  14.8s under load -> warm 0.48s), async server plugins,
+  remaining slot anchors, editor suspend/resume; server turn
+  events on SSE bus, web disk bundle (OPENCODE_WEB_DIR),
+  artifact non-local providers; cli payload field wording (228
+  probes verbatim), plugin inventory env merge, error
+  status/retryAfter passthrough; resize refresh gaps (full
+  repaint on size change, plugin dialog resize, mini live
+  winsize + idle repaint); prompt textarea soft wrap (word wrap,
+  long-URL hard break, CJK double width) + cursor row/col +
+  visual-line up/down, shift/ctrl/alt+enter insert newline
+  instead of submitting. Release v2.5.1-0.1.7.
+
 ## Remaining: A. Basic functionality still missing (priority)
 
 User directive 2026-12-17: finish basic functionality first,
@@ -291,37 +327,53 @@ artifact manifest, codemode locks/fetch wake, config deep
 validation, free dialog/upsell/autocomplete). What remains:
 
 1. JS TUI plugin depth: JSX slot render cannot fully cross the
-   host process (slot text + dialog round-trip done batch 22,
-   rich render stays in host); data/client/renderer are proxy
-   stubs; storage is host memory, not persisted.
+   host process (slot text + dialog round-trip + remaining slot
+   anchors done batches 22-23, rich layout/style/responsive
+   render stays in host); data/client/renderer are proxy stubs;
+   storage is host memory, not persisted; dialog prompt/select
+   approximations, bind layer mode/target/priority incomplete.
 2. Pure layers not yet wired: session archive durable-event
    counts; session-list cursor pagination live coverage.
 3. Server depth: placement/environment cold-hot not split,
    backoff constant; stats SQL memory fallback when DB does
    not back all sessions; original web frontend JS bundle not
-   embedded (/_assets/* shell snapshot only, recapture on
-   original upgrade); automation demote in-flight races.
-4. Codemode/MCP/ACP/artifact depth: artifact non-local
-   providers in server API (namespace tool path only); plugin
-   check git/pinned outdated semantics approximate; ACP child
-   session projection/replay.
+   embedded (shell snapshot + OPENCODE_WEB_DIR disk bundle,
+   recapture on original upgrade); automation demote in-flight
+   races; turn publisher cost pricing/snapshot/credentialID/
+   retry/inbox.delivered gaps; asset unchecked CHECK_TIMEOUT.
+4. Codemode/MCP/ACP/artifact depth: plugin check git/pinned
+   outdated semantics approximate; codemode extension rows/
+   metadata, background/resumed progress; ACP child live emit,
+   replay files/compaction/pagination; artifact Console
+   server_files/manifest consumption, receipt/authorize gaps.
 5. TUI depth: snapshot-exact turn diff, split gutter/word
    highlight; terminal checkpoint/replay, entry title
-   updates; vertical tab rail drag, close-hold; upsell
-   subscribe resubmit; thinking activity/exploration outer
-   grouping; opened-dialog content not rebuilt on panel
-   refresh.
+   updates, palette OSC 4/10/11 to pty child not sent;
+   vertical tab rail drag, close-hold; upsell subscribe
+   resubmit; thinking activity/exploration outer grouping;
+   opened-dialog content not rebuilt on panel refresh; diff
+   base debounce/loading/error states; catalog cold parse once
+   per day/upgrade, async server-plugin window may miss tools
+   on immediate submit; Personal workspace from credential
+   orgName only, no real-login pty verification.
 6. CLI/config depth: domain reload does not re-run plugin
    transforms; config watcher is 500ms polling;
    UnsupportedContentType judged by non-JSON body (no
    content-type header); pair stack frames generic, not
-   per-error-point line-exact.
+   per-error-point line-exact; payload deep union fields,
+   session generate 503 wording, oauth-complete order,
+   websearch provider_required, plugin JSONC, SIMULATE
+   backend, FFF indexer.
 7. Provider depth: instruction epoch seq approximated by
-   event max seq; hosted native non-Responses declaration
-   assembly limits; Mantle/Gemini/Bedrock/media recorded
-   approximations; real provider HTTP live tests need keys.
+   event max seq, reference delta persistence approximate;
+   hosted native non-Responses declaration assembly limits;
+   native header metadataKey approximation, Meta runner main
+   route, image detail chat/session native feeding, error
+   body/http/cause retention; Mantle/Gemini/Bedrock/media
+   recorded approximations; real provider HTTP live tests
+   need keys.
 8. Original unit tests: only a subset of 624 ai+core files
-   ported (~169 core files unreferenced in replica tests, ai
+   ported (~160+ core files unreferenced in replica tests, ai
    exports/testing/image/loop/promise-api/surface/provider and
    provider/ subdirectories largely unported); continue
    ut-ai/ut-core batches.
