@@ -13739,12 +13739,21 @@ let rec run argv =
     in
     if exempt then None
     else begin
-      (match
-         Deps.first_run ~state_dir:(Global_paths.current ()).state ()
-       with
-       | Some message -> prerr_endline message
-       | None -> ());
-      match Deps.check () with
+      (* First run (or required tools missing) on a TTY: list the
+         missing dependencies and ask whether to install them. *)
+      let gate =
+        Deps.gate
+          ~state_dir:(Global_paths.current ()).state
+          ~interactive:
+            (Unix.isatty Unix.stdin && Unix.isatty Unix.stderr)
+          ~read_line:(fun () ->
+            try Some (input_line stdin) with End_of_file -> None)
+          ~write:(fun text ->
+            prerr_string text;
+            flush stderr)
+          ~run_command:Deps.run_install ~euid:(Unix.geteuid ()) ()
+      in
+      match (gate.Deps.exit_code, gate.Deps.message) with
       | Some code, message ->
           prerr_endline message;
           Some code

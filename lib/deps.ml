@@ -51,13 +51,59 @@ let missing ?path deps =
 let js_host_missing ?path () =
   not (present ?path "bun" || present ?path "node")
 
-let install_hint names =
-  let pkgs = String.concat " " names in
-  if present "apt-get" then "sudo apt install " ^ pkgs
-  else if present "brew" then "brew install " ^ pkgs
-  else if present "pacman" then "sudo pacman -S " ^ pkgs
-  else if present "dnf" then "sudo dnf install " ^ pkgs
-  else "install with your system package manager: " ^ pkgs
+(* Package managers we can drive for the install prompt. Detection
+   order matches the manual hint below. *)
+type manager = Apt | Brew | Pacman | Dnf
+
+let detect_manager ?path () =
+  if present ?path "apt-get" then Some Apt
+  else if present ?path "brew" then Some Brew
+  else if present ?path "pacman" then Some Pacman
+  else if present ?path "dnf" then Some Dnf
+  else None
+
+(* Tool name -> package name per manager. The JS host installs node
+   (bun is not in the system repositories; the first-run list notes
+   free models need bun). *)
+let package_name manager name =
+  match (manager, name) with
+  | _, "rg" -> "ripgrep"
+  | Apt, "bun" -> "nodejs"
+  | Brew, "bun" -> "node"
+  | (Pacman | Dnf), "bun" -> "nodejs"
+  | Apt, "sqlite3" -> "sqlite3"
+  | _, "sqlite3" -> "sqlite"
+  | _, name -> name
+
+let install_hint ?path names =
+  match detect_manager ?path () with
+  | Some manager ->
+      let pkgs =
+        String.concat " " (List.map (package_name manager) names)
+      in
+      (match manager with
+       | Apt -> "sudo apt install " ^ pkgs
+       | Brew -> "brew install " ^ pkgs
+       | Pacman -> "sudo pacman -S " ^ pkgs
+       | Dnf -> "sudo dnf install " ^ pkgs)
+  | None ->
+      "install with your system package manager: " ^ String.concat " " names
+
+(* Non-interactive install command for [names] (tool names). sudo
+   is prefixed when not root (never for brew); None when sudo would
+   be needed but is not available. *)
+let install_argv ?path ~euid manager names =
+  let pkgs = List.map (package_name manager) names in
+  let base =
+    match manager with
+    | Apt -> "apt-get" :: "install" :: "-y" :: pkgs
+    | Brew -> "brew" :: "install" :: pkgs
+    | Pacman -> "pacman" :: "-S" :: "--noconfirm" :: pkgs
+    | Dnf -> "dnf" :: "install" :: "-y" :: pkgs
+  in
+  if manager = Brew || euid = 0 then Some base
+  else if present ?path "sudo" then Some ("sudo" :: base)
+  else None
 
 (* Returns (exit_code option, message): Some code = do not start. *)
 let check ?path () =
@@ -76,7 +122,7 @@ let check ?path () =
       @ [
           "Install them, then run opencode again:";
           "  "
-          ^ install_hint (List.map (fun d -> d.name) missing_required);
+          ^ install_hint ?path (List.map (fun d -> d.name) missing_required);
         ]
     in
     (Some 1, String.concat "\n" lines)
@@ -92,7 +138,7 @@ let check ?path () =
    required tools (check above). *)
 let marker_path state_dir = Filename.concat state_dir "deps-checked"
 
-let first_run_message ?path () =
+let first_run_message ?path ?(hint = true) () =
   let line dep =
     Printf.sprintf "  [%s] %s (%s) - %s"
       (if present ?path dep.name then "installed" else "missing")
@@ -118,10 +164,11 @@ let first_run_message ?path () =
       ]
     @
     if missing_names = [] then [ "All dependencies are installed." ]
+    else if not hint then []
     else
       [
         "Install the missing ones with:";
-        "  " ^ install_hint missing_names;
+        "  " ^ install_hint ?path missing_names;
       ])
 
 let first_run ?path ~state_dir () =
@@ -143,3 +190,103 @@ let first_run ?path ~state_dir () =
      with _ -> ());
     Some (first_run_message ?path ())
   end
+
+(* ---------- install prompt (user-requested) ----------
+   On first run, and on later runs while required tools are
+   missing, list every missing dependency with its purpose, then
+   ask in English whether to install them now (y/n). Yes runs the
+   detected package manager (sudo when needed, command shown) and
+   re-checks; no (or EOF, or no package manager, or not a TTY)
+   keeps the plain check behaviour above. Dependencies are never
+   bundled. IO is injected for tests. *)
+
+let js_dep =
+  {
+    name = "bun";
+    purpose =
+      "codemode/plugin JS host; bun also carries provider requests \
+       (free models need it)";
+    required = false;
+  }
+
+let missing_all ?path () =
+  missing ?path (required_deps @ optional_deps)
+  @ if js_host_missing ?path () then [ js_dep ] else []
+
+let missing_list_message deps =
+  String.concat "\n"
+    ("Some system dependencies are missing:"
+     :: List.map
+          (fun d ->
+            Printf.sprintf "  %s (%s) - %s"
+              (if d.name = "bun" then "bun (or node)" else d.name)
+              (if d.required then "required" else "optional")
+              d.purpose)
+          deps)
+
+let yes_answer = function
+  | None -> false
+  | Some line ->
+      let line = String.lowercase_ascii (String.trim line) in
+      line = "y" || line = "yes"
+
+(* Default install runner: inherit the terminal so sudo can ask
+   for a password and the package manager can show progress. *)
+let run_install argv =
+  match argv with
+  | [] -> 1
+  | prog :: _ -> (
+      try
+        let pid =
+          Unix.create_process prog (Array.of_list argv) Unix.stdin
+            Unix.stdout Unix.stderr
+        in
+        match Unix.waitpid [] pid with
+        | _, Unix.WEXITED code -> code
+        | _, Unix.WSIGNALED _ | _, Unix.WSTOPPED _ -> 1
+      with Unix.Unix_error _ -> 1)
+
+type gate_result = { exit_code : int option; message : string }
+
+let gate ?path ~state_dir ~interactive ~read_line ~write ~run_command
+    ~euid () =
+  let first = not (Sys.file_exists (marker_path state_dir)) in
+  let missing_deps = missing_all ?path () in
+  let required_missing =
+    List.exists (fun d -> d.required) missing_deps
+  in
+  let prompt_argv =
+    if
+      interactive && missing_deps <> [] && (first || required_missing)
+    then
+      match detect_manager ?path () with
+      | Some manager ->
+          install_argv ?path ~euid manager
+            (List.map (fun d -> d.name) missing_deps)
+      | None -> None
+    else None
+  in
+  if first then begin
+    (* write the marker (first_run) but print the list ourselves
+       so the manual install hint can be suppressed when the
+       prompt follows *)
+    ignore (first_run ?path ~state_dir ());
+    write
+      (first_run_message ?path ~hint:(prompt_argv = None) () ^ "\n")
+  end;
+  (match prompt_argv with
+   | Some argv ->
+       write (missing_list_message missing_deps ^ "\n");
+       write "Install them now? (y/n) ";
+       if yes_answer (read_line ()) then begin
+         write
+           ("Running: " ^ String.concat " " argv ^ "\n");
+         let code = run_command argv in
+         if code <> 0 then
+           write
+             (Printf.sprintf
+                "opencode: dependency install failed (exit %d).\n" code)
+       end
+   | None -> ());
+  let exit_code, message = check ?path () in
+  { exit_code; message }
