@@ -1201,8 +1201,39 @@ let generate_speech env payload =
   | None -> Error (unsupported_route resolved PM.Speech)
   | Some route ->
       let format = string_field payload "format" in
+      let timestamps =
+        Json.find "timestamps" payload = Some (Json.Bool true)
+      in
+      let precheck =
+        if not (Ai_speech.valid_speed (float_field payload "speed")) then
+          Error
+            (SM.Invalid_request
+               { message = "speech speed must be positive"; field = None })
+        else
+          match
+            Ai_speech.check_unsupported ~route:route.PM.id
+              ~model:resolved.model.model_id ~format ~timestamps
+              ~instructions:(string_field payload "instructions")
+              ~voice:(string_field payload "voice") ~stream:false
+          with
+          | Some u ->
+              Error
+                (SM.Unsupported_model
+                   {
+                     provider = u.provider;
+                     model = resolved.model.model_id;
+                     capability = u.operation;
+                     message =
+                       Printf.sprintf "%s does not support %s" u.route
+                         u.operation;
+                   })
+          | None -> Ok ()
+      in
+      (match precheck with
+       | Error error -> Error error
+       | Ok () ->
       let request =
-        PM.speech_request ~model:resolved.model.model_id
+        PM.speech_request ~model:resolved.model.model_id ~timestamps
           ~text:(Option.value (string_field payload "text") ~default:"")
           ?voice:(string_field payload "voice")
           ?instructions:(string_field payload "instructions") ?format
@@ -1267,7 +1298,7 @@ let generate_speech env payload =
              | Some mime when route.PM.id <> "google-speech" -> mime
              | _ -> SM.speech_mime format
            in
-           Ok (mime, bytes))
+           Ok (mime, bytes)))
 
 (* ---------- generate.video ---------- *)
 
@@ -1908,7 +1939,7 @@ let realtime_connect env ~(engine : SM.voice_engine) ~model ~session ~transport 
                          ("token", Json.String value);
                          ( "expiresAt",
                            Json.Number
-                             (Printf.sprintf "%g" expires) );
+                             (string_of_int (int_of_float expires)) );
                        ])
               | _ -> Error (invalid_response engine.SM.engine_id))
           | Error _ -> Error (invalid_response engine.SM.engine_id))
