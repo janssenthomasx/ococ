@@ -1,16 +1,20 @@
-# Gap audit (2026-12-17, updated through gap batch 13 + user-test fixes)
+# Gap audit (2026-12-17, updated through gap batch 17 + user-test fixes)
 
-Full-surface census of `lib/*.ml` (211 modules, ~219k lines, 208
-tests) for stub/TODO/FIXME/not-implemented/not-wired/approximation/
+Full-surface census of `lib/*.ml` (229 modules, ~237k lines, 243
+test files) for stub/TODO/FIXME/not-implemented/not-wired/approximation/
 subset markers (excluding the bundled catalog snapshot and generated
 completions), cross-checked against the original source read as
 plain text and the section reports of gap batches 5–13 plus the
 user-test fix lines. Marker search finds no TODO/FIXME (the one hit
 is placeholder prompt text) and no command stub.
-Conformance vs the original v2.5.1 binary: 421 cases
-byte-identical (stdout+stderr+exit code; see the header of
-`conformance/run.sh` for the probed diffs deliberately not
-covered), all 46 help entries identical.
+Conformance vs the original v2.5.1 binary: 455 cases verified
+byte-identical at batch 15 (stdout+stderr+exit code), +13 cases
+added in batch 16 cli line (~468 defined: 376 direct run_case
+plus loop-generated; full rerun pending), all 46 help entries
+identical. Releases: v2.5.1-0.1.0 and v2.5.1-0.1.1 published
+(opencode-fast-linux-x64); binary also copied to InstaBox main
+for testing (free quota on that egress IP exhausted for
+muse-ember-1.1-free, subq-savant-1.4-free answered hello).
 Success criterion met 2026-12-17: the replica runs the official
 free model muse-ember-1.1-free for real inference (answer 42);
 the gateway judges free quota by Bun fetch transport fingerprint,
@@ -120,7 +124,117 @@ present (see report.md).
   transport + trace headers + OPENCODE_CONFIG_CONTENT + legacy
   provider options migration (report.md).
 
-## Remaining known gaps
+- Gap batch 14: tool-call continuation + permission ask wiring
+  (multi-step stream_turn, TUI/run/mini/serve ask surfaces,
+  blocking permission registry; user tool-hang fixed); system
+  prompt + tool wire byte-identical (10984 bytes); Bun
+  fingerprint discrimination experiments (report.md appendix);
+  TUI metadata names/centering/timeline/fork/panels; server web
+  fallback + command/synthetic wake + turn-failure shape; MCP
+  cli wiring + ACP elicitation; codemode fetch permission,
+  Bun.file, Glob scanSync, URL subset; conformance 421.
+- Gap batch 15: provider projection/hosted/effort wiring,
+  Bedrock signed compression, Gemini raw frame; x25519 +
+  session-asset index wired; ACP permission, codemode ask
+  inheritance, intermediate-step persistence; thinking hide by
+  default + collapsed Thought group + toggle; server automation
+  lease/slots, defect response; machine iroh endpoint semantics,
+  kitty/sixel graphics; TUI timeline/fork execution, diff tree,
+  plugins/stats/terminal panels, kitty CSI-u; audit3 313 probes,
+  conformance 455. Dependency install prompt (y/n, English,
+  missing list first) per user order; no bundled dependencies.
+- Gap batch 16: keybind registry (242 definitions) + serve API
+  audit (openapi document, project list shape); codemode catalog
+  instructions entry, Bun.file permission wiring, URL IDNA;
+  async-tools/job-outcomes/request-transport ports; provider
+  effort markers/namespace projection; TUI plugin inventory,
+  diff sources, terminal SGR, thinking click; server automation
+  scheduler loop, asset query, sqlite mutex; cli handler stacks,
+  env gates, nested config validation; conformance +13 cases.
+- Gap batch 17 + user-test fixes: TUI color SGR accumulation
+  (fg+bg survive), agent metadata/border color, syntax
+  highlight; horizontal tabs default, home/session geometry,
+  prompt footer location+branch, free-models dialog, mini
+  colors; thinking mode (variants fed, ctrl+t cycle, variant
+  syncs metadata+request); tab/control-char sanitize (notty
+  crash), spinner ticker thread + render throttle, GC compact
+  after catalog (RSS 169MB -> 58-63MB, below original 85MB);
+  bun well-known locations + free curl-fallback warning;
+  keybind dispatch + config override, plugin check/update real
+  outdated, diff base picker, agent color override; async/job/
+  transport runner wiring; plugin-add/api error shapes, deep
+  config validation; server full openapi schema snapshot
+  (171 paths/626 schemas), asset catch-up diff events,
+  per-directory automations config; provider persistent/
+  context-management gating, catalog instructions state.
+
+## Remaining: A. Basic functionality still missing (priority)
+
+User directive 2026-12-17: finish basic functionality first,
+optimization after. In priority order:
+
+1. TUI panel data refresh after turn/shell/panel-open (wire line
+   aborted on merge conflict; panels still show startup snapshot
+   until reopened in some paths).
+2. Variant preference persistence per model (model-preference
+   file); empty-variants dialog instead of toast approximation.
+3. Catalog instructions state persistence feeding from
+   cli/session (provider + codemode catalog delta storage).
+4. Async tools declaration channel from core registry (today
+   settings.asyncTools + gpt-6 id heuristic); fold final-position
+   exactness; media outcomes wired into Google speech/
+   transcription parse path; hosted-tool config declaration.
+5. Keybind registry for diff-panel and dialog select/input keys
+   (global/leader/plugins done); JS TUI plugin activate/
+   deactivate runtime; plugin check for git/pinned targets.
+6. Diff base selector debounce/remote search + per-location
+   memory; snapshot-exact turn diff; terminal theme palette,
+   checkpoint/replay, entry title updates.
+7. Server: /doc HTML, asset incremental follow queue +
+   unchecked-file retry, per-directory config in handler-level
+   gating + cache invalidation, original web frontend bundle
+   (today minimal shell), automation watch-expiry/demote races.
+8. ACP permission tool-input/diff previews (Permission.request
+   lacks tool input); artifact snapshot/manifest/record tables.
+9. Codemode: Bun.file diff-record/mutation lock, fetch
+   opencode header/directory injection, sync size/stat exactness.
+10. Config deep validation remaining fields (capabilities/
+    variants/compatibility/settings, agent request, experimental
+    policies); api endpoint-resolution error shape; remaining
+    handler stack traces; attribution/config-watch/session
+    update-remove wiring into plugin host/watcher/cli.
+11. Free-models dialog order/detail rows/background dim/footer
+    position; free-limit Go upsell dialog + assistant footer
+    duration; autocomplete candidate set/order/right border;
+    mini display names beyond mapped providers.
+12. Original unit tests: only a subset of 624 ai+core files
+    ported; continue ut-ai/ut-core batches (loop/media/promise/
+    realtime/speech/transcription/video/exports etc.).
+13. Deferred by user for 0.1 (basic but 0.2 scope): true iroh
+    QUIC native binding; cross-compilation/signing/notarization/
+    multi-platform release; B-prototype uSockets+BoringSSL
+    no-bun fingerprint host.
+
+## Remaining: B. Optimization / fidelity (after basics)
+
+- TUI waterfall render throughput (user-measured single-digit
+  token/s vs model 100 token/s; incremental render cache,
+  frame budget) and spinner smoothness under load. Explicitly
+  deprioritized by user 2026-12-17 behind basic functionality.
+- Syntax highlighting tree-sitter fidelity (multiline comments/
+  template strings), dim/strikethrough styles notty lacks.
+- Protocol edges: proxy CONNECT in mcp_remote/catalog/web,
+  HTML entity table, Photon-identical image resize, YAML edges,
+  URL IDNA/IPv4 normalization, V8 heap-dump shape, stack-trace
+  frame exactness beyond probed cases.
+- Stats SQL aggregation vs memory, schema rejection wording,
+  Effect Schema ParseError tree wording, Schedule cron timezone/
+  TestClock, Hash.sha256.
+- Machine graphics geometry (kitty file transport, sixel cell
+  scaling), home background full-screen color, dialog dimming
+  of uncolored segments, hover motion (notty limitation).
+
+## Remaining known gaps (detail, pre-batch-14 wording kept for reference)
 
 - Official free models: success criterion met (muse-ember-1.1-free
   real inference, 2026-12-17). Remaining: without bun on the

@@ -13,10 +13,11 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-17, batches 1–10 + audit/gap 1–13/wiring batches + user-test fixes integrated)
+## Status (2026-12-17, batches 1–10 + audit/gap 1–17/wiring batches + user-test fixes integrated; releases v2.5.1-0.1.0/0.1.1)
 
-- 211 library modules (~219k lines), 208 tests; conformance vs
-  the original binary 421 cases, and all 46 help
+- 229 library modules (~237k lines), 243 test files; conformance
+  vs the original binary 455 cases verified (+13 defined), and
+  all 46 help
   entries diffed identical. CLI
   argument parsing (missing-value suffixes, Did-you-mean,
   unexpected positionals, combined short flags, integer-flag
@@ -118,9 +119,16 @@ for behavior comparison (`--help`, `debug paths`, conformance diffs).
   (channel/version/target/pack/install; see `docs/RELEASE.md`).
   Bench vs original: `docs/BENCH.md`.
 
-Known gaps are summarized in `docs/ALIGNMENT.md`. The replica is
-not yet complete; official free-model inference is the success
-criterion and is tested only after the remaining gaps close.
+Known gaps are summarized in `docs/GAP-AUDIT.md`, split into
+basic functionality still missing (priority) vs optimization/
+fidelity. The replica is not yet complete. Success criterion met
+2026-12-17: official free model muse-ember-1.1-free runs real
+inference through the replica (Bun fetch transport fingerprint;
+see report.md). Internal version 0.1.x is release tagging only,
+never written into product code; displayed version stays 2.5.1.
+No bundled dependencies; first run lists system dependencies and
+prompts to install missing ones. 0.1 scope excludes
+cross-compilation and the no-bun fingerprint host (0.2).
 
 ## Toolchain (local)
 
@@ -234,3 +242,32 @@ reported; then the next batch opens automatically.
   Apps + x-mcp-header + retry/recover, release cross matrix/
   signing/channel renders/install progress, goal/identity/
   worktree/plugin depth + AISDKNative, ai/core unit-test ports
+- [x] Gap batch 12: ai/core unit-test ports, cli wiring
+  (worktree/AISDKNative/plugin/mcp-apps), codemode durable
+  agent/shell + generate registry, server oauth/automation/push/
+  stats, TUI legacy footers/scrollbar, provider classify/ChatGPT
+  zstd/Vertex Mistral (conformance 408)
+- [x] Gap batch 13: cli probed diffs, ai/core unit-test ports,
+  TUI panel wiring, server WS tunnel/shell events/automation
+  scheduling, MCP elicitation/pool, compaction media window,
+  tools session-search/hosted websearch/ACP elicitation
+- [x] User-test fixes + free success: TUI Enter/model dialog/
+  dependency check, slash audit, serve wake, Bun fetch transport
+  (muse-ember-1.1-free real inference), report.md fingerprint
+- [x] Gap batch 14: tool continuation + permission ask wiring,
+  system prompt/tool wire byte-identical, fingerprint
+  discrimination, TUI panels, server web fallback/wake, MCP/ACP
+  wiring, codemode fetch/Bun.file (conformance 421)
+- [x] Gap batch 15: provider wiring, x25519/asset index, ACP
+  permission, thinking hide/collapsed, server automation lease,
+  machine iroh/graphics, TUI diff/plugins/stats/terminal,
+  audit3 (conformance 455), dependency install prompt
+- [x] Gap batch 16: keybind registry, serve API audit, codemode
+  catalog/Bun.file/IDNA, async/job/transport ports, provider
+  effort/namespace, TUI plugin/diff/terminal/thinking, server
+  automation scheduler, cli stacks/env/config (conformance +13)
+- [x] Gap batch 17: TUI color/geometry/mini/thinking-mode/tab
+  crash/spinner/memory, bun locations, keybind dispatch, plugin
+  check/update, diff base, async runner wiring, error shapes,
+  deep config, openapi snapshot, asset events, per-directory
+  config; releases v2.5.1-0.1.0/0.1.1, InstaBox main testing
