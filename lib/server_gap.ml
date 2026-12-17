@@ -6182,6 +6182,12 @@ type artifact_bundle = {
   manifest : artifact_manifest;
   published : (string * string) list;
   needs : string list;
+  (* bundle.input: public assets (folder stripped) and the private
+     server bundle/migrations, split exactly as readBundle does.
+     Without a manifest every file is an asset; with server only,
+     assets is empty and the server files are not assets. *)
+  assets : (string * string) list;
+  server_files : (string * string) list;
 }
 
 let bundle_needs manifest has_assets =
@@ -6220,6 +6226,8 @@ let read_artifact_bundle files requested previous =
                manifest = empty_manifest;
                published = files;
                needs = bundle_needs empty_manifest true;
+               assets = files;
+               server_files = [];
              })
   | Some raw -> (
       match read_artifact_manifest raw with
@@ -6384,6 +6392,8 @@ let read_artifact_bundle files requested previous =
                                    needs =
                                      bundle_needs manifest
                                        (asset_files <> []);
+                                   assets = asset_files;
+                                   server_files;
                                  }))))
 
 (* inlineFiles: UTF-8 text up to 64 KiB a file and 256 KiB in
@@ -6608,44 +6618,10 @@ let artifact_require_destination (provider : Artifact_provider.provider)
                    delete it."
                   id pinned provider.id destination)))
 
-(* bundle.input assets: the public assets folder stripped; with
-   no manifest every file is public except artifact.json. *)
-let artifact_bundle_assets (bundle : artifact_bundle) =
-  match bundle.manifest.assets with
-  | None ->
-      if List.mem_assoc artifact_manifest_file bundle.published then
-        List.filter
-          (fun (path, _) -> path <> artifact_manifest_file)
-          bundle.published
-      else bundle.published
-  | Some assets ->
-      let prefix = assets ^ "/" in
-      List.filter_map
-        (fun (path, content) ->
-          if
-            String.length path > String.length prefix
-            && String.sub path 0 (String.length prefix) = prefix
-          then
-            Some
-              ( String.sub path (String.length prefix)
-                  (String.length path - String.length prefix),
-                content )
-          else None)
-        bundle.published
+let artifact_bundle_assets (bundle : artifact_bundle) = bundle.assets
 
-(* bundle.input serverFiles: published files outside the assets
-   folder, the manifest itself excluded (artifact.ts readBundle). *)
 let artifact_bundle_server_files (bundle : artifact_bundle) =
-  let assets = artifact_bundle_assets bundle in
-  List.filter
-    (fun (path, _) ->
-      path <> artifact_manifest_file
-      && not (List.mem_assoc path assets)
-      &&
-      match bundle.manifest.assets with
-      | None -> false
-      | Some folder -> not (artifact_within folder path))
-    bundle.published
+  bundle.server_files
 
 let artifact_handler state request operation params =
   let directory = location_directory state request in

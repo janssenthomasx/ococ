@@ -509,6 +509,10 @@ type server = {
   mutable request_client :
     (string -> Json.t -> (Json.t, rpc_error) result) option;
   mutable queued : Json.t list;
+  (* Notification sink installed by handle while dispatching, so a
+     turn can emit ext notifications (child_update) live in order
+     with session/update notifications. *)
+  mutable current_emit : (Json.t -> unit) option;
   mutable next_request_id : int;
 }
 
@@ -523,6 +527,7 @@ let create_server ?(version = default_version) ?(config_options = fun _ -> [])
     turn;
     request_client = None;
     queued = [];
+    current_emit = None;
     next_request_id = 1;
   }
 
@@ -1575,10 +1580,215 @@ let child_update_notification ~root_session_id child event =
 (* History updates for one stored message: user text, assistant
    text/reasoning (ordinals count reasoning parts only) and tool
    call + terminal update, completed enriched with diffs. *)
-let replay_updates ~cwd (message : Message.t) : Json.t list =
+(* content.ts partsToContentChunks for a replayed user file:
+   file:// resource_link, data: image, data: text/json resource
+   text, other data: resource blob; anything else drops. *)
+let replay_file_chunk ~message_id file =
+  let get name =
+    match file with
+    | Message.Object fields -> (
+        match List.assoc_opt name fields with
+        | Some (Message.String value) -> Some value
+        | _ -> None)
+    | _ -> None
+  in
+  let source_uri =
+    match file with
+    | Message.Object fields -> (
+        match List.assoc_opt "source" fields with
+        | Some (Message.Object source)
+          when List.assoc_opt "type" source
+               = Some (Message.String "uri") -> (
+            match List.assoc_opt "uri" source with
+            | Some (Message.String uri) -> Some uri
+            | _ -> None)
+        | _ -> None)
+    | _ -> None
+  in
+  let mime = Option.value (get "mime") ~default:"application/octet-stream" in
+  let filename = get "name" in
+  let url =
+    match source_uri with
+    | Some uri -> uri
+    | None ->
+        "data:" ^ mime ^ ";base64," ^ Option.value (get "data") ~default:""
+  in
+  let chunk content =
+    obj
+      [
+        ("sessionUpdate", str "user_message_chunk");
+        ("messageId", str message_id);
+        ("content", content);
+      ]
+  in
+  let file_uri name =
+    (* pathToFileURL of a bare filename, cwd-relative. *)
+    let absolute =
+      if Filename.is_relative name then Filename.concat (Sys.getcwd ()) name
+      else name
+    in
+    "file://" ^ absolute
+  in
+  if String.length url >= 7 && String.sub url 0 7 = "file://" then
+    Some
+      (chunk
+         (obj
+            [
+              ("type", str "resource_link");
+              ("uri", str url);
+              ("name", str (Option.value filename ~default:"file"));
+              ("mimeType", str mime);
+            ]))
+  else if String.length url >= 5 && String.sub url 0 5 = "data:" then
+    match String.index_opt url ',' with
+    | None -> None
+    | Some comma ->
+        let header = String.sub url 5 (comma - 5) in
+        let data =
+          String.sub url (comma + 1) (String.length url - comma - 1)
+        in
+        let data_mime =
+          match String.split_on_char ';' header with
+          | first :: _ -> first
+          | [] -> mime
+        in
+        if
+          String.length data_mime >= 6
+          && String.sub data_mime 0 6 = "image/"
+        then
+          Some
+            (chunk
+               (obj
+                  [
+                    ("type", str "image");
+                    ("mimeType", str data_mime);
+                    ("data", str data);
+                    ( "uri",
+                      str
+                        (file_uri
+                           (Option.value filename ~default:"image")) );
+                  ]))
+        else
+          let resource =
+            if
+              (String.length data_mime >= 5
+              && String.sub data_mime 0 5 = "text/")
+              || data_mime = "application/json"
+            then
+              obj
+                [
+                  ( "uri",
+                    str
+                      (file_uri (Option.value filename ~default:"file")) );
+                  ("mimeType", str data_mime);
+                  ( "text",
+                    str
+                      (Option.value (Catalog_fetch.base64_decode data)
+                         ~default:"") );
+                ]
+            else
+              obj
+                [
+                  ( "uri",
+                    str
+                      (file_uri (Option.value filename ~default:"file")) );
+                  ("mimeType", str data_mime);
+                  ("blob", str data);
+                ]
+          in
+          Some (chunk (obj [ ("type", str "resource"); ("resource", resource) ]))
+  else None
+
+(* compaction.ts replay/update: running compactions replay as
+   nothing; completed/failed as the standard compaction_update when
+   the client advertised it, else the session_info_update marker. *)
+let replay_compaction ~standard ~message_id ~reason status =
+  let marker status_name error =
+    session_info_update
+      ~meta:
+        (obj
+           [
+             ( "opencode/compaction",
+               obj
+                 ([
+                    ("status", str status_name);
+                    ("messageId", str message_id);
+                    ("reason", str reason);
+                  ]
+                 @
+                 match error with
+                 | Some (error : Message.error) ->
+                     [
+                       ( "error",
+                         obj
+                           [
+                             ("type", str error.type_);
+                             ("message", str error.message);
+                           ] );
+                     ]
+                 | None -> []) );
+           ])
+      ()
+  in
+  match status with
+  | Message.Compaction_running _ -> []
+  | Message.Compaction_completed { summary; _ } ->
+      if not standard then [ marker "completed" None ]
+      else
+        [
+          obj
+            [
+              ("sessionUpdate", str "compaction_update");
+              ("compactionId", str message_id);
+              ("status", str "completed");
+              ( "summary",
+                if summary = "" then Json.Null
+                else arr [ text_content summary ] );
+            ];
+        ]
+  | Message.Compaction_failed { error; _ } ->
+      if not standard then [ marker "failed" (Some error) ]
+      else if error.type_ = "aborted" || error.type_ = "compaction.interrupted"
+      then
+        [
+          obj
+            [
+              ("sessionUpdate", str "compaction_update");
+              ("compactionId", str message_id);
+              ("status", str "cancelled");
+              ("summary", Json.Null);
+            ];
+        ]
+      else
+        let display =
+          if
+            error.message = ""
+            || (error.type_ = "compaction.failed"
+               && String.contains error.message '\n')
+          then "Compaction failed"
+          else error.message
+        in
+        [
+          obj
+            [
+              ("sessionUpdate", str "compaction_update");
+              ("compactionId", str message_id);
+              ("status", str "failed");
+              ("summary", Json.Null);
+              ("error", str display);
+            ];
+        ]
+
+let replay_updates ?(compaction = false) ~cwd (message : Message.t) :
+    Json.t list =
   match message with
-  | Message.User { base; text; _ } ->
-      [ user_message_chunk ~message_id:base.id text ]
+  | Message.User { base; text; files; _ } ->
+      user_message_chunk ~message_id:base.id text
+      :: List.filter_map (replay_file_chunk ~message_id:base.id)
+           (Option.value files ~default:[])
+  | Message.Compaction { base; reason; status } ->
+      replay_compaction ~standard:compaction ~message_id:base.id ~reason
+        status
   | Message.Assistant { base; content; _ } ->
       let reasoning_total =
         List.fold_left
@@ -1642,8 +1852,48 @@ let replay_updates ~cwd (message : Message.t) : Json.t list =
         content
   | _ -> []
 
-let replay_history ~cwd session =
-  List.concat_map (replay_updates ~cwd) (Session.history session)
+(* replay.ts history: message.list pages of 200 ascending, each
+   page's updates emitted before the next page is fetched. *)
+let replay_page_size = 200
+
+let replay_pages ?compaction ~cwd session =
+  let history = Session.history session in
+  let rec pages acc = function
+    | [] -> List.rev acc
+    | messages ->
+        let rec take n acc = function
+          | [] -> (List.rev acc, [])
+          | rest when n = 0 -> (List.rev acc, rest)
+          | message :: rest -> take (n - 1) (message :: acc) rest
+        in
+        let page, rest = take replay_page_size [] messages in
+        pages
+          (List.concat_map (replay_updates ?compaction ~cwd) page :: acc)
+          rest
+  in
+  pages [] history
+
+let replay_history ?compaction ~cwd session =
+  List.concat (replay_pages ?compaction ~cwd session)
+
+(* Live child emit (turn.ts ChildUpdate): with child-session-updates
+   the ext notification rides the current dispatch's notification
+   stream in order; without it a projected update falls back to a
+   standard session/update on the root session and status events
+   drop (translate.ts route/childStatus). *)
+let emit_child_live server ~root_session_id child event =
+  match server.current_emit with
+  | None -> ()
+  | Some emit ->
+      if server.capabilities.child_session_updates then
+        emit (child_update_notification ~root_session_id child event)
+      else
+        match event with
+        | Child_update update ->
+            emit
+              (update_notification ~session_id:root_session_id
+                 (child_project child update))
+        | Child_status _ -> ()
 
 let permission_reply_of_response response =
   match field "outcome" response with
@@ -1746,7 +1996,10 @@ let load_session server ~emit params =
   match get_existing server params with
   | Error e -> Error e
   | Ok attached ->
-      List.iter emit (replay_history ~cwd:attached.cwd attached.session);
+      List.iter
+        (List.iter emit)
+        (replay_pages ~compaction:server.capabilities.compaction
+           ~cwd:attached.cwd attached.session);
       Ok (obj [ ("configOptions", arr (server.config_options attached)) ])
 
 let resume_session server params =
@@ -1943,6 +2196,8 @@ let handle server message =
     notifications :=
       update_notification ~session_id update :: !notifications
   in
+  server.current_emit <-
+    Some (fun notification -> notifications := notification :: !notifications);
   let dispatch () =
     match method_ with
     | Some "initialize" ->
@@ -1977,7 +2232,11 @@ let handle server message =
   | None, _ -> [] (* other notifications are ignored *)
   | Some id, _ ->
       let response =
-        match dispatch () with
+        match
+          Fun.protect
+            ~finally:(fun () -> server.current_emit <- None)
+            dispatch
+        with
         | Ok result -> result_response id result
         | Error error -> error_response id error
       in

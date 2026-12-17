@@ -1996,8 +1996,8 @@ const bootstrapSource = `(function (bridge, optsJson) {
       Glob: class {
         constructor(pattern) { if (typeof pattern !== "string") throw new TypeError("Bun.Glob expects a pattern string."); this.pattern = pattern; }
         match(name) { return globMatch(this.pattern, String(name), true); }
-        async scan(input) { const options = typeof input === "string" ? { cwd: input } : input; supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]); const entries = await call("bun_glob", { cwd: (options && options.cwd) || ".", dot: !!(options && options.dot) }); return scanEntries(this.pattern, input, entries); }
-        scanSync(input) { const options = typeof input === "string" ? { cwd: input } : input; supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]); const entries = syncCall("bun_glob", { cwd: (options && options.cwd) || ".", dot: !!(options && options.dot) }); return scanEntries(this.pattern, input, entries); }
+        async scan(input) { const options = typeof input === "string" ? { cwd: input } : input; supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]); const entries = await call("bun_glob", { pattern: this.pattern, cwd: (options && options.cwd) || ".", dot: !!(options && options.dot) }); return scanEntries(this.pattern, input, entries); }
+        scanSync(input) { const options = typeof input === "string" ? { cwd: input } : input; supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]); const entries = syncCall("bun_glob", { pattern: this.pattern, cwd: (options && options.cwd) || ".", dot: !!(options && options.dot) }); return scanEntries(this.pattern, input, entries); }
       },
     };
   }
@@ -2764,6 +2764,12 @@ let classify host method_name params =
   | "agent" -> ("agent", "agent", false, Plain)
   | "agent_start" -> ("agent.start", "agent.start", false, Plain)
   | "worker" -> ("agent.start", "agent.start", false, Plain)
+  | "bun_write" -> ("write", "Bun.write", false, Plain)
+  | "bun_glob" -> ("glob", "Bun.Glob", false, Plain)
+  | "bun_file_text" | "bun_file_bytes" | "bun_file_exists"
+  | "bun_file_stat" ->
+      ("read", "Bun.file", false, Plain)
+  | "bun_file_delete" -> ("Bun", "Bun.delete", false, Plain)
   | "fetch_begin" ->
       let method_ = string_field params "method" in
       let kind =
@@ -2817,27 +2823,86 @@ let cap_input shown input =
    progress (throttled by the execute publisher), not only diffs. *)
 let record_call host _entry _status = notify_diff_changed host.diffs
 
-(* toolCalls in admission order, from the journal. *)
+(* toolCalls in admission order, from the journal. Extension rows
+   (tool.ts progressHooks extension.before): fetch/agent/agent.start/
+   llm and every bun call get a row with their display input; other
+   host calls stay out. Input caps share one shown budget across
+   rows in start order (capInput shown). *)
+let row_of_entry shown entry =
+  let status =
+    match entry.phase with
+    | Settled (Ok _) -> "completed"
+    | Settled (Error diagnostic)
+      when diagnostic.message = "interrupted" ->
+        "interrupted"
+    | Settled (Error _) -> "error"
+    | Running_blocking | Running_idempotent | Durable_started _ ->
+        "running"
+  in
+  let row name input =
+    Some
+      {
+        name;
+        status;
+        input = Option.map (cap_input shown) input;
+      }
+  in
+  let args =
+    match field_of entry.input "args" with
+    | Some (Message.Array items) -> items
+    | _ -> []
+  in
+  match entry.method_name with
+  | "tool" | "search" ->
+      row entry.name (display_input entry.input)
+  | "fetch_begin" ->
+      let method_ =
+        let given = string_field entry.input "method" in
+        String.uppercase_ascii (if given = "" then "GET" else given)
+      in
+      row "fetch"
+        (Some
+           (Message.Object
+              [
+                ("method", Message.String method_);
+                ("url", Message.String (string_field entry.input "url"));
+              ]))
+  | "agent" | "llm" | "agent_start" | "worker" ->
+      row entry.name
+        (Some (Message.Object (Codemode.agents_display entry.name args)))
+  | "bun_write" ->
+      row "write"
+        (Some
+           (Message.Object
+              [ ("path", Message.String (string_field entry.input "path")) ]))
+  | "bun_glob" ->
+      row "glob"
+        (Some
+           (Message.Object
+              [
+                ( "pattern",
+                  Message.String (string_field entry.input "pattern") );
+              ]))
+  | "bun_file_text" | "bun_file_bytes" | "bun_file_exists"
+  | "bun_file_stat" ->
+      row "read"
+        (Some
+           (Message.Object
+              [ ("path", Message.String (string_field entry.input "path")) ]))
+  | "bun_file_delete" ->
+      row "Bun"
+        (Some
+           (Message.Object
+              [
+                ("method", Message.String "delete");
+                ("path", Message.String (string_field entry.input "path"));
+              ]))
+  | _ -> None
+
 let calls_of_run run =
   with_run_lock run (fun () ->
-      List.filter_map
-        (fun entry ->
-          if not entry.counted then None
-          else
-            Some
-              {
-                name = entry.name;
-                status =
-                  (match entry.phase with
-                  | Settled (Ok _) -> "completed"
-                  | Settled (Error _) -> "error"
-                  | Running_blocking | Running_idempotent
-                  | Durable_started _ ->
-                      "running");
-                input =
-                  Option.map (cap_input (ref 0)) (display_input entry.input);
-              })
-        run.journal)
+      let shown = ref 0 in
+      List.filter_map (row_of_entry shown) run.journal)
 
 (* The hook invocation for a journaled call, reconstructed from the
    entry so a resumed call arrives with the same key. Worker handle
@@ -2880,6 +2945,21 @@ let invocation_of entry =
           extension = "agents";
           name = "agent.start";
           args = args_of ();
+          key = entry.key;
+        }
+  | "bun_write" | "bun_glob" | "bun_file_text" | "bun_file_bytes"
+  | "bun_file_exists" | "bun_file_stat" | "bun_file_delete" ->
+      `Extension
+        {
+          extension = "bun";
+          name = entry.name;
+          args =
+            [
+              Message.String
+                (let path = string_field entry.input "path" in
+                 if path <> "" then path
+                 else string_field entry.input "pattern");
+            ];
           key = entry.key;
         }
   | _ -> `None
@@ -3599,7 +3679,8 @@ let admit host run method_name params =
   in
   (* progressHooks tool.before: the running row publishes at once
      (outside the run lock; the publisher reads rows under it). *)
-  if counted then notify_diff_changed host.diffs;
+  if counted || row_of_entry (ref 0) entry <> None then
+    notify_diff_changed host.diffs;
   entry
 
 let over_limit host run entry =

@@ -2866,6 +2866,31 @@ let form_client_attached = ref false
 (* ACP elicitation hook (acp/elicitation.ts): installed by the acp
    command; form_ask routes credential-free question/websearch
    forms through elicitation/create, others cancel unshown. *)
+(* ACP live child updates: installed while the ACP server serves;
+   subagent start/settle report child status through it (turn.ts
+   ChildUpdate). Root is the parent session for a direct child. *)
+let acp_child_sink :
+    (root_session_id:string ->
+     Acp.child_session ->
+     Acp.child_event ->
+     unit)
+    option
+    ref =
+  ref None
+
+let acp_child_status ~parent_id ~child_id ~title status error =
+  match !acp_child_sink with
+  | None -> ()
+  | Some sink ->
+      sink ~root_session_id:parent_id
+        {
+          Acp.child_id;
+          parent_id;
+          depth = 1;
+          child_title = title;
+        }
+        (Acp.Child_status { status; error })
+
 let acp_elicit_hook :
     (session_id:string ->
      title:string ->
@@ -3238,6 +3263,12 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
           in
           with_subagent_jobs (fun () ->
               Hashtbl.replace subagent_jobs recovery.child_session_id job);
+          acp_child_status ~parent_id:recovery.parent_session_id
+            ~child_id:recovery.child_session_id
+            ~title:(Some recovery.description) "created" None;
+          acp_child_status ~parent_id:recovery.parent_session_id
+            ~child_id:recovery.child_session_id
+            ~title:(Some recovery.description) "running" None;
           let _thread =
             Thread.create
               (fun () ->
@@ -3276,6 +3307,15 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
                               | Ok () -> None));
                         not job.claimed))
                 in
+                acp_child_status ~parent_id:recovery.parent_session_id
+                  ~child_id:recovery.child_session_id
+                  ~title:(Some recovery.description)
+                  (match outcome with
+                   | Ok () -> "completed"
+                   | Error _ -> "failed")
+                  (match outcome with
+                   | Ok () -> None
+                   | Error message -> Some ("unknown", message));
                 (match
                    Session_store.get ctx.store recovery.child_session_id
                  with
@@ -10038,6 +10078,10 @@ let acp_command args =
           let server = Acp.create_server ~version ~turn () in
           acp_store := Some server.Acp.store;
           acp_server := Some server;
+          acp_child_sink :=
+            Some
+              (fun ~root_session_id child event ->
+                Acp.emit_child_live server ~root_session_id child event);
           acp_elicit_hook :=
             Some
               (fun ~session_id ~title ~metadata ~fields ->
@@ -10065,6 +10109,7 @@ let acp_command args =
                                ~default:"cancel")
                           ~content:(Json.find "content" response)));
           Acp.serve_stdio server ();
+          acp_child_sink := None;
           acp_elicit_hook := None;
           List.iter (persist_session ctx)
             (Session_store.list server.Acp.store ~limit:10000 ());

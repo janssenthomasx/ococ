@@ -1216,29 +1216,7 @@ let artifact_bundle_of files requested previous =
   | Error response -> Error response
   | Ok files -> Server_gap.read_artifact_bundle files requested previous
 
-let bundle_assets (bundle : Server_gap.artifact_bundle) =
-  match bundle.manifest.assets with
-  | None ->
-      if List.mem_assoc Server_gap.artifact_manifest_file bundle.published
-      then
-        List.filter
-          (fun (path, _) -> path <> Server_gap.artifact_manifest_file)
-          bundle.published
-      else bundle.published
-  | Some assets ->
-      let prefix = assets ^ "/" in
-      List.filter_map
-        (fun (path, content) ->
-          if
-            String.length path > String.length prefix
-            && String.sub path 0 (String.length prefix) = prefix
-          then
-            Some
-              ( String.sub path (String.length prefix)
-                  (String.length path - String.length prefix),
-                content )
-          else None)
-        bundle.published
+let bundle_assets (bundle : Server_gap.artifact_bundle) = bundle.assets
 
 let bundle_error_message response =
   match Json.parse response.Http_server.body with
@@ -1287,23 +1265,8 @@ let require_support (provider : Artifact_provider.provider) needs visibility
                    capable)
             ^ "."))
 
-(* Published files that are not public assets: the manifest file
-   itself is neither asset nor server file; everything outside the
-   assets folder is the server bundle (artifact.ts readBundle). *)
 let bundle_server_files (bundle : Server_gap.artifact_bundle) =
-  let assets = bundle_assets bundle in
-  List.filter
-    (fun (path, _) ->
-      path <> Server_gap.artifact_manifest_file
-      && not (List.mem_assoc path assets)
-      &&
-      match bundle.manifest.assets with
-      | None -> false
-      | Some folder ->
-          not
-            (String.length path > String.length folder + 1
-            && String.sub path 0 (String.length folder + 1) = folder ^ "/"))
-    bundle.published
+  bundle.server_files
 
 let artifact_publish_input (env : env) ~bundle ~visibility ~destination
     ?receipt id title : Artifact_provider.publish_input =
