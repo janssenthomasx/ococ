@@ -397,7 +397,7 @@ let () =
        | Some token -> Printf.sprintf {|,"continuationToken":"%s"|} token
        | None -> "")
   in
-  let send_sse request ~on_payload =
+  let send_sse (request : Provider_transport.request) ~on_payload =
     sends := request.Provider_transport.body :: !sends;
     if List.length !sends = 1 then on_payload (chunk (Some "tok1") "CONTINUATION")
     else on_payload (chunk None "STOP");

@@ -140,7 +140,7 @@ let () =
         {
           text = "";
           reasoning = None;
-          tool_calls = [ { id = "call_1"; name = "lookup"; input } ];
+          tool_calls = [ { id = "call_1"; name = "lookup"; input; native = None } ];
         };
       Provider_openai.Tool_result { id = "call_1"; content = "Missing input" };
     ]
@@ -205,7 +205,7 @@ let () =
            Provider_mistral.Assistant
              [
                Provider_mistral.ATool_call
-                 { id = "call12345"; name = "lookup"; input = Message.Object [] };
+                 { id = "call12345"; name = "lookup"; input = Message.Object []; native = None };
              ];
            Provider_mistral.Tool_results
              [

@@ -42,10 +42,10 @@ let can_compact ?mechanism api =
 type error = Provider_openai.error
 
 let invalid_request message : error =
-  { message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None; body = None; http = None }
+  { message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None; body = None; http = None; cause = None }
 
 let invalid_output ?status message : error =
-  { message; problem = "invalid-output"; status; code = None; retry_after_ms = None; body = None; http = None }
+  { message; problem = "invalid-output"; status; code = None; retry_after_ms = None; body = None; http = None; cause = None }
 
 let unsupported_error api mechanism =
   match
@@ -58,7 +58,7 @@ let unsupported_error api mechanism =
         Provider_openai.message = unsupported.message;
         problem = "unsupported";
         status = None;
-        code = None; retry_after_ms = None; body = None; http = None;
+        code = None; retry_after_ms = None; body = None; http = None; cause = None;
       }
 
 (* ---------- replacement window ---------- *)
@@ -116,7 +116,7 @@ let default_config ~base_url =
   }
 
 let transport_error (e : Provider_transport.error) : error =
-  { message = e.message; problem = e.problem; status = e.status; code = e.code; retry_after_ms = e.retry_after_ms; body = None; http = None }
+  { message = e.message; problem = e.problem; status = e.status; code = e.code; retry_after_ms = e.retry_after_ms; body = e.body; http = e.http; cause = e.cause }
 
 let make_transport config ~url ~body =
   Provider_transport.make_request ~url
@@ -411,7 +411,7 @@ type trigger_state = {
 }
 
 let event_error message : error =
-  { message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None; body = None; http = None }
+  { message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None; body = None; http = None; cause = None }
 
 let on_output_item ~provider state ~output_index item =
   let item_id = Option.value (string_field "id" item) ~default:"" in

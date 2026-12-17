@@ -44,15 +44,40 @@ let routes =
       "cloudflare-workers-ai" Image "/{model}";
     route ~base_url:google_base "google-images" "Google Images" "google"
       Image "/models/{model}:generateContent";
-    route ~base_url:google_base ~queued:true "google-interactions-images"
+    route ~base_url:google_base ~queued:true "interactions-images"
       "Google Interactions Images" "google" Image "/interactions";
+    route ~queued:true "interactions-images"
+      "Google Interactions Images" "google-vertex" Image "/interactions";
+    route ~base_url:"https://aiplatform.googleapis.com/v1" "google-images"
+      "Google Images" "google-vertex" Image
+      "/publishers/google/models/{model}:generateContent";
+    route ~base_url:openai_base ~streaming:true "openai-images"
+      "OpenAI Images" "openai" Image "/images/generations"
+      ~edit_path:"/images/edits";
+    (* media-entrypoints.test.ts: OpenAI Images protocol hosted by
+       other providers; the package api id stays openai-images, the
+       provider picks the default base (openai-compatible/azure have
+       none: baseURL / resourceName settings supply it). *)
+    route "openai-images" "OpenAI Images" "openai-compatible" Image
+      "/images/generations" ~edit_path:"/images/edits";
+    route ~base_url:"https://openrouter.ai/api/v1" "openai-images"
+      "OpenAI Images" "openrouter" Image "/images/generations"
+      ~edit_path:"/images/edits";
+    route ~base_url:"https://ai-gateway.vercel.sh/v1" "openai-images"
+      "OpenAI Images" "vercel-ai-gateway" Image "/images/generations"
+      ~edit_path:"/images/edits";
+    route ~base_url:"https://inference.do-ai.run/v1" "openai-images"
+      "OpenAI Images" "digitalocean" Image "/images/generations"
+      ~edit_path:"/images/edits";
+    route "openai-images" "OpenAI Images" "azure" Image
+      "/images/generations" ~edit_path:"/images/edits";
+    route ~base_url:"https://api.deepinfra.com/v1/openai" "openai-images"
+      "OpenAI Images" "deepinfra" Image "/images/generations"
+      ~edit_path:"/images/edits";
     route ~base_url:"https://api.meta.ai/v1" "meta-images" "Meta Images"
       "meta" Image "/images/generations" ~edit_path:"/images/edits";
     route ~base_url:"https://api.minimax.io/v1" "minimax-images"
       "MiniMax Images" "minimax" Image "/image_generation";
-    route ~base_url:openai_base ~streaming:true "openai-images"
-      "OpenAI Images" "openai" Image "/images/generations"
-      ~edit_path:"/images/edits";
     route ~base_url:"https://api.x.ai/v1" "xai-images" "xAI Images" "xai"
       Image "/images/generations" ~edit_path:"/images/edits";
     route ~base_url:"https://api.z.ai/api/paas/v4" "zai-images" "Z.ai Images"
@@ -68,6 +93,10 @@ let routes =
       Speech "/models/{model}:generateContent";
     route ~base_url:openai_base ~streaming:true "openai-speech"
       "OpenAI Speech" "openai" Speech "/audio/speech";
+    route ~streaming:true "openai-speech" "OpenAI Speech"
+      "openai-compatible" Speech "/audio/speech";
+    route ~streaming:true "openai-speech" "OpenAI Speech" "opencode" Speech
+      "/audio/speech";
     route ~base_url:"https://api.x.ai/v1" "xai-speech" "xAI Speech" "xai"
       Speech "/tts";
     route ~base_url:"https://api.assemblyai.com" ~queued:true
@@ -82,6 +111,10 @@ let routes =
       "google" Transcription "/models/{model}:generateContent";
     route ~base_url:openai_base ~streaming:true "openai-transcription"
       "OpenAI Transcription" "openai" Transcription "/audio/transcriptions";
+    route ~streaming:true "openai-transcription" "OpenAI Transcription"
+      "openai-compatible" Transcription "/audio/transcriptions";
+    route ~streaming:true "openai-transcription" "OpenAI Transcription"
+      "opencode" Transcription "/audio/transcriptions";
     route ~base_url:google_base "google-embed-content" "Google embedContent"
       "google" Embedding "/models/{model}:batchEmbedContents";
     route "google-vertex-embed-content" "Google Vertex embedContent"
@@ -98,8 +131,32 @@ let routes =
     route ~base_url:"https://ai-gateway.vercel.sh/v1" "vercel-embeddings"
       "Vercel AI Gateway Embeddings" "vercel-ai-gateway" Embedding
       "/embeddings";
+    route "openai-embeddings" "OpenAI Embeddings" "openai-compatible"
+      Embedding "/embeddings";
+    route ~base_url:"https://inference.do-ai.run/v1" "openai-embeddings"
+      "OpenAI Embeddings" "digitalocean" Embedding "/embeddings";
+    route ~base_url:"https://api.deepinfra.com/v1/openai"
+      "openai-embeddings" "OpenAI Embeddings" "deepinfra" Embedding
+      "/embeddings";
+    route ~base_url:"https://api.fireworks.ai/inference/v1"
+      "openai-embeddings" "OpenAI Embeddings" "fireworks" Embedding
+      "/embeddings";
+    route "openai-embeddings" "OpenAI Embeddings" "azure" Embedding
+      "/embeddings";
+    route "openai-embeddings" "OpenAI Embeddings" "alibaba" Embedding
+      "/embeddings";
+    route ~base_url:"https://api.cohere.ai/compatibility/v1"
+      "openai-embeddings" "OpenAI Embeddings" "cohere" Embedding
+      "/embeddings";
     route "cloudflare-run-decisions" "Cloudflare Run" "cloudflare-workers-ai"
       Decision "";
+    route "cloudflare-run-decisions" "Cloudflare Run"
+      "cloudflare-ai-gateway" Decision "";
+    route ~base_url:"https://inference.do-ai.run/v1" "system-one"
+      "System One" "digitalocean" Decision "/systemone";
+    route "system-one" "System One" "opencode" Decision "/systemone";
+    route "system-one" "System One" "openai-compatible" Decision
+      "/systemone";
     route ~base_url:google_base "google-decisions" "Google Decisions"
       "google" Decision "/decisions";
     route ~base_url:openai_base "openai-decisions" "OpenAI Decisions"
@@ -108,9 +165,9 @@ let routes =
       "typesafe-ai" Decision "/systemone";
     route ~base_url:"https://inference.baseten.co/v1" "baseten-system-one"
       "Baseten System One" "baseten" Decision "/systemone";
-    route ~base_url:"https://openrouter.ai/api/v1" "openrouter-system-one"
+    route ~base_url:"https://openrouter.ai/api/v1" "system-one"
       "OpenRouter System One" "openrouter" Decision "/systemone";
-    route ~base_url:"https://ai-gateway.vercel.sh/v1" "vercel-decisions"
+    route ~base_url:"https://ai-gateway.vercel.sh/v1" "openai-decisions"
       "Vercel AI Gateway Decisions" "vercel-ai-gateway" Decision
       "/decisions";
   ]
@@ -596,6 +653,456 @@ let cloudflare_images_body r =
                   ])
                r.native))
 
+(* Google Interactions Images (protocols/google-interactions-images.ts):
+   queued job on /interactions; native mask/imageAnnotations are
+   consumed, every other native key passes through top-level. *)
+let interactions_media_item value =
+  let starts prefix =
+    String.length value >= String.length prefix
+    && String.sub value 0 (String.length prefix) = prefix
+  in
+  if starts "data:" then
+    match String.index_opt value ',' with
+    | Some comma ->
+        let header = String.sub value 5 (comma - 5) in
+        let mime =
+          match String.split_on_char ';' header with
+          | mime :: _ when mime <> "" -> mime
+          | _ -> "image/png"
+        in
+        obj
+          [
+            ("type", str "image");
+            ( "data",
+              str
+                (String.sub value (comma + 1)
+                   (String.length value - comma - 1)) );
+            ("mime_type", str mime);
+          ]
+    | None -> obj [ ("type", str "image"); ("uri", str value) ]
+  else
+    let mime =
+      if Filename.check_suffix value ".jpg" || Filename.check_suffix value ".jpeg"
+      then "image/jpeg"
+      else if Filename.check_suffix value ".webp" then "image/webp"
+      else "image/png"
+    in
+    obj
+      [ ("type", str "image"); ("uri", str value); ("mime_type", str mime) ]
+
+let interactions_images_body r =
+  let route =
+    Option.get
+      (List.find_opt
+         (fun route -> route.id = "interactions-images")
+         routes)
+  in
+  match r.n with
+  | Some n when n > 1 ->
+      unsupported route "media.n"
+        (Printf.sprintf
+           "generates one image per request; call it once per image instead \
+            of n=%d"
+           n)
+  | _ -> (
+      let native_fields =
+        match r.native with Some (Json.Object fields) -> fields | _ -> []
+      in
+      let mask = List.assoc_opt "mask" native_fields in
+      let annotations = List.assoc_opt "imageAnnotations" native_fields in
+      let native_format = List.assoc_opt "response_format" native_fields in
+      let native =
+        Json.Object
+          (List.filter
+             (fun (key, _) ->
+               not
+                 (List.mem key
+                    [ "mask"; "imageAnnotations"; "response_format" ]))
+             native_fields)
+      in
+      if mask <> None && r.images = [] then
+        Error
+          {
+            operation = "media.invalid";
+            message =
+              "A Google Interactions image mask requires at least one input \
+               image";
+          }
+      else
+        let annotation_lists =
+          match annotations with
+          | Some (Json.Array lists) -> lists
+          | _ -> []
+        in
+        let has_base_tag =
+          List.exists
+            (function
+              | Json.Array items ->
+                  List.exists
+                    (fun item ->
+                      Json.find "reference_type" item
+                      = Some (Json.String "base_image"))
+                    items
+              | _ -> false)
+            annotation_lists
+        in
+        let items =
+          List.mapi
+            (fun index image ->
+              let extra =
+                match List.nth_opt annotation_lists index with
+                | Some (Json.Array items) -> items
+                | _ -> []
+              in
+              let tagged =
+                if mask <> None && not has_base_tag && index = 0 then
+                  obj
+                    [
+                      ("type", str "image_metadata");
+                      ("reference_type", str "base_image");
+                    ]
+                  :: extra
+                else extra
+              in
+              let item = interactions_media_item image in
+              if tagged = [] then item
+              else
+                merge item
+                  (obj [ ("annotations", Some (Json.Array tagged)) ]))
+            r.images
+        in
+        let items =
+          match mask with
+          | None -> items
+          | Some (Json.String value) ->
+              items
+              @ [
+                  merge (interactions_media_item value)
+                    (obj
+                       [
+                         ( "annotations",
+                           Some
+                             (Json.Array
+                                [
+                                  obj
+                                    [
+                                      ("type", str "image_metadata");
+                                      ("reference_type", str "mask");
+                                    ];
+                                ]) );
+                       ]);
+                ]
+          | Some (Json.Object _ as value) ->
+              (* Media asset object: data/uri/url plus mime/mediaType *)
+              let value_string =
+                match
+                  ( Json.find "data" value,
+                    Json.find "uri" value,
+                    Json.find "url" value )
+                with
+                | Some (Json.String data), _, _ ->
+                    let mime =
+                      match
+                        (Json.find "mime" value, Json.find "mediaType" value)
+                      with
+                      | Some (Json.String mime), _ -> mime
+                      | _, Some (Json.String mime) -> mime
+                      | _ -> "image/png"
+                    in
+                    "data:" ^ mime ^ ";base64," ^ data
+                | _, Some (Json.String uri), _ -> uri
+                | _, _, Some (Json.String url) -> url
+                | _ -> ""
+              in
+              items
+              @ [
+                  merge (interactions_media_item value_string)
+                    (obj
+                       [
+                         ( "annotations",
+                           Some
+                             (Json.Array
+                                [
+                                  obj
+                                    [
+                                      ("type", str "image_metadata");
+                                      ("reference_type", str "mask");
+                                    ];
+                                ]) );
+                       ]);
+                ]
+          | Some _ -> items
+        in
+        let input =
+          items
+          @
+          if r.prompt = "" then []
+          else [ obj [ ("type", str "text"); ("text", str r.prompt) ] ]
+        in
+        let image_size =
+          Option.map
+            (fun resolution ->
+              let upper = String.uppercase_ascii resolution in
+              if upper = "0.5K" then "512" else upper)
+            r.resolution
+        in
+        let format_base =
+          obj
+            [
+              ("type", str "image");
+              ("aspect_ratio", opt_str r.aspect);
+              ("image_size", opt_str image_size);
+            ]
+        in
+        let response_format =
+          match native_format with
+          | Some (Json.Array entries) ->
+              Json.Array
+                (List.map
+                   (fun entry ->
+                     if Json.find "type" entry = Some (Json.String "image")
+                     then merge format_base entry
+                     else entry)
+                   entries)
+          | Some (Json.Object _ as entry) -> merge format_base entry
+          | _ -> format_base
+        in
+        Ok
+          (merge
+             (obj
+                [
+                  ("model", str r.model);
+                  ( "input",
+                    if input = [] then None
+                    else Some (Json.Array input) );
+                  ("background", bool_ true);
+                  ("store", bool_ true);
+                  ("response_format", Some response_format);
+                ])
+             native))
+
+(* InteractionsJob STATUS table (protocols/utils/interactions-job.ts);
+   an unknown start status reads running, the next read decides. *)
+let interactions_status body =
+  match Json.find "status" body with
+  | Some (Json.String status) -> (
+      match status with
+      | "queued" | "in_progress" | "requires_continuation" -> "running"
+      | "requires_action" | "completed" | "incomplete" | "idle"
+      | "budget_exceeded" ->
+          "completed"
+      | "failed" -> "failed"
+      | "cancelled" -> "cancelled"
+      | _ -> "running")
+  | _ -> "running"
+
+let interactions_errors body =
+  match Json.find "errors" body with
+  | Some (Json.Array errors) ->
+      List.filter_map
+        (fun error ->
+          match (Json.find "code" error, Json.find "message" error) with
+          | Some (Json.String code), message ->
+              let segment =
+                match List.rev (String.split_on_char '/' code) with
+                | last :: _ -> last
+                | [] -> code
+              in
+              let code =
+                String.uppercase_ascii (String.trim segment)
+                |> String.map (fun c -> if c = '-' then '_' else c)
+              in
+              Some
+                ( code,
+                  match message with
+                  | Some (Json.String message) -> String.trim message
+                  | _ -> "" )
+          | _ -> None)
+        errors
+  | _ -> []
+
+type interactions_result = {
+  images : (string * string * string option) list;
+      (* (kind b64|url|ref, value, mime) *)
+  text : string option;
+  usage : Json.t option;
+  native : Json.t;
+}
+
+let decode_interactions_images ~metadata_key route body =
+  let contents =
+    match Json.find "steps" body with
+    | Some (Json.Array steps) ->
+        List.concat_map
+          (fun step ->
+            if Json.find "type" step = Some (Json.String "model_output")
+            then
+              match Json.find "content" step with
+              | Some (Json.Array content) -> content
+              | _ -> []
+            else [])
+          steps
+    | _ -> []
+  in
+  let images =
+    List.filter_map
+      (fun content ->
+        if Json.find "type" content <> Some (Json.String "image") then None
+        else
+          let mime =
+            match Json.find "mime_type" content with
+            | Some (Json.String mime) -> Some mime
+            | _ -> None
+          in
+          match (Json.find "data" content, Json.find "uri" content) with
+          | Some (Json.String data), _ -> Some ("b64", data, mime)
+          | _, Some (Json.String uri)
+            when String.length uri >= 7
+                 && (String.sub uri 0 7 = "http://"
+                    || (String.length uri >= 8
+                       && String.sub uri 0 8 = "https://")) ->
+              Some ("url", uri, mime)
+          | _, Some (Json.String uri) -> Some ("ref", uri, mime)
+          | _ -> None)
+      contents
+  in
+  let text =
+    contents
+    |> List.filter_map (fun content ->
+           if Json.find "type" content = Some (Json.String "text") then
+             match Json.find "text" content with
+             | Some (Json.String text) when String.trim text <> "" ->
+                 Some (String.trim text)
+             | _ -> None
+           else None)
+    |> String.concat "\n"
+  in
+  let text = if text = "" then None else Some text in
+  if images = [] then
+    let errors = interactions_errors body in
+    let codes = List.map fst errors in
+    let messages =
+      List.filter_map
+        (fun (_, message) -> if message = "" then None else Some message)
+        errors
+    in
+    let blocked =
+      List.exists
+        (fun code ->
+          code = "CONTENT_BLOCKED"
+          || List.mem code
+               [
+                 "IMAGE_SAFETY";
+                 "RECITATION";
+                 "SAFETY";
+                 "BLOCKLIST";
+                 "PROHIBITED_CONTENT";
+                 "SPII";
+                 "MODEL_ARMOR";
+                 "IMAGE_PROHIBITED_CONTENT";
+                 "IMAGE_RECITATION";
+                 "LANGUAGE";
+               ])
+        codes
+    in
+    if blocked then
+      Error
+        {
+          operation = "media.content_policy";
+          message =
+            Printf.sprintf "%s withheld its images%s" route.name
+              (if messages = [] then ""
+               else ": " ^ String.concat "\n" messages);
+        }
+    else
+      let status =
+        match Json.find "status" body with
+        | Some (Json.String status) -> status
+        | _ -> "completed"
+      in
+      invalid route
+        (Printf.sprintf "%s %s without an image%s" route.name status
+           (match text with None -> "" | Some text -> ": " ^ text))
+  else
+    let usage =
+      match Json.find "usage" body with
+      | Some (Json.Object _ as usage) ->
+          let num name =
+            match Json.find name usage with
+            | Some value -> Json.as_float value
+            | None -> None
+          in
+          let input = num "total_input_tokens" in
+          let cached = num "total_cached_tokens" in
+          let thoughts = num "total_thought_tokens" in
+          let output =
+            match (num "total_output_tokens", thoughts) with
+            | Some output, Some thoughts -> Some (output +. thoughts)
+            | Some _ as output, None -> output
+            | None, thoughts -> thoughts
+          in
+          let modality name kind =
+            match Json.find name usage with
+            | Some (Json.Array items) ->
+                List.find_map
+                  (fun item ->
+                    if Json.find "modality" item = Some (Json.String kind)
+                    then
+                      match Json.find "tokens" item with
+                      | Some value -> Json.as_float value
+                      | None -> None
+                    else None)
+                  items
+            | _ -> None
+          in
+          Some
+            (obj
+               [
+                 ("inputTokens", opt_num input);
+                 ( "nonCachedInputTokens",
+                   opt_num
+                     (match (input, cached) with
+                      | Some input, Some cached ->
+                          Some (max 0. (input -. cached))
+                      | _ -> None) );
+                 ("cacheReadInputTokens", opt_num cached);
+                 ("outputTokens", opt_num output);
+                 ("reasoningTokens", opt_num thoughts);
+                 ("totalTokens", opt_num (num "total_tokens"));
+                 ( "image",
+                   match modality "output_tokens_by_modality" "image" with
+                   | Some tokens ->
+                       Some
+                         (obj
+                            [
+                              ( "output",
+                                Some (obj [ ("tokens", opt_num (Some tokens)) ]) );
+                            ])
+                   | None -> None );
+                 ("native", Some (obj [ (metadata_key, Some usage) ]));
+               ])
+      | _ -> None
+    in
+    Ok
+      {
+        images;
+        text;
+        usage;
+        native =
+          obj
+            [
+              ( metadata_key,
+                Some
+                  (obj
+                     [
+                       ("interactionId", Json.find "id" body);
+                       ("model", Json.find "model" body);
+                       ("status", Json.find "status" body);
+                       ("text", opt_str text);
+                     ]) );
+            ];
+      }
+
 (* image response decoding: data[] with b64_json / url *)
 
 type image_result = {
@@ -663,7 +1170,92 @@ let decode_images route body =
               ]
           in
           Ok { images; revised_prompt = revised; warnings }
-  | _ -> invalid route (Printf.sprintf "%s returned no images" route.name)
+  | _ -> (
+      (* Native shapes: Google generateContent inlineData, MiniMax
+         data.image_base64/image_urls (data is an object there),
+         Alibaba output.choices content image, Cloudflare result. *)
+      let strings name json =
+        match Json.find name json with
+        | Some (Json.Array items) ->
+            List.filter_map
+              (function Json.String value -> Some value | _ -> None)
+              items
+        | _ -> []
+      in
+      let images =
+        match route.id with
+        | "google-images" -> (
+            match Json.find "candidates" body with
+            | Some (Json.Array candidates) ->
+                List.concat_map
+                  (fun candidate ->
+                    match
+                      Option.bind (Json.find "content" candidate)
+                        (Json.find "parts")
+                    with
+                    | Some (Json.Array parts) ->
+                        List.filter_map
+                          (fun part ->
+                            match Json.find "inlineData" part with
+                            | Some inline -> (
+                                match Json.find "data" inline with
+                                | Some (Json.String data) ->
+                                    Some ("b64", data)
+                                | _ -> None)
+                            | None -> (
+                                match Json.find "fileData" part with
+                                | Some file -> (
+                                    match Json.find "fileUri" file with
+                                    | Some (Json.String uri) ->
+                                        Some ("url", uri)
+                                    | _ -> None)
+                                | None -> None))
+                          parts
+                    | _ -> [])
+                  candidates
+            | _ -> [])
+        | "minimax-images" -> (
+            match Json.find "data" body with
+            | Some data ->
+                List.map (fun value -> ("b64", value))
+                  (strings "image_base64" data)
+                @ List.map (fun value -> ("url", value))
+                    (strings "image_urls" data)
+            | None -> [])
+        | "alibaba-images" -> (
+            match
+              Option.bind (Json.find "output" body) (Json.find "choices")
+            with
+            | Some (Json.Array choices) ->
+                List.concat_map
+                  (fun choice ->
+                    match
+                      Option.bind (Json.find "message" choice)
+                        (Json.find "content")
+                    with
+                    | Some (Json.Array content) ->
+                        List.filter_map
+                          (fun item ->
+                            match Json.find "image" item with
+                            | Some (Json.String url) -> Some ("url", url)
+                            | _ -> None)
+                          content
+                    | _ -> [])
+                  choices
+            | _ -> [])
+        | "cloudflare-workers-ai-images" -> (
+            match Json.find "result" body with
+            | Some (Json.Object _ as result) -> (
+                match Json.find "image" result with
+                | Some (Json.String data) -> [ ("b64", data) ]
+                | _ -> [])
+            | Some (Json.String data) -> [ ("b64", data) ]
+            | _ -> [])
+        | _ -> []
+      in
+      if images = [] then
+        invalid route (Printf.sprintf "%s returned no images" route.name)
+      else Ok { images; revised_prompt = None; warnings = [] })
 
 (* ---------- speech ---------- *)
 

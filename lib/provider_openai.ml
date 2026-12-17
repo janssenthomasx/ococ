@@ -1053,11 +1053,12 @@ type error = {
   (* AIError.retryAfterMs: only QuotaExceeded / RateLimit /
      Provider-internal reasons carry it (provider-error.ts). *)
   retry_after_ms : int option;
-  (* AIError reason retention (error-retention.test.ts): the complete
-     provider event/body and HTTP context ride along, not just the
-     classified message. *)
+  (* AIError.reason retention (error-retention.test.ts): the complete
+     provider event/response body verbatim, the HTTP context it
+     arrived on, and the decode cause for malformed frames. *)
   body : string option;
   http : Provider_error.http_context option;
+  cause : string option;
 }
 
 let contains_ci haystack needle =
@@ -1076,7 +1077,8 @@ let contains_ci haystack needle =
    x-should-retry) and the parsed retry-after all feed the
    decision, as in executor.ts. Callers that only have a streamed
    error frame pass it as [raw_body]. *)
-let classify ~message ?status ?code ?raw_body ?url ?headers ?retry_after_ms () =
+let classify ~message ?status ?code ?raw_body ?url ?headers ?retry_after_ms
+    ?cause () =
   let data =
     Option.map (fun c -> Json.Object [ ("code", Json.String c) ]) code
   in
@@ -1104,8 +1106,26 @@ let classify ~message ?status ?code ?raw_body ?url ?headers ?retry_after_ms () =
     status;
     code = (match code with Some _ -> code | None -> reason.code);
     retry_after_ms = reason.retry_after_ms;
-    body = (match raw_body with Some _ -> raw_body | None -> reason.body);
-    http = (match http with Some _ -> http | None -> reason.http);
+    body = raw_body;
+    http;
+    cause;
+  }
+
+(* Attach the HTTP context a streamed error frame arrived on
+   (executor withContext): status/headers/url join the retained
+   body; a status the frame itself reported wins. *)
+let with_http (e : error) ~url ~status ~headers =
+  {
+    e with
+    http =
+      Some
+        {
+          Provider_error.url;
+          status;
+          headers =
+            List.map (fun (k, v) -> (String.lowercase_ascii k, v)) headers;
+        };
+    status = (match e.status with Some _ -> e.status | None -> Some status);
   }
 
 (* --- stream parser --- *)
@@ -1166,7 +1186,7 @@ let map_finish_reason = function
           message = "Provider reported an error (finish_reason: error)";
           problem = "unknown";
           status = None;
-          code = None; retry_after_ms = None; body = None; http = None;
+          code = None; retry_after_ms = None; body = None; http = None; cause = None;
         }
   | "network_error" ->
       Error
@@ -1175,7 +1195,7 @@ let map_finish_reason = function
             "Provider reported a network error (finish_reason: network_error)";
           problem = "internal";
           status = None;
-          code = None; retry_after_ms = None; body = None; http = None;
+          code = None; retry_after_ms = None; body = None; http = None; cause = None;
         }
   | _ -> Ok Turn.Unknown
 
@@ -1391,7 +1411,7 @@ let finish_events parser =
         message = "OpenAI Chat stream ended without finish_reason";
         problem = "incomplete-stream";
         status = None;
-        code = None; retry_after_ms = None; body = None; http = None;
+        code = None; retry_after_ms = None; body = None; http = None; cause = None;
       }
   else begin
     let events = ref [] in
@@ -1445,7 +1465,7 @@ let step_inner parser payload =
             message = "Invalid openai-chat stream event";
             problem = "unknown";
             status = None;
-            code = None; retry_after_ms = None; body = None; http = None;
+            code = None; retry_after_ms = None; body = None; http = None; cause = None;
           }
     | Some json -> (
         match field "error" json with

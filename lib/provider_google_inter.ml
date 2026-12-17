@@ -46,11 +46,13 @@ type error = {
   retry_after_ms : int option;
   route : string option;
   body : string option;
+  http : Provider_error.http_context option;
+  cause : string option;
 }
 
 let make_error ~tag ~message ?(problem = "unknown") ?status ?code
-    ?retry_after_ms ?route ?body () =
-  { tag; message; problem; status; code; retry_after_ms; route; body }
+    ?retry_after_ms ?route ?body ?http ?cause () =
+  { tag; message; problem; status; code; retry_after_ms; route; body; http; cause }
 
 let invalid_request message =
   make_error ~tag:"InvalidRequest" ~message ~problem:"invalid-request" ()
@@ -108,6 +110,8 @@ let classify_failure ~message ?status ?code ?retry_after_ms ?body () =
     retry_after_ms = base.retry_after_ms;
     route = None;
     body;
+    http = base.http;
+    cause = base.cause;
   }
 
 (* --- shared neutral input shapes --- *)

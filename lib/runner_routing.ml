@@ -151,7 +151,8 @@ let error_of_provider (e : Provider_openai.error) =
   RP.make_provider_error ?code:e.code
     ~retryable:
       (Provider_transport.retryable_of ~problem:e.problem ~status:e.status
-         ~headers:[] ~message:e.message ~code:e.code)
+         ~headers:(match e.http with Some http -> http.headers | None -> [])
+         ~message:e.message ~code:e.code)
     ~type_:e.problem ~message:e.message ?status:e.status
     ?retry_after_ms:e.retry_after_ms ?body:e.body ?http:e.http ()
 
@@ -164,7 +165,7 @@ let incomplete_stream () =
       Provider_openai.message = "The stream ended without a finish event.";
       problem = "incomplete-stream";
       status = None;
-      code = None; retry_after_ms = None; body = None; http = None;
+      code = None; retry_after_ms = None; body = None; http = None; cause = None;
     }
 
 (* ---------- resolved ---------- *)
@@ -1881,11 +1882,22 @@ let prepare_inner config (request : Session_runner.request) =
 
 exception Provider_failure of Provider_openai.error
 
-let stream_sse_parser transport_request ~step ~finish ~on_event =
+let stream_sse_parser (transport_request : Provider_transport.request) ~step
+    ~finish ~on_event =
   let emit events = List.iter on_event events in
+  let info = ref None in
+  let attach (e : Provider_openai.error) =
+    match (e.http, !info) with
+    | None, Some (info : Provider_transport.response_info) ->
+        Provider_openai.with_http e ~url:transport_request.url
+          ~status:info.status ~headers:info.headers
+    | _ -> e
+  in
   try
     match
-      Provider_transport.send_sse transport_request ~on_payload:(fun payload ->
+      Provider_transport.send_sse
+        ~on_info:(fun received -> info := Some received)
+        transport_request ~on_payload:(fun payload ->
           match step payload with
           | Ok events -> emit events
           | Error e ->
@@ -1901,8 +1913,8 @@ let stream_sse_parser transport_request ~step ~finish ~on_event =
         | Ok events ->
             emit events;
             Ok ()
-        | Error e -> Error (error_of_provider e))
-  with Provider_failure e -> Error (error_of_provider e)
+        | Error e -> Error (error_of_provider (attach e)))
+  with Provider_failure e -> Error (error_of_provider (attach e))
 
 let stream_responses ?(metadata_key = "openresponses") ?include_raw
     ?(custom_tools = []) transport_request ~on_event =
@@ -1921,7 +1933,7 @@ let stream_responses ?(metadata_key = "openresponses") ?include_raw
               "The stream ended without a finish event.";
             problem = "incomplete-stream";
             status = None;
-            code = None; retry_after_ms = None; body = None; http = None;
+            code = None; retry_after_ms = None; body = None; http = None; cause = None;
           })
     ~on_event
 
@@ -1946,7 +1958,7 @@ let gemini_checkpoint payload =
   | None -> (None, None)
 
 let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
-    ?include_raw transport_request ~on_event =
+    ?include_raw (transport_request : Provider_transport.request) ~on_event =
   let parser =
     Provider_gemini.create_parser ~metadata_key ?route ?include_raw ()
   in
@@ -1964,7 +1976,7 @@ let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
     in
     { transport_request with Provider_transport.body }
   in
-  let rec attempt request =
+  let rec attempt (request : Provider_transport.request) =
     token := None;
     finish_reason := None;
     let failure = ref None in
@@ -1987,7 +1999,15 @@ let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
           end)
     in
     match !failure with
-    | Some e -> Error (error_of_provider e)
+    | Some e ->
+        let e =
+          match (e.http, result) with
+          | None, Ok (info : Provider_transport.response_info) ->
+              Provider_openai.with_http e ~url:request.url
+                ~status:info.status ~headers:info.headers
+          | _ -> e
+        in
+        Error (error_of_provider e)
     | None -> (
         let resumable =
           !token <> None
@@ -2016,7 +2036,7 @@ let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
                        "Gemini continued the response without a token";
                      problem = "invalid-output";
                      status = None;
-                     code = None; retry_after_ms = None; body = None; http = None;
+                     code = None; retry_after_ms = None; body = None; http = None; cause = None;
                    })
             else
               let events = Provider_gemini.finish_events parser in
@@ -2206,7 +2226,7 @@ let stream ?on_event ?(include_raw = false) config request =
                         "The stream ended without a finish event.";
                       problem = "incomplete-stream";
                       status = None;
-                      code = None; retry_after_ms = None; body = None; http = None;
+                      code = None; retry_after_ms = None; body = None; http = None; cause = None;
                     })
               ~on_event:emit
       in

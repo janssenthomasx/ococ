@@ -617,6 +617,7 @@ type reason = {
   message : string;
   body : string option;
   http : http_context option;
+  cause : string option;
   code : string option;
   retry_after_ms : int option;
   problem : string option;
@@ -638,6 +639,7 @@ let make_reason tag message =
     message;
     body = None;
     http = None;
+    cause = None;
     code = None;
     retry_after_ms = None;
     problem = None;
@@ -722,12 +724,13 @@ let configuration_error provider message =
 
 (* --- classifyProviderFailure --- *)
 
-let classify_provider_failure ~message ?status ?raw_body ?data ?http ?retry_after_ms () =
+let classify_provider_failure ~message ?status ?raw_body ?data ?http ?retry_after_ms ?cause () =
   let details tag =
     {
       (make_reason tag message) with
       body = raw_body;
       http;
+      cause;
       code = reported_code raw_body http;
     }
   in

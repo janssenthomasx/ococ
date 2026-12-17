@@ -206,6 +206,9 @@ type resolved = {
   model : MC.model_info;
   secret : string option;
   connection : connection option;
+  (* settings.apiKey: false (keyless-auth.test.ts): send no auth
+     header of our own; caller headers stay. *)
+  keyless : bool;
 }
 
 let missing env (ref : SM.model_ref) type_ =
@@ -243,6 +246,11 @@ let missing env (ref : SM.model_ref) type_ =
           message = Printf.sprintf "Model not found: %s/%s" ref.provider ref.id;
         }
 
+let first_some_string values =
+  List.find_map
+    (function Some value when value <> "" -> Some value | _ -> None)
+    values
+
 let resolve env (ref : SM.model_ref) type_ =
   match snapshot_of env ref.provider with
   | None -> Error (missing env ref type_)
@@ -273,22 +281,38 @@ let resolve env (ref : SM.model_ref) type_ =
                  })
           else
             let connection = find_connection env ref.provider () in
-            let secret =
-              match setting_string model.settings "apiKey" with
-              | Some key when key <> "" -> Some key
-              | _ -> (
-                  match
-                    setting_string snapshot.provider.settings "apiKey"
-                  with
-                  | Some key when key <> "" -> Some key
-                  | _ ->
-                      Option.bind connection (connection_secret env))
+            let keyless =
+              (match model.settings with
+               | Some settings ->
+                   Json.find "apiKey" settings = Some (Json.Bool false)
+               | None -> false)
+              || match snapshot.provider.settings with
+                 | Some settings ->
+                     Json.find "apiKey" settings = Some (Json.Bool false)
+                 | None -> false
             in
-            Ok { snapshot; model; secret; connection })
+            let secret =
+              if keyless then None
+              else
+                match
+                  first_some_string
+                    [
+                      setting_string model.settings "apiKey";
+                      setting_string model.settings "accessToken";
+                      setting_string model.settings "authToken";
+                      setting_string snapshot.provider.settings "apiKey";
+                      setting_string snapshot.provider.settings "accessToken";
+                    ]
+                with
+                | Some key -> Some key
+                | None -> Option.bind connection (connection_secret env)
+            in
+            Ok { snapshot; model; secret; connection; keyless })
 
 let require_secret resolved =
   match resolved.secret with
   | Some secret -> Ok secret
+  | None when resolved.keyless -> Ok ""
   | None ->
       (* Integration.AuthorizationError -> UnavailableError *)
       Error
@@ -303,6 +327,7 @@ let require_secret resolved =
 let auth_for provider secret =
   match provider with
   | "google" -> Provider_transport.api_key ~header:"x-goog-api-key" secret
+  | "azure" -> Provider_transport.api_key ~header:"api-key" secret
   | "elevenlabs" -> Provider_transport.api_key ~header:"xi-api-key" secret
   | "cartesia" -> Provider_transport.api_key ~header:"X-API-Key" secret
   | "deepgram" ->
@@ -312,6 +337,151 @@ let auth_for provider secret =
       Provider_transport.Api_key
         { header = "authorization"; prefix = ""; key = secret }
   | _ -> Provider_transport.api_key secret
+
+(* Resolved auth: apiKey:false sends nothing (caller authorization
+   headers survive, keyless-auth.test.ts); Vertex accessToken is a
+   Bearer, its Express apiKey is x-goog-api-key. *)
+let auth_of resolved secret =
+  if resolved.keyless || secret = "" then Provider_transport.No_auth
+  else if resolved.model.provider_id = "google-vertex" then
+    if
+      setting_string resolved.model.settings "accessToken" = Some secret
+      || setting_string resolved.snapshot.provider.settings "accessToken"
+         = Some secret
+    then Provider_transport.Bearer secret
+    else Provider_transport.api_key ~header:"x-goog-api-key" secret
+  else auth_for resolved.model.provider_id secret
+
+let headers_of_json = function
+  | Some (Json.Object fields) ->
+      List.filter_map
+        (fun (name, value) ->
+          match value with
+          | Json.String value -> Some (name, value)
+          | _ -> None)
+        fields
+  | _ -> []
+
+(* Settings feeding (media-entrypoints shared headers/body):
+   provider then model headers, settings.headers, organization /
+   project / gateway identity headers. Later wins by name at the
+   transport. *)
+let setting_headers resolved =
+  let settings name =
+    headers_of_json
+      (match resolved.model.settings with
+       | Some settings -> Json.find name settings
+       | None -> None)
+    @ headers_of_json
+        (match resolved.snapshot.provider.settings with
+         | Some settings -> Json.find name settings
+         | None -> None)
+  in
+  let identity =
+    List.filter_map
+      (fun (setting, header) ->
+        Option.map
+          (fun value -> (header, value))
+          (first_some_string
+             [
+               setting_string resolved.model.settings setting;
+               setting_string resolved.snapshot.provider.settings setting;
+             ]))
+      [
+        ("organization", "openai-organization");
+        ("project", "openai-project");
+        ("gatewayId", "cf-aig-gateway-id");
+      ]
+  in
+  Option.value resolved.snapshot.provider.headers ~default:[]
+  @ Option.value resolved.model.headers ~default:[]
+  @ settings "headers" @ identity
+
+(* Azure api-key auth replaces a caller authorization header
+   (keyless-auth.test.ts); apiKey:false sends no auth and the caller
+   authorization survives. *)
+let headers_for resolved secret =
+  let headers = setting_headers resolved in
+  if
+    resolved.model.provider_id = "azure" && (not resolved.keyless)
+    && secret <> ""
+  then
+    List.filter
+      (fun (name, _) -> String.lowercase_ascii name <> "authorization")
+      headers
+  else headers
+
+(* settings.body / model.body / provider.body overlay merged into
+   JSON request bodies; Cloudflare Run nests it under input. *)
+let body_overlay resolved =
+  let pick = function Some (Json.Object _ as body) -> Some body | _ -> None in
+  match pick resolved.model.body with
+  | Some _ as body -> body
+  | None -> (
+      match pick resolved.snapshot.provider.body with
+      | Some _ as body -> body
+      | None -> (
+          match resolved.model.settings with
+          | Some settings -> pick (Json.find "body" settings)
+          | None -> (
+              match resolved.snapshot.provider.settings with
+              | Some settings -> pick (Json.find "body" settings)
+              | None -> None)))
+
+(* Model options from settings (models.dev/config) become native
+   defaults on every request; connection/auth/routing keys are
+   consumed here and never reach native. *)
+let settings_native resolved =
+  let known =
+    [
+      "apiKey"; "accessToken"; "authToken"; "gatewayApiKey"; "baseURL";
+      "headers"; "body"; "organization"; "project"; "location";
+      "accountId"; "gatewayId"; "resourceName"; "region"; "model";
+      "prompt";
+    ]
+  in
+  let fields = function
+    | Some (Json.Object fields) ->
+        List.filter (fun (key, _) -> not (List.mem key known)) fields
+    | _ -> []
+  in
+  match
+    fields resolved.snapshot.provider.settings
+    @ fields resolved.model.settings
+  with
+  | [] -> None
+  | fields -> Some (Json.Object fields)
+
+let merge_body_overlay resolved route body =
+  let overlay =
+    match (settings_native resolved, body_overlay resolved) with
+    | Some native, Some overlay -> Some (PM.merge native overlay)
+    | Some _ as native, None -> native
+    | None, overlay -> overlay
+  in
+  match overlay with
+  | None -> body
+  | Some overlay -> (
+      match Json.parse body with
+      | Ok (Json.Object _ as json) ->
+          let merged =
+            if route.PM.id = "cloudflare-run-decisions" then
+              match Json.find "input" json with
+              | Some (Json.Object _ as input) ->
+                  PM.merge json
+                    (Json.Object [ ("input", PM.merge input overlay) ])
+              | _ -> PM.merge json overlay
+            else PM.merge json overlay
+          in
+          Json.to_string merged
+      | _ -> body)
+
+let setting_of resolved name =
+  first_some_string
+    [
+      setting_string resolved.model.settings name;
+      setting_string resolved.snapshot.provider.settings name;
+    ]
 
 (* generate.ts providerError: reason from the AIError tag,
    overloaded only for a Provider failure on 503/529, status from
@@ -408,16 +578,73 @@ let google_outcome_error ?status provider modality json =
            })
 
 let base_url_of resolved route =
-  match setting_string resolved.model.settings "baseURL" with
-  | Some url when url <> "" -> Some url
-  | _ -> (
-      match setting_string resolved.snapshot.provider.settings "baseURL" with
-      | Some url when url <> "" -> Some url
+  match setting_of resolved "baseURL" with
+  | Some url -> Some url
+  | None -> (
+      let provider = resolved.model.provider_id in
+      match (provider, route.PM.id) with
+      | "azure", _ ->
+          Option.map
+            (fun resource ->
+              "https://" ^ resource ^ ".openai.azure.com/openai/v1")
+            (setting_of resolved "resourceName")
+      | ("cloudflare-workers-ai" | "cloudflare-ai-gateway"), _ ->
+          Option.map
+            (fun account ->
+              "https://api.cloudflare.com/client/v4/accounts/" ^ account
+              ^ "/ai/run")
+            (setting_of resolved "accountId")
+      | "google-vertex", "interactions-images" -> (
+          (* Vertex Interactions: project/location host, Express Mode
+             locations/global (google-interactions-images.test.ts). *)
+          let location =
+            Option.value (setting_of resolved "location") ~default:"global"
+          in
+          let host =
+            if location = "global" then "aiplatform.googleapis.com"
+            else "aiplatform." ^ location ^ ".rep.googleapis.com"
+          in
+          match setting_of resolved "project" with
+          | Some project ->
+              Some
+                ("https://" ^ host ^ "/v1beta1/projects/" ^ project
+               ^ "/locations/" ^ location)
+          | None ->
+              Some ("https://" ^ host ^ "/v1beta1/locations/" ^ location))
+      | "alibaba", "openai-embeddings" -> (
+          match setting_of resolved "region" with
+          | Some "ap-southeast-1" ->
+              Some "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+          | Some "us-east-1" ->
+              Some "https://dashscope-us.aliyuncs.com/compatible-mode/v1"
+          | _ -> Some "https://dashscope.aliyuncs.com/compatible-mode/v1")
       | _ -> route.PM.base_url)
+
+let is_openai_compatible resolved =
+  resolved.model.provider_id = "openai-compatible"
+  || match resolved.model.package with
+     | Some package ->
+         let needle = "openai-compatible" in
+         let rec go i =
+           i + String.length needle <= String.length package
+           && (String.sub package i (String.length needle) = needle
+              || go (i + 1))
+         in
+         go 0
+     | None -> false
 
 let post env resolved route ~path ~body ?(content_type = "application/json")
     ?(headers = []) secret =
   match base_url_of resolved route with
+  | None when is_openai_compatible resolved ->
+      (* Config settings may omit the required baseURL: fail before
+         sending so the key never reaches a host it wasn't meant for. *)
+      Error
+        (SM.Invalid_request
+           {
+             message = "OpenAI-compatible providers require a baseURL";
+             field = None;
+           })
   | None ->
       Error
         (SM.Unsupported_model
@@ -434,10 +661,24 @@ let post env resolved route ~path ~body ?(content_type = "application/json")
                     ~default:resolved.snapshot.provider.package);
            })
   | Some base ->
+      let path =
+        if
+          resolved.model.provider_id = "azure"
+          && not (String.contains path '?')
+        then path ^ "?api-version=v1"
+        else path
+      in
+      let body =
+        if content_type = "application/json" then
+          merge_body_overlay resolved route body
+        else body
+      in
       let request =
         Provider_transport.make_request ~url:(join_url base path) ~body
-          ~headers:(("User-Agent", env.user_agent) :: headers)
-          ~auth:(auth_for resolved.model.provider_id secret) ~content_type ()
+          ~headers:
+            (("User-Agent", env.user_agent)
+            :: headers_for resolved secret @ headers)
+          ~auth:(auth_of resolved secret) ~content_type ()
       in
       (match env.http request with
        | Ok (info, body) -> Ok (info, body)
@@ -452,19 +693,50 @@ let get env resolved route ~path secret =
   | Some base ->
       let request =
         Provider_transport.make_request ~url:(join_url base path) ~body:""
-          ~headers:[ ("User-Agent", env.user_agent) ]
-          ~auth:(auth_for resolved.model.provider_id secret) ~method_:"GET"
-          ()
+          ~headers:
+            (("User-Agent", env.user_agent) :: headers_for resolved secret)
+          ~auth:(auth_of resolved secret) ~method_:"GET" ()
       in
       (match env.http request with
        | Ok (info, body) -> Ok (info, body)
        | Error error -> Error (provider_error resolved.model.provider_id error))
 
+(* Route selection: the model's package names the API
+   (provider-packages table), so openrouter/images runs the
+   openai-images protocol on OpenRouter's base and
+   google/interactions-images the queued Interactions protocol;
+   without a package the provider's own route of the kind wins. *)
 let route_for resolved kind =
-  List.find_opt
-    (fun (route : PM.route) ->
-      route.kind = kind && route.provider = resolved.model.provider_id)
-    PM.routes
+  let api =
+    match resolved.model.package with
+    | Some package -> (
+        match Provider_packages.get package with
+        | Some spec -> Some spec.api
+        | None -> Some package)
+    | None -> None
+  in
+  let by_api =
+    Option.bind api (fun api ->
+        match
+          List.find_opt
+            (fun (route : PM.route) ->
+              route.kind = kind && route.id = api
+              && route.provider = resolved.model.provider_id)
+            PM.routes
+        with
+        | Some _ as route -> route
+        | None ->
+            List.find_opt
+              (fun (route : PM.route) -> route.kind = kind && route.id = api)
+              PM.routes)
+  in
+  match by_api with
+  | Some _ as route -> route
+  | None ->
+      List.find_opt
+        (fun (route : PM.route) ->
+          route.kind = kind && route.provider = resolved.model.provider_id)
+        PM.routes
 
 let unsupported_route resolved kind =
   SM.Unsupported_model
@@ -545,6 +817,7 @@ let image_body route (request : PM.image_request) =
   | "minimax-images" -> Ok (PM.minimax_images_body request)
   | "alibaba-images" -> PM.alibaba_images_body request
   | "cloudflare-workers-ai-images" -> PM.cloudflare_images_body request
+  | "interactions-images" -> PM.interactions_images_body request
   | _ -> Ok (PM.openai_images_body request)
 
 (* wait/cancel coverage: image/video generation registers a
@@ -570,9 +843,14 @@ let generate_image_inner env payload =
         | Some (Json.Array items) ->
             List.filter_map
               (fun item ->
-                match (string_field item "data", string_field item "mime") with
-                | Some data, Some mime ->
+                match
+                  ( string_field item "data",
+                    string_field item "mime",
+                    string_field item "url" )
+                with
+                | Some data, Some mime, _ ->
                     Some (Printf.sprintf "data:%s;base64,%s" mime data)
+                | _, _, Some url -> Some url
                 | _ -> None)
               items
         | _ -> []
@@ -634,6 +912,188 @@ let generate_image_inner env payload =
                              (match collected.usage with
                               | Some usage -> [ ("usage", usage) ]
                               | None -> []))))
+           else if route.PM.id = "interactions-images" then
+             (* Queued Interactions job: start returns an id, poll
+                GET /interactions/{id} until terminal, then decode
+                model_output images (image-job/google-interactions). *)
+             let* started =
+               parse_json_body ~status:info.status ref.provider text
+             in
+             let job_id = string_field started "id" in
+             let interval_ms =
+               Option.value (int_field payload "pollIntervalMs") ~default:2000
+             in
+             let rec poll json attempts =
+               match PM.interactions_status json with
+               | "running" when attempts > 0 -> (
+                   match job_id with
+                   | None -> Ok json
+                   | Some id ->
+                       if interval_ms > 0 then
+                         Unix.sleepf (float_of_int interval_ms /. 1000.);
+                       let* info, text =
+                         get env resolved route
+                           ~path:("/interactions/" ^ url_encode id)
+                           secret
+                       in
+                       let* next =
+                         parse_json_body ~status:info.status ref.provider
+                           text
+                       in
+                       poll next (attempts - 1))
+               | _ -> Ok json
+             in
+             let* json = poll started 120 in
+             let status = PM.interactions_status json in
+             let id_text = Option.value job_id ~default:"" in
+             if status = "running" then
+               Error
+                 (SM.Provider_request
+                    {
+                      provider = ref.provider;
+                      reason = "provider";
+                      message =
+                        Printf.sprintf
+                          "%s generation %s has not finished; await it                            before reading the result"
+                          route.PM.name id_text;
+                      status = Some info.status;
+                      retry_after_ms = None;
+                    })
+             else if status = "cancelled" then
+               Error
+                 (SM.Provider_request
+                    {
+                      provider = ref.provider;
+                      reason = "provider";
+                      message =
+                        Printf.sprintf "%s generation %s was cancelled"
+                          route.PM.name id_text;
+                      status = Some info.status;
+                      retry_after_ms = None;
+                    })
+             else if status = "failed" then
+               let errors = PM.interactions_errors json in
+               let codes = List.map fst errors in
+               let messages =
+                 List.filter_map
+                   (fun (_, message) ->
+                     if message = "" then None else Some message)
+                   errors
+               in
+               let reason =
+                 match codes with
+                 | code :: _ -> (
+                     match code with
+                     | "INVALID_ARGUMENT" | "FAILED_PRECONDITION"
+                     | "OUT_OF_RANGE" ->
+                         "invalid_request"
+                     | "PERMISSION_DENIED" | "UNAUTHENTICATED" ->
+                         "authentication"
+                     | "RESOURCE_EXHAUSTED" -> "rate_limit"
+                     | "SAFETY" | "CONTENT_BLOCKED" | "PROHIBITED_CONTENT"
+                     | "IMAGE_SAFETY" ->
+                         "content_filter"
+                     | _ -> "provider")
+                 | [] -> "provider"
+               in
+               Error
+                 (SM.Provider_request
+                    {
+                      provider = ref.provider;
+                      reason;
+                      message =
+                        Printf.sprintf "%s generation failed%s%s"
+                          route.PM.name
+                          (if codes = [] then ""
+                           else " (" ^ String.concat ", " codes ^ ")")
+                          (if messages = [] then ""
+                           else ": " ^ String.concat "\n" messages);
+                      status = Some info.status;
+                      retry_after_ms = None;
+                    })
+             else
+               let metadata_key =
+                 if ref.provider = "google-vertex" then "vertex"
+                 else "google"
+               in
+               (match
+                  PM.decode_interactions_images ~metadata_key route json
+                with
+                | Error error ->
+                    Error (media_error ~status:info.status ref.provider error)
+                | Ok result ->
+                    let outputs =
+                      List.map
+                        (fun (kind, value, mime) ->
+                          let mime =
+                            Option.value mime ~default:"image/png"
+                          in
+                          if kind = "b64" then
+                            Ok
+                              (Json.Object
+                                 [
+                                   ("type", Json.String "image");
+                                   ("data", Json.String value);
+                                   ("mime", Json.String mime);
+                                 ])
+                          else if kind = "ref" then
+                            Ok
+                              (Json.Object
+                                 [
+                                   ("type", Json.String "image");
+                                   ("url", Json.String value);
+                                   ("mime", Json.String mime);
+                                 ])
+                          else
+                            (* Files API download carries the provider
+                               credential on its own origin. *)
+                            let request =
+                              Provider_transport.make_request ~url:value
+                                ~body:"" ~method_:"GET"
+                                ~headers:(headers_for resolved secret)
+                                ~auth:(auth_of resolved secret) ()
+                            in
+                            (match env.http request with
+                             | Ok (info, bytes) ->
+                                 Ok
+                                   (Json.Object
+                                      [
+                                        ("type", Json.String "image");
+                                        ( "data",
+                                          Json.String
+                                            (base64_encode bytes) );
+                                        ( "mime",
+                                          Json.String
+                                            (Option.value
+                                               (Provider_transport.header_value
+                                                  "content-type" info.headers)
+                                               ~default:mime) );
+                                      ])
+                             | Error error ->
+                                 Error (provider_error ref.provider error)))
+                        result.images
+                    in
+                    (match
+                       List.find_map
+                         (function Error e -> Some e | Ok _ -> None)
+                         outputs
+                     with
+                     | Some error -> Error error
+                     | None ->
+                         Ok
+                           (Json.Object
+                              ([
+                                 ( "images",
+                                   Json.Array
+                                     (List.filter_map
+                                        (function
+                                          | Ok v -> Some v | Error _ -> None)
+                                        outputs) );
+                               ]
+                              @ (match result.usage with
+                                 | Some usage -> [ ("usage", usage) ]
+                                 | None -> [])
+                              @ [ ("native", result.native) ]))))
            else
            let* json =
              parse_json_body ~status:info.status ref.provider text
@@ -917,8 +1377,10 @@ let generate_decisions env payload =
             }
           in
           let headers =
-            if resolved.model.provider_id = "typesafe-ai" then
-              [ ("TypeSafe-Danger-Zone-Images", "true") ]
+            if
+              List.mem resolved.model.provider_id
+                [ "typesafe-ai"; "opencode"; "digitalocean" ]
+            then [ ("TypeSafe-Danger-Zone-Images", "true") ]
             else []
           in
           (* Decision.error is a bare tag+message; keep the
@@ -939,9 +1401,9 @@ let generate_decisions env payload =
                   (String.length url - String.length base)
               else url
             in
-            let path =
-              if path = "" then "/" ^ resolved.model.model_id else path
-            in
+            (* Cloudflare Run posts to the account run URL itself;
+               the model rides in the body. *)
+            let path = path in
             match
               post env resolved route ~path ~headers
                 ~body:(Json.to_string body) secret
@@ -1018,48 +1480,94 @@ let generate_decisions env payload =
 let embedding_model_of resolved secret =
   let provider = resolved.model.provider_id in
   let model_id = resolved.model.model_id in
-  let base = setting_string resolved.model.settings "baseURL" in
-  let base =
-    match base with
-    | Some _ -> base
-    | None -> setting_string resolved.snapshot.provider.settings "baseURL"
+  let base = setting_of resolved "baseURL" in
+  let headers = headers_for resolved secret in
+  let body_defaults = body_overlay resolved in
+  let api_key = if secret = "" then None else Some secret in
+  let openai_like default_base =
+    Ok
+      (Embedding.openai_model ~provider
+         ~base_url:(Option.value base ~default:default_base)
+         ?api_key ~headers ?body_defaults model_id)
   in
   match provider with
   | "google" ->
-      let model = Embedding.google_model ~api_key:secret model_id in
+      let model =
+        Embedding.google_model ?api_key ~headers ?body_defaults model_id
+      in
       Ok
         (match base with
          | Some base -> { model with Embedding.base_url = base }
          | None -> model)
   | "google-vertex" ->
-      Embedding.vertex_model ~api_key:secret ?base_url:base
-        ?project:(setting_string resolved.model.settings "project")
-        ?location:(setting_string resolved.model.settings "location")
+      let access_token = setting_of resolved "accessToken" in
+      Embedding.vertex_model
+        ?api_key:(if access_token = None then api_key else None)
+        ?access_token ?base_url:base
+        ?project:(setting_of resolved "project")
+        ?location:(setting_of resolved "location")
         model_id
+      |> Result.map (fun model ->
+             { model with Embedding.headers; body_defaults })
       |> Result.map_error (fun (e : Embedding.error) ->
              SM.Invalid_request { message = e.message; field = None })
-  | "cohere" ->
-      Ok
-        (Embedding.openai_model ~provider:"cohere"
-           ~base_url:
-             (Option.value base
-                ~default:"https://api.cohere.com/compatibility/v1")
-           ~api_key:secret model_id)
-  | "openrouter" ->
-      Ok
-        (Embedding.openai_model ~provider:"openrouter"
-           ~base_url:
-             (Option.value base ~default:"https://openrouter.ai/api/v1")
-           ~api_key:secret model_id)
-  | "vercel-ai-gateway" ->
-      Ok
-        (Embedding.openai_model ~provider:"vercel-ai-gateway"
-           ~base_url:
-             (Option.value base ~default:"https://ai-gateway.vercel.sh/v1")
-           ~api_key:secret model_id)
+  | "cohere" -> openai_like "https://api.cohere.ai/compatibility/v1"
+  | "openrouter" -> openai_like "https://openrouter.ai/api/v1"
+  | "vercel-ai-gateway" -> openai_like "https://ai-gateway.vercel.sh/v1"
+  | "digitalocean" -> openai_like "https://inference.do-ai.run/v1"
+  | "deepinfra" -> openai_like "https://api.deepinfra.com/v1/openai"
+  | "fireworks" -> openai_like "https://api.fireworks.ai/inference/v1"
+  | "alibaba" ->
+      let route =
+        Option.get
+          (List.find_opt
+             (fun (route : PM.route) ->
+               route.kind = PM.Embedding && route.provider = "alibaba")
+             PM.routes)
+      in
+      openai_like
+        (Option.value (base_url_of resolved route)
+           ~default:"https://dashscope.aliyuncs.com/compatible-mode/v1")
+  | "azure" -> (
+      match
+        match base with
+        | Some _ as base -> base
+        | None ->
+            Option.map
+              (fun resource ->
+                "https://" ^ resource ^ ".openai.azure.com/openai/v1")
+              (setting_of resolved "resourceName")
+      with
+      | None -> Error (unsupported_route resolved PM.Embedding)
+      | Some base ->
+          let model =
+            Embedding.openai_model ~provider ~base_url:base ?api_key
+              ~headers ?body_defaults model_id
+          in
+          Ok
+            {
+              model with
+              Embedding.path = "/embeddings?api-version=v1";
+              auth_header =
+                Option.map (fun key -> ("api-key", key)) api_key;
+            })
   | "openai" ->
       Ok
-        (Embedding.openai_model ?base_url:base ~api_key:secret model_id)
+        (Embedding.openai_model ?base_url:base ?api_key ~headers
+           ?body_defaults model_id)
+  | _ when is_openai_compatible resolved -> (
+      match base with
+      | None ->
+          Error
+            (SM.Invalid_request
+               {
+                 message = "OpenAI-compatible providers require a baseURL";
+                 field = None;
+               })
+      | Some base ->
+          Ok
+            (Embedding.openai_model ~provider ~base_url:base ?api_key
+               ~headers ?body_defaults model_id))
   | _ -> Error (unsupported_route resolved PM.Embedding)
 
 let generate_embedding env payload =
@@ -1554,7 +2062,20 @@ let video_route provider =
   | "xai" -> Some ("https://api.x.ai/v1", "/videos/generations", "/videos")
   | "openrouter" -> Some ("https://openrouter.ai/api/v1", "/videos", "/videos")
   | "minimax" ->
-      Some ("https://api.minimax.io/v1", "/video_generation", "/query/video_generation")
+      Some
+        ( "https://api.minimax.io",
+          "/v2/video_generation",
+          "/v2/query/video_generation" )
+  | "byteplus" ->
+      Some
+        ( "https://ark.ap-southeast.bytepluses.com/api/v3",
+          "/contents/generations/tasks",
+          "/contents/generations/tasks" )
+  | "volcengine" ->
+      Some
+        ( "https://ark.cn-beijing.volces.com/api/v3",
+          "/contents/generations/tasks",
+          "/contents/generations/tasks" )
   | "google" ->
       Some
         ( "https://generativelanguage.googleapis.com/v1beta",
@@ -1570,12 +2091,7 @@ let video_create env payload =
   | None -> Error (unsupported_route resolved PM.Image)
   | Some (default_base, start_path, _status_path) ->
       let base =
-        match setting_string resolved.model.settings "baseURL" with
-        | Some url when url <> "" -> url
-        | _ -> (
-            match setting_string resolved.snapshot.provider.settings "baseURL" with
-            | Some url when url <> "" -> url
-            | _ -> default_base)
+        Option.value (setting_of resolved "baseURL") ~default:default_base
       in
       let frame_of name =
         match Json.find name payload with
@@ -1662,11 +2178,23 @@ let video_create env payload =
       | Error e ->
           Error (SM.Invalid_request { message = e.message; field = None })
       | Ok body ->
+      let body =
+        let overlay =
+          match (settings_native resolved, body_overlay resolved) with
+          | Some native, Some overlay -> Some (PM.merge native overlay)
+          | Some _ as native, None -> native
+          | None, overlay -> overlay
+        in
+        match overlay with
+        | Some overlay -> PM.merge body overlay
+        | None -> body
+      in
       let request =
         Provider_transport.make_request ~url:(join_url base start_path)
           ~body:(Json.to_string body)
-          ~headers:[ ("User-Agent", env.user_agent) ]
-          ~auth:(auth_for ref.provider secret) ()
+          ~headers:
+            (("User-Agent", env.user_agent) :: headers_for resolved secret)
+          ~auth:(auth_of resolved secret) ()
       in
       (match env.http request with
        | Error error -> Error (provider_error ref.provider error)
@@ -1719,9 +2247,8 @@ let video_get env id =
                { id; message = Printf.sprintf "Video not found: %s" id })
       | Some (default_base, _start_path, status_path) ->
           let base =
-            match setting_string resolved.model.settings "baseURL" with
-            | Some url when url <> "" -> url
-            | _ -> default_base
+            Option.value (setting_of resolved "baseURL")
+              ~default:default_base
           in
           let url =
             if ref.provider = "minimax" then
@@ -1730,8 +2257,9 @@ let video_get env id =
           in
           let request =
             Provider_transport.make_request ~url ~body:""
-              ~headers:[ ("User-Agent", env.user_agent) ]
-              ~auth:(auth_for ref.provider secret) ~method_:"GET" ()
+              ~headers:
+                (("User-Agent", env.user_agent) :: headers_for resolved secret)
+              ~auth:(auth_of resolved secret) ~method_:"GET" ()
           in
           (match env.http request with
            | Error error ->
@@ -1778,9 +2306,16 @@ let video_get env id =
                  match Json.find "video" json with
                  | Some video -> string_field video "url"
                  | None -> (
-                     match Json.find "unsigned_urls" json with
-                     | Some (Json.Array (Json.String url :: _)) -> Some url
-                     | _ -> string_field json "url")
+                     match
+                       Option.bind (Json.find "content" json)
+                         (fun content -> string_field content "video_url")
+                     with
+                     | Some _ as url -> url
+                     | None -> (
+                         match Json.find "unsigned_urls" json with
+                         | Some (Json.Array (Json.String url :: _)) ->
+                             Some url
+                         | _ -> string_field json "url"))
                in
                if
                  List.mem status

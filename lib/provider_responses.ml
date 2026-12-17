@@ -1093,7 +1093,7 @@ let reasoning_native parser item =
     ]
 
 let event_error message : error =
-  { message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None; body = None; http = None }
+  { message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None; body = None; http = None; cause = None }
 
 (* MessagePhase is intentionally strict in the original: only
    commentary/final_answer/null survive, anything else is dropped. *)
@@ -1842,7 +1842,7 @@ let as_text = function
   | Some (Message.Float f) -> Some (Printf.sprintf "%g" f)
   | _ -> None
 
-let provider_failure json fallback =
+let provider_failure ?raw_payload json fallback =
   let raw =
     match field "error" json with
     | Some _ as raw -> raw
@@ -1872,7 +1872,7 @@ let provider_failure json fallback =
     | None, Some code -> Some code
     | None, None -> None
   in
-  let body = json_to_string json in
+  let body = Option.value raw_payload ~default:(json_to_string json) in
   let message =
     match summary with
     | Some summary -> summary
@@ -1988,8 +1988,9 @@ let step_inner parser payload =
         | Some ("response.completed" | "response.incomplete" as kind) ->
             on_response_finish parser events kind json
         | Some "response.failed" ->
-            provider_failure json (name ^ " response failed")
-        | Some "error" -> provider_failure json (name ^ " stream error")
+            provider_failure ~raw_payload:payload json (name ^ " response failed")
+        | Some "error" ->
+            provider_failure ~raw_payload:payload json (name ^ " stream error")
         | _ -> Ok ()
       in
       match result with

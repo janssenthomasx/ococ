@@ -98,14 +98,15 @@ type error = {
   scope : string option; (* "headers" | "chunk" | "total" *)
   timeout_ms : int option;
   headers : (string * string) list;
-  (* Retained provider body (AIError reason.body) and request URL
-     (reason.http.url) for error retention. *)
-  retained_body : string option;
-  retained_url : string option;
+  (* AIError.reason retention: complete body, HTTP context, cause. *)
+  body : string option;
+  http : Provider_error.http_context option;
+  cause : string option;
 }
 
 let make_error ~message ~problem ?status ?code ?retry_after_ms
-    ?(retryable = false) ?scope ?timeout_ms ?(headers = []) ?retained_body ?retained_url () =
+    ?(retryable = false) ?scope ?timeout_ms ?(headers = []) ?body ?http
+    ?cause () =
   {
     message;
     problem;
@@ -116,8 +117,9 @@ let make_error ~message ~problem ?status ?code ?retry_after_ms
     scope;
     timeout_ms;
     headers;
-    retained_body;
-    retained_url;
+    body;
+    http;
+    cause;
   }
 
 type response_info = { status : int; headers : (string * string) list }
@@ -388,7 +390,15 @@ let error_of_response ~url ~status ~headers body =
     ~retryable:
       (retryable_of ~problem:classified.problem ~status:(Some status)
          ~headers ~message ~code)
-    ~headers ~retained_body:body ~retained_url:url ()
+    ~headers ~body
+    ~http:
+      {
+        Provider_error.url;
+        status;
+        headers =
+          List.map (fun (k, v) -> (String.lowercase_ascii k, v)) headers;
+      }
+    ?cause:classified.cause ()
 
 (* --- subprocess engines ---
 
@@ -592,7 +602,7 @@ type phase =
 (* POST [request.body] as JSON; on a <400 status, stream body
    chunks to [on_chunk] as they arrive. A >=400 body is collected
    and returned as a classified error, matching statusError. *)
-let send_stream (request : request) ~on_chunk =
+let send_stream ?on_info (request : request) ~on_chunk =
   (* compressBodyAsync + buildJsonPost: only JSON bodies compress;
      failure or a missing compressor falls back to plain JSON. *)
   let request =
@@ -836,6 +846,11 @@ let send_stream (request : request) ~on_chunk =
                             Collecting_json
                           else Streaming;
                         last_chunk_at := Unix.gettimeofday ();
+                        (match on_info with
+                         | Some on_info ->
+                             on_info
+                               { status = !status; headers = !resp_headers }
+                         | None -> ());
                         if rest <> "" then feed_body rest
                       end
                 in
@@ -1002,10 +1017,10 @@ let send_stream (request : request) ~on_chunk =
 
 (* SSE over [send_stream]: chunks feed Stream framing incrementally,
    payloads are delivered as each event completes. *)
-let send_sse ?include_done ?events request ~on_payload =
+let send_sse ?include_done ?events ?on_info request ~on_payload =
   let parser = Stream.create ?include_done ?events () in
   match
-    send_stream request ~on_chunk:(fun chunk ->
+    send_stream ?on_info request ~on_chunk:(fun chunk ->
         List.iter on_payload (Stream.feed parser chunk))
   with
   | Error e -> Error e
@@ -1027,18 +1042,22 @@ let collect_sse ?include_done ?events request =
 
 exception Provider_error of Provider_openai.error
 
-let of_provider_error (e : Provider_openai.error) =
+let of_provider_error ?http (e : Provider_openai.error) =
+  let e =
+    match (e.http, http) with
+    | None, Some (url, status, headers) ->
+        Provider_openai.with_http e ~url ~status ~headers
+    | _ -> e
+  in
+  let headers =
+    match e.http with Some http -> http.headers | None -> []
+  in
   make_error ~message:e.message ~problem:e.problem ?status:e.status
     ?code:e.code ?retry_after_ms:e.retry_after_ms
     ~retryable:
-      (retryable_of ~problem:e.problem ~status:e.status
-         ~headers:
-           (match e.http with Some http -> http.headers | None -> [])
+      (retryable_of ~problem:e.problem ~status:e.status ~headers
          ~message:e.message ~code:e.code)
-    ~headers:(match e.http with Some http -> http.headers | None -> [])
-    ?retained_body:e.body
-    ?retained_url:(Option.map (fun http -> http.Provider_error.url) e.http)
-    ()
+    ~headers ?body:e.body ?http:e.http ?cause:e.cause ()
 
 let stream_openai ?metadata_key ?require_finish_reason ?include_raw
     ?custom_tools request ~on_event =
@@ -1054,8 +1073,18 @@ let stream_openai ?metadata_key ?require_finish_reason ?include_raw
           (Provider_error
              (if e.body = None then { e with body = Some payload } else e))
   in
+  let info = ref None in
+  let http () =
+    Option.map
+      (fun (info : response_info) -> (request.url, info.status, info.headers))
+      !info
+  in
   try
-    match send_sse ~include_done:true request ~on_payload:step with
+    match
+      send_sse ~include_done:true
+        ~on_info:(fun received -> info := Some received)
+        request ~on_payload:step
+    with
     | Error e -> Error e
     | Ok info ->
         if parser.finished then Ok info
@@ -1064,8 +1093,8 @@ let stream_openai ?metadata_key ?require_finish_reason ?include_raw
            | Ok events ->
                List.iter on_event events;
                Ok info
-           | Error e -> Error (of_provider_error e))
-  with Provider_error e -> Error (of_provider_error e)
+           | Error e -> Error (of_provider_error ?http:(http ()) e))
+  with Provider_error e -> Error (of_provider_error ?http:(http ()) e)
 
 let stream_anthropic ?metadata_key ?include_raw request ~on_event =
   let parser =
@@ -1079,12 +1108,24 @@ let stream_anthropic ?metadata_key ?include_raw request ~on_event =
           (Provider_error
              (if e.body = None then { e with body = Some payload } else e))
   in
+  let info = ref None in
+  let on_info received = info := Some received in
   try
     (* includeRaw sees frames outside the named event set too. *)
     if Option.value include_raw ~default:false then
-      send_sse request ~on_payload:step
-    else send_sse ~events:Provider_anthropic.sse_events request ~on_payload:step
-  with Provider_error e -> Error (of_provider_error e)
+      send_sse ~on_info request ~on_payload:step
+    else
+      send_sse ~events:Provider_anthropic.sse_events ~on_info request
+        ~on_payload:step
+  with Provider_error e ->
+    Error
+      (of_provider_error
+         ?http:
+           (Option.map
+              (fun (info : response_info) ->
+                (request.url, info.status, info.headers))
+              !info)
+         e)
 
 (* Whole-body collect for media / realtime negotiation: status,
    headers and body bytes (audio, SDP, JSON). *)

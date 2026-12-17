@@ -819,7 +819,7 @@ let native_signature parser signature =
 let native_redacted parser data =
   Some [ (parser.metadata_key, obj [ ("redactedData", str data) ]) ]
 
-let error_of_event json =
+let error_of_event ?raw json =
   let error_json =
     Option.value (field "error" json) ~default:(Message.Object [])
   in
@@ -835,7 +835,10 @@ let error_of_event json =
       problem = "invalid-output";
       status = None;
       code = None;
-      retry_after_ms = None; body = None; http = None;
+      retry_after_ms = None;
+      body = raw;
+      http = None;
+      cause = Some "error.message: expected string";
     }
   else
   let type_ = string_field "type" error_json in
@@ -847,7 +850,8 @@ let error_of_event json =
     | Some t, None -> t
     | None, None -> "Anthropic Messages stream error"
   in
-  Provider_openai.classify ~message:text ?code:type_ ~raw_body:(Provider_openai.json_to_string json) ()
+  Provider_openai.classify ~message:text ?code:type_
+    ~raw_body:(Option.value raw ~default:(Provider_openai.json_to_string json)) ()
 
 let finish_tool_events tool =
   let raw = Buffer.contents tool.input in
@@ -905,7 +909,7 @@ let step_inner parser payload =
             "Invalid anthropic/messages stream event";
           problem = "unknown";
           status = None;
-          code = None; retry_after_ms = None; body = None; http = None;
+          code = None; retry_after_ms = None; body = None; http = None; cause = None;
         }
   | Some json -> (
       let type_ = Option.value (string_field "type" json) ~default:"" in
@@ -913,7 +917,7 @@ let step_inner parser payload =
       else
         match type_ with
         | "ping" | "message" -> Ok []
-        | "error" -> Error (error_of_event json)
+        | "error" -> Error (error_of_event ~raw:payload json)
         | "message_start" ->
             let usage =
               match field "message" json with
@@ -940,7 +944,7 @@ let step_inner parser payload =
                             index;
                         problem = "unknown";
                         status = None;
-                        code = None; retry_after_ms = None; body = None; http = None;
+                        code = None; retry_after_ms = None; body = None; http = None; cause = None;
                       }
                 | Some id ->
                     let name =

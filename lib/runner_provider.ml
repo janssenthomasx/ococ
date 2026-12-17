@@ -1763,14 +1763,20 @@ let resolve_auth config snapshot model route settings =
            | _ -> None);
       ]
   in
+  (* settings.apiKey: false is explicit keyless (keyless-auth.test.ts):
+     no credential/env/configured secret is sent; caller headers stay. *)
+  let explicit_keyless = json_field "apiKey" settings = Some (Json.Bool false) in
   let keyless =
-    provider.activation = Models_catalog.Enabled
+    explicit_keyless
+    || provider.activation = Models_catalog.Enabled
     || (provider.id = "opencode"
        && not
             (List.exists
                (fun (cost : Models_catalog.cost) -> cost.input > 0.)
                model.Models_catalog.cost))
   in
+  if explicit_keyless then Ok (Provider_transport.No_auth, Keyless, None)
+  else
   match credential with
   | Some entry -> (
       match resolved_credential_value config entry with

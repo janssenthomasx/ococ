@@ -124,7 +124,7 @@ let opt_field name value fields =
 type error = Provider_openai.error
 
 let invalid_request message =
-  { Provider_openai.message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None; body = None; http = None }
+  { Provider_openai.message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None; body = None; http = None; cause = None }
 
 (* ProviderShared.unsupportedContent wording. *)
 let unsupported_content role allowed =
@@ -547,7 +547,7 @@ let classify ~message ?status ?code () =
     && not (contains "max tokens must be less than")
     && not (contains "max_tokens must be less than")
     && status <> Some 429
-  then { Provider_openai.message; problem = "context-overflow"; status; code; retry_after_ms = None; body = None; http = None }
+  then { Provider_openai.message; problem = "context-overflow"; status; code; retry_after_ms = None; body = None; http = None; cause = None }
   else Provider_openai.classify ~message ?status ?code ()
 
 let retryable problem =
@@ -652,7 +652,7 @@ let create_parser ?(include_raw = false) () =
   }
 
 let invalid_output message =
-  { Provider_openai.message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None; body = None; http = None }
+  { Provider_openai.message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None; body = None; http = None; cause = None }
 
 let tool_plan_native = Some [ ("cohere", obj [ ("toolPlan", Message.Bool true) ]) ]
 
@@ -872,7 +872,7 @@ let step_inner parser payload =
                         problem =
                           (if raw = "TIMEOUT" then "internal" else "unknown");
                         status = None;
-                        code = None; retry_after_ms = None; body = None; http = None;
+                        code = None; retry_after_ms = None; body = None; http = None; cause = None;
                       }
                   else begin
                     List.iter (finish_tool parser events) parser.tool_order;
@@ -915,7 +915,7 @@ let finish_events parser =
         Provider_openai.message = "The provider response ended unexpectedly.";
         problem = "incomplete-stream";
         status = None;
-        code = None; retry_after_ms = None; body = None; http = None;
+        code = None; retry_after_ms = None; body = None; http = None; cause = None;
       }
 
 let step parser payload =

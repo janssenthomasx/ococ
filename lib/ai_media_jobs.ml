@@ -547,6 +547,20 @@ let encode_job_id id =
     id;
   Buffer.contents buf
 
+(* ---- Image jobs (image-job.test.ts) ---- *)
+
+(* Every job call on an inline route fails Unsupported before
+   sending; queued routes (Interactions) start/status/result/cancel. *)
+let image_job_check (route : Provider_media.route) operation =
+  if route.queued then Ok ()
+  else
+    unsupported
+      ("image." ^ operation)
+      (Printf.sprintf "%s does not support image.%s" route.name operation)
+
+let interactions_job_path id = "/interactions/" ^ encode_job_id id
+let interactions_cancel_path id = interactions_job_path id ^ "/cancel"
+
 (* ---- Promise client lifecycle (promise.test.ts) ---- *)
 
 type promise_client = { mutable disposed : bool; is_default : bool }

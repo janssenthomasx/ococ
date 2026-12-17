@@ -38,10 +38,10 @@ let cache_targets model_id =
 type error = Provider_openai.error
 
 let configuration_error message : error =
-  { message; problem = "configuration"; status = None; code = None; retry_after_ms = None; body = None; http = None }
+  { message; problem = "configuration"; status = None; code = None; retry_after_ms = None; body = None; http = None; cause = None }
 
 let invalid_request message : error =
-  { message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None; body = None; http = None }
+  { message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None; body = None; http = None; cause = None }
 
 (* --- placement (providers/alibaba.ts) --- *)
 
