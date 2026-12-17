@@ -3071,7 +3071,35 @@ let form_ask ctx ~session_id ~title ~metadata ~fields ?timeout_ms
                    | Some (Json.String "question") ->
                        Some Form_elicitation.unshown_question_message
                    | _ -> cancel_message)))
-      | None ->
+      | None -> (
+          (* Attached TUI presenter (FormPrompt): the form renders
+             as a dialog over the session. Without it the cooked
+             terminal prompt below deadlocks against notty raw
+             input, which is how websearch provider selection and
+             question forms hung with no dialog shown. *)
+          match
+            Form_present.present ~title
+              ~fields:
+                (List.map
+                   (fun (field : form_field) ->
+                     {
+                       Form_present.key = field.key;
+                       title = field.title;
+                       description = field.description;
+                       type_ = field.type_;
+                       required = field.required;
+                       custom = field.custom;
+                       default = field.default;
+                       options = field.options;
+                     })
+                   fields)
+              ~timeout_ms
+          with
+          | Some (Form_present.Answered answer) ->
+              settle (Form_answered answer)
+          | Some Form_present.Cancelled ->
+              settle (Form_cancelled cancel_message)
+          | None ->
       if !form_client_attached then
         let deadline =
           Option.map
@@ -3105,7 +3133,7 @@ let form_ask ctx ~session_id ~title ~metadata ~fields ?timeout_ms
         poll ()
       else if Unix.isatty Unix.stdin && Unix.isatty Unix.stdout then
         settle (terminal_form ~title fields)
-      else settle (Form_cancelled cancel_message)
+      else settle (Form_cancelled cancel_message))
 
 let question_ask_of ctx =
   fun (request : Tool_task.Question.form_request) ->
@@ -3394,6 +3422,10 @@ let websearch_transport ~url ~accept ~headers ~body =
   let body_r, body_w = Unix.pipe () in
   let out_r, out_w = Unix.pipe () in
   let err_r, err_w = Unix.pipe () in
+  (* Parent ends must not leak into curl: a leaked body_w keeps
+     curl's stdin from ever seeing EOF, hanging the search past
+     --max-time (the reported Web Search stall). *)
+  List.iter Unix.set_close_on_exec [ body_w; out_r; err_r ];
   let pid =
     try
       Unix.create_process "curl"
@@ -3543,6 +3575,7 @@ let http_method_transport ~method_ ~url ~headers ~body =
   let body_r, body_w = Unix.pipe () in
   let out_r, out_w = Unix.pipe () in
   let err_r, err_w = Unix.pipe () in
+  List.iter Unix.set_close_on_exec [ body_w; out_r; err_r ];
   let args =
     [|
       "curl"; "-sS"; "-i"; "--max-time"; "25"; "-K"; config_path; "-X";

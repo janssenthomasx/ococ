@@ -1156,6 +1156,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     let cleanup () =
       if not !cleaned then begin
         cleaned := true;
+        Form_present.presenter := None;
         Tui_notty.release_input_reader !reader;
         Pty.shutdown pty_registry;
         Tui_notty.release_term !term
@@ -1517,6 +1518,168 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       draw ~force:true ();
       answer
     in
+    (* Form.ask presenter (routes/session/form.tsx FormPrompt):
+       a blocking form from a tool (websearch provider selection,
+       question) renders over the session instead of falling
+       through to a cooked-terminal prompt that notty raw input
+       starves. Fields present sequentially; esc cancels the
+       whole form; [timeout_ms] bounds the wait (websearch
+       provider selection: 1 minute) via the dialog clear poll. *)
+    let form_presenter ~title ~fields ~timeout_ms =
+      let deadline =
+        Option.map
+          (fun ms -> Unix.gettimeofday () +. (float_of_int ms /. 1000.))
+          timeout_ms
+      in
+      let clear_poll () =
+        match deadline with
+        | Some deadline when Unix.gettimeofday () >= deadline -> `Clear
+        | _ -> `None
+      in
+      let request kind field options =
+        {
+          Tui_plugin_js.kind;
+          title;
+          message = None;
+          description =
+            (match field.Form_present.description with
+            | Some _ as description -> description
+            | None -> field.title);
+          placeholder = None;
+          value = field.default;
+          confirm_label = None;
+          cancel_label = None;
+          options;
+          current_index =
+            (match field.default with
+            | None -> None
+            | Some default ->
+                let rec find index = function
+                  | [] -> None
+                  | (value, _, _) :: _ when value = default -> Some index
+                  | _ :: rest -> find (index + 1) rest
+                in
+                find 0 field.options);
+          actions = [];
+          size = "medium";
+          centered = false;
+          search_fn = None;
+          action_fn = None;
+          clear_poll;
+        }
+      in
+      let option_of (_, label, description) =
+        {
+          Tui_plugin_js.option_title = label;
+          option_description = description;
+          option_footer = None;
+          option_category = None;
+          option_disabled = false;
+        }
+      in
+      let prompt_field field =
+        match plugin_dialog_answer (request "prompt" field []) with
+        | Json.String text -> Some text
+        | _ -> None
+      in
+      let rec go acc = function
+        | [] -> Some (Form_present.Answered (List.rev acc))
+        | (field : Form_present.field) :: rest -> (
+            let answer =
+              if field.type_ = "boolean" && field.options = [] then
+                match
+                  plugin_dialog_answer
+                    (request "select" field
+                       [
+                         option_of ("true", "Yes", None);
+                         option_of ("false", "No", None);
+                       ])
+                with
+                | Json.Number "0" -> Some (Json.Bool true)
+                | Json.Number _ -> Some (Json.Bool false)
+                | _ -> None
+              else if field.options <> [] && field.type_ <> "multiselect"
+              then
+                let options =
+                  List.map option_of field.options
+                  @
+                  if field.custom then
+                    [ option_of ("", "Type your own answer", None) ]
+                  else []
+                in
+                match plugin_dialog_answer (request "select" field options) with
+                | Json.Number index -> (
+                    match int_of_string_opt index with
+                    | Some index when index < List.length field.options ->
+                        let value, _, _ = List.nth field.options index in
+                        Some (Json.String value)
+                    | Some _ ->
+                        (* custom row *)
+                        Option.map
+                          (fun text -> Json.String text)
+                          (prompt_field field)
+                    | None -> None)
+                | _ -> None
+              else if field.type_ = "multiselect" then
+                (* comma-separated picks by number, value, or label *)
+                let listing =
+                  field.options
+                  |> List.mapi (fun index (_, label, _) ->
+                         Printf.sprintf "%d. %s" (index + 1) label)
+                  |> String.concat ", "
+                in
+                let field =
+                  {
+                    field with
+                    description =
+                      Some
+                        ((Option.value field.description ~default:"")
+                        ^ (if listing = "" then ""
+                           else " (" ^ listing ^ ")"));
+                  }
+                in
+                Option.map
+                  (fun text ->
+                    Json.Array
+                      (String.split_on_char ',' text
+                      |> List.filter_map (fun part ->
+                             let part = String.trim part in
+                             if part = "" then None
+                             else
+                               match int_of_string_opt part with
+                               | Some number
+                                 when number >= 1
+                                      && number
+                                         <= List.length field.options ->
+                                   let value, _, _ =
+                                     List.nth field.options (number - 1)
+                                   in
+                                   Some (Json.String value)
+                               | _ -> Some (Json.String part))))
+                  (prompt_field field)
+              else
+                Option.map
+                  (fun text ->
+                    if
+                      field.type_ = "number" || field.type_ = "integer"
+                    then
+                      match float_of_string_opt (String.trim text) with
+                      | Some number ->
+                          Json.Number
+                            (if Float.is_integer number then
+                               string_of_int (int_of_float number)
+                             else string_of_float number)
+                      | None -> Json.String text
+                    else Json.String text)
+                  (prompt_field field)
+            in
+            match answer with
+            | None -> Some Form_present.Cancelled
+            | Some value -> go ((field.key, value) :: acc) rest)
+      in
+      go [] fields
+    in
+    Form_present.presenter := Some form_presenter;
     (try
        let rec loop () =
          (* a panel/dialog that just opened re-feeds its data

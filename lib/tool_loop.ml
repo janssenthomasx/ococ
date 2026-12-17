@@ -1483,6 +1483,21 @@ let execute_call_inner context call =
       | "todowrite" -> execute_todowrite context call call.input
       | "webfetch" -> execute_webfetch context call call.input
       | "websearch" ->
+          (* permission.assert (tool/plugin/websearch.ts): action
+             websearch, resources [query], save ["*"]; ask goes
+             to the surface permission footer, deny blocks. The
+             host handler only re-checks deny. *)
+          let query =
+            match call.input with
+            | Message.Object fields -> (
+                match List.assoc_opt "query" fields with
+                | Some (Message.String query) -> query
+                | _ -> "")
+            | _ -> ""
+          in
+          ignore
+            (authorize context call ~action:"websearch"
+               ~resources:[ query ] ~save:(Some [ "*" ]));
           execute_hosted context call context.websearch_handler
             (match call.input with
              | Message.Object fields -> (
