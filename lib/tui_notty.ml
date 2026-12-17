@@ -875,11 +875,22 @@ let write_stdout text =
   with Unix.Unix_error _ -> ()
 
 (* Blocking event reader over stdin with SIGWINCH resize,
-   replacing Notty_unix.Term.event so kitty sequences survive. *)
+   replacing Notty_unix.Term.event so kitty sequences survive.
+
+   Resize must register through Term.Winch.add, never
+   Sys.set_signal: Term.create installs its own SIGWINCH handler
+   that updates the terminal machine's size (Term.size and the
+   render dimension), and replacing the global handler silently
+   freezes both at the startup size, so the TUI never follows
+   the window. Winch.add chains into notty's handler table, so
+   the term size updates and this reader is notified with the
+   fresh winsize in the same delivery. *)
 type input_reader = {
   decoder : input_decoder;
   mutable resized : bool;
+  mutable pending_size : (int * int) option;
   mutable last_size : int * int;
+  mutable unwinch : (unit -> unit) option;
 }
 
 let create_input_reader term =
@@ -887,58 +898,100 @@ let create_input_reader term =
     {
       decoder = create_input_decoder ();
       resized = false;
+      pending_size = None;
       last_size = Notty_unix.Term.size term;
+      unwinch = None;
     }
   in
   (try
-     Sys.set_signal 28 (* SIGWINCH *)
-       (Sys.Signal_handle (fun _ -> reader.resized <- true))
+     let `Revert revert =
+       Notty_unix.Term.Winch.add Unix.stdout (fun size ->
+           reader.pending_size <- Some size;
+           reader.resized <- true)
+     in
+     reader.unwinch <- Some revert
    with _ -> ());
   write_stdout kitty_push;
   reader
 
-let release_input_reader _reader = write_stdout kitty_pop
+let release_input_reader reader =
+  (match reader.unwinch with
+  | Some revert ->
+      reader.unwinch <- None;
+      (try revert () with _ -> ())
+  | None -> ());
+  write_stdout kitty_pop
 
-let reader_pending reader = decoder_pending reader.decoder || reader.resized
+(* Current tty size straight from the kernel, falling back to
+   the term's tracked size. Polled as a safety net so a resize
+   is still picked up on the idle timeout even if a SIGWINCH
+   delivery was coalesced or missed. *)
+let current_size term =
+  match Notty_unix.winsize Unix.stdout with
+  | Some size -> size
+  | None -> Notty_unix.Term.size term
+
+(* Consume a pending resize: [Some (`Resize size)] when the
+   size actually changed since the last one reported. *)
+let take_resize reader term : term_event option =
+  let size =
+    match reader.pending_size with
+    | Some size -> size
+    | None -> current_size term
+  in
+  reader.resized <- false;
+  reader.pending_size <- None;
+  if size <> reader.last_size then begin
+    reader.last_size <- size;
+    Some (`Resize size)
+  end
+  else None
+
+let reader_pending reader =
+  decoder_pending reader.decoder || reader.resized
+  ||
+  match Notty_unix.winsize Unix.stdout with
+  | Some size -> size <> reader.last_size
+  | None -> false
 
 let reader_event ?timeout reader term : term_event option =
   let rec loop deadline =
     match decoder_next reader.decoder with
     | Some event -> Some (event :> term_event)
-    | None ->
-        if reader.resized then begin
-          reader.resized <- false;
-          let size = Notty_unix.Term.size term in
-          if size <> reader.last_size then begin
-            reader.last_size <- size;
-            Some (`Resize size)
-          end
-          else loop deadline
-        end
-        else
-          let wait =
-            match deadline with
-            | None -> -1.
-            | Some deadline ->
-                max 0. (deadline -. Unix.gettimeofday ())
-          in
-          if wait = 0. && deadline <> None then None
-          else
-            match Unix.select [ Unix.stdin ] [] [] wait with
-            | [], _, _ -> None
-            | _ ->
-                let buffer = Bytes.create 8192 in
-                let count =
-                  try Unix.read Unix.stdin buffer 0 8192
-                  with Unix.Unix_error _ -> 0
-                in
-                if count = 0 then Some `End
-                else begin
-                  decoder_feed reader.decoder
-                    (Bytes.sub_string buffer 0 count);
-                  loop deadline
-                end
-            | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop deadline
+    | None -> (
+        match take_resize reader term with
+        | Some _ as resize -> resize
+        | None ->
+            let wait =
+              match deadline with
+              | None -> -1.
+              | Some deadline ->
+                  max 0. (deadline -. Unix.gettimeofday ())
+            in
+            if wait = 0. && deadline <> None then None
+            else
+              match Unix.select [ Unix.stdin ] [] [] wait with
+              | [], _, _ ->
+                  (* idle timeout: re-check the size before
+                     reporting nothing, so a missed SIGWINCH
+                     still reflows within one idle tick *)
+                  take_resize reader term
+              | _ ->
+                  let buffer = Bytes.create 8192 in
+                  let count =
+                    try Unix.read Unix.stdin buffer 0 8192
+                    with Unix.Unix_error _ -> 0
+                  in
+                  if count = 0 then Some `End
+                  else begin
+                    decoder_feed reader.decoder
+                      (Bytes.sub_string buffer 0 count);
+                    loop deadline
+                  end
+              | exception Unix.Unix_error (Unix.EINTR, _, _) ->
+                  (* SIGWINCH interrupts the select; loop back
+                     to take_resize at the top *)
+                  loop deadline)
   in
   let deadline =
     Option.map (fun timeout -> Unix.gettimeofday () +. timeout) timeout
