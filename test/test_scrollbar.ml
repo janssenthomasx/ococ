@@ -1,6 +1,6 @@
 open Ocaml_opencode_lib
 
-(* Transcript scrollbar: config session.scrollbar (default off,
+(* Transcript scrollbar: config session.scrollbar (default on,
    original) renders the opentui track/thumb at the content
    column's right edge; thumb tracks offset, wheel moves it,
    track press jumps and thumb drags. Settings live in cli.json
@@ -90,8 +90,10 @@ let () =
   in
   assert (Tui_data.tui_config_path paths = cli);
 
-  (* --- rendering: off by default, on after toggle --- *)
+  (* --- rendering: on by default, toggle off/on --- *)
   let state = long_state ~width:80 ~height:30 60 in
+  assert (thumb_cells state ~width:80 ~height:30 <> []);
+  let state = enable state in
   assert (thumb_cells state ~width:80 ~height:30 = []);
   let state = enable state in
   let bottom = thumb_cells state ~width:80 ~height:30 in
@@ -128,7 +130,7 @@ let () =
   assert (List.hd (rows wheel_cells) < bottom_top);
 
   (* --- short content: no scrollbar even when enabled --- *)
-  let short = enable (long_state ~width:80 ~height:30 1) in
+  let short = long_state ~width:80 ~height:30 1 in
   assert (thumb_cells short ~width:80 ~height:30 = []);
 
   (* --- resize: taller viewport, thumb still rendered/tracked --- *)
@@ -141,7 +143,7 @@ let () =
   assert (List.hd (rows resized_top_cells) < List.hd (rows resized_cells));
 
   (* --- sidebar present: track before the sidebar, not under it --- *)
-  let wide = enable (long_state ~width:160 ~height:40 60) in
+  let wide = (long_state ~width:160 ~height:40 60) in
   let wide_cells = thumb_cells wide ~width:160 ~height:40 in
   assert (wide_cells <> []);
   let wide_x = fst (List.hd wide_cells) in

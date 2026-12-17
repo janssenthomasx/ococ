@@ -75,14 +75,18 @@ let () =
     step state (`Key (`ASCII 'b', [ `Ctrl; `Meta ]))
   in
   assert (render ctrl_alt <> bottom);
-  (* scrollbar: hidden by default, shown after toggle, thumb
-     moves with offset *)
+  (* scrollbar: shown by default once content exceeds one
+     page, hidden after toggle, thumb moves with offset *)
   let bar_rows state =
     Tui_app.image_of_state state
     |> Tui_notty.render_to_string ~width:80 ~height:30
     |> String.split_on_char '\n'
     |> List.filteri (fun i _ -> i < 24)
     |> List.map (fun line -> contains line "█")
+  in
+  assert (List.exists (fun b -> b) (bar_rows state));
+  let state =
+    fst (Tui_app.dispatch_command state "session.toggle.scrollbar")
   in
   assert (List.for_all (fun b -> not b) (bar_rows state));
   let state =

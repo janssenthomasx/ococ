@@ -1381,7 +1381,7 @@ type data = {
   pair_load : pair_load;
   update_state : update_state;
   experiments_config : (string * bool) list;
-  session_scrollbar : bool; (* config session.scrollbar, default false *)
+  session_scrollbar : bool; (* config session.scrollbar, default true *)
   session_thinking_show : bool; (* config session.thinking, default hide *)
   session_tps : bool; (* config session.tps, default true *)
   experiments_flag_enabled : string -> bool;
@@ -1439,7 +1439,7 @@ let default_data =
     pair_load = Pair_loading;
     update_state = Update_checking;
     experiments_config = [];
-    session_scrollbar = false;
+    session_scrollbar = true;
     session_thinking_show = false;
     session_tps = true;
     experiments_flag_enabled = (fun _ -> false);
