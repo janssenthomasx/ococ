@@ -195,9 +195,9 @@ type base = {
 
 let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
 
-let base ?metadata ?time_created () =
+let base ?id ?metadata ?time_created () =
   {
-    id = create_id ();
+    id = Option.value id ~default:(create_id ());
     metadata;
     time_created = Option.value time_created ~default:(now_ms ());
   }
@@ -329,12 +329,12 @@ let system ?metadata ?description text =
 let synthetic ?metadata ?description text =
   Synthetic { base = base ?metadata (); text; description }
 
-let assistant ?metadata ?credentialID ?finish ?rawFinish ?cost ?tokens
+let assistant ?id ?metadata ?credentialID ?finish ?rawFinish ?cost ?tokens
     ?error ?time_created ?time_first_token ?time_streamed ?time_completed
     ~agent ~model content =
   Assistant
     {
-      base = base ?metadata ?time_created ();
+      base = base ?id ?metadata ?time_created ();
       agent;
       model;
       credentialID;

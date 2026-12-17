@@ -448,6 +448,17 @@ and openapi_generated_response () =
    revalidation, CSP and nosniff. The embedded bundle bytes
    beyond the shell snapshot are not carried, so static files
    always miss here. *)
+(* Embedded web assets (cli app-assets.ts): raw files plus their
+   brotli-compressed variants as embedded at build time. Only the
+   shell snapshot is carried by default; register_web_assets
+   installs a fuller bundle when one is available. *)
+let web_assets : (string * string) list ref = ref []
+let web_brotli_assets : (string * string) list ref = ref []
+
+let register_web_assets ~files ~brotli =
+  web_assets := files;
+  web_brotli_assets := brotli
+
 let web_ui_response request =
   let path = request.path in
   let starts prefix =
@@ -464,60 +475,93 @@ let web_ui_response request =
         String.sub path 1 (String.length path - 1)
       else path
     in
-    if Server9.is_static_asset_path key then
+    let shell =
+      Option.value (Openapi.web_shell_text ())
+        ~default:
+          "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta \
+           charset=\"utf-8\">\n<meta name=\"viewport\" \
+           content=\"width=device-width, initial-scale=1\">\n<title>OpenCode</title>\n</head>\n<body>\n<div \
+           id=\"root\"></div>\n<script>window.__OPENCODE_API__ \
+           = \"/api\";</script>\n</body>\n</html>\n"
+    in
+    let files =
+      if List.mem_assoc "index.html" !web_assets then !web_assets
+      else ("index.html", shell) :: !web_assets
+    in
+    (* serveUI: a browser that takes brotli gets the embedded
+       bytes as they are; the HTML stays decoded so CSP
+       inspection can read the document directly. *)
+    let encoded =
+      if
+        key <> "index.html"
+        && Server9.accepts_brotli (header request "accept-encoding")
+      then List.assoc_opt key !web_brotli_assets
+      else None
+    in
+    let requested =
+      match encoded with
+      | Some _ as hit -> hit
+      | None -> List.assoc_opt key files
+    in
+    if Server9.is_static_asset_path key && requested = None then
       Some
         {
           status = 404;
           headers = [ ("cache-control", "no-store") ];
           body = "";
         }
-    else if request.method_ <> "GET" && request.method_ <> "HEAD" then
-      Some { status = 405; headers = []; body = "" }
     else
-      let body =
-        Option.value (Openapi.web_shell_text ())
-          ~default:
-            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta \
-             charset=\"utf-8\">\n<meta name=\"viewport\" \
-             content=\"width=device-width, initial-scale=1\">\n<title>OpenCode</title>\n</head>\n<body>\n<div \
-             id=\"root\"></div>\n<script>window.__OPENCODE_API__ \
-             = \"/api\";</script>\n</body>\n</html>\n"
+      let name, file =
+        match requested with
+        | Some file -> (key, file)
+        | None -> ("index.html", List.assoc "index.html" files)
       in
-      let etag =
-        Server9.web_etag
-          ~digest_hex:(Provider_bedrock.sha256_hex body)
-          ~brotli:false
-      in
-      let csp =
-        match Server9.theme_preload_script body with
-        | Some script ->
-            Server9.web_csp
-              ~hash:
-                (Provider_bedrock.base64_encode
-                   (Provider_bedrock.sha256_raw script))
-              ()
-        | None -> Server9.web_csp ()
-      in
-      let headers =
-        [
-          ("content-type", "text/html; charset=utf-8");
-          ("cache-control", "no-cache");
-          ("etag", etag);
-          ("content-security-policy", csp);
-          ("x-content-type-options", "nosniff");
-        ]
-      in
-      if
-        Server9.if_none_match_matches (header request "if-none-match")
-          etag
-      then Some { status = 304; headers; body = "" }
+      if request.method_ <> "GET" && request.method_ <> "HEAD" then
+        Some { status = 405; headers = []; body = "" }
       else
-        Some
-          {
-            status = 200;
-            headers;
-            body = (if request.method_ = "HEAD" then "" else body);
-          }
+        let html = name = "index.html" in
+        let etag =
+          Server9.web_etag
+            ~digest_hex:(Provider_bedrock.sha256_hex file)
+            ~brotli:(encoded <> None)
+        in
+        let csp =
+          if html then
+            match Server9.theme_preload_script file with
+            | Some script ->
+                Server9.web_csp
+                  ~hash:
+                    (Provider_bedrock.base64_encode
+                       (Provider_bedrock.sha256_raw script))
+                  ()
+            | None -> Server9.web_csp ()
+          else Server9.web_csp ()
+        in
+        let headers =
+          [
+            ("content-type", Server9.asset_content_type name);
+            ("cache-control", "no-cache");
+            ("etag", etag);
+            ("content-security-policy", csp);
+            ("x-content-type-options", "nosniff");
+          ]
+          @ (if (not html) && List.mem_assoc name !web_brotli_assets
+             then [ ("vary", "accept-encoding") ]
+             else [])
+          @ (if encoded <> None then [ ("content-encoding", "br") ]
+             else [])
+        in
+        if
+          Server9.if_none_match_matches (header request "if-none-match")
+            etag
+        then Some { status = 304; headers; body = "" }
+        else
+          Some
+            {
+              status = 200;
+              headers;
+              body = (if request.method_ = "HEAD" then "" else file);
+            }
 
 let handle ?password ~(handler : handler) request =
   (* Web UI before authentication, but API routes win: a path

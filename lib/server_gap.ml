@@ -4576,7 +4576,11 @@ let asset_follow_catch_up_unlocked state session_id =
           Server9.reindex_result follow
             ~message_ids:(Server9.unchecked_ids follow @ unchecked)
             ~unchecked;
-          Server9.back_off follow ~environment_ready:true
+          (* backOff: cold environment retries right away, a
+             ready one waits RETRY_AFTER. *)
+          Server9.back_off follow
+            ~environment_ready:
+              (Sqlite_store.session_environment_ready db session_id)
             ~unchecked_count:(List.length unchecked) ~now_ms:(now_ms ()))
         ()
 

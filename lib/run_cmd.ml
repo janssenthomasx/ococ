@@ -1330,25 +1330,35 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                   Option.value result.Turn.finish.Turn.detail
                                     ~default:"Session failed"
                                 in
+                                let idle_message =
+                                  Message.idle
+                                    ~error:
+                                      {
+                                        Message.type_ = "unknown";
+                                        message;
+                                        status = None;
+                                        retryAfterMs = None;
+                                      }
+                                    "failed"
+                                in
                                 ignore
-                                  (Session.add_message session
-                                     (Message.idle
-                                        ~error:
-                                          {
-                                            Message.type_ = "unknown";
-                                            message;
-                                            status = None;
-                                            retryAfterMs = None;
-                                          }
-                                        "failed"));
+                                  (Session.add_message session idle_message);
+                                Session_view.apply_execution session
+                                  ~now:(Message.time_created idle_message)
+                                  ~outcome:"failed" ~reason:"user";
                                 report_error ~sink ~format:options.format
                                   ~session_id message;
                                 { base_outcome with exit_code = 1 }
                               end
                               else begin
+                                let idle_message =
+                                  Message.idle "succeeded"
+                                in
                                 ignore
-                                  (Session.add_message session
-                                     (Message.idle "succeeded"));
+                                  (Session.add_message session idle_message);
+                                Session_view.apply_execution session
+                                  ~now:(Message.time_created idle_message)
+                                  ~outcome:"succeeded" ~reason:"user";
                                 base_outcome
                               end))))))
 

@@ -133,6 +133,13 @@ let record_turn_failure ?agent ?model session message =
     (add_message session
        (Message.assistant ~agent ~model ~finish:"error" ~error []));
   ignore (add_message session (Message.idle ~error "failed"));
+  (* session-view execution terminal: idle advances strictly. *)
+  let now = Message.now_ms () in
+  session.time_idle <-
+    Some
+      (match session.time_idle with
+       | Some previous when previous >= now -> Int64.add previous 1L
+       | _ -> now);
   session.outcome <- Some "failed"
 
 let add_assistant ?agent ?model session text =

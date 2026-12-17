@@ -58,6 +58,10 @@ let apply_view (session : Session.t) ~idle =
   in
   session.Session.time_viewed <- attention.viewed
 
+(* projector.ts terminalSummary(advance): a new terminal must
+   advance time_idle even within one millisecond (unread is a
+   strict comparison): max(now, time_idle + 1). Interrupted
+   (shutdown) leaves idle/outcome unchanged (projectIdle). *)
 let apply_execution (session : Session.t) ~now ~outcome ~reason =
   let attention =
     {
@@ -73,5 +77,9 @@ let apply_execution (session : Session.t) ~now ~outcome ~reason =
     | "failed" -> execution_failed attention ~now
     | _ -> execution_interrupted attention ~now ~reason
   in
-  session.Session.time_idle <- next.idle;
+  (match (next.idle, session.Session.time_idle) with
+   | Some idle, Some previous when idle <= previous
+       && not (outcome = "interrupted" && reason = "shutdown") ->
+       session.Session.time_idle <- Some (Int64.add previous 1L)
+   | _ -> session.Session.time_idle <- next.idle);
   session.Session.outcome <- next.outcome

@@ -517,6 +517,10 @@ let settled_content (turn : Turn.result)
 let append_idle runner session outcome error =
   let message = Message.idle ?error outcome in
   ignore (Session.add_message session message);
+  (* session-view: execution terminal sets idle+outcome on the
+     live session (projector projectIdle/setIdle). *)
+  Session_view.apply_execution session
+    ~now:(Message.time_created message) ~outcome ~reason:"user";
   runner.on_event
     (Idle { session_id = Session.id session; outcome; error })
 

@@ -5558,6 +5558,11 @@ let maybe_generate_title ctx ~session ~model =
              ())
   | _ -> ()
 
+(* Serve SSE producer (set by serve_with_events): turn events
+   that are ephemeral on the bus (session.tool.progress) publish
+   through it while a serve turn runs. *)
+let serve_event_producer : Server_events.t option ref = ref None
+
 let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
   maybe_generate_title ctx ~session ~model;
   stream_turn_depth ?ask ctx ~depth:0 ~overflow_recovered:false ~session
@@ -5593,10 +5598,28 @@ and wake_session ctx ?current_session_id session_id =
                              ~default:empty_model_ref)
                     in
                     let events = ref [] in
+                    (* assistantMessageID is known at step start in
+                       the original; pre-generate it so ephemeral
+                       session.tool.progress frames name the message
+                       that settles below. *)
+                    let assistant_message_id = Message.create_id () in
+                    let emit event =
+                      events := event :: !events;
+                      match event with
+                      | Turn.Tool_progress { id; metadata } -> (
+                          match !serve_event_producer with
+                          | Some producer ->
+                              Server_events.tool_progress producer
+                                ~session_id ~assistant_message_id ~id
+                                ~metadata:
+                                  (Session_cmd.json_of_message_json
+                                     (Message.Object metadata))
+                          | None -> ())
+                      | _ -> ()
+                    in
                     (match
                        stream_turn ~ask:Permission.wait_reply ctx ~session
-                         ~agent_id ~model
-                         ~emit:(fun event -> events := event :: !events)
+                         ~agent_id ~model ~emit
                      with
                      | Ok () -> (
                          match
@@ -5605,11 +5628,16 @@ and wake_session ctx ?current_session_id session_id =
                          | Ok turn ->
                              ignore
                                (Session.add_message session
-                                  (Message.assistant ~agent:agent_id ~model
+                                  (Message.assistant
+                                     ~id:assistant_message_id
+                                     ~agent:agent_id ~model
                                      ~finish:
                                        (Turn.finish_reason_to_string
                                           turn.finish.reason)
-                                     ~tokens:turn.tokens turn.content))
+                                     ~tokens:turn.tokens turn.content));
+                             Session_view.apply_execution session
+                               ~now:(Message.now_ms ())
+                               ~outcome:"succeeded" ~reason:"user"
                          | Error _ -> ())
                      | Error message ->
                          Session.record_turn_failure ~agent:agent_id ~model
@@ -10167,6 +10195,7 @@ let serve_with_events paths options server_ctx =
             Server_events.of_context server_ctx (Server_sse.create_bus ())
           in
           goal_event_producer := Some producer;
+          serve_event_producer := Some producer;
           let last_check = ref (Unix.gettimeofday ()) in
           let replaced = ref false in
           let should_stop () =

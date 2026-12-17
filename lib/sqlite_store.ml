@@ -2982,10 +2982,53 @@ let stats_compaction_usage store ~session_ids ~from_ms ~to_ms =
           }
     | _ -> None
 
-(* asset.ts unchecked: messages whose files could not be checked
-   (here: rows that fail to decode, so their assets stay stale
-   until a later event/list retries them). *)
+(* asset.ts assetRows checked/unchecked categories:
+   - a corrupt message shows nothing and counts as checked;
+   - a draft naming candidate files in a cold environment (a
+     workspace session, whose sandbox is not answering here) is
+     unchecked;
+   - a local file check that fails for a reason other than
+     missing/not-a-file/refused (too long, unreadable, looping)
+     is unchecked (findFile Environment.Failed/timeout);
+   - an assistant message while no home is known is unchecked
+     (pendingHome: ~/... names produce no candidates yet). *)
+let asset_file_check candidate =
+  (* `Found (path,size) | `Absent | `Failed *)
+  match Unix.stat candidate with
+  | stat when stat.Unix.st_kind = Unix.S_REG ->
+      `Found (candidate, stat.Unix.st_size)
+  | _ -> `Absent
+  | exception
+      Unix.Unix_error
+        ( ( Unix.ENOENT | Unix.ENOTDIR | Unix.EACCES | Unix.EPERM
+          | Unix.ELOOP | Unix.ENAMETOOLONG | Unix.EINVAL ),
+          _,
+          _ ) ->
+      `Absent
+  | exception Unix.Unix_error _ -> `Failed
+
+(* Placement environment: a workspace session's sandbox is cold
+   here (no environment answering), a local session's is ready. *)
+let session_environment_ready store session_id =
+  match
+    query_one store [ "workspace_id" ]
+      ("FROM session_v2 WHERE id = " ^ sql_text session_id)
+  with
+  | Ok (Some [ None ]) -> true
+  | Ok (Some [ Some _ ]) -> false
+  | _ -> true
+
 let session_unchecked_message_ids store session_id =
+  let directory, workspace_id =
+    match
+      query_one store [ "directory"; "workspace_id" ]
+        ("FROM session_v2 WHERE id = " ^ sql_text session_id)
+    with
+    | Ok (Some [ Some directory; workspace_id ]) -> (directory, workspace_id)
+    | _ -> (Sys.getcwd (), None)
+  in
+  let local = workspace_id = None in
+  let home = Sys.getenv_opt "HOME" in
   match
     query store [ "id"; "session_id"; "type"; "seq"; "data" ]
       ("FROM session_message WHERE session_id = " ^ sql_text session_id
@@ -2998,8 +3041,37 @@ let session_unchecked_message_ids store session_id =
           match row with
           | [ Some id; _; _; _; _ ] -> (
               match decode_message_row store row with
-              | Ok _ -> None
-              | Error _ -> Some id)
+              | Error _ -> None (* corrupt: checked, shows nothing *)
+              | Ok message ->
+                  let drafts =
+                    Session_asset.extract ?home message directory
+                  in
+                  let pending_home =
+                    Message.type_name message = "assistant" && home = None
+                  in
+                  let unchecked =
+                    pending_home
+                    || List.exists
+                         (fun (draft : Session_asset.draft) ->
+                           match draft.candidates with
+                           | None -> false
+                           | Some candidates ->
+                               if not local then true (* cold sandbox *)
+                               else
+                                 List.exists
+                                   (fun candidate ->
+                                     asset_file_check candidate = `Failed)
+                                   candidates
+                                 && not
+                                      (List.exists
+                                         (fun candidate ->
+                                           match asset_file_check candidate with
+                                           | `Found _ -> true
+                                           | _ -> false)
+                                         candidates))
+                         drafts
+                  in
+                  if unchecked then Some id else None)
           | _ -> None)
         rows
 
