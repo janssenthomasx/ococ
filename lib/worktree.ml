@@ -460,8 +460,8 @@ let default_directory ~data_dir ~project_id =
 (* ---------- git strategy (worktree/git.ts + git.ts worktree ops) ---------- *)
 
 let run_capture ~cwd argv =
-  let out_r, out_w = Unix.pipe () in
-  let err_r, err_w = Unix.pipe () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let err_r, err_w = Unix.pipe ~cloexec:true () in
   let pid =
     Unix.create_process_env argv.(0) argv (Unix.environment ()) Unix.stdin
       out_w err_w

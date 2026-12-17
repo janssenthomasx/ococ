@@ -22,7 +22,7 @@ type machine = {
 let random_uuid () =
   let bytes = Bytes.create 16 in
   (try
-     let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+     let fd = Unix.openfile "/dev/urandom" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
      let rec fill offset =
        if offset < 16 then
          let n = Unix.read fd bytes offset (16 - offset) in
@@ -523,7 +523,7 @@ let load_home_identity () =
       (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
       let seed = random_bytes 32 in
       let fd =
-        Unix.openfile file [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o600
+        Unix.openfile file [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o600
       in
       Http_server.write_all fd seed;
       Unix.close fd;
@@ -2123,7 +2123,7 @@ let heap_dump state request =
          in
          mkdir_p directory;
          let fd =
-           Unix.openfile path [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o600
+           Unix.openfile path [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o600
          in
          Unix.fchmod fd 0o600;
          Http_server.write_all fd
@@ -2452,7 +2452,7 @@ let browser_max_pending_tickets = 2_048
 
 let browser_random_ticket () =
   let bytes = Bytes.create 32 in
-  let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+  let fd = Unix.openfile "/dev/urandom" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
   let rec fill offset =
     if offset < 32 then
       fill (offset + Unix.read fd bytes offset (32 - offset))
@@ -3237,8 +3237,8 @@ let poll_watched_files state =
 
 let run_capture argv =
   try
-    let out_r, out_w = Unix.pipe () in
-    let err_r, err_w = Unix.pipe () in
+    let out_r, out_w = Unix.pipe ~cloexec:true () in
+    let err_r, err_w = Unix.pipe ~cloexec:true () in
     let pid =
       Unix.create_process_env argv.(0) argv (Unix.environment ()) Unix.stdin
         out_w err_w
@@ -4176,9 +4176,9 @@ let attempt_status_json attempt =
 
 let run_capture_stdin argv stdin_text =
   try
-    let in_r, in_w = Unix.pipe () in
-    let out_r, out_w = Unix.pipe () in
-    let err_r, err_w = Unix.pipe () in
+    let in_r, in_w = Unix.pipe ~cloexec:true () in
+    let out_r, out_w = Unix.pipe ~cloexec:true () in
+    let err_r, err_w = Unix.pipe ~cloexec:true () in
     let pid =
       Unix.create_process_env argv.(0) argv (Unix.environment ()) in_r
         out_w err_w
@@ -4731,7 +4731,7 @@ let run_shell_capture ~directory ~command ~timeout_ms =
     | Some shell when shell <> "" -> shell
     | _ -> "/bin/sh"
   in
-  let out_r, out_w = Unix.pipe () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
   let pid =
     match Unix.fork () with
     | 0 ->

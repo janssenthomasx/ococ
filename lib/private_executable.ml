@@ -68,7 +68,7 @@ let write ~directory ~destination ~name ~bytes ~sha256:expected =
   in
   (try
      let fd =
-       Unix.openfile temporary [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o700
+       Unix.openfile temporary [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o700
      in
      (try
         let rec write_all offset =

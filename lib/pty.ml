@@ -1339,7 +1339,7 @@ module Persistent = struct
   let random_token () =
     (* Unix fd, not a channel: the forked daemon child inherits
        channel locks other threads may hold and would deadlock. *)
-    let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+    let fd = Unix.openfile "/dev/urandom" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
     let buf = Bytes.create 32 in
     let rec fill offset =
       if offset < 32 then
@@ -1429,6 +1429,7 @@ module Persistent = struct
 
   let connect_socket path =
     let fd = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    Unix.set_close_on_exec fd;
     (try
        Unix.setsockopt_float fd Unix.SO_RCVTIMEO 5.0;
        Unix.setsockopt_float fd Unix.SO_SNDTIMEO 5.0;
@@ -1639,7 +1640,7 @@ module Persistent = struct
   let spawn_daemon transport =
     let spawn_binary ?env binary =
       try
-        let devnull = Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0o666 in
+        let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o666 in
         let argv =
           [|
             binary;
@@ -1724,7 +1725,7 @@ module Persistent = struct
                       (try ignore (Unix.setsid ()) with _ -> ());
                       (try
                          let devnull =
-                           Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0o666
+                           Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o666
                          in
                          Unix.dup2 devnull Unix.stdin;
                          Unix.dup2 devnull Unix.stdout;
@@ -2129,7 +2130,7 @@ module Persistent = struct
             mkdir_p (Filename.dirname input.output_path);
             let output =
               Unix.openfile input.output_path
-                [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+                [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
                 0o644
             in
             let pid =
@@ -2138,7 +2139,7 @@ module Persistent = struct
                   (try ignore (Unix.setsid ()) with _ -> ());
                   (try Unix.chdir input.cwd with _ -> ());
                   let devnull =
-                    Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0o666
+                    Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0o666
                   in
                   Unix.dup2 devnull Unix.stdin;
                   Unix.dup2 output Unix.stdout;
@@ -3939,6 +3940,7 @@ module Persistent = struct
       }
     in
     let listener = Unix.socket Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+    Unix.set_close_on_exec listener;
     Unix.bind listener (Unix.ADDR_UNIX socket_path);
     Unix.listen listener 64;
     (* Each daemon owns the runtime directory <root>/<id>; the
@@ -3946,7 +3948,7 @@ module Persistent = struct
     let oc =
       Unix.openfile
         (Filename.concat directory "service.json")
-        [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+        [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
         0o600
     in
     write_all oc
@@ -4001,7 +4003,7 @@ module Persistent = struct
            done)
          ());
     while not state.stopping do
-      let fd, _ = Unix.accept listener in
+      let fd, _ = Unix.accept ~cloexec:true listener in
       ignore (Thread.create (daemon_serve_connection state) fd)
     done
 

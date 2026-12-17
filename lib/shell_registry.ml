@@ -239,9 +239,9 @@ let create registry input =
     (try Unix.chmod registry.output_dir 0o700 with _ -> ());
     let file = Filename.concat registry.output_dir (id ^ ".out") in
     let out_fd =
-      Unix.openfile file [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
+      Unix.openfile file [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
     in
-    let devnull = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
+    let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
     let env =
       Pty.environment_with [] |> Array.of_list
     in

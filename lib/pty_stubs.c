@@ -10,6 +10,7 @@
 #include <caml/mlvalues.h>
 #include <caml/unixsupport.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pty.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -62,6 +63,10 @@ CAMLprim value ocaml_pty_spawn(value argv, value env, value cwd,
     execvp(cargv[0], cargv);
     _exit(127);
   }
+  /* Master is parent-only: close-on-exec so a concurrent spawn
+     cannot inherit it and hold the terminal open past close.
+     (OCaml also sets it, but only after this returns.) */
+  fcntl(master, F_SETFD, FD_CLOEXEC);
   for (int i = 0; i < argc; i++) free(cargv[i]);
   for (int i = 0; i < envc; i++) free(cenv[i]);
   free(cargv);

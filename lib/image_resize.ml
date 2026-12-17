@@ -304,8 +304,8 @@ let run_ffmpeg args input =
   | None -> None
   | Some ffmpeg -> (
       try
-        let stdin_read, stdin_write = Unix.pipe () in
-        let stdout_read, stdout_write = Unix.pipe () in
+        let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+        let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
         (* Without close-on-exec the child inherits the write end of
            its own stdin pipe and never sees EOF. *)
         List.iter Unix.set_close_on_exec

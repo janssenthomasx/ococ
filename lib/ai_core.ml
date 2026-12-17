@@ -2804,8 +2804,8 @@ module Request_encoding = struct
 
   let run_capture program args input =
     try
-      let in_r, in_w = Unix.pipe () in
-      let out_r, out_w = Unix.pipe () in
+      let in_r, in_w = Unix.pipe ~cloexec:true () in
+      let out_r, out_w = Unix.pipe ~cloexec:true () in
       (* Parent ends must not leak into the child: a leaked stdin
          write end keeps the compressor from ever seeing EOF. *)
       Unix.set_close_on_exec in_w;

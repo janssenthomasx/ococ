@@ -1016,10 +1016,10 @@ let run_command ~timeout_ms argv =
   match argv with
   | [] -> Error ()
   | program :: _ -> (
-      let stdout_read, stdout_write = Unix.pipe () in
+      let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
       match Unix.fork () with
       | 0 ->
-          let devnull = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
+          let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
           Unix.dup2 devnull Unix.stdin;
           Unix.dup2 stdout_write Unix.stdout;
           Unix.close stdout_read;

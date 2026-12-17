@@ -169,7 +169,7 @@ let error_response tag message =
 let defect_ref () =
   let bytes = Bytes.create 4 in
   (try
-     let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+     let fd = Unix.openfile "/dev/urandom" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
      let rec fill offset =
        if offset < 4 then
          let n = Unix.read fd bytes offset (4 - offset) in
@@ -775,6 +775,7 @@ let write_all fd s =
 
 let listen ?(host = "127.0.0.1") ~port () =
   let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.set_close_on_exec fd;
   Unix.setsockopt fd Unix.SO_REUSEADDR true;
   Unix.bind fd (Unix.ADDR_INET (Unix.inet_addr_of_string host, port));
   Unix.listen fd 128;
@@ -793,7 +794,7 @@ let upgrade_hook : (request -> Unix.file_descr -> bool) ref =
 
 let serve_n ?password ~(handler : handler) fd count =
   for _ = 1 to count do
-    let client, _ = Unix.accept fd in
+    let client, _ = Unix.accept ~cloexec:true fd in
     let upgraded = ref false in
     (try
        let raw = read_request client in

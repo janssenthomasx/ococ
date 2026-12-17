@@ -2618,8 +2618,8 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
     | Some p -> p
     | None -> runtime
   in
-  let stdin_read, stdin_write = Unix.pipe () in
-  let stdout_read, stdout_write = Unix.pipe () in
+  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
   let pid =
     Unix.create_process program [| program; "-e"; host_script |] stdin_read
       stdout_write Unix.stderr
@@ -2679,8 +2679,8 @@ let respawn_host host =
     | Some p -> p
     | None -> host.runtime
   in
-  let stdin_read, stdin_write = Unix.pipe () in
-  let stdout_read, stdout_write = Unix.pipe () in
+  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
   let pid =
     Unix.create_process program [| program; "-e"; host_script |] stdin_read
       stdout_write Unix.stderr

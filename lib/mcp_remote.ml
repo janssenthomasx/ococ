@@ -1249,8 +1249,8 @@ let http_request ?(curl_path = "curl") ~method_name ~url ~headers ~body
     ~timeout_ms () =
   let config_r, config_w = Unix.pipe ~cloexec:false () in
   Unix.set_close_on_exec config_w;
-  let body_r, body_w = Unix.pipe () in
-  let out_r, out_w = Unix.pipe () in
+  let body_r, body_w = Unix.pipe ~cloexec:true () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
   (* Every pipe end is close-on-exec (create_process dups body_r
      and out_w onto stdin/stdout): otherwise a concurrent spawn
      (the subscriptions/listen stream racing a request) inherits
@@ -1261,7 +1261,7 @@ let http_request ?(curl_path = "curl") ~method_name ~url ~headers ~body
   Unix.set_close_on_exec out_r;
   Unix.set_close_on_exec out_w;
   let err_path = Filename.temp_file "opencode-mcp-" ".err" in
-  let err_fd = Unix.openfile err_path [ Unix.O_RDWR ] 0o600 in
+  let err_fd = Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600 in
   Unix.unlink err_path;
   Unix.set_close_on_exec err_fd;
   let args =
@@ -1760,8 +1760,8 @@ type stream = { pid : int; out : Unix.file_descr }
 let spawn_curl ?(extra_headers = []) client ~method_name ~body =
   let config_r, config_w = Unix.pipe ~cloexec:false () in
   Unix.set_close_on_exec config_w;
-  let body_r, body_w = Unix.pipe () in
-  let out_r, out_w = Unix.pipe () in
+  let body_r, body_w = Unix.pipe ~cloexec:true () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
   (* Every pipe end is close-on-exec (create_process dups body_r
      and out_w onto stdin/stdout): otherwise a concurrent spawn
      (the subscriptions/listen stream racing a request) inherits
@@ -1771,7 +1771,7 @@ let spawn_curl ?(extra_headers = []) client ~method_name ~body =
   Unix.set_close_on_exec body_w;
   Unix.set_close_on_exec out_r;
   Unix.set_close_on_exec out_w;
-  let err_fd = Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0o600 in
+  let err_fd = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_WRONLY ] 0o600 in
   Unix.set_close_on_exec err_fd;
   let args =
     [ "curl"; "-sS"; "-N"; "--no-buffer"; "-i"; "-X"; method_name; "-K";

@@ -420,9 +420,9 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
           |> Array.of_list
         in
         let fd =
-          Unix.openfile output_path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600
+          Unix.openfile output_path [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_TRUNC ] 0o600
         in
-        let devnull = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
+        let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
         let pid =
           let previous = Sys.getcwd () in
           Sys.chdir workdir;

@@ -3615,9 +3615,9 @@ let spawn ?runtime ?on_reverse ?(timeout_ms = 30_000) () =
   match chosen with
   | None -> Error "No Bun or Node runtime found for JS plugins"
   | Some (kind, program) -> (
-      let stdin_read, stdin_write = Unix.pipe () in
-      let stdout_read, stdout_write = Unix.pipe () in
-      let stderr_read, stderr_write = Unix.pipe () in
+      let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+      let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
+      let stderr_read, stderr_write = Unix.pipe ~cloexec:true () in
       match Unix.fork () with
       | 0 ->
           (try

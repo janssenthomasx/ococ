@@ -1804,7 +1804,7 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
     in
     let readable, _, _ = Unix.select fds [] [] 0.02 in
     if List.mem fd readable then begin
-      let client, _ = Unix.accept fd in
+      let client, _ = Unix.accept ~cloexec:true fd in
       try
         let raw = Http_server.read_request client in
         match Http_server.parse_request raw with

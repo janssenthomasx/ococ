@@ -40,8 +40,8 @@ let lock_for path =
   lock
 
 let run_capture argv =
-  let out_r, out_w = Unix.pipe () in
-  let err_r, err_w = Unix.pipe () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let err_r, err_w = Unix.pipe ~cloexec:true () in
   let pid =
     Unix.create_process_env (List.hd argv) (Array.of_list argv)
       (Unix.environment ()) Unix.stdin out_w err_w

@@ -250,6 +250,7 @@ let serve_client t fd =
 let start ~endpoint ~version harness =
   let port = parse_endpoint endpoint in
   let listen_fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.set_close_on_exec listen_fd;
   Unix.setsockopt listen_fd Unix.SO_REUSEADDR true;
   Unix.bind listen_fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
   Unix.listen listen_fd 16;
@@ -272,7 +273,7 @@ let start ~endpoint ~version harness =
        (fun () ->
          while not t.stopped do
            match
-             (try Some (Unix.accept listen_fd) with Unix.Unix_error _ -> None)
+             (try Some (Unix.accept ~cloexec:true listen_fd) with Unix.Unix_error _ -> None)
            with
            | Some (fd, _) -> ignore (Thread.create (serve_client t) fd)
            | None -> Thread.delay 0.05

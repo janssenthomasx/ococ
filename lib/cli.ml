@@ -3982,9 +3982,9 @@ let websearch_transport ~url ~accept ~headers ~body =
     (("Accept", accept) :: ("Content-Type", "application/json") :: headers);
   close_out config_channel;
   let body_text = Json.to_string body in
-  let body_r, body_w = Unix.pipe () in
-  let out_r, out_w = Unix.pipe () in
-  let err_r, err_w = Unix.pipe () in
+  let body_r, body_w = Unix.pipe ~cloexec:true () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let err_r, err_w = Unix.pipe ~cloexec:true () in
   (* Parent ends must not leak into curl: a leaked body_w keeps
      curl's stdin from ever seeing EOF, hanging the search past
      --max-time (the reported Web Search stall). *)
@@ -4135,9 +4135,9 @@ let http_method_transport ~method_ ~url ~headers ~body =
     headers;
   close_out config_channel;
   let body_text = Option.value body ~default:"" in
-  let body_r, body_w = Unix.pipe () in
-  let out_r, out_w = Unix.pipe () in
-  let err_r, err_w = Unix.pipe () in
+  let body_r, body_w = Unix.pipe ~cloexec:true () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let err_r, err_w = Unix.pipe ~cloexec:true () in
   List.iter Unix.set_close_on_exec [ body_w; out_r; err_r ];
   let args =
     [|
@@ -8554,7 +8554,7 @@ let mini_live_terminal ctx ~options session =
           if Unix.isatty Unix.stdin then (Unix.stdin, fun () -> ())
           else
             try
-              let fd = Unix.openfile "/dev/tty" [ Unix.O_RDONLY ] 0 in
+              let fd = Unix.openfile "/dev/tty" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
               (fd, fun () -> Unix.close fd)
             with Unix.Unix_error _ -> (Unix.stdin, fun () -> ())
         in
@@ -9708,7 +9708,7 @@ let auth_emit = function
            match Unix.fork () with
            | 0 ->
                let devnull =
-                 Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0o600
+                 Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_WRONLY ] 0o600
                in
                Unix.dup2 devnull Unix.stdout;
                Unix.dup2 devnull Unix.stderr;
@@ -10045,8 +10045,8 @@ let auth_http_json ~url ~body ~headers =
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers
     @ [ "--data-binary"; "@-" ]
   in
-  let stdin_read, stdin_write = Unix.pipe () in
-  let stdout_read, stdout_write = Unix.pipe () in
+  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
   match Unix.fork () with
   | 0 ->
       Unix.dup2 stdin_read Unix.stdin;
@@ -10080,7 +10080,7 @@ let auth_http_get_json ~url ~headers =
     [ "curl"; "-sS"; "--max-time"; "30"; url; "-H"; "accept: application/json" ]
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers
   in
-  let stdout_read, stdout_write = Unix.pipe () in
+  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
   match Unix.fork () with
   | 0 ->
       Unix.dup2 stdout_write Unix.stdout;
@@ -10108,8 +10108,8 @@ let oauth_transport (request : Oauth_exec.http_request) =
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) request.headers
     @ (if request.body = "" then [] else [ "--data-binary"; "@-" ])
   in
-  let stdin_read, stdin_write = Unix.pipe () in
-  let stdout_read, stdout_write = Unix.pipe () in
+  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
   match Unix.fork () with
   | 0 ->
       Unix.dup2 stdin_read Unix.stdin;
@@ -10633,7 +10633,7 @@ let connect_open_url url =
       match Unix.fork () with
       | 0 ->
           let devnull =
-            Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0o600
+            Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_WRONLY ] 0o600
           in
           Unix.dup2 devnull Unix.stdout;
           Unix.dup2 devnull Unix.stderr;
@@ -13889,6 +13889,7 @@ let mcp_authorize ctx (plan : Mcp_wiring.auth_plan) =
                 when String.starts_with ~prefix:"127.0.0.1" parts.authority
                      || String.starts_with ~prefix:"localhost" parts.authority ->
                   let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+                  Unix.set_close_on_exec sock;
                   Unix.setsockopt sock Unix.SO_REUSEADDR true;
                   Unix.bind sock
                     (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
@@ -13916,7 +13917,7 @@ let mcp_authorize ctx (plan : Mcp_wiring.auth_plan) =
                   match Unix.select [ sock ] [] [] 300.0 with
                   | [], _, _ -> Error "OAuth authorization timed out"
                   | _ ->
-                      let client, _ = Unix.accept sock in
+                      let client, _ = Unix.accept ~cloexec:true sock in
                       let buf = Bytes.create 8192 in
                       let count = Unix.read client buf 0 (Bytes.length buf) in
                       let request = Bytes.sub_string buf 0 count in
@@ -14403,7 +14404,7 @@ let write_file_atomic path text =
 
 let run_capture argv =
   let out_path = Filename.temp_file "opencode-plugin-" ".log" in
-  let fd = Unix.openfile out_path [ Unix.O_WRONLY ] 0o600 in
+  let fd = Unix.openfile out_path [ Unix.O_CLOEXEC; Unix.O_WRONLY ] 0o600 in
   let status =
     try
       let pid =
@@ -15597,8 +15598,8 @@ let run_capture ?(timeout_s = 300) argv =
   | [] -> None
   | prog :: _ -> (
       try
-        let out_r, out_w = Unix.pipe () in
-        let err_r, err_w = Unix.pipe () in
+        let out_r, out_w = Unix.pipe ~cloexec:true () in
+        let err_r, err_w = Unix.pipe ~cloexec:true () in
         let pid =
           Unix.create_process prog (Array.of_list argv) Unix.stdin out_w err_w
         in
@@ -15853,9 +15854,9 @@ let http_request ~method_ ~url ~headers ~body =
     @ [ url ]
   in
   try
-    let stdin_r, stdin_w = Unix.pipe () in
-    let stdout_r, stdout_w = Unix.pipe () in
-    let stderr_r, stderr_w = Unix.pipe () in
+    let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
+    let stdout_r, stdout_w = Unix.pipe ~cloexec:true () in
+    let stderr_r, stderr_w = Unix.pipe ~cloexec:true () in
     List.iter Unix.set_close_on_exec
       [ stdin_w; stdout_r; stderr_r ];
     let pid =
@@ -16414,9 +16415,9 @@ let http_stream ~method_ ~url ~headers ~body =
     @ [ url ]
   in
   try
-    let stdin_r, stdin_w = Unix.pipe () in
-    let stdout_r, stdout_w = Unix.pipe () in
-    let stderr_r, stderr_w = Unix.pipe () in
+    let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
+    let stdout_r, stdout_w = Unix.pipe ~cloexec:true () in
+    let stderr_r, stderr_w = Unix.pipe ~cloexec:true () in
     List.iter Unix.set_close_on_exec [ stdin_w; stdout_r; stderr_r ];
     let pid =
       Unix.create_process "curl" (Array.of_list argv) stdin_r stdout_w stderr_w

@@ -1004,12 +1004,22 @@ let load ?(version = "2.5.1") entry =
       let oc_script = open_out script in
       output_string oc_script host_script;
       close_out oc_script;
-      let ic, oc, _ec =
-        Unix.open_process_args_full runtime
+      (* Not open_process_args_full: its parent ends are not
+         close-on-exec, so the long-lived host (and any concurrent
+         spawn) inherits the stdin write end and host stdin never
+         reaches EOF. Cloexec pipes dup onto stdio in the child. *)
+      let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+      let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
+      let stderr_read, stderr_write = Unix.pipe ~cloexec:true () in
+      let pid =
+        Unix.create_process_env runtime
           [| runtime; script; resolved; version |]
-          (Unix.environment ())
+          (Unix.environment ()) stdin_read stdout_write stderr_write
       in
-      let pid = Unix.process_full_pid (ic, oc, _ec) in
+      List.iter Unix.close [ stdin_read; stdout_write; stderr_write ];
+      let ic = Unix.in_channel_of_descr stdout_read in
+      let oc = Unix.out_channel_of_descr stdin_write in
+      let _ec = Unix.in_channel_of_descr stderr_read in
       (* drain stderr so a chatty/crashing host cannot block on a
          full pipe while we wait for its stdout protocol lines *)
       ignore

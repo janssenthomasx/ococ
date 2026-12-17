@@ -1210,7 +1210,7 @@ type event_stream = {
 }
 
 let create_event_stream name =
-  let wake_r, wake_w = Unix.pipe () in
+  let wake_r, wake_w = Unix.pipe ~cloexec:true () in
   {
     stream_name = name;
     queue = Queue.create ();
@@ -2411,7 +2411,7 @@ let request_ex client ~timeout_ms method_name params =
       with_envelope client params
     else params
   in
-  let wake_r, wake_w = Unix.pipe () in
+  let wake_r, wake_w = Unix.pipe ~cloexec:true () in
   let entry = { outcome = None; wake = wake_w } in
   Mutex.lock client.mutex;
   Hashtbl.replace client.pending id entry;
@@ -2656,9 +2656,9 @@ let spawn ?(version = "unknown") ?(roots = true) ~directory ~name (local : local
   match local.command with
   | [] -> Error "MCP local server command is empty"
   | program :: _ ->
-      let stdin_read, stdin_write = Unix.pipe () in
-      let stdout_read, stdout_write = Unix.pipe () in
-      let stderr_read, stderr_write = Unix.pipe () in
+      let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+      let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
+      let stderr_read, stderr_write = Unix.pipe ~cloexec:true () in
       Unix.set_nonblock stderr_read;
       let cwd = resolve_cwd directory local.cwd in
       let environment =
@@ -3189,7 +3189,11 @@ type socket_attach = {
 let attach_socket ?(version = "unknown") ?elicitation ?on_tools_changed
     ?on_close ?on_transport ~directory ~name ~timeout_ms ~send () =
   let ours, theirs = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-  let stderr_read, stderr_write = Unix.pipe () in
+  (* Both ends are internal: a spawned child inheriting [theirs]
+     would keep the attach transport from ever seeing EOF. *)
+  Unix.set_close_on_exec ours;
+  Unix.set_close_on_exec theirs;
+  let stderr_read, stderr_write = Unix.pipe ~cloexec:true () in
   Unix.set_nonblock stderr_read;
   Unix.close stderr_write;
   let client =

@@ -507,8 +507,8 @@ let spawn_host ~url ~headers ~affinity =
   match Provider_transport.find_bun () with
   | None -> None
   | Some bun ->
-      let to_r, to_w = Unix.pipe () in
-      let from_r, from_w = Unix.pipe () in
+      let to_r, to_w = Unix.pipe ~cloexec:true () in
+      let from_r, from_w = Unix.pipe ~cloexec:true () in
       Unix.set_close_on_exec to_w;
       Unix.set_close_on_exec from_r;
       let pid =

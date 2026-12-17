@@ -1174,8 +1174,8 @@ let is_active_field field answer =
 (* JS RegExp test via grep -E; exit 2 means invalid pattern. *)
 let pattern_test pattern value =
   try
-    let stdin_read, stdin_write = Unix.pipe () in
-    let stdout_read, stdout_write = Unix.pipe () in
+    let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+    let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
     let pid =
       Unix.create_process "grep"
         [| "grep"; "-qE"; "-e"; pattern |]

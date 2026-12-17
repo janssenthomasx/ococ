@@ -249,9 +249,20 @@ let command_exists command =
    stdout. [emit] is injectable for tests. *)
 let copy_to_clipboard ?(emit = fun text -> output_string stdout text; flush stdout)
     ?(run = fun command text ->
-      let channel = Unix.open_process_out command in
+      (* Not open_process_out: its parent write end is not
+         close-on-exec, so a concurrent long-lived spawn would
+         inherit it and the clipboard tool (xclip reads to EOF)
+         would never see stdin close. *)
+      let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+      let pid =
+        Unix.create_process "/bin/sh" [| "/bin/sh"; "-c"; command |]
+          stdin_read Unix.stdout Unix.stderr
+      in
+      Unix.close stdin_read;
+      let channel = Unix.out_channel_of_descr stdin_write in
       output_string channel text;
-      Unix.close_process_out channel = Unix.WEXITED 0)
+      close_out channel;
+      snd (Unix.waitpid [] pid) = Unix.WEXITED 0)
     text =
   match List.find_opt command_exists clipboard_commands with
   | Some command -> run command text

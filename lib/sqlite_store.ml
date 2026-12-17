@@ -141,8 +141,8 @@ let mark_dead store =
   store.in_transaction <- false
 
 let spawn store =
-  let in_read, in_write = Unix.pipe () in
-  let out_read, out_write = Unix.pipe () in
+  let in_read, in_write = Unix.pipe ~cloexec:true () in
+  let out_read, out_write = Unix.pipe ~cloexec:true () in
   match Unix.fork () with
   | 0 ->
       (* Child: stdin from pipe, stdout+stderr to pipe, exec sqlite3. *)
@@ -709,7 +709,7 @@ let restrict_to_owner path =
   if path <> ":memory:" then begin
     mkdir_p (Filename.dirname path);
     if not (Sys.file_exists path) then begin
-      let fd = Unix.openfile path [ Unix.O_CREAT; Unix.O_WRONLY ] 0o600 in
+      let fd = Unix.openfile path [ Unix.O_CLOEXEC; Unix.O_CREAT; Unix.O_WRONLY ] 0o600 in
       Unix.close fd
     end;
     List.iter

@@ -280,6 +280,7 @@ type loopback = {
 
 let listen_loopback ~host ~port ~in_use =
   let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.set_close_on_exec sock;
   Unix.setsockopt sock Unix.SO_REUSEADDR true;
   let addr =
     if host = "localhost" || host = "127.0.0.1" then Unix.inet_addr_loopback
@@ -326,7 +327,7 @@ let poll_loopback server =
   match Unix.select [ server.sock ] [] [] 0.0 with
   | [], _, _ -> None
   | _ -> (
-      match Unix.accept server.sock with
+      match Unix.accept ~cloexec:true server.sock with
       | exception _ -> None
       | client, _ ->
           let buf = Buffer.create 4096 in
@@ -535,13 +536,13 @@ let pasted ~state text =
 (* --- subprocess helpers (openssl for DPoP / RS256 verify) --- *)
 
 let run_capture argv stdin_text =
-  let stdin_read, stdin_write = Unix.pipe () in
-  let stdout_read, stdout_write = Unix.pipe () in
+  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
   match Unix.fork () with
   | 0 ->
       Unix.dup2 stdin_read Unix.stdin;
       Unix.dup2 stdout_write Unix.stdout;
-      let devnull = Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0 in
+      let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_WRONLY ] 0 in
       Unix.dup2 devnull Unix.stderr;
       List.iter Unix.close
         [ stdin_read; stdin_write; stdout_read; stdout_write; devnull ];
@@ -3321,11 +3322,11 @@ let spawn_command argv =
   match argv with
   | [] -> Error "empty command"
   | program :: _ ->
-      let stdout_read, stdout_write = Unix.pipe () in
-      let stderr_read, stderr_write = Unix.pipe () in
+      let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
+      let stderr_read, stderr_write = Unix.pipe ~cloexec:true () in
       (match Unix.fork () with
        | 0 ->
-           let devnull = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
+           let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
            Unix.dup2 devnull Unix.stdin;
            Unix.dup2 stdout_write Unix.stdout;
            Unix.dup2 stderr_write Unix.stderr;
@@ -4124,8 +4125,8 @@ let curl_transport (request : http_request) =
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) request.headers
     @ (if request.body = "" then [] else [ "--data-binary"; "@-" ])
   in
-  let stdin_read, stdin_write = Unix.pipe () in
-  let stdout_read, stdout_write = Unix.pipe () in
+  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
   match Unix.fork () with
   | 0 ->
       Unix.dup2 stdin_read Unix.stdin;

@@ -765,12 +765,12 @@ let http_client ~endpoint =
         in
         let config_r, config_w = Unix.pipe ~cloexec:false () in
         Unix.set_close_on_exec config_w;
-        let body_r, body_w = Unix.pipe () in
-        let out_r, out_w = Unix.pipe () in
+        let body_r, body_w = Unix.pipe ~cloexec:true () in
+        let out_r, out_w = Unix.pipe ~cloexec:true () in
         Unix.set_close_on_exec body_w;
         Unix.set_close_on_exec out_r;
         let err_path = Filename.temp_file "opencode-machine-" ".err" in
-        let err_fd = Unix.openfile err_path [ Unix.O_RDWR ] 0o600 in
+        let err_fd = Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600 in
         Unix.unlink err_path;
         Unix.set_close_on_exec err_fd;
         let args =

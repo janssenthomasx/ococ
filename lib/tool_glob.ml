@@ -186,8 +186,8 @@ let run_rg ~cwd ~args ~max_items ~is_item =
   match find_rg () with
   | None -> Error "Search is not available on local yet."
   | Some rg -> (
-      let out_r, out_w = Unix.pipe () in
-      let err_r, err_w = Unix.pipe () in
+      let out_r, out_w = Unix.pipe ~cloexec:true () in
+      let err_r, err_w = Unix.pipe ~cloexec:true () in
       match Unix.fork () with
       | 0 ->
           Unix.close out_r;

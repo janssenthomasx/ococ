@@ -41,7 +41,7 @@ let read_file path =
 
 let write_temp content =
   let path = Filename.temp_file "opencode-cred-" ".tmp" in
-  let fd = Unix.openfile path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+  let fd = Unix.openfile path [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
   Unix.fchmod fd 0o600;
   Http_server.write_all fd content;
   Unix.close fd;
@@ -50,9 +50,9 @@ let write_temp content =
 (* Run a command, feeding [input] on stdin, capturing stdout. *)
 let run ?(input = "") argv =
   try
-    let stdin_r, stdin_w = Unix.pipe () in
-    let stdout_r, stdout_w = Unix.pipe () in
-    let stderr_r, stderr_w = Unix.pipe () in
+    let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
+    let stdout_r, stdout_w = Unix.pipe ~cloexec:true () in
+    let stderr_r, stderr_w = Unix.pipe ~cloexec:true () in
     List.iter Unix.set_close_on_exec [ stdin_w; stdout_r; stderr_r ];
     let pid =
       Unix.create_process (List.hd argv) (Array.of_list argv) stdin_r stdout_w

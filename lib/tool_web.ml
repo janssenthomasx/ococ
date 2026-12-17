@@ -2390,9 +2390,9 @@ module Webfetch = struct
       @ List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
       @ [ "--"; url ]
     in
-    let out_r, out_w = Unix.pipe () in
-    let err_r, err_w = Unix.pipe () in
-    let devnull = Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 in
+    let out_r, out_w = Unix.pipe ~cloexec:true () in
+    let err_r, err_w = Unix.pipe ~cloexec:true () in
+    let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
     let pid =
       try
         Unix.create_process curl_path (Array.of_list args) devnull out_w err_w

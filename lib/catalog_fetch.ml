@@ -92,9 +92,9 @@ let run_capture prog args input =
            output_string channel text;
            close_out channel
        | None -> ());
-      let in_fd = Unix.openfile in_path [ Unix.O_RDONLY ] 0 in
-      let out_fd = Unix.openfile out_path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
-      let err_fd = Unix.openfile err_path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+      let in_fd = Unix.openfile in_path [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
+      let out_fd = Unix.openfile out_path [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+      let err_fd = Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
       let pid =
         try
           Unix.create_process prog (Array.of_list (prog :: args)) in_fd out_fd
@@ -302,7 +302,7 @@ let decoded_cache_write options payload catalog =
     let path = decoded_cache_path options payload in
     let tmp = path ^ ".tmp" in
     let fd =
-      Unix.openfile tmp [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
+      Unix.openfile tmp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
     in
     Fun.protect
       ~finally:(fun () -> Unix.close fd)
@@ -341,7 +341,7 @@ let kv_set options key text =
     let path = kv_path options key in
     let tmp = path ^ ".tmp" in
     let fd =
-      Unix.openfile tmp [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
+      Unix.openfile tmp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
     in
     Fun.protect
       ~finally:(fun () -> Unix.close fd)

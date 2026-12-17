@@ -22,7 +22,7 @@ let close_code = 1008
 (* --- bytes / base64url --- *)
 
 let random_bytes count =
-  let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+  let fd = Unix.openfile "/dev/urandom" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
   let bytes = Bytes.create count in
   let rec fill offset =
     if offset < count then
@@ -192,9 +192,9 @@ let sha1 text =
 (* --- openssl raw-key operations (identity.ts / x25519.ts) --- *)
 
 let run_openssl args ~stdin =
-  let in_r, in_w = Unix.pipe () in
-  let out_r, out_w = Unix.pipe () in
-  let err_r, err_w = Unix.pipe () in
+  let in_r, in_w = Unix.pipe ~cloexec:true () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let err_r, err_w = Unix.pipe ~cloexec:true () in
   List.iter Unix.set_close_on_exec [ in_w; out_r; err_r ];
   match
     (try
@@ -5014,6 +5014,7 @@ let ws_server_carrier fd (request : Http_server.request) =
 
 let ws_client_carrier ~host ~port ~path =
   let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.set_close_on_exec fd;
   Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_of_string host, port));
   let key = base64_encode (random_bytes 16) in
   let request =
@@ -5235,10 +5236,10 @@ let worker_handle_process worker json =
       let output_file = string_field json "outputFile" in
       try
         let stdin_read, stdin_write =
-          if want_stdin then Unix.pipe () else (Unix.stdin, Unix.stdin)
+          if want_stdin then Unix.pipe ~cloexec:true () else (Unix.stdin, Unix.stdin)
         in
-        let stdout_read, stdout_write = Unix.pipe () in
-        let stderr_read, stderr_write = Unix.pipe () in
+        let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
+        let stderr_read, stderr_write = Unix.pipe ~cloexec:true () in
         let env =
           let base = Unix.environment () in
           match Json.find "env" json with

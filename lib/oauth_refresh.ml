@@ -41,7 +41,7 @@ let with_file_lock lock_dir id f =
   | None -> f ()
   | Some dir ->
       let path = Filename.concat dir (lock_filename id) in
-      let fd = Unix.openfile path [ Unix.O_CREAT; Unix.O_RDWR ] 0o600 in
+      let fd = Unix.openfile path [ Unix.O_CLOEXEC; Unix.O_CREAT; Unix.O_RDWR ] 0o600 in
       Fun.protect
         ~finally:(fun () -> Unix.close fd)
         (fun () ->

@@ -58,7 +58,7 @@ let write_file_atomic path contents =
     Printf.sprintf "%s.%d.tmp" path (Unix.getpid ())
   in
   let fd =
-    Unix.openfile temp [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
+    Unix.openfile temp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
   in
   Unix.fchmod fd 0o600;
   Http_server.write_all fd contents;
@@ -528,7 +528,7 @@ let write_info file info =
     ^ ".tmp"
   in
   let fd =
-    Unix.openfile temp [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
+    Unix.openfile temp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
   in
   Unix.fchmod fd 0o600;
   Http_server.write_all fd (Json.to_string (info_to_json info));
@@ -608,6 +608,7 @@ let http_get ~timeout_ms url headers path =
           (Unix.gethostbyname host).Unix.h_addr_list.(0)
         in
         let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+        Unix.set_close_on_exec fd;
         Unix.set_nonblock fd;
         (try Unix.connect fd (Unix.ADDR_INET (address, port))
          with Unix.Unix_error (Unix.EINPROGRESS, _, _) -> ());
@@ -873,10 +874,10 @@ let spawn_contender ~command ~env =
           Filename.temp_file "opencode-service-" ".stderr"
         in
         let stderr_fd =
-          Unix.openfile stderr_file [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600
+          Unix.openfile stderr_file [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_TRUNC ] 0o600
         in
         let devnull =
-          Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0
+          Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0
         in
         let environment =
           let inherited = Unix.environment () |> Array.to_list in
@@ -1929,11 +1930,11 @@ let start_standalone ?(command = [ "opencode"; "serve" ]) () =
   | executable :: args -> (
       let password = random_password () in
       try
-        let stdin_read, stdin_write = Unix.pipe () in
-        let stdout_read, stdout_write = Unix.pipe () in
+        let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+        let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
         let stderr_fd =
           if Sys.getenv_opt "OPENCODE_PRINT_LOGS" = Some "1" then Unix.stderr
-          else Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0
+          else Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_WRONLY ] 0
         in
         let environment =
           let inherited = Unix.environment () |> Array.to_list in

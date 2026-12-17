@@ -842,7 +842,7 @@ let run ?(options = default_options) session =
           if Unix.isatty Unix.stdin then (Unix.stdin, fun () -> ())
           else
             try
-              let fd = Unix.openfile "/dev/tty" [ Unix.O_RDONLY ] 0 in
+              let fd = Unix.openfile "/dev/tty" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
               (fd, fun () -> Unix.close fd)
             with Unix.Unix_error _ -> (Unix.stdin, fun () -> ())
         in

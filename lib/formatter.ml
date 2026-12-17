@@ -161,7 +161,7 @@ let run_in ~getenv ~cwd ~environment command =
   | [] -> None
   | program :: _ -> (
       try
-        let devnull = Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0o666 in
+        let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o666 in
         match Unix.fork () with
         | 0 ->
             (try
@@ -183,13 +183,13 @@ let run_capture ~getenv ~cwd command =
   | [] -> None
   | program :: _ -> (
       try
-        let read_end, write_end = Unix.pipe () in
+        let read_end, write_end = Unix.pipe ~cloexec:true () in
         match Unix.fork () with
         | 0 ->
             (try
                Unix.chdir cwd;
                let devnull =
-                 Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0o666
+                 Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0o666
                in
                Unix.dup2 devnull Unix.stdin;
                Unix.dup2 write_end Unix.stdout;
