@@ -24,7 +24,6 @@
 (* Always false: kept only so the TUI plugin loader (a parallel
    line removing its own JS host) still compiles against this
    module; delete once that line lands. *)
-let legacy_allowed () = false
 
 let js_extensions =
   [ ".js"; ".mjs"; ".cjs"; ".jsx"; ".ts"; ".tsx"; ".mts"; ".cts" ]

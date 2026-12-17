@@ -4,3 +4,6 @@ _build/
 dist/
 .tmp/
 sqrequest/sqrequest
+*.cmi
+*.cmx
+*.o
