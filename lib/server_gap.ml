@@ -9350,7 +9350,7 @@ let blob_handler state request operation params =
               ]))
   | "experimental.blob.create" ->
       let body = request.Http_server.body in
-      let id = next_id state "blob" in
+      let id = "blob_" ^ Message.Identifier.descending () in
       let mime =
         match Mime.detect_media_type body with
         | Some mime -> mime

@@ -1542,10 +1542,14 @@ let pv_validate operation (request : Http_server.request) =
   | "space.sync" ->
       with_payload (fun p ->
           [ pv_array ~required:true ~elem:"object" p "spaces" ])
-  | "space.subscribe" | "space.unsubscribe" ->
+  | "space.subscribe" ->
       with_payload (fun p ->
           [ pv_req_string p "stream";
             pv_array ~required:true ~elem:"object" p "spaces" ])
+  | "space.unsubscribe" ->
+      with_payload (fun p ->
+          [ pv_req_string p "stream";
+            pv_array ~required:true ~elem_string:true p "spaces" ])
   | _ -> None
 
 let handler state request (route : Protocol.route) params =

@@ -169,7 +169,7 @@ let () =
      (handlers/automation.ts) *)
   let gated =
     call state "POST" "/api/experimental/automation"
-      ~body:{|{"name":"nightly"}|} ()
+      ~body:{|{"name":"nightly","directory":"/tmp","trigger":{"type":"every","every":"1h"},"action":{"type":"shell","command":"true"}}|} ()
   in
   assert_eq "automation gated" "403" (string_of_int gated.status);
   Server_gap.set_flags state

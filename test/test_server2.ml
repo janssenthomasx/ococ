@@ -703,14 +703,11 @@ let () =
     scall "GET" ("/api/experimental/session/" ^ session_id ^ "/export") ()
   in
   assert_eq "export 200" "200" (string_of_int response.status);
+  let exported = Json.to_string (data_of response) in
   let response = scall "GET" (base ^ "/diff") () in
   assert_eq "diff 200" "200" (string_of_int response.status);
   let response =
-    scall "POST" "/api/experimental/session/import"
-      ~body:
-        ("{\"info\":{\"id\":\"" ^ session_id
-       ^ "\"},\"messages\":[]}")
-      ()
+    scall "POST" "/api/experimental/session/import" ~body:exported ()
   in
   assert_eq "import conflict" "409" (string_of_int response.status);
   let response =

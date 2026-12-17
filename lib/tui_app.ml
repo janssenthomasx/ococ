@@ -4380,7 +4380,6 @@ let content_lines_inner ?color ~width ~height state =
                  - String.length hints)
         in
         [
-          center_prompt
             [
               " "
               ^ Tui_message.knight_rider_line
@@ -4400,8 +4399,7 @@ let content_lines_inner ?color ~width ~height state =
           |> List.hd;
         ]
       else
-        center_prompt
-          [ Tui.footer_line ?color ~width:prompt_width (tui state) ]
+        [ Tui.footer_line ?color ~width:prompt_width (tui state) ]
       in
       let status_inline =
         slot_compose_inline state "prompt.footer.status" []
@@ -4419,7 +4417,7 @@ let content_lines_inner ?color ~width ~height state =
              prompt.footer.status + prompt.footer.file) render as
              their own row under the footer row in the text
              approximation, so they never truncate the hints *)
-          prompt_footer @ center_prompt [ inline ]
+          prompt_footer @ [ inline ]
       in
       center_prompt (slot_compose state "prompt.footer" prompt_footer)
     in

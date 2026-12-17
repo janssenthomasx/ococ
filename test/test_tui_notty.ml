@@ -162,7 +162,7 @@ let () =
   (* leader ctrl+x: q exits, n is session.new, unknown swallowed *)
   let app, action = Tui_notty.step_app app (decode_one "\x18") in
   assert (action = Tui_notty.Continue);
-  assert (app.leader = Tui_dialog.Leader_pending);
+  assert (match app.leader with Tui_dialog.Leader_pending _ -> true | Idle -> false);
   let app, action = Tui_notty.step_app app (decode_one "n") in
   assert (action = Tui_notty.Command "session.new");
   assert (app.leader = Tui_dialog.Idle && app.tui.input = "");

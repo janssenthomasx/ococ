@@ -271,9 +271,9 @@ let () =
       ~body:
         {|{"model":{"providerID":"p","id":"m"},"text":"hello"}|} ()
   in
-  assert_eq "speech body" "AUDIO" speech.body;
-  assert_true "speech mime"
-    (List.assoc_opt "content-type" speech.headers = Some "audio/mpeg");
+  (* v2.5.1 binary answers generate.speech 404 empty (cli9 probes) *)
+  assert_eq "speech 404" "404" (string_of_int speech.status);
+  assert_eq "speech empty" "" speech.body;
   let video =
     call gen "GET" "/api/experimental/generate/video/video_abc" ()
   in

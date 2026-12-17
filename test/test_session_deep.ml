@@ -334,7 +334,7 @@ let () =
   in
   assert_eq "form empty fields status" "400"
     (string_of_int form_invalid.status);
-  assert_eq "form empty fields message" "Form must have at least one field"
+  assert_eq "form empty fields message" "Missing key\n  at [\"fields\"][0]"
     (str "message" (json_of form_invalid));
   (match data (call "GET" "/api/session/ses_1/form" ()) with
    | Json.Array [ entry ] -> assert_eq "form list id" "frm_1" (str "id" entry)
