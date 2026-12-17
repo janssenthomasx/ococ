@@ -75,8 +75,8 @@ let () =
   check "unpinned in other" (contains catalog "Other tools");
   check "namespace listed" (contains catalog "github");
   let definition = Codemode_exec.definition ~entries () in
-  check "definition carries catalog"
-    (contains definition.description "tools.generate_image(input:");
+  check "definition has no catalog"
+    (not (contains definition.description "tools.generate_image(input:"));
   let tools =
     Runner_provider.model_tools ~image:true ()
   in
@@ -85,8 +85,8 @@ let () =
       (fun (t : Provider_openai.tool) -> t.name = "execute")
       tools
   in
-  check "model_tools execute catalog pinned"
-    (contains execute.description "generate_image");
+  check "model_tools execute has no catalog"
+    (not (contains execute.description "generate_image"));
 
   (* ---- guest: URL / Bun.file / Glob (full mode) ---- *)
   let dir = Filename.temp_file "codemode4" "" in
@@ -198,7 +198,8 @@ let () =
       checked := url :: !checked;
       if contains url "evil.example" then
         Error "Permission denied: webfetch"
-      else Ok ());
+      else Ok ())
+    ();
   check "fetch redirect followed + checked"
     (run
        (Printf.sprintf

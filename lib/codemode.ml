@@ -561,6 +561,90 @@ let update_catalog previous current =
         let text = String.concat "\n\n" parts in
         Some (if String.length text < String.length replacement then text else replacement)
 
+(* instructions.ts make: the catalog is an independent instructions
+   entry under core/codemode, not part of the execute description.
+   The stored value is the rendered catalog (header + tagged
+   blocks, catalog.ts Rendered codec), so a later catalog diffs
+   against exactly the text the model was shown. No inventory is a
+   removal, rendered with removed_text. *)
+let instructions_key = "core/codemode"
+
+let block_to_json = function
+  | Block_tool (path, text) ->
+      Json.Object
+        [
+          ("_tag", Json.String "tool");
+          ("path", Json.Array (List.map (fun p -> Json.String p) path));
+          ("text", Json.String text);
+        ]
+  | Block_namespace (path, text) ->
+      Json.Object
+        [
+          ("_tag", Json.String "namespace");
+          ("path", Json.Array (List.map (fun p -> Json.String p) path));
+          ("text", Json.String text);
+        ]
+  | Block_unlisted (path, text) ->
+      Json.Object
+        [
+          ("_tag", Json.String "unlisted");
+          ("path", Json.Array (List.map (fun p -> Json.String p) path));
+          ("text", Json.String text);
+        ]
+  | Block_other text ->
+      Json.Object [ ("_tag", Json.String "other"); ("text", Json.String text) ]
+  | Block_more text ->
+      Json.Object [ ("_tag", Json.String "more"); ("text", Json.String text) ]
+
+let catalog_to_json catalog =
+  Json.Object
+    [
+      ("header", Json.String catalog.header);
+      ("blocks", Json.Array (List.map block_to_json catalog.blocks));
+    ]
+
+let block_of_json value =
+  let text = Option.bind (Json.find "text" value) Json.as_string in
+  let path =
+    match Json.find "path" value with
+    | Some (Json.Array items) ->
+        let parts = List.map Json.as_string items in
+        if List.for_all Option.is_some parts then
+          Some (List.filter_map Fun.id parts)
+        else None
+    | _ -> None
+  in
+  match (Option.bind (Json.find "_tag" value) Json.as_string, text, path) with
+  | Some "tool", Some text, Some path -> Some (Block_tool (path, text))
+  | Some "namespace", Some text, Some path ->
+      Some (Block_namespace (path, text))
+  | Some "unlisted", Some text, Some path -> Some (Block_unlisted (path, text))
+  | Some "other", Some text, _ -> Some (Block_other text)
+  | Some "more", Some text, _ -> Some (Block_more text)
+  | _ -> None
+
+let catalog_of_json value =
+  match
+    ( Option.bind (Json.find "header" value) Json.as_string,
+      Json.find "blocks" value )
+  with
+  | Some header, Some (Json.Array items) ->
+      let blocks = List.map block_of_json items in
+      if List.for_all Option.is_some blocks then
+        Some { header; blocks = List.filter_map Fun.id blocks }
+      else None
+  | _ -> None
+
+let instructions_source inventory =
+  Instructions.make_source ~key:instructions_key ~encode:catalog_to_json
+    ~decode:catalog_of_json
+    ~read:(fun () ->
+      match inventory with
+      | None -> Instructions.Input_removed
+      | Some entries -> Instructions.Input_value (build_catalog entries))
+    ~initial:render_catalog ~changed:update_catalog
+    ~removed:(fun _ -> Some removed_text) ()
+
 (* ---- codemode/input-blocks.ts ---- *)
 
 type diagnostic = { kind : string; message : string; line : int; column : int }

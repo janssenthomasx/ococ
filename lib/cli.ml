@@ -5465,7 +5465,77 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         with
         | Permission.Denied blocked ->
             Error (Permission.blocked_message blocked)
-        | Permission.Allowed | Permission.Asking _ -> Ok ());
+        | Permission.Allowed | Permission.Asking _ -> Ok ())
+      ~api_authorize:(fun ~url ~method_ ~path ->
+        (* fetch.ts fetchOpencode: shell rules for the equivalent
+           `opencode api` command, saving what shell saves. *)
+        match
+          Tool_loop.authorize context
+            (Tool_loop.call ~id:"execute" ~name:"shell" Message.Null)
+            ~action:"shell"
+            ~resources:
+              [
+                "opencode api " ^ String.lowercase_ascii method_ ^ " " ^ path;
+              ]
+            ~save:(Some [ "opencode *" ])
+        with
+        | true -> Ok ()
+        | false -> Error "Permission denied: shell"
+        | exception Tool_loop.Blocked_call blocked ->
+            Error (Permission.blocked_message blocked)
+        | exception Tool_loop.Corrected_call feedback ->
+            Error ("The user rejected fetching " ^ url ^ ": " ^ feedback)
+        | exception Tool_loop.Declined_call ->
+            Error Permission.permission_rejected_feedback)
+      ();
+    (* bun.ts: Bun.file/Bun.write/Glob through FileAccess +
+       permission, as the file tools ask. *)
+    Codemode_exec.set_file_authorize host (fun ~action ~path ->
+        let cwd = Sys.getcwd () in
+        let access : File_access.context =
+          {
+            directory = cwd;
+            project_directory = cwd;
+            home = (Global_paths.current ()).home;
+            environment_id = "local";
+            type_following =
+              (fun absolute ->
+                try
+                  match (Unix.stat absolute).Unix.st_kind with
+                  | Unix.S_DIR -> Some File_access.Directory
+                  | _ -> Some File_access.File
+                with _ -> None);
+            exists = Sys.file_exists;
+            ready = true;
+          }
+        in
+        let target = File_access.resolve access path in
+        let ask ~action ~resources ~save =
+          match
+            Tool_loop.authorize context
+              (Tool_loop.call ~id:"execute"
+                 ~name:(if action = "edit" then "write" else "read")
+                 Message.Null)
+              ~action ~resources ~save
+          with
+          | true -> Ok ()
+          | false -> Error ("Permission denied: " ^ action)
+          | exception Tool_loop.Blocked_call blocked ->
+              Error (Permission.blocked_message blocked)
+          | exception Tool_loop.Corrected_call feedback -> Error feedback
+          | exception Tool_loop.Declined_call ->
+              Error Permission.permission_rejected_feedback
+        in
+        match File_access.external_directory_request [ target ] with
+        | Some (ext_action, resources, save) -> (
+            match ask ~action:ext_action ~resources ~save with
+            | Error _ as error -> error
+            | Ok () ->
+                ask ~action ~resources:[ target.resource ]
+                  ~save:(Some [ File_access.always target ]))
+        | None ->
+            ask ~action ~resources:[ target.resource ]
+              ~save:(Some [ File_access.always target ]));
     (match ctx.plugin_wiring with
      | Some wiring ->
          Codemode_exec.set_hooks host

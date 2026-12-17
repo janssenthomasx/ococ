@@ -1494,6 +1494,49 @@ const bootstrapSource = `(function (bridge, optsJson) {
     forEach(fn) { for (const p of this._pairs) fn(p[1], p[0], this); }
     [Symbol.iterator]() { return this.entries(); }
   }
+  /* WHATWG URL host parsing for special schemes: percent-decode,
+     IDNA (UTS46 non-transitional subset: lowercase + punycode
+     xn-- per label), forbidden host code points rejected. */
+  const punycodeEncode = (input) => {
+    const points = [...input].map((c) => c.codePointAt(0));
+    let out = points.filter((cp) => cp < 128).map((cp) => String.fromCharCode(cp)).join("");
+    const basic = out.length;
+    if (basic > 0 && basic < points.length) out += "-";
+    let n = 128, delta = 0, bias = 72, handled = basic;
+    const adapt = (d, numPoints, first) => { d = first ? Math.floor(d / 700) : Math.floor(d / 2); d += Math.floor(d / numPoints); let k = 0; while (d > 455) { d = Math.floor(d / 35); k += 36; } return k + Math.floor(36 * d / (d + 38)); };
+    const digit = (d) => String.fromCharCode(d < 26 ? 97 + d : 48 + d - 26);
+    while (handled < points.length) {
+      let m = Infinity;
+      for (const cp of points) if (cp >= n && cp < m) m = cp;
+      delta += (m - n) * (handled + 1); n = m;
+      for (const cp of points) {
+        if (cp < n) delta++;
+        else if (cp === n) {
+          let q = delta;
+          for (let k = 36; ; k += 36) {
+            const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+            if (q < t) break;
+            out += digit(t + ((q - t) % (36 - t))); q = Math.floor((q - t) / (36 - t));
+          }
+          out += digit(q); bias = adapt(delta, handled + 1, handled === basic); delta = 0; handled++;
+        }
+      }
+      delta++; n++;
+    }
+    return out;
+  };
+  const idnaHost = (hostname) => {
+    let host = hostname;
+    try { host = decodeURIComponent(host); } catch (e) { throw new TypeError("Invalid URL"); }
+    host = host.replace(/[。．｡]/g, ".").toLowerCase();
+    if (/[\0-\x20#%\/:<>?@\[\\\]^|]/.test(host)) throw new TypeError("Invalid URL");
+    if (host.startsWith("[")) return host;
+    return host.split(".").map((label) => {
+      if (label === "") return label;
+      if (/^xn--/i.test(label)) return label.toLowerCase();
+      return /^[\x00-\x7f]*$/.test(label) ? label : "xn--" + punycodeEncode(label);
+    }).join(".");
+  };
   class URL {
     constructor(url, base) {
       let text = String(url).trim();
@@ -1525,7 +1568,7 @@ const bootstrapSource = `(function (bridge, optsJson) {
       if (special && this._protocol !== "file:" && hostname === "") throw new TypeError("Invalid URL: " + text);
       const defaults = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21" };
       if (port !== "" && Number(port) > 65535) throw new TypeError("Invalid URL: " + text);
-      this._hostname = special ? hostname.toLowerCase() : hostname;
+      this._hostname = special ? idnaHost(hostname) : hostname;
       this._port = port === defaults[this._protocol] ? "" : port.replace(/^0+(?=\\d)/, "");
       this._hasAuthority = m[2] !== undefined;
       let pathname = m[3] || (m[2] !== undefined ? "/" : "");
@@ -1547,7 +1590,7 @@ const bootstrapSource = `(function (bridge, optsJson) {
     get protocol() { return this._protocol; } set protocol(v) { const t = String(v).replace(/:$/, "").toLowerCase(); if (/^[A-Za-z][A-Za-z0-9+.-]*$/.test(t)) this._protocol = t + ":"; }
     get username() { return this._username; } set username(v) { this._username = String(v); }
     get password() { return this._password; } set password(v) { this._password = String(v); }
-    get hostname() { return this._hostname; } set hostname(v) { this._hostname = String(v).toLowerCase(); }
+    get hostname() { return this._hostname; } set hostname(v) { try { this._hostname = idnaHost(String(v)); } catch (e) {} }
     get port() { return this._port; } set port(v) { const t = String(v); if (/^\\d*$/.test(t) && Number(t || 0) <= 65535) this._port = t; }
     get host() { return this._port ? this._hostname + ":" + this._port : this._hostname; }
     set host(v) { const u = new URL(this._protocol + "//" + v); this._hostname = u._hostname; this._port = u._port; }
@@ -2024,7 +2067,7 @@ function bridgeFor() {
       } catch (e) { fail(e); }
       return;
     }
-    if (["bun_file_text", "bun_file_bytes", "bun_file_json", "bun_file_exists", "bun_file_stat", "bun_file_delete", "bun_write", "bun_glob", "fetch_http"].includes(method)) {
+    if (["fetch_http"].includes(method)) {
       localCall(method, params).then(done, fail);
       return;
     }
@@ -2258,6 +2301,20 @@ type host = {
     (url:string -> save:string list -> (unit, string) result) option;
   mutable fetch_assert_not_denied :
     (url:string -> redirected_from:string -> (unit, string) result) option;
+  (* fetch.ts fetchOpencode: checked as the shell command
+     `opencode api <method> <path>`, save ["opencode *"]. *)
+  mutable api_authorize :
+    (url:string ->
+    method_:string ->
+    path:string ->
+    (unit, string) result)
+    option;
+  (* bun.ts: Bun.file/Bun.write/Glob ask through FileAccess +
+     permission (read for open/scan, edit for write/delete,
+     external_directory outside the project). None = no permission
+     service wired (tests); cli wires it from the session policy. *)
+  mutable file_authorize :
+    (action:string -> path:string -> (unit, string) result) option;
 }
 
 (* Tool kinds by path: read and websearch are idempotent in the
@@ -2279,9 +2336,14 @@ let set_snapshot_hook host name hook =
 
 let set_agent_durable host durable = host.agent_durable <- Some durable
 
-let set_fetch_permission host ~authorize ~assert_not_denied =
+let set_fetch_permission host ~authorize ~assert_not_denied ?api_authorize () =
   host.fetch_authorize <- Some authorize;
-  host.fetch_assert_not_denied <- Some assert_not_denied
+  host.fetch_assert_not_denied <- Some assert_not_denied;
+  (match api_authorize with
+  | Some authorize -> host.api_authorize <- Some authorize
+  | None -> ())
+
+let set_file_authorize host authorize = host.file_authorize <- Some authorize
 
 let find_in_path name =
   match Sys.getenv_opt "PATH" with
@@ -2374,6 +2436,8 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
       agent_durable = None;
       fetch_authorize = None;
       fetch_assert_not_denied = None;
+      api_authorize = None;
+      file_authorize = None;
     }
   in
   (* ready frame *)
@@ -2640,6 +2704,189 @@ let settle host run entry outcome =
         | Ok value -> Success_result value
         | Error d -> Failure_result d))
 
+(* bun.ts host operations: permission first (read/edit through
+   FileAccess in cli), then the filesystem work here, so the guest
+   never touches fs directly for async Bun APIs. Errors keep
+   Node's code/syscall/path shape in the message. *)
+let bun_authorize host ~action ~path =
+  match host.file_authorize with
+  | None -> Ok ()
+  | Some authorize -> authorize ~action ~path
+
+let bun_node_error syscall path exn =
+  let code, message =
+    match exn with
+    | Unix.Unix_error (Unix.ENOENT, _, _) ->
+        ("ENOENT", "no such file or directory")
+    | Unix.Unix_error (Unix.EISDIR, _, _) ->
+        ("EISDIR", "illegal operation on a directory")
+    | Unix.Unix_error (Unix.ENOTDIR, _, _) ->
+        ("ENOTDIR", "not a directory")
+    | Unix.Unix_error (error, _, _) ->
+        ("EIO", Unix.error_message error)
+    | _ -> ("EIO", Printexc.to_string exn)
+  in
+  diagnostic "ExecutionFailure"
+    (Printf.sprintf "%s: %s, %s '%s'" code message syscall path)
+
+let bun_read_file path =
+  let channel = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in_noerr channel)
+    (fun () ->
+      let buffer = Buffer.create 8192 in
+      (try
+         while true do
+           Buffer.add_channel buffer channel 8192
+         done
+       with End_of_file -> ());
+      Buffer.contents buffer)
+
+let bun_slice params content =
+  match field_of params "range" with
+  | Some (Message.Object fields) ->
+      let int_field name =
+        match List.assoc_opt name fields with
+        | Some (Message.Int n) -> n
+        | Some (Message.Float f) -> int_of_float f
+        | _ -> 0
+      in
+      let offset = max 0 (min (int_field "offset") (String.length content)) in
+      let length =
+        max 0 (min (int_field "length") (String.length content - offset))
+      in
+      String.sub content offset length
+  | _ -> content
+
+let bun_stat_json path =
+  let stat = Unix.stat path in
+  let type_ =
+    match stat.Unix.st_kind with
+    | Unix.S_DIR -> "directory"
+    | Unix.S_REG -> "file"
+    | Unix.S_LNK -> "symlink"
+    | _ -> "other"
+  in
+  Message.Object
+    [
+      ("size", Message.Int stat.Unix.st_size);
+      ("mtimeMs", Message.Float (stat.Unix.st_mtime *. 1000.));
+      ("type", Message.String type_);
+    ]
+
+let rec bun_mkdir_p dir =
+  if dir = "" || dir = "." || dir = "/" then ()
+  else if Sys.file_exists dir then ()
+  else (
+    bun_mkdir_p (Filename.dirname dir);
+    try Unix.mkdir dir 0o777 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
+
+let bun_call host method_name params =
+  let path = string_field params "path" in
+  let run ~action ~syscall body =
+    match bun_authorize host ~action ~path with
+    | Error message -> Error (diagnostic "ExecutionFailure" message)
+    | Ok () -> (
+        try Ok (body ())
+        with exn -> Error (bun_node_error syscall path exn))
+  in
+  match method_name with
+  | "bun_file_text" ->
+      run ~action:"read" ~syscall:"open" (fun () ->
+          let content = bun_slice params (bun_read_file path) in
+          let content =
+            if
+              String.length content >= 3
+              && String.sub content 0 3 = "\xef\xbb\xbf"
+            then String.sub content 3 (String.length content - 3)
+            else content
+          in
+          Message.String content)
+  | "bun_file_bytes" ->
+      run ~action:"read" ~syscall:"open" (fun () ->
+          Message.String
+            (Catalog_fetch.base64_encode
+               (bun_slice params (bun_read_file path))))
+  | "bun_file_exists" ->
+      run ~action:"read" ~syscall:"access" (fun () ->
+          Message.Bool
+            (try (Unix.stat path).Unix.st_kind = Unix.S_REG
+             with _ -> false))
+  | "bun_file_stat" ->
+      run ~action:"read" ~syscall:"stat" (fun () -> bun_stat_json path)
+  | "bun_file_delete" ->
+      run ~action:"edit" ~syscall:"unlink" (fun () ->
+          if (Unix.stat path).Unix.st_kind = Unix.S_DIR then
+            raise (Unix.Unix_error (Unix.EISDIR, "unlink", path));
+          Unix.unlink path;
+          Message.Null)
+  | "bun_write" ->
+      run ~action:"edit" ~syscall:"open" (fun () ->
+          let create_path =
+            field_of params "createPath" <> Some (Message.Bool false)
+          in
+          let append = field_of params "append" = Some (Message.Bool true) in
+          if create_path then bun_mkdir_p (Filename.dirname path);
+          let data = string_field params "data" in
+          let data =
+            if field_of params "dataBase64" = Some (Message.Bool true) then
+              Option.value (Catalog_fetch.base64_decode data) ~default:""
+            else data
+          in
+          let flags =
+            [ Open_wronly; Open_creat; Open_binary ]
+            @ if append then [ Open_append ] else [ Open_trunc ]
+          in
+          let channel = open_out_gen flags 0o666 path in
+          Fun.protect
+            ~finally:(fun () -> close_out_noerr channel)
+            (fun () -> output_string channel data);
+          Message.Int (String.length data))
+  | "bun_glob" ->
+      let cwd = string_field params "cwd" in
+      let cwd = if cwd = "" then "." else cwd in
+      (match bun_authorize host ~action:"read" ~path:cwd with
+      | Error message -> Error (diagnostic "ExecutionFailure" message)
+      | Ok () -> (
+          try
+            let dot = field_of params "dot" = Some (Message.Bool true) in
+            let entries = ref [] in
+            let rec walk dir prefix =
+              let names =
+                try Sys.readdir dir with _ -> if prefix = "" then raise Exit else [||]
+              in
+              Array.iter
+                (fun name ->
+                  let rel = if prefix = "" then name else prefix ^ "/" ^ name in
+                  let full = Filename.concat dir name in
+                  let kind =
+                    try (Unix.lstat full).Unix.st_kind with _ -> Unix.S_REG
+                  in
+                  let type_ =
+                    match kind with
+                    | Unix.S_LNK -> "symlink"
+                    | Unix.S_DIR -> "directory"
+                    | _ -> "file"
+                  in
+                  entries :=
+                    Message.Object
+                      [
+                        ("path", Message.String rel);
+                        ("type", Message.String type_);
+                      ]
+                    :: !entries;
+                  if
+                    type_ = "directory"
+                    && (dot || not (String.length name > 0 && name.[0] = '.'))
+                  then walk full rel)
+                names
+            in
+            walk cwd "";
+            Ok (Message.Array (List.rev !entries))
+          with exn -> Error (bun_node_error "scandir" cwd exn)))
+  | other ->
+      Error (diagnostic "ExecutionFailure" ("unknown reverse method " ^ other))
+
 let execute_call host run entry method_name params =
   let outcome =
     match method_name with
@@ -2681,47 +2928,72 @@ let execute_call host run entry method_name params =
                   else phases.wait ~key:entry.key data)
           | Plain | Idempotent -> host.handler.call_tool path input)
     | "search" -> Ok (search host.entries entry.input)
+    | ( "bun_file_text" | "bun_file_bytes" | "bun_file_exists"
+      | "bun_file_stat" | "bun_file_delete" | "bun_write" | "bun_glob" ) ->
+        bun_call host method_name params
     | "fetch_begin" -> (
         let url = Codemode_fetch.strip_fragment (string_field params "url") in
         if String.length url >= 11 && String.sub url 0 11 = "opencode://" then
           match Codemode.api_path url with
           | Error message -> Error (diagnostic "ExecutionFailure" message)
-          | Ok _ -> (
-              match host.api with
-              | Some api -> (
-                  match api url with
-                  | Ok value ->
-                      Ok
-                        (Message.Object
-                           [
-                             ( "api",
-                               Message.Object
-                                 [
-                                   ("status", Message.Int 200);
-                                   ("statusText", Message.String "OK");
-                                   ("url", Message.String url);
-                                   ("redirected", Message.Bool false);
-                                   ( "headers",
-                                     Message.Array
-                                       [
+          | Ok path -> (
+              (* fetchOpencode: shell permission for the equivalent
+                 `opencode api` command, before the request runs;
+                 Corrected feedback reaches the program as the
+                 rejection message (cli formats it). *)
+              let authorized =
+                match host.api_authorize with
+                | None -> Ok ()
+                | Some authorize ->
+                    let method_ =
+                      let given = string_field params "method" in
+                      String.uppercase_ascii
+                        (if given = "" then "GET" else given)
+                    in
+                    authorize ~url ~method_ ~path
+              in
+              match authorized with
+              | Error message ->
+                  Error (diagnostic "ExecutionFailure" message)
+              | Ok () -> (
+                  match host.api with
+                  | Some api -> (
+                      match api url with
+                      | Ok value ->
+                          Ok
+                            (Message.Object
+                               [
+                                 ( "api",
+                                   Message.Object
+                                     [
+                                       ("status", Message.Int 200);
+                                       ("statusText", Message.String "OK");
+                                       ("url", Message.String url);
+                                       ("redirected", Message.Bool false);
+                                       ( "headers",
                                          Message.Array
                                            [
-                                             Message.String "content-type";
-                                             Message.String "application/json";
-                                           ];
-                                       ] );
-                                   ( "body",
-                                     Message.String
-                                       (match value with
-                                       | Message.String s -> s
-                                       | other -> Codemode.json_compact other) );
-                                 ] );
-                           ])
-                  | Error d -> Error d)
-              | None ->
-                  Error
-                    (diagnostic "ExecutionFailure"
-                       Codemode.api_unavailable_message))
+                                             Message.Array
+                                               [
+                                                 Message.String
+                                                   "content-type";
+                                                 Message.String
+                                                   "application/json";
+                                               ];
+                                           ] );
+                                       ( "body",
+                                         Message.String
+                                           (match value with
+                                           | Message.String s -> s
+                                           | other ->
+                                               Codemode.json_compact other) );
+                                     ] );
+                               ])
+                      | Error d -> Error d)
+                  | None ->
+                      Error
+                        (diagnostic "ExecutionFailure"
+                           Codemode.api_unavailable_message)))
         else
           match Codemode_fetch.validate_initial url with
           | Error message -> Error (diagnostic "ExecutionFailure" message)
@@ -2734,8 +3006,6 @@ let execute_call host run entry method_name params =
                   | Ok () ->
                       Ok (Message.Object [ ("seq", Message.Int entry.seq) ]))
               | None ->
-                  (* The guest performs the HTTP request and settles
-                     the entry through fetch_end. *)
                   Ok (Message.Object [ ("seq", Message.Int entry.seq) ])))
     | "agent" when host.agent_durable <> None -> (
         let durable = Option.get host.agent_durable in
@@ -4895,16 +5165,17 @@ let catalog_text entries =
 let tool_name = "execute"
 let tool_id = "opencode.tool.execute"
 
-let definition ?(mode = Codemode.plain_mode) ?(wait = false) ?entries () :
+(* The catalog is the core/codemode instructions entry
+   (Codemode.instructions_source), never part of the execute
+   description (codemode/tool.ts). [entries] is accepted for
+   callers that already hold the inventory. *)
+let definition ?(mode = Codemode.plain_mode) ?(wait = false) ?entries:_ () :
     Tool_loop.definition =
   {
     name = tool_name;
     id = tool_id;
     description =
-      Codemode.execute_description ~full:mode.full ~repl:mode.repl ~wait
-      ^ (match entries with
-        | Some entries -> "\n\n" ^ catalog_text entries
-        | None -> "");
+      Codemode.execute_description ~full:mode.full ~repl:mode.repl ~wait;
     permission_action = "execute";
     codemode = Tool_loop.Direct;
     namespace = None;
