@@ -825,14 +825,23 @@ let run_v1_migration ~db_path ~data_dir =
         result
 
 (* Server-start fork (Layer.effectDiscard + forkScoped): migration
-   runs beside the server; failure is logged, never fatal. *)
+   runs beside the server; failure is logged, never fatal.
+   Double-fork so the migration grandchild is reparented and reaped
+   by init: ignoring SIGCHLD here would auto-reap every later child
+   of the server process and make all subsequent waitpid calls fail
+   with ECHILD (git discovery, curl, sqlite3, shell tools). *)
 let start_v1_migration ~db_path ~data_dir =
   if db_path <> ":memory:" && Sys.file_exists db_path then
     match Unix.fork () with
-    | 0 ->
-        (try ignore (run_v1_migration ~db_path ~data_dir) with _ -> ());
-        Unix._exit 0
-    | _pid -> Sys.set_signal Sys.sigchld Sys.Signal_ignore
+    | 0 -> (
+        (match Unix.fork () with
+         | 0 ->
+             (try ignore (run_v1_migration ~db_path ~data_dir)
+              with _ -> ())
+         | _pid -> ()
+         | exception Unix.Unix_error _ -> ());
+        Unix._exit 0)
+    | pid -> (try ignore (Unix.waitpid [] pid) with _ -> ())
     | exception Unix.Unix_error _ -> ()
 
 (* experimental.migration.v1.status over the real database. *)

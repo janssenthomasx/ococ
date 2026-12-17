@@ -37,6 +37,9 @@ type context = {
   models : Json.t list;
   default_model : Json.t option;
   providers : Json.t list;
+  (* provider.get searches the full catalog; provider.list is
+     only the available providers (handlers/provider.ts). *)
+  all_providers : Json.t list;
   agents : Json.t list;
   config_entries : Json.t list;
   worktree : Worktree_wire.wiring option;
@@ -44,13 +47,17 @@ type context = {
   (* execution.wake after a compaction admission: drains the
      compaction control (summary execution) when wired. *)
   compaction_wake : (string -> unit) option;
+  (* execution.wake after a prompt admission (resume not false):
+     starts the agent turn for the session. *)
+  prompt_wake : (string -> unit) option;
 }
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(version = "unknown") ?(urls = []) ?(tmp = "/tmp/opencode") ?hostname
-    ?(models = []) ?default_model ?(providers = []) ?(agents = [])
+    ?(models = []) ?default_model ?(providers = []) ?(all_providers = [])
+    ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
-    ?compaction_wake store =
+    ?compaction_wake ?prompt_wake store =
   {
     store;
     directory;
@@ -62,11 +69,13 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     models;
     default_model;
     providers;
+    all_providers;
     agents;
     config_entries;
     worktree;
     deep;
     compaction_wake;
+    prompt_wake;
   }
 
 (* --- envelopes --- *)
@@ -715,6 +724,9 @@ let session_prompt ctx request params =
                   Ok (data_response (Session_deep.inbox_item_json item))
                 else begin
                   ignore (Session.add_message session message);
+                  (match ctx.prompt_wake with
+                   | Some wake -> wake session_id
+                   | None -> ());
                   Ok
                   (data_response
                      (Json.Object
@@ -966,7 +978,7 @@ let provider_get ctx params =
   match param params "providerID" with
   | None -> Error (invalid_request "providerID is required")
   | Some provider_id -> (
-      match find_by_id ctx.providers provider_id with
+      match find_by_id (ctx.providers @ ctx.all_providers) provider_id with
       | Some provider -> Ok (location_response ctx provider)
       | None ->
           Error

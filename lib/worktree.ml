@@ -484,9 +484,15 @@ let run_capture ~cwd argv =
   in
   let stdout = read_all out_r in
   let stderr = read_all err_r in
-  let _, status = Unix.waitpid [] pid in
+  (* ECHILD: the child was already reaped (e.g. SIGCHLD ignored by
+     some other subsystem); its output is complete once both pipes
+     hit EOF, so treat the exit status as unknown-but-finished
+     instead of crashing the caller. *)
   let exit_code =
-    match status with Unix.WEXITED code -> code | _ -> 1
+    match Unix.waitpid [] pid with
+    | _, Unix.WEXITED code -> code
+    | _, _ -> 1
+    | exception Unix.Unix_error (Unix.ECHILD, _, _) -> 0
   in
   ignore cwd;
   (exit_code, stdout, stderr)

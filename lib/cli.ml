@@ -8612,6 +8612,87 @@ let configure_generate_ops ctx =
    reference / skill / form / mcp / plugin / shell / pty /
    worktree / permission / integration, config policies and
    experimental flags) as the core services would hold them. *)
+(* Server model/provider/agent lists (handlers/model.ts,
+   provider.ts, agent.ts): models and available providers come
+   from the available catalog; provider.get searches the full
+   catalog. *)
+let server_catalog_lists ctx =
+  let available =
+    Models_catalog.available_catalog ~getenv:Sys.getenv_opt
+      ~connected_ids:ctx.connected_ids ctx.catalog
+  in
+  let models =
+    (* Model.available: enabled models, newest release first,
+       preferred free models first when only free are available. *)
+    Models_catalog.all_models available
+    |> List.filter (fun (model : Models_catalog.model_info) -> model.enabled)
+    |> List.sort (fun (a : Models_catalog.model_info) b ->
+           compare b.released a.released)
+    |> Models_catalog.prefer_free
+    |> List.map Models_catalog.model_to_json
+  in
+  let providers =
+    List.map
+      (fun (snapshot : Models_catalog.snapshot) ->
+        Models_catalog.provider_to_json snapshot.provider)
+      available
+  in
+  let all_providers =
+    List.map
+      (fun (snapshot : Models_catalog.snapshot) ->
+        Models_catalog.provider_to_json snapshot.provider)
+      ctx.catalog
+  in
+  let default_model =
+    Option.bind (default_model_ref ctx) (fun (ref : Message.model_ref) ->
+        Models_catalog.find_model available ref.providerID ref.id
+        |> Option.map Models_catalog.model_to_json)
+  in
+  (models, providers, all_providers, default_model)
+
+let server_agent_json (agent : Agent.info) =
+  let opt name value fields =
+    match value with
+    | Some value -> (name, value) :: fields
+    | None -> fields
+  in
+  Json.Object
+    ([
+       ("id", Json.String agent.id);
+       ("name", Json.String agent.name);
+       ( "request",
+         Json.Object
+           [
+             ("settings", agent.request.settings);
+             ( "headers",
+               Json.Object
+                 (List.map
+                    (fun (key, value) -> (key, Json.String value))
+                    agent.request.headers) );
+             ("body", agent.request.body);
+           ] );
+     ]
+    @ opt "description"
+        (Option.map (fun value -> Json.String value) agent.description)
+        []
+    @ [
+        ("mode", Json.String (Agent.mode_to_string agent.mode));
+        ("hidden", Json.Bool agent.hidden);
+        ( "permissions",
+          Json.Array
+            (List.map
+               (fun (rule : Permission.rule) ->
+                 Json.Object
+                   [
+                     ("action", Json.String rule.action);
+                     ("resource", Json.String rule.resource);
+                     ( "effect",
+                       Json.String (Permission.effect_to_string rule.effect)
+                     );
+                   ])
+               agent.permissions) );
+      ])
+
 let seed_server_lists ctx paths directory =
   let skills =
     let sources =
@@ -9324,13 +9405,70 @@ let serve_command args =
                  let worktree, _project =
                    worktree_wiring ctx ~directory
                  in
+                 let models, providers, all_providers, default_model =
+                   server_catalog_lists ctx
+                 in
+                 (* session.prompt execution.wake: run the agent
+                    turn beside the server; one turn per session at
+                    a time, later prompts are picked up from history
+                    by the next wake. *)
+                 let running_sessions = Hashtbl.create 16 in
+                 let running_mutex = Mutex.create () in
+                 let prompt_wake session_id =
+                   Mutex.lock running_mutex;
+                   let already = Hashtbl.mem running_sessions session_id in
+                   if not already then
+                     Hashtbl.replace running_sessions session_id ();
+                   Mutex.unlock running_mutex;
+                   if not already then
+                     ignore
+                       (Thread.create
+                          (fun () ->
+                            (try
+                               match Session_store.get ctx.store session_id with
+                               | None -> ()
+                               | Some session ->
+                                   let agent_id =
+                                     Option.value session.Session.agent
+                                       ~default:Session.default_agent
+                                   in
+                                   let model =
+                                     Option.value session.Session.model
+                                       ~default:
+                                         (Option.value
+                                            (default_model_ref ctx)
+                                            ~default:empty_model_ref)
+                                   in
+                                   (match
+                                      stream_turn ctx ~session ~agent_id
+                                        ~model ~emit:(fun _ -> ())
+                                    with
+                                    | Ok () -> ()
+                                    | Error message ->
+                                        (* A failed turn must be visible
+                                           in the session, not swallowed:
+                                           bridges read the reply (or
+                                           the error) from /message. *)
+                                        Session.add_system session
+                                          ("Error: " ^ message));
+                                   persist_session ctx session
+                             with _ -> ());
+                            Mutex.lock running_mutex;
+                            Hashtbl.remove running_sessions session_id;
+                            Mutex.unlock running_mutex)
+                          ())
+                 in
                  let server_ctx =
                    Server_handlers.make_context ~directory
                      ~project_id:(project_id_of directory) ~version
-                     ~tmp:paths.tmp ~worktree ~deep:ctx.deep
+                     ~tmp:paths.tmp ~worktree ~deep:ctx.deep ~models
+                     ~providers ~all_providers ?default_model
+                     ~agents:
+                       (List.map server_agent_json (Agent.list ctx.agents))
                      ~compaction_wake:(fun session_id ->
                        Compaction_exec.wake (compaction_executor ctx)
                          ~session_id ())
+                     ~prompt_wake
                      ~config_entries:
                        (Server_seed.entries_json ctx.config_entries)
                      ctx.store
