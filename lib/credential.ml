@@ -265,6 +265,42 @@ let active_entry store integration_id =
   | row :: _ -> Some row.entry
   | [] -> None
 
+(* integration.ts resolveConnections + model-resolver.ts prepare:
+   the active connection is the first of shared sign-in
+   credentials (store order reversed), then own credentials
+   (reversed), then present env vars. credentialID is set only
+   for a credential connection; an env connection, no connection,
+   or a provider naming an identity (connection not consulted)
+   leaves it undefined. *)
+let connection_credential_id store ~integration_id
+    ?(shared_integration_ids = []) ?(env_names = [])
+    ?(getenv = fun _ -> None) ?(identity_named = false) () =
+  if identity_named then None
+  else
+    let first_credential ids =
+      List.find_map
+        (fun id ->
+          match List.rev (list store id) with
+          | entry :: _ -> Some entry.id
+          | [] -> None)
+        ids
+    in
+    match first_credential shared_integration_ids with
+    | Some _ as id -> id
+    | None -> (
+        match first_credential [ integration_id ] with
+        | Some _ as id -> id
+        | None ->
+            (* Env connection or none: no credentialID either way. *)
+            ignore
+              (List.exists
+                 (fun name ->
+                   match getenv name with
+                   | Some value -> value <> ""
+                   | None -> false)
+                 env_names);
+            None)
+
 let set_active store integration_id active_id =
   store.rows <-
     List.map

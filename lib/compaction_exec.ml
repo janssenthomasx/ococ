@@ -56,6 +56,7 @@ type event =
       reason : string;
       summary : string;
       model : Message.model_ref option;
+      credential_id : string option;
       native_messages : Message.json list option;
       cost : float option;
       tokens : Message.tokens option;
@@ -161,6 +162,8 @@ type ops = {
     budget:int ->
     (native_call, Message.error * Session_usage.recorded option) result;
   cache_ttl_of : Message.model_ref -> string option;
+  (* context.model.credentialID for the selected model. *)
+  credential_id_of : Message.model_ref -> string option;
   idle_compaction : bool;
   now_ms : unit -> int64;
   running_background : unit -> Message.json list;
@@ -206,6 +209,7 @@ let default_ops ~summarize =
             },
             None ));
     cache_ttl_of = (fun _ -> None);
+    credential_id_of = (fun _ -> None);
     idle_compaction = false;
     now_ms = Message.now_ms;
     running_background = (fun () -> []);
@@ -837,7 +841,8 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
                       Message.Compaction_completed
                         {
                           model;
-                          credentialID = None;
+                          credentialID =
+                            Option.bind model ops.credential_id_of;
                           native_messages = acquired.native_messages;
                           summary;
                           cost = spent_cost ();
@@ -879,6 +884,8 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
                            reason;
                            summary;
                            model;
+                           credential_id =
+                             Option.bind model ops.credential_id_of;
                            native_messages = acquired.native_messages;
                            cost = spent_cost ();
                            tokens = spent_tokens ();

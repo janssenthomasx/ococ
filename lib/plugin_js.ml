@@ -3126,6 +3126,44 @@ function makeContext(record, options, location, form) {
     remove: (key) => wrap(() => reverse("storage.remove", { pluginID: record.id, key }).catch(() => {})),
     scan: (opts) => wrap(() => reverse("storage.scan", { pluginID: record.id, ...(opts || {}) }).catch(() => ({ entries: [] }))),
   };
+  // experimental.artifact (plugin/effect/artifact.ts +
+  // core/plugin/host.ts): transform editor add/remove/default over
+  // provider definitions whose callbacks stay in this host; the
+  // OCaml side registers the metadata and calls back through
+  // artifact_call. Reload replays the transform callbacks.
+  const artifactEditor = () => ({
+    add: (definition) => { record.artifactProviders.set(definition.id, definition); },
+    remove: (id) => { record.artifactProviders.delete(id); },
+    default: {
+      get: () => record.artifactDefault,
+      set: (providerID) => { record.artifactDefault = providerID; },
+    },
+  });
+  const artifactDomain = {
+    transform: (callback) => {
+      const entry = { callback };
+      record.artifactTransforms.push(entry);
+      callback(artifactEditor());
+      const dispose = () => {
+        const i = record.artifactTransforms.indexOf(entry);
+        if (i >= 0) {
+          record.artifactTransforms.splice(i, 1);
+          record.artifactProviders.clear();
+          record.artifactDefault = undefined;
+          for (const e of record.artifactTransforms) e.callback(artifactEditor());
+        }
+      };
+      if (isEffect) record.scope.finalizers.push(dispose);
+      const reg = registration(dispose);
+      return isEffect ? Effect.succeed(reg) : reg;
+    },
+    reload: () => wrap(async () => {
+      record.artifactProviders.clear();
+      record.artifactDefault = undefined;
+      for (const e of record.artifactTransforms) e.callback(artifactEditor());
+      await reverse("artifact.reload", { pluginID: record.id }).catch(() => {});
+    }),
+  };
   return {
     app: {},
     location: location || {},
@@ -3148,7 +3186,7 @@ function makeContext(record, options, location, form) {
     })()),
     permission: hookDomain("permission"),
     shell: hookDomain("shell"),
-    experimental: { push: hookDomain("push") },
+    experimental: { push: hookDomain("push"), artifact: artifactDomain },
     push: hookDomain("push"),
     tool: Object.assign(hookDomain("tool"), transformDomain("tool")),
     agent: transformDomain("agent"),
@@ -3193,6 +3231,7 @@ async function load(params) {
   const record = { id: def.id, hooks: [], tools: new Map(), rpcs: [], scope: { finalizers: [] }, cleanup: null, form,
     seed: params.state || {},
     transforms: { agent: [], command: [], provider: [], model: [] },
+    artifactProviders: new Map(), artifactTransforms: [], artifactDefault: undefined,
     state: {
       agent: (params.state && params.state.agent) || { agents: {}, default: undefined },
       command: (params.state && params.state.command) || {},
@@ -3227,6 +3266,12 @@ async function load(params) {
       freeform: t.freeform && typeof t.freeform === "object" ? t.freeform : null,
     })),
     rpcs: [...new Set(record.rpcs)],
+    artifactProviders: [...record.artifactProviders.values()].map((d) => ({
+      id: d.id, name: d.name, capabilities: d.capabilities || [],
+      audiences: d.audiences || [], defaultAudience: d.defaultAudience,
+      prompt: d.prompt || "", hasRead: typeof d.read === "function",
+    })),
+    artifactDefault: record.artifactDefault ?? null,
     commands: Object.values(record.state.command).map((c) => ({ name: c.name, description: c.description ?? null })),
     transforms: JSON.parse(JSON.stringify({
       agent: { agents: Object.values(record.state.agent.agents), default: record.state.agent.default ?? null },
@@ -3314,6 +3359,50 @@ const methods = {
   emit_event: async (params) => {
     for (const push of [...hostEventSubscribers]) push(params.event);
     return { ok: true };
+  },
+  artifact_call: async (params) => {
+    const record = plugins.get(params.pluginID);
+    if (!record) throw new Error("Plugin not loaded: " + params.pluginID);
+    const definition = record.artifactProviders.get(params.providerID);
+    if (!definition) throw new Error("Artifact provider not found: " + params.providerID);
+    const b64 = (text) => Buffer.from(text || "", "base64");
+    const input = params.input || {};
+    const publishInput = () => ({
+      id: input.id, title: input.title, entry: input.entry,
+      visibility: input.visibility, destination: input.destination,
+      manifest: input.manifest,
+      assets: Object.fromEntries(Object.entries(input.assets || {}).map(([path, file]) => [path, {
+        bytes: new Uint8Array(b64(file.bytesBase64)), contentType: file.contentType,
+      }])),
+      serverFiles: Object.fromEntries(Object.entries(input.serverFiles || {}).map(([path, bytes]) =>
+        [path, new Uint8Array(b64(bytes))])),
+      ...(input.receipt !== undefined && input.receipt !== null ? { receipt: input.receipt } : {}),
+      ...(input.sessionID ? { sessionID: input.sessionID } : {}),
+    });
+    const target = () => ({
+      id: input.id, title: input.title,
+      ...(input.receipt !== undefined && input.receipt !== null ? { receipt: input.receipt } : {}),
+    });
+    if (params.op === "destination")
+      return { destination: await runEff(definition.destination(target()), record.scope) };
+    if (params.op === "create")
+      return await runEff(definition.create(publishInput()), record.scope) ?? {};
+    if (params.op === "update")
+      return await runEff(definition.update(input.id, publishInput()), record.scope) ?? {};
+    if (params.op === "read") {
+      if (typeof definition.read !== "function")
+        throw new Error("Artifact provider does not support read: " + params.providerID);
+      const files = await runEff(definition.read(input.id,
+        input.receipt === null ? undefined : input.receipt), record.scope);
+      return { files: Object.fromEntries(Object.entries(files || {}).map(([path, bytes]) =>
+        [path, Buffer.from(bytes).toString("base64")])) };
+    }
+    if (params.op === "delete") {
+      await runEff(definition.delete(input.id,
+        input.receipt === null ? undefined : input.receipt), record.scope);
+      return { ok: true };
+    }
+    throw new Error("Unknown artifact operation: " + params.op);
   },
   dispose: async (params) => {
     const record = plugins.get(params.pluginID);
@@ -3649,6 +3738,18 @@ type form = Effect_form | Promise_form
 
 type command_info = { name : string; description : string option }
 
+(* experimental.artifact provider definition metadata; the
+   callbacks stay in the JS host (artifact_call). *)
+type artifact_provider_info = {
+  artifact_id : string;
+  artifact_name : string;
+  capabilities : string list;
+  audiences : string list;
+  default_audience : string;
+  prompt : string;
+  has_read : bool;
+}
+
 type loaded = {
   id : string;
   form : form;
@@ -3657,6 +3758,8 @@ type loaded = {
   rpcs : string list;
   commands : command_info list;
   transforms : Json.t;
+  artifact_providers : artifact_provider_info list;
+  artifact_default : string option;
 }
 
 let string_field name json =
@@ -3769,7 +3872,58 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
               | Some value -> value
               | None -> Json.Object []
             in
-            Ok { id; form; hooks; tools; rpcs; commands; transforms })
+            let strings name item =
+              match Json.find name item with
+              | Some (Json.Array items) ->
+                  List.filter_map
+                    (function Json.String value -> Some value | _ -> None)
+                    items
+              | _ -> []
+            in
+            let artifact_providers =
+              match Json.find "artifactProviders" result with
+              | Some (Json.Array items) ->
+                  List.filter_map
+                    (fun item ->
+                      match string_field "id" item with
+                      | Some artifact_id ->
+                          Some
+                            {
+                              artifact_id;
+                              artifact_name =
+                                Option.value (string_field "name" item)
+                                  ~default:artifact_id;
+                              capabilities = strings "capabilities" item;
+                              audiences = strings "audiences" item;
+                              default_audience =
+                                Option.value
+                                  (string_field "defaultAudience" item)
+                                  ~default:"local";
+                              prompt =
+                                Option.value (string_field "prompt" item)
+                                  ~default:"";
+                              has_read =
+                                (match Json.find "hasRead" item with
+                                 | Some (Json.Bool value) -> value
+                                 | _ -> false);
+                            }
+                      | None -> None)
+                    items
+              | _ -> []
+            in
+            let artifact_default = string_field "artifactDefault" result in
+            Ok
+              {
+                id;
+                form;
+                hooks;
+                tools;
+                rpcs;
+                commands;
+                transforms;
+                artifact_providers;
+                artifact_default;
+              })
 
 (* Trigger one plugin's callbacks for a hook point over the shared
    mutable event; the mutated event comes back. Only tool
@@ -3818,6 +3972,21 @@ let command_execute ?timeout_ms host ~plugin_id ~name ~invocation =
   match request ?timeout_ms host "command_execute" params with
   | Ok _ -> Ok ()
   | Error _ as error -> error
+
+(* experimental.artifact provider callback in the JS host:
+   destination/create/update/read/delete over JSON (file bytes
+   base64, see the host artifact_call method). *)
+let artifact_call ?timeout_ms host ~plugin_id ~provider_id ~op ~input =
+  let params =
+    Json.Object
+      [
+        ("pluginID", Json.String plugin_id);
+        ("providerID", Json.String provider_id);
+        ("op", Json.String op);
+        ("input", input);
+      ]
+  in
+  request ?timeout_ms host "artifact_call" params
 
 let dispose ?timeout_ms host ~plugin_id =
   match

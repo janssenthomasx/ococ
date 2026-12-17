@@ -611,9 +611,10 @@ let publish_compaction_event producer (event : Compaction_exec.event) =
   | Compaction_exec.Compaction_delta { session_id; text } ->
       compaction_delta producer ~session_id ~text
   | Compaction_exec.Compaction_ended
-      { session_id; reason; summary; model; native_messages; cost; tokens } ->
+      { session_id; reason; summary; model; credential_id; native_messages;
+        cost; tokens } ->
       compaction_ended producer ~session_id ~summary ~reason ?model
-        ?native_messages ?cost ?tokens ()
+        ?credential_id ?native_messages ?cost ?tokens ()
   | Compaction_exec.Compaction_failed { session_id; reason; input_id; error } ->
       compaction_failed producer ~session_id ~reason ?input_id ~error ()
 
@@ -1212,7 +1213,9 @@ let turn_retry_scheduled publisher ~attempt ~delay_ms ~error
    caller's id so the settled final message matches. *)
 let turn_step_start publisher ~index =
   Mutex.lock publisher.mutex;
-  if index > 1 then begin
+  (* A fresh-assistant retry already rotated the assistant in
+     turn_retry_scheduled; its Step_start must not rotate again. *)
+  if index > 1 && publisher.step_started then begin
     turn_flush_fragments publisher;
     (* Malformed calls settle at the step boundary (flush). *)
     let malformed =

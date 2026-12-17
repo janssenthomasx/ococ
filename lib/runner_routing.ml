@@ -693,7 +693,14 @@ let resolve config (request : Session_runner.request) =
                                    (if stored_key <> None then
                                       RP.Configured_settings
                                     else RP.Keyless)
-                                 ~credential_id:None ~bedrock_auth:plan ()))
+                                 ~credential_id:
+                                   (Option.map
+                                      (fun (entry : Credential.entry) ->
+                                        entry.id)
+                                      (Credential.active_entry
+                                         config.RP.credentials
+                                         (RP.integration_id snapshot)))
+                                 ~bedrock_auth:plan ()))
                    | Alibaba_responses -> (
                        match
                          Provider_alibaba.resolve_placement
@@ -895,6 +902,16 @@ let resolve config (request : Session_runner.request) =
                                             entry.id)
                                           stored)
                                      ~vertex_auth:plan ())))))))
+
+(* model-resolver.ts Resolved.credentialID: the active
+   connection's credential id when the connection is a stored
+   credential; env/configured/keyless/identity resolutions carry
+   none. Resolving here mirrors prepare() reading the connection
+   on every resolve. *)
+let credential_id_of config request =
+  match resolve config request with
+  | Ok resolved -> resolved.credential_id
+  | Error _ -> None
 
 (* ---------- history lowering ---------- *)
 

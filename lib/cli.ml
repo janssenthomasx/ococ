@@ -4534,7 +4534,17 @@ let refresh_artifact_providers ctx =
       Artifact_provider.set_default registry
         Artifact_provider.console_provider_id
   | None -> ());
+  (* JS plugin experimental.artifact providers register over the
+     built-ins; a plugin default.set wins over Console. *)
+  (match ctx.plugin_wiring with
+   | Some wiring ->
+       List.iter (Artifact_provider.add registry)
+         (Plugin_wiring.artifact_providers wiring);
+       Option.iter (Artifact_provider.set_default registry)
+         (Plugin_wiring.artifact_default wiring)
+   | None -> ());
   Tool_namespace_wire.artifact_providers := registry;
+  Artifact_provider.active := registry;
   registry
 
 let artifact_description_of ctx =
@@ -5857,22 +5867,23 @@ and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
                         (fun producer ->
                           (* step.ts Input: resolved credential,
                              catalog pricing, snapshot service. *)
+                          (* Resolved.credentialID from the actual
+                             route resolution: stored credential
+                             only, env/configured/keyless/identity
+                             carry none. *)
                           let credential_id =
-                            match
-                              List.find_opt
-                                (fun
-                                  (snapshot : Models_catalog.snapshot) ->
-                                  snapshot.provider.id = model.providerID)
-                                ctx.catalog
-                            with
-                            | None -> None
-                            | Some snapshot ->
-                                Option.map
-                                  (fun (entry : Credential.entry) ->
-                                    entry.id)
-                                  (Credential.active_entry ctx.credentials
-                                     (Runner_provider.integration_id
-                                        snapshot))
+                            Runner_routing.credential_id_of
+                              (runner_config ctx)
+                              {
+                                Session_runner.session_id;
+                                agent = agent_info ctx agent_id;
+                                model;
+                                step = 1;
+                                attempt = 1;
+                                last_step = false;
+                                system = [];
+                                history = [];
+                              }
                           in
                           let costs =
                             match
@@ -6591,37 +6602,144 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
       events := event :: !events;
       emit event
     in
-    (* runner/{step,retry}.ts: a retryable provider failure before
-       any output retries the same step on the same assistant
-       message, RetryScheduled published before the wait. After
-       output the failure settles here (the fresh-assistant retry
-       needs the surface fold to split messages). *)
+    (* runner/{step,retry}.ts: a retryable provider failure
+       retries the step, RetryScheduled published before the
+       wait. Before any output the same assistant message carries
+       the retry; after output the partial assistant settles as
+       failed and a fresh assistant takes the next attempt over
+       history including the failed message. The session.retry
+       plugin hook may refuse or override the delay
+       (retry.ts decide). *)
     let retry_state : Session_runner.retry_state =
       { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
     in
-    let rec attempt_loop attempt =
+    let retry_hook_decision ~attempt ~error ~delay_ms =
+      match ctx.plugin_wiring with
+      | Some wiring
+        when Plugin_wiring.has_hook_point wiring ~domain:"session"
+               ~name:"retry" -> (
+          let event =
+            Json.Object
+              [
+                ("sessionID", Json.String session.Session.id);
+                ("agent", Json.String agent_id);
+                ( "model",
+                  Session_cmd.json_of_message_json
+                    (Message_json.model_ref_to_json model) );
+                ( "error",
+                  Session_cmd.json_of_message_json
+                    (Message_json.error_to_json (session_error error)) );
+                ("attempt", Json.Number (string_of_int attempt));
+                ( "decision",
+                  Json.Object
+                    [
+                      ("retry", Json.Bool true);
+                      ("delay", Json.Number (string_of_int delay_ms));
+                    ] );
+              ]
+          in
+          match
+            Plugin_wiring.trigger wiring ~domain:"session" ~name:"retry"
+              event
+          with
+          | Error _ -> Some delay_ms
+          | Ok edited -> (
+              match Json.find "decision" edited with
+              | Some decision -> (
+                  match Json.find "retry" decision with
+                  | Some (Json.Bool false) -> None
+                  | _ ->
+                      Session_runner.apply_retry_hook ~delay_ms
+                        (Some
+                           (match Json.find "delay" decision with
+                            | Some (Json.Number text) ->
+                                Option.value (float_of_string_opt text)
+                                  ~default:(float_of_int delay_ms)
+                            | _ -> float_of_int delay_ms)))
+              | None -> Some delay_ms))
+      | _ -> Some delay_ms
+    in
+    let rec attempt_loop attempt history =
       events := [];
       output_started := false;
       match
         Runner_routing.stream ~on_event:emit_step
           (runner_config ~session ~tools ctx)
-          { request with attempt }
+          { request with attempt; history }
       with
-      | Error error when not !output_started -> (
-          match Session_runner.retry_decision retry_state error with
-          | Some delay_ms ->
-              Option.iter
-                (fun on_retry ->
-                  on_retry ~attempt:(attempt + 1) ~delay_ms
-                    ~error:(session_error error.error)
-                    ~fresh_assistant:false)
-                on_retry;
-              Thread.delay (float_of_int delay_ms /. 1000.);
-              attempt_loop (attempt + 1)
-          | None -> Error error)
+      | Error error -> (
+          (* step.ts: retry proposed when retryable, or after
+             output on an interrupted stream; context-overflow /
+             payload / media failures never reach the hook. *)
+          let proposed =
+            error.Session_runner.retryable
+            || (!output_started
+               && error.Session_runner.error.type_ = "incomplete-stream")
+          in
+          let excluded =
+            List.mem error.Session_runner.error.type_
+              [ "context-overflow"; "payload-too-large"; "media-limit" ]
+          in
+          if (not proposed) || excluded then Error error
+          else
+            match
+              Session_runner.retry_decision retry_state
+                { error with Session_runner.retryable = true }
+            with
+            | None -> Error error
+            | Some policy_delay -> (
+                match
+                  retry_hook_decision ~attempt:(attempt + 1)
+                    ~error:error.Session_runner.error
+                    ~delay_ms:policy_delay
+                with
+                | None -> Error error
+                | Some delay_ms ->
+                    let fresh_assistant = !output_started in
+                    let history =
+                      if fresh_assistant then begin
+                        (* Settle the partial assistant as failed;
+                           the surface fold splits on the
+                           Step_finish/Step_start pair below. *)
+                        let partial =
+                          Message.assistant ~agent:agent_id ~model
+                            ~finish:"error"
+                            ~error:(session_error error.error)
+                            (Turn.content
+                               (Turn.fold (List.rev !events)))
+                        in
+                        ignore (Session.add_message session partial);
+                        persist_session ctx session;
+                        emit
+                          (Turn.Step_finish
+                             {
+                               index = step;
+                               finish =
+                                 {
+                                   Turn.reason = Turn.Error;
+                                   detail =
+                                     Some error.Session_runner.error.message;
+                                   raw = None;
+                                 };
+                               usage = None;
+                               native = None;
+                             });
+                        step_started := false;
+                        history @ [ partial ]
+                      end
+                      else history
+                    in
+                    Option.iter
+                      (fun on_retry ->
+                        on_retry ~attempt:(attempt + 1) ~delay_ms
+                          ~error:(session_error error.error)
+                          ~fresh_assistant)
+                      on_retry;
+                    Thread.delay (float_of_int delay_ms /. 1000.);
+                    attempt_loop (attempt + 1) history))
       | result -> result
     in
-    match attempt_loop 1 with
+    match attempt_loop 1 history with
     | Error _ as error -> error
     | Ok _ -> (
         match Turn.complete (Turn.fold (List.rev !events)) with
@@ -7119,6 +7237,19 @@ and build_compaction_executor ctx =
         native_of;
         native_compact;
         cache_ttl_of;
+        credential_id_of =
+          (fun model ->
+            Runner_routing.credential_id_of (runner_config ctx)
+              {
+                Session_runner.session_id = "";
+                agent = agent_info ctx Session.default_agent;
+                model;
+                step = 1;
+                attempt = 1;
+                last_step = false;
+                system = [];
+                history = [];
+              });
         idle_compaction = flag_of ctx "idle_compaction";
         system_of =
           (fun session_id ->

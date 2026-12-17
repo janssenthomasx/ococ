@@ -475,6 +475,168 @@ let rec message_of_json : Json.t -> Message.json = function
       Message.Object
         (List.map (fun (key, value) -> (key, message_of_json value)) fields)
 
+(* experimental.artifact providers from JS plugins: metadata
+   registered here, callbacks invoked in the host through
+   Plugin_js.artifact_call (bytes base64 on the wire). *)
+let artifact_providers wiring : Artifact_provider.provider list =
+  match wiring.host with
+  | None -> []
+  | Some host ->
+      List.concat_map
+        (fun (_, (loaded : Plugin_js.loaded)) ->
+          List.map
+            (fun (info : Plugin_js.artifact_provider_info) ->
+              let call op input =
+                Plugin_js.artifact_call host ~plugin_id:loaded.id
+                  ~provider_id:info.artifact_id ~op ~input
+              in
+              let target_input (target : Artifact_provider.target) =
+                Json.Object
+                  ([
+                     ("id", Json.String target.id);
+                     ("title", Json.String target.title);
+                   ]
+                  @
+                  match target.receipt with
+                  | Some receipt -> [ ("receipt", receipt) ]
+                  | None -> [])
+              in
+              let publish_input (input : Artifact_provider.publish_input) =
+                Json.Object
+                  ([
+                     ("id", Json.String input.id);
+                     ("title", Json.String input.title);
+                     ("entry", Json.String input.entry);
+                     ("visibility", Json.String input.visibility);
+                     ("destination", Json.String input.destination);
+                     ("manifest", input.manifest);
+                     ( "assets",
+                       Json.Object
+                         (List.map
+                            (fun (path, bytes) ->
+                              ( path,
+                                Json.Object
+                                  [
+                                    ( "bytesBase64",
+                                      Json.String
+                                        (Catalog_fetch.base64_encode bytes)
+                                    );
+                                    ( "contentType",
+                                      Json.String
+                                        (Option.value (Mime.file_media_type bytes path) ~default:"application/octet-stream") );
+                                  ] ))
+                            input.assets) );
+                     ( "serverFiles",
+                       Json.Object
+                         (List.map
+                            (fun (path, bytes) ->
+                              ( path,
+                                Json.String
+                                  (Catalog_fetch.base64_encode bytes) ))
+                            input.server_files) );
+                   ]
+                  @ (match input.receipt with
+                     | Some receipt -> [ ("receipt", receipt) ]
+                     | None -> [])
+                  @
+                  match input.session_id with
+                  | Some session_id ->
+                      [ ("sessionID", Json.String session_id) ]
+                  | None -> [])
+              in
+              let published result =
+                Result.map
+                  (fun json ->
+                    {
+                      Artifact_provider.url =
+                        (match Json.find "url" json with
+                         | Some (Json.String url) -> Some url
+                         | _ -> None);
+                      receipt = Json.find "receipt" json;
+                    })
+                  result
+              in
+              {
+                Artifact_provider.id = info.artifact_id;
+                name = info.artifact_name;
+                capabilities = info.capabilities;
+                audiences = info.audiences;
+                default_audience = info.default_audience;
+                prompt = info.prompt;
+                destination =
+                  (fun target ->
+                    match call "destination" (target_input target) with
+                    | Ok json -> (
+                        match Json.find "destination" json with
+                        | Some (Json.String destination) -> Ok destination
+                        | _ ->
+                            Error
+                              "Artifact provider returned no destination")
+                    | Error _ as error -> error);
+                create =
+                  (fun input -> published (call "create" (publish_input input)));
+                update =
+                  (fun _id input ->
+                    published (call "update" (publish_input input)));
+                read =
+                  (fun id receipt ->
+                    if not info.has_read then
+                      Error
+                        ("Artifact provider does not support read: "
+                        ^ info.artifact_id)
+                    else
+                      match
+                        call "read"
+                          (Json.Object
+                             ([ ("id", Json.String id) ]
+                             @
+                             match receipt with
+                             | Some receipt -> [ ("receipt", receipt) ]
+                             | None -> []))
+                      with
+                      | Error _ as error -> error
+                      | Ok json -> (
+                          match Json.find "files" json with
+                          | Some (Json.Object fields) ->
+                              Ok
+                                (List.filter_map
+                                   (fun (path, value) ->
+                                     match value with
+                                     | Json.String encoded ->
+                                         Option.map
+                                           (fun bytes -> (path, bytes))
+                                           (Catalog_fetch.base64_decode
+                                              encoded)
+                                     | _ -> None)
+                                   fields)
+                          | _ -> Ok []));
+                delete =
+                  (fun id receipt ->
+                    match
+                      call "delete"
+                        (Json.Object
+                           ([ ("id", Json.String id) ]
+                           @
+                           match receipt with
+                           | Some receipt -> [ ("receipt", receipt) ]
+                           | None -> []))
+                    with
+                    | Ok _ -> Ok ()
+                    | Error _ as error -> error);
+              })
+            loaded.Plugin_js.artifact_providers)
+        (active wiring)
+
+(* The last plugin artifact default.set wins, as transform replay
+   order in the original. *)
+let artifact_default wiring =
+  List.fold_left
+    (fun acc (_, loaded) ->
+      match loaded.Plugin_js.artifact_default with
+      | Some _ as default -> default
+      | None -> acc)
+    None (active wiring)
+
 (* tool/runtime.ts normalization: a string result (or {content:
    string}) is one text part; {content: [...]} parts pass through
    text/file shapes; anything else is kept as structured output. *)

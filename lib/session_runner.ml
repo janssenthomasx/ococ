@@ -468,6 +468,19 @@ let retry_decision state (error : provider_error) =
     else Some (retry_delay_ms ~retry_index:(state.general - 1) error)
   end
 
+(* runner/retry.ts decide: the session.retry hook may refuse
+   (decision.retry false) or override the delay; a finite
+   non-negative delay is ceiled, anything else keeps the policy
+   delay. [hook] returns the mutated decision delay, or None to
+   refuse the retry. *)
+let apply_retry_hook ~delay_ms hook =
+  match hook with
+  | None -> None
+  | Some delay ->
+      if Float.is_finite delay && delay >= 0. then
+        Some (int_of_float (Float.ceil delay))
+      else Some delay_ms
+
 (* ---------- title generation trigger (session/title.ts) ---------- *)
 
 let title_max_length = 100
