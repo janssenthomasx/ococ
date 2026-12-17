@@ -130,6 +130,9 @@ let live_message state =
         (Message.assistant ~agent:state.app.tui.agent
            ~model:(model_ref state) (Turn.content turn))
 
+let started_ms state =
+  Option.map (fun started -> Int64.of_float (started *. 1000.)) state.started_at
+
 let duration_ms ?(now = Unix.gettimeofday ()) state =
   match state.started_at with
   | None -> None
@@ -162,6 +165,10 @@ let finish_turn state =
                   status = None;
                   retryAfterMs = None;
                 }
+              ?time_created:(started_ms state)
+              ?time_first_token:turn.Turn.time_first_token
+              ?time_streamed:turn.Turn.time_streamed
+              ~time_completed:(Message.now_ms ())
               ~agent:state.app.tui.agent ~model:(model_ref state)
               (Turn.content turn)
           in
@@ -188,6 +195,10 @@ let finish_turn state =
               ?cost:
                 (Option.bind result.Turn.usage (fun u -> u.Turn.cost_usd))
               ~tokens:result.Turn.tokens ?error
+              ?time_created:(started_ms state)
+              ?time_first_token:result.Turn.time_first_token
+              ?time_streamed:result.Turn.time_streamed
+              ~time_completed:(Message.now_ms ())
               ~agent:state.app.tui.agent ~model:(model_ref state)
               result.Turn.content
           in
@@ -209,6 +220,10 @@ let fail_turn state message =
               status = None;
               retryAfterMs = None;
             }
+          ?time_created:(started_ms state)
+          ?time_first_token:turn.Turn.time_first_token
+          ?time_streamed:turn.Turn.time_streamed
+          ~time_completed:(Message.now_ms ())
           ~agent:state.app.tui.agent ~model:(model_ref state)
           (Turn.content turn)
       in
@@ -231,6 +246,10 @@ let interrupt_turn state =
               status = None;
               retryAfterMs = None;
             }
+          ?time_created:(started_ms state)
+          ?time_first_token:turn.Turn.time_first_token
+          ?time_streamed:turn.Turn.time_streamed
+          ~time_completed:(Message.now_ms ())
           ~agent:state.app.tui.agent ~model:(model_ref state)
           (Turn.content turn)
       in

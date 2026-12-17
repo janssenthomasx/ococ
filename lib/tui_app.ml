@@ -339,14 +339,25 @@ let tabs_vertical state =
 let is_home state =
   Session.history (tui state).Tui.session = []
   && not (is_running state)
-  && List.length state.tabs.tabs <= 1
+  &&
+  match
+    List.find_opt
+      (fun (tab : Tui_sidebar.tab) ->
+        tab.session_id = state.tabs.Tui_sidebar.active)
+      state.tabs.Tui_sidebar.tabs
+  with
+  | Some tab -> tab.draft || tab.title = None
+  | None -> true
 
 let layout_of ~width state =
   let width = max 1 width in
   let home = is_home state in
   let vertical = tabs_vertical state in
   let tabs_width =
-    if state.tabs.tabs = [] || home || not vertical then 0
+    if
+      state.tabs.tabs = [] || not vertical
+      || (home && List.length state.tabs.tabs <= 1)
+    then 0
     else if Tui_sidebar.tabs_fit_vertically width then
       Tui_sidebar.sidebar_width
     else Tui_sidebar.tabs_compact_width
@@ -361,7 +372,8 @@ let layout_of ~width state =
   {
     tabs_width;
     tabs_horizontal =
-      state.tabs.tabs <> [] && (not home) && not vertical;
+      state.tabs.tabs <> [] && not vertical
+      && ((not home) || List.length state.tabs.tabs > 1);
     sidebar_width;
     content_width = max 1 (width - tabs_width - sidebar_width);
   }
@@ -721,7 +733,35 @@ let switch_session state session =
           title_pending = session.title = None;
         })
   in
-  let tabs, _ = Tui_sidebar.activate state.tabs (Session.id session) in
+  let tabs =
+    if
+      List.exists
+        (fun (tab : Tui_sidebar.tab) ->
+          tab.session_id = Session.id session)
+        state.tabs.Tui_sidebar.tabs
+    then fst (Tui_sidebar.activate state.tabs (Session.id session))
+    else if Session.history session = [] then
+      (* session.new lands on the home draft tab *)
+      {
+        state.tabs with
+        Tui_sidebar.tabs =
+          state.tabs.Tui_sidebar.tabs
+          @ [
+              Tui_sidebar.make_tab
+                ~title:Tui_sidebar.new_session_tab_title ~draft:true
+                (Session.id session);
+            ];
+        active = Session.id session;
+      }
+    else
+      {
+        state.tabs with
+        Tui_sidebar.tabs =
+          state.tabs.Tui_sidebar.tabs
+          @ [ Tui_sidebar.make_tab ?title:session.title (Session.id session) ];
+        active = Session.id session;
+      }
+  in
   { state with tabs }
 
 (* --- dialogs --- *)
@@ -3729,7 +3769,11 @@ let prompt_lines ?color ~width ~height state =
   let max_lines = max 6 (height / 3) in
   let text_lines =
     if state.input.text = "" then
-      let placeholder = Tui.placeholder_text tui in
+      (* placeholders are passed only by routes/home.tsx; the
+         session prompt has none *)
+      let placeholder =
+        if is_home state then Tui.placeholder_text tui else ""
+      in
       [
         line
           (Tui.truncate inner placeholder)
@@ -3781,7 +3825,7 @@ let content_lines_inner ?color ~width ~height state =
        session prompt spans the content column *)
     let home = is_home state in
     let prompt_width = if home then min width 75 else width in
-    let prompt_left = (width - prompt_width) / 2 in
+    let prompt_left = (width - prompt_width + 1) / 2 in
     let center_prompt lines =
       if prompt_width = width then lines
       else
@@ -3884,20 +3928,83 @@ let content_lines_inner ?color ~width ~height state =
         else state.screens.highlights_version
       in
       let home_footer =
-        if height >= 14 && width >= 64 then
-          let label =
-            styled ?color state ~fg:(tui state).Tui.theme.text_muted version
+        if height >= 14 && width >= 44 then
+          let theme = (tui state).Tui.theme in
+          (* feature-plugins/home/footer.tsx: MCP status left,
+             version right *)
+          let mcp_left =
+            if state.mcp_servers = [] then ""
+            else
+              let failed =
+                List.length
+                  (List.filter
+                     (fun (server : Tui_dialogs.mcp_server) ->
+                       server.status = "failed")
+                     state.mcp_servers)
+              in
+              let connected =
+                List.length
+                  (List.filter
+                     (fun (server : Tui_dialogs.mcp_server) ->
+                       server.status = "connected")
+                     state.mcp_servers)
+              in
+              let dot_fg =
+                if failed > 0 then theme.text_feedback_error.base
+                else if connected > 0 then
+                  theme.text_feedback_success.base
+                else theme.text_muted
+              in
+              let label =
+                if failed > 0 then
+                  Printf.sprintf "%d MCP failed" failed
+                else Printf.sprintf "%d MCP" connected
+              in
+              "  "
+              ^ styled ?color state ~fg:dot_fg "⊙ "
+              ^ styled ?color state ~fg:theme.text_base label
+              ^ if width >= 64 then
+                  " " ^ styled ?color state ~fg:theme.text_muted "/mcps"
+                else ""
+          in
+          let mcp_visible =
+            if state.mcp_servers = [] then ""
+            else
+              let failed =
+                List.length
+                  (List.filter
+                     (fun (server : Tui_dialogs.mcp_server) ->
+                       server.status = "failed")
+                     state.mcp_servers)
+              in
+              let connected =
+                List.length
+                  (List.filter
+                     (fun (server : Tui_dialogs.mcp_server) ->
+                       server.status = "connected")
+                     state.mcp_servers)
+              in
+              "  ⊙ "
+              ^ (if failed > 0 then
+                   Printf.sprintf "%d MCP failed" failed
+                 else Printf.sprintf "%d MCP" connected)
+              ^ if width >= 64 then " /mcps" else ""
+          in
+          let version_visible = if width >= 64 then version else "" in
+          let gap =
+            max 0
+              (width - 2 - Tui.text_width mcp_visible
+             - Tui.text_width version_visible)
           in
           Tui.pad width
-            (String.make
-               (max 0 (width - 2 - Tui.text_width version))
-               ' '
-            ^ label)
+            (mcp_left
+            ^ String.make gap ' '
+            ^ styled ?color state ~fg:theme.text_muted version_visible)
         else Tui.pad width ""
       in
       let avail = max 0 (height - 3) in
       let slack = max 0 (avail - List.length block) in
-      let top = min slack (max 0 ((slack - 3) / 2) + 3) in
+      let top = min slack (max 0 ((slack - 3) / 2) + 4) in
       let bottom_spacer = slack - top in
       let lines =
         List.init top (fun _ -> Tui.pad width "")
@@ -4297,8 +4404,9 @@ let render_lines ?color ~width ~height state =
       in
       let body =
         List.init body_height (fun i ->
-            List.nth tabs_lines i ^ List.nth content i
-            ^ List.nth sidebar_lines i)
+            pad_line layout.tabs_width (List.nth tabs_lines i)
+            ^ pad_line layout.content_width (List.nth content i)
+            ^ pad_line layout.sidebar_width (List.nth sidebar_lines i))
       in
       let lines =
         if strip = 1 then
@@ -6939,14 +7047,16 @@ let cursor_of_state state =
         in
         let avail = max 0 (height state - 3) in
         let slack = max 0 (avail - block) in
-        let top = min slack (max 0 ((slack - 3) / 2) + 3) in
+        let top = min slack (max 0 ((slack - 3) / 2) + 4) in
         top + logo + 2 + update_rows + autocomplete + composer + 1
         + visible_index
       else
         (if layout.tabs_horizontal then 1 else 0)
         + height state - 6 - (shown - 1 - visible_index)
     in
-    let home_left = if home then (content - min content 75) / 2 else 0 in
+    let home_left =
+      if home then (content - min content 75 + 1) / 2 else 0
+    in
     let x = layout.tabs_width + home_left + 1 + padding + col in
     Some
       ( min x (max 0 (width state - 1)),

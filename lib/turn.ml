@@ -378,6 +378,8 @@ type state = {
   mutable output : bool;
   mutable usage : usage option;
   mutable terminal : finish_details option;
+  mutable time_first_token : int64 option;
+  mutable time_streamed : int64 option;
   mutable tool_input_text : (string, Buffer.t) Hashtbl.t;
 }
 
@@ -391,6 +393,8 @@ let empty () =
     output = false;
     usage = None;
     terminal = None;
+    time_first_token = None;
+    time_streamed = None;
     tool_input_text = Hashtbl.create 4;
   }
 
@@ -513,9 +517,19 @@ let reset_step state =
   state.invalid <- [];
   state.output <- false;
   state.usage <- None;
-  state.terminal <- None
+  state.terminal <- None;
+  state.time_first_token <- None;
+  state.time_streamed <- None
 
 let reduce state event =
+  (match event with
+   | Text_delta { text; _ } | Reasoning_delta { text; _ }
+   | Tool_input_delta { text; _ }
+     when text <> "" && state.time_first_token = None ->
+       state.time_first_token <- Some (Message.now_ms ())
+   | Step_finish _ | Finish _ ->
+       state.time_streamed <- Some (Message.now_ms ())
+   | _ -> ());
   (match event with
    | Raw _ -> ()
    | Step_start _ ->
@@ -738,6 +752,8 @@ type result = {
   tokens : Message.tokens;
   finish : finish_details;
   invalid : (string * string * string) list;
+  time_first_token : int64 option;
+  time_streamed : int64 option;
 }
 
 (* ResponseFold.complete / loop collect: only after terminal finish.
@@ -753,6 +769,11 @@ let complete state =
           tokens = tokens_of_usage state.usage;
           finish;
           invalid = state.invalid;
+          time_first_token = state.time_first_token;
+          time_streamed =
+            (match state.time_streamed with
+             | Some _ as streamed -> streamed
+             | None -> Some (Message.now_ms ()));
         }
 
 let partial_text state = if state.output then Some (text state) else None

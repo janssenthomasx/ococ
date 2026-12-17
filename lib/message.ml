@@ -195,8 +195,12 @@ type base = {
 
 let now_ms () = Int64.of_float (Unix.gettimeofday () *. 1000.)
 
-let base ?metadata () =
-  { id = create_id (); metadata; time_created = now_ms () }
+let base ?metadata ?time_created () =
+  {
+    id = create_id ();
+    metadata;
+    time_created = Option.value time_created ~default:(now_ms ());
+  }
 
 (* Location.Ref (schema/src/location.ts) *)
 type location_ref = { directory : string; workspaceID : string option }
@@ -326,10 +330,11 @@ let synthetic ?metadata ?description text =
   Synthetic { base = base ?metadata (); text; description }
 
 let assistant ?metadata ?credentialID ?finish ?rawFinish ?cost ?tokens
-    ?error ~agent ~model content =
+    ?error ?time_created ?time_first_token ?time_streamed ?time_completed
+    ~agent ~model content =
   Assistant
     {
-      base = base ?metadata ();
+      base = base ?metadata ?time_created ();
       agent;
       model;
       credentialID;
@@ -339,9 +344,9 @@ let assistant ?metadata ?credentialID ?finish ?rawFinish ?cost ?tokens
       cost;
       tokens;
       error;
-      time_first_token = None;
-      time_streamed = None;
-      time_completed = None;
+      time_first_token;
+      time_streamed;
+      time_completed;
     }
 
 let assistant_text ?metadata ?credentialID ?finish ?cost ?tokens ~agent

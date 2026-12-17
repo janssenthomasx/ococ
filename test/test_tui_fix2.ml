@@ -26,7 +26,7 @@ let type_text state text =
   !state
 
 let () =
-  let session = Session.create_new ~title:"Fix" () in
+  let session = Session.create_new () in
   let tui =
     Tui.create ~model:"big-pickle" ~provider:"opencode"
       ~directory:"/tmp" ~color_enabled:false session
@@ -55,13 +55,12 @@ let () =
   assert (contains (List.nth lines (input_index - 1)) "┃");
   assert (contains (List.nth lines (input_index + 1)) "┃");
   assert (contains (List.nth lines (input_index + 3)) "╹▀▀");
-  (* home prompt centered max 75 inside the content column:
-     tabs 42 + (78-75)/2 = 43 *)
-  assert (String.sub input_row 43 3 = "┃");
+  (* home prompt centered max 75: (120-75+1)/2 = 23 *)
+  assert (String.sub input_row 23 3 = "┃");
   (match Tui_app.cursor_of_state state with
    | Some (x, y) ->
        assert (y = input_index);
-       assert (x = 43 + 1 + 2)
+       assert (x = 23 + 1 + 2)
    | None -> assert false);
   (* typing replaces the placeholder entirely *)
   let state = type_text state "hi" in
@@ -74,10 +73,10 @@ let () =
   (match Tui_app.cursor_of_state state with
    | Some (x, y) ->
        assert (y = input_index);
-       assert (x = 43 + 1 + 2 + 2)
+       assert (x = 23 + 1 + 2 + 2)
    | None -> assert false);
   (* submit: user message enters the transcript waterfall, input
-     clears and the placeholder returns *)
+     clears; the session prompt has no placeholder *)
   let enter =
     let filter = Notty.Unescape.create () in
     let b = Bytes.of_string "\r" in
@@ -92,11 +91,10 @@ let () =
   assert (state.input.text = "");
   let text = render state in
   assert (contains text "┃  hi");
-  assert (contains text "Ask anything");
+  assert (not (contains text "Ask anything"));
   let lines =
     Tui_app.render_lines ~color:false ~width:120 ~height:40 state
   in
-  (* session prompt spans the content column again (tabs 42) *)
-  assert (contains (List.nth lines 35) "Ask anything");
-  assert (String.sub (List.nth lines 35) 42 3 = "┃");
+  (* session prompt spans the content column, input row blank *)
+  assert (String.sub (List.nth lines 35) 2 3 = "┃");
   print_endline "test_tui_fix2 ok"

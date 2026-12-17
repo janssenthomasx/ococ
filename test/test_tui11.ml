@@ -185,6 +185,7 @@ let () =
           title = Some ("Tab " ^ string_of_int i);
           detail = "";
           busy = false;
+          draft = false;
           unread = None;
         })
   in

@@ -272,7 +272,7 @@ let mcp_section ?color ~width s =
               | Disabled | Pending_mcp -> s.theme.text_muted
             in
             let label = mcp_status_label m.status in
-            let inner = max 0 (width - 2) in
+            let inner = max 0 (width - 4) in
             let name_width = max 0 (inner - 2 - 1 - text_width label) in
             let name = truncate name_width m.name in
             let gap = max 1 (inner - 2 - text_width name - text_width label) in
@@ -287,7 +287,8 @@ let mcp_section ?color ~width s =
                   (if m.status = Failed then
                      s.theme.text_feedback_error.base
                    else s.theme.text_muted)
-                ~bg label)
+                ~bg label
+            ^ styled ?color s ~bg "  ")
           list
     in
     sidebar_line ?color ~width s s.theme.text_base true header :: rows
@@ -427,14 +428,115 @@ type tab = {
   detail : string; (* project [⎇ branch], sessionTabDetail *)
   unread : unread option;
   busy : bool;
+  draft : bool; (* home new-session tab, label "+" *)
 }
 
 let new_session_tab_title = "New session"
 
-let make_tab ?title ?(detail = "") ?unread ?(busy = false) session_id =
-  { session_id; title; detail; unread; busy }
+let make_tab ?title ?(detail = "") ?unread ?(busy = false)
+    ?(draft = false) session_id =
+  { session_id; title; detail; unread; busy; draft }
 
 let tab_title tab = Option.value tab.title ~default:"Untitled session"
+
+(* context/session-tabs.tsx storage: state/<channel>/tui/tabs.json
+   {global:{tabs,unread}, cwd:{<directory>:{tabs,unread}}}; tabs
+   scope defaults to cwd. Draft tabs are never stored. *)
+let tabs_file_path () =
+  let state = (Global_paths.of_env Sys.getenv_opt).Global_paths.state in
+  Filename.concat state "latest/tui/tabs.json"
+
+let read_tabs_file path =
+  try
+    let channel = open_in_bin path in
+    let text = really_input_string channel (in_channel_length channel) in
+    close_in channel;
+    (match Json.parse text with Ok json -> Some json | Error _ -> None)
+  with _ -> None
+
+let tabs_of_json json =
+  match json with
+  | Some (Json.Array items) ->
+      List.filter_map
+        (fun item ->
+          match Option.bind (Json.find "sessionID" item) Json.as_string with
+          | Some session_id when session_id <> "" ->
+              Some
+                (make_tab
+                   ?title:
+                     (Option.bind (Json.find "title" item) Json.as_string)
+                   session_id)
+          | _ -> None)
+        items
+  | _ -> []
+
+let load_stored_tabs ?path ~directory () =
+  let path = Option.value path ~default:(tabs_file_path ()) in
+  match read_tabs_file path with
+  | None -> []
+  | Some json -> (
+      match Json.find "cwd" json with
+      | Some cwd -> (
+          match Json.find directory cwd with
+          | Some entry -> tabs_of_json (Json.find "tabs" entry)
+          | None -> [])
+      | None -> [])
+
+let save_stored_tabs ?path ~directory tabs =
+  let path = Option.value path ~default:(tabs_file_path ()) in
+  let stored = List.filter (fun tab -> not tab.draft) tabs in
+  let encode_tabs tabs =
+    Json.Array
+      (List.map
+         (fun tab ->
+           Json.Object
+             (("sessionID", Json.String tab.session_id)
+              ::
+              (match tab.title with
+               | Some title -> [ ("title", Json.String title) ]
+               | None -> [])))
+         tabs)
+  in
+  let existing =
+    match read_tabs_file path with
+    | Some (Json.Object fields) -> fields
+    | _ -> []
+  in
+  let global =
+    Option.value (List.assoc_opt "global" existing)
+      ~default:
+        (Json.Object [ ("tabs", Json.Array []); ("unread", Json.Object []) ])
+  in
+  let cwd_fields =
+    match List.assoc_opt "cwd" existing with
+    | Some (Json.Object fields) -> fields
+    | _ -> []
+  in
+  let entry =
+    Json.Object
+      [ ("tabs", encode_tabs stored); ("unread", Json.Object []) ]
+  in
+  let cwd_fields =
+    (directory, entry)
+    :: List.filter (fun (name, _) -> name <> directory) cwd_fields
+  in
+  let json =
+    Json.Object
+      [ ("global", global); ("cwd", Json.Object cwd_fields) ]
+  in
+  try
+    let dir = Filename.dirname path in
+    let rec mkdir_p dir =
+      if dir <> "" && dir <> "." && not (Sys.file_exists dir) then begin
+        mkdir_p (Filename.dirname dir);
+        try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ()
+      end
+    in
+    mkdir_p dir;
+    let channel = open_out_bin path in
+    output_string channel (Json.to_string json);
+    close_out channel
+  with _ -> ()
 
 let tab_detail ~project ~current ~default_branch ~worktree =
   let branch =
@@ -873,10 +975,12 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
     let fg = if selected then theme.text_base else theme.text_muted in
     let title = Option.value tab.title ~default:new_session_tab_title in
     let marker =
-      match tab.unread with
-      | Some Error_unread -> "\u{25cf}"
-      | Some Activity -> "\u{25aa}"
-      | None -> if tab.busy then "\u{25cf}" else " "
+      if tab.draft then "+"
+      else
+        match tab.unread with
+        | Some Error_unread -> "\u{25cf}"
+        | Some Activity -> "\u{25aa}"
+        | None -> if tab.busy then "\u{25cf}" else " "
     in
     let prefix = " " ^ marker ^ " " in
     let is_hovered = hovered = Some tab.session_id in
@@ -910,12 +1014,16 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
     else ""
   in
   let cells = List.map cell visible in
+  (* the home draft tab is the add affordance; no extra + button *)
+  let has_draft = List.exists (fun tab -> tab.draft) tabs in
   let add =
-    Tui_theme.style ~enabled ~fg:theme.text_muted ~bg:theme.background_base
-      " + "
+    if has_draft then ""
+    else
+      Tui_theme.style ~enabled ~fg:theme.text_muted
+        ~bg:theme.background_base " + "
   in
   let line = before_text ^ String.concat "" cells ^ after_text ^ add in
-  let used = markers + (cell_width * count) + 3 in
+  let used = markers + (cell_width * count) + if has_draft then 0 else 3 in
   let pad = max 0 (width - used) in
   truncate width
     (line

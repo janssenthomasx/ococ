@@ -94,7 +94,7 @@ let () =
   assert (logo_row > 5);
   assert (prompt_row > logo_row);
   assert (prompt_row < 34);
-  assert (contains (List.nth lines 39) "shift+tab");
+  assert (find "shift+tab" = prompt_row + 4);
   (* cursor sits on the prompt input row *)
   (match Tui_app.cursor_of_state state with
    | Some (_, row) -> assert (row = prompt_row)

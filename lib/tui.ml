@@ -211,7 +211,7 @@ let logo_segment ?color state fg bold segment =
 let logo_line ?color ~width state index =
   let left = List.nth logo_left index and right = List.nth logo_right index in
   let visible = text_width left + 1 + text_width right in
-  let left_pad = max 0 ((width - visible) / 2) in
+  let left_pad = max 0 ((width - visible + 1) / 2) in
   let rendered =
     String.make left_pad ' '
     ^ logo_segment ?color state state.theme.text_muted false left
@@ -424,9 +424,14 @@ let footer_line ?color ~width state =
   let location =
     if directory = "" then ""
     else
+      let shown =
+        Tui_util.abbreviate_home
+          ~home:(Option.value (Sys.getenv_opt "HOME") ~default:"")
+          directory
+      in
       match git_branch directory with
-      | Some branch -> directory ^ ":" ^ branch
-      | None -> directory
+      | Some branch -> shown ^ ":" ^ branch
+      | None -> shown
   in
   if location = "" then
     String.make (max 0 (width - text_width hints_visible)) ' ' ^ hints

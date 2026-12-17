@@ -262,8 +262,8 @@ let usage_of_session session =
     (Session.history session);
   (!tokens, !cost)
 
-let sidebar_of ?context_limit ?(mcp_servers = []) ~directory ~theme
-    ~color_enabled session =
+let sidebar_of ?context_limit ?(mcp_servers = []) ?(onboarding = false)
+    ~directory ~theme ~color_enabled session =
   let tokens, cost = usage_of_session session in
   let percent =
     match (tokens, context_limit) with
@@ -291,10 +291,16 @@ let sidebar_of ?context_limit ?(mcp_servers = []) ~directory ~theme
   Tui_sidebar.create_sidebar
     ~title:(Option.value session.Session.title ~default:"Untitled session")
     ~title_pending:(session.title = None) ?tokens ?percent ~cost ~mcp
+    ~onboarding
     ~directory:
-      (match Tui.git_branch directory with
-       | Some branch -> directory ^ ":" ^ branch
-       | None -> directory)
+      (let shown =
+         Tui_util.abbreviate_home
+           ~home:(Option.value (Sys.getenv_opt "HOME") ~default:"")
+           directory
+       in
+       match Tui.git_branch directory with
+       | Some branch -> shown ^ ":" ^ branch
+       | None -> shown)
     ~theme ~color_enabled ()
 
 let data_of ?(commands = Tui_dialog.default_commands)
@@ -348,6 +354,15 @@ let data_of ?(commands = Tui_dialog.default_commands)
             snapshot.models)
         catalog;
   }
+
+(* sidebar/footer.tsx: getting-started card while no provider is
+   connected (free models alone do not count) *)
+let onboarding_of data =
+  not
+    (List.exists
+       (fun (model : Tui_dialog.model_entry) ->
+         not (model.free && model.provider_id = "opencode"))
+       data.models)
 
 (* --- state construction --- *)
 
@@ -407,9 +422,32 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
   let sidebar =
     sidebar_of
       ?context_limit:tui.context_limit ~mcp_servers:data.mcp_servers
-      ~directory ~theme ~color_enabled:tui.color_enabled session
+      ~onboarding:(onboarding_of data) ~directory ~theme
+      ~color_enabled:tui.color_enabled session
   in
-  Tui_app.create ?width ?height ~sidebar ~candidates:data.candidates
+  let tabs =
+    let stored = Tui_sidebar.load_stored_tabs ~directory () in
+    let session_id = Session.id session in
+    let tabs =
+      if
+        List.exists
+          (fun (tab : Tui_sidebar.tab) -> tab.session_id = session_id)
+          stored
+      then stored
+      else if Session.history session = [] then
+        stored
+        @ [
+            Tui_sidebar.make_tab ~title:Tui_sidebar.new_session_tab_title
+              ~draft:true session_id;
+          ]
+      else
+        stored
+        @ [ Tui_sidebar.make_tab ?title:session.Session.title session_id ]
+    in
+    Tui_sidebar.create_tabs ~theme ~color_enabled:tui.color_enabled tabs
+      session_id
+  in
+  Tui_app.create ?width ?height ~sidebar ~tabs ~candidates:data.candidates
     ~commands:data.commands ~models:data.models ~agents:data.agents
     ~agent_colors:data.agent_colors
     ~sessions:data.sessions ~integrations:data.integrations
@@ -479,11 +517,48 @@ let refresh_data state data =
     |> fun s -> { s with Tui_app.model_variants = data.model_variants }
     |> fun s ->
     let tui = Tui_app.tui s in
+    (* session tab follows the live session: draft becomes real
+       once it has history, title tracks title generation *)
+    let session = tui.Tui.session in
+    let session_id = Session.id session in
+    let has_history = Session.history session <> [] in
+    let tabs =
+      List.map
+        (fun (tab : Tui_sidebar.tab) ->
+          if tab.session_id <> session_id then tab
+          else if has_history then
+            {
+              tab with
+              Tui_sidebar.draft = false;
+              title =
+                (match session.Session.title with
+                 | Some _ as title -> title
+                 | None -> if tab.draft then None else tab.title);
+            }
+          else tab)
+        s.Tui_app.tabs.Tui_sidebar.tabs
+    in
+    let tabs =
+      if
+        has_history
+        && not
+             (List.exists
+                (fun (tab : Tui_sidebar.tab) ->
+                  tab.session_id = session_id)
+                tabs)
+      then
+        tabs
+        @ [ Tui_sidebar.make_tab ?title:session.Session.title session_id ]
+      else tabs
+    in
+    Tui_sidebar.save_stored_tabs ~directory:tui.Tui.directory tabs;
     {
       s with
+      Tui_app.tabs = { s.Tui_app.tabs with Tui_sidebar.tabs };
       Tui_app.sidebar =
         sidebar_of ?context_limit:tui.Tui.context_limit
-          ~mcp_servers:data.mcp_servers ~directory:tui.Tui.directory
+          ~mcp_servers:data.mcp_servers
+          ~onboarding:(onboarding_of data) ~directory:tui.Tui.directory
           ~theme:tui.Tui.theme ~color_enabled:tui.Tui.color_enabled
           tui.Tui.session;
     }
@@ -917,8 +992,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          draw ~force:true ();
          let timeout =
            if !state.Tui_app.terminal_active then Some 0.05
-           else if !connect_polling then Some 0.5
-           else None
+           else Some 0.5
          in
          let event = Tui_notty.reader_event ?timeout reader term in
          match event with
@@ -937,6 +1011,14 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                state := next;
                connect_polling := active
              end;
+             (* title generation lands beside the turn; pick it up
+                when it arrives instead of waiting for a keypress *)
+             (let session = (Tui_app.tui !state).Tui.session in
+              match session.Session.title with
+              | Some title
+                when title <> !state.Tui_app.sidebar.Tui_sidebar.title ->
+                  refresh ()
+              | _ -> ());
              loop ()
          | Some event ->
          let next, action = Tui_app.step_term_event !state event in

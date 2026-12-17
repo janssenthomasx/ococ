@@ -97,6 +97,224 @@ let duration_ms input =
     Printf.sprintf "%dh %dm" (input / 3600000) (input mod 3600000 / 60000)
   else Printf.sprintf "%dd %dh" (input / 86400000) (input mod 86400000 / 3600000)
 
+(* util/session-turn.ts: duration from the prompt that started the
+   turn to completion; tokensPerSecond over streamed windows with
+   the hidden-reasoning and decode-rate guards. *)
+let turn_input_index messages end_index legacy =
+  let rec go index input =
+    if index < 0 then input
+    else
+      match List.nth messages index with
+      | Message.Idle _ -> input
+      | Message.User _ | Message.Synthetic _ ->
+          if legacy then index else go (index - 1) index
+      | _ -> go (index - 1) input
+  in
+  go (end_index - 1) (-1)
+
+let turn_legacy messages =
+  not (List.exists (function Message.Idle _ -> true | _ -> false) messages)
+
+let turn_duration messages (message : Message.t) =
+  match message with
+  | Message.Assistant { time_completed = Some completed; base; _ } ->
+      let index =
+        let rec find i = function
+          | [] -> List.length messages
+          | item :: rest ->
+              if Message.id item = base.id then i else find (i + 1) rest
+        in
+        find 0 messages
+      in
+      let input_index =
+        turn_input_index messages index (turn_legacy messages)
+      in
+      let start =
+        if input_index >= 0 then
+          Message.time_created (List.nth messages input_index)
+        else base.time_created
+      in
+      let duration = Int64.to_int (Int64.sub completed start) in
+      if duration > 0 then Some duration else None
+  | _ -> None
+
+let turn_tokens_per_second messages (message : Message.t) =
+  let index =
+    let rec find i = function
+      | [] -> List.length messages
+      | item :: rest ->
+          if Message.id item = Message.id message then i
+          else find (i + 1) rest
+    in
+    find 0 messages
+  in
+  let end_index = if index >= List.length messages then List.length messages else index + 1 in
+  let start = turn_input_index messages end_index (turn_legacy messages) in
+  let steps =
+    messages
+    |> List.filteri (fun i _ -> i > start && i < end_index)
+    |> List.filter_map (function
+         | Message.Assistant _ as step -> Some step
+         | _ -> None)
+  in
+  let step_tokens = function
+    | Message.Assistant { tokens = Some tokens; _ } ->
+        tokens.Message.output +. tokens.Message.reasoning
+    | _ -> 0.
+  in
+  let hidden_reasoning = function
+    | Message.Assistant { tokens = Some tokens; content; _ }
+      when tokens.Message.reasoning > 0. ->
+        let streamed =
+          List.fold_left
+            (fun total part ->
+              match part with
+              | Message.Reasoning { text; _ } ->
+                  total + String.length text
+              | _ -> total)
+            0 content
+        in
+        float_of_int streamed < tokens.Message.reasoning *. 0.5
+    | _ -> false
+  in
+  let durations =
+    List.filter_map
+      (function
+        | Message.Assistant
+            { base; time_first_token; time_streamed = Some streamed; _ }
+          as step ->
+            let request =
+              max 0 (Int64.to_int (Int64.sub streamed base.time_created))
+            in
+            Some
+              (match time_first_token with
+               | None -> request
+               | Some _ when hidden_reasoning step -> request
+               | Some first ->
+                   let decode =
+                     max 0 (Int64.to_int (Int64.sub streamed first))
+                   in
+                   if step_tokens step > float_of_int decode /. 1000. *. 3000.
+                   then request
+                   else decode)
+        | _ -> None)
+      steps
+  in
+  if steps = [] || List.length durations <> List.length steps then None
+  else
+    let output =
+      List.fold_left (fun total step -> total +. step_tokens step) 0. steps
+    in
+    let total = List.fold_left ( + ) 0 durations in
+    if output <= 0. || total <= 0 then None
+    else Some (output /. (float_of_int total /. 1000.))
+
+(* One pass over history: id -> (duration, tokensPerSecond) for
+   every assistant message, same SessionTurn semantics with
+   incremental per-turn aggregates (long-session frame cost). *)
+let turn_metrics_map messages =
+  let map = Hashtbl.create 64 in
+  let legacy = turn_legacy messages in
+  let input_time = ref None in
+  let output_sum = ref 0. in
+  let duration_sum = ref 0 in
+  let all_streamed = ref true in
+  let step_count = ref 0 in
+  let reset () =
+    output_sum := 0.;
+    duration_sum := 0;
+    all_streamed := true;
+    step_count := 0
+  in
+  List.iter
+    (fun message ->
+      match message with
+      | Message.Idle _ ->
+          if not legacy then begin
+            input_time := None;
+            reset ()
+          end
+      | Message.User _ | Message.Synthetic _ ->
+          input_time := Some (Message.time_created message);
+          reset ()
+      | Message.Assistant
+          {
+            base;
+            tokens;
+            content;
+            time_first_token;
+            time_streamed;
+            time_completed;
+            _;
+          } ->
+          incr step_count;
+          let step_tokens =
+            match tokens with
+            | Some tokens -> tokens.Message.output +. tokens.Message.reasoning
+            | None -> 0.
+          in
+          output_sum := !output_sum +. step_tokens;
+          (match time_streamed with
+           | None -> all_streamed := false
+           | Some streamed ->
+               let request =
+                 max 0 (Int64.to_int (Int64.sub streamed base.time_created))
+               in
+               let hidden =
+                 match tokens with
+                 | Some tokens when tokens.Message.reasoning > 0. ->
+                     let streamed_chars =
+                       List.fold_left
+                         (fun total part ->
+                           match part with
+                           | Message.Reasoning { text; _ } ->
+                               total + String.length text
+                           | _ -> total)
+                         0 content
+                     in
+                     float_of_int streamed_chars
+                     < tokens.Message.reasoning *. 0.5
+                 | _ -> false
+               in
+               let duration =
+                 match time_first_token with
+                 | None -> request
+                 | Some _ when hidden -> request
+                 | Some first ->
+                     let decode =
+                       max 0
+                         (Int64.to_int (Int64.sub streamed first))
+                     in
+                     if
+                       step_tokens
+                       > float_of_int decode /. 1000. *. 3000.
+                     then request
+                     else decode
+               in
+               duration_sum := !duration_sum + duration);
+          let duration =
+            match time_completed with
+            | Some completed ->
+                let start =
+                  Option.value !input_time ~default:base.time_created
+                in
+                let value = Int64.to_int (Int64.sub completed start) in
+                if value > 0 then Some value else None
+            | None -> None
+          in
+          let tps =
+            if
+              (not !all_streamed) || !output_sum <= 0.
+              || !duration_sum <= 0
+            then None
+            else
+              Some (!output_sum /. (float_of_int !duration_sum /. 1000.))
+          in
+          Hashtbl.replace map (Message.id message) (duration, tps)
+      | _ -> ())
+    messages;
+  map
+
 let styled ~color theme = Tui_theme.style ~enabled:color ~fg:theme
 
 (* Word-wrap plain text to [width] code points, preserving explicit
@@ -1573,7 +1791,8 @@ let user_lines ?(color = true) ?(theme = Tui_theme.default)
   | _ -> []
 
 let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
-    ?(agent_index = 0) ?model_name ?duration ~width (message : Message.t) =
+    ?(agent_index = 0) ?model_name ?duration ?tokens_per_second ~width
+    (message : Message.t) =
   match message with
   | Message.Assistant { agent; model; error; _ } ->
       let interrupted =
@@ -1617,6 +1836,9 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
            | Some d when width < 28 || width >= 36 ->
                muted (" · " ^ duration_ms d)
            | _ -> "")
+        ^ (match tokens_per_second with
+           | Some value -> muted (Printf.sprintf " · %.1f tok/s" value)
+           | None -> "")
         ^ (if interrupted then muted " · interrupted" else "")
       in
       error_lines @ [ footer ]
@@ -1631,7 +1853,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Hide) ?(expanded_reasoning = false)
     ?(expanded_groups = []) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
-    ?duration ~width (message : Message.t) =
+    ?duration ?tokens_per_second ~width (message : Message.t) =
   match message with
   | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
   | Message.Assistant { content; base; time_completed; _ } ->
@@ -1695,8 +1917,9 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
         | None, None -> None
       in
       parts
+      @ (if parts = [] then [] else [ "" ])
       @ assistant_footer_lines ~color ~theme ~agent_index ?model_name
-          ?duration ~width message
+          ?duration ?tokens_per_second ~width message
   | Message.AgentSelected { agent; previous; _ } ->
       let text =
         match previous with
@@ -1930,13 +2153,35 @@ let message_chunks ?color ?theme ?thinking ?expanded_reasoning
       (Option.value model_name ~default:"")
       (match duration with Some d -> string_of_int d | None -> "")
   in
+  let metrics = turn_metrics_map messages in
+  let metric_of message =
+    Option.value (Hashtbl.find_opt metrics (Message.id message))
+      ~default:(None, None)
+  in
   let render_one message =
+    let metric_duration, tokens_per_second = metric_of message in
+    let duration =
+      match duration with
+      | Some _ as duration -> duration
+      | None -> metric_duration
+    in
     message_lines ?color ?theme ?thinking ?expanded_reasoning
       ~expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ~width message
+      ?model_name ?duration ?tokens_per_second ~width message
   in
   messages
   |> List.map (fun message ->
+         let metric_duration, metric_tps = metric_of message in
+         let params =
+           params
+           ^ Printf.sprintf "|%s|%s"
+               (match metric_duration with
+                | Some d -> string_of_int d
+                | None -> "")
+               (match metric_tps with
+                | Some value -> Printf.sprintf "%.1f" value
+                | None -> "")
+         in
          let lines =
            if not (message_static message) then render_one message
            else begin

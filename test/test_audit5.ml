@@ -85,11 +85,11 @@ let () =
   assert (layout.content_width = 120);
   let lines = Tui_app.render_lines ~color:false ~width:120 ~height:40 state in
   assert (List.length lines = 40);
-  assert (find_col (List.nth lines 15) "█▀▀█" = 40);
-  assert (contains (List.nth lines 21) "Ask anything");
-  assert (find_col (List.nth lines 20) "┃" = 22);
-  let footer = List.nth lines 25 in
-  assert (find_col footer "/tmp/audit5/proj" = 22);
+  assert (find_col (List.nth lines 16) "█▀▀█" = 41);
+  assert (contains (List.nth lines 22) "Ask anything");
+  assert (find_col (List.nth lines 21) "┃" = 23);
+  let footer = List.nth lines 26 in
+  assert (find_col footer "/tmp/audit5/proj" = 23);
   assert (contains footer "shift+tab agents");
   assert (find_col footer "shift+tab" > find_col footer "/tmp/audit5/proj");
   assert (contains (List.nth lines 38) "2.5.1");
@@ -123,8 +123,14 @@ let () =
     Tui.create ~directory:dir ~color_enabled:false (Session.create_new ())
   in
   let footer = Tui.footer_line ~color:false ~width:120 tui in
-  assert (contains footer (dir ^ ":master"));
-  assert (find_col footer (dir ^ ":master") = 0);
+  let shown =
+    Tui_util.abbreviate_home
+      ~home:(Option.value (Sys.getenv_opt "HOME") ~default:"")
+      dir
+    ^ ":master"
+  in
+  assert (contains footer shown);
+  assert (find_col footer shown = 0);
   (* free-models dialog variant *)
   let dialog =
     Tui_dialog.model_dialog ~connected:false

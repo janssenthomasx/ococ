@@ -1506,6 +1506,49 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
   in
   let variants : variant list =
     match field "variants" config with
+    | Some (Json.Object fields) ->
+        (* legacy config variants: {<id>: {<settings>}} *)
+        let entries =
+          List.map
+            (fun (variant_id, value) ->
+              match value with
+              | Json.Object entry
+                when List.mem_assoc "settings" entry
+                     || List.mem_assoc "headers" entry
+                     || List.mem_assoc "body" entry ->
+                  Json.Object (("id", Json.String variant_id) :: entry)
+              | _ ->
+                  Json.Object
+                    [
+                      ("id", Json.String variant_id);
+                      ("settings", value);
+                    ])
+            fields
+        in
+        List.fold_left
+          (fun (acc : variant list) entry ->
+            match field_string "id" entry with
+            | None -> acc
+            | Some variant_id ->
+                if
+                  List.exists
+                    (fun (variant : variant) -> variant.id = variant_id)
+                    acc
+                then acc
+                else
+                  acc
+                  @ [
+                      ({
+                         id = variant_id;
+                         settings = field "settings" entry;
+                         headers =
+                           Option.bind (field "headers" entry)
+                             headers_of_json;
+                         body = field "body" entry;
+                       }
+                        : variant);
+                    ])
+          base_variants entries
     | Some (Json.Array entries) ->
         List.fold_left
           (fun (acc : variant list) entry ->

@@ -113,7 +113,7 @@ let () =
   assert (contains text "Other session");
   assert (contains text "123,456 tokens");
   assert (contains text "42% used");
-  assert (contains text "Ask anything");
+  assert (not (contains text "Ask anything"));
   assert (contains text "shift+tab agents");
   assert (contains text "ctrl+p commands");
   let _, narrow = make_state ~width:80 ~height:24 () in

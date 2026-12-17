@@ -5398,7 +5398,135 @@ let wake_mutex = Mutex.create ()
    codemode fetch reads it through this hook. *)
 let compaction_wake_hook : (string -> unit) option ref = ref None
 
+(* session/title.ts: beside the first turn of an untitled root
+   session, the title agent names it (small model preferred,
+   primary fallback); a rename meanwhile wins. *)
+let title_in_flight : (string, unit) Hashtbl.t = Hashtbl.create 16
+let title_mutex = Mutex.create ()
+
+let maybe_generate_title ctx ~session ~model =
+  let untitled =
+    match session.Session.title with
+    | None -> true
+    | Some title -> String.starts_with ~prefix:"New session - " title
+  in
+  let first_user =
+    Session.history session
+    |> List.find_map (function
+         | Message.User _ as message -> Some (Message.text_of message)
+         | _ -> None)
+  in
+  match (session.Session.parentID, untitled, first_user) with
+  | None, true, Some first_text when String.trim first_text <> "" ->
+      Mutex.lock title_mutex;
+      let already = Hashtbl.mem title_in_flight session.Session.id in
+      if not already then
+        Hashtbl.replace title_in_flight session.Session.id ();
+      Mutex.unlock title_mutex;
+      if not already then
+        ignore
+          (Thread.create
+             (fun () ->
+               (try
+                  let agent = agent_info ctx "title" in
+                  let primary = model in
+                  let preferred =
+                    match agent.Agent.model with
+                    | Some (ref : Model_ref.t) ->
+                        Some
+                          {
+                            Message.id = ref.model_id;
+                            providerID = ref.provider_id;
+                            variant = ref.variant;
+                          }
+                    | None -> (
+                        match
+                          Models_catalog.small_model ctx.catalog
+                            primary.Message.providerID
+                        with
+                        | Some (info : Models_catalog.model_info) ->
+                            Some
+                              {
+                                Message.id = info.id;
+                                providerID = info.provider_id;
+                                variant = None;
+                              }
+                        | None -> None)
+                  in
+                  let prompt =
+                    "Here is the first message of the conversation:\n\n<message>\n"
+                    ^ first_text
+                    ^ "\n</message>\n\nReply with only the title."
+                  in
+                  let attempt model_ref =
+                    let text = Buffer.create 128 in
+                    let request : Session_runner.request =
+                      {
+                        session_id = session.Session.id;
+                        agent;
+                        model = model_ref;
+                        step = 1;
+                        attempt = 1;
+                        last_step = false;
+                        system =
+                          (match agent.Agent.system with
+                           | Some system -> [ system ]
+                           | None -> []);
+                        history = [ Message.user prompt ];
+                      }
+                    in
+                    match
+                      Runner_routing.stream
+                        ~on_event:(function
+                          | Turn.Text_delta { text = delta; _ } ->
+                              Buffer.add_string text delta
+                          | _ -> ())
+                        (runner_config ctx) request
+                    with
+                    | Ok _ ->
+                        Buffer.contents text
+                        |> String.split_on_char '\n'
+                        |> List.map String.trim
+                        |> List.find_opt (fun line -> line <> "")
+                    | Error _ -> None
+                  in
+                  let title =
+                    match preferred with
+                    | Some ref when ref <> primary -> (
+                        match attempt ref with
+                        | Some _ as title -> title
+                        | None -> attempt primary)
+                    | _ -> attempt primary
+                  in
+                  match title with
+                  | Some raw ->
+                      let title =
+                        let raw = String.trim raw in
+                        if String.length raw <= 100 then raw
+                        else String.sub raw 0 97 ^ "..."
+                      in
+                      let still_untitled =
+                        match session.Session.title with
+                        | None -> true
+                        | Some current ->
+                            String.starts_with
+                              ~prefix:"New session - " current
+                      in
+                      if title <> "" && still_untitled then begin
+                        session.Session.title <- Some title;
+                        Session.touch session;
+                        persist_session ctx session
+                      end
+                  | None -> ()
+                with _ -> ());
+               Mutex.lock title_mutex;
+               Hashtbl.remove title_in_flight session.Session.id;
+               Mutex.unlock title_mutex)
+             ())
+  | _ -> ()
+
 let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
+  maybe_generate_title ctx ~session ~model;
   stream_turn_depth ?ask ctx ~depth:0 ~overflow_recovered:false ~session
     ~agent_id ~model ~emit
 
@@ -7446,10 +7574,47 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   (* Panel/dialog snapshots re-feed after a turn, a shell command
      and on panel/dialog open (the original reads reactive
      stores); usage follows the live session. *)
+  (* MCP sidebar/dialog feed: location load connects configured
+     servers once; statuses then read from the registry *)
+  let mcp_registry_cache = ref None in
+  let mcp_servers () =
+    let registry =
+      match !mcp_registry_cache with
+      | Some registry -> registry
+      | None ->
+          let registry =
+            Mcp_wiring.of_config ~directory ~version
+              ~apps:(flag_enabled ctx "mcp_apps") ~form_state:ctx.deep
+              ?kv_db:(Option.map Store_wiring.db ctx.wired)
+              ?workspace_id:None ~credentials:ctx.credentials
+              ?identity_service:(identity_service_of ctx)
+              ~identities:
+                (Identity_wire.configured
+                   (Cli_wire.entries_configs ctx.config_entries))
+              ctx.config
+          in
+          if registry.Mcp_wiring.servers <> [] then
+            ignore (Mcp_wiring.connect_all registry);
+          mcp_registry_cache := Some registry;
+          registry
+    in
+    List.map
+      (fun (server : Mcp_wiring.server_state) ->
+        {
+          Tui_dialogs.name = server.name;
+          status = Mcp.status_to_string server.status;
+          error =
+            (match server.status with
+             | Mcp.Failed error | Mcp.Needs_auth error -> Some error
+             | _ -> None);
+          integration_id = server.integration_id;
+        })
+      registry.Mcp_wiring.servers
+  in
   let build_data () =
     let tokens, cost = Tui_wiring.usage_of_session session in
     let env = { env with Tui_data.tokens; cost } in
-    Tui_wiring.data_of ~directory
+    Tui_wiring.data_of ~directory ~mcp_servers:(mcp_servers ())
       ~catalog:
         (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
            ~connected_ids:ctx.connected_ids ctx.catalog)

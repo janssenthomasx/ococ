@@ -2299,6 +2299,29 @@ let normalize_legacy value =
                                  (fun index v -> (index, v))
                                  variants)) )
                        :: List.remove_assoc "variants" fields
+                   | Some (Json.Object variant_fields) ->
+                       (* legacy variants {<id>: {<settings>}} migrate
+                          to the native array form *)
+                       ( "variants",
+                         Json.Array
+                           (List.map
+                              (fun (variant_id, value) ->
+                                match value with
+                                | Json.Object entry
+                                  when List.mem_assoc "settings" entry
+                                       || List.mem_assoc "headers" entry
+                                       || List.mem_assoc "body" entry ->
+                                    Json.Object
+                                      (("id", Json.String variant_id)
+                                       :: entry)
+                                | _ ->
+                                    Json.Object
+                                      [
+                                        ("id", Json.String variant_id);
+                                        ("settings", value);
+                                      ])
+                              variant_fields) )
+                       :: List.remove_assoc "variants" fields
                    | Some _ ->
                        diagnose Invalid
                          [ "providers"; provider; "models"; name;
