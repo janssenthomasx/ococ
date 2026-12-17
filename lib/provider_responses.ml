@@ -1578,6 +1578,7 @@ let on_output_item_done parser events item output_index =
                 result;
                 providerExecuted = Some true;
                 native;
+                metadata = None;
               }
             :: Turn.Tool_call
                  {

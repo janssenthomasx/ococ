@@ -296,6 +296,12 @@ type context = {
   (* Shell selection service (shell/select.ts) fed by the config
      shell observer; [None] keeps the environment default. *)
   shell_select : Shell_select.t option;
+  (* context.progress (session.tool.progress): a running call's
+     metadata, replaced wholesale; codemode execute publishes
+     toolCalls/files while it runs. Mutable like [ask] so the
+     cached codemode host adopts the current turn's surface. *)
+  mutable progress :
+    (id:string -> (string * Message.json) list -> unit) option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
@@ -306,7 +312,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
     ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
-    ?shell_env ?redactor ?media_handler ?tool_output ?shell_select () =
+    ?shell_env ?redactor ?media_handler ?tool_output ?shell_select ?progress
+    () =
   {
     cwd;
     session_id;
@@ -334,6 +341,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     media_handler;
     tool_output;
     shell_select;
+    progress;
   }
 
 let format_file context path =
@@ -420,7 +428,8 @@ exception Declined_call
    Raising here keeps the leaf tools' own "Permission denied"
    strings from replacing the policy settlement, matching
    tool/runtime.ts settleError unwrapping. *)
-let authorize_with_metadata context call ~action ~resources ~metadata ~save =
+let authorize_with_metadata context call ~action ~resources ~metadata
+    ?files ~save () =
   let source =
     Option.map
       (fun message_id -> { Permission.message_id; id = call.id })
@@ -428,7 +437,8 @@ let authorize_with_metadata context call ~action ~resources ~metadata ~save =
   in
   let request =
     Permission.make_request ~session_id:context.session_id ~action ~resources
-      ?save ?source ~metadata ~tool_name:call.name ~tool_input:call.input ()
+      ?save ?source ~metadata ~tool_name:call.name ~tool_input:call.input
+      ?files ()
   in
   match
     Permission.decide ?unattended:context.unattended ~policy:context.policy
@@ -452,7 +462,7 @@ let authorize_with_metadata context call ~action ~resources ~metadata ~save =
       | Permission.Reject, None -> raise Declined_call)
 
 let authorize context call ~action ~resources ~save =
-  authorize_with_metadata context call ~action ~resources ~metadata:[] ~save
+  authorize_with_metadata context call ~action ~resources ~metadata:[] ~save ()
 
 (* Permission.allows, for the edit miss hint disclosure gate. *)
 let allows context ~action ~resources =
@@ -896,8 +906,14 @@ let execute_edit context call input =
        | Error message -> failed call "tool.execution" message
        | Ok tool_input -> (
            let authorize (request : Tool_edit.permission_request) =
-             authorize context call ~action:request.action
-               ~resources:request.resources ~save:(Some request.save)
+             authorize_with_metadata context call ~action:request.action
+               ~resources:request.resources ~metadata:[]
+               ?files:
+                 (Option.map
+                    (fun files ->
+                      Message.Array (List.map diff_json files))
+                    request.files)
+               ~save:(Some request.save) ()
            in
            let target = Tool_edit.resolve_target ~cwd:context.cwd path in
            let allows_read =
@@ -935,8 +951,14 @@ let execute_write context call input =
        | Error message -> failed call "tool.execution" message
        | Ok tool_input -> (
            let authorize (request : Tool_edit.permission_request) =
-             authorize context call ~action:request.action
-               ~resources:request.resources ~save:(Some request.save)
+             authorize_with_metadata context call ~action:request.action
+               ~resources:request.resources ~metadata:[]
+               ?files:
+                 (Option.map
+                    (fun files ->
+                      Message.Array (List.map diff_json files))
+                    request.files)
+               ~save:(Some request.save) ()
            in
            match
              Tool_edit.Write.execute ~cwd:context.cwd ~authorize
@@ -969,8 +991,14 @@ let execute_patch context call input =
        | Error message -> failed call "tool.execution" message
        | Ok tool_input -> (
            let authorize (request : Tool_edit.permission_request) =
-             authorize context call ~action:request.action
-               ~resources:request.resources ~save:(Some request.save)
+             authorize_with_metadata context call ~action:request.action
+               ~resources:request.resources ~metadata:[]
+               ?files:
+                 (Option.map
+                    (fun files ->
+                      Message.Array (List.map diff_json files))
+                    request.files)
+               ~save:(Some request.save) ()
            in
            match
              Tool_patch.execute ~cwd:context.cwd ~authorize
@@ -1543,7 +1571,8 @@ let execute_call_inner context call =
                                       [
                                         target.destination ^ ":"
                                         ^ target.visibility;
-                                      ]));
+                                      ])
+                                 ());
                             Ok ());
                       let outcome =
                         try

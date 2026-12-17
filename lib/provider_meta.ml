@@ -519,6 +519,7 @@ let hosted_events item =
               result;
               providerExecuted = Some true;
               native = native_item id;
+              metadata = None;
             };
         ]
 

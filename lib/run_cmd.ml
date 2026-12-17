@@ -1263,7 +1263,8 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                 (Option.value (Hashtbl.find_opt tool_inputs id)
                                    ~default:(Message.Object []))
                               ~result ~timestamp
-                        | Turn.Finish _ | Turn.Raw _ | Turn.Compaction _ | Turn.Tool_input_delta _
+                        | Turn.Finish _ | Turn.Raw _ | Turn.Compaction _ | Turn.Tool_progress _
+                        | Turn.Tool_input_delta _
                         | Turn.Tool_input_end _ | Turn.Tool_input_error _ ->
                             ()
                       in

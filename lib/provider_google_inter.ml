@@ -1776,6 +1776,7 @@ let xai_step_inner parser payload =
                   result = item;
                   providerExecuted = Some true;
                   native;
+                  metadata = None;
                 };
             ]
       | _ -> (

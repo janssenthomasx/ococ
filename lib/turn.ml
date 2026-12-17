@@ -120,6 +120,15 @@ type event =
       result : Message.json;
       providerExecuted : bool option;
       native : native;
+      (* session.tool.success/failed metadata (files/toolCalls/...);
+         provider-executed results carry none. *)
+      metadata : (string * Message.json) list option;
+    }
+  (* session.tool.progress: a running call's metadata replaces the
+     last (codemode execute publishes toolCalls/files as it runs). *)
+  | Tool_progress of {
+      id : string;
+      metadata : (string * Message.json) list;
     }
   | Step_finish of {
       index : int;
@@ -165,6 +174,7 @@ let event_type = function
   | Tool_input_error _ -> "tool-input-error"
   | Tool_call _ -> "tool-call"
   | Tool_result _ -> "tool-result"
+  | Tool_progress _ -> "tool-progress"
   | Step_finish _ -> "step-finish"
   | Finish _ -> "finish"
   | Compaction _ -> "compaction"
@@ -306,6 +316,20 @@ let decode json =
              result = Option.value (field "result" json) ~default:Message.Null;
              providerExecuted = bool_field "providerExecuted" json;
              native = native_field json;
+             metadata =
+               (match field "metadata" json with
+                | Some (Message.Object fields) -> Some fields
+                | _ -> None);
+           })
+  | Some "tool-progress" ->
+      Some
+        (Tool_progress
+           {
+             id = id ();
+             metadata =
+               (match field "metadata" json with
+                | Some (Message.Object fields) -> fields
+                | _ -> []);
            })
   | Some "step-finish" ->
       Some
@@ -576,7 +600,7 @@ let reduce state event =
             ~state:
               (Message.Running
                  { input = input_record input; metadata = []; data = None }))
-   | Tool_result { id; name; result; providerExecuted; native; _ } ->
+   | Tool_result { id; name; result; providerExecuted; native; metadata; _ } ->
        (* publish-stream-event.ts: the result replaces the running
           call's state, keeping its input; a JSON result is stored
           as JSON text under the $opencodeJsonResult native marker
@@ -613,7 +637,7 @@ let reduce state event =
        in
        let completed content =
          Message.Completed
-           { input = prior_input; content; metadata = None }
+           { input = prior_input; content; metadata }
        in
        let native, tool_state =
          match result with
@@ -685,6 +709,32 @@ let reduce state event =
        upsert_tool state id
          (tool_content ~id ~name ~executed:providerExecuted ~native
             ~state:tool_state)
+   | Tool_progress { id; metadata } -> (
+       (* publish-stream-event progress: only a called, unsettled
+          tool takes progress; its running state metadata is
+          replaced wholesale. *)
+       match Hashtbl.find_opt state.tools id with
+       | Some index -> (
+           match List.nth_opt state.entries index with
+           | Some
+               (Content
+                  (Message.Tool
+                     ({ state = Message.Running running; _ } as tool))) ->
+               state.entries <-
+                 List.mapi
+                   (fun i entry ->
+                     if i = index then
+                       Content
+                         (Message.Tool
+                            {
+                              tool with
+                              state =
+                                Message.Running { running with metadata };
+                            })
+                     else entry)
+                   state.entries
+           | _ -> ())
+       | None -> ())
    | Compaction _ -> ()
    | Step_finish { finish; usage; _ } ->
        if usage <> None then state.usage <- usage;

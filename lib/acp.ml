@@ -591,14 +591,6 @@ let input_string input name =
       | _ -> None)
   | _ -> None
 
-let input_bool input name =
-  match input with
-  | Some (Message.Object fields) -> (
-      match List.assoc_opt name fields with
-      | Some (Message.Bool value) -> Some value
-      | _ -> None)
-  | _ -> None
-
 let absolute_path ~cwd path =
   if Filename.is_relative path then Filename.concat cwd path else path
 
@@ -626,35 +618,253 @@ let diff_json preview =
       ("newText", str preview.new_text);
     ]
 
-(* String.replace / replaceAll for the edit preview. *)
-let replace_substring ~all text needle replacement =
-  if needle = "" then None
+(* diff package parsePatch/applyPatch/reversePatch, as far as
+   acp/permission.ts uses them: unified hunks applied exactly
+   (context and removed lines must match), "\ No newline at end
+   of file" honoured. A patch with no hunks does not parse. *)
+type patch_line = { sign : char; line_text : string; newline : bool }
+
+type patch_hunk = {
+  old_start : int;
+  old_lines : int;
+  new_start : int;
+  new_lines : int;
+  lines : patch_line list;
+}
+
+let split_text_lines text =
+  if text = "" then []
   else
-    let n = String.length text and m = String.length needle in
-    let rec find from =
-      if from + m > n then None
-      else if String.sub text from m = needle then Some from
-      else find (from + 1)
+    let parts = String.split_on_char '\n' text in
+    let rec go = function
+      | [] -> []
+      | [ last ] -> if last = "" then [] else [ (last, false) ]
+      | part :: rest -> (part, true) :: go rest
     in
-    match find 0 with
-    | None -> None
-    | Some first ->
-        if not all then
-          Some
-            (String.sub text 0 first ^ replacement
-            ^ String.sub text (first + m) (n - first - m))
+    go parts
+
+let join_text_lines lines =
+  String.concat ""
+    (List.map (fun (text, newline) -> text ^ if newline then "\n" else "") lines)
+
+let parse_patch patch =
+  let raw_lines = String.split_on_char '\n' patch in
+  let parse_range text =
+    match String.split_on_char ',' text with
+    | [ start ] ->
+        Option.map (fun start -> (start, 1)) (int_of_string_opt start)
+    | [ start; count ] -> (
+        match (int_of_string_opt start, int_of_string_opt count) with
+        | Some start, Some count -> Some (start, count)
+        | _ -> None)
+    | _ -> None
+  in
+  let parse_header line =
+    (* @@ -old[,count] +new[,count] @@ *)
+    if String.length line < 4 || String.sub line 0 3 <> "@@ " then None
+    else
+      match String.split_on_char ' ' line with
+      | "@@" :: old :: new_ :: "@@" :: _
+        when String.length old > 1
+             && old.[0] = '-'
+             && String.length new_ > 1
+             && new_.[0] = '+' -> (
+          match
+            ( parse_range (String.sub old 1 (String.length old - 1)),
+              parse_range (String.sub new_ 1 (String.length new_ - 1)) )
+          with
+          | Some (old_start, old_lines), Some (new_start, new_lines) ->
+              Some (old_start, old_lines, new_start, new_lines)
+          | _ -> None)
+      | _ -> None
+  in
+  let rec collect hunks current = function
+    | [] ->
+        List.rev
+          (match current with
+           | Some (header, lines) -> (header, List.rev lines) :: hunks
+           | None -> hunks)
+    | line :: rest -> (
+        match parse_header line with
+        | Some header ->
+            let hunks =
+              match current with
+              | Some (previous, lines) -> (previous, List.rev lines) :: hunks
+              | None -> hunks
+            in
+            collect hunks (Some (header, [])) rest
+        | None -> (
+            match current with
+            | None -> collect hunks None rest
+            | Some (header, lines) ->
+                if line = "\\ No newline at end of file" then
+                  match lines with
+                  | last :: earlier ->
+                      collect hunks
+                        (Some (header, { last with newline = false } :: earlier))
+                        rest
+                  | [] -> collect hunks current rest
+                else if line = "" then
+                  (* A bare empty line is a context line for "" in
+                     patches that strip the leading space; the final
+                     split artefact after a trailing newline is not. *)
+                  if rest = [] then collect hunks current rest
+                  else
+                    collect hunks
+                      (Some
+                         ( header,
+                           { sign = ' '; line_text = ""; newline = true } :: lines ))
+                      rest
+                else
+                  let sign = line.[0] in
+                  if sign = ' ' || sign = '+' || sign = '-' then
+                    collect hunks
+                      (Some
+                         ( header,
+                           {
+                             sign;
+                             line_text =
+                               String.sub line 1 (String.length line - 1);
+                             newline = true;
+                           }
+                           :: lines ))
+                      rest
+                  else collect hunks current rest))
+  in
+  match collect [] None raw_lines with
+  | [] -> None
+  | hunks ->
+      Some
+        (List.map
+           (fun ((old_start, old_lines, new_start, new_lines), lines) ->
+             { old_start; old_lines; new_start; new_lines; lines })
+           hunks)
+
+let reverse_patch hunks =
+  List.map
+    (fun hunk ->
+      {
+        old_start = hunk.new_start;
+        old_lines = hunk.new_lines;
+        new_start = hunk.old_start;
+        new_lines = hunk.old_lines;
+        lines =
+          List.map
+            (fun line ->
+              {
+                line with
+                sign =
+                  (match line.sign with
+                   | '+' -> '-'
+                   | '-' -> '+'
+                   | sign -> sign);
+              })
+            hunk.lines;
+      })
+    hunks
+
+let apply_patch text hunks =
+  let source = Array.of_list (split_text_lines text) in
+  let total = Array.length source in
+  let rec go cursor offset = function
+    | [] ->
+        Some
+          (join_text_lines
+             (List.init (total - cursor) (fun i -> source.(cursor + i))))
+    | hunk :: rest ->
+        let index =
+          (if hunk.old_lines = 0 then hunk.old_start
+           else hunk.old_start - 1)
+          + offset
+        in
+        if index < cursor || index > total then None
         else
-          let buf = Buffer.create n in
-          let rec go from =
-            match find from with
-            | None -> Buffer.add_substring buf text from (n - from)
-            | Some at ->
-                Buffer.add_substring buf text from (at - from);
-                Buffer.add_string buf replacement;
-                go (at + m)
+          let expected =
+            List.filter (fun line -> line.sign <> '+') hunk.lines
           in
-          go 0;
-          Some (Buffer.contents buf)
+          if List.length expected <> hunk.old_lines then None
+          else if index + hunk.old_lines > total then None
+          else if
+            not
+              (List.for_all2
+                 (fun line (source_text, _) -> line.line_text = source_text)
+                 expected
+                 (List.init hunk.old_lines (fun i -> source.(index + i))))
+          then None
+          else
+            let produced =
+              List.filter_map
+                (fun line ->
+                  if line.sign = '-' then None
+                  else Some (line.line_text, line.newline))
+                hunk.lines
+            in
+            if List.length produced <> hunk.new_lines then None
+            else
+              let before =
+                List.init (index - cursor) (fun i -> source.(cursor + i))
+              in
+              match
+                go (index + hunk.old_lines)
+                  (offset + hunk.new_lines - hunk.old_lines)
+                  rest
+              with
+              | None -> None
+              | Some tail ->
+                  Some (join_text_lines (before @ produced) ^ tail)
+  in
+  go 0 0 hunks
+
+let patch_ranges hunks =
+  String.concat " "
+    (List.map
+       (fun hunk ->
+         Printf.sprintf "%d,%d,%d,%d" hunk.old_start hunk.old_lines
+           hunk.new_start hunk.new_lines)
+       hunks)
+
+(* FileDiff.Info[] decode (schema/file-diff.ts): the whole array
+   must decode or there are no files. *)
+type file_diff = {
+  file : string;
+  patch : string;
+  additions : int;
+  deletions : int;
+  status : string;
+}
+
+let decode_file_diffs value =
+  match value with
+  | Some (Message.Array items) ->
+      let decode = function
+        | Message.Object fields -> (
+            let string key =
+              match List.assoc_opt key fields with
+              | Some (Message.String value) -> Some value
+              | _ -> None
+            in
+            let count key =
+              match List.assoc_opt key fields with
+              | Some (Message.Int n) when n >= 0 -> Some n
+              | _ -> None
+            in
+            match
+              ( string "file",
+                string "patch",
+                count "additions",
+                count "deletions",
+                string "status" )
+            with
+            | Some file, Some patch, Some additions, Some deletions,
+              Some (("added" | "deleted" | "modified") as status) ->
+                Some { file; patch; additions; deletions; status }
+            | _ -> None)
+        | _ -> None
+      in
+      let decoded = List.map decode items in
+      if List.exists Option.is_none decoded then []
+      else List.filter_map Fun.id decoded
+  | _ -> []
 
 let patch_previews ~cwd input =
   match input_string input "patchText" with
@@ -698,42 +908,32 @@ let patch_previews ~cwd input =
                              })))
             hunks)
 
-let permission_previews ~cwd tool_name input =
-  match canonical_name tool_name with
-  | "patch" -> patch_previews ~cwd input
-  | "edit" -> (
-      match
-        ( input_string input "path",
-          input_string input "oldString",
-          input_string input "newString" )
-      with
-      | Some path, Some old_string, Some new_string ->
-          let absolute = absolute_path ~cwd path in
-          (match read_file_opt absolute with
-           | None -> []
+(* acp/permission.ts permissionPreviews: patch previews come from
+   its hunks; every other tool's previews come from the ask's
+   metadata.files applied to what is on disk (added: oldText null;
+   a file that cannot be read or a patch that does not apply
+   drops that preview, never the ask). *)
+let permission_previews ~cwd tool_name input files =
+  if canonical_name tool_name = "patch" then patch_previews ~cwd input
+  else
+    decode_file_diffs files
+    |> List.filter_map (fun diff ->
+           let path = absolute_path ~cwd diff.file in
+           let old_text =
+             if diff.status = "added" then Some None
+             else Option.map Option.some (read_file_opt path)
+           in
+           match old_text with
+           | None -> None
            | Some old_text -> (
-               match
-                 replace_substring
-                   ~all:(input_bool input "replaceAll" = Some true)
-                   old_text old_string new_string
-               with
-               | None -> []
-               | Some new_text ->
-                   [ { path = absolute; old_text = Some old_text; new_text } ]))
-      | _ -> [])
-  | "write" -> (
-      match (input_string input "path", input_string input "content") with
-      | Some path, Some content ->
-          let absolute = absolute_path ~cwd path in
-          [
-            {
-              path = absolute;
-              old_text = read_file_opt absolute;
-              new_text = content;
-            };
-          ]
-      | _ -> [])
-  | _ -> []
+               match parse_patch diff.patch with
+               | None -> None
+               | Some hunks -> (
+                   match
+                     apply_patch (Option.value old_text ~default:"") hunks
+                   with
+                   | None -> None
+                   | Some new_text -> Some { path; old_text; new_text })))
 
 let permission_title tool_name input previews =
   if List.length previews > 1 then
@@ -862,7 +1062,7 @@ let permission_params ~cwd (request : Permission.request) =
   in
   let tool_name = Option.value request.tool_name ~default:request.action in
   let input = request.tool_input in
-  let previews = permission_previews ~cwd tool_name input in
+  let previews = permission_previews ~cwd tool_name input request.files in
   (* tool.ts toolTitle: shell titles are the command; otherwise the
      permission title, else the tool name. *)
   let title =
@@ -919,6 +1119,346 @@ let permission_params ~cwd (request : Permission.request) =
           | _ -> []) );
       ("options", arr options);
     ]
+
+(* acp/tool.ts pending/running/completed/error tool updates. *)
+let tool_title tool_name input =
+  if canonical_name tool_name = "shell" then
+    match input_string input "command" with
+    | Some _ as value -> value
+    | None -> (
+        match input_string input "cmd" with
+        | Some _ as value -> value
+        | None -> Some tool_name)
+  else Some tool_name
+
+let tool_locations ~cwd tool_name input =
+  let request =
+    Permission.make_request ~session_id:"" ~action:tool_name ~resources:[]
+      ()
+  in
+  permission_locations ~cwd tool_name input request
+
+let raw_input_json ~cwd tool_name input =
+  match input with
+  | Some (Message.Object fields) ->
+      if
+        canonical_name tool_name = "shell"
+        && List.assoc_opt "cwd" fields = None
+        && List.assoc_opt "workdir" fields = None
+      then
+        json_of_message
+          (Message.Object (fields @ [ ("cwd", Message.String cwd) ]))
+      else json_of_message (Message.Object fields)
+  | Some other -> json_of_message other
+  | None -> obj []
+
+let pending_tool_call ~cwd ~tool_call_id ~tool_name ~input =
+  obj
+    ([ ("sessionUpdate", str "tool_call");
+       ("toolCallId", str tool_call_id);
+       ("name", str tool_name) ]
+    @ (match tool_title tool_name input with
+       | Some title -> [ ("title", str title) ]
+       | None -> [])
+    @ [
+        ("kind", str (permission_kind tool_name));
+        ("status", str "pending");
+        ("locations", arr (tool_locations ~cwd tool_name input));
+        ("rawInput", raw_input_json ~cwd tool_name input);
+      ])
+
+let running_tool_update ~cwd ~tool_call_id ~tool_name ~input =
+  obj
+    ([ ("sessionUpdate", str "tool_call_update");
+       ("toolCallId", str tool_call_id);
+       ("status", str "in_progress");
+       ("kind", str (permission_kind tool_name)) ]
+    @ (match tool_title tool_name input with
+       | Some title -> [ ("title", str title) ]
+       | None -> [])
+    @ [
+        ("locations", arr (tool_locations ~cwd tool_name input));
+        ("rawInput", raw_input_json ~cwd tool_name input);
+      ])
+
+(* mini/tool.ts readDisplayText. *)
+let read_display_text text =
+  if text = "" || text.[0] <> '{' then None
+  else
+    match Json.parse text with
+    | Error _ -> None
+    | Ok envelope -> (
+        match (Json.find "content" envelope, Json.find "type" envelope, Json.find "encoding" envelope) with
+        | Some (Json.String content), Some (Json.String "text-page"), _
+        | Some (Json.String content), _, Some (Json.String "utf8") ->
+            Some content
+        | _ -> (
+            match Json.find "entries" envelope with
+            | Some (Json.Array entries) ->
+                Some
+                  (entries
+                  |> List.filter_map (function
+                       | Json.String entry -> Some entry
+                       | Json.Object _ as entry -> (
+                           match Json.find "path" entry with
+                           | Some (Json.String path) -> Some path
+                           | _ -> None)
+                       | _ -> None)
+                  |> String.concat "\n")
+            | _ -> None))
+
+(* tool.ts toolContent: text parts and data-URI images. *)
+let tool_content_json content =
+  List.filter_map
+    (fun part ->
+      match part with
+      | Message.ToolText { text } ->
+          Some
+            (obj
+               [
+                 ("type", str "content");
+                 ("content", text_content text);
+               ])
+      | Message.ToolFile { uri; mime; _ } ->
+          let prefix = "data:" in
+          if
+            String.length uri > String.length prefix
+            && String.sub uri 0 (String.length prefix) = prefix
+            && String.length mime >= 6
+            && String.sub mime 0 6 = "image/"
+          then
+            match String.index_opt uri ',' with
+            | Some comma ->
+                Some
+                  (obj
+                     [
+                       ("type", str "content");
+                       ( "content",
+                         obj
+                           [
+                             ("type", str "image");
+                             ("mimeType", str mime);
+                             ( "data",
+                               str
+                                 (String.sub uri (comma + 1)
+                                    (String.length uri - comma - 1)) );
+                           ] );
+                     ])
+            | None -> None
+          else None)
+    content
+
+let metadata_json metadata =
+  Option.map
+    (fun fields -> json_of_message (Message.Object fields))
+    metadata
+
+let completed_tool_update ~cwd ~tool_call_id ~tool_name ~input ~metadata
+    ~content =
+  let normalized = tool_content_json content in
+  let first_text =
+    List.find_map
+      (function Message.ToolText { text } -> Some text | _ -> None)
+      content
+  in
+  let read =
+    if canonical_name tool_name = "read" then
+      Option.bind first_text read_display_text
+    else None
+  in
+  let is_image part =
+    match Json.find "content" part with
+    | Some content -> Json.find "type" content = Some (Json.String "image")
+    | None -> false
+  in
+  let images = List.filter is_image normalized in
+  let primary =
+    match read with
+    | Some text ->
+        [
+          obj
+            [ ("type", str "content"); ("content", text_content text) ];
+        ]
+    | None -> List.filter (fun part -> not (is_image part)) normalized
+  in
+  obj
+    [
+      ("sessionUpdate", str "tool_call_update");
+      ("toolCallId", str tool_call_id);
+      ("status", str "completed");
+      ("locations", arr (tool_locations ~cwd tool_name input));
+      ("content", arr (primary @ images));
+      ( "rawOutput",
+        obj
+          (match metadata_json metadata with
+           | Some metadata -> [ ("metadata", metadata) ]
+           | None -> []) );
+    ]
+
+let error_tool_update ~cwd ~tool_call_id ~tool_name ~input ~metadata
+    ~content ~error =
+  obj
+    ([ ("sessionUpdate", str "tool_call_update");
+       ("toolCallId", str tool_call_id);
+       ("status", str "failed");
+       ("kind", str (permission_kind tool_name)) ]
+    @ (match tool_title tool_name input with
+       | Some title -> [ ("title", str title) ]
+       | None -> [])
+    @ [
+        ("locations", arr (tool_locations ~cwd tool_name input));
+        ("rawInput", raw_input_json ~cwd tool_name input);
+        ( "content",
+          arr
+            (tool_content_json content
+            @ [
+                obj
+                  [
+                    ("type", str "content");
+                    ("content", text_content error);
+                  ];
+              ]) );
+        ( "rawOutput",
+          obj
+            ((match metadata_json metadata with
+              | Some metadata -> [ ("metadata", metadata) ]
+              | None -> [])
+            @ [ ("error", str error) ]) );
+      ])
+
+type diff_source = {
+  tool_name : string;
+  input : Message.json option;
+  metadata : (string * Message.json) list option;
+}
+
+(* acp/permission.ts withCompletedDiffs: a completed call's
+   metadata.files become diff content by reversing each recorded
+   patch against the file now on disk. A script's changes are
+   left alone (some have no diff, a file can change more than
+   once); patch-tool diffs trimmed by core are rebuilt from its
+   hunks when the ranges agree. Anything that cannot be rebuilt
+   drops that diff, never the update. *)
+let with_completed_diffs ~cwd source update =
+  match Json.find "sessionUpdate" update with
+  | Some (Json.String "tool_call_update")
+    when canonical_name source.tool_name <> "execute" ->
+      let files =
+        decode_file_diffs
+          (Option.bind source.metadata (List.assoc_opt "files"))
+      in
+      let hunks =
+        if canonical_name source.tool_name = "patch" then
+          match input_string source.input "patchText" with
+          | Some patch_text -> (
+              match Tool_patch.parse patch_text with
+              | Ok hunks -> hunks
+              | Error _ -> [])
+          | None -> []
+        else []
+      in
+      let diffs =
+        List.filter_map
+          (fun (diff : file_diff) ->
+            let path = absolute_path ~cwd diff.file in
+            let new_text =
+              if diff.status = "deleted" then Some ""
+              else read_file_opt path
+            in
+            match new_text with
+            | None -> None
+            | Some new_text ->
+                if diff.status = "added" then
+                  Some { path; old_text = None; new_text }
+                else
+                  match parse_patch diff.patch with
+                  | None -> None
+                  | Some recorded -> (
+                      match apply_patch new_text (reverse_patch recorded) with
+                      | Some old_text ->
+                          Some { path; old_text = Some old_text; new_text }
+                      | None ->
+                          let hunk =
+                            List.find_opt
+                              (function
+                                | Tool_patch.Update { path = hunk_path; move_path; _ } ->
+                                    absolute_path ~cwd
+                                      (Option.value move_path
+                                         ~default:hunk_path)
+                                    = path
+                                | _ -> false)
+                              hunks
+                          in
+                          (match hunk with
+                           | Some
+                               (Tool_patch.Update
+                                  { path = hunk_path; chunks; _ })
+                             when List.for_all
+                                    (fun (chunk : Tool_patch.chunk) ->
+                                      chunk.old_lines <> []
+                                      && chunk.new_lines <> [])
+                                    chunks ->
+                               let swapped =
+                                 List.map
+                                   (fun (chunk : Tool_patch.chunk) ->
+                                     {
+                                       chunk with
+                                       Tool_patch.old_lines = chunk.new_lines;
+                                       new_lines = chunk.old_lines;
+                                     })
+                                   chunks
+                               in
+                               (match
+                                  Tool_patch.derive hunk_path swapped
+                                    new_text
+                                with
+                                | Error _ -> None
+                                | Ok (rebuilt, _) -> (
+                                    let structured =
+                                      Tool_edit.file_diff path rebuilt
+                                        new_text
+                                    in
+                                    match parse_patch structured.patch with
+                                    | Some ranges
+                                      when patch_ranges ranges
+                                           = patch_ranges recorded ->
+                                        Some
+                                          {
+                                            path;
+                                            old_text = Some rebuilt;
+                                            new_text;
+                                          }
+                                    | _ -> None))
+                           | _ -> None)))
+          files
+      in
+      if diffs = [] then update
+      else
+        let existing =
+          match Json.find "content" update with
+          | Some (Json.Array items) -> items
+          | _ -> []
+        in
+        (match update with
+         | Json.Object fields ->
+             Json.Object
+               (List.map
+                  (fun (key, value) ->
+                    if key = "content" then
+                      ( key,
+                        Json.Array
+                          (existing @ List.map diff_json diffs) )
+                    else (key, value))
+                  fields
+               @
+               if List.mem_assoc "content" fields then []
+               else
+                 [
+                   ( "content",
+                     Json.Array (List.map diff_json diffs) );
+                 ])
+         | other -> other)
+  | _ -> update
 
 let permission_reply_of_response response =
   match field "outcome" response with

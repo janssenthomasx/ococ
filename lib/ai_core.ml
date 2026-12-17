@@ -1246,7 +1246,7 @@ let fold_reduce state event =
                     native;
                   });
            ]
-   | Turn.Tool_result { id; name; namespace; result; providerExecuted; native }
+   | Turn.Tool_result { id; name; namespace; result; providerExecuted; native; _ }
      ->
        state.entries <-
          state.entries
@@ -1272,7 +1272,7 @@ let fold_reduce state event =
          state.entries
          @ [ Fold_content (Fold_compaction { provider; id; representation }) ]
    | Turn.Step_start _ | Turn.Tool_input_start _ | Turn.Tool_input_delta _
-   | Turn.Tool_input_end _ | Turn.Raw _ ->
+   | Turn.Tool_input_end _ | Turn.Tool_progress _ | Turn.Raw _ ->
        ());
   state
 

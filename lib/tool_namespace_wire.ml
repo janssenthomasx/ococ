@@ -960,7 +960,7 @@ let artifact_source env input =
   | Ok (`Directory directory) ->
       Result.map (fun files -> (files, true)) (read_folder env directory)
 
-let artifact_body env input files =
+let artifact_body ?(complete = false) env input files =
   Json.Object
     ([
        ( "files",
@@ -978,10 +978,10 @@ let artifact_body env input files =
     @ (match string_field input "provider" with
       | Some provider -> [ ("provider", Json.String provider) ]
       | None -> [])
-    @
-    match string_field input "visibility" with
-    | Some visibility -> [ ("visibility", Json.String visibility) ]
-    | None -> [])
+    @ (match string_field input "visibility" with
+       | Some visibility -> [ ("visibility", Json.String visibility) ]
+       | None -> [])
+    @ if complete then [ ("complete", Json.Bool true) ] else [])
 
 (* Provider dispatch (artifact.ts create/get/update/remove over the
    provider registry): a named non-local provider, or a non-local
@@ -1012,6 +1012,12 @@ type artifact_record = {
   session_id : string option;
   time_created : int64;
   time_updated : int64;
+  (* saveSnapshot: the last published files, whatever the
+     provider, and their manifest. Read falls back to them when
+     the live copy is pinned elsewhere; update carries the files
+     a read leaves out from them. *)
+  files : (string * string) list;
+  manifest : Json.t;
 }
 
 let artifact_record_db : Sqlite_store.t option ref = ref None
@@ -1032,6 +1038,12 @@ let artifact_record_json record =
        ("destination", Json.String record.destination);
        ("timeCreated", Json.Number (Int64.to_string record.time_created));
        ("timeUpdated", Json.Number (Int64.to_string record.time_updated));
+       ( "files",
+         Json.Object
+           (List.map
+              (fun (path, content) -> (path, Json.String content))
+              record.files) );
+       ("manifest", record.manifest);
      ]
     @
     match record.session_id with
@@ -1064,6 +1076,24 @@ let artifact_record_of_json json =
           | _ -> None);
         time_created = time "timeCreated";
         time_updated = time "timeUpdated";
+        files =
+          (match Json.find "files" json with
+           | Some (Json.Object fields) ->
+               List.filter_map
+                 (function
+                   | path, Json.String content -> Some (path, content)
+                   | _ -> None)
+                 fields
+           | _ -> []);
+        manifest =
+          Option.value (Json.find "manifest" json)
+            ~default:
+              (Json.Object
+                 [
+                   ("spa", Json.Bool false);
+                   ("bindings", Json.Array []);
+                   ("crons", Json.Array []);
+                 ]);
       }
 
 let artifact_record_save id record =
@@ -1108,14 +1138,9 @@ let artifact_provider_for_id id =
   | Some provider_id -> Artifact_provider.get !artifact_providers provider_id
   | None -> Artifact_provider.default_provider !artifact_providers
 
-(* artifact_publish authorization (tool/plugin/artifact.ts publish):
-   publishing past this server needs an explicit allow, a blanket
-   permission allow doesn't grant it. The tool loop installs the
-   authorizer for the call (policy + ask); it raises the loop's
-   blocked/corrected/declined settlement. Without one there is no
-   caller to ask, so the publish is refused. *)
-let authorize_publish (provider : Artifact_provider.provider) ~visibility
-    ~title =
+(* artifact.ts destinationOf: where publishing goes; a wildcard
+   would approve more than itself as a saved rule. *)
+let destination_of (provider : Artifact_provider.provider) =
   match provider.destination () with
   | Error message ->
       Error
@@ -1127,30 +1152,141 @@ let authorize_publish (provider : Artifact_provider.provider) ~visibility
           (Printf.sprintf
              "Artifact provider %s failed: Destination %s must not contain * or ?"
              provider.id destination)
-      else
-        match !Permission.publish_authorizer with
-        | None ->
-            Error
-              "Publishing an artifact past this server needs approval, and no permission prompt is available"
-        | Some authorize ->
-            Result.map
-              (fun () -> destination)
-              (authorize
-                 {
-                   Permission.provider = provider.id;
-                   destination;
-                   visibility;
-                   title;
-                 })
+      else Ok destination
 
-let artifact_publish_input (env : env) input files id title :
+(* artifact.ts requireDestination: an artifact pinned elsewhere
+   is never changed or forgotten from here; one published before
+   destinations were pinned takes the current one only once the
+   provider reads it there. *)
+let require_destination (provider : Artifact_provider.provider) ~id record
+    destination =
+  match record with
+  | None -> Ok destination
+  | Some record ->
+      if record.destination = destination then Ok destination
+      else if
+        record.destination = ""
+        && (match provider.read id with Ok _ -> true | Error _ -> false)
+      then Ok destination
+      else if record.destination = "" then
+        Error
+          (Printf.sprintf
+             "Provider %s couldn't confirm artifact %s at %s, so it isn't changed or deleted there."
+             provider.id id destination)
+      else
+        Error
+          (Printf.sprintf
+             "Artifact %s was published to %s, but provider %s now publishes to %s. Switch back to change or delete it."
+             id record.destination provider.id destination)
+
+(* artifact_publish authorization (tool/plugin/artifact.ts publish):
+   publishing past this server needs an explicit allow, a blanket
+   permission allow doesn't grant it. The tool loop installs the
+   authorizer for the call (policy + ask); it raises the loop's
+   blocked/corrected/declined settlement. Without one there is no
+   caller to ask, so the publish is refused. *)
+let authorize_publish (provider : Artifact_provider.provider) ~destination
+    ~visibility ~title =
+  match !Permission.publish_authorizer with
+  | None ->
+      Error
+        "Publishing an artifact past this server needs approval, and no permission prompt is available"
+  | Some authorize ->
+      authorize
+        {
+          Permission.provider = provider.id;
+          destination;
+          visibility;
+          title;
+        }
+
+(* artifact.ts readBundle over the supplied files, through the
+   server handler's bundle reader: entry/manifest/published/needs.
+   The provider gets the public assets (assets folder stripped);
+   the snapshot keeps the published layout. *)
+let artifact_bundle_of files requested previous =
+  match Server_gap.normalize_artifact_files files with
+  | Error response -> Error response
+  | Ok files -> Server_gap.read_artifact_bundle files requested previous
+
+let bundle_assets (bundle : Server_gap.artifact_bundle) =
+  match bundle.manifest.assets with
+  | None ->
+      if List.mem_assoc Server_gap.artifact_manifest_file bundle.published
+      then
+        List.filter
+          (fun (path, _) -> path <> Server_gap.artifact_manifest_file)
+          bundle.published
+      else bundle.published
+  | Some assets ->
+      let prefix = assets ^ "/" in
+      List.filter_map
+        (fun (path, content) ->
+          if
+            String.length path > String.length prefix
+            && String.sub path 0 (String.length prefix) = prefix
+          then
+            Some
+              ( String.sub path (String.length prefix)
+                  (String.length path - String.length prefix),
+                content )
+          else None)
+        bundle.published
+
+let bundle_error_message response =
+  match Json.parse response.Http_server.body with
+  | Ok json -> (
+      match Json.find "message" json with
+      | Some (Json.String message) -> message
+      | _ -> response.body)
+  | Error _ -> response.body
+
+(* artifact.ts requireSupport, checked before any prompt or
+   upload; the providers it suggests need the chosen audience
+   only when one was chosen. *)
+let require_support (provider : Artifact_provider.provider) needs visibility
+    chosen =
+  let fits (item : Artifact_provider.provider) audience =
+    (match audience with
+     | None -> true
+     | Some audience -> List.mem audience item.audiences)
+    && List.for_all (fun need -> List.mem need item.capabilities) needs
+  in
+  if fits provider (Some visibility) then Ok ()
+  else
+    let lacks =
+      List.filter
+        (fun need -> not (List.mem need provider.capabilities))
+        needs
+      @
+      if List.mem visibility provider.audiences then []
+      else [ visibility ^ " artifacts" ]
+    in
+    let capable =
+      List.filter
+        (fun item -> fits item chosen)
+        !artifact_providers.Artifact_provider.providers
+    in
+    Error
+      (Printf.sprintf
+         "Provider %s can't publish this artifact: it doesn't support %s. %s"
+         provider.id (String.concat ", " lacks)
+         (if capable = [] then "No active provider can."
+          else
+            "Active providers that can: "
+            ^ String.concat ", "
+                (List.map
+                   (fun (item : Artifact_provider.provider) -> item.id)
+                   capable)
+            ^ "."))
+
+let artifact_publish_input (env : env) ~entry ~assets id title :
     Artifact_provider.publish_input =
   {
     Artifact_provider.id;
     title;
-    entry =
-      Option.value (string_field input "entry") ~default:"index.html";
-    assets = files;
+    entry;
+    assets;
     session_id = Some env.session_id;
   }
 
@@ -1218,7 +1354,7 @@ let artifact_info_json ~id (record : artifact_record) =
             ] );
       ])
 
-let artifact_via_provider env path input =
+let artifact_via_provider (env : env) path input =
   let non_local = function
     | Some (provider : Artifact_provider.provider)
       when provider.id <> "local" ->
@@ -1228,6 +1364,27 @@ let artifact_via_provider env path input =
   let provider_failed (provider : Artifact_provider.provider) message =
     fail
       (Printf.sprintf "Artifact provider %s failed: %s" provider.id message)
+  in
+  let record_of (provider : Artifact_provider.provider) ~title ~url ~entry
+      ~visibility ~destination ~existing
+      (bundle : Server_gap.artifact_bundle) : artifact_record =
+    let now = Message.now_ms () in
+    {
+      provider = provider.Artifact_provider.id;
+      title;
+      url;
+      entry;
+      visibility;
+      destination;
+      session_id = Some env.session_id;
+      time_created =
+        (match existing with
+         | Some record -> record.time_created
+         | None -> now);
+      time_updated = now;
+      files = bundle.published;
+      manifest = Server_gap.manifest_json bundle.manifest;
+    }
   in
   match path with
   | "opencode.artifact_create" -> (
@@ -1244,52 +1401,61 @@ let artifact_via_provider env path input =
               if title = "" then
                 Some (fail "Artifact title must not be empty")
               else
-                let visibility =
-                  Option.value (string_field input "visibility")
-                    ~default:provider.default_audience
-                in
-                (* Checked before any prompt or upload (requireSupport). *)
-                if not (List.mem visibility provider.audiences) then
-                  Some
-                    (fail
-                       (Printf.sprintf
-                          "Provider %s can't publish this artifact: it doesn't support %s artifacts."
-                          provider.id visibility))
-                else
-                  Some
-                    (match authorize_publish provider ~visibility ~title with
-                    | Error message -> fail message
-                    | Ok destination -> (
-                        let id = "art_" ^ Message.Identifier.ascending () in
-                        match
-                          provider.create
-                            (artifact_publish_input env input files id title)
-                        with
-                        | Error message -> provider_failed provider message
-                        | Ok url ->
-                            let now = Message.now_ms () in
-                            let record =
-                              {
-                                provider = provider.id;
-                                title;
-                                url;
-                                entry =
-                                  Option.value (string_field input "entry")
-                                    ~default:"index.html";
-                                visibility;
-                                destination;
-                                session_id = Some env.session_id;
-                                time_created = now;
-                                time_updated = now;
-                              }
-                            in
-                            artifact_record_save id record;
-                            ok
-                              ~output:
-                                (message_of_json
-                                   (artifact_info_json ~id record))
-                              (Tool_namespace.artifact_published_content
-                                 ~title ~id ~provider:provider.id ~url)))))
+                Some
+                  (match
+                     artifact_bundle_of files (string_field input "entry")
+                       None
+                   with
+                   | Error response -> fail (bundle_error_message response)
+                   | Ok bundle -> (
+                       let chosen = string_field input "visibility" in
+                       let visibility =
+                         Option.value chosen
+                           ~default:provider.default_audience
+                       in
+                       match
+                         require_support provider bundle.needs visibility
+                           chosen
+                       with
+                       | Error message -> fail message
+                       | Ok () -> (
+                           match destination_of provider with
+                           | Error message -> fail message
+                           | Ok destination -> (
+                               match
+                                 authorize_publish provider ~destination
+                                   ~visibility ~title
+                               with
+                               | Error message -> fail message
+                               | Ok () -> (
+                                   let id =
+                                     "art_"
+                                     ^ Message.Identifier.ascending ()
+                                   in
+                                   match
+                                     provider.create
+                                       (artifact_publish_input env
+                                          ~entry:bundle.entry
+                                          ~assets:(bundle_assets bundle) id
+                                          title)
+                                   with
+                                   | Error message ->
+                                       provider_failed provider message
+                                   | Ok url ->
+                                       let record =
+                                         record_of provider ~title ~url
+                                           ~entry:bundle.entry ~visibility
+                                           ~destination ~existing:None bundle
+                                       in
+                                       artifact_record_save id record;
+                                       ok
+                                         ~output:
+                                           (message_of_json
+                                              (artifact_info_json ~id record))
+                                         (Tool_namespace
+                                          .artifact_published_content ~title
+                                            ~id ~provider:provider.id ~url)
+                                   )))))))
   | "opencode.artifact_update" -> (
       let id = Option.value (string_field input "id") ~default:"" in
       match non_local (artifact_provider_for_id id) with
@@ -1297,7 +1463,7 @@ let artifact_via_provider env path input =
       | Some provider -> (
           match artifact_source env input with
           | Error message -> Some (fail message)
-          | Ok (files, _complete) ->
+          | Ok (files, complete) ->
               let existing = artifact_record_load id in
               let title =
                 match string_field input "title" with
@@ -1310,161 +1476,296 @@ let artifact_via_provider env path input =
               if title = "" then
                 Some (fail "Artifact title must not be empty")
               else
-                (* Only a create picks the audience, so an update never
-                   publishes wider than the artifact was. *)
-                let visibility =
-                  match existing with
-                  | Some record -> record.visibility
-                  | None -> provider.default_audience
-                in
                 Some
-                  (match authorize_publish provider ~visibility ~title with
-                  | Error message -> fail message
-                  | Ok destination -> (
-                      (* An artifact pinned elsewhere is never changed
-                         from here (requireDestination). *)
-                      match existing with
-                      | Some record
-                        when record.destination <> ""
-                             && record.destination <> destination ->
-                          fail
-                            (Printf.sprintf
-                               "Artifact %s was published to %s, but provider %s now publishes to %s. Switch back to change or delete it."
-                               id record.destination provider.id destination)
-                      | _ -> (
-                          match
-                            provider.update id
-                              (artifact_publish_input env input files id title)
-                          with
-                          | Error message -> provider_failed provider message
-                          | Ok url ->
-                              let now = Message.now_ms () in
-                              let record =
-                                {
-                                  provider = provider.id;
-                                  title;
-                                  url;
-                                  entry =
-                                    Option.value (string_field input "entry")
-                                      ~default:
-                                        (match existing with
-                                        | Some record -> record.entry
-                                        | None -> "index.html");
-                                  visibility;
-                                  destination;
-                                  session_id = Some env.session_id;
-                                  time_created =
-                                    (match existing with
-                                    | Some record -> record.time_created
-                                    | None -> now);
-                                  time_updated = now;
-                                }
-                              in
-                              artifact_record_save id record;
-                              ok
-                                ~output:
-                                  (message_of_json
-                                     (artifact_info_json ~id record))
-                                (Tool_namespace.artifact_updated_content
-                                   ~title ~id ~url))))))
+                  (match Server_gap.normalize_artifact_files files with
+                   | Error response -> fail (bundle_error_message response)
+                   | Ok supplied -> (
+                       (* Omitted files a read leaves out are kept
+                          from the snapshot into the same layout,
+                          unless the publish is complete (a
+                          directory), when the files are the whole
+                          artifact. *)
+                       let previous =
+                         match existing with
+                         | Some record -> record.files
+                         | None -> []
+                       in
+                       let existing_manifest =
+                         match existing with
+                         | Some record ->
+                             Server_gap.manifest_of_json
+                               (Some record.manifest)
+                         | None -> Server_gap.empty_manifest
+                       in
+                       let snapshot_entry =
+                         match (existing, existing_manifest.assets) with
+                         | Some record, Some assets ->
+                             assets ^ "/" ^ record.entry
+                         | Some record, None -> record.entry
+                         | None, _ -> ""
+                       in
+                       let _, omitted =
+                         Server_gap.inline_artifact_files previous
+                           snapshot_entry
+                       in
+                       let same_layout =
+                         match
+                           List.assoc_opt
+                             Server_gap.artifact_manifest_file supplied
+                         with
+                         | None ->
+                             not
+                               (List.mem_assoc
+                                  Server_gap.artifact_manifest_file previous)
+                         | Some raw -> (
+                             List.mem_assoc
+                               Server_gap.artifact_manifest_file previous
+                             && existing_manifest.assets <> None
+                             &&
+                             match Server_gap.read_artifact_manifest raw with
+                             | Ok (manifest, _) ->
+                                 manifest.assets = existing_manifest.assets
+                             | Error _ -> false)
+                       in
+                       let carried =
+                         if complete then []
+                         else
+                           List.filter
+                             (fun (path, _) ->
+                               same_layout
+                               && List.mem_assoc path omitted
+                               && (existing_manifest.assets = None
+                                  || Server_gap.artifact_within
+                                       (Option.value
+                                          existing_manifest.assets
+                                          ~default:"")
+                                       path)
+                               && not (List.mem_assoc path supplied))
+                             previous
+                       in
+                       match
+                         Server_gap.read_artifact_bundle
+                           (carried @ supplied)
+                           (string_field input "entry")
+                           (match existing with
+                            | Some record -> Some record.entry
+                            | None -> None)
+                       with
+                       | Error response ->
+                           fail (bundle_error_message response)
+                       | Ok bundle -> (
+                           let visibility =
+                             match existing with
+                             | Some record -> record.visibility
+                             | None -> provider.default_audience
+                           in
+                           match
+                             require_support provider bundle.needs
+                               visibility (Some visibility)
+                           with
+                           | Error message -> fail message
+                           | Ok () -> (
+                               match destination_of provider with
+                               | Error message -> fail message
+                               | Ok destination -> (
+                                   match
+                                     require_destination provider ~id
+                                       existing destination
+                                   with
+                                   | Error message -> fail message
+                                   | Ok destination -> (
+                                       match
+                                         authorize_publish provider
+                                           ~destination ~visibility ~title
+                                       with
+                                       | Error message -> fail message
+                                       | Ok () -> (
+                                           match
+                                             provider.update id
+                                               (artifact_publish_input env
+                                                  ~entry:bundle.entry
+                                                  ~assets:
+                                                    (bundle_assets bundle) id
+                                                  title)
+                                           with
+                                           | Error message ->
+                                               provider_failed provider
+                                                 message
+                                           | Ok url ->
+                                               let record =
+                                                 record_of provider ~title
+                                                   ~url ~entry:bundle.entry
+                                                   ~visibility ~destination
+                                                   ~existing bundle
+                                               in
+                                               artifact_record_save id record;
+                                               ok
+                                                 ~output:
+                                                   (message_of_json
+                                                      (artifact_info_json ~id
+                                                         record))
+                                                 (Tool_namespace
+                                                  .artifact_updated_content
+                                                    ~title ~id ~url))))))))))
   | "opencode.artifact_read" -> (
       let id = Option.value (string_field input "id") ~default:"" in
       match non_local (artifact_provider_for_id id) with
       | None -> None
       | Some provider ->
           Some
-            (match provider.read id with
-            | Error message -> provider_failed provider message
-            | Ok files ->
-                (* Info comes from the record saved at publish, as
-                   Artifact.get reads its row; only an artifact this
-                   process never recorded falls back to the id. *)
-                let record =
-                  match artifact_record_load id with
-                  | Some record -> record
-                  | None ->
-                      {
-                        provider = provider.id;
-                        title = id;
-                        url = "";
-                        entry = "index.html";
-                        visibility = provider.default_audience;
-                        destination = "";
-                        session_id = None;
-                        time_created = 0L;
-                        time_updated = 0L;
-                      }
-                in
-                (* Content inline limits: UTF-8 text up to 64 KiB a
-                   file and 256 KiB in all, entry first; the rest
-                   are omitted with their byte size. *)
-                let sorted =
-                  List.sort
-                    (fun (a, _) (b, _) ->
-                      match
-                        compare (b = record.entry) (a = record.entry)
-                      with
-                      | 0 -> compare a b
-                      | order -> order)
-                    files
-                in
-                let total = ref 0 in
-                let inlined = ref [] in
-                let omitted = ref [] in
-                List.iter
-                  (fun (path, text) ->
-                    let size = String.length text in
-                    if
-                      size > 64 * 1024
-                      || !total + size > 256 * 1024
-                      || not (is_utf8 text)
-                    then omitted := (path, size) :: !omitted
-                    else begin
-                      inlined := (path, text) :: !inlined;
-                      total := !total + size
-                    end)
-                  sorted;
-                let inlined = List.rev !inlined in
-                let omitted = List.rev !omitted in
-                let content =
-                  Json.Object
-                    [
-                      ("info", artifact_info_json ~id record);
-                      ( "files",
-                        Json.Object
-                          (List.map
-                             (fun (path, text) -> (path, Json.String text))
-                             inlined) );
-                      ( "omitted",
-                        Json.Object
-                          (List.map
-                             (fun (path, size) ->
-                               (path, Json.Number (string_of_int size)))
-                             omitted) );
-                      ("source", Json.String "live");
-                    ]
-                in
-                ok ~output:(message_of_json content)
-                  (Tool_namespace.artifact_read_content ~title:record.title
-                     ~id ~file_count:(List.length inlined) ~omitted)))
+            (let existing = artifact_record_load id in
+             (* The live copy is read only where it was pinned;
+                pinned elsewhere, the snapshot answers. *)
+             let live =
+               match existing with
+               | None -> Some (provider.read id)
+               | Some record -> (
+                   match destination_of provider with
+                   | Error message -> Some (Error message)
+                   | Ok destination ->
+                       if
+                         record.destination = ""
+                         || record.destination = destination
+                       then Some (provider.read id)
+                       else None)
+             in
+             let snapshot =
+               match existing with
+               | Some record when record.files <> [] ->
+                   Some (record, record.files, "snapshot")
+               | _ -> None
+             in
+             let result =
+               match live with
+               | Some (Ok live_files) -> (
+                   match existing with
+                   | None ->
+                       Ok
+                         ( {
+                             provider = provider.id;
+                             title = id;
+                             url = "";
+                             entry = "index.html";
+                             visibility = provider.default_audience;
+                             destination = "";
+                             session_id = None;
+                             time_created = 0L;
+                             time_updated = 0L;
+                             files = live_files;
+                             manifest =
+                               Server_gap.manifest_json
+                                 Server_gap.empty_manifest;
+                           },
+                           live_files,
+                           "live" )
+                   | Some record ->
+                       (* Live assets replace the public ones;
+                          artifact.json and the server files stay
+                          from the snapshot, which is refreshed. *)
+                       let manifest =
+                         Server_gap.manifest_of_json (Some record.manifest)
+                       in
+                       let kept =
+                         List.filter
+                           (fun (path, _) ->
+                             path = Server_gap.artifact_manifest_file
+                             ||
+                             match manifest.assets with
+                             | Some assets ->
+                                 not
+                                   (Server_gap.artifact_within assets path)
+                             | None -> false)
+                           record.files
+                       in
+                       let live_published =
+                         match manifest.assets with
+                         | Some assets ->
+                             List.map
+                               (fun (path, content) ->
+                                 (assets ^ "/" ^ path, content))
+                               live_files
+                         | None -> live_files
+                       in
+                       let files = kept @ live_published in
+                       let record = { record with files } in
+                       artifact_record_save id record;
+                       Ok (record, files, "live"))
+               | Some (Error message) -> (
+                   match snapshot with
+                   | Some found -> Ok found
+                   | None -> Error message)
+               | None -> (
+                   match snapshot with
+                   | Some found -> Ok found
+                   | None ->
+                       Error
+                         (Printf.sprintf "Artifact provider not found: %s"
+                            provider.id))
+             in
+             match result with
+             | Error message ->
+                 if
+                   String.length message >= 16
+                   && String.sub message 0 16 = "Artifact provide"
+                 then fail message
+                 else provider_failed provider message
+             | Ok (record, files, source) ->
+                 let manifest =
+                   Server_gap.manifest_of_json (Some record.manifest)
+                 in
+                 let entry =
+                   match manifest.assets with
+                   | Some assets -> assets ^ "/" ^ record.entry
+                   | None -> record.entry
+                 in
+                 let inlined, omitted =
+                   Server_gap.inline_artifact_files files entry
+                 in
+                 let omitted_pairs =
+                   List.map
+                     (fun (path, size) ->
+                       ( path,
+                         Option.value (Json.as_int size) ~default:0 ))
+                     omitted
+                 in
+                 let content =
+                   Json.Object
+                     [
+                       ("info", artifact_info_json ~id record);
+                       ("files", Json.Object inlined);
+                       ("omitted", Json.Object omitted);
+                       ("source", Json.String source);
+                     ]
+                 in
+                 ok ~output:(message_of_json content)
+                   (Tool_namespace.artifact_read_content ~title:record.title
+                      ~id ~file_count:(List.length inlined)
+                      ~omitted:omitted_pairs)))
   | "opencode.artifact_delete" -> (
       let id = Option.value (string_field input "id") ~default:"" in
       match non_local (artifact_provider_for_id id) with
       | None -> None
       | Some provider ->
           Some
-            (match provider.delete id with
-            | Error message -> provider_failed provider message
-            | Ok () ->
-                artifact_record_remove id;
-                ok
-                  ~output:
-                    (Message.Object
-                       [
-                         ("id", Message.String id);
-                         ("deleted", Message.Bool true);
-                       ])
-                  (Tool_namespace.artifact_deleted_content id)))
+            (let existing = artifact_record_load id in
+             match destination_of provider with
+             | Error message -> fail message
+             | Ok destination -> (
+                 match require_destination provider ~id existing destination with
+                 | Error message -> fail message
+                 | Ok _ -> (
+                     match provider.delete id with
+                     | Error message -> provider_failed provider message
+                     | Ok () ->
+                         artifact_record_remove id;
+                         ok
+                           ~output:
+                             (Message.Object
+                                [
+                                  ("id", Message.String id);
+                                  ("deleted", Message.Bool true);
+                                ])
+                           (Tool_namespace.artifact_deleted_content id)))))
   | _ -> None
 
 let artifact env path input =
@@ -1530,11 +1831,11 @@ let artifact env path input =
       let id = Option.value (string_field input "id") ~default:"" in
       match artifact_source env input with
       | Error message -> fail message
-      | Ok (files, _complete) -> (
+      | Ok (files, complete) -> (
           match
             server_call env ~operation:"experimental.artifacts.update"
               ~params:[ ("artifactID", id) ]
-              ~body:(artifact_body env input files)
+              ~body:(artifact_body ~complete env input files)
               Server_gap.artifact_handler
           with
           | Error message -> fail message

@@ -37,6 +37,20 @@ let () =
              ("oldString", Message.String "world");
              ("newString", Message.String "there");
            ])
+      ~files:
+        (Message.Array
+           [
+             Message.Object
+               [
+                 ("file", Message.String "a.txt");
+                 ( "patch",
+                   Message.String
+                     "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello world\n+hello there\n" );
+                 ("additions", Message.Int 1);
+                 ("deletions", Message.Int 1);
+                 ("status", Message.String "modified");
+               ];
+           ])
       ()
   in
   let params = Acp.permission_params ~cwd:dir request in

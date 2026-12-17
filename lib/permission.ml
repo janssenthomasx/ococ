@@ -48,6 +48,10 @@ type request = {
      None for asks raised outside a tool call. *)
   tool_name : string option;
   tool_input : Message.json option;
+  (* Permission.assert metadata.files: the edit/write/patch diff
+     preview (FileDiff.Info array) shown with the approval;
+     acp/permission.ts permissionPreviews applies it to disk. *)
+  files : Message.json option;
 }
 
 (* artifact_publish target + authorizer installed by the tool loop
@@ -63,7 +67,8 @@ let publish_authorizer : (publish_target -> (unit, string) result) option ref =
   ref None
 
 let make_request ?id ?save ?source ?message ?(required = false)
-    ?(metadata = []) ?tool_name ?tool_input ~session_id ~action ~resources
+    ?(metadata = []) ?tool_name ?tool_input ?files ~session_id ~action
+    ~resources
     () =
   {
     id = Option.value id ~default:(create_id ());
@@ -77,6 +82,7 @@ let make_request ?id ?save ?source ?message ?(required = false)
     metadata;
     tool_name;
     tool_input;
+    files;
   }
 
 (* ---------- Wildcard.match ---------- *)

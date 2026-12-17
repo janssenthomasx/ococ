@@ -973,6 +973,7 @@ let hosted_item_events item =
               result;
               providerExecuted = Some true;
               native;
+              metadata = None;
             };
         ]
 

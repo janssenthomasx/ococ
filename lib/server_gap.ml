@@ -6034,12 +6034,97 @@ let read_artifact_manifest raw =
         | Some (Json.Array items) -> Ok items
         | Some _ -> invalid_manifest (name ^ " must be an array")
       in
+      (* schema/artifact.ts Binding/Cron: name + kind literal +
+         optional migrations string array; schedule + optional
+         path. Anything else does not decode. *)
+      let validate_bindings bindings =
+        let rec go index = function
+          | [] -> Ok bindings
+          | Json.Object fields :: rest ->
+              let name_ok =
+                match List.assoc_opt "name" fields with
+                | Some (Json.String _) -> true
+                | _ -> false
+              in
+              let kind_ok =
+                match List.assoc_opt "kind" fields with
+                | Some
+                    (Json.String ("sqlite" | "kv" | "blob")) ->
+                    true
+                | _ -> false
+              in
+              let migrations_ok =
+                match List.assoc_opt "migrations" fields with
+                | None -> true
+                | Some (Json.Array items) ->
+                    List.for_all
+                      (function Json.String _ -> true | _ -> false)
+                      items
+                | Some _ -> false
+              in
+              if not name_ok then
+                invalid_manifest
+                  (Printf.sprintf "bindings[%d].name must be a string" index)
+              else if not kind_ok then
+                invalid_manifest
+                  (Printf.sprintf
+                     "bindings[%d].kind must be one of sqlite, kv, blob"
+                     index)
+              else if not migrations_ok then
+                invalid_manifest
+                  (Printf.sprintf
+                     "bindings[%d].migrations must be an array of strings"
+                     index)
+              else go (index + 1) rest
+          | _ :: _ ->
+              invalid_manifest
+                (Printf.sprintf "bindings[%d] must be an object" index)
+        in
+        go 0 bindings
+      in
+      let validate_crons crons =
+        let rec go index = function
+          | [] -> Ok crons
+          | Json.Object fields :: rest ->
+              let schedule_ok =
+                match List.assoc_opt "schedule" fields with
+                | Some (Json.String _) -> true
+                | _ -> false
+              in
+              let path_ok =
+                match List.assoc_opt "path" fields with
+                | None | Some (Json.String _) -> true
+                | Some _ -> false
+              in
+              if not schedule_ok then
+                invalid_manifest
+                  (Printf.sprintf "crons[%d].schedule must be a string" index)
+              else if not path_ok then
+                invalid_manifest
+                  (Printf.sprintf "crons[%d].path must be a string" index)
+              else go (index + 1) rest
+          | _ :: _ ->
+              invalid_manifest
+                (Printf.sprintf "crons[%d] must be an object" index)
+        in
+        go 0 crons
+      in
+      let bindings_result =
+        match opt_array "bindings" with
+        | Ok bindings -> validate_bindings bindings
+        | Error _ as error -> error
+      in
+      let crons_result =
+        match opt_array "crons" with
+        | Ok crons -> validate_crons crons
+        | Error _ as error -> error
+      in
       match
         ( opt_string "assets",
           opt_string "server",
           opt_bool "spa",
-          opt_array "bindings",
-          opt_array "crons" )
+          bindings_result,
+          crons_result )
       with
       | Ok assets, Ok server, Ok spa, Ok bindings, Ok crons ->
           let normalize_opt = function
@@ -6622,7 +6707,17 @@ let artifact_handler state request operation params =
                                     = existing_manifest.assets
                                 | Error _ -> false)
                           in
+                          (* UpdateOptions.complete: the files are
+                             the whole artifact (a directory
+                             publish), so omitted files a read
+                             left out are not kept. *)
+                          let complete =
+                            Json.find "complete" payload
+                            = Some (Json.Bool true)
+                          in
                           let carried =
+                            if complete then []
+                            else
                             List.filter
                               (fun (path, _) ->
                                 same_layout

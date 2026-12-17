@@ -1605,12 +1605,158 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                       ^ " Subagent")
                 (Option.value description ~default:"Subagent"))
        | "execute" ->
+           (* Execute: the row, one summary row per inner call from
+              metadata.toolCalls, then one block per change in
+              metadata.files (live from progress while running,
+              final from the settled metadata). *)
+           let has_error =
+             failed
+             || List.assoc_opt "error" metadata = Some (Message.Bool true)
+           in
            let icon =
-             if failed then "✗" else if status = "completed" then "✓" else "│"
+             if has_error then "✗"
+             else if status = "completed" then "✓"
+             else "│"
+           in
+           let calls =
+             match List.assoc_opt "toolCalls" metadata with
+             | Some (Message.Array items) ->
+                 List.filter_map
+                   (function
+                     | Message.Object fields -> (
+                         match
+                           ( json_string fields "tool",
+                             json_string fields "status" )
+                         with
+                         | Some tool,
+                           Some
+                             (("running" | "completed" | "error"
+                              | "interrupted") as call_status) ->
+                             let args =
+                               match List.assoc_opt "input" fields with
+                               | Some (Message.Object input) ->
+                                   input
+                                   |> List.filter_map
+                                        (fun (key, value) ->
+                                          match value with
+                                          | Message.String v ->
+                                              Some (key ^ "=" ^ v)
+                                          | Message.Int i ->
+                                              Some
+                                                (key ^ "="
+                                                ^ string_of_int i)
+                                          | Message.Float f ->
+                                              Some
+                                                (key ^ "="
+                                                ^ string_of_float f)
+                                          | Message.Bool b ->
+                                              Some
+                                                (key ^ "="
+                                                ^ string_of_bool b)
+                                          | _ -> None)
+                               | _ -> []
+                             in
+                             Some
+                               ( tool
+                                 ^ (if args = [] then ""
+                                    else
+                                      " ["
+                                      ^ String.concat ", " args
+                                      ^ "]")
+                                 |> replace_all ~pattern:"\n"
+                                      ~with_:" ",
+                                 call_status )
+                         | _ -> None)
+                     | _ -> None)
+                   items
+             | _ -> []
+           in
+           let call_rows =
+             List.map
+               (fun (summary, call_status) ->
+                 let fg =
+                   if call_status = "error" then
+                     theme.Tui_theme.text_feedback_error.base
+                   else theme.Tui_theme.text_muted
+                 in
+                 "   "
+                 ^ styled ~color fg
+                     ((if call_status = "error" then "✗" else "›")
+                     ^ " "
+                     ^ Tui.truncate (max 1 (width - 5)) summary))
+               calls
+           in
+           let changes =
+             match List.assoc_opt "files" metadata with
+             | Some (Message.Array items) ->
+                 List.filter_map
+                   (function
+                     | Message.Object fields -> (
+                         match
+                           ( json_string fields "file",
+                             json_string fields "status" )
+                         with
+                         | Some file,
+                           Some (("added" | "deleted" | "modified") as st) ->
+                             Some
+                               ( file,
+                                 st,
+                                 Option.value
+                                   (json_string fields "patch")
+                                   ~default:"",
+                                 json_number fields "additions",
+                                 json_number fields "deletions" )
+                         | _ -> None)
+                     | _ -> None)
+                   items
+             | _ -> []
+           in
+           let file_blocks =
+             changes
+             |> List.concat_map (fun (file, st, patch, additions, deletions) ->
+                    let label =
+                      match st with
+                      | "added" -> "# Created"
+                      | "deleted" -> "# Deleted"
+                      | _ -> "← Patched"
+                    in
+                    let body =
+                      if st <> "deleted" && contains patch "@@" then
+                        diff_lines ~color ~theme
+                          ~width:(max 1 (width - 7)) patch
+                        |> List.map (fun l ->
+                               (String.make (max 0 (width - 5)) ' ', l))
+                      else
+                        let additions =
+                          Option.value additions ~default:0.
+                        in
+                        let deletions =
+                          Option.value deletions ~default:0.
+                        in
+                        if additions = 0. && deletions = 0. then []
+                        else
+                          let counts =
+                            (if additions > 0. then
+                               Printf.sprintf "+%d" (int_of_float additions)
+                             else "")
+                            ^ (if additions > 0. && deletions > 0. then " "
+                               else "")
+                            ^ (if deletions > 0. then
+                                 Printf.sprintf "-%d"
+                                   (int_of_float deletions)
+                               else "")
+                            ^ if additions +. deletions = 1. then " line"
+                              else " lines"
+                          in
+                          plain_body ~color ~theme [ counts ]
+                    in
+                    "" :: block_tool_lines ~color ~theme ~width
+                            ~header:(label ^ " " ^ file) body)
            in
            row ~icon ~pending:"execute" ~complete:true
              ~spinner:(status = "streaming" || status = "running")
              "execute"
+           @ call_rows @ file_blocks
        | "todowrite" -> (
            let todos =
              match List.assoc_opt "todos" input with

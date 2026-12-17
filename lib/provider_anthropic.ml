@@ -1073,6 +1073,7 @@ let step_inner parser payload =
                                     ("result", content);
                                   ] );
                             ];
+                        metadata = None;
                       };
                   ]
             | _ -> Ok [])

@@ -5422,9 +5422,14 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
 let wake_running : (string, unit) Hashtbl.t = Hashtbl.create 16
 let wake_mutex = Mutex.create ()
 
-(* Compaction wake is wired where the executor is built (serve);
-   codemode fetch reads it through this hook. *)
+(* Compaction wake: codemode fetch reads it through these hooks.
+   The ctx form is installed with the other compaction hooks
+   below, so a session.compact admitted through fetch inside a
+   TUI/run turn wakes the same executor serve uses, not only a
+   serve-registered one. *)
 let compaction_wake_hook : (string -> unit) option ref = ref None
+let compaction_wake_ctx_hook : (context -> string -> unit) option ref =
+  ref None
 
 (* session/title.ts: beside the first turn of an untitled root
    session, the title agent names it (small model preferred,
@@ -5871,9 +5876,12 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
             ~deep:ctx.deep
             ~prompt_wake:(wake_session ctx ~current_session_id:session.id)
             ~compaction_wake:(fun session_id ->
-              match !compaction_wake_hook with
-              | Some wake -> wake session_id
-              | None -> ())
+              match !compaction_wake_ctx_hook with
+              | Some wake -> wake ctx session_id
+              | None -> (
+                  match !compaction_wake_hook with
+                  | Some wake -> wake session_id
+                  | None -> ()))
             ~config_entries:(Server_seed.entries_json ctx.config_entries)
             ctx.store
         in
@@ -6218,12 +6226,20 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
             let structured =
               Codemode_agents_wire.expected_output session
             in
+            (* session.tool.progress: publish to the surface and
+               keep the last metadata per call, so a failure
+               settles with the progress snapshot merged under its
+               own metadata (publish-stream-event failureSnapshot). *)
+            let progress_by_id = Hashtbl.create 8 in
             let context =
               Tool_loop.make_context ~cwd:(Sys.getcwd ())
                 ~session_id:session.Session.id
                 ~policy:
                   (Permission.from_rules [ agent.Agent.permissions ])
                 ~saved ~ask:ask_fn ~last_step ~formatter:ctx.formatter
+                ~progress:(fun ~id metadata ->
+                  Hashtbl.replace progress_by_id id metadata;
+                  emit (Turn.Tool_progress { id; metadata }))
                 ?question_ask:hooks.question_ask
                 ?subagent_handler:hooks.subagent_handler
                 ?websearch_handler:hooks.websearch_handler
@@ -6266,6 +6282,26 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
                           | _ -> Message.Null);
                        providerExecuted = None;
                        native = None;
+                       metadata =
+                         (let own =
+                            match settled.outcome with
+                            | Tool_loop.Completed { metadata; _ } ->
+                                metadata
+                            | Tool_loop.Failed _ | Tool_loop.Declined ->
+                                None
+                          in
+                          match
+                            (Hashtbl.find_opt progress_by_id settled.call.id, own)
+                          with
+                          | None, own -> own
+                          | Some progress, None -> Some progress
+                          | Some progress, Some own ->
+                              Some
+                                (List.filter
+                                   (fun (key, _) ->
+                                     not (List.mem_assoc key own))
+                                   progress
+                                @ own));
                      }))
               result.settled;
             if result.declined then Ok ()
@@ -6786,6 +6822,10 @@ and build_compaction_executor ctx =
       }
 
 let () =
+  compaction_wake_ctx_hook :=
+    Some
+      (fun ctx session_id ->
+        Compaction_exec.wake (compaction_executor ctx) ~session_id ());
   compaction_boundary_hook :=
     Some
       (fun ctx session_id ->
@@ -9253,6 +9293,24 @@ let acp_command args =
             | Some session ->
                 let assistant_id = Message.create_id () in
                 let events = ref [] in
+                let cwd = session.Session.location.directory in
+                (* acp/translate.ts tool fold: input started ->
+                   pending tool_call, called/progress -> running
+                   update, success -> completed update with its
+                   diffs, failed -> failed update. *)
+                let tools = Hashtbl.create 8 in
+                let tool_of id name =
+                  match Hashtbl.find_opt tools id with
+                  | Some tool -> tool
+                  | None ->
+                      let tool =
+                        ( Option.value name ~default:"tool",
+                          ref (Some (Message.Object [])),
+                          ref None )
+                      in
+                      Hashtbl.replace tools id tool;
+                      tool
+                in
                 let emit_event event =
                   events := event :: !events;
                   match event with
@@ -9264,6 +9322,109 @@ let acp_command args =
                       emit
                         (Acp.agent_thought_chunk ~message_id:assistant_id
                            ~ordinal:0 text)
+                  | Turn.Tool_input_start { id; name; _ } ->
+                      ignore (tool_of id (Some name));
+                      emit
+                        (Acp.pending_tool_call ~cwd ~tool_call_id:id
+                           ~tool_name:name
+                           ~input:(Some (Message.Object [])))
+                  | Turn.Tool_call { id; name; input; _ } ->
+                      let _, input_ref, _ = tool_of id (Some name) in
+                      input_ref := Some input;
+                      emit
+                        (Acp.running_tool_update ~cwd ~tool_call_id:id
+                           ~tool_name:name ~input:(Some input))
+                  | Turn.Tool_progress { id; metadata } -> (
+                      match Hashtbl.find_opt tools id with
+                      | None -> ()
+                      | Some (name, input_ref, metadata_ref) ->
+                          metadata_ref := Some metadata;
+                          emit
+                            (Acp.running_tool_update ~cwd
+                               ~tool_call_id:id ~tool_name:name
+                               ~input:!input_ref))
+                  | Turn.Tool_result { id; name; result; metadata; _ } ->
+                      let tool_name, input_ref, metadata_ref =
+                        tool_of id (Some name)
+                      in
+                      Hashtbl.remove tools id;
+                      let field key =
+                        match result with
+                        | Message.Object fields ->
+                            List.assoc_opt key fields
+                        | _ -> None
+                      in
+                      (match field "type" with
+                       | Some (Message.String "error") ->
+                           let error =
+                             match field "value" with
+                             | Some (Message.String message) -> message
+                             | Some (Message.Object fields) -> (
+                                 match List.assoc_opt "error" fields with
+                                 | Some (Message.Object error) -> (
+                                     match
+                                       List.assoc_opt "message" error
+                                     with
+                                     | Some (Message.String message) ->
+                                         message
+                                     | _ -> "")
+                                 | _ -> "")
+                             | _ -> ""
+                           in
+                           emit
+                             (Acp.error_tool_update ~cwd
+                                ~tool_call_id:id ~tool_name
+                                ~input:!input_ref
+                                ~metadata:
+                                  (match metadata with
+                                   | Some _ -> metadata
+                                   | None -> !metadata_ref)
+                                ~content:[] ~error)
+                       | _ ->
+                           let content =
+                             match (field "type", field "value") with
+                             | Some (Message.String "text"), Some (Message.String text) ->
+                                 [ Message.ToolText { text } ]
+                             | Some (Message.String "content"), Some (Message.Array items) ->
+                                 List.filter_map
+                                   (function
+                                     | Message.Object fields -> (
+                                         match
+                                           ( List.assoc_opt "type" fields,
+                                             List.assoc_opt "text" fields,
+                                             List.assoc_opt "uri" fields,
+                                             List.assoc_opt "mime" fields )
+                                         with
+                                         | Some (Message.String "text"), Some (Message.String text), _, _ ->
+                                             Some (Message.ToolText { text })
+                                         | Some (Message.String "file"), _, Some (Message.String uri), Some (Message.String mime) ->
+                                             Some
+                                               (Message.ToolFile
+                                                  { uri; mime; name = None })
+                                         | _ -> None)
+                                     | _ -> None)
+                                   items
+                             | _, Some value ->
+                                 [
+                                   Message.ToolText
+                                     {
+                                       text =
+                                         Json.to_string
+                                           (Acp.json_of_message value);
+                                     };
+                                 ]
+                             | _ -> []
+                           in
+                           emit
+                             (Acp.with_completed_diffs ~cwd
+                                {
+                                  Acp.tool_name;
+                                  input = !input_ref;
+                                  metadata;
+                                }
+                                (Acp.completed_tool_update ~cwd
+                                   ~tool_call_id:id ~tool_name
+                                   ~input:!input_ref ~metadata ~content)))
                   | _ -> ()
                 in
                 let model =
@@ -10841,6 +11002,7 @@ let configure_automation_hooks ctx ~mcp_registry =
                   metadata = [];
                   tool_name = None;
                   tool_input = None;
+                  files = None;
                 }
               in
               (match

@@ -77,16 +77,47 @@ type diff_collector = {
   mutable diff_entries : diff_entry list;
   mutable diff_budget : int;
   diff_mutex : Mutex.t;
+  (* diffs.ts make(changed): reports the changes recorded so far,
+     as the program runs (tool.ts publish: progress metadata
+     {toolCalls, files?}, at most one per 100 ms). The callback
+     receives the files snapshot and the live tool-call rows. *)
+  mutable diff_changed :
+    (diff_entry list -> tool_call_record list -> unit) option;
+  (* Live rows of the run owning this collector, installed by
+     execute/run_program_started where the host is known. *)
+  mutable diff_calls : (unit -> tool_call_record list) option;
 }
 
-let make_diff_collector () =
+let make_diff_collector ?on_changed () =
   {
     diff_entries = [];
     diff_budget = diff_max_patch_bytes;
     diff_mutex = Mutex.create ();
+    diff_changed = on_changed;
+    diff_calls = None;
   }
 
-let record_diff collector entry =
+let set_diff_changed collector on_changed =
+  collector.diff_changed <- on_changed
+
+let diff_snapshot collector =
+  Mutex.lock collector.diff_mutex;
+  let entries = collector.diff_entries in
+  Mutex.unlock collector.diff_mutex;
+  entries
+
+let notify_diff_changed collector =
+  match collector.diff_changed with
+  | None -> ()
+  | Some changed ->
+      let calls =
+        match collector.diff_calls with
+        | Some provider -> (try provider () with _ -> [])
+        | None -> []
+      in
+      (try changed (diff_snapshot collector) calls with _ -> ())
+
+let record_diff_quiet collector entry =
   Mutex.lock collector.diff_mutex;
   (if List.length collector.diff_entries < diff_max_files then
      let entry =
@@ -102,14 +133,32 @@ let record_diff collector entry =
      collector.diff_entries <- collector.diff_entries @ [ entry ]);
   Mutex.unlock collector.diff_mutex
 
-let diff_files collector = collector.diff_entries
+(* diffs.ts record: the change is kept, then [changed] runs even
+   when the entry itself was dropped past MAX_FILES. *)
+let record_diff collector entry =
+  record_diff_quiet collector entry;
+  notify_diff_changed collector
+
+(* diffs.ts around: every change an inner call made is recorded,
+   then [changed] runs once when there was at least one. *)
+let record_diffs collector entries =
+  List.iter (record_diff_quiet collector) entries;
+  if entries <> [] then notify_diff_changed collector
+
+let diff_files collector = diff_snapshot collector
 
 (* diffs.ts State: saved with a suspended run, restored on resume. *)
 let diff_state collector =
   (collector.diff_entries, collector.diff_budget)
 
 let restore_diff_collector (entries, budget) =
-  { diff_entries = entries; diff_budget = budget; diff_mutex = Mutex.create () }
+  {
+    diff_entries = entries;
+    diff_budget = budget;
+    diff_mutex = Mutex.create ();
+    diff_changed = None;
+    diff_calls = None;
+  }
 
 (* Per-job collector binding: each execute run/job owns its
    collector; inner tool changes record into the collector of the
@@ -3827,6 +3876,12 @@ let inputs_of_parsed parsed =
 
 let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings ?diffs code =
   (match diffs with Some collector -> host.diffs <- collector | None -> ());
+  host.diffs.diff_calls <-
+    Some
+      (fun () ->
+        match host.current_run with
+        | Some run -> calls_of_run run
+        | None -> host.calls);
   host.calls <- [];
   host.call_count <- 0;
   match Codemode.parse_input_blocks code with
@@ -4109,6 +4164,12 @@ and run_program_started program state =
       Hashtbl.iter (set_snapshot_hook host) program.snapshot_hooks;
       host.agent_durable <- program.agent_durable;
       host.diffs <- program.diffs;
+      program.diffs.diff_calls <-
+        Some
+          (fun () ->
+            match host.current_run with
+            | Some run -> calls_of_run run
+            | None -> host.calls);
       (* Snapshot hooks decode each saved host value once, restoring
          the journaled result the resumed program replays. *)
       (match state with
@@ -5885,101 +5946,138 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
 let register_shell_durable host phases =
   set_tool_kind host "shell" (Durable phases)
 
-(* diffs.ts around: inner edit/patch/write changes join the
-   running job's collector (thread-bound, per-job). *)
+(* diffs.ts changes/around: inner edit/patch/write changes join
+   the running job's collector (thread-bound, per-job), recorded
+   together with one [changed] report. Edit/patch metadata.files
+   must decode as FileDiff.Info[] whole or nothing counts; write
+   needs its {path, content} input and the Created/Wrote line. *)
+let inner_changes name input settled =
+  match settled.Tool_loop.outcome with
+  | Tool_loop.Completed { metadata; content; _ } ->
+      if name = "edit" || name = "patch" then
+        match Option.bind metadata (List.assoc_opt "files") with
+        | Some (Message.Array files) ->
+            (* diffs.ts ChangedFile: file required; status,
+               additions, deletions and patch all optional, status
+               defaulting to modified. One bad entry drops the
+               whole list, as a schema decode would. *)
+            let decode file =
+              match file with
+              | Message.Object fields -> (
+                  let opt_string key =
+                    match List.assoc_opt key fields with
+                    | None -> Some None
+                    | Some (Message.String value) -> Some (Some value)
+                    | Some _ -> None
+                  in
+                  let opt_count key =
+                    match List.assoc_opt key fields with
+                    | None -> Some None
+                    | Some (Message.Int n) when n >= 0 -> Some (Some n)
+                    | Some (Message.Float value)
+                      when value >= 0. && Float.is_integer value ->
+                        Some (Some (int_of_float value))
+                    | Some _ -> None
+                  in
+                  match
+                    ( List.assoc_opt "file" fields,
+                      opt_string "patch",
+                      opt_count "additions",
+                      opt_count "deletions",
+                      opt_string "status" )
+                  with
+                  | Some (Message.String file), Some patch, Some additions,
+                    Some deletions, Some status -> (
+                      match status with
+                      | None ->
+                          Some
+                            {
+                              file;
+                              status = "modified";
+                              additions;
+                              deletions;
+                              patch;
+                            }
+                      | Some (("added" | "deleted" | "modified") as status)
+                        ->
+                          Some { file; status; additions; deletions; patch }
+                      | Some _ -> None)
+                  | _ -> None)
+              | _ -> None
+            in
+            let decoded = List.map decode files in
+            if List.exists Option.is_none decoded then []
+            else List.filter_map Fun.id decoded
+        | _ -> []
+      else if name = "write" then
+        let args =
+          match input with
+          | Message.Object fields -> (
+              match
+                ( List.assoc_opt "path" fields,
+                  List.assoc_opt "content" fields )
+              with
+              | Some (Message.String _), Some (Message.String content) ->
+                  Some content
+              | _ -> None)
+          | _ -> None
+        in
+        let text =
+          match content with
+          | [ Message.ToolText { text } ] -> Some text
+          | _ -> None
+        in
+        (match (args, text) with
+         | Some content_text, Some text
+           when not (String.contains text '\n') ->
+             let created = "Created file successfully: " in
+             let wrote = "Wrote file successfully: " in
+             let after prefix =
+               if
+                 String.length text > String.length prefix
+                 && String.sub text 0 (String.length prefix) = prefix
+               then
+                 Some
+                   (String.sub text (String.length prefix)
+                      (String.length text - String.length prefix))
+               else None
+             in
+             (match after created with
+              | Some file ->
+                  let diff =
+                    Tool_edit.file_diff ~status:Tool_edit.Added file ""
+                      content_text
+                  in
+                  [
+                    {
+                      file;
+                      status = "added";
+                      additions = Some diff.additions;
+                      deletions = Some 0;
+                      patch = Some diff.patch;
+                    };
+                  ]
+              | None -> (
+                  match after wrote with
+                  | Some file ->
+                      [
+                        {
+                          file;
+                          status = "modified";
+                          additions = None;
+                          deletions = None;
+                          patch = None;
+                        };
+                      ]
+                  | None -> []))
+         | _ -> [])
+      else []
+  | _ -> []
+
 let record_inner_changes name input settled =
   match current_collector () with
   | None -> ()
-  | Some collector -> (
-      match settled.Tool_loop.outcome with
-      | Tool_loop.Completed { metadata; content; _ } ->
-          if name = "edit" || name = "patch" then
-            (match Option.bind metadata (List.assoc_opt "files") with
-             | Some (Message.Array files) ->
-                 List.iter
-                   (fun file ->
-                     let field key =
-                       match file with
-                       | Message.Object fields -> List.assoc_opt key fields
-                       | _ -> None
-                     in
-                     match field "file" with
-                     | Some (Message.String path) ->
-                         let int_field key =
-                           match field key with
-                           | Some (Message.Int n) -> Some n
-                           | _ -> None
-                         in
-                         record_diff collector
-                           {
-                             file = path;
-                             status =
-                               (match field "status" with
-                                | Some (Message.String status) -> status
-                                | _ -> "modified");
-                             additions = int_field "additions";
-                             deletions = int_field "deletions";
-                             patch =
-                               (match field "patch" with
-                                | Some (Message.String patch) -> Some patch
-                                | _ -> None);
-                           }
-                     | _ -> ())
-                   files
-             | _ -> ())
-          else if name = "write" then
-            let text =
-              String.concat "\n"
-                (List.filter_map
-                   (function
-                     | Message.ToolText { text } -> Some text | _ -> None)
-                   content)
-            in
-            let created = "Created file successfully: " in
-            let wrote = "Wrote file successfully: " in
-            let starts prefix =
-              String.length text >= String.length prefix
-              && String.sub text 0 (String.length prefix) = prefix
-            in
-            if starts created then
-              let file =
-                String.sub text (String.length created)
-                  (String.length text - String.length created)
-              in
-              let content_text =
-                match input with
-                | Message.Object fields -> (
-                    match List.assoc_opt "content" fields with
-                    | Some (Message.String value) -> value
-                    | _ -> "")
-                | _ -> ""
-              in
-              let diff =
-                Tool_edit.file_diff ~status:Tool_edit.Added file ""
-                  content_text
-              in
-              record_diff collector
-                {
-                  file;
-                  status = "added";
-                  additions = Some diff.additions;
-                  deletions = Some 0;
-                  patch = Some diff.patch;
-                }
-            else if starts wrote then
-              let file =
-                String.sub text (String.length wrote)
-                  (String.length text - String.length wrote)
-              in
-              record_diff collector
-                {
-                  file;
-                  status = "modified";
-                  additions = None;
-                  deletions = None;
-                  patch = None;
-                }
-      | _ -> ())
+  | Some collector -> record_diffs collector (inner_changes name input settled)
 
 let registry_handler ?agents (context : Tool_loop.context) =
   let context = { context with Tool_loop.codemode = true } in
@@ -6044,20 +6142,114 @@ let format_outcome outcome =
              })
            tool_calls)
 
+(* ExecuteCall row (codemode/tool.ts): tool/status/input?. *)
+let tool_call_json (call : tool_call_record) =
+  Message.Object
+    ([ ("tool", Message.String call.name);
+       ("status", Message.String call.status) ]
+    @
+    match call.input with
+    | Some (Message.Object _ as input) -> [ ("input", input) ]
+    | _ -> [])
+
+(* tool.ts publish: progress metadata {toolCalls, files?} — files
+   only once the program changed something. *)
+let progress_metadata files calls =
+  [ ("toolCalls", Message.Array (List.map tool_call_json calls)) ]
+  @
+  if files = [] then []
+  else [ ("files", Message.Array (List.map diff_entry_json files)) ]
+
+type execute_result = {
+  text : string;
+  job_id : string option;
+  files : diff_entry list;
+  tool_calls : tool_call_record list;
+  error : bool;
+}
+
 (* Execute one execute-tool call; background/timeout inputs only in
    full mode, mirroring FullInput and job.ts: background starts at
    once, otherwise the call blocks up to timeout (default 2
-   minutes) before the script moves to the background. *)
-let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
-    ?(wait = false) input =
+   minutes) before the script moves to the background. While the
+   call runs in the foreground, diff [changed] reports publish
+   progress at most once per 100 ms with a trailing report
+   carrying the latest rows (tool.ts record/publish); a settled
+   call drops a pending report since its result metadata carries
+   the final rows, a failed one flushes it first. Once the script
+   moves to the background the call has settled, so no more
+   progress is published for it. *)
+let execute_tool_full (host : host) ~session_id ?(mode = Codemode.plain_mode)
+    ?(wait = false) ?progress input =
   let field name =
     match input with Message.Object fields -> List.assoc_opt name fields | _ -> None
   in
   match field "code" with
   | Some (Message.String code) ->
-      let collector = make_diff_collector () in
-      if mode.full && handoff_active () then
+      (* Progress publisher state (tool.ts lock/publishedAt/trailing). *)
+      let publish_mutex = Mutex.create () in
+      let published_at = ref neg_infinity in
+      let trailing = ref false in
+      let active = ref (progress <> None) in
+      let latest = ref ([], []) in
+      let publish_locked files calls =
+        trailing := false;
+        published_at := Unix.gettimeofday ();
+        match progress with
+        | Some progress ->
+            (try progress (progress_metadata files calls) with _ -> ())
+        | None -> ()
+      in
+      let on_changed files calls =
+        Mutex.lock publish_mutex;
+        latest := (files, calls);
+        if !active && not !trailing then begin
+          let wait_s = !published_at +. 0.1 -. Unix.gettimeofday () in
+          if wait_s <= 0. then publish_locked files calls
+          else begin
+            trailing := true;
+            ignore
+              (Thread.create
+                 (fun () ->
+                   Thread.delay wait_s;
+                   Mutex.lock publish_mutex;
+                   if !active && !trailing then
+                     publish_locked (fst !latest) (snd !latest)
+                   else trailing := false;
+                   Mutex.unlock publish_mutex)
+                 ())
+          end
+        end;
+        Mutex.unlock publish_mutex
+      in
+      let finish ~flush =
+        Mutex.lock publish_mutex;
+        if flush && !active && !trailing then
+          publish_locked (fst !latest) (snd !latest);
+        active := false;
+        trailing := false;
+        Mutex.unlock publish_mutex
+      in
+      let collector = make_diff_collector ~on_changed () in
+      let settled outcome =
+        finish ~flush:false;
+        Ok
+          {
+            text = format_outcome outcome;
+            job_id = None;
+            files = diff_files collector;
+            tool_calls =
+              (match outcome with
+               | Success { tool_calls; _ } -> tool_calls
+               | Failure { tool_calls; _ } -> tool_calls);
+            error =
+              (match outcome with Failure _ -> true | Success _ -> false);
+          }
+      in
+      if mode.full && handoff_active () then begin
+        finish ~flush:false;
         Error Handoff_signal.refused
+      end
       else if not mode.full then
         let program =
           make_program ~entries:host.entries ~handler:host.handler
@@ -6070,15 +6262,28 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
             ?agent_durable:host.agent_durable ~diffs:collector code
         in
         (match run_program program with
-        | Ok (Completed outcome) -> Ok (format_outcome outcome, None, diff_files collector)
-        | Ok (Suspended state) ->
-            ignore (write_snapshot state);
-            Error Handoff_signal.refused
-        | Ok Interrupted -> Error Handoff_signal.refused
-        | Error error -> Error error.message)
+         | Ok (Completed outcome) -> settled outcome
+         | Ok (Suspended state) ->
+             ignore (write_snapshot state);
+             finish ~flush:true;
+             Error Handoff_signal.refused
+         | Ok Interrupted ->
+             finish ~flush:true;
+             Error Handoff_signal.refused
+         | Error error ->
+             finish ~flush:true;
+             Error error.message)
       else if field "background" = Some (Message.Bool true) then
         let job = start_job host ~session_id ~mode ~diffs:collector code in
-        Ok (started_text ~wait job.id, Some job.id, [])
+        finish ~flush:false;
+        Ok
+          {
+            text = started_text ~wait job.id;
+            job_id = Some job.id;
+            files = [];
+            tool_calls = [];
+            error = false;
+          }
       else
         let timeout_ms =
           match field "timeout" with
@@ -6092,11 +6297,31 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
              ~timeout_ms:(Option.value timeout_ms ~default:block_timeout_ms)
              job.id
          with
-        | Some outcome ->
-            ignore (claim_job job.id);
-            Ok (format_outcome outcome, None, diff_files collector)
-        | None -> Ok (still_running_text ~wait ?timeout_ms job.id, Some job.id, diff_files collector))
+         | Some outcome ->
+             ignore (claim_job job.id);
+             settled outcome
+         | None ->
+             let calls =
+               match collector.diff_calls with
+               | Some provider -> (try provider () with _ -> [])
+               | None -> []
+             in
+             finish ~flush:false;
+             Ok
+               {
+                 text = still_running_text ~wait ?timeout_ms job.id;
+                 job_id = Some job.id;
+                 files = diff_files collector;
+                 tool_calls = calls;
+                 error = false;
+               })
   | _ -> Error "execute requires a string code input."
+
+let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
+    ?(wait = false) input =
+  match execute_tool_full host ~session_id ~mode ~wait input with
+  | Ok result -> Ok (result.text, result.job_id, result.files)
+  | Error _ as error -> error
 
 (* Hook so Tool_loop.execute_call dispatches "execute" when a host
    is registered for the session; runner wiring registers once. *)
@@ -6113,31 +6338,32 @@ let dispatch context (call : Tool_loop.call) =
       Tool_loop.failed call "tool.execution"
         "No tool named \"execute\" is currently available. Please use a tool from the available tool list."
   | Some (host, mode) -> (
-      match execute_tool host ~session_id:context.session_id ~mode call.input with
-      | Ok (text, job_id, files) ->
+      let progress =
+        Option.map
+          (fun progress metadata -> progress ~id:call.id metadata)
+          context.Tool_loop.progress
+      in
+      match
+        execute_tool_full host ~session_id:context.session_id ~mode ?progress
+          call.input
+      with
+      | Ok result ->
           Tool_loop.settle call
             (Tool_loop.Completed
                {
-                 content = [ Message.ToolText { text } ];
+                 content = [ Message.ToolText { text = result.text } ];
+                 (* tool.ts metadata: {toolCalls, error?, files?};
+                    a backgrounded script also carries its jobID
+                    for the wait/cancel tools. *)
                  metadata =
-                   (match
-                      (job_id, files)
-                    with
-                    | None, [] -> None
-                    | _ ->
-                        Some
-                          ((match job_id with
-                            | Some id -> [ ("jobID", Message.String id) ]
-                            | None -> [])
-                          @
-                          if files = [] then []
-                          else
-                            [
-                              ( "files",
-                                Message.Array
-                                  (List.map diff_entry_json files) );
-                            ]));
-                 output = Some (Message.String text);
+                   Some
+                     ((match result.job_id with
+                       | Some id -> [ ("jobID", Message.String id) ]
+                       | None -> [])
+                     @ progress_metadata result.files result.tool_calls
+                     @ if result.error then [ ("error", Message.Bool true) ]
+                       else []);
+                 output = Some (Message.String result.text);
                })
       | Error message -> Tool_loop.failed call "tool.execution" message)
 
