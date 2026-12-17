@@ -467,7 +467,7 @@ let cursor_of_app app =
         padding + 1
         + (if app.tui.input = "" then 0 else Tui.text_width app.tui.input)
       in
-      Some (min x (max 0 (app.width - 1)), max 0 (app.height - 4))
+      Some (min x (max 0 (app.width - 1)), max 0 (app.height - 5))
 
 (* --- Term run loop --- *)
 

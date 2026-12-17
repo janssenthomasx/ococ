@@ -421,8 +421,17 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         (create_state ~width ~height ?agent ?model ?provider ?variant
            ?color_enabled ~directory ~data session)
     in
-    let draw () =
+    (* Full redraw on the frames where stale cells are most visible
+       (placeholder replaced by typed text, submit entering the
+       transcript, resize): notty diffing alone can leave ghost
+       placeholder text on terminals that mishandle its sequences. *)
+    let prev_input_empty = ref true in
+    let draw ?(force = false) () =
       Notty_unix.Term.image term (Tui_app.image_of_state !state);
+      let empty = !state.Tui_app.input.Tui_input.text = "" in
+      if force || empty <> !prev_input_empty then
+        Notty_unix.Term.refresh term;
+      prev_input_empty := empty;
       Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state)
     in
     let cleanup () = Tui_notty.release_term term in
@@ -474,7 +483,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Tui_app.Exit -> ()
          | Continue | Interrupt | Permission_reply _ -> loop ()
          | Submit prompt ->
+             (* user message enters the transcript waterfall before
+                the (blocking) transport drive starts *)
+             draw ~force:true ();
              drive prompt;
+             draw ~force:true ();
              loop ()
          | Shell_command command ->
              ignore (hooks.on_shell command);

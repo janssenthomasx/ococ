@@ -200,11 +200,14 @@ let prompt_lines ?color ~width state =
   in
   let metadata_visible = truncate inner (metadata_line state) in
   [
+    line "" "";
     line shown_visible shown;
+    line "" "";
     line metadata_visible
       (if metadata_visible = metadata_line state then metadata_segments ?color state
        else styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
-    styled ?color state ~fg:bg "╹" ^ String.make (max 0 (width - 1)) ' ';
+    styled ?color state ~fg:bg
+      ("╹" ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
   ]
 
 let footer_line ?color ~width state =

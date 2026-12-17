@@ -935,7 +935,7 @@ let transcript_bottom_height ~width ~height state =
       min max_lines
         (List.length (String.split_on_char '\n' state.input.text))
   in
-  autocomplete + composer + prompt_text + 2 + 1
+  autocomplete + composer + prompt_text + 4 + 1
 
 let transcript_metrics state =
   let width = (layout state).content_width in
@@ -2965,14 +2965,20 @@ let prompt_lines ?color ~width ~height state =
         shown
   in
   let metadata_visible = Tui.truncate inner (Tui.metadata_line tui) in
-  text_lines
+  (* component/prompt: textarea padding rows above/below the input;
+     placeholder shows only while the input is empty, typing replaces
+     it (textarea placeholder semantics) *)
+  line "" "" :: text_lines
   @ [
+      line "" "";
       line metadata_visible
         (if metadata_visible = Tui.metadata_line tui then
            Tui.metadata_segments ?color tui
          else
            styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
-      styled ?color state ~fg:bg "╹" ^ String.make (max 0 (width - 1)) ' ';
+      styled ?color state ~fg:bg
+        ("╹"
+        ^ String.concat "" (List.init (max 0 (width - 1)) (fun _ -> "▀")));
     ]
 
 let content_lines ?color ~width ~height state =
@@ -2988,10 +2994,26 @@ let content_lines ?color ~width ~height state =
     let body =
       Tui_live.transcript_lines ?color ~width ~height state.live
     in
+    (* routes/home.tsx: home prompt is centered, max width 75;
+       session prompt spans the content column *)
+    let home =
+      Session.history (tui state).Tui.session = [] && not (is_running state)
+    in
+    let prompt_width = if home then min width 75 else width in
+    let prompt_left = (width - prompt_width) / 2 in
+    let center_prompt lines =
+      if prompt_width = width then lines
+      else
+        List.map
+          (fun line ->
+            String.make prompt_left ' ' ^ line
+            ^ String.make (max 0 (width - prompt_left - prompt_width)) ' ')
+          lines
+    in
     let bottom =
-      autocomplete_lines ?color ~width state
+      center_prompt (autocomplete_lines ?color ~width:prompt_width state)
       @ Tui_sidebar.render_composer ?color ~width state.composer
-      @ prompt_lines ?color ~width ~height state
+      @ center_prompt (prompt_lines ?color ~width:prompt_width ~height state)
       @ [ footer ]
     in
     let body_height = max 0 (height - List.length bottom) in
@@ -4799,8 +4821,13 @@ let cursor_of_state state =
         (Tui_sidebar.render_composer ~width:content state.composer)
     in
     ignore (autocomplete, composer);
-    let row = height state - 4 - (shown - 1 - visible_index) in
-    let x = layout.tabs_width + 1 + padding + col in
+    let row = height state - 5 - (shown - 1 - visible_index) in
+    let home_left =
+      if Session.history (tui state).Tui.session = [] && not (is_running state)
+      then (content - min content 75) / 2
+      else 0
+    in
+    let x = layout.tabs_width + home_left + 1 + padding + col in
     Some
       ( min x (max 0 (width state - 1)),
         max 0 (min row (height state - 1)) )

@@ -430,7 +430,7 @@ let transcript_lines ?color ~width ~height state =
   if history = [] && state.phase = Idle then
     (* home: logo + prompt, exactly the shell rendering *)
     Tui.render_lines ~color ~width ~height tui
-    |> List.filteri (fun i _ -> i < max 0 (height - 4))
+    |> List.filteri (fun i _ -> i < max 0 (height - 6))
   else
     Tui_message.render_messages ~color ~theme:tui.theme
       ~frame:state.frame ~width history
