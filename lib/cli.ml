@@ -2736,6 +2736,136 @@ let agent_info ctx agent_id =
    order -- skills, discovery (AGENTS.md), builtins (date +
    environment), agent instructions last. Provider prompt
    optimization is applied by the runner once the model resolves. *)
+(* Flag-gated tool registry (plugin/internal.ts): one registry per
+   context, rebuilt once per changed flag snapshot; config reload
+   edits that flip no gated flag keep the registered set. *)
+let gated_registries : (context * Flag_service.registry) list ref = ref []
+
+let gated_tools_of ctx =
+  let flags =
+    Server_seed.resolve_flags ~channel:app_channel ctx.config_entries
+  in
+  let registry =
+    match
+      List.find_map
+        (fun (cached, registry) ->
+          if cached == ctx then Some registry else None)
+        !gated_registries
+    with
+    | Some registry -> registry
+    | None ->
+        let registry = Flag_service.make_registry flags in
+        gated_registries := (ctx, registry) :: !gated_registries;
+        registry
+  in
+  ignore (Flag_service.refresh_registry registry flags);
+  Flag_service.registry_gated registry
+
+(* Reference service (reference.ts + config/plugin/reference.ts):
+   config references register once per context; Git sources
+   materialize through RepositoryCache.ensure (daily throttle, KV
+   attempt record) on a background thread, hourly polling while a
+   Git reference exists. Failures log, never block the turn. *)
+let reference_services : (context * Reference.service) list ref = ref []
+
+let reference_service_of ctx =
+  match
+    List.find_map
+      (fun (cached, service) -> if cached == ctx then Some service else None)
+      !reference_services
+  with
+  | Some service -> service
+  | None ->
+      let paths = Global_paths.current () in
+      let db = Option.map Store_wiring.db ctx.wired in
+      let ensure (input : Reference.ensure_input) =
+        ignore
+          (Thread.create
+             (fun () ->
+               match
+                 Repository_cache.ensure ~repos:paths.repos
+                   ~kv_get:(fun key ->
+                     Option.bind db (fun db -> Kv.get db key))
+                   ~kv_set:(fun key value ->
+                     Option.iter (fun db -> Kv.set db key value) db)
+                   ?branch:input.branch
+                   ~refresh:
+                     (match input.refresh with
+                      | "forced" -> Repository_cache.Forced
+                      | "never" -> Repository_cache.Never
+                      | _ -> Repository_cache.Daily)
+                   input.reference
+               with
+               | Ok _ -> ()
+               | Error error ->
+                   Printf.eprintf
+                     "opencode: failed to materialize reference: %s\n%!"
+                     (Repository_cache.error_message error))
+             ())
+      in
+      let schedule delay_ms callback =
+        let cancelled = ref false in
+        ignore
+          (Thread.create
+             (fun () ->
+               Thread.delay (float_of_int delay_ms /. 1000.);
+               if not !cancelled then callback ())
+             ());
+        fun () -> cancelled := true
+      in
+      let service =
+        Reference.make_service ~repos:paths.repos ~ensure
+          ~publish:(fun () -> ()) ~schedule
+      in
+      reference_services := (ctx, service) :: !reference_services;
+      let directory = Sys.getcwd () in
+      let infos =
+        Server_seed.references ~directory ~home:paths.home
+          ~repos:paths.repos ctx.config_entries
+      in
+      Reference.transform service (fun editor ->
+          List.iter
+            (fun item ->
+              let name =
+                Option.bind (Json.find "name" item) Json.as_string
+              in
+              let source = Json.find "source" item in
+              let field key =
+                Option.bind source (fun source ->
+                    Option.bind (Json.find key source) Json.as_string)
+              in
+              let description = field "description" in
+              let hidden =
+                match
+                  Option.bind source (fun source ->
+                      Json.find "hidden" source)
+                with
+                | Some (Json.Bool flag) -> Some flag
+                | _ -> None
+              in
+              match (name, field "type") with
+              | Some name, Some "local" -> (
+                  match field "path" with
+                  | Some path ->
+                      editor.Reference.add name
+                        (Reference.Local { path; description; hidden })
+                  | None -> ())
+              | Some name, Some "git" -> (
+                  match field "repository" with
+                  | Some repository ->
+                      editor.Reference.add name
+                        (Reference.Git
+                           {
+                             repository;
+                             branch = field "branch";
+                             description;
+                             hidden;
+                           })
+                  | None -> ())
+              | _ -> ())
+            infos);
+      service
+
 let system_parts_for ctx agent =
   let paths = Global_paths.current () in
   let directory = Sys.getcwd () in
@@ -2754,32 +2884,7 @@ let system_parts_for ctx agent =
   (* reference/instructions.ts: described project references from
      config, ahead of skills (session/context.ts order). *)
   let reference_instructions =
-    let infos =
-      Server_seed.references ~directory ~home:paths.home
-        ~repos:paths.repos ctx.config_entries
-      |> List.filter_map (fun item ->
-             match
-               ( Option.bind (Json.find "name" item) Json.as_string,
-                 Option.bind (Json.find "path" item) Json.as_string )
-             with
-             | Some name, Some path ->
-                 Some
-                   {
-                     Reference.name;
-                     path;
-                     description =
-                       Option.bind (Json.find "description" item)
-                         Json.as_string;
-                     hidden =
-                       (match Json.find "hidden" item with
-                        | Some (Json.Bool flag) -> Some flag
-                        | _ -> None);
-                     source =
-                       Reference.Local
-                         { path; description = None; hidden = None };
-                   }
-             | _ -> None)
-    in
+    let infos = Reference.list (reference_service_of ctx) in
     match Instructions.reference_summaries infos with
     | [] -> []
     | summaries -> [ Instructions.render_reference_summaries summaries ]
@@ -2925,18 +3030,54 @@ let acp_child_sink :
     ref =
   ref None
 
-let acp_child_status ~parent_id ~child_id ~title status error =
-  match !acp_child_sink with
-  | None -> ()
-  | Some sink ->
-      sink ~root_session_id:parent_id
-        {
-          Acp.child_id;
-          parent_id;
-          depth = 1;
-          child_title = title;
-        }
-        (Acp.Child_status { status; error })
+(* translate.ts childCreated: depth is parent depth + 1 (root
+   children are 1), title is the session title, root is the
+   topmost ancestor. *)
+let acp_child_of ctx (session : Session.t) =
+  match session.parentID with
+  | None -> None
+  | Some parent_id ->
+      let rec walk depth seen id =
+        if List.mem id seen then (depth, id)
+        else
+          match Session_store.get ctx.store id with
+          | Some parent -> (
+              match parent.Session.parentID with
+              | Some grandparent -> walk (depth + 1) (id :: seen) grandparent
+              | None -> (depth, id))
+          | None -> (depth, id)
+      in
+      let depth, root_session_id = walk 1 [ session.id ] parent_id in
+      Some
+        ( root_session_id,
+          {
+            Acp.child_id = session.id;
+            parent_id;
+            depth;
+            child_title = session.title;
+          } )
+
+let acp_child_status ctx ~child_id status error =
+  match (!acp_child_sink, Session_store.get ctx.store child_id) with
+  | Some sink, Some session -> (
+      match acp_child_of ctx session with
+      | Some (root_session_id, child) ->
+          sink ~root_session_id child (Acp.Child_status { status; error })
+      | None -> ())
+  | _ -> ()
+
+(* Child internal updates (translate.ts route): installed by the
+   acp command; a child session's stream_turn emits through its
+   own translator so text/tool updates project as child updates
+   instead of merging into the parent turn. *)
+let acp_child_emit_hook :
+    (root_session_id:string ->
+     Acp.child_session ->
+     cwd:string ->
+     (Turn.event -> unit) option)
+    option
+    ref =
+  ref None
 
 let acp_elicit_hook :
     (session_id:string ->
@@ -3338,12 +3479,10 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
           in
           with_subagent_jobs (fun () ->
               Hashtbl.replace subagent_jobs recovery.child_session_id job);
-          acp_child_status ~parent_id:recovery.parent_session_id
-            ~child_id:recovery.child_session_id
-            ~title:(Some recovery.description) "created" None;
-          acp_child_status ~parent_id:recovery.parent_session_id
-            ~child_id:recovery.child_session_id
-            ~title:(Some recovery.description) "running" None;
+          acp_child_status ctx ~child_id:recovery.child_session_id
+            "created" None;
+          acp_child_status ctx ~child_id:recovery.child_session_id
+            "running" None;
           let _thread =
             Thread.create
               (fun () ->
@@ -3382,9 +3521,8 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
                               | Ok () -> None));
                         not job.claimed))
                 in
-                acp_child_status ~parent_id:recovery.parent_session_id
+                acp_child_status ctx
                   ~child_id:recovery.child_session_id
-                  ~title:(Some recovery.description)
                   (match outcome with
                    | Ok () -> "completed"
                    | Error _ -> "failed")
@@ -4524,7 +4662,9 @@ let env_secret_handler_of ctx ~session =
 let namespace_gates ctx =
   Tool_namespace_wire.gates_of ~machines:(flag_of ctx "machines")
     ~automations:(Option.value ctx.config.Config.automations ~default:true)
-    ~artifacts:(flag_of ctx "artifacts")
+    ~artifacts:
+      (List.mem "opencode_artifact_create"
+         (gated_tools_of ctx).Flag_service.registered)
     ~session_search:(flag_of ctx "sqlite_fts")
 
 (* Artifact provider registry (artifact.ts + opencode-artifacts.ts):
@@ -5949,6 +6089,17 @@ let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
 
 let rec stream_turn ?ask ?on_retry ctx ~session ~agent_id ~model ~emit =
   maybe_generate_title ctx ~session ~model;
+  let emit =
+    match (!acp_child_emit_hook, acp_child_of ctx session) with
+    | Some hook, Some (root_session_id, child) -> (
+        match
+          hook ~root_session_id child
+            ~cwd:session.Session.location.directory
+        with
+        | Some child_emit -> child_emit
+        | None -> emit)
+    | _ -> emit
+  in
   stream_turn_depth ?ask ?on_retry ctx ~depth:0 ~overflow_recovered:false
     ~session ~agent_id ~model ~emit
 
@@ -6637,7 +6788,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
            with
            | Some info -> Some (info.id, info.model_id)
            | None -> Some (model.id, model.id))
-      ~todo_enabled:(flag "todo")
+      ~todo_enabled:(List.mem "todowrite" (gated_tools_of ctx).Flag_service.registered)
       ~websearch:(websearch_available ctx)
       ~env_secrets:(flag "env_secrets")
       ~subagent_join:(flag "subagent_join")
@@ -10219,23 +10370,13 @@ let acp_command args =
              reads history from it once create_server returns. *)
           let acp_store = ref None in
           let acp_server = ref None in
-          let turn ~session_id ~prompt:_ ~emit =
-            let session =
-              Option.bind !acp_store (fun store ->
-                  Session_store.get store session_id)
-            in
-            match session with
-            | None ->
-                Error
-                  (Acp.service_failure ("Session not found: " ^ session_id))
-            | Some session ->
-                let assistant_id = Message.create_id () in
-                let events = ref [] in
-                let cwd = session.Session.location.directory in
-                (* acp/translate.ts tool fold: input started ->
-                   pending tool_call, called/progress -> running
-                   update, success -> completed update with its
-                   diffs, failed -> failed update. *)
+          (* acp/translate.ts sessionEvent fold, one translator per
+             session: root updates emit directly, child updates
+             route through emit_child_live (child.ts project). *)
+          let make_translator ~cwd ~sink =
+            let assistant_id = Message.create_id () in
+            let events = ref [] in
+            let emit = sink in
                 let tools = Hashtbl.create 8 in
                 let tool_of id name =
                   match Hashtbl.find_opt tools id with
@@ -10365,6 +10506,22 @@ let acp_command args =
                                    ~input:!input_ref ~metadata ~content)))
                   | _ -> ()
                 in
+                (events, emit_event)
+          in
+          let turn ~session_id ~prompt:_ ~emit =
+            let session =
+              Option.bind !acp_store (fun store ->
+                  Session_store.get store session_id)
+            in
+            match session with
+            | None ->
+                Error
+                  (Acp.service_failure ("Session not found: " ^ session_id))
+            | Some session ->
+                let cwd = session.Session.location.directory in
+                let events, emit_event =
+                  make_translator ~cwd ~sink:emit
+                in
                 let model =
                   Option.value session.Session.model
                     ~default:empty_model_ref
@@ -10388,6 +10545,15 @@ let acp_command args =
                        | Some server -> (
                            match
                              Acp.request_permission server
+                               ?child:
+                                 (match
+                                    Session_store.get ctx.store
+                                      request.Permission.session_id
+                                  with
+                                  | Some child_session ->
+                                      Option.map snd
+                                        (acp_child_of ctx child_session)
+                                  | None -> None)
                                ~cwd:session.Session.location.directory
                                request
                            with
@@ -10445,6 +10611,16 @@ let acp_command args =
             Some
               (fun ~root_session_id child event ->
                 Acp.emit_child_live server ~root_session_id child event);
+          acp_child_emit_hook :=
+            Some
+              (fun ~root_session_id child ~cwd ->
+                let _, emit_event =
+                  make_translator ~cwd
+                    ~sink:(fun update ->
+                      Acp.emit_child_live server ~root_session_id child
+                        (Acp.Child_update update))
+                in
+                Some emit_event);
           acp_elicit_hook :=
             Some
               (fun ~session_id ~title ~metadata ~fields ->
@@ -10457,9 +10633,26 @@ let acp_command args =
                 | None -> None
                 | Some requested_schema -> (
                     match
-                      Acp.elicit server
+                      let child =
+                      match Session_store.get ctx.store session_id with
+                      | Some child_session ->
+                          Option.map snd (acp_child_of ctx child_session)
+                      | None -> None
+                    in
+                    let tool_call_id =
+                      match Json.find "tool" metadata with
+                      | Some tool ->
+                          Option.map
+                            (Acp.child_tool_call_id child)
+                            (Option.bind (Json.find "id" tool)
+                               Json.as_string)
+                      | None -> None
+                    in
+                    Acp.elicit server
                         (Form_elicitation.create_params ~session_id
-                           ~message:title ~requested_schema ())
+                           ?tool_call_id
+                           ~message:(Acp.child_prefix_title child title)
+                           ~requested_schema ())
                     with
                     | Error _ -> None
                     | Ok response ->
@@ -10473,6 +10666,7 @@ let acp_command args =
                           ~content:(Json.find "content" response)));
           Acp.serve_stdio server ();
           acp_child_sink := None;
+          acp_child_emit_hook := None;
           acp_elicit_hook := None;
           List.iter (persist_session ctx)
             (Session_store.list server.Acp.store ~limit:10000 ());

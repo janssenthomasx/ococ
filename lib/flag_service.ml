@@ -140,3 +140,31 @@ let gated_snapshot_changed previous next =
       in
       value previous <> value next)
     keys
+
+(* Tool registry over the gated snapshot (plugin/internal.ts):
+   the gated set rebuilds once per changed flag snapshot;
+   unrelated config edits keep the registered set and do not
+   count as a rebuild. *)
+type registry = {
+  mutable snapshot : (string * Server_seed.flag_state) list;
+  mutable gated : gated_tools;
+  mutable rebuilds : int;
+}
+
+let make_registry flags =
+  { snapshot = flags; gated = gated_tools_of_flags flags; rebuilds = 1 }
+
+let refresh_registry registry flags =
+  if gated_snapshot_changed registry.snapshot flags then begin
+    registry.snapshot <- flags;
+    registry.gated <- gated_tools_of_flags flags;
+    registry.rebuilds <- registry.rebuilds + 1;
+    true
+  end
+  else begin
+    registry.snapshot <- flags;
+    false
+  end
+
+let registry_gated registry = registry.gated
+let registry_rebuilds registry = registry.rebuilds

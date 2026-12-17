@@ -1043,7 +1043,74 @@ let permission_locations ~cwd tool_name input (request : Permission.request) =
     |> List.map Option.some
     |> locations_of_paths ~cwd
 
-let permission_params ~cwd (request : Permission.request) =
+(* --- child sessions (acp/child.ts) --- *)
+
+let child_update_method = "opencode/session/child_update"
+let child_meta_key = "opencode/child-session"
+
+type child_session = {
+  child_id : string;
+  parent_id : string;
+  depth : int;
+  child_title : string option;
+}
+
+let child_meta child =
+  obj
+    [
+      ( child_meta_key,
+        obj
+          ([
+             ("id", str child.child_id);
+             ("parentID", str child.parent_id);
+             ("depth", int child.depth);
+           ]
+          |> opt_field "title" (Option.map str child.child_title)) );
+    ]
+
+let child_tool_call_id child id =
+  match child with Some child -> child.child_id ^ ":" ^ id | None -> id
+
+let child_prefix_title child value =
+  match child with
+  | Some { child_title = Some title; _ } -> title ^ ": " ^ value
+  | _ -> value
+
+(* child.ts project: _meta gains the child identity; tool calls get
+   the child-scoped id and title prefix. *)
+let child_project child update =
+  match update with
+  | Json.Object fields ->
+      let meta =
+        match List.assoc_opt "_meta" fields with
+        | Some (Json.Object existing) ->
+            Json.Object
+              (existing
+              @ (match child_meta child with
+                 | Json.Object extra -> extra
+                 | _ -> []))
+        | _ -> child_meta child
+      in
+      let is_tool =
+        match List.assoc_opt "sessionUpdate" fields with
+        | Some (Json.String ("tool_call" | "tool_call_update")) -> true
+        | _ -> false
+      in
+      Json.Object
+        (List.map
+           (fun (key, value) ->
+             match (key, value) with
+             | "_meta", _ -> (key, meta)
+             | "toolCallId", Json.String id when is_tool ->
+                 (key, str (child_tool_call_id (Some child) id))
+             | "title", Json.String title when is_tool ->
+                 (key, str (child_prefix_title (Some child) title))
+             | _ -> (key, value))
+           fields
+        @ if List.mem_assoc "_meta" fields then [] else [ ("_meta", meta) ])
+  | other -> other
+
+let permission_params ?child ~cwd (request : Permission.request) =
   let option option_id kind name =
     obj
       [
@@ -1061,9 +1128,10 @@ let permission_params ~cwd (request : Permission.request) =
     @ [ option "reject" "reject_once" "Reject" ]
   in
   let tool_call_id =
-    match request.source with
-    | Some source -> source.Permission.id
-    | None -> request.id
+    child_tool_call_id child
+      (match request.source with
+       | Some source -> source.Permission.id
+       | None -> request.id)
   in
   let tool_name = Option.value request.tool_name ~default:request.action in
   let input = request.tool_input in
@@ -1108,8 +1176,12 @@ let permission_params ~cwd (request : Permission.request) =
              | Some name -> [ ("name", str name) ]
              | None -> [])
           @ (match title with
-             | Some title -> [ ("title", str title) ]
-             | None -> [])
+             | Some title ->
+                 [ ("title", str (child_prefix_title child title)) ]
+             | None -> (match child with
+                        | Some { child_title = Some title; _ } ->
+                            [ ("title", str title) ]
+                        | _ -> []))
           @ [
               ("kind", str (permission_kind tool_name));
               ("status", str "pending");
@@ -1119,9 +1191,13 @@ let permission_params ~cwd (request : Permission.request) =
           @ (if previews = [] then []
              else [ ("content", arr (List.map diff_json previews)) ])
           @
-          match (request.tool_name, raw_input) with
-          | Some _, Some raw -> [ ("rawInput", raw) ]
-          | _ -> []) );
+          (match (request.tool_name, raw_input) with
+           | Some _, Some raw -> [ ("rawInput", raw) ]
+           | _ -> [])
+          @
+          match child with
+          | Some child -> [ ("_meta", child_meta child) ]
+          | None -> []) );
       ("options", arr options);
     ]
 
@@ -1465,73 +1541,6 @@ let with_completed_diffs ~cwd source update =
          | other -> other)
   | _ -> update
 
-
-(* --- child sessions (acp/child.ts) --- *)
-
-let child_update_method = "opencode/session/child_update"
-let child_meta_key = "opencode/child-session"
-
-type child_session = {
-  child_id : string;
-  parent_id : string;
-  depth : int;
-  child_title : string option;
-}
-
-let child_meta child =
-  obj
-    [
-      ( child_meta_key,
-        obj
-          ([
-             ("id", str child.child_id);
-             ("parentID", str child.parent_id);
-             ("depth", int child.depth);
-           ]
-          |> opt_field "title" (Option.map str child.child_title)) );
-    ]
-
-let child_tool_call_id child id =
-  match child with Some child -> child.child_id ^ ":" ^ id | None -> id
-
-let child_prefix_title child value =
-  match child with
-  | Some { child_title = Some title; _ } -> title ^ ": " ^ value
-  | _ -> value
-
-(* child.ts project: _meta gains the child identity; tool calls get
-   the child-scoped id and title prefix. *)
-let child_project child update =
-  match update with
-  | Json.Object fields ->
-      let meta =
-        match List.assoc_opt "_meta" fields with
-        | Some (Json.Object existing) ->
-            Json.Object
-              (existing
-              @ (match child_meta child with
-                 | Json.Object extra -> extra
-                 | _ -> []))
-        | _ -> child_meta child
-      in
-      let is_tool =
-        match List.assoc_opt "sessionUpdate" fields with
-        | Some (Json.String ("tool_call" | "tool_call_update")) -> true
-        | _ -> false
-      in
-      Json.Object
-        (List.map
-           (fun (key, value) ->
-             match (key, value) with
-             | "_meta", _ -> (key, meta)
-             | "toolCallId", Json.String id when is_tool ->
-                 (key, str (child_tool_call_id (Some child) id))
-             | "title", Json.String title when is_tool ->
-                 (key, str (child_prefix_title (Some child) title))
-             | _ -> (key, value))
-           fields
-        @ if List.mem_assoc "_meta" fields then [] else [ ("_meta", meta) ])
-  | other -> other
 
 type child_event =
   | Child_update of Json.t
@@ -1886,7 +1895,12 @@ let emit_child_live server ~root_session_id child event =
   | None -> ()
   | Some emit ->
       if server.capabilities.child_session_updates then
-        emit (child_update_notification ~root_session_id child event)
+        emit
+          (child_update_notification ~root_session_id child
+             (match event with
+              | Child_update update ->
+                  Child_update (child_project child update)
+              | Child_status _ as status -> status))
       else
         match event with
         | Child_update update ->
@@ -1905,13 +1919,13 @@ let permission_reply_of_response response =
       | _ -> Permission.Reject)
   | _ -> Permission.Reject
 
-let request_permission server ~cwd request =
+let request_permission server ?child ~cwd request =
   match server.request_client with
   | None -> Error (internal_error "no ACP client channel")
   | Some request_client -> (
       match
         request_client "session/request_permission"
-          (permission_params ~cwd request)
+          (permission_params ?child ~cwd request)
       with
       | Ok response -> Ok (permission_reply_of_response response)
       | Error _ as error -> error)
