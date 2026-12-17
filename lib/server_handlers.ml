@@ -2569,80 +2569,99 @@ let session_stats ctx request =
            source=compaction adds tokens/cost only. *)
         (match Server_gap.db_of Server_gap.default_state with
          | None -> ()
-         | Some db ->
+         | Some db -> (
              let project_sessions =
                List.map (fun session -> session.Session.id) sessions
              in
-             Sqlite_store.event_scan_type db
-               ~type_:"session.usage.recorded"
-             |> List.iter (fun (event : Sqlite_store.durable_event) ->
-                    let created = Int64.to_int event.created in
-                    (* Only sessions in scope (the project filter
-                       applies to compaction usage too), and only
-                       rows that decode as UsageRecorded: source
-                       literal, finite cost, full TokenUsage. *)
-                    let finite name value =
-                      match Json.find name value with
-                      | Some (Json.Number raw) ->
-                          Option.map Float.is_finite (float_of_string_opt raw)
-                          = Some true
-                      | _ -> false
-                    in
-                    let decodes =
-                      Json.find "source" event.data
-                      = Some (Json.String "compaction")
-                      && finite "cost" event.data
-                      &&
-                      match Json.find "tokens" event.data with
-                      | Some tokens_json ->
-                          finite "input" tokens_json
-                          && finite "output" tokens_json
-                          && finite "reasoning" tokens_json
+             (* SQL aggregation over the durable log; the memory
+                scan below is only the fallback when the SQL
+                aggregate is unavailable. *)
+             match
+               Sqlite_store.stats_compaction_usage db
+                 ~session_ids:project_sessions ~from_ms:from ~to_ms:to_
+             with
+             | Some usage ->
+                 add_tokens
+                   {
+                     Message.input = usage.Sqlite_store.usage_input;
+                     output = usage.Sqlite_store.usage_output;
+                     reasoning = usage.Sqlite_store.usage_reasoning;
+                     cache_read = usage.Sqlite_store.usage_cache_read;
+                     cache_write = usage.Sqlite_store.usage_cache_write;
+                   };
+                 cost := !cost +. usage.Sqlite_store.usage_cost
+             | None ->
+                 Sqlite_store.event_scan_type db
+                   ~type_:"session.usage.recorded"
+                 |> List.iter (fun (event : Sqlite_store.durable_event) ->
+                        let created = Int64.to_int event.created in
+                        let finite name value =
+                          match Json.find name value with
+                          | Some (Json.Number raw) ->
+                              Option.map Float.is_finite
+                                (float_of_string_opt raw)
+                              = Some true
+                          | _ -> false
+                        in
+                        let decodes =
+                          Json.find "source" event.data
+                          = Some (Json.String "compaction")
+                          && finite "cost" event.data
                           &&
-                          (match Json.find "cache" tokens_json with
-                           | Some cache ->
-                               finite "read" cache && finite "write" cache
-                           | None -> false)
-                      | None -> false
-                    in
-                    if
-                      created >= from && created < to_ && decodes
-                      && List.mem event.aggregate_id project_sessions
-                    then begin
-                      (match Json.find "tokens" event.data with
-                       | Some tokens_json ->
-                           let number name =
-                             Option.value
-                               (Option.bind (Json.find name tokens_json)
-                                  Json.as_float)
-                               ~default:0.
-                           in
-                           let cache =
-                             Option.value (Json.find "cache" tokens_json)
-                               ~default:Json.Null
-                           in
-                           let cache_number name =
-                             Option.value
-                               (Option.bind (Json.find name cache)
-                                  Json.as_float)
-                               ~default:0.
-                           in
-                           add_tokens
-                             {
-                               Message.input = number "input";
-                               output = number "output";
-                               reasoning = number "reasoning";
-                               cache_read = cache_number "read";
-                               cache_write = cache_number "write";
-                             }
-                       | None -> ());
-                      cost :=
-                        !cost
-                        +. Option.value
-                             (Option.bind (Json.find "cost" event.data)
-                                Json.as_float)
-                             ~default:0.
-                    end));
+                          match Json.find "tokens" event.data with
+                          | Some tokens_json ->
+                              finite "input" tokens_json
+                              && finite "output" tokens_json
+                              && finite "reasoning" tokens_json
+                              &&
+                              (match Json.find "cache" tokens_json with
+                               | Some cache ->
+                                   finite "read" cache
+                                   && finite "write" cache
+                               | None -> false)
+                          | None -> false
+                        in
+                        if
+                          created >= from && created < to_ && decodes
+                          && List.mem event.aggregate_id project_sessions
+                        then begin
+                          (match Json.find "tokens" event.data with
+                           | Some tokens_json ->
+                               let number name =
+                                 Option.value
+                                   (Option.bind
+                                      (Json.find name tokens_json)
+                                      Json.as_float)
+                                   ~default:0.
+                               in
+                               let cache =
+                                 Option.value
+                                   (Json.find "cache" tokens_json)
+                                   ~default:Json.Null
+                               in
+                               let cache_number name =
+                                 Option.value
+                                   (Option.bind (Json.find name cache)
+                                      Json.as_float)
+                                   ~default:0.
+                               in
+                               add_tokens
+                                 {
+                                   Message.input = number "input";
+                                   output = number "output";
+                                   reasoning = number "reasoning";
+                                   cache_read = cache_number "read";
+                                   cache_write = cache_number "write";
+                                 }
+                           | None -> ());
+                          cost :=
+                            !cost
+                            +. Option.value
+                                 (Option.bind
+                                    (Json.find "cost" event.data)
+                                    Json.as_float)
+                                 ~default:0.
+                        end)));
         let activity_list =
           Hashtbl.fold (fun day steps acc -> (day, steps) :: acc) activity []
           |> List.sort (fun (a, _) (b, _) -> String.compare a b)

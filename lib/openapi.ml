@@ -374,3 +374,21 @@ let document_text () =
           document_cache := Some text;
           Some text
       | _ -> None)
+
+let web_shell_cache : string option ref = ref None
+
+(* The web UI shell HTML (original GET /doc fallback), decoded
+   once. None only when gzip is unavailable; callers fall back
+   to the minimal shell. *)
+let web_shell_text () =
+  match !web_shell_cache with
+  | Some text -> Some text
+  | None -> (
+      match
+        Option.bind (base64_decode Web_shell_snapshot.gzip_base64)
+          gunzip_text
+      with
+      | Some text when String.length text = Web_shell_snapshot.raw_length ->
+          web_shell_cache := Some text;
+          Some text
+      | _ -> None)

@@ -7481,13 +7481,41 @@ let automation_start_scheduler state ~should_stop =
        ())
 
 let automation_handler state request operation params =
-  match automations_disabled state with
-  | Some response -> Some response
-  | None -> (
-      let automations = collection state "automation" in
-      let automation_id =
-        Option.value (List.assoc_opt "automationID" params) ~default:""
-      in
+  (* Handler-level gate is per-directory (location config): the
+     target directory resolves from the payload, the existing
+     automation, or the process directory, in that order. *)
+  let automations = collection state "automation" in
+  let automation_id =
+    Option.value (List.assoc_opt "automationID" params) ~default:""
+  in
+  let existing =
+    List.find_opt
+      (fun item -> string_field item "id" = Some automation_id)
+      !automations
+  in
+  let payload_directory =
+    match parse_body request with
+    | Ok payload -> string_field payload "directory"
+    | Error _ -> None
+  in
+  let directory =
+    match payload_directory with
+    | Some directory -> directory
+    | None -> (
+        match existing with
+        | Some item ->
+            Option.value (string_field item "directory")
+              ~default:state.directory
+        | None -> state.directory)
+  in
+  if not (automations_enabled_for state directory) then
+    Some
+      (forbidden
+         "Automations are disabled. Set automations to true in config to \
+          enable them.")
+  else (
+      let automations = automations in
+      let automation_id = automation_id in
       let find () =
         List.find_opt
           (fun item -> string_field item "id" = Some automation_id)

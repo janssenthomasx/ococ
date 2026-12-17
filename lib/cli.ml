@@ -10115,28 +10115,55 @@ let configure_automation_hooks ctx ~mcp_registry =
   (* Per-directory config: automations enablement resolves from
      each automation directory's own config chain (location
      config), cached per directory. *)
+  (* Cache keyed by directory with the config files' mtimes:
+     a changed/added/removed config file invalidates the entry
+     (config/watch), so per-directory enablement tracks edits
+     without a restart. *)
   let directory_config_cache = Hashtbl.create 8 in
+  let config_mtimes sources =
+    let files =
+      List.filter_map
+        (fun item -> item)
+        [
+          Option.map fst sources.Config_discovery.system;
+          sources.Config_discovery.global;
+          sources.Config_discovery.explicit;
+        ]
+      @ sources.Config_discovery.direct
+      @ List.map fst sources.Config_discovery.project
+      @ sources.Config_discovery.claude @ sources.Config_discovery.agents
+    in
+    List.map
+      (fun file ->
+        ( file,
+          try (Unix.stat file).Unix.st_mtime with _ -> -1. ))
+      files
+  in
   Server_gap.set_automation_directory_config Server_gap.default_state
     (fun directory ->
       if directory = "" then ctx.config.Config.automations
       else
-        match Hashtbl.find_opt directory_config_cache directory with
-        | Some value -> value
-        | None ->
-            let value =
-              try
-                let paths = Global_paths.current () in
-                let sources = discover_sources paths directory in
-                let loaded =
-                  Config_load.load
-                    ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT")
-                    ~paths ~sources ~start:directory ()
-                in
-                loaded.Config_load.config.Config.automations
-              with _ -> None
-            in
-            Hashtbl.replace directory_config_cache directory value;
-            value);
+        try
+          let paths = Global_paths.current () in
+          let sources = discover_sources paths directory in
+          let mtimes = config_mtimes sources in
+          match Hashtbl.find_opt directory_config_cache directory with
+          | Some (value, cached) when cached = mtimes -> value
+          | _ ->
+              let value =
+                try
+                  let loaded =
+                    Config_load.load
+                      ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT")
+                      ~paths ~sources ~start:directory ()
+                  in
+                  loaded.Config_load.config.Config.automations
+                with _ -> None
+              in
+              Hashtbl.replace directory_config_cache directory
+                (value, mtimes);
+              value
+        with _ -> None);
   Server_gap.set_automation_session_agent Server_gap.default_state
     (fun session_id ->
       match Session_store.get ctx.store session_id with

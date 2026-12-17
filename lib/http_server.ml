@@ -475,11 +475,13 @@ let handle ?password ~(handler : handler) request =
               status = 200;
               headers = [ ("content-type", "text/html; charset=utf-8") ];
               body =
-                "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta \
-                 charset=\"utf-8\">\n<meta name=\"viewport\" \
-                 content=\"width=device-width, initial-scale=1\">\n<title>OpenCode</title>\n</head>\n<body>\n<div \
-                 id=\"root\"></div>\n<script>window.__OPENCODE_API__ \
-                 = \"/api\";</script>\n</body>\n</html>\n";
+                Option.value (Openapi.web_shell_text ())
+                  ~default:
+                    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta \
+                     charset=\"utf-8\">\n<meta name=\"viewport\" \
+                     content=\"width=device-width, initial-scale=1\">\n<title>OpenCode</title>\n</head>\n<body>\n<div \
+                     id=\"root\"></div>\n<script>window.__OPENCODE_API__ \
+                     = \"/api\";</script>\n</body>\n</html>\n";
             }
         | [] -> { status = 404; headers = []; body = "" }
         | methods ->

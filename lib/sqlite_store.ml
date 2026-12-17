@@ -1713,12 +1713,60 @@ let all_session_assets store session_id =
   | Ok rows -> List.filter_map asset_row_of_columns rows
   | Error _ -> []
 
+(* asset follow watermark: (db path, session) -> (max seq
+   indexed, message count). catchUp reindexes only messages
+   past the watermark (asset.ts follow); a count drop or a
+   missing watermark falls back to the full reindex. *)
+let asset_follow_watermarks : (string * string, int * int) Hashtbl.t =
+  Hashtbl.create 16
+
+let asset_follow_watermark store session_id =
+  Hashtbl.find_opt asset_follow_watermarks ((store : t).path, session_id)
+
 let catch_up_session_assets store session_id =
   let before = all_session_assets store session_id in
+  let total_count =
+    match
+      query store [ "count(*)" ]
+        ("FROM session_message WHERE session_id = " ^ sql_text session_id)
+    with
+    | Ok [ [ Some count ] ] -> int_of_string_opt count |> Option.value ~default:0
+    | _ -> 0
+  in
+  let asset_max_seq =
+    match
+      query store [ "max(seq)" ]
+        ("FROM session_asset WHERE session_id = " ^ sql_text session_id)
+    with
+    | Ok [ [ Some seq ] ] -> int_of_string_opt seq
+    | _ -> None
+  in
+  let message_max_seq =
+    match
+      query store [ "max(seq)" ]
+        ("FROM session_message WHERE session_id = " ^ sql_text session_id)
+    with
+    | Ok [ [ Some seq ] ] -> int_of_string_opt seq
+    | _ -> None
+  in
+  let follow_from =
+    match asset_follow_watermark store session_id with
+    | Some (max_seq, count)
+      when count <= total_count
+           && (match (asset_max_seq, message_max_seq) with
+               | Some asset_max, Some message_max ->
+                   asset_max <= message_max
+               | _ -> true) ->
+        Some max_seq
+    | _ -> None
+  in
   let message_rows =
     match
       query store [ "id"; "session_id"; "type"; "seq"; "data" ]
         ("FROM session_message WHERE session_id = " ^ sql_text session_id
+         ^ (match follow_from with
+            | Some max_seq -> " AND seq > " ^ string_of_int max_seq
+            | None -> "")
          ^ " ORDER BY seq ASC")
     with
     | Ok rows -> rows
@@ -1730,7 +1778,15 @@ let catch_up_session_assets store session_id =
         match decode_message_row store row with Ok _ -> false | Error _ -> true)
       message_rows
   in
-  if message_rows = [] || undecodable then
+  if message_rows = [] && follow_from <> None then begin
+    (match asset_follow_watermark store session_id with
+     | Some (max_seq, _) ->
+         Hashtbl.replace asset_follow_watermarks ((store : t).path, session_id)
+           (max_seq, total_count)
+     | None -> ());
+    Ok { added = []; updated = []; removed = [] }
+  end
+  else if message_rows = [] || undecodable then
     (* No messages: placement is undefined (deleted session);
        existing rows stay, as in the original catchUp. A message
        that fails to decode likewise keeps the previous rows:
@@ -1751,15 +1807,35 @@ let catch_up_session_assets store session_id =
         | _ -> None)
       message_rows
   in
+  let delete_sql =
+    match follow_from with
+    | Some max_seq ->
+        "DELETE FROM session_asset WHERE session_id = "
+        ^ sql_text session_id ^ " AND seq > " ^ string_of_int max_seq
+        ^ ";\n"
+    | None ->
+        "DELETE FROM session_asset WHERE session_id = "
+        ^ sql_text session_id ^ ";\n"
+  in
   let script =
-    "BEGIN IMMEDIATE;\nDELETE FROM session_asset WHERE session_id = "
-    ^ sql_text session_id ^ ";\n"
-    ^ String.concat "\n" inserts
+    "BEGIN IMMEDIATE;\n" ^ delete_sql ^ String.concat "\n" inserts
     ^ "\nCOMMIT;"
   in
   match exec store script with
   | Error _ as error -> error
   | Ok _ ->
+      let max_seq =
+        List.fold_left
+          (fun acc row ->
+            match row with
+            | [ _; _; _; Some seq; _ ] ->
+                max acc (Option.value (int_of_string_opt seq) ~default:acc)
+            | _ -> acc)
+          (Option.value follow_from ~default:0)
+          message_rows
+      in
+      Hashtbl.replace asset_follow_watermarks ((store : t).path, session_id)
+        (max_seq, total_count);
       let after = all_session_assets store session_id in
       let before_by_id =
         List.map (fun row -> (row.asset_id, row)) before
@@ -2591,3 +2667,71 @@ let instruction_values_save store session_id values =
         ])
   in
   match exec store script with Ok _ -> () | Error _ -> ()
+(* Stats SQL aggregation (session stats): compaction usage sums
+   computed in SQL over the durable event log instead of
+   scanning every session.usage.recorded row into memory.
+   Only rows that decode as UsageRecorded count: source literal
+   compaction, numeric cost and full TokenUsage; token fields
+   clamp at zero per row like the memory aggregation. *)
+type compaction_usage = {
+  usage_input : float;
+  usage_output : float;
+  usage_reasoning : float;
+  usage_cache_read : float;
+  usage_cache_write : float;
+  usage_cost : float;
+}
+
+let stats_compaction_usage store ~session_ids ~from_ms ~to_ms =
+  if session_ids = [] then None
+  else
+    let ids =
+      String.concat ", " (List.map sql_text session_ids)
+    in
+    let numeric path =
+      "typeof(json_extract(data, '" ^ path ^ "')) IN ('integer', 'real')"
+    in
+    let clamped path =
+      "SUM(MAX(0, json_extract(data, '" ^ path ^ "')))"
+    in
+    let columns =
+      [
+        clamped "$.tokens.input";
+        clamped "$.tokens.output";
+        clamped "$.tokens.reasoning";
+        clamped "$.tokens.cache.read";
+        clamped "$.tokens.cache.write";
+        "SUM(json_extract(data, '$.cost'))";
+      ]
+    in
+    match
+      query store columns
+        ("FROM event WHERE type = 'session.usage.recorded'"
+         ^ " AND aggregate_id IN (" ^ ids ^ ")"
+         ^ " AND created >= " ^ string_of_int from_ms
+         ^ " AND created < " ^ string_of_int to_ms
+         ^ " AND json_extract(data, '$.source') = 'compaction'"
+         ^ " AND " ^ numeric "$.cost"
+         ^ " AND " ^ numeric "$.tokens.input"
+         ^ " AND " ^ numeric "$.tokens.output"
+         ^ " AND " ^ numeric "$.tokens.reasoning"
+         ^ " AND " ^ numeric "$.tokens.cache.read"
+         ^ " AND " ^ numeric "$.tokens.cache.write")
+    with
+    | Ok [ row ] ->
+        let number index =
+          match List.nth_opt row index with
+          | Some (Some raw) ->
+              Option.value (float_of_string_opt raw) ~default:0.
+          | _ -> 0.
+        in
+        Some
+          {
+            usage_input = number 0;
+            usage_output = number 1;
+            usage_reasoning = number 2;
+            usage_cache_read = number 3;
+            usage_cache_write = number 4;
+            usage_cost = number 5;
+          }
+    | _ -> None
