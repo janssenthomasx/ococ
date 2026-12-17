@@ -1299,8 +1299,9 @@ let session_form_cancel ctx request params =
    log / stats / instructions / generate / import / export / diff ---
    handlers/{session,permission}.ts. *)
 
-let pending_permissions : (string, Permission.request) Hashtbl.t =
-  Hashtbl.create 16
+(* Pending asks live in Permission's blocking registry: asks
+   raised by real tools on serve worker threads and asks created
+   through this route share one pending set. *)
 
 let permission_request_json (request : Permission.request) =
   Json.Object
@@ -1354,7 +1355,7 @@ let session_permission_create ctx request params =
             | _ -> None
           in
           (match id with
-          | Some id when Hashtbl.mem pending_permissions id ->
+          | Some id when Permission.find_pending id <> None ->
               Error
                 (error "ConflictError"
                    [ ("resource", Json.String id) ]
@@ -1406,7 +1407,7 @@ let session_permission_create ctx request params =
               in
               let effect = if allowed then "allow" else "ask" in
               if effect = "ask" then
-                Hashtbl.replace pending_permissions request.id request;
+                ignore (Permission.register_pending request);
               Ok
                 (data_response
                    (Json.Object
@@ -1418,12 +1419,12 @@ let session_permission_create ctx request params =
 let session_permission_list ctx params =
   with_session ctx params (fun session_id _session ->
       let requests =
-        Hashtbl.fold
-          (fun _ request acc ->
+        List.filter_map
+          (fun request ->
             if request.Permission.session_id = session_id then
-              permission_request_json request :: acc
-            else acc)
-          pending_permissions []
+              Some (permission_request_json request)
+            else None)
+          (Permission.pending_requests ())
       in
       Ok (data_response (Json.Array requests)))
 
@@ -1435,7 +1436,7 @@ let owned_permission ctx params =
       match Session_store.get ctx.store session_id with
       | None -> Error (session_not_found session_id)
       | Some _ -> (
-          match Hashtbl.find_opt pending_permissions request_id with
+          match Permission.find_pending request_id with
           | Some request when request.Permission.session_id = session_id ->
               Ok request
           | _ -> Error (permission_not_found request_id)))
@@ -1449,8 +1450,21 @@ let session_permission_reply ctx request params =
   let* payload = parse_body request in
   let* decision = string_field payload "decision" in
   match decision with
-  | Some ("once" | "always" | "reject") ->
-      Hashtbl.remove pending_permissions pending.id;
+  | Some ("once" | "always" | "reject" as decision) ->
+      let reply =
+        match decision with
+        | "once" -> Permission.Once
+        | "always" -> Permission.Always
+        | _ -> Permission.Reject
+      in
+      let message =
+        match Json.find "message" payload with
+        | Some (Json.String message) -> Some message
+        | _ -> None
+      in
+      ignore
+        (Permission.resolve_pending ~request_id:pending.id ~reply ?message
+           ());
       Ok no_content
   | _ ->
       Error

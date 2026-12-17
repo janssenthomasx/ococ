@@ -4888,8 +4888,8 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
   }
 
 
-let rec stream_turn ctx ~session ~agent_id ~model ~emit =
-  stream_turn_depth ctx ~depth:0 ~overflow_recovered:false ~session
+let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
+  stream_turn_depth ?ask ctx ~depth:0 ~overflow_recovered:false ~session
     ~agent_id ~model ~emit
 
 (* Code Mode execute host for this session: real agent()/llm() over
@@ -5131,7 +5131,7 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
     Codemode_exec.register ~session_id:session.id ~mode host);
   (mode, wait)
 
-and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
+and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
     ~model ~emit =
   (* advanceToStep boundary: a compaction control admitted since
      the last step owns this boundary before the model runs. *)
@@ -5227,28 +5227,149 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
           (Session.history session)
     | None -> Session.history session
   in
-  let request : Session_runner.request =
-    {
-      session_id = session.Session.id;
-      agent;
-      model;
-      step = 1;
-      attempt = 1;
-      last_step = false;
-      system = system_parts_for ctx agent;
-      history;
-    }
+  (* Multi-step tool loop (runner/llm.ts): each provider step's
+     tool calls settle through Tool_loop (permission asks go to
+     the surface [ask]: TUI footer, run noninteractive, serve
+     pending reply), settled results emit as tool-result events
+     and feed the next step's history until no continuation.
+     Without this the turn ended at the first tool call and the
+     UI sat on the running tool row forever. *)
+  let ask_fn =
+    Option.value ask
+      ~default:(fun request ->
+        Permission.noninteractive_reply ~auto:false request)
   in
-  match
-    Runner_routing.stream ~on_event:emit (runner_config ~session ~tools ctx) request
-  with
+  let saved = ref [] in
+  let hooks =
+    tool_hooks_of ctx ~session ~agent ~emit
+      ~run_child:(fun child ->
+        stream_turn ~ask:ask_fn ctx ~session:child
+          ~agent_id:
+            (Option.value child.Session.agent ~default:"general")
+          ~model:
+            (Option.value child.Session.model ~default:empty_model_ref)
+          ~emit)
+  in
+  let system = system_parts_for ctx agent in
+  let rec step_loop step history =
+    let last_step =
+      match agent.Agent.steps with
+      | Some max -> step >= max
+      | None -> false
+    in
+    let request : Session_runner.request =
+      {
+        session_id = session.Session.id;
+        agent;
+        model;
+        step;
+        attempt = 1;
+        last_step;
+        system;
+        history;
+      }
+    in
+    let events = ref [] in
+    let emit_step event =
+      events := event :: !events;
+      emit event
+    in
+    match
+      Runner_routing.stream ~on_event:emit_step
+        (runner_config ~session ~tools ctx) request
+    with
+    | Error _ as error -> error
+    | Ok _ -> (
+        match Turn.complete (Turn.fold (List.rev !events)) with
+        | Error _ -> Ok ()
+        | Ok turn ->
+            let structured =
+              Codemode_agents_wire.expected_output session
+            in
+            let context =
+              Tool_loop.make_context ~cwd:(Sys.getcwd ())
+                ~session_id:session.Session.id
+                ~policy:
+                  (Permission.from_rules [ agent.Agent.permissions ])
+                ~saved ~ask:ask_fn ~last_step ~formatter:ctx.formatter
+                ?question_ask:hooks.question_ask
+                ?subagent_handler:hooks.subagent_handler
+                ?websearch_handler:hooks.websearch_handler
+                ?skill_resolve:hooks.skill_resolve
+                ?wait_handler:hooks.wait_handler
+                ?cancel_handler:hooks.cancel_handler
+                ?env_secret_handler:hooks.env_secret_handler
+                ?shell_env:hooks.shell_env ?redactor:hooks.redactor
+                ?namespace_handler:hooks.namespace_handler
+                ?media_handler:hooks.media_handler
+                ~tool_output:ctx.config_wire.Config_wire.tool_output
+                ~shell_select:ctx.config_wire.Config_wire.shell
+                ?ends_turn_tool:
+                  (Option.map (fun _ -> "structured_output") structured)
+                ?structured_output:
+                  (Option.map
+                     (fun _ ->
+                       Codemode_agents_wire.structured_output_handler
+                         session)
+                     structured)
+                ()
+            in
+            let result = Tool_loop.settle_turn context turn in
+            List.iter
+              (fun (settled : Tool_loop.settled) ->
+                emit
+                  (Turn.Tool_result
+                     {
+                       id = settled.call.id;
+                       name = settled.call.name;
+                       namespace = None;
+                       result =
+                         (match
+                            Tool_loop.tool_result_json settled
+                          with
+                          | Message.Object fields -> (
+                              match List.assoc_opt "result" fields with
+                              | Some result -> result
+                              | None -> Message.Null)
+                          | _ -> Message.Null);
+                       providerExecuted = None;
+                       native = None;
+                     }))
+              result.settled;
+            if result.declined then Ok ()
+            else if result.needs_continuation then
+              let settled_content =
+                List.map
+                  (function
+                    | Message.Tool tool as content -> (
+                        match
+                          List.find_opt
+                            (fun (s : Tool_loop.settled) ->
+                              s.call.id = tool.id)
+                            result.settled
+                        with
+                        | Some s -> s.content
+                        | None -> content)
+                    | content -> content)
+                  turn.content
+              in
+              let assistant =
+                Message.assistant ~agent:agent.id ~model
+                  ~finish:
+                    (Turn.finish_reason_to_string turn.finish.reason)
+                  ~tokens:turn.tokens settled_content
+              in
+              step_loop (step + 1) (history @ [ assistant ])
+            else Ok ())
+  in
+  match step_loop 1 history with
   | Error error
     when error.Session_runner.error.type_ = "context-overflow"
          && not overflow_recovered
          && Option.fold !compaction_overflow_hook ~none:false
               ~some:(fun recover -> recover ctx session.Session.id) ->
       (* recoverOverflow: compacted, retry the step once. *)
-      stream_turn_depth ctx ~depth ~overflow_recovered:true ~session
+      stream_turn_depth ?ask ctx ~depth ~overflow_recovered:true ~session
         ~agent_id ~model ~emit
   | Error error -> Error error.Session_runner.error.message
   | Ok _ ->
@@ -5274,7 +5395,7 @@ and stream_turn_depth ctx ~depth ~overflow_recovered ~session ~agent_id
            Goal_wire.idle goal ~session_id:session.Session.id
              ~background:[];
            if Session.count session > before then
-             stream_turn_depth ctx ~depth:(depth + 1)
+             stream_turn_depth ?ask ctx ~depth:(depth + 1)
               ~overflow_recovered:false ~session ~agent_id ~model ~emit
            else Ok ()
        | _ -> Ok ())
@@ -5921,7 +6042,11 @@ let run_transport ctx (request : Run_cmd.request) emit =
   match Session_store.get ctx.store request.session_id with
   | None -> Error ("Session not found: " ^ request.session_id)
   | Some session ->
-      stream_turn ctx ~session ~agent_id:request.agent
+      stream_turn
+        ~ask:(fun permission_request ->
+          Permission.noninteractive_reply ~auto:request.auto
+            permission_request)
+        ctx ~session ~agent_id:request.agent
         ~model:(Option.value request.model ~default:empty_model_ref)
         ~emit
 
@@ -6102,12 +6227,9 @@ let mini_live_terminal ctx ~options session =
                     }
                 | None -> options)
           in
-          let config = runner_config ~session ctx in
           let transport (request : Mini_live.request) emit ask =
-            let agent = agent_info ctx request.agent in
-            Mini_live.transport_of_runner ~config ~agent
-              ~system:(system_parts_for ctx agent)
-              session request emit ask
+            stream_turn ~ask ctx ~session ~agent_id:request.agent
+              ~model:request.Mini_live.model ~emit
           in
           let state = ref (Mini_live.create ~options session) in
           let printed = ref 0 in
@@ -6150,8 +6272,24 @@ let mini_live_terminal ctx ~options session =
             flush stdout
           in
           let run_text text =
+            (* Permission blocker: read keys until the footer
+               reply, as the original mini footer does. *)
+            let ask _request =
+              let rec wait () =
+                paint ();
+                let key = Mini.read_key input_fd in
+                let next, action = Mini_live.step_key !state key in
+                state := next;
+                match action with
+                | Mini_live.Permission_reply reply ->
+                    (reply.Mini_service.decision,
+                     reply.Mini_service.message)
+                | _ -> wait ()
+              in
+              wait ()
+            in
             let next, action =
-              Mini_live.run ~on_frame:(fun s ->
+              Mini_live.run ~ask ~on_frame:(fun s ->
                   state := s;
                   paint ())
                 !state transport text
@@ -6339,7 +6477,7 @@ let mini_command args =
                close_context ctx;
                code)
 
-let root_tui ~directory ~prompt ~session_id ~continue_ =
+let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let ctx = load_context () in
   let session =
     match session_id with
@@ -6364,7 +6502,7 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
     | Some ref -> (Some ref.Message.id, Some ref.providerID, ref.variant)
     | None -> (None, None, None)
   in
-  let transport (request : Tui_live.request) emit _ask =
+  let transport (request : Tui_live.request) emit ask =
     (* /goal server command: execute against the goal plugin, then
        the kickoff/continuation synthetic drives the turn. *)
     let prompt = String.trim request.prompt in
@@ -6390,8 +6528,17 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
          | Ok () -> ()
          | Error message -> Session.add_system session message)
      | _ -> ());
-    stream_turn ctx ~session ~agent_id:request.agent ~model:request.model
-      ~emit
+    (* --auto auto-accepts non-required asks once; required asks
+       still go through the permission footer. *)
+    let ask request =
+      if auto then
+        match Permission.auto_reply ~mode:Permission.Autoaccept request with
+        | Some reply -> (reply, None)
+        | None -> ask request
+      else ask request
+    in
+    stream_turn ~ask ctx ~session ~agent_id:request.agent
+      ~model:request.model ~emit
   in
   let paths = Global_paths.current () in
   let tokens, cost = Tui_wiring.usage_of_session session in
@@ -9445,11 +9592,35 @@ let serve_command args =
                                             (default_model_ref ctx)
                                             ~default:empty_model_ref)
                                    in
+                                   let events = ref [] in
                                    (match
-                                      stream_turn ctx ~session ~agent_id
-                                        ~model ~emit:(fun _ -> ())
+                                      stream_turn
+                                        ~ask:Permission.wait_reply ctx
+                                        ~session ~agent_id ~model
+                                        ~emit:(fun event ->
+                                          events := event :: !events)
                                     with
-                                    | Ok () -> ()
+                                    | Ok () -> (
+                                        match
+                                          Turn.complete
+                                            (Turn.fold
+                                               (List.rev !events))
+                                        with
+                                        | Ok turn ->
+                                            ignore
+                                              (Session.add_message
+                                                 session
+                                                 (Message.assistant
+                                                    ~agent:agent_id
+                                                    ~model
+                                                    ~finish:
+                                                      (Turn
+                                                       .finish_reason_to_string
+                                                         turn.finish
+                                                           .reason)
+                                                    ~tokens:turn.tokens
+                                                    turn.content))
+                                        | Error _ -> ())
                                     | Error message ->
                                         (* A failed turn must be visible
                                            in the session, not swallowed:
@@ -12915,14 +13086,16 @@ let root_command args =
     | Ok parsed -> (
         match parsed.positionals with
         | [] ->
-            root_tui ~directory:(Sys.getcwd ())
+            root_tui ~auto:(has_bool parsed "--auto")
+              ~directory:(Sys.getcwd ())
               ~prompt:(value_of parsed "--prompt")
               ~session_id:(value_of parsed "--session")
               ~continue_:
                 (has_bool parsed "--continue" || has_bool parsed "-c")
         | [ directory ] when is_directory directory ->
             Sys.chdir directory;
-            root_tui ~directory:(Sys.getcwd ())
+            root_tui ~auto:(has_bool parsed "--auto")
+              ~directory:(Sys.getcwd ())
               ~prompt:(value_of parsed "--prompt")
               ~session_id:(value_of parsed "--session")
               ~continue_:

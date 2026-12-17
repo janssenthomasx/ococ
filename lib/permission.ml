@@ -622,3 +622,97 @@ let reply store ~request_id ~reply ?message () =
                   | _ -> ())
               store.pending);
       Ok ()
+
+(* ---------- blocking ask registry (serve surface) ----------
+   A tool running on a serve worker thread registers its ask and
+   blocks; the permission reply route resolves it. This is the
+   same pending set the list/get/reply handlers read, so an ask
+   raised by a real tool is visible and answerable over HTTP. *)
+
+type waiter = {
+  request : request;
+  mutable answer : (reply * string option) option;
+}
+
+let waiters : (string, waiter) Hashtbl.t = Hashtbl.create 16
+let waiters_mutex = Mutex.create ()
+let waiters_cond = Condition.create ()
+
+let pending_requests () =
+  Mutex.lock waiters_mutex;
+  let requests =
+    Hashtbl.fold (fun _ waiter acc -> waiter.request :: acc) waiters []
+  in
+  Mutex.unlock waiters_mutex;
+  requests
+
+let find_pending request_id =
+  Mutex.lock waiters_mutex;
+  let found =
+    Option.map
+      (fun waiter -> waiter.request)
+      (Hashtbl.find_opt waiters request_id)
+  in
+  Mutex.unlock waiters_mutex;
+  found
+
+let register_pending request =
+  Mutex.lock waiters_mutex;
+  let exists = Hashtbl.mem waiters request.id in
+  if not exists then
+    Hashtbl.replace waiters request.id { request; answer = None };
+  Mutex.unlock waiters_mutex;
+  not exists
+
+let remove_pending request_id =
+  Mutex.lock waiters_mutex;
+  Hashtbl.remove waiters request_id;
+  Mutex.unlock waiters_mutex
+
+(* Resolve a pending ask; returns false when unknown/already
+   answered. Reject cascades to pending asks from the same
+   session+message, matching the store reply semantics above. *)
+let resolve_pending ~request_id ~reply ?message () =
+  Mutex.lock waiters_mutex;
+  match Hashtbl.find_opt waiters request_id with
+  | None ->
+      Mutex.unlock waiters_mutex;
+      false
+  | Some waiter ->
+      waiter.answer <- Some (reply, message);
+      (if reply = Reject then
+         Hashtbl.iter
+           (fun _ other ->
+             if
+               other.request.session_id = waiter.request.session_id
+               &&
+               match (other.request.source, waiter.request.source) with
+               | Some a, Some b -> a.message_id = b.message_id
+               | None, None -> true
+               | _ -> false
+             then
+               if other.answer = None then
+                 other.answer <- Some (Reject, message))
+           waiters);
+      Condition.broadcast waiters_cond;
+      Mutex.unlock waiters_mutex;
+      true
+
+(* Block until the ask is answered through [resolve_pending]. *)
+let wait_reply request =
+  Mutex.lock waiters_mutex;
+  let waiter =
+    match Hashtbl.find_opt waiters request.id with
+    | Some waiter -> waiter
+    | None ->
+        let waiter = { request; answer = None } in
+        Hashtbl.replace waiters request.id waiter;
+        waiter
+  in
+  while waiter.answer = None do
+    Condition.wait waiters_cond waiters_mutex
+  done;
+  let answer = Option.get waiter.answer in
+  Hashtbl.remove waiters request.id;
+  Mutex.unlock waiters_mutex;
+  answer

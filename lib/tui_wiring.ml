@@ -459,12 +459,29 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         end
         else false
       in
+      (* Permission footer: the transport blocks in [ask] while
+         the footer is up; drive terminal events here until the
+         user replies (once/always/reject), exactly as the
+         original replaces the prompt footer with the blocker. *)
+      let ask _request =
+        let rec wait () =
+          draw ~force:true ();
+          let event = Notty_unix.Term.event term in
+          let next, action = Tui_app.step_term_event !state event in
+          state := next;
+          match action with
+          | Tui_app.Permission_reply reply ->
+              (reply.Mini_service.decision, reply.Mini_service.message)
+          | _ -> wait ()
+        in
+        wait ()
+      in
       let next, _ =
         Tui_app.drive
           ~on_render:(fun s ->
             state := s;
             draw ())
-          ~poll_interrupt ~transport !state prompt
+          ~ask ~poll_interrupt ~transport !state prompt
       in
       state := next
     in
