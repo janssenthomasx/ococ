@@ -2491,6 +2491,12 @@ let tui_plugin_slots_hook :
     (unit -> (string * string * string) list) option ref =
   ref None
 
+let tui_plugin_panel_hook :
+    (unit -> (string * string * string) option) option ref =
+  ref None
+
+let tui_plugin_panel_close_hook : (unit -> unit) option ref = ref None
+
 let tui_plugin_pending_dialogs_hook :
     ((Tui_plugin_js.dialog_request -> Json.t) -> bool) option ref =
   ref None
@@ -8376,6 +8382,10 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         (match !tui_plugin_slots_hook with
          | Some slots -> slots ()
          | None -> [])
+      ?plugin_panel:
+        (match !tui_plugin_panel_hook with
+         | Some panel -> panel ()
+         | None -> None)
       ?workspace_name
       ~catalog:
         (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
@@ -8465,6 +8475,11 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               match !tui_plugin_pending_dialogs_hook with
               | Some present -> present on_dialog
               | None -> false);
+          on_plugin_panel_close =
+            (fun () ->
+              match !tui_plugin_panel_close_hook with
+              | Some close -> close ()
+              | None -> ());
           on_plugin_command =
             (fun on_dialog id input ->
               match !tui_plugin_dispatch_hook with
@@ -13701,6 +13716,24 @@ let () =
           (fun _ (loaded : Tui_plugin_js.loaded) acc ->
             if loaded.alive then loaded.slot_texts @ acc else acc)
           tui_plugin_hosts []);
+  tui_plugin_panel_hook :=
+    Some
+      (fun () ->
+        Hashtbl.fold
+          (fun _ (loaded : Tui_plugin_js.loaded) acc ->
+            match (acc, loaded.panel_state) with
+            | Some _, _ -> acc
+            | None, Some (name, presentation) ->
+                Some (loaded.plugin_id, name, presentation)
+            | None, None -> None)
+          tui_plugin_hosts None);
+  tui_plugin_panel_close_hook :=
+    Some
+      (fun () ->
+        Hashtbl.iter
+          (fun _ (loaded : Tui_plugin_js.loaded) ->
+            loaded.panel_state <- None)
+          tui_plugin_hosts);
   tui_plugin_dispatch_hook :=
     Some
       (fun on_dialog id input ->

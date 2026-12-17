@@ -91,6 +91,7 @@ type state = {
   buttons : string list; (* DialogButtons row, active = selected *)
   footer_text : string option; (* muted footer line *)
   hide_list : bool; (* alert/confirm/prompt body, no select list *)
+  centered : bool; (* ui/dialog.tsx centered: justifyContent center *)
   theme : Tui_theme.t;
   color_enabled : bool;
 }
@@ -98,7 +99,7 @@ type state = {
 let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     ?(footer_actions = []) ?description ?(search_in_title = false) ?(render_filter = true)
     ?empty_view ?(empty_error = false) ?(skip_filter = false)
-    ?(buttons = []) ?footer_text ?(hide_list = false)
+    ?(buttons = []) ?footer_text ?(hide_list = false) ?(centered = false)
     ?(theme = Tui_theme.default)
     ?(color_enabled = true) ~kind ~title ~title_placeholder options =
   let selected =
@@ -134,6 +135,7 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     buttons;
     footer_text;
     hide_list;
+    centered;
     theme;
     color_enabled;
   }
@@ -544,7 +546,9 @@ let step (state : state) key =
 
 (* Outside a dialog: ctrl+p opens the palette; leader ctrl+x then a
    key runs the bound command (config/keybind.ts). *)
-type leader_state = Idle | Leader_pending
+(* registerTimedLeader: pending until deadline (epoch seconds),
+   config leader.timeout default 2000ms *)
+type leader_state = Idle | Leader_pending of float
 
 type global_action =
   | Open_palette
@@ -575,12 +579,13 @@ let leader_commands =
 let global_step leader key =
   match (leader, key) with
   | Idle, Ctrl_p -> (Idle, Open_palette)
-  | Idle, Char "\024" -> (Leader_pending, Leader_armed) (* ctrl+x *)
-  | Leader_pending, Char text -> (
+  | Idle, Char "\024" ->
+      (Leader_pending (Unix.gettimeofday () +. 2.0), Leader_armed)
+  | Leader_pending _, Char text -> (
       match List.assoc_opt text leader_commands with
       | Some command -> (Idle, Run_command command)
       | None -> (Idle, Noop))
-  | Leader_pending, _ -> (Idle, Noop)
+  | Leader_pending _, _ -> (Idle, Noop)
   | Idle, _ -> (Idle, Noop)
 
 (* --- rendering --- *)
@@ -740,6 +745,8 @@ let layout ~width ~height (state : state) =
   let width = max 1 width and height = max 1 height in
   let bw = min (dialog_width state.size) (max 1 (width - 2)) in
   let box_x = max 0 ((width - bw) / 2) in
+  (* dialogTopGap: centered dialogs sit at justifyContent center,
+     resolved once box_height is known below *)
   let box_y = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
   let header_h = header_height ~width state in
   let list_y = box_y + 1 + header_h + 1 in
@@ -786,18 +793,25 @@ let layout ~width ~height (state : state) =
     | [], [], None -> (None, after_list - box_y + 1)
     | _ -> (Some (after_list + 2), after_list + 4 - box_y)
   in
+  let shift =
+    if state.centered then
+      max 0 ((height - box_height) / 2) - box_y
+    else 0
+  in
   {
     box_x;
-    box_y;
+    box_y = box_y + shift;
     box_width = bw;
-    header_y = box_y + 1;
+    header_y = box_y + shift + 1;
     header_height = header_h;
-    list_y;
+    list_y = list_y + shift;
     list_height;
     scroll_offset;
-    detail_y = (if detail_height > 0 then Some (list_y + list_height) else None);
+    detail_y =
+      (if detail_height > 0 then Some (list_y + shift + list_height)
+       else None);
     detail_height;
-    footer_y;
+    footer_y = Option.map (fun y -> y + shift) footer_y;
     box_height;
   }
 
@@ -896,7 +910,13 @@ let render_lines ?color ~width ~height (state : state) =
   let width, height = Tui_util.clamp_terminal_size width height in
   let box_width = min (dialog_width state.size) (max 1 (width - 2)) in
   let left = max 0 ((width - box_width) / 2) in
-  let top = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
+  let top =
+    (* dialogTopGap(height, centered): 0 gap + justifyContent
+       center, i.e. the box centers vertically *)
+    if state.centered then
+      (layout ~width ~height state).box_y
+    else int_of_float (Float.ceil (float_of_int height /. 4.0))
+  in
   let bg = theme.dialog_background_base in
   let blank_backdrop = String.make width ' ' in
   let dialog_line segments =

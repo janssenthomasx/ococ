@@ -432,13 +432,17 @@ let sidebar_of ?context_limit ?(context_limits = []) ?usage_view
         | None -> (None, false))
     | _ -> (None, false)
   in
-  let visible, mcp_open, todo_open =
+  let visible, mcp_open, todo_open, scroll =
     match previous with
     | Some (prev : Tui_sidebar.sidebar) ->
-        (prev.visible, prev.mcp_open, prev.todo_open)
-    | None -> (true, true, true)
+        (prev.visible, prev.mcp_open, prev.todo_open, prev.scroll)
+    | None ->
+        ( true,
+          Tui_sidebar.load_mcp_open (),
+          Tui_sidebar.load_todo_open (),
+          0 )
   in
-  Tui_sidebar.create_sidebar ~visible ~mcp_open ~todo_open
+  Tui_sidebar.create_sidebar ~visible ~mcp_open ~todo_open ~scroll
     ~title:(sidebar_title session)
     ~title_pending:(session.title = None) ?tokens ?percent ~cost
     ?limit_left ~limit_danger ~mcp ~todos:(todos_of_session session)
@@ -492,7 +496,7 @@ let tabs_scope_of settings_stored =
       | _ -> "cwd")
   | None -> "cwd"
 
-let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = [])
+let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_panel
     ?workspace_name
     ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
     ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = []) ?usage_view
@@ -519,6 +523,7 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = [])
       {
         (Option.value screens ~default:Tui_screens.default_data) with
         Tui_screens.plugin_slot_texts;
+        plugin_panel;
       };
     usage_lines;
     usage_view =
@@ -840,6 +845,7 @@ type hooks = {
     string ->
     string option ->
     string list;
+  on_plugin_panel_close : unit -> unit;
   (* diff-viewer source switch: files + source detail *)
   on_diff_source :
     Tui_app.state -> string -> Tui_feature.diff_file list * string option;
@@ -895,6 +901,7 @@ let default_hooks =
         | None -> false);
     on_plugin_action = (fun _ -> Ok None);
     on_plugin_command = (fun _ _ _ -> []);
+    on_plugin_panel_close = (fun () -> ());
     on_diff_source = (fun _ _ -> ([], None));
     on_diff_base = (fun _ _ -> ([], None));
     on_refresh_data = (fun () -> None);
@@ -1291,7 +1298,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             (* DialogConfirm: buttons [cancel, confirm] titlecased,
                confirm active, message muted *)
             {
-              (Tui_dialog.create ~theme ~color_enabled ~size
+              (Tui_dialog.create ~theme ~color_enabled ~size ~centered:request.centered
                  ~kind:Tui_dialog.Commands ~title:request.title
                  ~title_placeholder:"" ?description:request.message
                  ~render_filter:false ~hide_list:true
@@ -1311,7 +1318,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             (* DialogPrompt: description, textarea placeholder
                "Enter text", Submit button *)
             {
-              (Tui_dialog.create ~theme ~color_enabled ~size
+              (Tui_dialog.create ~theme ~color_enabled ~size ~centered:request.centered
                  ~kind:Tui_dialog.Commands ~title:request.title
                  ~title_placeholder:
                    (Option.value request.placeholder
@@ -1337,7 +1344,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                     Option.value action.action_bind ~default:"" ))
                 request.actions
             in
-            Tui_dialog.create ~theme ~color_enabled ~size
+            Tui_dialog.create ~theme ~color_enabled ~size ~centered:request.centered
               ~kind:Tui_dialog.Commands ~title:request.title
               ~title_placeholder:
                 (Option.value request.placeholder ~default:"Search")
@@ -1348,7 +1355,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               (select_items indices)
         | _ ->
             (* DialogAlert / dialog.show: message muted, ok button *)
-            Tui_dialog.create ~theme ~color_enabled ~size
+            Tui_dialog.create ~theme ~color_enabled ~size ~centered:request.centered
               ~kind:Tui_dialog.Commands ~title:request.title
               ~title_placeholder:"" ?description:request.message
               ~render_filter:false ~hide_list:true ~buttons:[ "ok" ] []
@@ -1362,7 +1369,25 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       let rec wait dialog =
         state := Tui_app.open_plugin_dialog !state dialog;
         draw ~force:true ();
-        let event = next_event () in
+        (* ui.dialog.clear/set are live while open (dialog.tsx):
+           poll the host between terminal events *)
+        match request.clear_poll () with
+        | `Clear -> Json.Null
+        | `Set (size, centered) ->
+            wait
+              {
+                dialog with
+                Tui_dialog.size =
+                  (match size with
+                   | "large" -> Tui_dialog.Large
+                   | "xlarge" -> Tui_dialog.Xlarge
+                   | _ -> Tui_dialog.Medium);
+                centered;
+              }
+        | `None -> (
+            match Tui_notty.reader_event ~timeout:0.1 !reader !term with
+            | None -> wait dialog
+            | Some event -> (
         match event with
         | `End -> Json.Null
         | `Resize _ as event ->
@@ -1460,7 +1485,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                           | None -> dialog)
                       | _ -> dialog
                     in
-                    wait dialog)
+                    wait dialog)))
       and trigger_action dialog index =
         match
           ( List.nth_opt request.actions index,
@@ -1853,6 +1878,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                in
                let on_dialog = plugin_dialog_answer in
                let toasts = hooks.on_plugin_command on_dialog id input in
+               refresh ();
                (match toasts with
                 | [] -> ()
                 | messages ->
@@ -1999,6 +2025,15 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              loop ()
          | Onboarding_dismiss ->
              Tui_sidebar.dismiss_onboarding ();
+             loop ()
+         | Sidebar_mcp_open_changed open_ ->
+             Tui_sidebar.save_mcp_open open_;
+             loop ()
+         | Sidebar_todo_open_changed open_ ->
+             Tui_sidebar.save_todo_open open_;
+             loop ()
+         | Plugin_panel_close ->
+             hooks.on_plugin_panel_close ();
              loop ()
          | Workspace_selected _ | Workspace_new | Workspace_move _
          | Error_back | Toast_action _ -> loop ()

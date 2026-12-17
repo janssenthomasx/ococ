@@ -155,6 +155,7 @@ type sidebar = {
   todos : todo list;
   todo_open : bool;
   onboarding : bool;
+  scroll : int; (* sidebar scrollbox offset into content rows *)
   directory : string option; (* already formatted, may carry :branch *)
   theme : Tui_theme.t;
   color_enabled : bool;
@@ -163,7 +164,7 @@ type sidebar = {
 let create_sidebar ?(visible = true) ?(title = "Untitled session")
     ?(title_pending = false) ?tokens ?percent ?(cost = 0.) ?limit_left
     ?(limit_danger = false) ?(mcp = []) ?(mcp_open = true) ?(todos = [])
-    ?(todo_open = true) ?(onboarding = false) ?directory
+    ?(todo_open = true) ?(onboarding = false) ?(scroll = 0) ?directory
     ?(theme = Tui_theme.default) ?(color_enabled = true) () =
   {
     visible;
@@ -179,6 +180,7 @@ let create_sidebar ?(visible = true) ?(title = "Untitled session")
     todos;
     todo_open;
     onboarding;
+    scroll;
     directory;
     theme;
     color_enabled;
@@ -368,6 +370,127 @@ let onboarding_lines ?color ~width ~height s =
         card_line s.theme.text_base false "";
       ]
 
+
+(* Content rows of the builtin sections (sidebar.content host
+   children), gap 1 between sections. *)
+let content_rows ?color ~width s =
+  let sections =
+    List.filter (fun section -> section <> [])
+      [
+        context_section ?color ~width s;
+        limit_section ?color ~width s;
+        mcp_section ?color ~width s;
+        todo_section ?color ~width s;
+      ]
+  in
+  List.concat
+    (List.mapi
+       (fun i section ->
+         if i = 0 then section
+         else sidebar_blank ?color ~width s :: section)
+       sections)
+
+let clamp_sidebar_scroll ~body_height s =
+  let total = List.length (content_rows ~width:sidebar_width s) in
+  max 0 (min s.scroll (max 0 (total - max 0 body_height)))
+
+let scroll_sidebar ~body_height ~delta s =
+  { s with scroll = clamp_sidebar_scroll ~body_height { s with scroll = s.scroll + delta } }
+
+(* sidebar/mcp.tsx + todo.tsx header onMouseDown: only when more
+   than 2 rows; the fold persists through storage.store("view"). *)
+let toggle_mcp s =
+  if List.length s.mcp <= 2 then s else { s with mcp_open = not s.mcp_open }
+
+let toggle_todo s =
+  if List.length s.todos <= 2 then s
+  else { s with todo_open = not s.todo_open }
+
+type sidebar_hit =
+  | Hit_mcp_header
+  | Hit_todo_header
+  | Hit_mcp_row of string
+  | Hit_none
+
+(* Row hit-testing against the rendered sidebar (head 3 rows,
+   content windowed by scroll, footer pinned). [x]/[y] are
+   sidebar-local cells. *)
+let sidebar_hit ~width ~height s ~x ~y =
+  if (not s.visible) || x < 0 || x >= width || y < 0 || y >= height then
+    Hit_none
+  else
+    let footer_rows =
+      List.length (onboarding_lines ~width ~height s)
+      + (match s.directory with None -> 0 | Some _ -> 1)
+    in
+    let tail = if footer_rows = 0 then 1 else footer_rows + 2 in
+    let body_height = max 0 (height - 3 - tail) in
+    let row = y - 3 in
+    if row < 0 || row >= body_height then Hit_none
+    else
+      let offset = clamp_sidebar_scroll ~body_height s in
+      let target = offset + row in
+      (* walk sections in render order with their row spans *)
+      let spans =
+        let cursor = ref 0 in
+        let add name rows =
+          if rows = 0 then []
+          else begin
+            let start = !cursor in
+            cursor := !cursor + rows + 1;
+            [ (name, start, rows) ]
+          end
+        in
+        let context = add "context" (List.length (context_section ~width s)) in
+        let limit = add "limit" (List.length (limit_section ~width s)) in
+        let mcp = add "mcp" (List.length (mcp_section ~width s)) in
+        let todo = add "todo" (List.length (todo_section ~width s)) in
+        context @ limit @ mcp @ todo
+      in
+      match
+        List.find_opt
+          (fun (_, start, rows) -> target >= start && target < start + rows)
+          spans
+      with
+      | Some ("mcp", start, _) ->
+          if target = start then Hit_mcp_header
+          else
+            let index = target - start - 1 in
+            (match List.nth_opt s.mcp index with
+             | Some server -> Hit_mcp_row server.name
+             | None -> Hit_none)
+      | Some ("todo", start, _) ->
+          if target = start then Hit_todo_header else Hit_none
+      | _ -> Hit_none
+
+
+(* Drop the last visible cell of a styled line, keeping ANSI
+   sequences (the scrollbox thumb overwrites the reserved right
+   padding cell). *)
+let drop_last_cell line =
+  let n = String.length line in
+  let rec scan i last_visible =
+    if i >= n then last_visible
+    else if line.[i] = '\027' then begin
+      let rec skip j =
+        if j >= n then j
+        else if line.[j] >= '@' && line.[j] <= '~' then j + 1
+        else skip (j + 1)
+      in
+      scan (skip (i + 1)) last_visible
+    end
+    else
+      let len =
+        let c = Char.code line.[i] in
+        if c < 0x80 then 1 else if c < 0xE0 then 2
+        else if c < 0xF0 then 3 else 4
+      in
+      scan (i + len) (Some i)
+  in
+  match scan 0 None with
+  | None -> line
+  | Some at -> String.sub line 0 at
+
 let render_sidebar ?color ?(width = sidebar_width) ~height s =
   let width = max 1 width and height = max 1 height in
   if not s.visible then List.init height (fun _ -> pad width "")
@@ -415,13 +538,41 @@ let render_sidebar ?color ?(width = sidebar_width) ~height s =
         @ [ sidebar_blank ?color ~width s ]
     in
     let body_height = max 0 (height - List.length head - List.length tail) in
+    let total = List.length content in
+    let offset = clamp_sidebar_scroll ~body_height s in
+    let window =
+      content
+      |> List.filteri (fun i _ -> i >= offset && i < offset + body_height)
+    in
     let body =
-      if List.length content > body_height then
-        List.filteri (fun i _ -> i < body_height) content
+      window
+      @ List.init (max 0 (body_height - List.length window)) (fun _ ->
+            sidebar_blank ?color ~width s)
+    in
+    (* sidebar.tsx scrollbox: vertical bar absolute right 0 over
+       the content's reserved right padding, track raised base,
+       thumb theme.scrollbar.base; only while content overflows *)
+    let body =
+      if total <= body_height || body_height <= 0 || width < 2 then body
       else
-        content
-        @ List.init (body_height - List.length content) (fun _ ->
-              sidebar_blank ?color ~width s)
+        let thumb_h =
+          max 1 (body_height * body_height / max 1 total)
+        in
+        let thumb_y =
+          if total - body_height <= 0 then 0
+          else
+            offset * (body_height - thumb_h) / (total - body_height)
+        in
+        List.mapi
+          (fun i line ->
+            if i >= thumb_y && i < thumb_y + thumb_h then
+              (* replace the last cell with the thumb block *)
+              drop_last_cell line
+              ^ styled ?color s
+                  ~fg:s.theme.scrollbar_base
+                  ~bg:s.theme.background_raised_base "█"
+            else line)
+          body
     in
     head @ body @ tail
 
@@ -583,6 +734,46 @@ let dismiss_onboarding ?path () =
       (Json.to_string (Json.Object [ ("dismissed", Json.Bool true) ]));
     close_out channel
   with _ -> ()
+
+
+(* feature-plugins/sidebar/{mcp,todo}.tsx storage.store("view",
+   {initial:{open:true}}) under plugin ids opencode.sidebar.mcp /
+   opencode.sidebar.todo: state/<channel>/tui/
+   plugin.<id>.view.json {"open":bool} (plugin/api.tsx storage
+   prefix, context/storage.tsx file layout). *)
+let sidebar_view_path plugin =
+  let state = (Global_paths.of_env Sys.getenv_opt).Global_paths.state in
+  Filename.concat state ("latest/tui/plugin." ^ plugin ^ ".view.json")
+
+let load_sidebar_open ?path plugin =
+  let path = Option.value path ~default:(sidebar_view_path plugin) in
+  match read_tabs_file path with
+  | Some json -> Json.find "open" json <> Some (Json.Bool false)
+  | None -> true
+
+let save_sidebar_open ?path plugin open_ =
+  let path = Option.value path ~default:(sidebar_view_path plugin) in
+  try
+    let dir = Filename.dirname path in
+    let rec mkdir_p dir =
+      if dir <> "" && dir <> "." && not (Sys.file_exists dir) then begin
+        mkdir_p (Filename.dirname dir);
+        try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ()
+      end
+    in
+    mkdir_p dir;
+    let channel = open_out_bin path in
+    output_string channel
+      (Json.to_string (Json.Object [ ("open", Json.Bool open_) ]));
+    close_out channel
+  with _ -> ()
+
+let load_mcp_open ?path () = load_sidebar_open ?path "opencode.sidebar.mcp"
+let load_todo_open ?path () = load_sidebar_open ?path "opencode.sidebar.todo"
+let save_mcp_open ?path open_ =
+  save_sidebar_open ?path "opencode.sidebar.mcp" open_
+let save_todo_open ?path open_ =
+  save_sidebar_open ?path "opencode.sidebar.todo" open_
 
 let tab_detail ~project ~current ~default_branch ~worktree =
   let branch =

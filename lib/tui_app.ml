@@ -216,6 +216,7 @@ type state = {
   tab_dragging : string option;
   tab_preview : (string * int) option;
   tab_did_drag : bool;
+  plugin_panel_focused : bool;
 }
 
 type action =
@@ -286,6 +287,9 @@ type action =
   | Workspace_changes_cancel
   | Terminal_input of string
   | Onboarding_dismiss
+  | Sidebar_mcp_open_changed of bool
+  | Sidebar_todo_open_changed of bool
+  | Plugin_panel_close
 
 let tui state = state.live.app.tui
 
@@ -306,6 +310,35 @@ let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
 let width state = state.live.app.width
 let height state = state.live.app.height
 let is_running state = Tui_live.is_running state.live
+
+let leader_pending state =
+  match state.live.app.leader with
+  | Tui_dialog.Leader_pending _ -> true
+  | Idle -> false
+
+let leader_deadline state =
+  match state.live.app.leader with
+  | Tui_dialog.Leader_pending deadline -> Some deadline
+  | Idle -> None
+
+let arm_leader ~now state =
+  let app = state.live.app in
+  {
+    state with
+    live =
+      {
+        state.live with
+        app =
+          {
+            app with
+            leader =
+              Tui_dialog.Leader_pending
+                (now
+                +. (float_of_int state.screens.leader_timeout_ms
+                    /. 1000.));
+          };
+      };
+  }
 let dialog_open state =
   state.dialog <> None || state.panel <> None
   || state.connect_view <> None
@@ -369,11 +402,25 @@ let layout_of ~width state =
     else Tui_sidebar.tabs_compact_width
   in
   let sidebar_width =
-    if
-      state.sidebar.visible && not home
-      && width - tabs_width > 120
-    then Tui_sidebar.sidebar_width
-    else 0
+    match state.screens.plugin_panel with
+    | Some (_, _, presentation) when not home ->
+        (* session-frame rightPane panel replaces sidebar;
+           fullscreen (or below split min width) takes the
+           whole frame, split defaults to half clamped *)
+        if
+          presentation = "fullscreen"
+          || width - tabs_width < Tui_sidebar.panel_split_min_width
+        then max 0 (width - tabs_width)
+        else
+          Tui_sidebar.clamp_pane_width
+            (max 1 ((width - tabs_width) / 2))
+            (width - tabs_width)
+    | _ ->
+        if
+          state.sidebar.visible && not home
+          && width - tabs_width > 120
+        then Tui_sidebar.sidebar_width
+        else 0
   in
   {
     tabs_width;
@@ -661,6 +708,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       tab_dragging = None;
       tab_preview = None;
       tab_did_drag = false;
+      plugin_panel_focused = false;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -1771,8 +1819,24 @@ let rec dispatch_command state command =
       (open_panel state Rename, Continue)
   | "theme.mode" -> toggle_theme_mode state
   | "session.sidebar.toggle" ->
-      ( update_sidebar state (fun sidebar ->
-            { sidebar with visible = not sidebar.visible }),
+      if state.screens.plugin_panel <> None then
+        ( {
+            state with
+            screens = { state.screens with plugin_panel = None };
+            plugin_panel_focused = false;
+          },
+          Plugin_panel_close )
+      else
+        ( update_sidebar state (fun sidebar ->
+              { sidebar with visible = not sidebar.visible }),
+          Continue )
+  | "pane.focus.left" ->
+      ({ state with plugin_panel_focused = false }, Continue)
+  | "pane.focus.right" ->
+      ( {
+          state with
+          plugin_panel_focused = state.screens.plugin_panel <> None;
+        },
         Continue )
   | "composer.toggle" ->
       ( { state with
@@ -2565,6 +2629,21 @@ let request_permission state request =
 
 let tick ?now state =
   let now = Option.value now ~default:(Unix.gettimeofday ()) in
+  let state =
+    (* timed leader expiry (registerTimedLeader timeoutMs) *)
+    match leader_deadline state with
+    | Some deadline when now >= deadline ->
+        let app = state.live.app in
+        {
+          state with
+          live =
+            {
+              state.live with
+              app = { app with leader = Tui_dialog.Idle };
+            };
+        }
+    | _ -> state
+  in
   let state =
     {
       state with
@@ -4101,10 +4180,14 @@ let prompt_lines ?color ~width ~height state =
   let padding = if width < 44 then 1 else 2 in
   let inner = max 0 (width - 1 - padding) in
   let bg = Tui_theme.decrease theme theme.background_raised_base 1 in
+  (* prompt/index.tsx muted: leader pending mutes border + text *)
+  let leader_muted = leader_pending state in
   let border_color =
-    match state.input.mode with
-    | Tui_input.Shell -> Tui_theme.hue_get theme.hue.purple 400
-    | Tui_input.Normal -> Tui.agent_color tui
+    if leader_muted then theme.border_base
+    else
+      match state.input.mode with
+      | Tui_input.Shell -> Tui_theme.hue_get theme.hue.purple 400
+      | Tui_input.Normal -> Tui.agent_color tui
   in
   let line visible rendered =
     styled ?color state ~fg:border_color ~bg "┃"
@@ -4133,7 +4216,11 @@ let prompt_lines ?color ~width ~height state =
              && i < visual.pv_start + visual.pv_shown)
       |> List.map (fun visible ->
              line visible
-               (styled ?color state ~fg:theme.text_base ~bg visible))
+               (styled ?color state
+                  ~fg:
+                    (if leader_muted then theme.text_muted
+                     else theme.text_base)
+                  ~bg visible))
   in
   let metadata_visible = Tui.truncate inner (Tui.metadata_line tui) in
   (* component/prompt: textarea padding rows above/below the input;
@@ -4465,12 +4552,8 @@ let content_lines_inner ?color ~width ~height state =
         lines
     else
       let composer_top = slot_compose state "session.composer.top" [] in
-      let panel_lines =
-        if state.panel = None then slot_compose state "session.panel" []
-        else []
-      in
       let bottom =
-        List.map (Tui.pad width) (panel_lines @ composer_top)
+        List.map (Tui.pad width) composer_top
         @ autocomplete @ composer @ prompt @ prompt_footer
         @ [ Tui.pad width "" ]
       in
@@ -4857,6 +4940,30 @@ let render_lines ?color ~width ~height state =
       let sidebar_lines =
         if layout.sidebar_width = 0 then
           List.init body_height (fun _ -> "")
+        else if state.screens.plugin_panel <> None && not (is_home state)
+        then
+          (* component/panel-host.tsx: session.panel slot fills
+             the right pane on raised base (fullscreen: base) *)
+          let presentation =
+            match state.screens.plugin_panel with
+            | Some (_, _, presentation) -> presentation
+            | None -> "panel"
+          in
+          let theme = (tui state).Tui.theme in
+          let bg =
+            if
+              presentation = "fullscreen"
+              || layout.content_width <= 1
+            then theme.background_base
+            else theme.background_raised_base
+          in
+          let claims = slot_compose state "session.panel" [] in
+          List.init body_height (fun i ->
+              let line =
+                Option.value (List.nth_opt claims i) ~default:""
+              in
+              let line = pad_line layout.sidebar_width line in
+              styled ?color state ~bg line)
         else
           let lines =
             Tui_sidebar.render_sidebar ?color
@@ -5508,13 +5615,94 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
        | None, None -> (
            match kind with
            | `Press (`Scroll direction) ->
-               (* transcript scrollbox wheel: independent scroll
-                  state, unsticks from the bottom *)
                let delta =
                  match direction with `Down -> 3 | `Up -> -3
                in
-               (move_transcript state delta, Continue)
+               let layout = layout_of ~width:w state in
+               let sidebar_x = layout.tabs_width + layout.content_width in
+               if
+                 layout.sidebar_width > 0 && x >= sidebar_x
+                 && x < sidebar_x + layout.sidebar_width
+               then
+                 (* sidebar.tsx scrollbox wheel *)
+                 let strip = if layout.tabs_horizontal then 1 else 0 in
+                 let body_height = max 1 (h - strip) in
+                 ( {
+                     state with
+                     sidebar =
+                       Tui_sidebar.scroll_sidebar
+                         ~body_height:(max 0 (body_height - 5))
+                         ~delta state.sidebar;
+                   },
+                   Continue )
+               else
+                 (* transcript scrollbox wheel: independent scroll
+                    state, unsticks from the bottom *)
+                 (move_transcript state delta, Continue)
            | _ when plain_click -> (
+               (* sidebar/mcp.tsx + todo.tsx: header onMouseDown
+                  folds (>2 rows, persisted view), MCP row
+                  onMouseUp opens DialogMcp initialServer with
+                  details on failed *)
+               let sidebar_hit =
+                 let layout = layout_of ~width:w state in
+                 if layout.sidebar_width = 0 then Tui_sidebar.Hit_none
+                 else
+                   let strip = if layout.tabs_horizontal then 1 else 0 in
+                   let body_height = max 1 (h - strip) in
+                   Tui_sidebar.sidebar_hit
+                     ~width:layout.sidebar_width ~height:body_height
+                     state.sidebar
+                     ~x:(x - layout.tabs_width - layout.content_width)
+                     ~y:(y - strip)
+               in
+               match sidebar_hit with
+               | Tui_sidebar.Hit_mcp_header
+                 when List.length state.sidebar.mcp > 2 ->
+                   let sidebar = Tui_sidebar.toggle_mcp state.sidebar in
+                   ( { state with sidebar },
+                     Sidebar_mcp_open_changed sidebar.mcp_open )
+               | Tui_sidebar.Hit_todo_header
+                 when List.length state.sidebar.todos > 2 ->
+                   let sidebar = Tui_sidebar.toggle_todo state.sidebar in
+                   ( { state with sidebar },
+                     Sidebar_todo_open_changed sidebar.todo_open )
+               | Tui_sidebar.Hit_mcp_row name -> (
+                   match
+                     List.find_opt
+                       (fun (server : Tui_dialogs.mcp_server) ->
+                         server.name = name)
+                       state.mcp_servers
+                   with
+                   | Some server when server.status = "failed" ->
+                       select_dialog (open_dialog state Mcps) Mcps name
+                   | Some _ ->
+                       let state = open_dialog state Mcps in
+                       let index =
+                         let rec go i = function
+                           | [] -> 0
+                           | (server : Tui_dialogs.mcp_server) :: _
+                             when server.name = name -> i
+                           | _ :: rest -> go (i + 1) rest
+                         in
+                         go 0 state.mcp_servers
+                       in
+                       ( (match state.dialog with
+                          | Some (kind, dialog) ->
+                              {
+                                state with
+                                dialog =
+                                  Some
+                                    ( kind,
+                                      {
+                                        dialog with
+                                        Tui_dialog.selected = index;
+                                      } );
+                              }
+                          | None -> state),
+                         Continue )
+                   | None -> (open_dialog state Mcps, Continue))
+               | _ -> (
                (* sidebar/footer.tsx getting-started card: ✕
                   dismisses (persisted), Connect provider row
                   dispatches provider.connect *)
@@ -5714,7 +5902,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                        (match action with
                         | Some label -> (state, Toast_action label)
                         | None -> (state, Continue))
-                   | _ -> (state, Continue))))))
+                   | _ -> (state, Continue)))))))
            | _ -> (
            (* toast hover pauses, click activates (ui/toast.tsx) *)
            match Tui_pixel.toast_box ~theme ~width:w state.toast_queue with
@@ -5795,7 +5983,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       then
         (* terminal-pane.tsx key intercept: every key goes to
            the pty except the leader layer (ctrl+x t/up closes) *)
-        if state.live.app.leader = Tui_dialog.Leader_pending then
+        if leader_pending state then
           let app = state.live.app in
           let state =
             {
@@ -5825,7 +6013,15 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                 {
                   state.live with
                   app =
-                    { app with leader = Tui_dialog.Leader_pending };
+                    {
+                      app with
+                      leader =
+                        Tui_dialog.Leader_pending
+                          (now
+                          +. (float_of_int
+                                state.screens.leader_timeout_ms
+                              /. 1000.));
+                    };
                 };
             },
             Continue )
@@ -7118,10 +7314,33 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                    (state, Composer_select (tab, index))
                | Tui_sidebar.Interrupt_entry (tab, index) ->
                    (state, Composer_interrupt (tab, index)))
-            else if state.live.app.leader = Tui_dialog.Leader_pending then
+            else if leader_pending state then
               (* leader layer: digits/w are tab bindings, the rest go
-                 through the shared leader table *)
-              let text = Tui_notty.text_of_event event in
+                 through the shared leader table; escape/backspace
+                 clear the pending sequence, a miss is consumed,
+                 expiry falls through to normal handling *)
+              if
+                match leader_deadline state with
+                | Some deadline -> now >= deadline
+                | None -> false
+              then
+                let app = state.live.app in
+                step_term_event ~now
+                  {
+                    state with
+                    live =
+                      {
+                        state.live with
+                        app = { app with leader = Tui_dialog.Idle };
+                      };
+                  }
+                  event
+              else
+              let text =
+                match Tui_notty.text_of_event event with
+                | Some _ as text -> text
+                | None -> event_key_string event
+              in
               let app = state.live.app in
               let state =
                 {
@@ -7134,6 +7353,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                 }
               in
               (match text with
+               | Some ("escape" | "backspace") -> (state, Continue)
                | Some digit
                  when String.length digit = 1
                       && digit.[0] >= '0' && digit.[0] <= '9' ->
@@ -7216,7 +7436,15 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           {
                             state.live with
                             app =
-                              { app with leader = Tui_dialog.Leader_pending };
+                              {
+                      app with
+                      leader =
+                        Tui_dialog.Leader_pending
+                          (now
+                          +. (float_of_int
+                                state.screens.leader_timeout_ms
+                              /. 1000.));
+                    };
                           };
                       },
                       Continue )

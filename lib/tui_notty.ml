@@ -551,7 +551,7 @@ let step_app app (event : term_event) =
              | Tui_dialog.Run_command command ->
                  ({ app with leader }, command_action command)
              | Tui_dialog.Noop ->
-                 if app.leader = Tui_dialog.Leader_pending then
+                 if (match app.leader with Tui_dialog.Leader_pending _ -> true | Idle -> false) then
                    (* unknown leader sequence: swallowed, as in the
                       original leader handling *)
                    ({ app with leader }, Continue)

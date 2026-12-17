@@ -1393,6 +1393,7 @@ type data = {
   update_remote : bool;
   (* config keybinds resolved (config/keybind.ts): name -> keys *)
   keybinds : (string * string list) list;
+  leader_timeout_ms : int; (* config leader.timeout, default 2000 *)
   (* diff-viewer base picker (DiffBaseDialog): branch names,
      selected base ref remembered until the TUI exits *)
   diff_branches : string list;
@@ -1403,6 +1404,9 @@ type data = {
   (* external JS TUI plugin slot claims with extracted text
      (placement, path, text); JSX render approximated as text *)
   plugin_slot_texts : (string * string * string) list;
+  (* ui.panel.open target (plugin, name, presentation);
+     context/panel.tsx PanelTarget + presentation *)
+  plugin_panel : (string * string * string) option;
   diff_base : string option;
 }
 
@@ -1442,8 +1446,10 @@ let default_data =
     stats_input = None;
     update_remote = false;
     keybinds = Tui_keybind.resolve (Json.Object []);
+    leader_timeout_ms = 2000;
     diff_branches = [];
     diff_branch_search = (fun _ -> Ok []);
     plugin_slot_texts = [];
+    plugin_panel = None;
     diff_base = None;
   }

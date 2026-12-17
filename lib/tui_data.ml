@@ -1156,6 +1156,14 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     stats_input =
       (if light then None else Some (stats_input_of_store env.store));
     keybinds = Tui_keybind.resolve config;
+    leader_timeout_ms =
+      (match
+         ( Tui_effects.get_path config [ "leader"; "timeout" ],
+           Tui_effects.get_path config [ "leader_timeout" ] )
+       with
+       | Some (Json.Number n), _ | _, Some (Json.Number n) ->
+           Option.value (int_of_string_opt n) ~default:2000
+       | _ -> 2000);
     diff_branches =
       (if light then [] else diff_branches_of env.directory);
     diff_branch_search =

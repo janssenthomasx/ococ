@@ -84,6 +84,11 @@ type dialog_request = {
   (* DialogSelectAction onTrigger round-trip: action index,
      selected option index *)
   mutable action_fn : (int -> int option -> unit) option;
+  (* ui.dialog.clear/set arriving while the dialog is open
+     (dialog.tsx clear/setCentered/setSize are live): polled by
+     the presenting loop; Clear resolves the dialog undefined *)
+  mutable clear_poll :
+    unit -> [ `None | `Clear | `Set of string * bool ];
 }
 
 type loaded = {
@@ -97,12 +102,15 @@ type loaded = {
   mutable pending_dialogs : (int * dialog_request) list;
   mutable dialog_size : string;
   mutable dialog_centered : bool;
+  mutable panel_state : (string * string) option; (* name, presentation *)
   toasts : toast list;
   slots : string list; (* "placement:path" claims *)
   mutable slot_texts : (string * string * string) list;
   pages : string list;
   oc : out_channel;
   ic : in_channel;
+  inbuf : string ref;
+  pending_lines : string list ref;
   pid : int;
   mutable alive : bool;
 }
@@ -118,6 +126,7 @@ const slotClaims = [];
 let claimsSeq = 0;
 const modeStack = [];
 let dialogSeq = 0;
+let panelState = undefined;
 const dialogPending = new Map();
 const dialogOpts = new Map();
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
@@ -441,7 +450,11 @@ const context = {
       navigate: () => {},
       current: () => ({ type: "home" }),
     },
-    panel: { open: () => false, close: () => {}, current: () => undefined },
+    panel: {
+      open: (name, options) => { panelState = { name, presentation: options?.presentation ?? "panel" }; send({ type: "panel_open", name, presentation: panelState.presentation }); return true; },
+      close: () => { panelState = undefined; send({ type: "panel_close" }); },
+      current: () => panelState ? { name: panelState.name, sessionID: "" } : undefined,
+    },
     tabs: {
       enabled: () => true,
       list: () => [],
@@ -743,6 +756,7 @@ let dialog_request_of_fields ?(size = "medium") ?(centered = false) fields =
     centered;
     search_fn = None;
     action_fn = None;
+    clear_poll = (fun () -> `None);
     options =
       (match List.assoc_opt "options" fields with
        | Some (Json.Array items) ->
@@ -815,6 +829,96 @@ let resolve_entry path =
   else if Sys.file_exists path then Some path
   else None
 
+
+(* Buffered host line reader over the raw fd: input_line would
+   pre-buffer bytes the dialog clear/set poll must see. *)
+let host_read_line ic inbuf pending_lines =
+  let take_line () =
+    match String.index_opt !inbuf '\n' with
+    | Some at ->
+        let line = String.sub !inbuf 0 at in
+        inbuf :=
+          String.sub !inbuf (at + 1) (String.length !inbuf - at - 1);
+        Some line
+    | None -> None
+  in
+  let rec go () =
+    match !pending_lines with
+    | line :: rest ->
+        pending_lines := rest;
+        Some line
+    | [] -> (
+        match take_line () with
+        | Some _ as line -> line
+        | None ->
+            let chunk = Bytes.create 4096 in
+            (match
+               Unix.read (Unix.descr_of_in_channel ic) chunk 0 4096
+             with
+             | 0 -> None
+             | count ->
+                 inbuf := !inbuf ^ Bytes.sub_string chunk 0 count;
+                 go ()
+             | exception Unix.Unix_error _ -> None))
+  in
+  go ()
+
+(* Non-blocking drain of host lines while a dialog is open:
+   dialog_clear/dialog_set are consumed live, anything else
+   queues for the request loop. Host EOF clears (PluginBoundary
+   onCrash dialog.clear). *)
+let host_poll_dialog loaded =
+  let fd = Unix.descr_of_in_channel loaded.ic in
+  let rec drain () =
+    match Unix.select [ fd ] [] [] 0. with
+    | [], _, _ -> `None
+    | _ ->
+        let chunk = Bytes.create 4096 in
+        (match Unix.read fd chunk 0 4096 with
+         | 0 ->
+             loaded.alive <- false;
+             `Clear
+         | count ->
+             loaded.inbuf :=
+               !(loaded.inbuf) ^ Bytes.sub_string chunk 0 count;
+             let rec lines () =
+               match String.index_opt !(loaded.inbuf) '\n' with
+               | None -> drain ()
+               | Some at ->
+                   let line = String.sub !(loaded.inbuf) 0 at in
+                   loaded.inbuf :=
+                     String.sub !(loaded.inbuf) (at + 1)
+                       (String.length !(loaded.inbuf) - at - 1);
+                   (match Json.parse line with
+                    | Ok (Json.Object fields)
+                      when string_field fields "type"
+                           = Some "dialog_clear" ->
+                        `Clear
+                    | Ok (Json.Object fields)
+                      when string_field fields "type"
+                           = Some "dialog_set" ->
+                        let size =
+                          Option.value (string_field fields "size")
+                            ~default:"medium"
+                        in
+                        let centered =
+                          match List.assoc_opt "centered" fields with
+                          | Some (Json.Bool b) -> b
+                          | _ -> false
+                        in
+                        loaded.dialog_size <- size;
+                        loaded.dialog_centered <- centered;
+                        `Set (size, centered)
+                    | _ ->
+                        loaded.pending_lines :=
+                          !(loaded.pending_lines) @ [ line ];
+                        lines ())
+             in
+             lines ()
+         | exception Unix.Unix_error _ -> `None)
+  in
+  try drain () with Unix.Unix_error _ -> `None
+
 let load ?(version = "2.5.1") entry =
   match (find_runtime (), resolve_entry entry) with
   | None, _ -> Error "no bun or node runtime for TUI plugin host"
@@ -838,10 +942,12 @@ let load ?(version = "2.5.1") entry =
          at once instead of deadlocking; dialog.set records
          presentation *)
       let pending_dialogs = ref [] in
+      let inbuf = ref "" in
+      let pending_lines = ref [] in
       let dialog_size = ref "medium" in
       let dialog_centered = ref false in
       let rec read_ready () =
-        match (try Some (input_line ic) with End_of_file -> None) with
+        match host_read_line ic inbuf pending_lines with
         | Some line -> (
             match Json.parse line with
             | Ok (Json.Object fields)
@@ -871,6 +977,10 @@ let load ?(version = "2.5.1") entry =
                     ^ "\n");
                   flush oc
                 end;
+                read_ready ()
+            | Ok (Json.Object fields)
+              when string_field fields "type" = Some "panel_open"
+                   || string_field fields "type" = Some "panel_close" ->
                 read_ready ()
             | Ok (Json.Object fields)
               when string_field fields "type" = Some "dialog_set" ->
@@ -935,6 +1045,7 @@ let load ?(version = "2.5.1") entry =
                        pending_dialogs = !pending_dialogs;
                        dialog_size = !dialog_size;
                        dialog_centered = !dialog_centered;
+                       panel_state = None;
                        toasts =
                          toasts_of_json
                            (Option.value
@@ -957,6 +1068,8 @@ let load ?(version = "2.5.1") entry =
                               ~default:Json.Null);
                        oc;
                        ic;
+                       inbuf;
+                       pending_lines;
                        pid;
                        alive = true;
                      }
@@ -1001,7 +1114,7 @@ let request ?on_dialog loaded payload =
         | _ -> 0
       in
       let rec read () =
-        match (try Some (input_line loaded.ic) with End_of_file -> None) with
+        match host_read_line loaded.ic loaded.inbuf loaded.pending_lines with
         | None ->
             loaded.alive <- false;
             Error "TUI plugin host exited"
@@ -1009,6 +1122,18 @@ let request ?on_dialog loaded payload =
             match Json.parse line with
             | Ok (Json.Object fields) -> (
                 match string_field fields "type" with
+                | Some "panel_open" ->
+                    loaded.panel_state <-
+                      Some
+                        ( Option.value (string_field fields "name")
+                            ~default:"",
+                          Option.value
+                            (string_field fields "presentation")
+                            ~default:"panel" );
+                    read ()
+                | Some "panel_close" ->
+                    loaded.panel_state <- None;
+                    read ()
                 | Some "dialog_set" ->
                     loaded.dialog_size <-
                       Option.value (string_field fields "size")
@@ -1034,8 +1159,8 @@ let request ?on_dialog loaded payload =
                       flush loaded.oc;
                       let rec await () =
                         match
-                          (try Some (input_line loaded.ic)
-                           with End_of_file -> None)
+                          host_read_line loaded.ic loaded.inbuf
+                            loaded.pending_lines
                         with
                         | None -> None
                         | Some line -> (
@@ -1054,6 +1179,8 @@ let request ?on_dialog loaded payload =
                                     ~size:loaded.dialog_size
                                     ~centered:loaded.dialog_centered reply
                                 in
+                                nested.clear_poll <-
+                                  (fun () -> host_poll_dialog loaded);
                                 let answer =
                                   match on_dialog with
                                   | Some handler -> handler nested
@@ -1123,6 +1250,8 @@ let request ?on_dialog loaded payload =
                                         ]
                                     | None -> []))
                                  "dialog_action_result"));
+                    request.clear_poll <-
+                      (fun () -> host_poll_dialog loaded);
                     let answer =
                       match on_dialog with
                       | Some handler -> handler request
