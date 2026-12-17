@@ -29,6 +29,7 @@ let () =
                      input =
                        Message.Object
                          [ ("path", Message.String "a.txt") ];
+                     native = None;
                    };
                  ];
              };

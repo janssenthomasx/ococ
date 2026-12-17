@@ -188,6 +188,8 @@ let () =
       input_schema = Message.Object [];
       native =
         Some (Message.Object [ ("type", Message.String "other_search") ]);
+      async_ = None;
+      freeform = None;
     }
   in
   (match

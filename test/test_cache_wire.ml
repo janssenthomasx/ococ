@@ -149,7 +149,7 @@ let bedrock_request ?(model = "anthropic.claude-sonnet-4-5-v1:0") cache =
              signature = Some "sig";
              redacted = None;
              tool_calls =
-               [ { Provider_openai.id = "t1"; name = "read"; input = Message.Object [] } ];
+               [ { Provider_openai.id = "t1"; name = "read"; input = Message.Object []; native = None } ];
            };
          Provider_bedrock.Tool_result
            { id = "t1"; content = "ok"; json = None; is_error = false };

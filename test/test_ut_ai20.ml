@@ -266,6 +266,7 @@ let () =
                     ("background", Message.Bool true);
                     ("timeout", Message.Int 5);
                   ];
+              native = None;
             };
           ];
       }

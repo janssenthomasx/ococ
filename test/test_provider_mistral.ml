@@ -125,9 +125,10 @@ let () =
                      id = "call.same-prefix-1";
                      name = "lookup";
                      input = Message.Object [ ("city", Message.String "Paris") ];
+                     native = None;
                    };
                  M.ATool_call
-                   { id = "call.same-prefix-2"; name = "other"; input = Message.Object [] };
+                   { id = "call.same-prefix-2"; name = "other"; input = Message.Object []; native = None };
                ];
              M.Tool_results
                [
@@ -244,7 +245,7 @@ let () =
            M.Assistant
              [
                M.ATool_call
-                 { id = "Ab12Cd34E"; name = "lookup"; input = Message.Object [] };
+                 { id = "Ab12Cd34E"; name = "lookup"; input = Message.Object []; native = None };
              ];
            M.Tool_results
              [ { id = "Ab12Cd34E"; name = "lookup"; result = `Json (Message.String "ok") } ];
@@ -369,7 +370,7 @@ let () =
            M.Assistant
              [
                M.ATool_call
-                 { id = "Ab12Cd34E"; name = "lookup"; input = Message.Object [] };
+                 { id = "Ab12Cd34E"; name = "lookup"; input = Message.Object []; native = None };
              ];
          ])
   in

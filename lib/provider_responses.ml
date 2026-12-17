@@ -335,30 +335,71 @@ let lower_message ~provider ?(custom = []) ?(call_names = []) = function
           (fun (call : tool_call) ->
             (* lowerToolCall: a call replays as the type its tool
                is declared with now; custom calls carry raw text
-               (the saved @options header is not in this layer, so
-               toRaw writes a fresh line when needed). *)
-            match List.assoc_opt call.name custom with
+               with the saved @options header from native metadata;
+               the item id survives only when the type is unchanged
+               (keepsItemID). *)
+            let custom = List.assoc_opt call.name custom in
+            let native_meta =
+              match call.native with
+              | None -> None
+              | Some entries ->
+                  List.find_map
+                    (fun (_, value) ->
+                      match value with
+                      | Message.Object _ -> Some value
+                      | _ -> None)
+                    entries
+            in
+            let arrived_custom =
+              match native_meta with
+              | Some meta -> field "custom" meta = Some (Message.Bool true)
+              | None -> false
+            in
+            let item_id =
+              if arrived_custom <> (custom <> None) then None
+              else
+                match native_meta with
+                | Some meta -> (
+                    match string_field "itemId" meta with
+                    | Some id -> (
+                        match String.index_opt id '_' with
+                        | Some sep
+                          when sep > 0 && sep < String.length id - 1 ->
+                            Some id
+                        | _ -> None)
+                    | None -> None)
+                | None -> None
+            in
+            let id_field =
+              match item_id with
+              | Some id -> [ ("id", str id) ]
+              | None -> []
+            in
+            match custom with
             | Some custom ->
                 obj
-                  [
-                    ("type", str "custom_tool_call");
-                    ("call_id", str call.id);
-                    ("name", str call.name);
-                    ( "input",
-                      str
-                        (Ai_freeform.to_raw custom
-                           (json_of_message call.input) None) );
-                    ("status", str "completed");
-                  ]
+                  ([ ("type", str "custom_tool_call") ]
+                  @ id_field
+                  @ [
+                      ("call_id", str call.id);
+                      ("name", str call.name);
+                      ( "input",
+                        str
+                          (Ai_freeform.to_raw custom
+                             (json_of_message call.input)
+                             (Provider_openai.native_header call.native)) );
+                      ("status", str "completed");
+                    ])
             | None ->
                 obj
-                  [
-                    ("type", str "function_call");
-                    ("call_id", str call.id);
-                    ("name", str call.name);
-                    ("arguments", str (json_to_string call.input));
-                    ("status", str "completed");
-                  ])
+                  ([ ("type", str "function_call") ]
+                  @ id_field
+                  @ [
+                      ("call_id", str call.id);
+                      ("name", str call.name);
+                      ("arguments", str (json_to_string call.input));
+                      ("status", str "completed");
+                    ]))
           tool_calls
       in
       reasoning_items @ text_items @ call_items

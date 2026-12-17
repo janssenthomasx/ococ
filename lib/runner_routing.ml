@@ -2021,7 +2021,7 @@ let stream ?on_event ?(include_raw = false) config request =
             | Error error -> Error (RP.error_of_transport error))
         | Alibaba_responses ->
             let parser =
-              Provider_alibaba.create_responses_parser ~include_raw ()
+              Provider_alibaba.create_responses_parser ~include_raw ~custom_tools ()
             in
             stream_sse_parser transport_request
               ~step:(Provider_alibaba.responses_step parser)

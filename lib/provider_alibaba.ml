@@ -988,9 +988,11 @@ type responses_parser = {
   include_raw : bool;
 }
 
-let create_responses_parser ?(include_raw = false) () =
+let create_responses_parser ?(include_raw = false) ?(custom_tools = []) () =
   {
-    inner = Provider_responses.create_parser ~metadata_key:"alibaba" ();
+    inner =
+      Provider_responses.create_parser ~metadata_key:"alibaba" ~custom_tools
+        ();
     include_raw;
   }
 
@@ -1011,8 +1013,8 @@ let responses_step parser payload =
   Turn.with_raw parser.include_raw payload
     (responses_step_inner parser payload)
 
-let parse_responses_sse ?include_raw body =
-  let parser = create_responses_parser ?include_raw () in
+let parse_responses_sse ?include_raw ?custom_tools body =
+  let parser = create_responses_parser ?include_raw ?custom_tools () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] -> Ok (List.rev acc)

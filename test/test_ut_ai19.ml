@@ -363,6 +363,7 @@ let () =
                 input =
                   Message.Object
                     [ ("patchText", Message.String "*** Begin Patch\n") ];
+                native = None;
               };
             ];
         };

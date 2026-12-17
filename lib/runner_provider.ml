@@ -2007,13 +2007,14 @@ let assistant_parts content =
   let calls =
     List.filter_map
       (function
-        | Message.Tool { id; name; executed; state; _ }
+        | Message.Tool { id; name; executed; native; state; _ }
           when executed <> Some true ->
             Some
               {
-                Provider_openai.id;
+                Provider_openai.id = id;
                 name;
                 input = tool_input_of_state state;
+                native;
               }
         | _ -> None)
       content

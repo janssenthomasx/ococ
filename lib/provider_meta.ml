@@ -45,6 +45,8 @@ type tool = {
   description : string;
   input_schema : Message.json;
   native : Message.json option; (* the native.meta object *)
+  async_ : bool option;
+  freeform : Ai_freeform.format option;
 }
 
 let function_tool (tool : Provider_openai.tool) =
@@ -56,6 +58,8 @@ let function_tool (tool : Provider_openai.tool) =
       (match tool.native with
       | Some (Message.Object fields) -> List.assoc_opt "meta" fields
       | _ -> None);
+    async_ = tool.async_;
+    freeform = tool.freeform;
   }
 
 let empty_input_schema =
@@ -100,6 +104,8 @@ let web_search ?search_context_size ?user_location () =
     description = "Search the web with Meta's hosted search tool.";
     input_schema = empty_input_schema;
     native = Some (obj native);
+    async_ = None;
+    freeform = None;
   }
 
 let image_generation ?size ?output_format ?reasoning_strength
@@ -118,6 +124,8 @@ let image_generation ?size ?output_format ?reasoning_strength
     description = "Generate or edit an image with Muse Image.";
     input_schema = empty_input_schema;
     native = Some (obj native);
+    async_ = None;
+    freeform = None;
   }
 
 (* NativeTool schema validation: web_search / image_generation with
@@ -178,19 +186,22 @@ let set_field name value = function
         @ (match value with None -> [] | Some v -> [ (name, v) ]))
   | other -> other
 
-let lower_responses_tool tool =
+let openai_tool tool =
+  {
+    Provider_openai.name = tool.name;
+    description = tool.description;
+    input_schema = tool.input_schema;
+    async_ = tool.async_;
+    native = None;
+    freeform = tool.freeform;
+  }
+
+let lower_responses_tool ?custom tool =
   match tool.native with
   | None ->
       Ok
-        (Provider_responses.lower_tool
-           {
-             Provider_openai.name = tool.name;
-             description = tool.description;
-             input_schema = tool.input_schema;
-             async_ = None;
-             native = None;
-             freeform = None;
-           })
+        (Provider_responses.lower_tool ~provider:provider_id ?custom
+           (openai_tool tool))
   | Some native -> validate_native native
 
 (* statelessResponses defaults (store false, include
@@ -215,10 +226,19 @@ let responses_body (request : Provider_responses.request) tools =
   in
   if tools = [] then Ok base
   else
+    let custom =
+      Provider_responses.custom_tools
+        (List.map openai_tool tools)
+        request.freeform_formats
+    in
     let rec lower acc = function
       | [] -> Ok (List.rev acc)
       | tool :: rest -> (
-          match lower_responses_tool tool with
+          match
+            lower_responses_tool
+              ?custom:(List.assoc_opt tool.name custom)
+              tool
+          with
           | Ok lowered -> lower (lowered :: acc) rest
           | Error e -> Error e)
     in
@@ -231,7 +251,13 @@ let responses_body (request : Provider_responses.request) tools =
           | None -> body
           | Some choice ->
               set_field "tool_choice"
-                (Some (Provider_responses.lower_tool_choice choice))
+                (Some
+                   (Provider_responses.lower_tool_choice
+                      ~custom:
+                        (Provider_responses.custom_tools
+                           (List.map openai_tool tools)
+                           request.freeform_formats)
+                      choice))
                 body
         in
         Ok body
@@ -387,9 +413,10 @@ type parser = {
   output_items : (int, string) Hashtbl.t;
 }
 
-let create_parser ?(include_raw = false) () =
+let create_parser ?(include_raw = false) ?(custom_tools = []) () =
   {
-    inner = Provider_responses.create_parser ~metadata_key ();
+    inner =
+      Provider_responses.create_parser ~metadata_key ~custom_tools ();
     include_raw;
     completed = Hashtbl.create 16;
     output_items = Hashtbl.create 16;
@@ -659,8 +686,8 @@ let step parser payload =
      | None -> Error (event_error "Invalid meta-responses stream event")
      | Some json -> step_json parser json)
 
-let parse_sse ?include_raw body =
-  let parser = create_parser ?include_raw () in
+let parse_sse ?include_raw ?custom_tools body =
+  let parser = create_parser ?include_raw ?custom_tools () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
     | [] -> Ok (List.rev acc)

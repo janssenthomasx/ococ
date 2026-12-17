@@ -28,7 +28,15 @@ type tool = {
 let make_tool ~name ~description ~input_schema ?async_ ?native ?freeform () =
   { name; description; input_schema; async_; native; freeform }
 
-type tool_call = { id : string; name : string; input : Message.json }
+type tool_call = {
+  id : string;
+  name : string;
+  input : Message.json;
+  (* ToolCallPart.native: provider metadata (itemId/custom/header
+     under the route metadata key) for replay. *)
+  native : (string * Message.json) list option;
+}
+
 
 type part = Ai_core.Content_part.t
 
@@ -198,6 +206,17 @@ let rec message_of_json = function
   | Json.Array items -> Message.Array (List.map message_of_json items)
   | Json.Object fields ->
       Message.Object (List.map (fun (k, v) -> (k, message_of_json v)) fields)
+
+let native_header native =
+  match native with
+  | None -> None
+  | Some entries ->
+      List.find_map
+        (fun (_, value) ->
+          match field "header" value with
+          | Some (Message.String _ as header) -> Some (json_of_message header)
+          | _ -> None)
+        entries
 
 (* OpenAIFreeform.tools(request): custom tools in this request by
    name (openai-chat.ts fromRequest / parser initial). *)
@@ -390,7 +409,7 @@ let lower_message ?(custom = []) = function
                                        str
                                          (Ai_freeform.to_raw custom
                                             (json_of_message call.input)
-                                            None) );
+                                            (native_header call.native)) );
                                    ] );
                              ]
                        | None ->
@@ -521,7 +540,7 @@ let lower_message_cached ?(custom = []) marker = function
                                        str
                                          (Ai_freeform.to_raw custom
                                             (json_of_message call.input)
-                                            None) );
+                                            (native_header call.native)) );
                                    ] );
                              ]
                        | None ->
