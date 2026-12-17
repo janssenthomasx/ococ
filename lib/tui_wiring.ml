@@ -17,6 +17,7 @@
 type data = {
   models : Tui_dialog.model_entry list;
   agents : (string * string option) list;
+  agent_colors : (string * string option) list;
   sessions : Tui_dialog.session_entry list;
   candidates : Tui_input.candidates;
   commands : Tui_dialog.command list;
@@ -37,6 +38,7 @@ let empty_data =
   {
     models = [];
     agents = [];
+    agent_colors = [];
     sessions = [];
     candidates = Tui_input.no_candidates;
     commands = Tui_dialog.default_commands;
@@ -85,6 +87,14 @@ let agents_of_registry registry =
          match Agent.selectable (Some agent) with
          | None -> None
          | Some agent -> Some (agent.id, agent.description))
+
+(* context/local.tsx visible agents with config color overrides *)
+let agent_colors_of_registry registry =
+  Agent.list registry
+  |> List.filter_map (fun (agent : Agent.info) ->
+         match Agent.selectable (Some agent) with
+         | None -> None
+         | Some agent -> Some (agent.id, agent.color))
 
 (* dialog-session-list.tsx categories: Today, else the date. *)
 let session_category ~now_ms (session : Session.t) =
@@ -216,6 +226,7 @@ let data_of ?(commands = Tui_dialog.default_commands)
   {
     models = models_of_catalog catalog;
     agents = agent_list;
+    agent_colors = agent_colors_of_registry agents;
     sessions = sessions_of_store store;
     candidates = candidates_of ~directory ~agents:agent_list ~commands;
     commands;
@@ -254,8 +265,21 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
           data.models
     | _ -> None
   in
+  let agent_id = Option.value agent ~default:"build" in
+  let agent_index =
+    let rec go i = function
+      | [] -> 0
+      | (id, _) :: _ when id = agent_id -> i
+      | _ :: rest -> go (i + 1) rest
+    in
+    go 0 data.agents
+  in
   let tui =
     Tui.create ?agent ?model ?provider
+      ?agent_color_override:
+        (Option.value (List.assoc_opt agent_id data.agent_colors)
+           ~default:None)
+      ~agent_index
       ?model_label:(Option.map (fun e -> e.Tui_dialog.name) entry)
       ?provider_label:
         (Option.map (fun e -> e.Tui_dialog.provider_name) entry)
@@ -267,6 +291,7 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
   in
   Tui_app.create ?width ?height ~sidebar ~candidates:data.candidates
     ~commands:data.commands ~models:data.models ~agents:data.agents
+    ~agent_colors:data.agent_colors
     ~sessions:data.sessions ~integrations:data.integrations
     ~mcp_servers:data.mcp_servers ~skills:data.skills
     ~settings_stored:data.settings_stored ~usage_lines:data.usage_lines
@@ -281,6 +306,7 @@ let refresh_data state data =
   state
   |> fun s -> Tui_app.set_models s data.models
   |> fun s -> Tui_app.set_agents s data.agents
+  |> fun s -> Tui_app.set_agent_colors s data.agent_colors
   |> fun s -> Tui_app.set_sessions s data.sessions
   |> fun s -> Tui_app.set_candidates s data.candidates
   |> fun s -> Tui_app.set_commands s data.commands
@@ -331,9 +357,13 @@ type hooks = {
   on_revert : Tui_app.state -> string -> (string option, string) result;
   on_copy_message : Tui_app.state -> string -> bool;
   (* plugins.tsx toggle/update/check *)
-  on_plugin_action : string -> (unit, string) result;
+  on_plugin_action :
+    string -> (Tui_feature.plugin_entry list option, string) result;
   (* diff-viewer source switch: files + source detail *)
   on_diff_source :
+    Tui_app.state -> string -> Tui_feature.diff_file list * string option;
+  (* DiffBaseDialog onSelect: reload current source vs chosen base *)
+  on_diff_base :
     Tui_app.state -> string -> Tui_feature.diff_file list * string option;
 }
 
@@ -371,8 +401,9 @@ let default_hooks =
             Tui_effects.copy_to_clipboard
               (Tui_feature.message_copy_text message)
         | None -> false);
-    on_plugin_action = (fun _ -> Ok ());
+    on_plugin_action = (fun _ -> Ok None);
     on_diff_source = (fun _ _ -> ([], None));
+    on_diff_base = (fun _ _ -> ([], None));
   }
 
 (* Real hooks over a Tui_data.env: settings/experiments persist to
@@ -477,7 +508,15 @@ let hooks_of_env (env : Tui_data.env) =
           else []
         in
         Tui_data.diff_files_of_source ~directory:env.directory ~mode
-          ~turn_files ());
+          ~turn_files ?base:state.screens.diff_base ());
+    on_diff_base =
+      (fun state base ->
+        let mode = state.screens.diff_source in
+        let mode =
+          if mode = "branch" || mode = "committed" then mode else "branch"
+        in
+        Tui_data.diff_files_of_source ~directory:env.directory ~mode
+          ~base ());
   }
 
 (* Drop-in for Tui_live.run: same transport, same non-tty line
@@ -713,7 +752,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                || command = "dialog.plugins.check"
              then begin
                (match hooks.on_plugin_action command with
-                | Ok () -> ()
+                | Ok entries ->
+                    (match entries with
+                     | Some entries ->
+                         state :=
+                           {
+                             !state with
+                             screens =
+                               {
+                                 !state.screens with
+                                 plugin_entries =
+                                   Tui_feature.sort_plugin_entries entries;
+                               };
+                           }
+                     | None -> ())
                 | Error message ->
                     if starts "plugins.toggle:" then
                       state :=
@@ -732,9 +784,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                state := Tui_app.set_plugin_updating !state [];
                loop ()
              end
-             else if starts "diff.source:" then begin
+             else if starts "diff.source:" || starts "diff.base:" then begin
                let files, detail =
-                 hooks.on_diff_source !state (arg "diff.source:")
+                 if starts "diff.base:" then
+                   hooks.on_diff_base !state (arg "diff.base:")
+                 else hooks.on_diff_source !state (arg "diff.source:")
                in
                state :=
                  {

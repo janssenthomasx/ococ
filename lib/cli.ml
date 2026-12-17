@@ -2315,6 +2315,16 @@ let goal_hook : (context -> Goal_wire.t) option ref = ref None
 let connect_executor_hook : (context -> Connect_exec.t) option ref =
   ref None
 
+(* plugins.tsx check/update executor lives with the plugin command
+   section below; the root TUI reaches it through this hook. *)
+let plugin_action_hook :
+    (context ->
+     string ->
+     (Tui_feature.plugin_entry list option, string) result)
+    option
+    ref =
+  ref None
+
 let identity_service_of ctx =
   match !(ctx.identity_service) with
   | Some service -> Some service
@@ -7189,6 +7199,11 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
             (fun name ->
               env_secret_remove ctx ~name
                 ~scope:Tool_hooks.Env_secret.Project);
+          on_plugin_action =
+            (fun command ->
+              match !plugin_action_hook with
+              | Some action -> action ctx command
+              | None -> Ok None);
           on_command =
             (fun name ->
               if name = "goal" || String.starts_with ~prefix:"goal:" name
@@ -11598,14 +11613,42 @@ let plugin_inventory ctx paths selected =
           | Error _ -> None)
       | None -> None
     in
-    {
-      Plugin.runtime;
-      target;
-      name = target;
-      version;
-      outdated = false;
-      error = None;
-    }
+    (* npm.check: unpinned/latest registry targets compare the
+       installed version against the registry latest dist-tag;
+       pinned specs and git targets are not outdated. *)
+    let outdated, error =
+      match (plugin_target_kind target, version) with
+      | `Registry name, Some installed
+        when plugin_cache_key target = name ^ "@latest" -> (
+          let encoded =
+            String.concat "%2f" (String.split_on_char '/' name)
+          in
+          let status, output =
+            run_capture
+              [| "curl"; "-fsSL"; "--max-time"; "15";
+                 "https://registry.npmjs.org/" ^ encoded |]
+          in
+          match status with
+          | Unix.WEXITED 0 -> (
+              match Json.parse output with
+              | Ok json -> (
+                  match
+                    Json.find "dist-tags" json
+                    |> Option.map (Json.find "latest")
+                    |> Option.join
+                  with
+                  | Some (Json.String latest) ->
+                      (Plugin.display_version latest <> installed, None)
+                  | _ -> (false, Some "registry response has no latest"))
+              | Error _ -> (false, Some "registry response is not JSON"))
+          | _ ->
+              ( false,
+                Some
+                  (let text = String.trim output in
+                   if text = "" then "registry check failed" else text) ))
+      | _ -> (false, None)
+    in
+    { Plugin.runtime; target; name = target; version; outdated; error }
   in
   let items =
     List.map (item Plugin.Server) (List.sort_uniq String.compare server_targets)
@@ -11753,6 +11796,119 @@ let plugin_update_command args =
                            (String.trim output));
                       1)
                 0 outdated)
+
+(* plugins.tsx check/update: check re-queries the registry for the
+   whole inventory and returns fresh entries (outdated flags
+   applied directly); update installs the target into a fresh
+   generation then refetches. Toggle is local TUI gating. *)
+let plugin_entries_checked ctx paths =
+  match plugin_inventory ctx paths None with
+  | Error message -> Error message
+  | Ok items ->
+      let infos =
+        List.map
+          (fun (info : Plugin.info) ->
+            match info.source with
+            | Plugin.Package package -> (
+                match
+                  List.find_opt
+                    (fun (item : Plugin.inventory_item) ->
+                      item.target = package.target)
+                    items
+                with
+                | Some item ->
+                    {
+                      info with
+                      source =
+                        Plugin.Package
+                          {
+                            package with
+                            version = item.version;
+                            outdated = item.outdated;
+                          };
+                      state =
+                        (match item.error with
+                         | Some error -> Plugin.Failed { error; ref_ = None }
+                         | None -> info.state);
+                    }
+                | None -> info)
+            | _ -> info)
+          (plugins_of_ctx ctx)
+      in
+      Ok
+        (Tui_feature.builtin_plugin_entries
+           ~active:Tui_feature.builtin_tui_plugins
+        @ Tui_feature.plugin_entries_of_infos infos)
+
+let plugin_update_install paths (item : Plugin.inventory_item) =
+  (* Update installs into a fresh generation. *)
+  let base =
+    Filename.concat
+      (Filename.concat paths.Global_paths.cache "npm")
+      (plugin_cache_key item.target)
+  in
+  let next =
+    let generations =
+      try
+        Sys.readdir base |> Array.to_list
+        |> List.filter_map int_of_string_opt
+      with Sys_error _ -> []
+    in
+    List.fold_left max 0 generations + 1
+  in
+  let dir = Filename.concat base (string_of_int next) in
+  mkdir_p dir;
+  write_file_atomic
+    (Filename.concat dir "package.json")
+    "{\"private\":true}\n";
+  let status, output =
+    run_capture
+      [| "npm"; "install"; "--prefix"; dir; "--ignore-scripts";
+         "--no-audit"; "--no-fund"; "--save-exact"; item.target |]
+  in
+  match status with
+  | Unix.WEXITED 0 -> Ok ()
+  | _ -> Error (Plugin.update_failed_message item (String.trim output))
+
+let () =
+  plugin_action_hook :=
+    Some
+      (fun ctx command ->
+        let paths = Global_paths.current () in
+        if command = "dialog.plugins.check" then
+          match plugin_entries_checked ctx paths with
+          | Ok entries -> Ok (Some entries)
+          | Error message -> Error message
+        else if String.starts_with ~prefix:"dialog.plugins.update:" command
+        then begin
+          let target =
+            String.sub command
+              (String.length "dialog.plugins.update:")
+              (String.length command
+              - String.length "dialog.plugins.update:")
+          in
+          match plugin_inventory ctx paths (Some target) with
+          | Error message -> Error message
+          | Ok items -> (
+              match
+                List.find_opt
+                  (fun (item : Plugin.inventory_item) -> item.outdated)
+                  items
+              with
+              | None -> (
+                  match plugin_entries_checked ctx paths with
+                  | Ok entries -> Ok (Some entries)
+                  | Error message -> Error message)
+              | Some item -> (
+                  match plugin_update_install paths item with
+                  | Error message -> Error message
+                  | Ok () -> (
+                      match plugin_entries_checked ctx paths with
+                      | Ok entries -> Ok (Some entries)
+                      | Error message -> Error message)))
+        end
+        else Ok None)
+
 
 let plugin_command args =
   parent_dispatch ~help:plugin_help ~command:"opencode plugin"

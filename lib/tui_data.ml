@@ -825,7 +825,36 @@ let diff_base_of directory =
         | _ -> None)
     candidates
 
-let diff_files_of_source ~directory ~mode ?(turn_files = []) () =
+(* DiffBaseDialog branch list (vcs.branch.list limit 100): local
+   and remote branch names, refs/heads|remotes stripped. *)
+let diff_branches_of directory =
+  let code, stdout, _ =
+    Worktree.git_run ~cwd:directory
+      [ "for-each-ref"; "--format=%(refname)"; "refs/heads"; "refs/remotes" ]
+  in
+  if code <> 0 then []
+  else
+    String.split_on_char '\n' stdout
+    |> List.filter_map (fun line ->
+           let line = String.trim line in
+           let strip prefix =
+             if String.starts_with ~prefix line then
+               Some
+                 (String.sub line (String.length prefix)
+                    (String.length line - String.length prefix))
+             else None
+           in
+           match strip "refs/heads/" with
+           | Some name -> Some name
+           | None -> (
+               match strip "refs/remotes/" with
+               | Some "origin/HEAD" -> None
+               | other -> other))
+    |> List.filter (fun name -> name <> "")
+    |> List.sort_uniq String.compare
+    |> List.filteri (fun i _ -> i < 100)
+
+let diff_files_of_source ~directory ~mode ?(turn_files = []) ?base () =
   let patch args =
     let _, stdout, _ = Worktree.git_run ~cwd:directory args in
     Tui_feature.parse_patch stdout
@@ -881,7 +910,14 @@ let diff_files_of_source ~directory ~mode ?(turn_files = []) () =
       let files = patch [ "diff"; "--no-color"; "-U12"; "HEAD" ] in
       (files @ untracked_patch files, Some "vs HEAD")
   | "committed" -> (
-      match diff_base_of directory with
+      match
+        (match base with
+         | Some ref_ -> (
+             match git_text_of directory [ "merge-base"; ref_; "HEAD" ] with
+             | 0, merge_base when merge_base <> "" -> Some (ref_, merge_base)
+             | _ -> None)
+         | None -> diff_base_of directory)
+      with
       | Some (name, merge_base) ->
           ( patch
               [ "diff"; "--no-color"; "-U12"; merge_base; "HEAD" ],
@@ -903,7 +939,14 @@ let diff_files_of_source ~directory ~mode ?(turn_files = []) () =
       (files @ untracked, None)
   | _ -> (
       (* branch (default): merge-base vs working tree + untracked *)
-      match diff_base_of directory with
+      match
+        (match base with
+         | Some ref_ -> (
+             match git_text_of directory [ "merge-base"; ref_; "HEAD" ] with
+             | 0, merge_base when merge_base <> "" -> Some (ref_, merge_base)
+             | _ -> None)
+         | None -> diff_base_of directory)
+      with
       | Some (name, merge_base) ->
           let files = patch [ "diff"; "--no-color"; "-U12"; merge_base ] in
           (files @ untracked_patch files, Some ("vs " ^ name))
@@ -1035,6 +1078,8 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
            ~active:Tui_feature.builtin_tui_plugins
         @ Tui_feature.plugin_entries_of_infos plugin_infos);
     stats_input = Some (stats_input_of_store env.store);
+    keybinds = Tui_keybind.resolve config;
+    diff_branches = diff_branches_of env.directory;
   }
 
 let usage_lines_of_env env =

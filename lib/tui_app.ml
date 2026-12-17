@@ -26,7 +26,7 @@ type dialog_kind =
   | Palette | Models | Agents | Sessions | Themes | Connect
   | Variants | Mcps | Skills | Settings
   | Open | Workspaces | Experiments | Stash | Usage_select
-  | Timeline | Fork | Message_actions | Diff_source
+  | Timeline | Fork | Message_actions | Diff_source | Diff_base
 
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
@@ -119,6 +119,7 @@ type state = {
   commands : Tui_dialog.command list;
   models : Tui_dialog.model_entry list;
   agents : (string * string option) list;
+  agent_colors : (string * string option) list;
   sessions : Tui_dialog.session_entry list;
   integrations : Connect.integration list;
   themes : Tui_themes.registry;
@@ -385,6 +386,7 @@ let sync_input state =
 let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(candidates = Tui_input.no_candidates)
     ?(commands = Tui_dialog.default_commands) ?(models = []) ?(agents = [])
+    ?(agent_colors = [])
     ?(sessions = []) ?(integrations = []) ?(variants = []) ?variant_current
     ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
     ?(settings_stored = fun _ -> None) ?(usage_lines = []) ?usage_view
@@ -446,6 +448,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       commands;
       models;
       agents;
+      agent_colors;
       sessions;
       integrations;
       themes;
@@ -545,6 +548,30 @@ let set_candidates state candidates = { state with candidates }
 let set_commands state commands = { state with commands }
 let set_models state models = { state with models }
 let set_agents state agents = { state with agents }
+
+(* context/local.tsx agent color: override + visible index synced
+   into the prompt state whenever the agent changes *)
+let sync_agent_color state =
+  let agent = (tui state).Tui.agent in
+  let rec index i = function
+    | [] -> 0
+    | (id, _) :: _ when id = agent -> i
+    | _ :: rest -> index (i + 1) rest
+  in
+  let app = state.live.app in
+  let tui =
+    {
+      app.tui with
+      Tui.agent_color_override =
+        Option.value (List.assoc_opt agent state.agent_colors)
+          ~default:None;
+      agent_index = index 0 state.agents;
+    }
+  in
+  { state with live = { state.live with app = { app with tui } } }
+
+let set_agent_colors state agent_colors =
+  sync_agent_color { state with agent_colors }
 let set_sessions state sessions = { state with sessions }
 let set_integrations state integrations = { state with integrations }
 let set_variants state variants variant_current =
@@ -792,6 +819,25 @@ let open_dialog state kind =
                       ~default:"Choose…")
                  ();
              ])
+    | Diff_base ->
+        (* DiffBaseDialog: title Base branch, placeholder Search
+           local and remote branches, footer Remembered until the
+           TUI exits, empty No branches found *)
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
+          ~title:"Base branch"
+          ~title_placeholder:"Search local and remote branches"
+          ~search_in_title:true ~flat:true
+          ~empty_view:"No branches found"
+          (List.map
+             (fun name ->
+               Tui_dialog.make_item ~value:name ~title:name
+                 ~current:
+                   (state.screens.diff_base = Some name
+                   || (state.screens.diff_base = None
+                      && state.screens.diff_source_detail
+                         = Some ("vs " ^ name)))
+                 ())
+             state.screens.diff_branches)
     | Message_actions ->
         (* dialog-message.tsx: Jump to / Revert / Copy / Fork *)
         Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
@@ -1128,7 +1174,8 @@ let cycle_agent state =
       in
       let app = state.live.app in
       let tui = { app.tui with Tui.agent } in
-      ( { state with live = { state.live with app = { app with tui } } },
+      ( sync_agent_color
+          { state with live = { state.live with app = { app with tui } } },
         Agent_selected agent )
 
 
@@ -1840,7 +1887,8 @@ let select_dialog state kind value =
   | Agents ->
       let app = state.live.app in
       let tui = { app.tui with Tui.agent = value } in
-      ( { state with live = { state.live with app = { app with tui } } },
+      ( sync_agent_color
+          { state with live = { state.live with app = { app with tui } } },
         Agent_selected value )
   | Sessions ->
       let tabs, _ = Tui_sidebar.activate state.tabs value in
@@ -1859,8 +1907,19 @@ let select_dialog state kind value =
         Command
           (if value = "" then "session.fork"
            else "session.fork:" ^ value) )
+  | Diff_base ->
+      ( {
+          state with
+          screens = { state.screens with diff_base = Some value };
+          diff_selected = None;
+          diff_scroll = 0;
+          diff_reviewed = [];
+          diff_hunk = None;
+        }
+        |> fun state -> open_panel state Diff,
+        Command ("diff.base:" ^ value) )
   | Diff_source ->
-      if value = "base" then (state, Command "diff.base")
+      if value = "base" then (open_dialog state Diff_base, Continue)
       else
         ( {
             state with
@@ -2240,6 +2299,62 @@ let tab_key_of_event (event : Notty.Unescape.event) =
             Some Tui_sidebar.Ctrl_shift_t
         | _ -> None
       else None
+
+
+(* Canonical keybind key string for a terminal event
+   (config/keybind.ts notation: ctrl+p, shift+tab, alt+down,
+   return, escape, pageup, plain characters). *)
+let event_key_string (event : Notty.Unescape.event) =
+  let mods_prefix mods =
+    (if Tui_notty.has_mod mods `Ctrl then "ctrl+" else "")
+    ^ (if Tui_notty.has_mod mods `Meta then "alt+" else "")
+    ^ if Tui_notty.has_mod mods `Shift then "shift+" else ""
+  in
+  match event with
+  | `Key (`ASCII ('M' | 'm'), mods)
+    when Tui_notty.has_mod mods `Ctrl
+         && not (Tui_notty.has_mod mods `Meta) ->
+      Some "return"
+  | `Key (`ASCII c, mods) ->
+      let base =
+        if c = ' ' then "space"
+        else if
+          Tui_notty.has_mod mods `Ctrl || Tui_notty.has_mod mods `Meta
+        then String.make 1 (Char.lowercase_ascii c)
+        else String.make 1 c
+      in
+      (* shift is carried by the character itself for plain text *)
+      let mods =
+        if
+          (not (Tui_notty.has_mod mods `Ctrl))
+          && not (Tui_notty.has_mod mods `Meta)
+        then List.filter (fun m -> m <> `Shift) mods
+        else mods
+      in
+      Some (mods_prefix mods ^ base)
+  | `Key (`Uchar u, mods) ->
+      Some (mods_prefix mods ^ Tui_notty.utf8_of_uchar u)
+  | `Key (`Enter, mods) -> Some (mods_prefix mods ^ "return")
+  | `Key (`Escape, mods) -> Some (mods_prefix mods ^ "escape")
+  | `Key (`Tab, mods) -> Some (mods_prefix mods ^ "tab")
+  | `Key (`Backspace, mods) -> Some (mods_prefix mods ^ "backspace")
+  | `Key (`Delete, mods) -> Some (mods_prefix mods ^ "delete")
+  | `Key (`Home, mods) -> Some (mods_prefix mods ^ "home")
+  | `Key (`End, mods) -> Some (mods_prefix mods ^ "end")
+  | `Key (`Page `Up, mods) -> Some (mods_prefix mods ^ "pageup")
+  | `Key (`Page `Down, mods) -> Some (mods_prefix mods ^ "pagedown")
+  | `Key (`Arrow `Up, mods) -> Some (mods_prefix mods ^ "up")
+  | `Key (`Arrow `Down, mods) -> Some (mods_prefix mods ^ "down")
+  | `Key (`Arrow `Left, mods) -> Some (mods_prefix mods ^ "left")
+  | `Key (`Arrow `Right, mods) -> Some (mods_prefix mods ^ "right")
+  | `Key (`Function n, mods) ->
+      Some (mods_prefix mods ^ "f" ^ string_of_int n)
+  | _ -> None
+
+let bound state name event =
+  match event_key_string event with
+  | Some key -> Tui_keybind.matches state.screens.keybinds name key
+  | None -> false
 
 let step_tabs_key state key =
   let tabs, action = Tui_sidebar.step_tabs state.tabs key in
@@ -5661,12 +5776,12 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                               plugin_selected = 0;
                             },
                           Continue )
-                    | _ when Tui_notty.is_ctrl 'r' event ->
+                    | _ when bound state "dialog.plugins.check" event ->
                         if state.plugin_checking then (state, Continue)
                         else
                           ( reopen { state with plugin_checking = true },
                             Command "dialog.plugins.check" )
-                    | _ when Tui_notty.is_ctrl 'u' event -> (
+                    | _ when bound state "dialog.plugins.update" event -> (
                         match focused with
                         | Some entry when Tui_feature.plugin_updatable entry ->
                             ( reopen
@@ -5680,13 +5795,13 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                                 ^ Option.value entry.package_target
                                     ~default:"") )
                         | _ -> (state, Continue))
-                    | Tui_dialog.Char " " -> (
+                    | _ when bound state "dialog.plugins.error" event -> (
                         match focused with
                         | Some entry when entry.error <> None ->
                             ( reopen { state with plugin_detail = Some entry },
                               Continue )
                         | _ -> (state, Continue))
-                    | Tui_dialog.Enter -> (
+                    | _ when bound state "plugins.toggle" event -> (
                         match focused with
                         | Some entry
                           when entry.runtime = `Tui && entry.id <> None ->
@@ -5927,7 +6042,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                    step_tabs_key state (Tui_sidebar.Leader_digit n)
                | Some "w" -> step_tabs_key state Tui_sidebar.Leader_w
                | Some key -> (
-                   match List.assoc_opt key Tui_dialog.leader_commands with
+                   match
+                     Tui_keybind.leader_command state.screens.keybinds key
+                   with
                    | Some command -> dispatch_command state command
                    | None -> (state, Continue))
                | None -> (state, Continue))
@@ -5935,46 +6052,39 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
               match tab_key_of_event event with
               | Some key -> step_tabs_key state key
               | None ->
-                  (* session scroll bindings (config/keybind.ts):
-                     pageup/ctrl+alt+b, pagedown/ctrl+alt+f,
-                     ctrl+alt+y/e line, ctrl+alt+u/d half page,
-                     ctrl+g/home/alt+home first,
-                     ctrl+alt+g/end last. home/end are not input
-                     bindings (input.line.home is ctrl+a), so the
-                     session layer claims them. *)
-                  let ctrl_alt letter =
-                    match event with
-                    | `Key (`ASCII c, mods) ->
-                        Tui_notty.has_mod mods `Ctrl
-                        && Tui_notty.has_mod mods `Meta
-                        && Char.lowercase_ascii c = letter
-                    | _ -> false
-                  in
-                  if event = `Key (`Page `Up, []) || ctrl_alt 'b' then
+                  (* Global bindings resolve through the keybind
+                     registry (config/keybind.ts + tui config
+                     keybinds override): session scroll, palette,
+                     leader arm, agent cycle, app exit. Context
+                     guards (autocomplete, empty input, running)
+                     stay as in the original layers. *)
+                  if bound state "session.page.up" event then
                     dispatch_command state "session.page.up"
-                  else if event = `Key (`Page `Down, []) || ctrl_alt 'f'
-                  then dispatch_command state "session.page.down"
-                  else if ctrl_alt 'y' then
+                  else if bound state "session.page.down" event then
+                    dispatch_command state "session.page.down"
+                  else if bound state "session.line.up" event then
                     dispatch_command state "session.line.up"
-                  else if ctrl_alt 'e' then
+                  else if bound state "session.line.down" event then
                     dispatch_command state "session.line.down"
-                  else if ctrl_alt 'u' then
+                  else if bound state "session.half.page.up" event then
                     dispatch_command state "session.half.page.up"
-                  else if ctrl_alt 'd' then
+                  else if bound state "session.half.page.down" event then
                     dispatch_command state "session.half.page.down"
-                  else if
-                    Tui_notty.is_ctrl 'g' event
-                    && not (ctrl_alt 'g')
-                    || event = `Key (`Home, [])
-                    || event = `Key (`Home, [ `Meta ])
-                  then dispatch_command state "session.first"
-                  else if ctrl_alt 'g' || event = `Key (`End, []) then
+                  else if bound state "session.first" event then
+                    dispatch_command state "session.first"
+                  else if bound state "session.last" event then
                     dispatch_command state "session.last"
                   else if
-                    Tui_notty.is_ctrl 'p' event
+                    bound state "command.palette.show" event
                     && state.input.autocomplete = None
                   then (open_dialog state Palette, Continue)
-                  else if Tui_notty.is_ctrl 'x' event then
+                  else if
+                    (match event_key_string event with
+                     | Some key ->
+                         Tui_keybind.is_leader_key state.screens.keybinds
+                           key
+                     | None -> false)
+                  then
                     let app = state.live.app in
                     ( { state with
                         live =
@@ -5985,7 +6095,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           };
                       },
                       Continue )
-                  else if Tui_notty.is_shift_tab event then cycle_agent state
+                  else if bound state "agent.cycle" event then
+                    cycle_agent state
+                  else if bound state "open.menu" event then
+                    dispatch_command state "open.menu"
                   else if
                     event = `Key (`Escape, [])
                     && state.input.autocomplete = None
@@ -6012,12 +6125,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     in
                     ({ state with sidebar }, Continue)
                   else if
-                    Tui_notty.is_ctrl 'c' event
+                    bound state "app.exit" event
                     && state.input.text = ""
                     && state.input.mode = Tui_input.Normal
-                  then (state, Exit)
-                  else if
-                    Tui_notty.is_ctrl 'd' event && state.input.text = ""
                   then (state, Exit)
                   else step_input state (input_key_of_event event))
 

@@ -1341,6 +1341,12 @@ type data = {
   plugin_entries : Tui_feature.plugin_entry list;
   stats_input : Tui_feature.stats_input option;
   update_remote : bool;
+  (* config keybinds resolved (config/keybind.ts): name -> keys *)
+  keybinds : (string * string list) list;
+  (* diff-viewer base picker (DiffBaseDialog): branch names,
+     selected base ref remembered until the TUI exits *)
+  diff_branches : string list;
+  diff_base : string option;
 }
 
 let default_data =
@@ -1377,4 +1383,7 @@ let default_data =
     plugin_entries = [];
     stats_input = None;
     update_remote = false;
+    keybinds = Tui_keybind.resolve (Json.Object []);
+    diff_branches = [];
+    diff_base = None;
   }

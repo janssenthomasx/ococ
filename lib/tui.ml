@@ -22,6 +22,10 @@ type state = {
   color_enabled : bool;
   (* config session.thinking: true = "show", default "hide" *)
   thinking_show : bool;
+  (* context/local.tsx agent color: config color override (hex)
+     wins over categorical[400] by visible-agent index *)
+  agent_color_override : string option;
+  agent_index : int;
 }
 
 (* routes/home.tsx placeholders *)
@@ -68,17 +72,24 @@ let titlecase s =
 
 let agent_label state = titlecase state.agent
 
-(* context/local.tsx agent color: categorical[400] (new designs)
-   by visible-agent index (build first, plan second); an agent
-   color override in config is not carried in this state. *)
+(* context/local.tsx agent color: agent.color override
+   (RGBA.fromHex) wins; else categorical[400] by visible-agent
+   index (unknown agent -> colors()[0]). *)
 let agent_color state =
-  let index =
-    match state.agent with "build" -> 0 | "plan" -> 1 | _ -> 0
-  in
-  let scales = state.theme.categorical in
-  Tui_theme.hue_get
-    (List.nth scales (index mod List.length scales))
-    400
+  match state.agent_color_override with
+  | Some hex -> (
+      match Tui_theme.of_hex hex with
+      | color -> color
+      | exception Invalid_argument _ ->
+          let scales = state.theme.categorical in
+          Tui_theme.hue_get
+            (List.nth scales (state.agent_index mod List.length scales))
+            400)
+  | None ->
+      let scales = state.theme.categorical in
+      Tui_theme.hue_get
+        (List.nth scales (state.agent_index mod List.length scales))
+        400
 
 let model_label state =
   if state.model_label <> "" then state.model_label else state.model
@@ -109,7 +120,7 @@ let metadata_line state =
 let create ?(agent = "build") ?(model = "") ?(provider = "")
     ?(model_label = "") ?(provider_label = "") ?variant
     ?(directory = "") ?(theme = Tui_theme.default) ?(color_enabled = true)
-    ?(thinking_show = false)
+    ?(thinking_show = false) ?agent_color_override ?agent_index
     session =
   {
     session;
@@ -126,6 +137,10 @@ let create ?(agent = "build") ?(model = "") ?(provider = "")
     theme;
     color_enabled;
     thinking_show;
+    agent_color_override;
+    agent_index =
+      Option.value agent_index
+        ~default:(match agent with "plan" -> 1 | _ -> 0);
   }
 
 let styled ?color state = Tui_theme.style ~enabled:(Option.value color ~default:state.color_enabled)

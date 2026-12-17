@@ -320,3 +320,38 @@ let expand_leader ~leader key =
     else go (acc ^ String.sub rest 0 1) (String.sub rest 1 (len - 1))
   in
   go "" key
+
+(* --- dispatch matching (config/keybind.ts consumers) --- *)
+
+let keys_for bindings name =
+  Option.value (List.assoc_opt name bindings) ~default:[]
+
+let leader_key bindings =
+  match keys_for bindings "leader" with key :: _ -> key | [] -> leader_default
+
+(* A binding key matches a canonical event key ("ctrl+p", "shift+tab",
+   "return", "escape", "pageup", a plain character, ...). Leader
+   bindings only match in the leader layer, via [leader_command]. *)
+let matches bindings name key =
+  List.exists
+    (fun bound ->
+      bound = key
+      && not (String.length bound >= 8 && String.sub bound 0 8 = "<leader>"))
+    (keys_for bindings name)
+
+(* Leader layer: the key after the leader resolves to the command
+   whose binding is <leader><key> (first definition wins, matching
+   registration order; session.tab.select.N precedes quick_switch
+   in effect for digits via the tab layer in tui_app). *)
+let leader_command bindings key =
+  List.find_map
+    (fun (definition : definition) ->
+      if
+        List.exists
+          (fun bound -> bound = "<leader>" ^ key)
+          (keys_for bindings definition.name)
+      then Some definition.name
+      else None)
+    definitions
+
+let is_leader_key bindings key = leader_key bindings = key
