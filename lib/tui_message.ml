@@ -168,6 +168,43 @@ let spinner_line ?(color = true) ?(theme = Tui_theme.default)
 
 (* component/prompt/index.tsx InterruptHint: "esc interrupt",
    armed (first esc, 5s window) "esc again to interrupt". *)
+(* ui/spinner.ts Knight Rider "blocks": width 8, bidirectional,
+   holdStart 30, holdEnd 9, interval 40ms, trail 6, inactive
+   \u{2b1d} / active \u{25a0}, agent color (prompt/index.tsx
+   spinnerDef, marginLeft 1, gap 1 before esc interrupt) *)
+let knight_rider_width = 8
+let knight_rider_total_frames = 8 + 9 + 7 + 30
+let knight_rider_position frame =
+  let f =
+    ((frame mod knight_rider_total_frames) + knight_rider_total_frames)
+    mod knight_rider_total_frames
+  in
+  if f < 8 then (f, true)
+  else if f < 17 then (7, true)
+  else if f < 24 then (7 - (f - 17) - 1, false)
+  else (0, false)
+let knight_rider_line ?(color = true) ?(theme = Tui_theme.default)
+    ?(animations = true) ?(frame = 0) ?fg () =
+  if not animations then styled ~color theme.Tui_theme.text_muted "[\u{22ef}]"
+  else
+    let fg = Option.value fg ~default:(agent_color theme 0) in
+    let pos, forward = knight_rider_position frame in
+    List.init knight_rider_width (fun i ->
+        let dist = if forward then pos - i else i - pos in
+        if dist >= 0 && dist < 6 then
+          let cell_fg =
+            if dist = 0 then fg
+            else
+              Tui_theme.tint theme.Tui_theme.background_base fg
+                (1. -. (float_of_int dist *. 0.15))
+          in
+          styled ~color cell_fg "\u{25a0}"
+        else
+          styled ~color
+            (Tui_theme.tint theme.Tui_theme.background_base fg 0.3)
+            "\u{2b1d}")
+    |> String.concat ""
+
 let interrupt_hint ?(color = true) ?(theme = Tui_theme.default) ~armed () =
   let warning = theme.Tui_theme.text_feedback_warning.base in
   if armed then
@@ -1532,10 +1569,22 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
       in
       let error_lines =
         match error with
+        | Some e when not interrupted && e.type_ = "provider.free-limit" ->
+            (* FreeLimitNotice (routes/session/index.tsx) *)
+            let muted = styled ~color theme.Tui_theme.text_muted in
+            let base = styled ~color theme.Tui_theme.text_base in
+            [
+              "   " ^ muted "You've used today's free messages.";
+              "   " ^ muted "Upgrade to OpenCode Go \u{2192} "
+              ^ base "/connect" ^ muted " \u{00b7} Switch model \u{2192} "
+              ^ base "/models";
+              "";
+            ]
         | Some e when not interrupted ->
             [ "   "
               ^ styled ~color theme.Tui_theme.text_feedback_error.base
-                  ("Error: " ^ e.message) ]
+                  ("Error: " ^ e.message);
+              "" ]
         | _ -> []
       in
       let agent_fg =
@@ -1621,6 +1670,16 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
         | Message.Compaction_part _ :: tail -> render (index + 1) acc tail
       in
       let parts = render 0 [] content in
+      let duration =
+        match (duration, time_completed) with
+        | Some _ as d, _ -> d
+        | None, Some completed ->
+            Some
+              (max 0
+                 (Int64.to_int
+                    (Int64.sub completed base.time_created)))
+        | None, None -> None
+      in
       parts
       @ assistant_footer_lines ~color ~theme ~agent_index ?model_name
           ?duration ~width message

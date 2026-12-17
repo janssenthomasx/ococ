@@ -33,6 +33,7 @@ type data = {
   skills : Tui_dialogs.skill_load;
   debug_entries : Tui_dialogs.debug_entry list;
   model_variants : (string * string list) list;
+  context_limits : (string * int) list;
 }
 
 let empty_data =
@@ -55,6 +56,7 @@ let empty_data =
     skills = Tui_dialogs.Loaded [];
     debug_entries = [];
     model_variants = [];
+    context_limits = [];
   }
 
 (* dialog-model.tsx entries from the usable catalog: enabled chat
@@ -248,7 +250,11 @@ let usage_of_session session =
   List.iter
     (function
       | Message.Assistant { tokens = Some t; cost = c; _ } ->
-          tokens := Some (int_of_float (t.Message.input +. t.output));
+          tokens :=
+            Some
+              (int_of_float
+                 (t.Message.input +. t.output +. t.reasoning
+                +. t.cache_read +. t.cache_write));
           cost := !cost +. Option.value c ~default:0.
       | Message.Assistant { cost = c; _ } ->
           cost := !cost +. Option.value c ~default:0.
@@ -256,11 +262,35 @@ let usage_of_session session =
     (Session.history session);
   (!tokens, !cost)
 
-let sidebar_of ~directory ~theme ~color_enabled session =
+let sidebar_of ?context_limit ?(mcp_servers = []) ~directory ~theme
+    ~color_enabled session =
   let tokens, cost = usage_of_session session in
+  let percent =
+    match (tokens, context_limit) with
+    | Some tokens, Some limit when limit > 0 ->
+        Some
+          (int_of_float
+             (Float.round (float_of_int tokens /. float_of_int limit *. 100.)))
+    | _ -> None
+  in
+  let mcp =
+    List.map
+      (fun (server : Tui_dialogs.mcp_server) ->
+        {
+          Tui_sidebar.name = server.name;
+          status =
+            (match server.status with
+             | "connected" -> Tui_sidebar.Connected
+             | "failed" -> Tui_sidebar.Failed
+             | "disabled" -> Tui_sidebar.Disabled
+             | "needs_auth" -> Tui_sidebar.Needs_auth
+             | _ -> Tui_sidebar.Pending_mcp);
+        })
+      mcp_servers
+  in
   Tui_sidebar.create_sidebar
     ~title:(Option.value session.Session.title ~default:"Untitled session")
-    ~title_pending:(session.title = None) ?tokens ~cost
+    ~title_pending:(session.title = None) ?tokens ?percent ~cost ~mcp
     ~directory ~theme ~color_enabled ()
 
 let data_of ?(commands = Tui_dialog.default_commands)
@@ -290,6 +320,15 @@ let data_of ?(commands = Tui_dialog.default_commands)
     mcp_servers;
     skills;
     debug_entries;
+    context_limits =
+      List.concat_map
+        (fun (snapshot : Models_catalog.snapshot) ->
+          List.map
+            (fun (model : Models_catalog.model_info) ->
+              ( model.provider_id ^ "/" ^ model.model_id,
+                model.limit_context ))
+            snapshot.models)
+        catalog;
     model_variants =
       List.concat_map
         (fun (snapshot : Models_catalog.snapshot) ->
@@ -309,7 +348,7 @@ let data_of ?(commands = Tui_dialog.default_commands)
 (* --- state construction --- *)
 
 let create_state ?width ?height ?agent ?model ?provider ?variant
-    ?color_enabled ~directory ~data session =
+    ?color_enabled ?(auto = false) ~directory ~data session =
   let variant =
     match (variant, provider, model) with
     | Some _, _, _ -> variant
@@ -352,11 +391,19 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
       ?model_label:(Option.map (fun e -> e.Tui_dialog.name) entry)
       ?provider_label:
         (Option.map (fun e -> e.Tui_dialog.provider_name) entry)
-      ?variant ~directory ~theme ?color_enabled
+      ?variant ~directory ~theme ?color_enabled ~auto
+      ?context_limit:
+        (match (provider, model) with
+         | Some provider_id, Some model_id ->
+             List.assoc_opt (provider_id ^ "/" ^ model_id)
+               data.context_limits
+         | _ -> None)
       ~thinking_show:data.screens.session_thinking_show session
   in
   let sidebar =
-    sidebar_of ~directory ~theme ~color_enabled:tui.color_enabled session
+    sidebar_of
+      ?context_limit:tui.context_limit ~mcp_servers:data.mcp_servers
+      ~directory ~theme ~color_enabled:tui.color_enabled session
   in
   Tui_app.create ?width ?height ~sidebar ~candidates:data.candidates
     ~commands:data.commands ~models:data.models ~agents:data.agents
@@ -892,6 +939,46 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              draw ~force:true ();
              drive prompt;
              refresh ();
+             (let history =
+                Session.history (Tui_app.tui !state).Tui.session
+              in
+              match List.rev history with
+              | Message.Assistant { error = Some e; _ } :: _
+                when e.type_ = "provider.free-limit"
+                     && !state.panel = None && !state.dialog = None ->
+                  let path =
+                    Filename.concat
+                      (try Sys.getenv "HOME" with Not_found -> ".")
+                      ".local/state/opencode/go-upsell.json"
+                  in
+                  let store =
+                    try
+                      let ic = open_in path in
+                      let text =
+                        really_input_string ic (in_channel_length ic)
+                      in
+                      close_in ic;
+                      (match Json.parse text with Ok json -> Tui_screens.go_upsell_store_of_json json | Error _ -> { Tui_screens.last_seen_at = None; dont_show = false })
+                    with _ ->
+                      { Tui_screens.last_seen_at = None; dont_show = false }
+                  in
+                  let now_ms = Unix.gettimeofday () *. 1000. in
+                  if Tui_screens.go_upsell_should_show ~now_ms store then begin
+                    (try
+                       ignore
+                         (Sys.command
+                            ("mkdir -p "
+                            ^ Filename.quote (Filename.dirname path)));
+                       let oc = open_out path in
+                       output_string oc
+                         (Json.to_string
+                            (Tui_screens.go_upsell_store_to_json
+                               { store with last_seen_at = Some now_ms }));
+                       close_out oc
+                     with _ -> ());
+                    state := Tui_app.open_go_upsell !state
+                  end
+              | _ -> ());
              draw ~force:true ();
              loop ()
          | Shell_command command ->
@@ -912,7 +999,37 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                String.sub command (String.length prefix)
                  (String.length command - String.length prefix)
              in
-             if command = "session.fork" || starts "session.fork:" then begin
+             if starts "model.favorite:" then begin
+              let value = arg "model.favorite:" in
+              (match String.index_opt value '/' with
+               | Some slash ->
+                   let provider_id = String.sub value 0 slash in
+                   let model_id =
+                     String.sub value (slash + 1)
+                       (String.length value - slash - 1)
+                   in
+                   let enabled =
+                     Model_preference.toggle_favorite
+                       { Model_preference.provider_id; model_id }
+                   in
+                   let models =
+                     List.map
+                       (fun (m : Tui_dialog.model_entry) ->
+                         if
+                           m.provider_id = provider_id
+                           && m.model_id = model_id
+                         then { m with favorite = enabled }
+                         else m)
+                       !state.models
+                   in
+                   state :=
+                     Tui_app.open_dialog
+                       { !state with models } Tui_app.Models
+               | None -> ());
+              draw ~force:true ();
+              loop ()
+            end
+            else if command = "session.fork" || starts "session.fork:" then begin
                draw ~force:true ();
                let before =
                  if command = "session.fork" then None
@@ -1216,6 +1333,28 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Go_connect_copy text | Btw_copy text
          | Export_result_copy text | Execute_copy (_, text) ->
              ignore (Tui_effects.copy_to_clipboard text);
+             loop ()
+         | Go_upsell_action "don't show again" ->
+             (try
+                let path =
+                  Filename.concat
+                    (try Sys.getenv "HOME" with Not_found -> ".")
+                    ".local/state/opencode/go-upsell.json"
+                in
+                ignore
+                  (Sys.command
+                     ("mkdir -p " ^ Filename.quote (Filename.dirname path)));
+                let oc = open_out path in
+                output_string oc
+                  (Json.to_string
+                     (Tui_screens.go_upsell_store_to_json
+                        {
+                          Tui_screens.last_seen_at =
+                            Some (Unix.gettimeofday () *. 1000.);
+                          dont_show = true;
+                        }));
+                close_out oc
+              with _ -> ());
              loop ()
          | Go_upsell_action _ | Go_connect_cancel | Goal_command _
          | Alert_confirm | Export_confirm _ | Export_result_close

@@ -26,6 +26,10 @@ type state = {
      wins over categorical[400] by visible-agent index *)
   agent_color_override : string option;
   agent_index : int;
+  (* prompt metadata auto (permission mode autoaccept) *)
+  auto : bool;
+  (* model limit.context for footer context usage percent *)
+  context_limit : int option;
 }
 
 (* routes/home.tsx placeholders *)
@@ -104,7 +108,9 @@ let metadata_line state =
   match state.mode with
   | Shell -> "Shell"
   | Normal ->
-      let agent = agent_label state in
+      let agent =
+        agent_label state ^ if state.auto then " auto" else ""
+      in
       let base =
         if state.model = "" then agent
         else if state.provider = "" then
@@ -121,7 +127,7 @@ let create ?(agent = "build") ?(model = "") ?(provider = "")
     ?(model_label = "") ?(provider_label = "") ?variant
     ?(directory = "") ?(theme = Tui_theme.default) ?(color_enabled = true)
     ?(thinking_show = false) ?agent_color_override ?agent_index
-    session =
+    ?(auto = false) ?context_limit session =
   {
     session;
     input = "";
@@ -141,6 +147,8 @@ let create ?(agent = "build") ?(model = "") ?(provider = "")
     agent_index =
       Option.value agent_index
         ~default:(match agent with "plan" -> 1 | _ -> 0);
+    auto;
+    context_limit;
   }
 
 let styled ?color state = Tui_theme.style ~enabled:(Option.value color ~default:state.color_enabled)
@@ -341,21 +349,67 @@ let git_branch directory =
 
 let footer_line ?color ~width state =
   let theme = state.theme in
-  let hints_visible =
+  (* feature-plugins/prompt/footer.tsx: context usage + cost
+     replace the agents hint; ctrl+p commands stays right *)
+  let usage =
     match state.mode with
-    | Normal -> if width >= 44 then footer_hints else ""
-    | Shell -> shell_footer_hints width
+    | Shell -> None
+    | Normal ->
+        let last =
+          Session.history state.session
+          |> List.rev
+          |> List.find_map (function
+               | Message.Assistant { tokens = Some t; _ } -> Some t
+               | _ -> None)
+        in
+        (match last with
+         | None -> None
+         | Some t ->
+             let tokens =
+               int_of_float
+                 (t.Message.input +. t.output +. t.reasoning
+                +. t.cache_read +. t.cache_write)
+             in
+             if tokens <= 0 then None
+             else
+               let percent =
+                 match state.context_limit with
+                 | Some limit when limit > 0 ->
+                     Some
+                       (int_of_float
+                          (Float.round
+                             (float_of_int tokens
+                             /. float_of_int limit *. 100.)))
+                 | _ -> None
+               in
+               Some (Tui_util.format_context_usage tokens percent))
+  in
+  let hints_visible =
+    match (state.mode, usage) with
+    | Normal, Some usage ->
+        if width >= 44 then usage ^ "  ctrl+p commands" else usage
+    | Normal, None -> if width >= 44 then footer_hints else ""
+    | Shell, _ -> shell_footer_hints width
   in
   (* footer.tsx: shortcut keys text.base, labels text.muted *)
   let hints =
     match state.mode with
-    | Normal ->
-        if width < 44 then ""
-        else
-          styled ?color state ~fg:theme.text_base "shift+tab"
-          ^ " " ^ styled ?color state ~fg:theme.text_muted "agents"
-          ^ "  " ^ styled ?color state ~fg:theme.text_base "ctrl+p"
-          ^ " " ^ styled ?color state ~fg:theme.text_muted "commands"
+    | Normal -> (
+        match usage with
+        | Some usage ->
+            styled ?color state ~fg:theme.text_muted usage
+            ^ if width < 44 then ""
+              else
+                "  " ^ styled ?color state ~fg:theme.text_base "ctrl+p"
+                ^ " "
+                ^ styled ?color state ~fg:theme.text_muted "commands"
+        | None ->
+            if width < 44 then ""
+            else
+              styled ?color state ~fg:theme.text_base "shift+tab"
+              ^ " " ^ styled ?color state ~fg:theme.text_muted "agents"
+              ^ "  " ^ styled ?color state ~fg:theme.text_base "ctrl+p"
+              ^ " " ^ styled ?color state ~fg:theme.text_muted "commands")
     | Shell ->
         styled ?color state ~fg:theme.text_base "esc"
         ^ " "

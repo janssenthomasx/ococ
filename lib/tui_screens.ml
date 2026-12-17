@@ -980,6 +980,35 @@ let go_upsell_body =
 (* ACTIONS order; the dialog opens with subscribe selected *)
 let go_upsell_actions = [ "don't show again"; "dismiss"; "subscribe" ]
 
+(* routes/session/index.tsx go-upsell storage {lastSeenAt,
+   dontShow}: offer once per 86_400_000ms, never if dontShow *)
+type go_upsell_store = { last_seen_at : float option; dont_show : bool }
+let go_upsell_should_show ~now_ms store =
+  (not store.dont_show)
+  &&
+  match store.last_seen_at with
+  | None -> true
+  | Some seen -> seen <= 0. || now_ms -. seen >= 86_400_000.
+let go_upsell_store_of_json = function
+  | Json.Object fields ->
+      {
+        last_seen_at =
+          (match List.assoc_opt "lastSeenAt" fields with
+           | Some (Json.Number n) -> float_of_string_opt n
+           | _ -> None);
+        dont_show =
+          (match List.assoc_opt "dontShow" fields with
+           | Some (Json.Bool b) -> b
+           | _ -> false);
+      }
+  | _ -> { last_seen_at = None; dont_show = false }
+let go_upsell_store_to_json store =
+  Json.Object
+    ((match store.last_seen_at with
+      | Some n -> [ ("lastSeenAt", Json.Number (Printf.sprintf "%.0f" n)) ]
+      | None -> [])
+    @ if store.dont_show then [ ("dontShow", Json.Bool true) ] else [])
+
 type go_upsell_attempt = {
   go_url : string;
   go_instructions : string option;

@@ -602,6 +602,25 @@ type tab_action =
   | Reopened of string
   | No_tab_action
 
+(* mouse close \u{00d7} (session-tabs.tsx tabs.close) *)
+let close_tab_by_id state session_id =
+  match find_index (fun t -> t.session_id = session_id) state.tabs with
+  | None -> (state, No_tab_action)
+  | Some index ->
+      let tab = List.nth state.tabs index in
+      let tabs, next = close_tab state.tabs session_id in
+      let active =
+        if state.active = session_id then Option.value next ~default:""
+        else state.active
+      in
+      ( {
+          state with
+          tabs;
+          closed = record_closed state.closed tab index;
+          active;
+        },
+        Closed session_id )
+
 let activate state session_id =
   if List.exists (fun t -> t.session_id = session_id) state.tabs then
     ( {
@@ -767,16 +786,84 @@ let render_tabs ?color ?(width = sidebar_width) ~height state =
    component/session-tabs.tsx): one row, each tab a padded title
    cell (active raised), then the " + " add button. A fresh
    session tab reads "New session" until titled. *)
-let render_tabs_horizontal ?color ~width state =
+(* util/marquee.ts: GAP " \u{00b7} ", cycle = title+gap, offset
+   scrolls the loop; offset<=0 or fitting title truncates. *)
+let marquee_gap = " \u{00b7} "
+let marquee_overflows title width = text_width title > width
+let marquee_cycle_width title = text_width (title ^ marquee_gap)
+let marquee_text title width offset =
+  if width <= 0 then ""
+  else if not (marquee_overflows title width) || offset <= 0 then
+    truncate width title
+  else
+    let loop = title ^ marquee_gap in
+    let cycle = marquee_cycle_width title in
+    let cursor = offset mod cycle in
+    (* drop [cursor] columns grapheme-wise via truncate widths *)
+    let rec drop text n =
+      if n <= 0 || text = "" then text
+      else
+        let head = truncate 1 text in
+        let head = if head = "" then String.sub text 0 1 else head in
+        drop
+          (String.sub text (String.length head)
+             (String.length text - String.length head))
+          (n - text_width head)
+    in
+    truncate width (drop (loop ^ loop) cursor)
+
+let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
   let width = max 1 width in
   let theme = state.theme in
   let enabled = Option.value color ~default:state.color_enabled in
-  (* session-tabs-model.ts adaptiveSessionTabLayout: roomy tabs
-     share the strip up to SESSION_TAB_MAX_WIDTH (32) plus the
-     number/spinner prefix slot; then the " + " add button *)
-  let count = max 1 (List.length state.tabs) in
+  (* session-tabs-model.ts adaptiveSessionTabLayout: min width 8,
+     active 22, max 32; overflow markers "\u{2039}N " / " N\u{203a}"
+     reserve digits+2; then the " + " add button *)
+  let tabs = state.tabs in
+  let total_tabs = List.length tabs in
   let available = max 8 (width - 3) in
-  let cell_width = max 8 (min 32 (available / count)) in
+  let active_index =
+    match find_index (fun t -> t.session_id = state.active) tabs with
+    | Some i -> i
+    | None -> 0
+  in
+  let overflow_width n = String.length (string_of_int n) + 2 in
+  let fit avail =
+    min total_tabs
+      (max 1 (1 + ((max 0 avail - 22) / 8)))
+  in
+  let rec solve count attempts =
+    let start =
+      max 0 (min (total_tabs - count)
+               (if active_index >= count then active_index - count + 1
+                else 0))
+    in
+    let markers =
+      (if start > 0 then overflow_width start else 0)
+      + if start + count < total_tabs then
+          overflow_width (total_tabs - start - count)
+        else 0
+    in
+    let next = fit (available - markers) in
+    if next = count || attempts = 0 then (count, start)
+    else solve next (attempts - 1)
+  in
+  let count, start =
+    if total_tabs = 0 then (0, 0) else solve (fit available) 3
+  in
+  let visible =
+    tabs |> List.filteri (fun i _ -> i >= start && i < start + count)
+  in
+  let before = start in
+  let after = total_tabs - start - count in
+  let markers =
+    (if before > 0 then overflow_width before else 0)
+    + if after > 0 then overflow_width after else 0
+  in
+  let content = max 1 (available - markers) in
+  let cell_width =
+    if count = 0 then 8 else max 8 (min 32 (content / count))
+  in
   let cell tab =
     let selected = tab.session_id = state.active in
     let bg =
@@ -787,23 +874,48 @@ let render_tabs_horizontal ?color ~width state =
     let title = Option.value tab.title ~default:new_session_tab_title in
     let marker =
       match tab.unread with
-      | Some Error_unread -> "●"
-      | Some Activity -> "▪"
-      | None -> if tab.busy then "●" else " "
+      | Some Error_unread -> "\u{25cf}"
+      | Some Activity -> "\u{25aa}"
+      | None -> if tab.busy then "\u{25cf}" else " "
     in
     let prefix = " " ^ marker ^ " " in
-    let title = truncate (max 1 (cell_width - 3)) title in
-    let visible = prefix ^ title in
-    let pad = max 0 (cell_width - text_width visible) in
-    Tui_theme.style ~enabled ~fg ~bg (visible ^ String.make pad ' ')
+    let is_hovered = hovered = Some tab.session_id in
+    let title_width = max 1 (cell_width - 3 - if is_hovered then 2 else 0) in
+    let title =
+      if is_hovered then marquee_text title title_width marquee_offset
+      else truncate title_width title
+    in
+    let visible_text = prefix ^ title in
+    let pad = max 0 (cell_width - text_width visible_text) in
+    let cell_text = visible_text ^ String.make pad ' ' in
+    let cell_text =
+      if is_hovered && cell_width >= 4 then
+        truncate (cell_width - 2) cell_text ^ "\u{00d7} "
+      else cell_text
+    in
+    Tui_theme.style ~enabled ~fg ~bg cell_text
   in
-  let cells = List.map cell state.tabs in
+  let marker_text text =
+    Tui_theme.style ~enabled ~fg:theme.text_muted
+      ~bg:theme.background_base text
+  in
+  let before_text =
+    if before > 0 then
+      marker_text ("\u{2039}" ^ string_of_int before ^ " ")
+    else ""
+  in
+  let after_text =
+    if after > 0 then
+      marker_text (" " ^ string_of_int after ^ "\u{203a}")
+    else ""
+  in
+  let cells = List.map cell visible in
   let add =
     Tui_theme.style ~enabled ~fg:theme.text_muted ~bg:theme.background_base
       " + "
   in
-  let line = String.concat "" cells ^ add in
-  let used = (cell_width * List.length state.tabs) + 3 in
+  let line = before_text ^ String.concat "" cells ^ after_text ^ add in
+  let used = markers + (cell_width * count) + 3 in
   let pad = max 0 (width - used) in
   truncate width
     (line

@@ -1314,3 +1314,61 @@ let key_to_bytes (event : Notty.Unescape.event) =
         in
         if code = 0 then "" else Printf.sprintf "\027[%d~" code
   | _ -> ""
+
+(* ---------- JS TUI plugin lifecycle (plugin/context.tsx) ----------
+   activate: deactivate first, clear contributions, setup, on
+   failure clear contributions and record setup failure; success
+   marks active. deactivate: inactive first, run cleanups, clear
+   contributions, status inactive. Serialized by caller queue. *)
+type tui_plugin_registration = {
+  plugin_id : string;
+  plugin_active : bool;
+  plugin_routes : string list;
+  plugin_slots : string list;
+  plugin_cleanups : int;
+  plugin_setup_error : string option;
+}
+
+let tui_plugin_register id =
+  {
+    plugin_id = id;
+    plugin_active = false;
+    plugin_routes = [];
+    plugin_slots = [];
+    plugin_cleanups = 0;
+    plugin_setup_error = None;
+  }
+
+let tui_plugin_clear_contributions reg =
+  { reg with plugin_routes = []; plugin_slots = [] }
+
+let tui_plugin_activate reg ~setup =
+  let reg =
+    tui_plugin_clear_contributions
+      { reg with plugin_active = false; plugin_cleanups = 0 }
+  in
+  match setup () with
+  | Ok (routes, slots, cleanups) ->
+      ( {
+          reg with
+          plugin_active = true;
+          plugin_routes = routes;
+          plugin_slots = slots;
+          plugin_cleanups = cleanups;
+          plugin_setup_error = None;
+        },
+        true )
+  | Error message ->
+      ( {
+          (tui_plugin_clear_contributions reg) with
+          plugin_setup_error = Some message;
+        },
+        false )
+
+let tui_plugin_deactivate reg ~cleanup =
+  if not reg.plugin_active then (reg, false)
+  else
+    let reg = { reg with plugin_active = false; plugin_cleanups = 0 } in
+    let result = cleanup () in
+    ( tui_plugin_clear_contributions reg,
+      match result with Ok () -> true | Error _ -> true )

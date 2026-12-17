@@ -12168,6 +12168,10 @@ let plugin_update_install paths (item : Plugin.inventory_item) =
   | Unix.WEXITED 0 -> Ok ()
   | _ -> Error (Plugin.update_failed_message item (String.trim output))
 
+let tui_plugin_registrations :
+    (string, Tui_feature.tui_plugin_registration) Hashtbl.t =
+  Hashtbl.create 16
+
 let () =
   plugin_action_hook :=
     Some
@@ -12204,6 +12208,52 @@ let () =
                       match plugin_entries_checked ctx paths with
                       | Ok entries -> Ok (Some entries)
                       | Error message -> Error message)))
+        end
+        else if String.starts_with ~prefix:"plugins.toggle:" command then begin
+          (* plugin/context.tsx activate/deactivate lifecycle *)
+          let id =
+            String.sub command (String.length "plugins.toggle:")
+              (String.length command - String.length "plugins.toggle:")
+          in
+          let reg =
+            match Hashtbl.find_opt tui_plugin_registrations id with
+            | Some reg -> reg
+            | None ->
+                let reg = Tui_feature.tui_plugin_register id in
+                (* builtins start active *)
+                let reg =
+                  if List.mem id Tui_feature.builtin_tui_plugins then
+                    { reg with plugin_active = true }
+                  else reg
+                in
+                Hashtbl.replace tui_plugin_registrations id reg;
+                reg
+          in
+          let reg, _ =
+            if reg.plugin_active then
+              Tui_feature.tui_plugin_deactivate reg
+                ~cleanup:(fun () -> Ok ())
+            else
+              Tui_feature.tui_plugin_activate reg
+                ~setup:(fun () -> Ok ([], [], 0))
+          in
+          Hashtbl.replace tui_plugin_registrations id reg;
+          match plugin_entries_checked ctx paths with
+          | Error message -> Error message
+          | Ok entries ->
+              Ok
+                (Some
+                   (List.map
+                      (fun (e : Tui_feature.plugin_entry) ->
+                        if e.id = Some id then
+                          {
+                            e with
+                            status =
+                              (if reg.plugin_active then "active"
+                               else "inactive");
+                          }
+                        else e)
+                      entries))
         end
         else Ok None)
 

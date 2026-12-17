@@ -134,3 +134,13 @@ let set_favorite ?path model enabled =
   let pref = load ?path () in
   save ?path
     { pref with favorite = favorite_models model pref.favorite enabled }
+
+(* local.model.toggleFavorite *)
+let toggle_favorite ?path model =
+  let pref = load ?path () in
+  let enabled =
+    not (List.exists (fun item -> key item = key model) pref.favorite)
+  in
+  save ?path
+    { pref with favorite = favorite_models model pref.favorite enabled };
+  enabled

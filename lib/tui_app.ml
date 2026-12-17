@@ -204,6 +204,8 @@ type state = {
   workspace_changes_title : string option;
   workspace_changes_message : string option;
   mouse_press : (int * int) option;
+  tab_hovered : string option;
+  tab_marquee_offset : int;
 }
 
 type action =
@@ -578,6 +580,8 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       workspace_changes_title = None;
       workspace_changes_message = None;
       mouse_press = None;
+      tab_hovered = None;
+      tab_marquee_offset = 0;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -2279,7 +2283,14 @@ let on_turn_event state event =
 let request_permission state request =
   { state with live = Tui_live.request_permission state.live request }
 
-let tick ?now state = { state with live = Tui_live.tick ?now state.live }
+let tick ?now state =
+  {
+    state with
+    live = Tui_live.tick ?now state.live;
+    tab_marquee_offset =
+      (if state.tab_hovered = None then 0
+       else state.tab_marquee_offset + 1);
+  }
 
 (* After a turn settles, the next queued prompt submits at once. *)
 let dequeue state =
@@ -3787,7 +3798,7 @@ let content_lines_inner ?color ~width ~height state =
         (* prompt/index.tsx running footer: spinner + esc
            interrupt left, shortcut hints right; no location *)
         let theme = (tui state).Tui.theme in
-        let left_visible = "  esc interrupt" in
+        let left_visible = "         esc interrupt" in
         let hints =
           if prompt_width >= 44 then "shift+tab agents  ctrl+p commands"
           else ""
@@ -3800,10 +3811,11 @@ let content_lines_inner ?color ~width ~height state =
           center_prompt
             [
               " "
-              ^ Tui_message.spinner_line
+              ^ Tui_message.knight_rider_line
                   ~color:(Option.value color
                             ~default:(tui state).Tui.color_enabled)
-                  ~theme ~frame:state.live.frame ""
+                  ~theme ~frame:(state.live.frame * 2)
+                  ~fg:(Tui.agent_color (tui state)) ()
               ^ " "
               ^ Tui_message.interrupt_hint
                   ~color:(Option.value color
@@ -4295,7 +4307,7 @@ let render_lines ?color ~width ~height state =
       in
       let lines =
         if strip = 1 then
-          Tui_sidebar.render_tabs_horizontal ?color ~width state.tabs
+          Tui_sidebar.render_tabs_horizontal ?color ?hovered:state.tab_hovered ~marquee_offset:state.tab_marquee_offset ~width state.tabs
           :: body
         else body
       in
@@ -4454,6 +4466,57 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       in
       let w = width state and h = height state in
       let theme = (tui state).Tui.theme in
+      (* horizontal tab strip: hover marquee + close \u{00d7},
+         click activates (session-tabs.tsx) *)
+      let strip_layout = layout_of ~width:w state in
+      if
+        strip_layout.tabs_horizontal && state.panel = None
+        && state.dialog = None && state.connect_view = None
+      then
+        let tabs = state.tabs.Tui_sidebar.tabs in
+        let count = max 1 (List.length tabs) in
+        let cell_width = max 8 (min 32 (max 8 (w - 3) / count)) in
+        let index = if y = 0 then x / cell_width else -1 in
+        let hovered_tab = List.nth_opt tabs index in
+        match kind with
+        | `Drag ->
+            let hovered =
+              Option.map
+                (fun t -> t.Tui_sidebar.session_id)
+                hovered_tab
+            in
+            ( {
+                state with
+                tab_hovered = hovered;
+                tab_marquee_offset =
+                  (if hovered = state.tab_hovered then
+                     state.tab_marquee_offset
+                   else 0);
+              },
+              Continue )
+        | `Release when plain_click && y = 0 -> (
+            match hovered_tab with
+            | None -> (state, Continue)
+            | Some tab ->
+                let close_x = (index * cell_width) + cell_width - 2 in
+                if x = close_x then
+                  let tabs_state, _ =
+                    Tui_sidebar.close_tab_by_id state.tabs
+                      tab.Tui_sidebar.session_id
+                  in
+                  ( { state with tabs = tabs_state; tab_hovered = None },
+                    Command
+                      ("session.tab.closed:" ^ tab.Tui_sidebar.session_id)
+                  )
+                else
+                  let tabs_state, _ =
+                    Tui_sidebar.activate state.tabs
+                      tab.Tui_sidebar.session_id
+                  in
+                  ( { state with tabs = tabs_state },
+                    Activate_session tab.Tui_sidebar.session_id ))
+        | _ -> (state, Continue)
+      else
       (match state.connect_view with
        | Some view -> step_connect_mouse state view kind ~x ~y
        | None -> (
@@ -5945,7 +6008,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     match key with
                     | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
                         (close_dialog state, Continue)
-                    | Tui_dialog.Down | Tui_dialog.Ctrl_n ->
+                    | _ when bound state "dialog.select.next" event ->
                         ( reopen
                             {
                               state with
@@ -5953,14 +6016,14 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                                 min (max 0 (count - 1)) (selected + 1);
                             },
                           Continue )
-                    | Tui_dialog.Up | Tui_dialog.Ctrl_p ->
+                    | _ when bound state "dialog.select.prev" event ->
                         ( reopen
                             {
                               state with
                               plugin_selected = max 0 (selected - 1);
                             },
                           Continue )
-                    | Tui_dialog.Page_down ->
+                    | _ when bound state "dialog.select.page_down" event ->
                         ( reopen
                             {
                               state with
@@ -5968,16 +6031,16 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                                 min (max 0 (count - 1)) (selected + 10);
                             },
                           Continue )
-                    | Tui_dialog.Page_up ->
+                    | _ when bound state "dialog.select.page_up" event ->
                         ( reopen
                             {
                               state with
                               plugin_selected = max 0 (selected - 10);
                             },
                           Continue )
-                    | Tui_dialog.Home ->
+                    | _ when bound state "dialog.select.home" event ->
                         (reopen { state with plugin_selected = 0 }, Continue)
-                    | Tui_dialog.End ->
+                    | _ when bound state "dialog.select.end" event ->
                         ( reopen
                             {
                               state with
@@ -6153,6 +6216,13 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                         }
                         Stash,
                       Stash_delete id )))
+        | Some (Models, dialog)
+          when bound state "model.dialog.favorite" event -> (
+            (* dialog-model.tsx footer action ctrl+f toggleFavorite *)
+            match Tui_dialog.selected_option dialog with
+            | None -> (state, Continue)
+            | Some item ->
+                (state, Command ("model.favorite:" ^ item.Tui_dialog.value)))
         | Some (Workspaces, dialog) when Tui_notty.is_ctrl 'd' event -> (
             match Tui_dialog.selected_option dialog with
             | None -> (state, Continue)

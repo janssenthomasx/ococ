@@ -436,6 +436,8 @@ let transcript_lines ?color ~width ~height state =
     |> List.filteri (fun i _ -> i < max 0 (height - 6))
   else
     Tui_message.render_messages ~color ~theme:tui.theme
+      ?model_name:
+        (if tui.model_label <> "" then Some tui.model_label else None)
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
       ~expanded_groups:state.expanded_reasoning_groups
       ~frame:state.frame ~width history
