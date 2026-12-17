@@ -2182,10 +2182,10 @@ let load_catalog (paths : Global_paths.t) =
     (* OPENCODE_DRIVE set: DriveManifest.resolve runs at backend
        startup; an invalid manifest aborts with its message. *)
     (match Sys.getenv_opt "OPENCODE_DRIVE" with
-    | Some _ -> (
-        match Drive_manifest.resolve () with
-        | Ok _ -> ()
-        | Error error -> failwith error.Drive_manifest.message)
+    | Some _ ->
+        (* layerDrive: start the backend control websocket; a
+           failed driver installation aborts startup (orDie). *)
+        ignore (Simulated_provider.ensure_started ~version ())
     | None -> ());
     []
   end

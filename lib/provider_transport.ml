@@ -619,13 +619,36 @@ let simulation_enabled () =
 
 let send_stream ?on_info (request : request) ~on_chunk =
   if simulation_enabled () then
-    Error
-      (make_error
-         ~message:
-           (Printf.sprintf
-              "Simulation denied unregistered network destination: %s %s"
-              request.method_ request.url)
-         ~problem:"network" ~retryable:true ())
+    (* backend/index.ts route table: the driver-answered OpenAI
+       endpoint first, the empty models catalog, everything else
+       denied. Without OPENCODE_DRIVE there is no provider route. *)
+    let origin_path =
+      match String.index_opt request.url '?' with
+      | Some i -> String.sub request.url 0 i
+      | None -> request.url
+    in
+    if
+      request.method_ = "POST"
+      && origin_path = Simulated_provider.openai_url
+      && Sys.getenv_opt "OPENCODE_DRIVE" <> None
+    then
+      match
+        Simulated_provider.stream_openai
+          (Simulated_provider.ensure_started ())
+          ~url:request.url ~body_text:request.body ~on_chunk
+      with
+      | Ok () ->
+          Ok { status = 200; headers = [ ("content-type", "text/event-stream") ] }
+      | Error message ->
+          Error (make_error ~message ~problem:"network" ~retryable:true ())
+    else
+      Error
+        (make_error
+           ~message:
+             (Printf.sprintf
+                "Simulation denied unregistered network destination: %s %s"
+                request.method_ request.url)
+           ~problem:"network" ~retryable:true ())
   else
   (* compressBodyAsync + buildJsonPost: only JSON bodies compress;
      failure or a missing compressor falls back to plain JSON. *)

@@ -119,25 +119,65 @@ let trim text =
   let a = first 0 and b = last n in
   if b <= a then "" else String.sub text a (b - a)
 
-(* fff-style score: subsequence match required; basename substring
-   and consecutive/segment-start hits score highest. *)
+(* fff native score approximation (aiMode picker): optimal
+   alignment DP rather than greedy subsequence, so a later
+   boundary/consecutive run beats an early scattered match.
+   Per matched char: base, consecutive run bonus, segment
+   boundary (/, ., -, _, space) and camelCase transition bonus,
+   exact-case bonus; gaps and leading offset penalised. Whole
+   basename / prefix / substring matches score highest; deeper
+   and longer paths decay. *)
 let fff_score query path =
   let q = String.lowercase_ascii query in
   let p = String.lowercase_ascii path in
   let qn = String.length q and pn = String.length p in
-  let rec subsequence qi pi last score =
-    if qi >= qn then Some score
-    else if pi >= pn then None
-    else if q.[qi] = p.[pi] then
-      let bonus =
-        (if last = pi - 1 then 8 else 0)
-        + (if pi = 0 || p.[pi - 1] = '/' || p.[pi - 1] = '.' then 6 else 0)
-        + 1
-      in
-      subsequence (qi + 1) (pi + 1) pi (score + bonus)
-    else subsequence qi (pi + 1) last score
+  let boundary pi =
+    pi = 0
+    || (let prev = path.[pi - 1] in
+        prev = '/' || prev = '.' || prev = '-' || prev = '_' || prev = ' ')
+    || (path.[pi - 1] >= 'a' && path.[pi - 1] <= 'z'
+       && path.[pi] >= 'A' && path.[pi] <= 'Z')
   in
-  match subsequence 0 0 (-2) 0 with
+  (* dp.(qi).(pi): best score matching q[0..qi) within p[0..pi),
+     with q[qi-1] matched exactly at p[pi-1] *)
+  let neg = -1_000_000 in
+  let dp = Array.make_matrix (qn + 1) (pn + 1) neg in
+  for pi = 0 to pn do
+    dp.(0).(pi) <- 0
+  done;
+  for qi = 1 to qn do
+    for pi = 1 to pn do
+      if q.[qi - 1] = p.[pi - 1] then begin
+        let bonus =
+          10
+          + (if boundary (pi - 1) then 18 else 0)
+          + (if query.[qi - 1] = path.[pi - 1] then 2 else 0)
+        in
+        let from_gap =
+          if qi = 1 then bonus - min (pi - 1) 20
+          else
+            let best = ref neg in
+            for prev = qi - 1 to pi - 2 do
+              if dp.(qi - 1).(prev) > neg / 2 then
+                best :=
+                  max !best (dp.(qi - 1).(prev) - min (pi - 1 - prev) 12)
+            done;
+            if !best <= neg / 2 then neg else !best + bonus
+        in
+        let from_consecutive =
+          if qi > 1 && dp.(qi - 1).(pi - 1) > neg / 2 then
+            dp.(qi - 1).(pi - 1) + bonus + 14
+          else neg
+        in
+        dp.(qi).(pi) <- max from_gap from_consecutive
+      end
+    done
+  done;
+  let best = ref neg in
+  for pi = qn to pn do
+    if dp.(qn).(pi) > !best then best := dp.(qn).(pi)
+  done;
+  match if qn = 0 then Some 0 else if !best <= neg / 2 then None else Some !best with
   | None ->
       (* fff native picker matches loosely: a query whose characters
          mostly appear in order still ranks (typo tolerance, e.g.
@@ -171,9 +211,22 @@ let fff_score query path =
         in
         nn > 0 && go 0
       in
-      let score = if contains basename q then score + 100 else score in
-      let score = if contains p q then score + 40 else score in
-      Some score
+      let stem =
+        match String.rindex_opt basename '.' with
+        | Some dot when dot > 0 -> String.sub basename 0 dot
+        | _ -> basename
+      in
+      let starts hay =
+        String.length hay >= qn && String.sub hay 0 qn = q
+      in
+      let depth =
+        String.fold_left (fun acc c -> if c = '/' then acc + 1 else acc) 0 p
+      in
+      let score = if basename = q || stem = q then score + 220 else score in
+      let score = if starts basename then score + 90 else score in
+      let score = if contains basename q then score + 60 else score in
+      let score = if contains p q then score + 25 else score in
+      Some (score - (depth * 4) - min (pn / 8) 12)
 
 let find ~directory ~query ~kind ~limit =
   let files = index directory in
