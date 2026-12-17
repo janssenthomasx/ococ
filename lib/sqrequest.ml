@@ -41,8 +41,10 @@
      streams a [curl -i]-shaped response (status line,
      headers, blank line, body) on stdout; fetch-level
      failure writes the message to stderr and exits 1.
-     This is what [Provider_transport] spawns today, so the
-     response state machine, timeouts and error
+     [Provider_transport] runs the resident host mode by
+     default (OPENCODE_SQREQUEST_HOST=0 disables it) and falls
+     back to this one-shot mode pre-head / when the pool is
+     full, so the response state machine, timeouts and error
      classification are shared across engines unchanged.
    Secrets never appear in argv in either mode. *)
 

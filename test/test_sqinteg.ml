@@ -53,6 +53,9 @@ let () =
   write_script ok_sq
     "#!/bin/sh\ncat >/dev/null\nprintf 'HTTP/1.1 200 OK\\r\\n\
      content-type: text/event-stream\\r\\n\\r\\ndata: hi\\n\\n'\n";
+  (* fake scripts speak one-shot only; pin that engine here,
+     host mode is covered by test_sqhost *)
+  Unix.putenv "OPENCODE_SQREQUEST_HOST" "0";
   Unix.putenv "OPENCODE_SQREQUEST" ok_sq;
   Unix.putenv "OPENCODE_TRANSPORT" "sqrequest";
   check "find env" (Sqrequest.find () = Some ok_sq);

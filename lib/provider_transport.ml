@@ -517,6 +517,437 @@ let write_all fd text =
   in
   go 0
 
+(* --- resident sqrequest host (multiplexed) ---
+
+   One long-lived sqrequest host process serves every provider
+   request instead of spawning sqrequest per request (process
+   churn + a fresh RSS each time, title/main/compaction alike).
+   The request itself is byte-identical to the one-shot engine,
+   so the free-model Bun-shaped fingerprint path is unchanged;
+   only the framing around it differs (contract in
+   lib/sqrequest.ml, aligned with the old Bun fetch host):
+
+     OCaml -> host : {"id":N,"url":..,"method":..,"headers":{..},
+                      "body_len":M}\n <M raw body bytes>
+                     {"id":N,"cancel":true}\n
+     host -> OCaml : {"id":N,"type":"head","status":S,
+                      "headers":[[k,v],..]}\n
+                     {"id":N,"type":"chunk","len":M}\n <M raw bytes>
+                     {"id":N,"type":"end"}\n
+                     {"id":N,"type":"error","message":..}\n
+
+   A reader thread demultiplexes frames into per-request queues;
+   the requesting thread consumes its queue through the same
+   response state machine as the spawn engine. Memory is bounded
+   for low-spec machines: one host process, at most
+   [pool_max_active] concurrent requests (overflow falls back to
+   a one-off spawn), and at most [pool_queue_cap] queued response
+   bytes per request before the reader applies backpressure.
+   OPENCODE_SQREQUEST_HOST=0 disables pooling (one-off spawn per
+   request, the previous behaviour). *)
+
+let pool_enabled () =
+  match Sys.getenv_opt "OPENCODE_SQREQUEST_HOST" with
+  | Some ("0" | "false") -> false
+  | _ -> true
+
+let pool_max_active = 8
+let pool_queue_cap = 4 * 1024 * 1024
+
+type pool_item = Pool_chunk of string | Pool_end | Pool_failed of string
+
+type pool_entry = {
+  id : int;
+  queue : pool_item Queue.t;
+  mutable queue_bytes : int;
+  wake_r : Unix.file_descr;
+  wake_w : Unix.file_descr;
+  mutable cancelled : bool;
+  mutable closed : bool;
+  mutable head_seen : bool;
+  mutable fetch_error : bool;
+  mutable host_died : bool;
+}
+
+type pool_host = {
+  path : string;
+  pid : int;
+  stdin_w : Unix.file_descr;
+  stdout_r : Unix.file_descr;
+  err_fd : Unix.file_descr;
+  write_mutex : Mutex.t;
+  entries : (int, pool_entry) Hashtbl.t;
+  entries_mutex : Mutex.t;
+  queue_cond : Condition.t;
+  mutable next_id : int;
+  mutable dead : bool;
+}
+
+let pool_state : pool_host option ref = ref None
+let pool_state_mutex = Mutex.create ()
+
+(* Enqueue one demultiplexed item and wake its consumer. Chunk
+   items apply backpressure at [pool_queue_cap] queued bytes so a
+   slow consumer cannot grow memory without bound; the wait is
+   released by the consumer draining, cancelling, or the host
+   dying. The wake byte is written under [entries_mutex] so it
+   cannot race the consumer closing the wake pipe. *)
+let pool_enqueue host entry item =
+  Mutex.lock host.entries_mutex;
+  (match item with
+   | Pool_chunk text ->
+       while
+         entry.queue_bytes > pool_queue_cap
+         && (not entry.cancelled) && not host.dead
+       do
+         Condition.wait host.queue_cond host.entries_mutex
+       done;
+       entry.queue_bytes <- entry.queue_bytes + String.length text
+   | Pool_end | Pool_failed _ -> ());
+  if (not entry.cancelled) && not entry.closed then begin
+    Queue.add item entry.queue;
+    (try ignore (Unix.write entry.wake_w (Bytes.of_string "x") 0 1)
+     with Unix.Unix_error _ -> ())
+  end;
+  Mutex.unlock host.entries_mutex
+
+let pool_lookup host id =
+  Mutex.lock host.entries_mutex;
+  let entry = Hashtbl.find_opt host.entries id in
+  Mutex.unlock host.entries_mutex;
+  entry
+
+let pool_remove host entry =
+  Mutex.lock host.entries_mutex;
+  Hashtbl.remove host.entries entry.id;
+  Condition.broadcast host.queue_cond;
+  Mutex.unlock host.entries_mutex
+
+let pool_err_tail host =
+  try
+    ignore (Unix.lseek host.err_fd 0 Unix.SEEK_SET);
+    let buf = Buffer.create 256 in
+    let chunk = Bytes.create 1024 in
+    let rec go () =
+      match Unix.read host.err_fd chunk 0 (Bytes.length chunk) with
+      | 0 -> Buffer.contents buf
+      | n ->
+          Buffer.add_subbytes buf chunk 0 n;
+          go ()
+    in
+    String.trim (go ())
+  with _ -> ""
+
+(* Host stdout EOF or a protocol break: fail every pending
+   request, reap the process, and clear the pool so the next
+   request starts a fresh host. Requests that never saw a head
+   frame are retried by the caller through a one-off spawn. *)
+let pool_host_died host =
+  Mutex.lock pool_state_mutex;
+  (match !pool_state with
+   | Some current when current == host -> pool_state := None
+   | _ -> ());
+  Mutex.unlock pool_state_mutex;
+  Mutex.lock host.entries_mutex;
+  let already = host.dead in
+  host.dead <- true;
+  let pending =
+    Hashtbl.fold (fun _ entry acc -> entry :: acc) host.entries []
+  in
+  Hashtbl.clear host.entries;
+  Condition.broadcast host.queue_cond;
+  Mutex.unlock host.entries_mutex;
+  if not already then begin
+    Mutex.lock host.write_mutex;
+    (try Unix.close host.stdin_w with _ -> ());
+    Mutex.unlock host.write_mutex;
+    (try Unix.close host.stdout_r with _ -> ());
+    (try ignore (Unix.waitpid [] host.pid) with _ -> ());
+    let tail = pool_err_tail host in
+    (try Unix.close host.err_fd with _ -> ());
+    let message =
+      if tail = "" then "sqrequest host exited"
+      else "sqrequest host exited: " ^ tail
+    in
+    List.iter
+      (fun entry ->
+        entry.host_died <- true;
+        pool_enqueue host entry (Pool_failed message))
+      pending
+  end
+
+let pool_reader host =
+  let buf = ref "" in
+  let pos = ref 0 in
+  let refill () =
+    let chunk = Bytes.create 65536 in
+    match Unix.read host.stdout_r chunk 0 (Bytes.length chunk) with
+    | 0 -> false
+    | n ->
+        buf :=
+          String.sub !buf !pos (String.length !buf - !pos)
+          ^ Bytes.sub_string chunk 0 n;
+        pos := 0;
+        true
+  in
+  let read_line () =
+    let rec go () =
+      match String.index_from_opt !buf !pos '\n' with
+      | Some i ->
+          let line = String.sub !buf !pos (i - !pos) in
+          pos := i + 1;
+          line
+      | None -> if refill () then go () else raise End_of_file
+    in
+    go ()
+  in
+  let read_exact n =
+    if n < 0 then raise End_of_file;
+    let out = Buffer.create (min n 65536) in
+    let rec go () =
+      let available = String.length !buf - !pos in
+      if Buffer.length out >= n then Buffer.contents out
+      else if available > 0 then begin
+        let take = min available (n - Buffer.length out) in
+        Buffer.add_substring out !buf !pos take;
+        pos := !pos + take;
+        go ()
+      end
+      else if refill () then go ()
+      else raise End_of_file
+    in
+    go ()
+  in
+  (try
+     while true do
+       let line = read_line () in
+       match Sqrequest.parse_response_frame line with
+       | Some (Sqrequest.Head { id; status; headers }) ->
+           (* Synthesize the curl -i head block run_source parses.
+              sqrequest follows redirects itself, so no interim
+              blocks ever appear here. *)
+           let head =
+             Printf.sprintf "HTTP/1.1 %d \r\n%s\r\n" status
+               (headers
+               |> List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n")
+               |> String.concat "")
+           in
+           (match pool_lookup host id with
+            | Some entry ->
+                entry.head_seen <- true;
+                pool_enqueue host entry (Pool_chunk head)
+            | None -> ())
+       | Some (Sqrequest.Chunk { id; len }) ->
+           let payload = read_exact len in
+           (match pool_lookup host id with
+            | Some entry -> pool_enqueue host entry (Pool_chunk payload)
+            | None -> ())
+       | Some (Sqrequest.End { id }) -> (
+           match pool_lookup host id with
+           | Some entry ->
+               pool_remove host entry;
+               pool_enqueue host entry Pool_end
+           | None -> ())
+       | Some (Sqrequest.Error_frame { id; message; code }) -> (
+           let message =
+             match code with
+             | Some code when code <> "" ->
+                 message ^ " (" ^ code ^ ")"
+             | _ -> message
+           in
+           match pool_lookup host id with
+           | Some entry ->
+               entry.fetch_error <- true;
+               pool_remove host entry;
+               pool_enqueue host entry (Pool_failed message)
+           | None -> ())
+       | None -> raise End_of_file
+     done
+   with _ -> ());
+  pool_host_died host
+
+let pool_start path =
+  let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
+  let stdout_r, stdout_w = Unix.pipe ~cloexec:true () in
+  let err_path = Filename.temp_file "opencode-sqhost-" ".err" in
+  let err_fd =
+    Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600
+  in
+  Unix.unlink err_path;
+  let pid =
+    try Unix.create_process path [| path |] stdin_r stdout_w err_fd
+    with exn ->
+      List.iter
+        (fun fd -> try Unix.close fd with _ -> ())
+        [ stdin_r; stdin_w; stdout_r; stdout_w; err_fd ];
+      raise exn
+  in
+  Unix.close stdin_r;
+  Unix.close stdout_w;
+  let host =
+    {
+      path;
+      pid;
+      stdin_w;
+      stdout_r;
+      err_fd;
+      write_mutex = Mutex.create ();
+      entries = Hashtbl.create 16;
+      entries_mutex = Mutex.create ();
+      queue_cond = Condition.create ();
+      next_id = 1;
+      dead = false;
+    }
+  in
+  ignore (Thread.create pool_reader host);
+  host
+
+let pool_acquire path =
+  Mutex.lock pool_state_mutex;
+  let result =
+    match !pool_state with
+    | Some host when (not host.dead) && host.path = path -> Some host
+    | Some host ->
+        (* Engine path changed (or host dead): retire the old
+           host; its reader reaps it and fails pending entries,
+           whose pre-head requests replay one-shot. *)
+        pool_state := None;
+        if not host.dead then
+          (try Unix.kill host.pid Sys.sigkill with _ -> ());
+        (try
+           let host = pool_start path in
+           pool_state := Some host;
+           Some host
+         with _ -> None)
+    | None -> (
+        try
+          let host = pool_start path in
+          pool_state := Some host;
+          Some host
+        with _ -> None)
+  in
+  Mutex.unlock pool_state_mutex;
+  result
+
+(* Register and dispatch one request. [None] means the caller
+   should fall back to a one-off spawn: pool full, host dead, or
+   the frame could not be written. *)
+let pool_submit host (request : request) headers =
+  Mutex.lock host.entries_mutex;
+  if host.dead || Hashtbl.length host.entries >= pool_max_active then begin
+    Mutex.unlock host.entries_mutex;
+    None
+  end
+  else begin
+    let id = host.next_id in
+    host.next_id <- id + 1;
+    let wake_r, wake_w = Unix.pipe ~cloexec:true () in
+    Unix.set_nonblock wake_r;
+    Unix.set_nonblock wake_w;
+    let entry =
+      {
+        id;
+        queue = Queue.create ();
+        queue_bytes = 0;
+        wake_r;
+        wake_w;
+        cancelled = false;
+        closed = false;
+        head_seen = false;
+        fetch_error = false;
+        host_died = false;
+      }
+    in
+    Hashtbl.add host.entries id entry;
+    Mutex.unlock host.entries_mutex;
+    let headers =
+      List.filter
+        (fun (name, value) ->
+          value <> ""
+          && not
+               (List.mem (String.lowercase_ascii name)
+                  [ "content-length"; "expect"; "host" ]))
+        headers
+    in
+    let frame =
+      Sqrequest.request_frame ~id ~url:request.url
+        ~method_:request.method_ ~headers ~body:request.body
+    in
+    Mutex.lock host.write_mutex;
+    let written =
+      (not host.dead)
+      &&
+      try
+        write_all host.stdin_w frame;
+        true
+      with Unix.Unix_error _ -> false
+    in
+    Mutex.unlock host.write_mutex;
+    if written then Some entry
+    else begin
+      pool_remove host entry;
+      Mutex.lock host.entries_mutex;
+      entry.closed <- true;
+      Mutex.unlock host.entries_mutex;
+      (try Unix.close wake_r with _ -> ());
+      (try Unix.close wake_w with _ -> ());
+      None
+    end
+  end
+
+let pool_cancel host entry =
+  Mutex.lock host.entries_mutex;
+  entry.cancelled <- true;
+  Hashtbl.remove host.entries entry.id;
+  Condition.broadcast host.queue_cond;
+  Mutex.unlock host.entries_mutex;
+  Mutex.lock host.write_mutex;
+  if not host.dead then
+    (try write_all host.stdin_w (Sqrequest.cancel_frame ~id:entry.id)
+     with Unix.Unix_error _ -> ());
+  Mutex.unlock host.write_mutex
+
+let pool_finish_entry host entry =
+  pool_remove host entry;
+  Mutex.lock host.entries_mutex;
+  let already = entry.closed in
+  entry.closed <- true;
+  Condition.broadcast host.queue_cond;
+  Mutex.unlock host.entries_mutex;
+  if not already then begin
+    (try Unix.close entry.wake_r with _ -> ());
+    (try Unix.close entry.wake_w with _ -> ())
+  end
+
+let pool_pop host entry =
+  Mutex.lock host.entries_mutex;
+  let item =
+    if Queue.is_empty entry.queue then None
+    else begin
+      let item = Queue.pop entry.queue in
+      (match item with
+       | Pool_chunk text ->
+           entry.queue_bytes <- entry.queue_bytes - String.length text;
+           Condition.broadcast host.queue_cond
+       | Pool_end | Pool_failed _ -> ());
+      Some item
+    end
+  in
+  Mutex.unlock host.entries_mutex;
+  item
+
+(* Test hooks: observe/kill the resident host to exercise crash
+   recovery and spawn fallback. *)
+let pool_pid_for_test () =
+  match !pool_state with
+  | Some host when not host.dead -> Some host.pid
+  | _ -> None
+
+let pool_kill_for_test () =
+  match !pool_state with
+  | Some host -> (try Unix.kill host.pid Sys.sigkill with _ -> ())
+  | None -> ()
+
 let validate_timeouts timeouts =
   let bad = function Some ms -> ms < 0 | None -> false in
   if bad timeouts.total_ms || bad timeouts.headers_ms || bad timeouts.chunk_ms
@@ -992,6 +1423,53 @@ let send_stream_spawn ?on_info ~engine (request : request) headers ~on_chunk =
   in
   run_source ?on_info request ~on_chunk ~poll ~abort ~finish
 
+(* Pooled engine: dispatch on the resident sqrequest host.
+   [`Retry_spawn] means the request never reached a head frame
+   because the host died or could not take it, so the caller
+   replays it through a one-off spawn; a fetch-level error or a
+   death after the head is a real result and is not replayed. *)
+let send_stream_pooled ?on_info ~path (request : request) headers ~on_chunk =
+  match pool_acquire path with
+  | None -> `Retry_spawn
+  | Some host -> (
+      match pool_submit host request headers with
+      | None -> `Retry_spawn
+      | Some entry ->
+          let poll wait =
+            match pool_pop host entry with
+            | Some (Pool_chunk text) -> `Data text
+            | Some Pool_end -> `Eof
+            | Some (Pool_failed message) -> `Failed message
+            | None -> (
+                match Unix.select [ entry.wake_r ] [] [] wait with
+                | exception Unix.Unix_error (Unix.EINTR, _, _) -> `Again
+                | [], _, _ -> `Again
+                | _ ->
+                    let buf = Bytes.create 256 in
+                    (try
+                       while Unix.read entry.wake_r buf 0 (Bytes.length buf) > 0
+                       do
+                         ()
+                       done
+                     with Unix.Unix_error (Unix.EAGAIN, _, _) -> ());
+                    match pool_pop host entry with
+                    | Some (Pool_chunk text) -> `Data text
+                    | Some Pool_end -> `Eof
+                    | Some (Pool_failed message) -> `Failed message
+                    | None -> `Again)
+          in
+          let abort () = pool_cancel host entry in
+          let finish () =
+            pool_finish_entry host entry;
+            (Unix.WEXITED 0, "")
+          in
+          let result =
+            run_source ?on_info request ~on_chunk ~poll ~abort ~finish
+          in
+          if entry.host_died && (not entry.head_seen) && not entry.fetch_error
+          then `Retry_spawn
+          else `Done result)
+
 let prepare_request (request : request) =
   (* compressBodyAsync + buildJsonPost: only JSON bodies compress;
      failure or a missing compressor falls back to plain JSON. *)
@@ -1053,7 +1531,8 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
     | Error e -> Error e
     | Ok (request, headers) ->
         (* Engine selection (Sqrequest.resolve): auto prefers
-           sqrequest (one-shot, sharing run_source), else curl;
+           sqrequest (resident host, one-shot fallback, sharing
+           run_source), else curl;
            a custom curl_path pins curl and
            OPENCODE_TRANSPORT=sqrequest forbids the curl
            fallback. *)
@@ -1061,7 +1540,13 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
         (match engine with
          | Sqrequest.Curl -> warn_free_fallback request
          | Sqrequest.Sqrequest _ -> ());
-        send_stream_spawn ?on_info ~engine request headers ~on_chunk
+        (match engine with
+         | Sqrequest.Sqrequest path when pool_enabled () -> (
+             match send_stream_pooled ?on_info ~path request headers ~on_chunk with
+             | `Done result -> result
+             | `Retry_spawn ->
+                 send_stream_spawn ?on_info ~engine request headers ~on_chunk)
+         | _ -> send_stream_spawn ?on_info ~engine request headers ~on_chunk)
 
 (* A sqrequest failure is final: no fallback retry on another
    engine. A spawn failure (e.g. OPENCODE_TRANSPORT=sqrequest
