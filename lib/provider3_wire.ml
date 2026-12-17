@@ -151,14 +151,16 @@ let effort_markers history model =
    markers and keep the current effort on top; supported routes
    freeze the top level at the first marker's previous effort, and
    a last marker disagreeing with the current effort strips all. *)
-let effort_plan ~protocol ~model_id ?updates_override ?thinking ~current
-    history model =
+let effort_plan ~protocol ~model_id ?updates_override ?thinking
+    ?context_management ?reasoning_mode ?body_reasoning_mode
+    ?(persistent_reasoning = false) ~current history model =
   let markers = effort_markers history model in
   if markers = [] then (false, current)
   else
     let request =
       Effort_updates.make_request ~model_id ~protocol ?updates_override
-        ?thinking
+        ?thinking ?context_management ?reasoning_mode ?body_reasoning_mode
+        ~persistent_reasoning
         (List.map
            (fun (effort, previous) -> Effort_updates.Effort { effort; previous })
            markers)
@@ -168,6 +170,62 @@ let effort_plan ~protocol ~model_id ?updates_override ?thinking ~current
       let last_effort, _ = List.nth markers (List.length markers - 1) in
       if last_effort <> current then (false, current)
       else (true, snd (List.hd markers))
+
+(* Responses native options (openai-responses.ts Options +
+   Experimental): contextManagement / reasoningMode /
+   reasoningContext ride settings/body under camelCase names;
+   experimental.persistentReasoning {deadline} replaces effort and
+   adds the hosted clock tool. Overlay wins over settings. *)
+type responses_native = {
+  context_management : int option list;
+  reasoning_mode : string option;
+  reasoning_context : string option;
+  persistent_deadline : string option;
+  persistent_requested : bool;
+}
+
+let responses_native settings overlay =
+  let field name = function
+    | Some (Json.Object fields) -> List.assoc_opt name fields
+    | _ -> None
+  in
+  let pick name =
+    match field name overlay with
+    | Some _ as value -> value
+    | None -> field name settings
+  in
+  let as_string = function Some (Json.String s) -> Some s | _ -> None in
+  let context_management =
+    match pick "contextManagement" with
+    | Some (Json.Array items) ->
+        List.map
+          (fun item ->
+            match field "compactThreshold" (Some item) with
+            | Some (Json.Number n) -> int_of_string_opt n
+            | _ -> None)
+          items
+    | _ -> []
+  in
+  let experimental = pick "experimental" in
+  let persistent = field "persistentReasoning" experimental in
+  {
+    context_management;
+    reasoning_mode = as_string (pick "reasoningMode");
+    reasoning_context = as_string (pick "reasoningContext");
+    persistent_deadline =
+      as_string (field "deadline" persistent);
+    persistent_requested = persistent <> None;
+  }
+
+(* http.body.reasoning.mode (supportsEffortUpdates body check) *)
+let body_reasoning_mode overlay =
+  let field name = function
+    | Some (Json.Object fields) -> List.assoc_opt name fields
+    | _ -> None
+  in
+  match field "mode" (field "reasoning" overlay) with
+  | Some (Json.String s) -> Some s
+  | _ -> None
 
 (* Hosted tool declarations from settings/body config: a hostedTools
    array, or tools entries whose type is not function. Overlay wins

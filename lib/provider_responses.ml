@@ -73,6 +73,9 @@ type request = {
      context_management compaction entries. *)
   reasoning_mode : string option;
   reasoning_context : string option;
+  (* experimental.persistentReasoning deadline: replaces effort,
+     adds hosted clock tool (openai-responses.ts fromRequest). *)
+  persistent_deadline : string option;
   context_management : int option list;
   (* Hosted tool declarations ({type: web_search|image_generation|...})
      ride top-level tools beside function tools. *)
@@ -98,6 +101,7 @@ let default_request ~provider ~model messages =
     prompt_cache_key = None;
     reasoning_mode = None;
     reasoning_context = None;
+    persistent_deadline = None;
     context_management = [];
     hosted_tools = [];
     hosted_items = [];
@@ -541,13 +545,25 @@ let body request =
       || options.reasoning_summary <> None
       || request.reasoning_mode <> None
       || request.reasoning_context <> None
+      || request.persistent_deadline <> None
     then
       let reasoning =
         []
-        |> opt_string_field "effort" options.reasoning_effort
+        |> opt_string_field "effort"
+             (if request.persistent_deadline <> None then None
+              else options.reasoning_effort)
         |> opt_string_field "summary" options.reasoning_summary
         |> opt_string_field "mode" request.reasoning_mode
         |> opt_string_field "context" request.reasoning_context
+        |> opt_field "experimental"
+             (Option.map
+                (fun deadline ->
+                  obj
+                    [
+                      ( "persistent",
+                        obj [ ("deadline", str deadline) ] );
+                    ])
+                request.persistent_deadline)
       in
       fields @ [ ("reasoning", obj reasoning) ]
     else fields
@@ -581,13 +597,20 @@ let body request =
         ]
   in
   let fields =
-    if request.tools = [] && request.hosted_tools = [] then fields
+    if
+      request.tools = [] && request.hosted_tools = []
+      && request.persistent_deadline = None
+    then fields
     else
       fields
       @ [
           ( "tools",
             Message.Array
-              (List.map lower_tool request.tools @ request.hosted_tools) );
+              (List.map lower_tool request.tools @ request.hosted_tools
+              @
+              if request.persistent_deadline <> None then
+                [ obj [ ("type", str "clock") ] ]
+              else []) );
         ]
   in
   (* lowerChoice: no tools means no tool_choice; allowed_tools wins

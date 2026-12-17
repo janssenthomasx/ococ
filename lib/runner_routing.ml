@@ -1126,6 +1126,7 @@ let body_of config (request : Session_runner.request) resolved =
   let body =
     match resolved.route with
     | Openai_responses | Vertex_responses | Bedrock_mantle_responses ->
+        let native = Provider3_wire.responses_native settings overlay in
         let keep_effort_markers, frozen_effort =
           Provider3_wire.effort_plan
             ~protocol:
@@ -1135,9 +1136,36 @@ let body_of config (request : Session_runner.request) resolved =
             ~model_id:resolved.model.model_id
             ?updates_override:
               (Provider3_wire.effort_override resolved.model settings)
+            ?context_management:
+              (if native.context_management = [] then None
+               else
+                 Some
+                   (Message.Array
+                      (List.map
+                         (fun threshold ->
+                           Message.Object
+                             (Provider_responses.opt_int_field
+                                "compact_threshold" threshold
+                                [
+                                  ( "type",
+                                    Message.String "compaction" );
+                                ]))
+                         native.context_management)))
+            ?reasoning_mode:native.reasoning_mode
+            ?body_reasoning_mode:
+              (Provider3_wire.body_reasoning_mode overlay)
+            ~persistent_reasoning:native.persistent_requested
             ~current:(effort_of resolved settings overlay) request.history
             request.model
         in
+        (if
+           native.persistent_deadline <> None
+           && RP.generation_string [ "truncation" ] settings overlay
+              = Some "auto"
+         then
+           failwith
+             "OpenAI persistent reasoning requires truncation: \
+              \"disabled\"");
         let options =
           {
             Provider_responses.default_options with
@@ -1208,6 +1236,10 @@ let body_of config (request : Session_runner.request) resolved =
                 [ "frequencyPenalty"; "frequency_penalty" ]
                 settings overlay;
             prompt_cache_key = Some (RP.prompt_cache_key request.session_id);
+            reasoning_mode = native.reasoning_mode;
+            reasoning_context = native.reasoning_context;
+            context_management = native.context_management;
+            persistent_deadline = native.persistent_deadline;
             hosted_tools;
             hosted_items;
             options;

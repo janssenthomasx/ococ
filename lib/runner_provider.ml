@@ -116,6 +116,11 @@ type config = {
   catalog_image : bool;
   catalog_video : bool;
   catalog_artifact_description : string option;
+  (* core/codemode instructions state: stored key -> catalog JSON
+     from the previous request. When fed, the catalog renders as
+     the instructions entry (initial full, then changed/removed
+     delta) instead of the captured default rendering. *)
+  catalog_state : (string * Json.t) list ref option;
 }
 
 (* ---------- tool definitions ---------- *)
@@ -947,7 +952,8 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
         session_search = false;
       })
     ?(catalog_mode = Codemode.plain_mode) ?(catalog_image = true)
-    ?(catalog_video = true) ?catalog_artifact_description () =
+    ?(catalog_video = true) ?catalog_artifact_description ?catalog_state
+    () =
   {
     catalog;
     credentials;
@@ -998,6 +1004,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     catalog_image;
     catalog_video;
     catalog_artifact_description;
+    catalog_state;
   }
 
 (* ---------- errors ---------- *)
@@ -2681,7 +2688,49 @@ let optimize_system config (request : Session_runner.request)
           Message.Object [ ("type", Message.String "string") ]
         in
         let catalog =
-          if List.mem "execute" tools then
+          if List.mem "execute" tools && config.catalog_state <> None then
+            let state = Option.get config.catalog_state in
+            let entries =
+              Codemode_exec.registry_entries ~mode:config.catalog_mode
+                ~input_schemas:tool_schemas ~gates:config.catalog_gates
+                ?artifact_description:
+                  config.catalog_artifact_description
+                ~image:config.catalog_image ~video:config.catalog_video
+                ()
+            in
+            let inventory = Codemode_exec.catalog_inventory entries in
+            let source = Codemode.instructions_source (Some inventory) in
+            let observed = Instructions.read_sources [ source ] in
+            let previous_hashes =
+              List.map
+                (fun (key, value) ->
+                  (key, Instructions.instruction_hash value))
+                !state
+            in
+            let admission =
+              Instructions.diff_sources observed (Some previous_hashes)
+            in
+            let delta =
+              List.map
+                (fun (key, change) ->
+                  ( key,
+                    match change with
+                    | `Removed -> None
+                    | `Hash hash -> List.assoc_opt hash admission.blobs ))
+                admission.delta
+            in
+            let text =
+              Instructions.render_update_sources [ source ] !state delta
+            in
+            state :=
+              List.fold_left
+                (fun acc (key, value) ->
+                  match value with
+                  | None -> List.remove_assoc key acc
+                  | Some json -> (key, json) :: List.remove_assoc key acc)
+                !state delta;
+            if text = "" then [] else [ text ]
+          else if List.mem "execute" tools then
             let entries =
               Codemode_exec.registry_entries ~mode:config.catalog_mode
                 ~input_schemas:tool_schemas
