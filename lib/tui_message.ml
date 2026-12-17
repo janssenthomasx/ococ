@@ -697,28 +697,69 @@ let list_item line =
 (* Per-source-line render cache: block rendering is line-local
    apart from fence state, so a streaming reply reuses every
    completed line and only re-renders the growing tail line.
-   Bounded: oldest-first eviction past 16384 entries. *)
+   Bounded: oldest-first eviction past 16384 entries / 16MB. *)
 type markdown_line_entry = {
   ml_theme : Tui_theme.t;
   ml_lines : string list;
   ml_fence : bool;
 }
 
-let markdown_line_cache : (string, markdown_line_entry) Hashtbl.t =
-  Hashtbl.create 1024
-
 (* Bounded caches evict oldest-first via an insertion queue.
    Clearing the whole table past a bound (the old behavior)
    cliffs long sessions: once history exceeds the bound every
-   frame misses everywhere and re-renders all markdown. *)
-let cache_put table queue cap key value =
-  if not (Hashtbl.mem table key) then Queue.push key queue;
-  Hashtbl.replace table key value;
-  while Hashtbl.length table > cap && not (Queue.is_empty queue) do
-    Hashtbl.remove table (Queue.pop queue)
+   frame misses everywhere and re-renders all markdown.
+   Bounds are in BYTES as well as entries: entry-count caps
+   alone let a few huge tool results pin hundreds of MB of
+   rendered lines (memory red line: RSS must stay far under
+   1G on low-spec machines). *)
+type 'a bounded_cache = {
+  bc_table : (string, 'a * int) Hashtbl.t;
+  bc_queue : string Queue.t;
+  bc_entry_cap : int;
+  bc_byte_cap : int;
+  bc_size_of : 'a -> int;
+  mutable bc_bytes : int;
+}
+
+let lines_bytes lines =
+  List.fold_left (fun acc line -> acc + String.length line + 32) 64 lines
+
+let bounded_cache ~entry_cap ~byte_cap ~size_of =
+  {
+    bc_table = Hashtbl.create 256;
+    bc_queue = Queue.create ();
+    bc_entry_cap = entry_cap;
+    bc_byte_cap = byte_cap;
+    bc_size_of = size_of;
+    bc_bytes = 0;
+  }
+
+let cache_find cache key =
+  Option.map fst (Hashtbl.find_opt cache.bc_table key)
+
+let cache_put cache key value =
+  let size = cache.bc_size_of value + String.length key + 64 in
+  (match Hashtbl.find_opt cache.bc_table key with
+   | Some (_, old_size) -> cache.bc_bytes <- cache.bc_bytes - old_size
+   | None -> Queue.push key cache.bc_queue);
+  Hashtbl.replace cache.bc_table key (value, size);
+  cache.bc_bytes <- cache.bc_bytes + size;
+  while
+    (Hashtbl.length cache.bc_table > cache.bc_entry_cap
+    || cache.bc_bytes > cache.bc_byte_cap)
+    && not (Queue.is_empty cache.bc_queue)
+  do
+    let oldest = Queue.pop cache.bc_queue in
+    match Hashtbl.find_opt cache.bc_table oldest with
+    | Some (_, old_size) ->
+        Hashtbl.remove cache.bc_table oldest;
+        cache.bc_bytes <- cache.bc_bytes - old_size
+    | None -> ()
   done
 
-let markdown_line_queue : string Queue.t = Queue.create ()
+let markdown_line_cache =
+  bounded_cache ~entry_cap:16384 ~byte_cap:(16 * 1024 * 1024)
+    ~size_of:(fun entry -> lines_bytes entry.ml_lines)
 
 let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(mode = Rendered) ?fg ~width text =
@@ -739,7 +780,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
         let cache_key =
           key_prefix ^ (if in_fence then "1|" else "0|") ^ line
         in
-        (match Hashtbl.find_opt markdown_line_cache cache_key with
+        (match cache_find markdown_line_cache cache_key with
          | Some entry when entry.ml_theme == theme ->
              go entry.ml_fence (List.rev_append entry.ml_lines acc) rest
          | _ ->
@@ -748,8 +789,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
              go_uncached in_fence acc line rest cache_key)
   and go_uncached in_fence acc line rest cache_key =
         let finish next_fence rendered =
-          cache_put markdown_line_cache markdown_line_queue 16384
-            cache_key
+          cache_put markdown_line_cache cache_key
             { ml_theme = theme; ml_lines = rendered; ml_fence = next_fence };
           go next_fence (List.rev_append rendered acc) rest
         in
@@ -2243,7 +2283,7 @@ let reasoning_group_keys messages =
    with frame-dependent content (running/streaming tools,
    unfinished reasoning, running shell/compaction) bypass it so
    spinners keep animating. Bounded: oldest-first eviction
-   past 8192 entries (clear-all cliffed long sessions). *)
+   past 8192 entries / 32MB (clear-all cliffed long sessions). *)
 type message_cache_entry = {
   cached_message : Message.t;
   cached_theme : Tui_theme.t;
@@ -2252,10 +2292,9 @@ type message_cache_entry = {
   cached_lines : string list;
 }
 
-let message_cache : (string, message_cache_entry) Hashtbl.t =
-  Hashtbl.create 256
-
-let message_cache_queue : string Queue.t = Queue.create ()
+let message_cache =
+  bounded_cache ~entry_cap:8192 ~byte_cap:(32 * 1024 * 1024)
+    ~size_of:(fun entry -> lines_bytes entry.cached_lines)
 
 let message_static = function
   | Message.Assistant { content; time_completed; _ } ->
@@ -2365,7 +2404,7 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
            if not (message_static message) then render_one message
            else begin
              let key = message_cache_id message in
-             match Hashtbl.find_opt message_cache key with
+             match cache_find message_cache key with
              | Some entry
                when entry.cached_message == message
                     && entry.cached_theme == theme_value
@@ -2374,7 +2413,7 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
                  entry.cached_lines
              | _ ->
                  let lines = render_one message in
-                 cache_put message_cache message_cache_queue 8192 key
+                 cache_put message_cache key
                    {
                      cached_message = message;
                      cached_theme = theme_value;

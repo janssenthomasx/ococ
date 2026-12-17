@@ -89,3 +89,26 @@ headers 超时 scope、chunk 超时且首 payload 已交付；
   ratelimit-*）未结构化保留，只保留原始 headers 列表。
 - 每请求一个 curl 子进程的启动开销未与原版 fetch 做
   对照测量。
+
+## 常驻 Bun fetch host（池化）
+
+- 单个常驻 `bun -e` host 多路复用全部 provider 请求，替代
+  每请求 spawn 一次 Bun（实测本地 mock：10 请求 pooled 约
+  11ms vs spawn 约 550ms；host RSS 约 23MB，测试进程合计
+  约 30MB，远低于 1G 红线）。fetch 本体与单次 host 完全
+  一致，免费模型 Bun TLS 指纹路径不变。
+- 帧协议：OCaml→host 为 JSON meta 行（id/url/method/headers/
+  body_len）+ 原始 body，取消帧 `{"id":N,"cancel":true}`；
+  host→OCaml 为 head/chunk/end/error JSON 行，chunk 带长度
+  前缀原始字节。reader 线程按 id 分发到 per-request 队列，
+  响应状态机与 spawn 引擎共享。
+- 内存有界：最多 8 个并发 pooled 请求（超出回退单次
+  spawn），per-request 队列上限 4MB 后 reader 背压。
+- 崩溃恢复：host 死亡后下个请求自动重启；head 帧之前死亡
+  的请求透明回退单次 spawn 重放，head 之后死亡返回 network
+  错误由调用方重试；fetch 级错误不重放。超时/解析错误发
+  cancel 帧 abort，不杀 host。`OPENCODE_BUN_HOST=0` 关闭
+  池化回到每请求 spawn。
+- 测试 `test/test_bunhost.ml`：并发 6 请求交错不串、429
+  分类、超时取消后 host 存活、idle/mid-stream/pre-head
+  kill 恢复与回退、崩溃脚本回退、RSS 与延迟对比。
