@@ -2609,6 +2609,39 @@ let system_parts_for ctx agent =
     |> Instructions.available
          (Permission.from_rules [ agent.Agent.permissions ])
   in
+  (* reference/instructions.ts: described project references from
+     config, ahead of skills (session/context.ts order). *)
+  let reference_instructions =
+    let infos =
+      Server_seed.references ~directory ~home:paths.home
+        ~repos:paths.repos ctx.config_entries
+      |> List.filter_map (fun item ->
+             match
+               ( Option.bind (Json.find "name" item) Json.as_string,
+                 Option.bind (Json.find "path" item) Json.as_string )
+             with
+             | Some name, Some path ->
+                 Some
+                   {
+                     Reference.name;
+                     path;
+                     description =
+                       Option.bind (Json.find "description" item)
+                         Json.as_string;
+                     hidden =
+                       (match Json.find "hidden" item with
+                        | Some (Json.Bool flag) -> Some flag
+                        | _ -> None);
+                     source =
+                       Reference.Local
+                         { path; description = None; hidden = None };
+                   }
+             | _ -> None)
+    in
+    match Instructions.reference_summaries infos with
+    | [] -> []
+    | summaries -> [ Instructions.render_reference_summaries summaries ]
+  in
   let skill_instructions =
     if
       List.exists
@@ -2645,7 +2678,8 @@ let system_parts_for ctx agent =
     ~default_prompt:(System_prompt.make Tool_loop.names)
     agent
     ~initial_instructions:
-      (skill_instructions @ discovery @ builtins @ agent_instructions)
+      (reference_instructions @ skill_instructions @ discovery @ builtins
+       @ agent_instructions)
 
 (* One provider turn through Runner_routing: model selection
    (explicit, agent, history, configured, free default), credential
