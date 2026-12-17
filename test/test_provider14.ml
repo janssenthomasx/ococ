@@ -20,7 +20,7 @@ let rec message_of_json = function
   | Json.Object fields ->
       Message.Object (List.map (fun (k, v) -> (k, message_of_json v)) fields)
 
-let mjson s = message_of_json (Json.parse_exn s)
+let _mjson s = message_of_json (Json.parse_exn s)
 let field name json = Provider_openai.field name json
 
 let anthropic_body ?capability model =

@@ -124,7 +124,7 @@ let () =
        ~options:
          {
            Provider_bedrock.default_options with
-           thinking_disabled_body = true;
+           body_thinking_type = Some "disabled";
          }
        "global.anthropic.claude-fable-5-1"
     = None);
@@ -136,13 +136,13 @@ let () =
   check "arn override on"
     (bedrock_fields
        ~options:
-         { Provider_bedrock.default_options with block_binding = Some true }
+         { Provider_bedrock.default_options with block_binding_capability = Some true }
        arn
     <> None);
   check "override off"
     (bedrock_fields
        ~options:
-         { Provider_bedrock.default_options with block_binding = Some false }
+         { Provider_bedrock.default_options with block_binding_capability = Some false }
        "global.anthropic.claude-fable-5-1"
     = None)
 
@@ -314,6 +314,7 @@ let model ?(package = None) ?(settings = None) ~provider ~id () :
         output = [ "text"; "image" ];
         temperature = None;
         reasoning_updates = None;
+        reasoning_block_binding = None;
         tools_async = None;
         tools_freeform = None;
       };
