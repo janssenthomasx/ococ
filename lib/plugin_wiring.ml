@@ -415,8 +415,31 @@ let definitions wiring : Tool_loop.definition list =
              leaf_name = tool.info.name;
              idempotent = false;
              pinned = false;
-             async_ = None;
-             native = None;
+             async_ = tool.info.async_;
+             native =
+               Option.map
+                 (fun json ->
+                   let rec convert : Json.t -> Message.json = function
+                     | Json.Null -> Message.Null
+                     | Json.Bool value -> Message.Bool value
+                     | Json.Number text -> (
+                         match int_of_string_opt text with
+                         | Some value -> Message.Int value
+                         | None -> (
+                             match float_of_string_opt text with
+                             | Some value -> Message.Float value
+                             | None -> Message.String text))
+                     | Json.String text -> Message.String text
+                     | Json.Array items ->
+                         Message.Array (List.map convert items)
+                     | Json.Object fields ->
+                         Message.Object
+                           (List.map
+                              (fun (key, value) -> (key, convert value))
+                              fields)
+                   in
+                   convert json)
+                 tool.info.native;
            })
   in
   Tool_loop.registry @ extra

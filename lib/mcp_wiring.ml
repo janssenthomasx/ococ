@@ -1592,6 +1592,25 @@ let model_tools registry =
       (fun tool -> List.mem "model" (Mcp.app_view tool).Mcp.visibility)
       (all_tools registry)
 
+
+(* ToolDefinition.async / native declared by an MCP server in the
+   tool _meta (ai schema/tools.ts); read through when present. *)
+let meta_async (tool : Mcp.tool) =
+  match tool.meta with
+  | Some meta -> (
+      match Json.find "async" meta with
+      | Some (Json.Bool value) -> Some value
+      | _ -> None)
+  | None -> None
+
+let meta_native (tool : Mcp.tool) =
+  match tool.meta with
+  | Some meta -> (
+      match Json.find "native" meta with
+      | Some (Json.Object _ as value) -> Some value
+      | _ -> None)
+  | None -> None
+
 let effective_name (tool : Mcp.tool) = Mcp.tool_name tool.server tool.name
 
 let find_tool registry name =
@@ -1612,8 +1631,28 @@ let definitions registry : Tool_loop.definition list =
         leaf_name = effective_name tool;
         idempotent = false;
         pinned = false;
-        async_ = None;
-        native = None;
+        async_ = meta_async tool;
+        native =
+          Option.map
+            (fun json ->
+              let rec convert : Json.t -> Message.json = function
+                | Json.Null -> Message.Null
+                | Json.Bool value -> Message.Bool value
+                | Json.Number text -> (
+                    match int_of_string_opt text with
+                    | Some value -> Message.Int value
+                    | None -> (
+                        match float_of_string_opt text with
+                        | Some value -> Message.Float value
+                        | None -> Message.String text))
+                | Json.String text -> Message.String text
+                | Json.Array items -> Message.Array (List.map convert items)
+                | Json.Object fields ->
+                    Message.Object
+                      (List.map (fun (key, value) -> (key, convert value)) fields)
+              in
+              convert json)
+            (meta_native tool);
       })
     (model_tools registry)
 
@@ -1652,8 +1691,8 @@ let provider_tools registry : Provider_openai.tool list =
         Provider_openai.name = effective_name tool;
         description = Option.value ~default:"" tool.description;
         input_schema = message_json_of_json tool.input_schema;
-        async_ = None;
-        native = None;
+        async_ = meta_async tool;
+        native = Option.map message_json_of_json (meta_native tool);
       })
     (model_tools registry)
 

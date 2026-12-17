@@ -514,6 +514,12 @@ let fork state store ~session_id ~before ~default_location =
             (session_id, boundary_type, boundary_id);
           persist_fork state (Session.id forked)
             (session_id, boundary_type, boundary_id);
+          (match !(state.db) with
+           | Some db ->
+               Sqlite_store.instruction_fork_seed db ~parent_id:session_id
+                 ~child_id:(Session.id forked)
+                 ~copied_seq:(List.length copied - 1)
+           | None -> ());
           let location =
             Option.value (location_of state session_id)
               ~default:default_location

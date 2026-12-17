@@ -3218,6 +3218,8 @@ async function load(params) {
       name: t.name,
       description: t.description || "",
       input: t.input && typeof t.input === "object" ? t.input : null,
+      async: typeof t.async === "boolean" ? t.async : null,
+      native: t.native && typeof t.native === "object" ? t.native : null,
     })),
     rpcs: [...new Set(record.rpcs)],
     commands: Object.values(record.state.command).map((c) => ({ name: c.name, description: c.description ?? null })),
@@ -3631,6 +3633,10 @@ type tool_info = {
   name : string;
   description : string;
   input : Json.t option;
+  (* ToolDefinition.async / native declared by the plugin tool
+     (ai schema/tools.ts); read through when present. *)
+  async_ : bool option;
+  native : Json.t option;
 }
 
 type form = Effect_form | Promise_form
@@ -3707,6 +3713,14 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
                                 (match Json.find "input" item with
                                  | Some Json.Null -> None
                                  | other -> other);
+                              async_ =
+                                (match Json.find "async" item with
+                                 | Some (Json.Bool value) -> Some value
+                                 | _ -> None);
+                              native =
+                                (match Json.find "native" item with
+                                 | Some (Json.Object _ as value) -> Some value
+                                 | _ -> None);
                             }
                       | None -> None)
                     items

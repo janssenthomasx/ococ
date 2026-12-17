@@ -5997,14 +5997,19 @@ and stream_turn_depth ?ask ctx ~depth ~overflow_recovered ~session ~agent_id
       }
     in
     let events = ref [] in
+    (* Step_start is emitted lazily with the first provider event:
+       a model that fails resolution (unknown provider/model)
+       errors before any step starts, so run prints no
+       "> agent · model" header for it, matching the original. *)
+    let step_started = ref false in
     let emit_step event =
+      if not !step_started then begin
+        step_started := true;
+        emit (Turn.Step_start { index = step })
+      end;
       events := event :: !events;
       emit event
     in
-    (* Each provider step is its own assistant message: surfaces
-       fold per step (Turn resets on Step_start after a finish),
-       intermediate steps persist below as they settle. *)
-    emit (Turn.Step_start { index = step });
     match
       Runner_routing.stream ~on_event:emit_step
         (runner_config ~session ~tools ctx) request

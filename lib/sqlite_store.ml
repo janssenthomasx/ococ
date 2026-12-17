@@ -2720,6 +2720,41 @@ let instruction_advance_epoch store session_id epoch_start =
   in
   match exec store script with Ok _ -> () | Error _ -> ()
 
+(* Fork seeding (projector.ts projectFork): the fork inherits the
+   parent's instruction entries and instruction state. When the
+   parent epoch starts at or before the copied history, the fork
+   keeps that epoch (initial/current as recorded) so its prompt
+   matches the parent's; otherwise the newest values become a
+   fresh baseline after the copied seq, superseding copied
+   notices. No parent state: nothing seeded. *)
+let instruction_fork_seed store ~parent_id ~child_id ~copied_seq =
+  let now = now_ms () in
+  let entries =
+    Printf.sprintf
+      "INSERT OR IGNORE INTO instruction_entry (session_id, key, value, removed, time_created, time_updated) SELECT %s, key, value, removed, %Ld, %Ld FROM instruction_entry WHERE session_id = %s;"
+      (sql_text child_id) now now (sql_text parent_id)
+  in
+  ignore (exec store entries);
+  match
+    query_one store
+      [ "epoch_start"; "through_seq"; "initial_values"; "current_values" ]
+      ("FROM instruction_state WHERE session_id = " ^ sql_text parent_id)
+  with
+  | Ok (Some [ Some epoch; Some through; Some initial; Some current ]) ->
+      let epoch = Option.value (int_of_string_opt epoch) ~default:0 in
+      let through = Option.value (int_of_string_opt through) ~default:0 in
+      let epoch_start, through_seq, initial_values =
+        if epoch <= copied_seq then (epoch, through, initial)
+        else (copied_seq + 1, copied_seq + 1, current)
+      in
+      ignore
+        (exec store
+           (Printf.sprintf
+              "INSERT OR IGNORE INTO instruction_state (session_id, epoch_start, through_seq, initial_values, current_values) VALUES (%s, %d, %d, %s, %s);"
+              (sql_text child_id) epoch_start through_seq
+              (sql_text initial_values) (sql_text current)))
+  | _ -> ()
+
 let instruction_epoch_start store session_id =
   match
     query_one store [ "epoch_start" ]
