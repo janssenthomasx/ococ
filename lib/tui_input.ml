@@ -200,33 +200,21 @@ let line_end s i =
   let rec go j = if j >= String.length s || s.[j] = '\n' then j else go (j + 1) in
   go i
 
-(* Visual rows: logical lines wrapped at [width] display cells. Returns
-   (row_start_byte, row_end_byte) for the row containing [cursor]; a cursor
-   exactly at a wrap point belongs to the following row, as in a textarea. *)
+(* Visual rows: the same soft wrap the renderer uses
+   (Tui_util.wrap_rows: word wrap, hard-break long words), so
+   up/down movement, rendering and cursor position agree. *)
+let visual_rows state = Tui_util.wrap_rows state.width state.text
+
+let visual_row_index state cursor =
+  let row, _ = Tui_util.wrap_cursor state.width state.text cursor in
+  row
+
 let visual_row state cursor =
-  let s = state.text in
-  let ls = line_start s cursor and le = line_end s cursor in
-  let rec rows start col i =
-    if i >= le then (start, le)
-    else if i = cursor && col >= state.width then (i, snd (rows i 0 i))
-    else
-      let w = cp_width (cp_at s i) in
-      if col + w > state.width && i > start then
-        if cursor < i then (start, i) else rows i 0 i
-      else rows start (col + w) (next_cp s i)
-  in
-  if cursor = le && cursor > ls then begin
-    (* end of line: row is the last wrapped row unless it wraps exactly *)
-    let rec last start col i =
-      if i >= le then (start, le)
-      else
-        let w = cp_width (cp_at s i) in
-        if col + w > state.width && i > start then last i 0 i
-        else last start (col + w) (next_cp s i)
-    in
-    last ls 0 ls
-  end
-  else rows ls 0 ls
+  let rows = visual_rows state in
+  let index = visual_row_index state cursor in
+  match List.nth_opt rows index with
+  | Some row -> row
+  | None -> (String.length state.text, String.length state.text)
 
 let visual_col state cursor =
   let start, _ = visual_row state cursor in
@@ -418,25 +406,20 @@ let apply_history_entry state (entry : history_entry) cursor_at_end =
    0, up jumps to offset 0. *)
 let history_previous state =
   if state.cursor <> 0 then
-    let start, _ = visual_row state state.cursor in
-    if line_start state.text state.cursor = 0 && start = 0 then
-      { state with cursor = 0; anchor = None }
+    let index = visual_row_index state state.cursor in
+    if index = 0 then { state with cursor = 0; anchor = None }
     else
-      let col = Option.value state.goal_col ~default:(visual_col state state.cursor) in
-      let prev_end = line_start state.text state.cursor - 1 in
-      if prev_end < 0 then { state with cursor = 0; anchor = None }
-      else
-        let ps = line_start state.text prev_end in
-        (* last visual row of the previous logical line *)
-        let probe = { state with cursor = prev_end } in
-        let rs, re = visual_row probe prev_end in
-        ignore ps;
-        {
-          state with
-          cursor = offset_at_visual_col state rs re col;
-          anchor = None;
-          goal_col = Some col;
-        }
+      let col =
+        Option.value state.goal_col
+          ~default:(visual_col state state.cursor)
+      in
+      let rs, re = List.nth (visual_rows state) (index - 1) in
+      {
+        state with
+        cursor = offset_at_visual_col state rs re col;
+        anchor = None;
+        goal_col = Some col;
+      }
   else
     match history_move state (-1) with
     | None -> state
@@ -445,20 +428,22 @@ let history_previous state =
 let history_next state =
   let len = String.length state.text in
   if state.cursor <> len then
-    let _, row_end = visual_row state state.cursor in
-    if row_end = len then { state with cursor = len; anchor = None }
+    let rows = visual_rows state in
+    let index = visual_row_index state state.cursor in
+    if index >= List.length rows - 1 then
+      { state with cursor = len; anchor = None }
     else
-      let col = Option.value state.goal_col ~default:(visual_col state state.cursor) in
-      let next_start = line_end state.text state.cursor + 1 in
-      if next_start > len then { state with cursor = len; anchor = None }
-      else
-        let ne = line_end state.text next_start in
-        {
-          state with
-          cursor = offset_at_visual_col state next_start ne col;
-          anchor = None;
-          goal_col = Some col;
-        }
+      let col =
+        Option.value state.goal_col
+          ~default:(visual_col state state.cursor)
+      in
+      let rs, re = List.nth rows (index + 1) in
+      {
+        state with
+        cursor = offset_at_visual_col state rs re col;
+        anchor = None;
+        goal_col = Some col;
+      }
   else
     match history_move state 1 with
     | None -> state

@@ -1145,6 +1145,95 @@ let take_width s width =
     in
     go (graphemes s) 0 []
 
+(* Soft-wrap [text] into visual rows of at most [width] cells,
+   textarea style: break at the last space that fits, hard-break
+   over-long words (URLs) by grapheme, preserve explicit
+   newlines. Returns (start, stop) byte ranges into [text];
+   [stop] excludes the newline, a break space stays at the end
+   of its row so ranges are contiguous and cursor mapping is
+   exact. Wide (CJK) graphemes count 2 cells. *)
+let wrap_rows width text =
+  let width = max 1 width in
+  let n = String.length text in
+  let rows = ref [] in
+  let emit start stop = rows := (start, stop) :: !rows in
+  let wrap_line ls le =
+    let gs =
+      let rec go pos acc = function
+        | [] -> List.rev acc
+        | g :: rest -> go (pos + String.length g) ((pos, g) :: acc) rest
+      in
+      go ls [] (graphemes (String.sub text ls (le - ls)))
+    in
+    let row_start = ref ls in
+    let row_w = ref 0 in
+    let last_break = ref ls in
+    let rec process = function
+      | [] -> emit !row_start le
+      | (pos, g) :: rest ->
+          let w = grapheme_width g in
+          if !row_w + w > width && pos > !row_start then
+            if !last_break > !row_start && !last_break <= pos then begin
+              emit !row_start !last_break;
+              row_start := !last_break;
+              row_w :=
+                string_width (String.sub text !row_start (pos - !row_start));
+              last_break := !row_start;
+              process ((pos, g) :: rest)
+            end
+            else begin
+              emit !row_start pos;
+              row_start := pos;
+              row_w := 0;
+              last_break := pos;
+              process ((pos, g) :: rest)
+            end
+          else begin
+            row_w := !row_w + w;
+            if g = " " then last_break := pos + 1;
+            process rest
+          end
+    in
+    process gs
+  in
+  let rec lines ls =
+    if ls > n then ()
+    else
+      let le =
+        match String.index_from_opt text ls '\n' with
+        | Some i -> i
+        | None -> n
+      in
+      wrap_line ls le;
+      if le < n then lines (le + 1)
+  in
+  lines 0;
+  List.rev !rows
+
+(* Visual (row, col) of byte [cursor] under [wrap_rows]. A cursor
+   at a soft-wrap boundary sits at the start of the next row; at
+   end of text on an exactly-full row it stays at that row's end
+   (col = width), as in the textarea. *)
+let wrap_cursor width text cursor =
+  let width = max 1 width in
+  let cursor = max 0 (min cursor (String.length text)) in
+  let rows = wrap_rows width text in
+  let rec find index = function
+    | [] -> (0, 0)
+    | (start, stop) :: rest ->
+        let next_start =
+          match rest with (s, _) :: _ -> s | [] -> String.length text + 1
+        in
+        if cursor < next_start || rest = [] then
+          let col =
+            string_width
+              (String.sub text start (min cursor stop - start))
+          in
+          (index, col)
+        else find (index + 1) rest
+  in
+  find 0 rows
+
 let truncate_width s width =
   if width <= 0 then ""
   else if string_width s <= width then s

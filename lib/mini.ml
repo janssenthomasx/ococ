@@ -389,7 +389,13 @@ let prompt_lines ~width ~height state =
   let shown =
     if state.input = "" then placeholder_text state else state.input
   in
-  let lines = String.split_on_char '\n' shown in
+  let lines =
+    if state.input = "" then [ shown ]
+    else
+      (* textarea soft wrap within the footer prompt *)
+      Tui_util.wrap_rows (max 1 (width - 2)) shown
+      |> List.map (fun (a, b) -> String.sub shown a (b - a))
+  in
   let lines = take_last textarea_max_rows lines in
   let body =
     List.map
@@ -401,7 +407,7 @@ let prompt_lines ~width ~height state =
         pad width
           (styled state (agent_color state) rail
           ^ " "
-          ^ styled state fg (truncate (max 0 (width - 2)) line)))
+          ^ styled state fg line))
       lines
   in
   let blank = pad width "" in

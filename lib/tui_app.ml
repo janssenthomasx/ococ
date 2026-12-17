@@ -389,6 +389,50 @@ let input_width_of content_width =
   let padding = if content_width < 44 then 1 else 2 in
   max 1 (content_width - 1 - padding)
 
+(* Prompt textarea visual rows (component/prompt textarea soft
+   wrap): long input wraps at the inner width instead of
+   truncating, the box grows to maxHeight max(6, height/3) rows
+   and scrolls so the cursor row stays visible. Render, height
+   accounting and cursor position all share this mapping. *)
+type prompt_visual = {
+  pv_rows : string list;
+  pv_start : int;
+  pv_shown : int;
+  pv_cursor_row : int;
+  pv_cursor_col : int;
+}
+
+let prompt_visual ~prompt_width ~height state =
+  let inner = input_width_of prompt_width in
+  let text = state.input.text in
+  let ranges = Tui_util.wrap_rows inner text in
+  let cursor_row, cursor_col =
+    Tui_util.wrap_cursor inner text state.input.cursor
+  in
+  (* cursor wrapped past an exactly-full final row: one extra
+     blank visual row *)
+  let ranges =
+    if cursor_row >= List.length ranges then
+      ranges @ [ (String.length text, String.length text) ]
+    else ranges
+  in
+  let total = List.length ranges in
+  let max_lines = max 6 (height / 3) in
+  let shown = min total max_lines in
+  let start =
+    max 0 (min (total - shown) (cursor_row - shown + 1))
+  in
+  {
+    pv_rows =
+      List.map
+        (fun (a, b) -> String.sub text a (b - a))
+        ranges;
+    pv_start = start;
+    pv_shown = shown;
+    pv_cursor_row = cursor_row;
+    pv_cursor_col = cursor_col;
+  }
+
 (* --- theme fan-out --- *)
 
 let apply_theme_to_state state theme =
@@ -612,7 +656,13 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
   let content = (layout state).content_width in
   {
     state with
-    input = { state.input with width = input_width_of content };
+    input =
+      {
+        state.input with
+        width =
+          input_width_of
+            (if is_home state then min content 75 else content);
+      };
   }
 
 (* --- data setters (caller-fed snapshots) --- *)
@@ -1349,12 +1399,8 @@ let transcript_bottom_height ~width ~height state =
   let composer =
     List.length (Tui_sidebar.render_composer ~width state.composer)
   in
-  let max_lines = max 6 (height / 3) in
   let prompt_text =
-    if state.input.text = "" then 1
-    else
-      min max_lines
-        (List.length (String.split_on_char '\n' state.input.text))
+    (prompt_visual ~prompt_width:width ~height state).pv_shown
   in
   autocomplete + composer + prompt_text + 4 + 1
 
@@ -3885,7 +3931,6 @@ let prompt_lines ?color ~width ~height state =
         (String.make padding ' ' ^ rendered
          ^ String.make (max 0 (inner - Tui.text_width visible)) ' ')
   in
-  let max_lines = max 6 (height / 3) in
   let text_lines =
     if state.input.text = "" then
       (* placeholders are passed only by routes/home.tsx; the
@@ -3900,18 +3945,14 @@ let prompt_lines ?color ~width ~height state =
              (Tui.truncate inner placeholder));
       ]
     else
-      let lines = String.split_on_char '\n' state.input.text in
-      let shown =
-        let len = List.length lines in
-        if len > max_lines then
-          List.filteri (fun i _ -> i >= len - max_lines) lines
-        else lines
-      in
-      List.map
-        (fun text ->
-          let visible = Tui.truncate inner text in
-          line visible (styled ?color state ~fg:theme.text_base ~bg visible))
-        shown
+      let visual = prompt_visual ~prompt_width:width ~height state in
+      visual.pv_rows
+      |> List.filteri (fun i _ ->
+             i >= visual.pv_start
+             && i < visual.pv_start + visual.pv_shown)
+      |> List.map (fun visible ->
+             line visible
+               (styled ?color state ~fg:theme.text_base ~bg visible))
   in
   let metadata_visible = Tui.truncate inner (Tui.metadata_line tui) in
   (* component/prompt: textarea padding rows above/below the input;
@@ -4859,7 +4900,13 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       let state =
         {
           state with
-          input = { state.input with width = input_width_of content };
+          input =
+      {
+        state.input with
+        width =
+          input_width_of
+            (if is_home state then min content 75 else content);
+      };
         }
       in
       let state =
@@ -7428,24 +7475,15 @@ let cursor_of_state state =
   else
     let layout = layout state in
     let content = layout.content_width in
-    let padding = if content < 44 then 1 else 2 in
-    let before =
-      String.sub state.input.text 0
-        (min state.input.cursor (String.length state.input.text))
+    let home_prompt = is_home state in
+    let prompt_width = if home_prompt then min content 75 else content in
+    let padding = if prompt_width < 44 then 1 else 2 in
+    let visual =
+      prompt_visual ~prompt_width ~height:(height state) state
     in
-    let lines = String.split_on_char '\n' before in
-    let cursor_line = List.length lines - 1 in
-    let col =
-      Tui.text_width
-        (Option.value (List.nth_opt lines cursor_line) ~default:"")
-    in
-    let total_lines =
-      List.length (String.split_on_char '\n' state.input.text)
-    in
-    let max_lines = max 6 (height state / 3) in
-    let shown = min total_lines max_lines in
-    let hidden = total_lines - shown in
-    let visible_index = max 0 (cursor_line - hidden) in
+    let col = visual.pv_cursor_col in
+    let shown = visual.pv_shown in
+    let visible_index = visual.pv_cursor_row - visual.pv_start in
     let autocomplete =
       List.length (autocomplete_lines ~width:content state)
     in
@@ -7453,9 +7491,7 @@ let cursor_of_state state =
       List.length
         (Tui_sidebar.render_composer ~width:content state.composer)
     in
-    let home =
-      Session.history (tui state).Tui.session = [] && not (is_running state)
-    in
+    let home = home_prompt in
     let row =
       if home then
         (* routes/home.tsx centered block: spacer + logo + gap +

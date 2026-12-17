@@ -279,20 +279,25 @@ let prompt_lines ?color ~width state =
         (String.make padding ' ' ^ rendered
          ^ String.make (max 0 (inner - text_width visible)) ' ')
   in
-  let shown_visible =
-    truncate inner
-      (if state.input = "" then placeholder_text state else state.input)
-  in
-  let shown =
+  let text_lines =
     if state.input = "" then
-      styled ?color state ~fg:theme.text_muted ~bg shown_visible
-    else styled ?color state ~fg:theme.text_base ~bg shown_visible
+      let shown_visible = truncate inner (placeholder_text state) in
+      [
+        line shown_visible
+          (styled ?color state ~fg:theme.text_muted ~bg shown_visible);
+      ]
+    else
+      (* textarea soft wrap: long input wraps, never truncates *)
+      Tui_util.wrap_rows (max 1 inner) state.input
+      |> List.map (fun (a, b) ->
+             let visible = String.sub state.input a (b - a) in
+             line visible
+               (styled ?color state ~fg:theme.text_base ~bg visible))
   in
   let metadata_visible = truncate inner (metadata_line state) in
-  [
-    line "" "";
-    line shown_visible shown;
-    line "" "";
+  line "" "" :: text_lines
+  @ [
+      line "" "";
     line metadata_visible
       (if metadata_visible = metadata_line state then metadata_segments ?color state
        else styled ?color state ~fg:theme.text_muted ~bg metadata_visible);
