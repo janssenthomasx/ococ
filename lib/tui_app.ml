@@ -860,6 +860,7 @@ let set_plugin_failed state plugin_failed = { state with plugin_failed }
 let set_skills state skills = { state with skills }
 let set_settings_stored state settings_stored = { state with settings_stored }
 let set_form_prompt state form_prompt = { state with form_prompt }
+let form_prompt_of state = state.form_prompt
 let set_usage_lines state usage_lines =
   { state with usage_lines; usage_view = Tui_dialogs.Usage_lines_view usage_lines }
 
@@ -4851,6 +4852,125 @@ let form_lines ?color ~width state (view : Form_present.view) =
       ]
   in
   [ blank ] @ title_row @ tabs_row @ body @ [ blank; footer; blank ]
+
+(* form.tsx mouse geometry, mirroring form_lines row order:
+   blank, title?, tabs?, body, blank, footer, blank. The form
+   replaces the prompt at the bottom of the session column
+   (content_lines_inner bottom + trailing pad row), inside the
+   session padding and right of any vertical tab strip. *)
+let form_mouse_step state kind ~x ~y =
+  match state.form_prompt with
+  | None -> (state, None)
+  | Some view ->
+      let w = width state and h = height state in
+      let layout = layout_of ~width:w state in
+      let strip = if layout.tabs_horizontal then 1 else 0 in
+      let pad = if layout.content_width < 44 then 1 else 2 in
+      let inner = max 1 (layout.content_width - (2 * pad)) in
+      let form_len =
+        List.length (form_lines ~color:false ~width:inner state view)
+      in
+      let form_top = strip + (h - strip) - 1 - form_len in
+      let row = y - form_top in
+      let col = x - layout.tabs_width - pad in
+      if row < 0 || row >= form_len || col < 0 || col >= inner then
+        (state, None)
+      else
+        let title_rows = if view.view_title = "" then 0 else 1 in
+        let tabs_row = 1 + title_rows in
+        let has_tabs = not (Form_present.single view) in
+        let body_top = tabs_row + if has_tabs then 1 else 0 in
+        (* tab labels: row prefix is border + two spaces, each
+           label truncated to 24 plus two trailing spaces; the
+           compact Field x of N row is not clickable in the
+           original either (tabbed() false) *)
+        let tab_at () =
+          if (not has_tabs) || row <> tabs_row then None
+          else
+            let labels =
+              List.map
+                (fun field ->
+                  Tui.truncate 24 (Form_present.field_label field))
+                view.view_fields
+              @ [ "Submit" ]
+            in
+            let total =
+              List.fold_left
+                (fun acc l -> acc + Tui.text_width l + 2)
+                0 labels
+            in
+            if total > inner - 8 then None
+            else
+              let rec go index start = function
+                | [] -> None
+                | label :: rest ->
+                    let stop = start + Tui.text_width label + 2 in
+                    if col >= start && col < stop then Some index
+                    else go (index + 1) stop rest
+              in
+              go 0 3 labels
+        in
+        (* option rows: heading (description, or label when not
+           single) then one row per option plus its description
+           row, then the custom row *)
+        let option_at () =
+          if Form_present.confirm view then None
+          else
+            match Form_present.current_field view with
+            | None -> None
+            | Some field ->
+                if Form_present.textual field then None
+                else
+                  let heading =
+                    match field.description with
+                    | Some description when description <> "" -> 1
+                    | _ -> if Form_present.single view then 0 else 1
+                  in
+                  let rows = Form_present.rows field in
+                  let rec go index at = function
+                    | [] ->
+                        if
+                          Form_present.has_custom field
+                          && row = body_top + heading + at
+                        then Some (List.length rows)
+                        else None
+                    | (_, _, description) :: rest ->
+                        let span =
+                          1
+                          + match description with
+                            | Some d when d <> "" -> 1
+                            | _ -> 0
+                        in
+                        if
+                          row >= body_top + heading + at
+                          && row < body_top + heading + at + span
+                        then Some index
+                        else go (index + 1) (at + span) rest
+                  in
+                  go 0 0 rows
+        in
+        let apply view outcome =
+          ({ state with form_prompt = Some view }, outcome)
+        in
+        (match kind with
+         | `Drag | `Press `Left -> (
+             match option_at () with
+             | Some index ->
+                 apply (Form_present.select_option view index) None
+             | None -> (state, None))
+         | `Release -> (
+             match tab_at () with
+             | Some tab -> apply (Form_present.select_tab view tab) None
+             | None -> (
+                 match option_at () with
+                 | Some index ->
+                     let view = Form_present.select_option view index in
+                     let view, outcome =
+                       Form_present.confirm_option view
+                     in
+                     apply view outcome
+                 | None -> (state, None)))
+         | _ -> (state, None))
 
 let diff_view_setting state =
   match

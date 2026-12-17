@@ -10,7 +10,7 @@ let entry id name ?(favorite = false) ?recent_rank ?detail_text () :
     favorite;
     free = true;
     detail_text;
-    recent_rank;
+    recent_rank; favorite_rank = None;
   }
 
 let () =

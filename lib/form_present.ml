@@ -390,3 +390,12 @@ let display_value view (field : field) =
           | Json.Bool b -> string_of_bool b
           | Json.Number n -> n
           | _ -> ""))
+
+(* form.tsx mouse layer: option onMouseMove/onMouseDown selects,
+   onMouseUp selectOption (the Enter semantics); tab onMouseUp
+   selectTabFromMouse (jump straight to that field / review). *)
+let select_option view index = { view with selected = index }
+
+let select_tab view tab = focus_tab view tab
+
+let confirm_option view = step_view view Enter_key

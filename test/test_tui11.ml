@@ -117,7 +117,7 @@ let () =
         name = "Big Pickle";
         favorite = false;
         detail_text = None;
-        recent_rank = None;
+        recent_rank = None; favorite_rank = None;
         free = true;
       };
     ]

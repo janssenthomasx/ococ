@@ -70,7 +70,7 @@ let () =
       favorite = false;
       free = true;
       detail_text = None;
-      recent_rank = None;
+      recent_rank = None; favorite_rank = None;
     }
   in
   let data =

@@ -108,11 +108,15 @@ let model_detail (model : Models_catalog.model_info) =
 
 let models_of_catalog ?workspace_name (catalog : Models_catalog.catalog) =
   let preference = Model_preference.load () in
-  let is_favorite provider_id model_id =
-    List.exists
-      (fun (item : Model_preference.model) ->
-        item.provider_id = provider_id && item.model_id = model_id)
-      preference.favorite
+  let favorite_rank provider_id model_id =
+    let rec go index = function
+      | [] -> None
+      | (item : Model_preference.model) :: rest ->
+          if item.provider_id = provider_id && item.model_id = model_id
+          then Some index
+          else go (index + 1) rest
+    in
+    go 0 preference.favorite
   in
   let recent_rank provider_id model_id =
     let rec go index = function
@@ -154,7 +158,10 @@ let models_of_catalog ?workspace_name (catalog : Models_catalog.catalog) =
                provider_name = provider_name_of model.provider_id;
                model_id = model.model_id;
                name = model.name;
-               favorite = is_favorite model.provider_id model.model_id;
+               favorite =
+                 favorite_rank model.provider_id model.model_id <> None;
+               favorite_rank =
+                 favorite_rank model.provider_id model.model_id;
                detail_text = model_detail model;
                recent_rank = recent_rank model.provider_id model.model_id;
                free =
@@ -619,7 +626,7 @@ let tabs_scope_of settings_stored =
 let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_panel
     ?default_model
     ?workspace_name
-    ?(themes = Tui_themes.empty_registry) ?theme_name ?theme_mode ?screens
+    ?themes ?theme_name ?theme_mode ?screens
     ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
     ?(mcp_servers = []) ?plugin_failed ?(skills = Tui_dialogs.Loaded [])
@@ -643,10 +650,25 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
         | _ -> None)
     | None -> None
   in
+  (* context/theme.tsx onMount syncCustomThemes:
+     discoverThemes(configDirectories(config, cwd)) feeds
+     setCustomThemes; on failure the active theme falls back
+     to opencode. Explicit [themes] (tests) skips discovery. *)
+  let themes, theme_discovery_ok =
+    match themes with
+    | Some themes -> (themes, true)
+    | None ->
+        Tui_themes.discover_registry
+          ~config:(Global_paths.current ()).config ~cwd:directory
+  in
   let theme_name =
-    match theme_name with
-    | Some name -> name
-    | None -> Option.value (setting_string [ "theme"; "name" ]) ~default:"opencode"
+    if not theme_discovery_ok then "opencode"
+    else
+      match theme_name with
+      | Some name -> name
+      | None ->
+          Option.value (setting_string [ "theme"; "name" ])
+            ~default:"opencode"
   in
   let theme_mode =
     match theme_mode with
@@ -2277,7 +2299,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               let next, _ = Tui_app.step_term_event !state event in
               state := next;
               wait ()
-          | Some (`Mouse _) -> wait ()
+          | Some (`Mouse (kind, (x, y), _)) ->
+              (* form.tsx mouse: option hover/down selects, up
+                 confirms; tab up switches (see
+                 Tui_app.form_mouse_step) *)
+              let next, outcome =
+                Tui_app.form_mouse_step !state kind ~x ~y
+              in
+              state := next;
+              (match Tui_app.form_prompt_of !state with
+               | Some current -> view := current
+               | None -> ());
+              (match outcome with
+               | Some outcome -> finish outcome
+               | None -> wait ())
           | Some (#Notty.Unescape.event as event) ->
               let key =
                 if Tui_app.event_key_string event = Some "shift+tab"

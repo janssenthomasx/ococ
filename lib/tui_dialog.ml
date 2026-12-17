@@ -388,6 +388,7 @@ type model_entry = {
   free : bool;
   detail_text : string option; (* model-options.tsx ModelDetail facts *)
   recent_rank : int option; (* model-preference recent order *)
+  favorite_rank : int option; (* model-preference favorite order *)
 }
 
 (* dialog-model.tsx: title Select model, placeholder Search models,
@@ -475,7 +476,17 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
         ~search_text:(model.provider_name ^ " " ^ model.model_id)
         ()
     in
-    let favorites = List.filter (fun model -> model.favorite) models in
+    (* dialog-model.tsx toOptions(favorites): the Favorites
+       section follows local.model.favorite() order (most
+       recently favorited first), not server order *)
+    let favorites =
+      models
+      |> List.filter (fun model -> model.favorite)
+      |> List.sort (fun a b ->
+             compare
+               (Option.value a.favorite_rank ~default:max_int)
+               (Option.value b.favorite_rank ~default:max_int))
+    in
     let recents =
       models
       |> List.filter (fun model ->

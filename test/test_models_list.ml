@@ -10,7 +10,7 @@ let entry ~provider_id ~provider_name id name ?(favorite = false)
     favorite;
     free;
     detail_text = None;
-    recent_rank;
+    recent_rank; favorite_rank = None;
   }
 
 let () =

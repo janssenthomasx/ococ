@@ -55,7 +55,7 @@ let () =
       model_id = "mimo-v2.6-flash-free";
       name = "MiMo V2.6 Flash Free";
       favorite = false;
-      free = true; detail_text = None; recent_rank = None;
+      free = true; detail_text = None; recent_rank = None; favorite_rank = None;
     }
   in
   let state = Tui_app.set_models state [ entry ] in

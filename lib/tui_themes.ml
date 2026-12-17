@@ -922,7 +922,13 @@ let resolve_source ~name source mode =
   if Json.find "theme" source <> None then resolve_v1 ~name source mode
   else resolve_v2 ~name source mode
 
-let resolve registry name mode =
+let rec resolve registry name mode =
+  (* theme.tsx onError: a malformed/partial custom document is a
+     theme error with fallback, never a crash *)
+  try resolve_inner registry name mode
+  with Not_found -> Error ("Theme not found: " ^ name)
+
+and resolve_inner registry name mode =
   let custom name = List.assoc_opt name registry.custom in
   match name with
   | "system" -> (
@@ -981,6 +987,40 @@ let discover_themes directories =
         (themes, errors) files)
     ([], []) directories
   |> fun (themes, errors) -> (List.rev themes, List.rev errors)
+
+(* util/config-directories.ts configDirectories: the config
+   directory, then every ancestor .opencode from the filesystem
+   root down to cwd (later directories win in discoverThemes),
+   deduplicated. *)
+let config_directories ~config ~cwd =
+  let cwd =
+    if Filename.is_relative cwd then Filename.concat (Sys.getcwd ()) cwd
+    else cwd
+  in
+  let rec ancestors dir acc =
+    let parent = Filename.dirname dir in
+    if parent = dir then dir :: acc else ancestors parent (dir :: acc)
+  in
+  let directories =
+    config
+    :: List.map
+         (fun dir -> Filename.concat dir ".opencode")
+         (ancestors cwd [])
+  in
+  List.fold_left
+    (fun acc dir -> if List.mem dir acc then acc else acc @ [ dir ])
+    [] directories
+
+(* context/theme.tsx syncCustomThemes: discover, then
+   setCustomThemes (non-theme documents filtered); a discovery
+   failure (unparseable theme file) rejects the whole sync and
+   the active theme falls back to opencode with no customs. *)
+let discover_registry ~config ~cwd =
+  let themes, errors =
+    discover_themes (config_directories ~config ~cwd)
+  in
+  if errors <> [] then (empty_registry, false)
+  else (set_custom_themes empty_registry themes, true)
 
 (* --- system theme (system.ts) --- *)
 

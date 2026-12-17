@@ -86,7 +86,7 @@ let () =
       favorite = false;
       free = false;
       detail_text = None;
-      recent_rank = None;
+      recent_rank = None; favorite_rank = None;
     }
   in
   let session = Session.create_new ~title:"t" () in

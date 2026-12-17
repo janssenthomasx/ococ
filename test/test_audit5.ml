@@ -46,7 +46,7 @@ let free_models =
       model_id = "big-pickle";
       name = "Big Pickle";
       favorite = false;
-      free = true; detail_text = None; recent_rank = None;
+      free = true; detail_text = None; recent_rank = None; favorite_rank = None;
     };
     {
       Tui_dialog.provider_id = "opencode";
@@ -54,7 +54,7 @@ let free_models =
       model_id = "muse-ember-1.1-free";
       name = "Muse Ember 1.1 Free";
       favorite = false;
-      free = true; detail_text = None; recent_rank = None;
+      free = true; detail_text = None; recent_rank = None; favorite_rank = None;
     };
   ]
 

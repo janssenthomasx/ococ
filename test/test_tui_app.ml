@@ -65,7 +65,7 @@ let make_state ?(width = 160) ?(height = 30) () =
         model_id = "test-model";
         name = "Test Model";
         favorite = false;
-        free = false; detail_text = None; recent_rank = None;
+        free = false; detail_text = None; recent_rank = None; favorite_rank = None;
       };
       {
         Tui_dialog.provider_id = "other";
@@ -73,7 +73,7 @@ let make_state ?(width = 160) ?(height = 30) () =
         model_id = "big-1";
         name = "Big One";
         favorite = true;
-        free = false; detail_text = None; recent_rank = None;
+        free = false; detail_text = None; recent_rank = None; favorite_rank = None;
       };
     ]
   in
