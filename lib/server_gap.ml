@@ -34,6 +34,27 @@ type push_device = {
   mutable updated : int;
 }
 
+(* Browser tunnel gateway (core/experimental/browser-tunnel.ts):
+   single-use attachment-bound tickets, 30s TTL, at most 2048
+   pending. The binding's on_upgrade receives the binary socket and
+   returns its inbound message handler. *)
+type browser_socket = {
+  send_binary : string -> unit;
+  close : int -> string -> unit;
+  ping : unit -> unit;
+}
+
+type browser_binding = {
+  session_id : string;
+  connection_id : string;
+  generation : int;
+  directory : string;
+  workspace_id : string option;
+  protocol : int;
+  on_upgrade : browser_socket -> (string -> unit);
+  expires_at : int;
+}
+
 type state = {
   mutable auth : Server_auth.config;
   mutable machines_enabled : bool;
@@ -95,6 +116,11 @@ type state = {
      Json.t ->
      (string * string option * string option, string) result)
     option;
+  browser_tickets : (string, browser_binding) Hashtbl.t;
+  (* Client-hosted MCP servers attached over mcp.client sockets,
+     stacked by name; the most recent live one serves the name
+     (core/mcp/index.ts attach). *)
+  mcp_attached : (string, Mcp.socket_attach list ref) Hashtbl.t;
 }
 
 let record_event state type_ data =
@@ -191,6 +217,8 @@ let make_state ?(password = None) ?(machines_enabled = false)
     push_session_lookup = None;
     push_hook = None;
     automation_prompt = None;
+    browser_tickets = Hashtbl.create 16;
+    mcp_attached = Hashtbl.create 8;
   }
 
 let default_state = make_state ()
@@ -2249,6 +2277,306 @@ let shell_handler state request operation params =
       Some no_content
   | _ -> None
 
+(* --- WebSocket upgrade routes: browser tunnel + client MCP ---
+   handlers/experimental/browser-tunnel.ts and handlers/mcp.ts
+   mcp.client, taken over by the serve loop through socket_connect
+   (the plain-request handlers keep answering the empty-body
+   rejection statuses). *)
+
+let ws_directory state request =
+  match Http_server.query_param request "location[directory]" with
+  | Some directory when directory <> "" -> directory
+  | _ -> (
+      match Http_server.header request "x-opencode-directory" with
+      | Some directory when directory <> "" ->
+          Http_server.percent_decode directory
+      | _ -> state.directory)
+
+let browser_ticket_ttl_ms = 30_000
+let browser_max_pending_tickets = 2_048
+
+let browser_random_ticket () =
+  let bytes = Bytes.create 32 in
+  let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+  let rec fill offset =
+    if offset < 32 then
+      fill (offset + Unix.read fd bytes offset (32 - offset))
+  in
+  fill 0;
+  Unix.close fd;
+  Websocket.base64_encode (Bytes.to_string bytes)
+  |> String.map (function '+' -> '-' | '/' -> '_' | c -> c)
+  |> fun text ->
+  let len = ref (String.length text) in
+  while !len > 0 && text.[!len - 1] = '=' do
+    decr len
+  done;
+  String.sub text 0 !len
+
+(* BrowserTunnelGateway.issueTicket: sweep expired, cap pending,
+   32 random bytes base64url, expiresIn/protocol/path answer. *)
+let issue_browser_ticket state ~session_id ~connection_id ~generation
+    ~directory ?workspace_id ~on_upgrade () =
+  let now = now_ms () in
+  Hashtbl.filter_map_inplace
+    (fun _ binding ->
+      if binding.expires_at > now then Some binding else None)
+    state.browser_tickets;
+  if Hashtbl.length state.browser_tickets >= browser_max_pending_tickets
+  then Error "Too many pending browser tunnel upgrade tickets."
+  else
+    let ticket = browser_random_ticket () in
+    Hashtbl.replace state.browser_tickets ticket
+      {
+        session_id;
+        connection_id;
+        generation;
+        directory;
+        workspace_id;
+        protocol = 1;
+        on_upgrade;
+        expires_at = now + browser_ticket_ttl_ms;
+      };
+    Ok
+      (Json.Object
+         [
+           ("ticket", Json.String ticket);
+           ( "expiresIn",
+             Json.Number (string_of_int (browser_ticket_ttl_ms / 1000)) );
+           ("protocol", Json.Number "1");
+           ("path", Json.String "/api/experimental/browser/tunnel");
+         ])
+
+let revoke_browser_attachment state ~session_id ~connection_id ~generation =
+  Hashtbl.filter_map_inplace
+    (fun _ binding ->
+      if
+        binding.session_id = session_id
+        && binding.connection_id = connection_id
+        && binding.generation = generation
+      then None
+      else Some binding)
+    state.browser_tickets
+
+(* consumeTicket: expired tickets are removed; a binding mismatch
+   leaves the ticket in place; success is atomic single-use. *)
+let consume_browser_ticket state ~ticket ~directory ~session_id
+    ~connection_id ~protocol =
+  match Hashtbl.find_opt state.browser_tickets ticket with
+  | None -> None
+  | Some binding ->
+      if binding.expires_at <= now_ms () then begin
+        Hashtbl.remove state.browser_tickets ticket;
+        None
+      end
+      else if
+        binding.session_id <> session_id
+        || binding.connection_id <> connection_id
+        || binding.protocol <> protocol
+        || binding.directory <> directory
+      then None
+      else begin
+        Hashtbl.remove state.browser_tickets ticket;
+        Some binding
+      end
+
+let ws_empty status = { Http_server.status; headers = []; body = "" }
+
+let connect_browser_tunnel state request fd =
+  if not (Pty_socket.origin_allowed request) then Error (ws_empty 403)
+  else if
+    request.Http_server.method_ <> "GET"
+    || not (Machine_link.is_websocket_upgrade request)
+  then Error (ws_empty 400)
+  else if Http_server.query_param request "ticket" <> None then
+    Error (ws_empty 403)
+  else
+    let header_or_query header query =
+      match Http_server.header request header with
+      | Some value -> Some (String.trim value)
+      | None ->
+          Option.map String.trim (Http_server.query_param request query)
+    in
+    let ticket =
+      Option.map String.trim
+        (Http_server.header request "x-opencode-browser-ticket")
+    in
+    let session_id =
+      header_or_query "x-opencode-browser-session" "sessionID"
+    in
+    let connection_id =
+      header_or_query "x-opencode-browser-connection" "connectionID"
+    in
+    let protocol =
+      Option.bind
+        (header_or_query "x-opencode-browser-protocol" "protocol")
+        int_of_string_opt
+    in
+    match (ticket, session_id, connection_id, protocol) with
+    | Some ticket, Some session_id, Some connection_id, Some 1
+      when ticket <> "" && session_id <> "" && connection_id <> "" -> (
+        match
+          consume_browser_ticket state ~ticket
+            ~directory:(ws_directory state request)
+            ~session_id ~connection_id ~protocol:1
+        with
+        | None -> Error (ws_empty 403)
+        | Some binding -> (
+            match Http_server.header request "sec-websocket-key" with
+            | None -> Error (ws_empty 400)
+            | Some key ->
+                Http_server.write_all fd (Websocket.handshake_response key);
+                let conn_ref = ref None in
+                let pending = ref [] in
+                let enqueue frame =
+                  match !conn_ref with
+                  | Some conn -> Pty_socket.queue conn frame
+                  | None -> pending := !pending @ [ frame ]
+                in
+                let socket =
+                  {
+                    send_binary =
+                      (fun data ->
+                        enqueue (Websocket.binary_frame data));
+                    close =
+                      (fun code reason ->
+                        match !conn_ref with
+                        | Some conn ->
+                            Pty_socket.queue_close conn code reason
+                        | None ->
+                            enqueue
+                              (Websocket.close_frame ~reason code));
+                    ping =
+                      (fun () ->
+                        enqueue (Websocket.encode_frame Websocket.Ping ""));
+                  }
+                in
+                let on_message = binding.on_upgrade socket in
+                let conn =
+                  Pty_socket.make ~fd ~detach:(fun () -> ())
+                    ~on_message ~tick:(fun () -> ()) ~keepalive:None
+                in
+                conn_ref := Some conn;
+                List.iter (Pty_socket.queue conn) !pending;
+                Ok conn))
+    | _ -> Error (ws_empty 403)
+
+(* mcp.client: origin check, ticket consume when present, server
+   auth otherwise, then attach the client-hosted MCP server. The
+   handshake runs on its own thread (the serve loop keeps reading
+   frames, buffered until the transport starts); a failed attach
+   closes 1011 "attach failed" unless the client already left. *)
+let connect_mcp_client state ~password request fd =
+  if not (Pty_socket.origin_allowed request) then Error (ws_empty 403)
+  else
+    let name =
+      Option.value (Http_server.query_param request "name") ~default:""
+    in
+    let directory = ws_directory state request in
+    let ticket = Http_server.query_param request "ticket" in
+    let ticket_ok =
+      match ticket with
+      | Some ticket ->
+          Pty.Ticket.consume state.tickets
+            {
+              Pty.Ticket.pty_id = None;
+              mcp_client = Some name;
+              directory = Some directory;
+              workspace_id = None;
+            }
+            ticket
+      | None -> false
+    in
+    if ticket <> None && not ticket_ok then Error (ws_empty 403)
+    else if
+      ticket = None
+      && password <> None
+      && not (Http_server.authorized ?password request)
+    then Error (ws_empty 401)
+    else
+      match Http_server.header request "sec-websocket-key" with
+      | None -> Error (ws_empty 400)
+      | Some key ->
+          Http_server.write_all fd (Websocket.handshake_response key);
+          let conn_ref = ref None in
+          let pending_frames = ref [] in
+          let buffered = ref [] in
+          let attach_ref = ref None in
+          let deliver_ref = ref None in
+          let disconnected = ref false in
+          let enqueue frame =
+            match !conn_ref with
+            | Some conn -> Pty_socket.queue conn frame
+            | None -> pending_frames := !pending_frames @ [ frame ]
+          in
+          let stack =
+            match Hashtbl.find_opt state.mcp_attached name with
+            | Some stack -> stack
+            | None ->
+                let stack = ref [] in
+                Hashtbl.replace state.mcp_attached name stack;
+                stack
+          in
+          let detach () =
+            disconnected := true;
+            match !attach_ref with
+            | Some attach ->
+                stack :=
+                  List.filter (fun other -> other != attach) !stack;
+                attach.Mcp.ended ()
+            | None -> ()
+          in
+          let conn =
+            Pty_socket.make ~fd ~detach
+              ~on_message:(fun text ->
+                match !deliver_ref with
+                | Some deliver -> deliver text
+                | None -> buffered := !buffered @ [ text ])
+              ~tick:(fun () -> ()) ~keepalive:None
+          in
+          conn_ref := Some conn;
+          List.iter (Pty_socket.queue conn) !pending_frames;
+          ignore
+            (Thread.create
+               (fun () ->
+                 match
+                   Mcp.attach_socket ~directory ~name
+                     ~timeout_ms:30_000
+                     ~on_transport:(fun deliver _ended ->
+                       deliver_ref := Some deliver;
+                       let frames = !buffered in
+                       buffered := [];
+                       List.iter deliver frames)
+                     ~send:(fun text ->
+                       enqueue (Websocket.text_frame text))
+                     ()
+                 with
+                 | Ok attach ->
+                     if !disconnected then attach.Mcp.ended ()
+                     else begin
+                       attach_ref := Some attach;
+                       stack := attach :: !stack
+                     end
+                 | Error _ ->
+                     if not !disconnected then
+                       Pty_socket.queue_close conn 1011 "attach failed")
+               ());
+          Ok conn
+
+(* Attached client MCP tools for [name]: most recent live attach
+   serves the name; internal, never listed as a server. *)
+let mcp_attached_tools state name =
+  match Hashtbl.find_opt state.mcp_attached name with
+  | Some ({ contents = attach :: _ }) -> attach.Mcp.client.Mcp.listed_tools
+  | _ -> []
+
+let mcp_attached_call state name ~tool ~arguments =
+  match Hashtbl.find_opt state.mcp_attached name with
+  | Some ({ contents = attach :: _ }) ->
+      Mcp.tools_call ~timeout_ms:30_000 attach.Mcp.client ~name:tool
+        ~arguments
+  | _ -> Error ("MCP server not found: " ^ name)
+
 (* Websocket connect entry for the serve loop. Returns the live
    connection, or the HTTP response to send instead. *)
 let socket_connect state ~password request route params fd =
@@ -2264,6 +2592,10 @@ let socket_connect state ~password request route params fd =
         (Pty_socket.connect_persistent
            ~registry:(persistent_registry state) ~tickets:state.tickets
            ~password request pty_id fd)
+  | "experimental.browser.tunnel" ->
+      Some (connect_browser_tunnel state request fd)
+  | "experimental.mcp.client" ->
+      Some (connect_mcp_client state ~password request fd)
   | _ -> None
 
 (* --- fs / vcs / websearch / rpc / job / skill.file ---
@@ -3976,6 +4308,10 @@ let set_push_hook state hook =
   state.push_hook <- Some hook;
   state.push_watcher <- None
 
+let clear_push_hook state =
+  state.push_hook <- None;
+  state.push_watcher <- None
+
 let set_automation_prompt state hook = state.automation_prompt <- Some hook
 
 let push_watcher state =
@@ -5584,6 +5920,523 @@ let automation_not_found id =
     [ ("automationID", Json.String id) ]
     ("Automation not found: " ^ id)
 
+(* --- automation scheduling (automation/lifecycle.ts +
+   automation.ts firstDue/tick): a timer's nextDueAt is its pending
+   slot. create/edit compute the first slot (at instant, every =
+   now + interval, cron = next match), a scheduled run advances to
+   the first slot strictly after it ended (missed slots skipped,
+   every keeps its phase), resume keeps a future slot or an overdue
+   at (runs once late) and otherwise takes the next slot, expiry
+   ends a timer whose slot is late. The tick runs due active timers
+   in nextDueAt order. --- *)
+
+let automation_late_after_ms = 60_000
+
+(* Effect DurationFromString subset: "90 seconds", "5 minutes",
+   "2 hours", "1 day", "500 millis", also compact "90s"/"5m"/"2h". *)
+let automation_duration_ms text =
+  let text = String.trim (String.lowercase_ascii text) in
+  let units =
+    [
+      ("milliseconds", 1);
+      ("millisecond", 1);
+      ("millis", 1);
+      ("ms", 1);
+      ("seconds", 1000);
+      ("second", 1000);
+      ("secs", 1000);
+      ("sec", 1000);
+      ("s", 1000);
+      ("minutes", 60_000);
+      ("minute", 60_000);
+      ("mins", 60_000);
+      ("min", 60_000);
+      ("m", 60_000);
+      ("hours", 3_600_000);
+      ("hour", 3_600_000);
+      ("hrs", 3_600_000);
+      ("hr", 3_600_000);
+      ("h", 3_600_000);
+      ("days", 86_400_000);
+      ("day", 86_400_000);
+      ("d", 86_400_000);
+      ("weeks", 604_800_000);
+      ("week", 604_800_000);
+      ("w", 604_800_000);
+    ]
+  in
+  let rec go rest total found =
+    let rest = String.trim rest in
+    if rest = "" then if found then Some total else None
+    else
+      let i = ref 0 in
+      while
+        !i < String.length rest
+        && ((rest.[!i] >= '0' && rest.[!i] <= '9') || rest.[!i] = '.')
+      do
+        incr i
+      done;
+      if !i = 0 then None
+      else
+        match float_of_string_opt (String.sub rest 0 !i) with
+        | None -> None
+        | Some amount ->
+            let tail =
+              String.trim
+                (String.sub rest !i (String.length rest - !i))
+            in
+            let matched =
+              List.find_opt
+                (fun (unit, _) ->
+                  String.length tail >= String.length unit
+                  && String.sub tail 0 (String.length unit) = unit
+                  && (String.length tail = String.length unit
+                     || tail.[String.length unit] = ' '
+                     || (tail.[String.length unit] >= '0'
+                        && tail.[String.length unit] <= '9')))
+                units
+            in
+            (match matched with
+             | None -> None
+             | Some (unit, factor) ->
+                 go
+                   (String.sub tail (String.length unit)
+                      (String.length tail - String.length unit))
+                   (total + int_of_float (amount *. float_of_int factor))
+                   true)
+  in
+  go text 0 false
+
+(* Wall-clock helpers in a named zone via TZ + localtime/mktime
+   (the same mechanism session stats uses). *)
+let with_tz tz f =
+  let previous = Sys.getenv_opt "TZ" in
+  Unix.putenv "TZ" tz;
+  let result = f () in
+  (match previous with
+   | Some value -> Unix.putenv "TZ" value
+   | None -> Unix.putenv "TZ" "UTC");
+  result
+
+let automation_parse_at text tz now =
+  let text = String.trim text in
+  let lower = String.lowercase_ascii text in
+  if
+    String.length lower > 3
+    && String.sub lower 0 3 = "in "
+  then
+    Option.map
+      (fun ms -> now + ms)
+      (automation_duration_ms
+         (String.sub text 3 (String.length text - 3)))
+  else
+    (* ISO instant with offset/Z, or wall clock in tz. *)
+    let digits_from start count =
+      if start + count <= String.length text then
+        int_of_string_opt (String.sub text start count)
+      else None
+    in
+    match
+      ( digits_from 0 4,
+        digits_from 5 2,
+        digits_from 8 2,
+        digits_from 11 2,
+        digits_from 14 2 )
+    with
+    | Some year, Some month, Some day, Some hour, Some minute ->
+        let second = Option.value (digits_from 17 2) ~default:0 in
+        let millis =
+          if String.length text > 19 && text.[19] = '.' then
+            let frac = ref "" in
+            let i = ref 20 in
+            while
+              !i < String.length text
+              && text.[!i] >= '0' && text.[!i] <= '9'
+            do
+              frac := !frac ^ String.make 1 text.[!i];
+              incr i
+            done;
+            let padded = (!frac ^ "000") in
+            Option.value
+              (int_of_string_opt (String.sub padded 0 3))
+              ~default:0
+          else 0
+        in
+        let offset_ms =
+          if String.length text > 0 && text.[String.length text - 1] = 'Z'
+          then Some 0
+          else
+            (* trailing +HH:MM / -HH:MM *)
+            let len = String.length text in
+            if len >= 6 && (text.[len - 6] = '+' || text.[len - 6] = '-')
+            then
+              match
+                ( int_of_string_opt (String.sub text (len - 5) 2),
+                  int_of_string_opt (String.sub text (len - 2) 2) )
+              with
+              | Some oh, Some om ->
+                  let sign = if text.[len - 6] = '+' then 1 else -1 in
+                  Some (sign * ((oh * 60) + om) * 60_000)
+              | _ -> None
+            else None
+        in
+        let tm : Unix.tm =
+          {
+            tm_sec = second;
+            tm_min = minute;
+            tm_hour = hour;
+            tm_mday = day;
+            tm_mon = month - 1;
+            tm_year = year - 1900;
+            tm_wday = 0;
+            tm_yday = 0;
+            tm_isdst = false;
+          }
+        in
+        (match offset_ms with
+         | Some offset ->
+             let epoch, _ = with_tz "UTC" (fun () -> Unix.mktime tm) in
+             Some ((int_of_float epoch * 1000) + millis - offset)
+         | None ->
+             let epoch, _ = with_tz tz (fun () -> Unix.mktime tm) in
+             Some ((int_of_float epoch * 1000) + millis))
+    | _ -> None
+
+(* Cron: 5 fields (minute hour day-of-month month day-of-week) or 6
+   with leading seconds. Lists, ranges, steps, names. The original
+   rejects expressions matching more than once a minute. *)
+let automation_cron_fields expr =
+  let names =
+    [
+      ("jan", 1); ("feb", 2); ("mar", 3); ("apr", 4); ("may", 5);
+      ("jun", 6); ("jul", 7); ("aug", 8); ("sep", 9); ("oct", 10);
+      ("nov", 11); ("dec", 12); ("sun", 0); ("mon", 1); ("tue", 2);
+      ("wed", 3); ("thu", 4); ("fri", 5); ("sat", 6);
+    ]
+  in
+  let value_of token =
+    match int_of_string_opt token with
+    | Some value -> Some value
+    | None -> List.assoc_opt (String.lowercase_ascii token) names
+  in
+  let parse_field field lo hi =
+    let values = ref [] in
+    let ok = ref true in
+    List.iter
+      (fun part ->
+        if !ok then
+          let base, step =
+            match String.split_on_char '/' part with
+            | [ base ] -> (base, 1)
+            | [ base; step ] -> (
+                match int_of_string_opt step with
+                | Some step when step > 0 -> (base, step)
+                | _ ->
+                    ok := false;
+                    (base, 1))
+            | _ ->
+                ok := false;
+                (part, 1)
+          in
+          let range =
+            if base = "*" then Some (lo, hi)
+            else
+              match String.split_on_char '-' base with
+              | [ single ] ->
+                  Option.map (fun value -> (value, value)) (value_of single)
+              | [ first; last ] -> (
+                  match (value_of first, value_of last) with
+                  | Some first, Some last -> Some (first, last)
+                  | _ -> None)
+              | _ -> None
+          in
+          match range with
+          | None -> ok := false
+          | Some (first, last) ->
+              if first < lo || last > hi || first > last then ok := false
+              else
+                let value = ref first in
+                while !value <= last do
+                  values := !value :: !values;
+                  value := !value + step
+                done)
+      (String.split_on_char ',' field);
+    if !ok then Some !values else None
+  in
+  match
+    String.split_on_char ' ' (String.trim expr)
+    |> List.filter (fun part -> part <> "")
+  with
+  | [ minute; hour; dom; month; dow ] -> (
+      match
+        ( parse_field minute 0 59,
+          parse_field hour 0 23,
+          parse_field dom 1 31,
+          parse_field month 1 12,
+          parse_field dow 0 7 )
+      with
+      | Some minutes, Some hours, Some doms, Some months, Some dows ->
+          Ok
+            ( [ 0 ],
+              minutes,
+              hours,
+              doms,
+              months,
+              List.map (fun day -> if day = 7 then 0 else day) dows,
+              dom <> "*",
+              dow <> "*" )
+      | _ -> Error ("Invalid cron expression: " ^ expr))
+  | [ second; minute; hour; dom; month; dow ] -> (
+      match
+        ( parse_field second 0 59,
+          parse_field minute 0 59,
+          parse_field hour 0 23,
+          parse_field dom 1 31,
+          parse_field month 1 12,
+          parse_field dow 0 7 )
+      with
+      | Some seconds, Some minutes, Some hours, Some doms, Some months,
+        Some dows ->
+          if List.length (List.sort_uniq compare seconds) <> 1 then
+            Error "cron must run at most once a minute"
+          else
+            Ok
+              ( seconds,
+                minutes,
+                hours,
+                doms,
+                months,
+                List.map (fun day -> if day = 7 then 0 else day) dows,
+                dom <> "*",
+                dow <> "*" )
+      | _ -> Error ("Invalid cron expression: " ^ expr))
+  | _ -> Error ("Invalid cron expression: " ^ expr)
+
+let automation_next_cron expr tz now =
+  match automation_cron_fields expr with
+  | Error _ as error -> error
+  | Ok (seconds, minutes, hours, doms, months, dows, dom_set, dow_set) ->
+      let second = List.hd seconds in
+      (* Scan minute slots in tz from the next minute boundary;
+         four years of minutes bounds never-matching expressions. *)
+      let start = (now / 60_000 + 1) * 60_000 in
+      let rec scan slot remaining =
+        if remaining <= 0 then Error ("cron never runs: " ^ expr)
+        else
+          let tm =
+            with_tz tz (fun () ->
+                Unix.localtime (float_of_int slot /. 1000.))
+          in
+          let dom_match = List.mem tm.Unix.tm_mday doms in
+          let dow_match = List.mem tm.Unix.tm_wday dows in
+          let day_match =
+            if dom_set && dow_set then dom_match || dow_match
+            else dom_match && dow_match
+          in
+          if
+            List.mem tm.Unix.tm_min minutes
+            && List.mem tm.Unix.tm_hour hours
+            && List.mem (tm.Unix.tm_mon + 1) months
+            && day_match
+          then Ok (slot + (second * 1000))
+          else scan (slot + 60_000) (remaining - 1)
+      in
+      (* A slot in the current minute but after now also counts when
+         its second is still ahead. *)
+      let current_minute = now / 60_000 * 60_000 in
+      if current_minute + (second * 1000) > now then
+        match scan current_minute 1 with
+        | Ok _ as ok -> ok
+        | Error _ -> scan start (4 * 366 * 24 * 60)
+      else scan start (4 * 366 * 24 * 60)
+
+(* firstDue: the new trigger's first slot, or an InvalidError reason
+   exactly as automation.ts words it. Event triggers have no slot. *)
+let automation_first_due trigger action tz now =
+  match string_field trigger "type" with
+  | Some "at" -> (
+      let at = Option.value (string_field trigger "at") ~default:"" in
+      match automation_parse_at at tz now with
+      | None -> Error ("Invalid time: " ^ at)
+      | Some due when due <= now -> Error ("Time is in the past: " ^ at)
+      | Some due -> Ok (Some due))
+  | Some "every" -> (
+      let every = Option.value (string_field trigger "every") ~default:"" in
+      match automation_duration_ms every with
+      | None -> Error ("Invalid duration: " ^ every)
+      | Some interval ->
+          let code = string_field action "type" = Some "code" in
+          if interval < if code then 15_000 else 60_000 then
+            Error
+              (if code then "every must be at least 15 seconds"
+               else "every must be at least 1 minute")
+          else Ok (Some (now + interval)))
+  | Some "cron" -> (
+      let cron = Option.value (string_field trigger "cron") ~default:"" in
+      match automation_next_cron cron tz now with
+      | Error message -> Error message
+      | Ok due -> Ok (Some due))
+  | Some "event" -> Ok None
+  | _ -> Error "Invalid trigger"
+
+(* following: first slot strictly after [ended]; undefined for at. *)
+let automation_following trigger tz phase ended =
+  match string_field trigger "type" with
+  | Some "every" -> (
+      match
+        Option.bind (string_field trigger "every") automation_duration_ms
+      with
+      | Some interval when interval > 0 ->
+          Some (phase + (((ended - phase) / interval) + 1) * interval)
+      | _ -> None)
+  | Some "cron" -> (
+      match string_field trigger "cron" with
+      | Some cron -> (
+          match automation_next_cron cron tz ended with
+          | Ok due -> Some due
+          | Error _ -> None)
+      | None -> None)
+  | _ -> None
+
+let automation_expires_at item =
+  Option.bind (Json.find "expires" item) Json.as_int
+
+let automation_set_next_due item next_due =
+  let fields =
+    match item with Json.Object fields -> fields | _ -> []
+  in
+  let fields = List.remove_assoc "nextDueAt" fields in
+  Json.Object
+    (fields
+    @
+    match next_due with
+    | Some due -> [ ("nextDueAt", Json.Number (string_of_int due)) ]
+    | None -> [])
+
+(* Run one due automation and settle its schedule. Returns the
+   updated item. *)
+let automation_run_scheduled state item ~now =
+  let due =
+    Option.value
+      (Option.bind (Json.find "nextDueAt" item) Json.as_int)
+      ~default:now
+  in
+  let expires = automation_expires_at item in
+  if
+    (match expires with Some expires -> now > expires | None -> false)
+    && now - due >= automation_late_after_ms
+  then
+    merge
+      (Json.Object
+         [
+           ("status", Json.String "done");
+           ("lastOutcome", Json.String "expired");
+         ])
+      (automation_set_next_due item None)
+  else
+    let run_count =
+      Option.value
+        (Option.bind (Json.find "runCount" item) Json.as_int)
+        ~default:0
+    in
+    let run_number = run_count + 1 in
+    let outcome, output, message_id, state_update, done_ =
+      match automation_execute state item ~run_number with
+      | Ok (outcome, output, message_id, state_update, done_) ->
+          let outcome =
+            if outcome = "fired" && now - due >= automation_late_after_ms
+            then "late"
+            else outcome
+          in
+          (outcome, output, message_id, state_update, done_)
+      | Error message ->
+          ("failed", Some (bounded_output message), None, None, false)
+    in
+    let ended = now_ms () in
+    let trigger =
+      Option.value (Json.find "trigger" item) ~default:Json.Null
+    in
+    let tz = Option.value (string_field item "tz") ~default:"UTC" in
+    let next = automation_following trigger tz due ended in
+    let finished =
+      done_
+      || next = None
+      ||
+      match (expires, next) with
+      | Some expires, Some next -> next > expires
+      | _ -> false
+    in
+    let updated =
+      merge
+        (Json.Object
+           ([
+              ("runCount", Json.Number (string_of_int run_number));
+              ("lastRunAt", Json.Number (string_of_int now));
+              ("lastOutcome", Json.String outcome);
+            ]
+           @ (match output with
+              | Some output -> [ ("lastOutput", Json.String output) ]
+              | None -> [])
+           @ (match message_id with
+              | Some id -> [ ("lastMessageID", Json.String id) ]
+              | None -> [])
+           @ (match state_update with
+              | Some value -> [ ("state", value) ]
+              | None -> [])
+           @ if finished then [ ("status", Json.String "done") ] else []))
+        item
+    in
+    automation_set_next_due updated (if finished then None else next)
+
+(* Scheduler tick: run every due active timer in nextDueAt order.
+   Event watches and paused/done automations never run here. *)
+let automation_tick state ~now =
+  if not (flag_enabled state "automations") then []
+  else
+    let automations = collection state "automation" in
+    let due =
+      !automations
+      |> List.filter (fun item ->
+             string_field item "status" = Some "active"
+             &&
+             match Option.bind (Json.find "nextDueAt" item) Json.as_int with
+             | Some due -> due <= now
+             | None -> false)
+      |> List.sort (fun a b ->
+             compare
+               (Option.bind (Json.find "nextDueAt" a) Json.as_int)
+               (Option.bind (Json.find "nextDueAt" b) Json.as_int))
+    in
+    List.map
+      (fun item ->
+        let id = string_field item "id" in
+        (* Re-read: an earlier run in this tick may have replaced it. *)
+        let current =
+          List.find_opt
+            (fun candidate -> string_field candidate "id" = id)
+            !automations
+        in
+        match current with
+        | Some current
+          when string_field current "status" = Some "active"
+               &&
+               (match
+                  Option.bind (Json.find "nextDueAt" current) Json.as_int
+                with
+                | Some due -> due <= now
+                | None -> false) ->
+            let updated = automation_run_scheduled state current ~now in
+            automations :=
+              List.map
+                (fun candidate ->
+                  if string_field candidate "id" = id then updated
+                  else candidate)
+                !automations;
+            persist_automation state updated;
+            updated
+        | _ -> item)
+      due
+
 let automation_handler state request operation params =
   match automations_disabled state with
   | Some response -> Some response
@@ -5634,6 +6487,15 @@ let automation_handler state request operation params =
                       (invalid ~kind:"automation"
                          ("Directory does not exist: " ^ directory))
                   else
+                    let tz =
+                      Option.value
+                        (Option.bind (Json.find "tz" trigger) Json.as_string)
+                        ~default:"UTC"
+                    in
+                    (match automation_first_due trigger action tz now with
+                    | Error reason ->
+                        Some (invalid ~kind:"automation" reason)
+                    | Ok first_due ->
                     let info =
                       Json.Object
                         ([
@@ -5648,15 +6510,18 @@ let automation_handler state request operation params =
                         @ [
                             ("directory", Json.String directory);
                             ("trigger", trigger);
-                            ( "tz",
-                              Json.String
-                                (Option.value
-                                   (Option.bind
-                                      (Json.find "tz" trigger)
-                                      Json.as_string)
-                                   ~default:"UTC") );
+                            ("tz", Json.String tz);
                             ("action", action);
                             ("status", Json.String "active");
+                          ]
+                        @ (match first_due with
+                           | Some due ->
+                               [
+                                 ( "nextDueAt",
+                                   Json.Number (string_of_int due) );
+                               ]
+                           | None -> [])
+                        @ [
                             ("runCount", Json.Number "0");
                             ( "time",
                               Json.Object
@@ -5668,7 +6533,7 @@ let automation_handler state request operation params =
                     in
                     automations := !automations @ [ info ];
                     persist_automation state info;
-                    Some (data info)
+                    Some (data info))
               | _ ->
                   Some
                     (invalid ~kind:"automation"
@@ -5699,10 +6564,45 @@ let automation_handler state request operation params =
           | Some item -> (
               match parse_body request with
               | Error response -> Some response
-              | Ok payload ->
+              | Ok payload -> (
                   let updated = merge payload item in
-                  replace updated;
-                  Some (data updated)))
+                  match Json.find "trigger" payload with
+                  | Some trigger
+                    when Json.find "trigger" item <> Some trigger -> (
+                      let action =
+                        Option.value (Json.find "action" updated)
+                          ~default:Json.Null
+                      in
+                      let tz =
+                        Option.value
+                          (Option.bind (Json.find "tz" trigger)
+                             Json.as_string)
+                          ~default:
+                            (Option.value (string_field item "tz")
+                               ~default:"UTC")
+                      in
+                      match
+                        automation_first_due trigger action tz (now_ms ())
+                      with
+                      | Error reason ->
+                          Some (invalid ~kind:"automation" reason)
+                      | Ok first_due ->
+                          let updated =
+                            automation_set_next_due
+                              (merge
+                                 (Json.Object
+                                    [
+                                      ("tz", Json.String tz);
+                                      ("status", Json.String "active");
+                                    ])
+                                 updated)
+                              first_due
+                          in
+                          replace updated;
+                          Some (data updated))
+                  | _ ->
+                      replace updated;
+                      Some (data updated))))
       | "experimental.automation.pause"
       | "experimental.automation.resume" -> (
           match find () with
@@ -5722,6 +6622,48 @@ let automation_handler state request operation params =
                     merge
                       (Json.Object [ ("status", Json.String status) ])
                       item
+                  in
+                  let updated =
+                    if status <> "active" then updated
+                    else
+                      (* lifecycle.resume: keep a future slot or an
+                         overdue at; otherwise the next slot. Done
+                         when that passes expiry or already expired. *)
+                      let now = now_ms () in
+                      let trigger =
+                        Option.value (Json.find "trigger" item)
+                          ~default:Json.Null
+                      in
+                      let tz =
+                        Option.value (string_field item "tz")
+                          ~default:"UTC"
+                      in
+                      match
+                        Option.bind (Json.find "nextDueAt" item)
+                          Json.as_int
+                      with
+                      | None -> updated
+                      | Some due ->
+                          let next =
+                            if due > now then due
+                            else
+                              Option.value
+                                (automation_following trigger tz due now)
+                                ~default:due
+                          in
+                          let expires = automation_expires_at item in
+                          if
+                            (match expires with
+                             | Some expires -> next > expires || now > expires
+                             | None -> false)
+                          then
+                            automation_set_next_due
+                              (merge
+                                 (Json.Object
+                                    [ ("status", Json.String "done") ])
+                                 updated)
+                              None
+                          else automation_set_next_due updated (Some next)
                   in
                   replace updated;
                   Some (data updated)))

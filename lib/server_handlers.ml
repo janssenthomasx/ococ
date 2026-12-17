@@ -1589,6 +1589,58 @@ let session_synthetic ctx request params =
               in
               Ok (data_response (Session_deep.inbox_item_json item))))
 
+(* ShellResult.userNotification (core/shell/result.ts): the
+   synthetic text/metadata recorded when a user shell command ends,
+   and the failed-to-start synthetic. *)
+let shell_user_notification (info : Shell_registry.info) output_text =
+  let exit = info.Shell_registry.exit in
+  let no_output =
+    if exit = Some 0 then "(no output, exit code 0)" else "(no output)"
+  in
+  let status =
+    if info.Shell_registry.status = "killed" then Some "Cancelled"
+    else if exit = Some 0 then None
+    else
+      Some
+        (match (exit, info.Shell_registry.signal) with
+         | Some code, _ -> "Exit code: " ^ string_of_int code
+         | None, Some signal -> "Exit code: unknown (" ^ signal ^ ")"
+         | None, None -> "Exit code: unknown")
+  in
+  let body =
+    [ (if output_text = "" then no_output else output_text) ]
+    @ (match status with Some status -> [ status ] | None -> [])
+    |> String.concat "\n\n"
+  in
+  let state =
+    if info.Shell_registry.status = "killed" then "cancelled"
+    else "completed"
+  in
+  let text =
+    "The following shell command was executed by the user:\n"
+    ^ Printf.sprintf
+        "<background-result kind=\"shell\" id=\"%s\" state=\"%s\" \
+         command=\"%s\">\n%s\n</background-result>"
+        info.Shell_registry.id state info.Shell_registry.command body
+  in
+  let metadata =
+    Json.Object
+      ([
+         ("source", Json.String "shell");
+         ("shellID", Json.String info.Shell_registry.id);
+         ("state", Json.String state);
+         ("truncated", Json.Bool false);
+       ]
+      @ (match exit with
+         | Some code -> [ ("exit", Json.Number (string_of_int code)) ]
+         | None -> [])
+      @
+      match info.Shell_registry.signal with
+      | Some signal -> [ ("signal", Json.String signal) ]
+      | None -> [])
+  in
+  (text, metadata)
+
 let session_shell ctx request params =
   with_session ctx params (fun session_id session ->
       if session.Session.time_archived <> None then
@@ -1600,14 +1652,120 @@ let session_shell ctx request params =
         | None ->
             Error (invalid_request ~field:"command" "command is required")
         | Some command ->
+            (* Session.shell (core/session/session.ts): start on the
+               shell registry (timeout 0, background metadata),
+               publish session.shell.started, wait for the terminal
+               state, publish session.shell.ended with the 1MiB
+               output preview, then admit the synthetic user
+               notification (resume false). A start failure admits
+               the error synthetic and answers ServiceUnavailable. *)
             let directory = (location_of ctx session).directory in
-            let code, _stdout, _stderr =
-              Server_gap.run_capture
-                [| "/bin/sh"; "-c"; "cd " ^ Filename.quote directory
-                   ^ " && " ^ command |]
+            let registry =
+              Server_gap.shell_registry Server_gap.default_state
             in
-            ignore code;
-            Ok no_content)
+            let admit_synthetic text description metadata =
+              let id = Message.create_id () in
+              ignore
+                (Session_deep.admit ctx.deep ~session_id ~id
+                   ~kind:"synthetic"
+                   ~payload:
+                     (Json.Object
+                        ([
+                           ("text", Json.String text);
+                           ("metadata", metadata);
+                         ]
+                        @
+                        match description with
+                        | Some description ->
+                            [ ("description", Json.String description) ]
+                        | None -> []))
+                   ~delivery:"steer"
+                   ~admitted_after:
+                     (List.length (Session.history session)))
+            in
+            (match
+               Shell_registry.create registry
+                 {
+                   Shell_registry.command;
+                   cwd = Some directory;
+                   timeout_ms = None;
+                   metadata =
+                     Json.Object
+                       [
+                         ("sessionID", Json.String session_id);
+                         ("background", Json.Bool true);
+                       ];
+                 }
+             with
+             | Error message ->
+                 admit_synthetic
+                   ("User shell command failed to start:\n" ^ command
+                    ^ "\n\n" ^ message)
+                   (Some command)
+                   (Json.Object
+                      [
+                        ("source", Json.String "shell");
+                        ("state", Json.String "error");
+                      ]);
+                 Error
+                   (error "ServiceUnavailableError"
+                      [ ("service", Json.String "shell") ]
+                      message)
+             | Ok info ->
+                 Server_gap.record_event Server_gap.default_state
+                   "session.shell.started"
+                   (Json.Object
+                      [
+                        ("sessionID", Json.String session_id);
+                        ("shell", Shell_registry.info_json info);
+                      ]);
+                 let rec wait () =
+                   match Shell_registry.get registry info.Shell_registry.id with
+                   | Some current
+                     when current.Shell_registry.status = "running" ->
+                       Unix.sleepf 0.01;
+                       wait ()
+                   | Some current -> current
+                   | None -> info
+                 in
+                 let terminal = wait () in
+                 let preview =
+                   match
+                     Shell_registry.output registry
+                       info.Shell_registry.id ~cursor:(Some 0)
+                       ~limit:(Some (1024 * 1024))
+                   with
+                   | Some output -> output
+                   | None ->
+                       Json.Object
+                         [
+                           ( "output",
+                             Json.String
+                               "Shell command output is no longer \
+                                available." );
+                           ("cursor", Json.Number "45");
+                           ("size", Json.Number "45");
+                           ("truncated", Json.Bool false);
+                         ]
+                 in
+                 Server_gap.record_event Server_gap.default_state
+                   "session.shell.ended"
+                   (Json.Object
+                      [
+                        ("sessionID", Json.String session_id);
+                        ("shell", Shell_registry.info_json terminal);
+                        ("output", preview);
+                      ]);
+                 let output_text =
+                   match Json.find "output" preview with
+                   | Some (Json.String text) -> text
+                   | _ -> ""
+                 in
+                 let text, metadata =
+                   shell_user_notification terminal output_text
+                 in
+                 admit_synthetic text None metadata;
+                 Ok no_content))
 
 let session_wait ctx params =
   with_session ctx params (fun _session_id _session -> Ok no_content)
@@ -1773,77 +1931,76 @@ let session_asset ctx request params =
                     ]
                   else []))))
 
+let session_log_frame session_id (event : Sqlite_store.durable_event) =
+  "data: "
+  ^ Json.to_string
+      (Json.Object
+         [
+           ("id", Json.String event.event_id);
+           ("type", Json.String event.type_);
+           ("aggregateID", Json.String session_id);
+           ("seq", Json.Number (string_of_int event.seq));
+           ("created", Json.Number (Int64.to_string event.created));
+           ("data", event.data);
+         ])
+  ^ "\n\n"
+
+(* Replay frames + watermark for session.log; the serve loop's
+   follow tail reuses the frame shape for live durable rows. *)
+let session_log_replay session_id after =
+  match Server_gap.db_of Server_gap.default_state with
+  | None -> ([], None)
+  | Some db ->
+      let watermark = Sqlite_store.event_latest_seq db session_id in
+      let rec read cursor acc =
+        let page =
+          Sqlite_store.event_log_read db ~aggregate_id:session_id
+            ~after:cursor ~limit:512 ()
+        in
+        match page with
+        | [] -> List.rev acc
+        | _ ->
+            let last = List.nth page (List.length page - 1) in
+            let acc = List.rev_append page acc in
+            (match watermark with
+             | Some target when last.Sqlite_store.seq >= target ->
+                 List.rev acc
+             | _ -> read last.Sqlite_store.seq acc)
+      in
+      (read after [], watermark)
+
+let session_log_synced_frame session_id watermark =
+  "data: "
+  ^ Json.to_string
+      (Json.Object
+         ([
+            ("type", Json.String "log.synced");
+            ("aggregateID", Json.String session_id);
+          ]
+         @
+         match watermark with
+         | Some seq when seq >= 0 ->
+             [ ("seq", Json.Number (string_of_int seq)) ]
+         | _ -> []))
+  ^ "\n\n"
+
 let session_log ctx request params =
   with_session ctx params (fun session_id _session ->
       (* bus.ts log: replay durable rows with seq > after (default
          -1) through the captured watermark, then one log.synced
          marker (seq omitted when the log is empty). follow=true
-         subscribes before reading in the original; this handler
-         returns a complete body, so follow replays the same
-         watermark and the live tail rides /api/event. *)
+         is taken over by the serve loop (server_events), which
+         replays the same watermark then tails live durable rows;
+         this handler answers the replay alone. *)
       let after =
         Option.value
           (Option.bind (Http_server.query_param request "after")
              int_of_string_opt)
           ~default:(-1)
       in
-      let events, watermark =
-        match Server_gap.db_of Server_gap.default_state with
-        | None -> ([], None)
-        | Some db ->
-            let watermark =
-              Sqlite_store.event_latest_seq db session_id
-            in
-            let rec read cursor acc =
-              let page =
-                Sqlite_store.event_log_read db ~aggregate_id:session_id
-                  ~after:cursor ~limit:512 ()
-              in
-              match page with
-              | [] -> List.rev acc
-              | _ ->
-                  let last = List.nth page (List.length page - 1) in
-                  let acc = List.rev_append page acc in
-                  (match watermark with
-                   | Some target when last.Sqlite_store.seq >= target ->
-                       List.rev acc
-                   | _ -> read last.Sqlite_store.seq acc)
-            in
-            (read after [], watermark)
-      in
-      let frames =
-        List.map
-          (fun (event : Sqlite_store.durable_event) ->
-            "data: "
-            ^ Json.to_string
-                (Json.Object
-                   [
-                     ("id", Json.String event.event_id);
-                     ("type", Json.String event.type_);
-                     ("aggregateID", Json.String session_id);
-                     ("seq", Json.Number (string_of_int event.seq));
-                     ( "created",
-                       Json.Number (Int64.to_string event.created) );
-                     ("data", event.data);
-                   ])
-            ^ "\n\n")
-          events
-      in
-      let synced =
-        "data: "
-        ^ Json.to_string
-            (Json.Object
-               ([
-                  ("type", Json.String "log.synced");
-                  ("aggregateID", Json.String session_id);
-                ]
-               @
-               match watermark with
-               | Some seq when seq >= 0 ->
-                   [ ("seq", Json.Number (string_of_int seq)) ]
-               | _ -> []))
-        ^ "\n\n"
-      in
+      let events, watermark = session_log_replay session_id after in
+      let frames = List.map (session_log_frame session_id) events in
+      let synced = session_log_synced_frame session_id watermark in
       Ok
         {
           Http_server.status = 200;

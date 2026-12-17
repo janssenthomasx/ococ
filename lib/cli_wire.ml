@@ -655,7 +655,10 @@ let load_plugins ~install ~config_directories ~config_directory ~entries
               plan.items;
         }
   in
-  if plan.items = [] then (agents, catalog, commands, None, None)
+  if plan.items = [] then begin
+    Server_gap.clear_push_hook Server_gap.default_state;
+    (agents, catalog, commands, None, None)
+  end
   else
     (* Feed the seeded registries as the transform registry seed
        (core/state.ts initial state), so apply_snapshot merges over
@@ -710,6 +713,59 @@ let load_plugins ~install ~config_directories ~config_directory ~entries
                 | None -> default_model ))
         (agents, catalog, commands, None) wiring.plugins
     in
+    (* Push hook (plugin/host.ts push + push/watcher.ts): when a
+       plugin registered push/send, watcher notifications thread
+       through it; only title/body/attention/data are the hook's to
+       change, skip drops the send. No hook = inline send. *)
+    if Plugin_wiring.has_hook_point wiring ~domain:"push" ~name:"send"
+    then
+      Server_gap.set_push_hook Server_gap.default_state
+        (fun (notification : Push_sender.notification) ->
+          let event =
+            Json.Object
+              [
+                ("id", Json.String notification.id);
+                ("type", Json.String notification.type_);
+                ("sessionID", Json.String notification.session_id);
+                ("directory", Json.String notification.directory);
+                ("time", Json.Number (string_of_int notification.time));
+                ("title", Json.String notification.title);
+                ("body", Json.String notification.body);
+                ("data", notification.data);
+                ("attention", Json.Bool notification.attention);
+                ("skip", Json.Bool false);
+              ]
+          in
+          match
+            Plugin_wiring.trigger wiring ~domain:"push" ~name:"send"
+              event
+          with
+          | Error message -> Error message
+          | Ok edited -> (
+              match Json.find "skip" edited with
+              | Some (Json.Bool true) -> Ok None
+              | _ ->
+                  let string name fallback =
+                    match Json.find name edited with
+                    | Some (Json.String value) -> value
+                    | _ -> fallback
+                  in
+                  Ok
+                    (Some
+                       {
+                         notification with
+                         Push_sender.title =
+                           string "title" notification.title;
+                         body = string "body" notification.body;
+                         attention =
+                           (match Json.find "attention" edited with
+                            | Some (Json.Bool value) -> value
+                            | _ -> notification.attention);
+                         data =
+                           Option.value (Json.find "data" edited)
+                             ~default:notification.data;
+                       })))
+    else Server_gap.clear_push_hook Server_gap.default_state;
     (agents, catalog, commands, default_model, Some wiring)
 
 (* ---------- worktree start command (project row commands.start) ---------- *)

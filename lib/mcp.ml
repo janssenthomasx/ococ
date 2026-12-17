@@ -1317,6 +1317,8 @@ let send_json client value =
 let exited_message client =
   drain_stderr client;
   let code =
+    if client.pid <= 0 then None
+    else
     match Unix.waitpid [ Unix.WNOHANG ] client.pid with
     | 0, _ -> None
     | _, Unix.WEXITED code -> Some code
@@ -3022,6 +3024,10 @@ let close client =
     client.listen_kinds <- [];
     fail_all_pending client "Connection closed";
     (try Unix.close client.stdin with _ -> ());
+    if client.pid <= 0 then begin
+      (try Unix.close client.stdout with _ -> ());
+      (try Unix.close client.stderr with _ -> ())
+    end else begin
     let deadline = Unix.gettimeofday () +. 2.0 in
     let rec wait () =
       match Unix.waitpid [ Unix.WNOHANG ] client.pid with
@@ -3055,6 +3061,7 @@ let close client =
     wait ();
     (try Unix.close client.stdout with _ -> ());
     (try Unix.close client.stderr with _ -> ())
+    end
   end
 
 let advertised client capability =
@@ -3152,6 +3159,143 @@ let tools_list ?(codemode = true) ~timeout_ms client =
           Ok acc
     in
     page None []
+
+
+(* --- client-hosted attach over an incoming socket
+   (core/src/mcp/socket-client.ts + index.ts attach): the client app
+   runs the MCP server, opencode runs the MCP client over a
+   connection the client opened. One JSON-RPC message per text
+   frame, no batching; frames before start are buffered by the
+   caller. Here the socket is bridged through a socketpair so the
+   ordinary client reader/writer own the protocol: [deliver] feeds
+   one inbound frame, outbound lines go to [send]. Attach runs the
+   same negotiation as a local connect (discover probe, legacy
+   initialize fallback) and lists tools; a failed attach closes
+   the transport before reporting, like the original. --- *)
+
+type socket_attach = {
+  client : client;
+  deliver : string -> unit;
+  ended : unit -> unit;
+}
+
+let attach_socket ?(version = "unknown") ?elicitation ?on_tools_changed
+    ?on_close ?on_transport ~directory ~name ~timeout_ms ~send () =
+  let ours, theirs = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
+  let stderr_read, stderr_write = Unix.pipe () in
+  Unix.set_nonblock stderr_read;
+  Unix.close stderr_write;
+  let client =
+    {
+      name;
+      directory;
+      version;
+      roots = true;
+      pid = 0;
+      stdin = ours;
+      stdout = ours;
+      stderr = stderr_read;
+      stderr_tail = "";
+      next_id = 1;
+      progress_counter = 0;
+      protocol_version = None;
+      modern = false;
+      instructions = None;
+      server_info = None;
+      capabilities = None;
+      client_capabilities =
+        client_capabilities ~elicitation:(elicitation <> None) ~roots:true ();
+      closed = false;
+      elicitation;
+      on_tools_changed;
+      on_prompts_changed = None;
+      on_resources_changed = None;
+      on_close;
+      declare_events = true;
+      declare_skills = true;
+      declare_apps = false;
+      event_types = Hashtbl.create 8;
+      event_streams = Hashtbl.create 8;
+      listed_tools = [];
+      pending = Hashtbl.create 16;
+      mutex = Mutex.create ();
+      write_mutex = Mutex.create ();
+      reader_started = false;
+      listen_id = None;
+      listen_kinds = [];
+      listen_backoff_ms = 1_000;
+      listen_generation = 0;
+    }
+  in
+  start_reader client;
+  (* Outbound: newline-delimited JSON on [theirs] becomes one text
+     frame per message through [send]. *)
+  let outbound_closed = ref false in
+  ignore
+    (Thread.create
+       (fun () ->
+         let buffer = ref "" in
+         let chunk = Bytes.create 65536 in
+         let rec loop () =
+           match Unix.read theirs chunk 0 (Bytes.length chunk) with
+           | 0 -> outbound_closed := true
+           | count ->
+               buffer := !buffer ^ Bytes.sub_string chunk 0 count;
+               let rec lines () =
+                 match String.index_opt !buffer '\n' with
+                 | Some index ->
+                     let line = String.sub !buffer 0 index in
+                     buffer :=
+                       String.sub !buffer (index + 1)
+                         (String.length !buffer - index - 1);
+                     if String.trim line <> "" then
+                       (try send line with _ -> ());
+                     lines ()
+                 | None -> ()
+               in
+               lines ();
+               loop ()
+           | exception _ -> outbound_closed := true
+         in
+         loop ())
+       ());
+  let deliver text =
+    if not client.closed then
+      try write_all theirs (text ^ "\n") with _ -> ()
+  in
+  let ended () =
+    if not client.closed then begin
+      client.closed <- true;
+      fail_all_pending client "Connection closed";
+      (try Unix.shutdown theirs Unix.SHUTDOWN_ALL with _ -> ());
+      (try Unix.close theirs with _ -> ());
+      Option.iter (fun callback -> callback "Connection closed") on_close
+    end
+  in
+  (* The transport exists before the handshake: inbound frames
+     must reach it while initialize is still in flight. *)
+  Option.iter (fun callback -> callback deliver ended) on_transport;
+  let handshake =
+    match discover ~timeout_ms:(min probe_timeout_ms timeout_ms) client with
+    | Ok () ->
+        start_listen client;
+        Ok ()
+    | Error _ when client.closed -> Error "Connection closed"
+    | Error _ -> (
+        match initialize ~timeout_ms client with
+        | Ok () -> Ok ()
+        | Error error -> Error error.message)
+  in
+  match handshake with
+  | Error message ->
+      ended ();
+      Error message
+  | Ok () -> (
+      match tools_list ~timeout_ms client with
+      | Ok _tools -> Ok { client; deliver; ended }
+      | Error message ->
+          ended ();
+          Error message)
 
 (* client.ts toCallToolResult content mapping. *)
 let decode_content blocks =

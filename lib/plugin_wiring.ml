@@ -352,6 +352,14 @@ let has_hook loaded ~domain ~name ~provider_id =
    registered this hook point, in load order. Only tool
    execute.before propagates an error (rejecting the call); any
    other failure keeps the event as it was before that plugin. *)
+(* Whether any active plugin registered this hook point
+   (PluginHooks.has); the push watcher only takes the hook path
+   when one exists, otherwise the send stays inline. *)
+let has_hook_point wiring ~domain ~name =
+  List.exists
+    (fun (_, loaded) -> has_hook loaded ~domain ~name ~provider_id:None)
+    (active wiring)
+
 let trigger ?timeout_ms ?provider_id wiring ~domain ~name event =
   match wiring.host with
   | None -> Ok event
