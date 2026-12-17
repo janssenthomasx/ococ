@@ -2108,6 +2108,21 @@ let filewatcher_enabled () =
     (truthy_env_fallback "OPENCODE_FILEWATCHER_DISABLE"
        "OPENCODE_DISABLE_FILEWATCHER")
 
+(* server-process.ts fs.fff: unset -> on except win32; set ->
+   !truthy. The replica search path is ripgrep (the original's
+   fff-off layer), so the gate is recorded for parity. *)
+let fff_enabled () =
+  match Sys.getenv_opt "OPENCODE_DISABLE_FFF" with
+  | None -> Sys.os_type <> "Win32"
+  | Some _ -> not (truthy_env "OPENCODE_DISABLE_FFF")
+
+(* server-process.ts simulation: truthy(OPENCODE_SIMULATE) swaps
+   the service graph for the simulation backend. *)
+let simulation_enabled () = truthy_env "OPENCODE_SIMULATE"
+
+(* mini-host.ts startup.showTiming: OPENCODE_SHOW_TTFD 1/true. *)
+let show_ttfd () = truthy_env "OPENCODE_SHOW_TTFD"
+
 let claude_skills_enabled () =
   not
     (truthy_env "OPENCODE_DISABLE_CLAUDE_CODE"
@@ -7247,8 +7262,10 @@ let mini_live_terminal ctx ~options session =
             stream_turn ~ask ctx ~session ~agent_id:request.agent
               ~model:request.Mini_live.model ~emit
           in
+          let startup_start = Unix.gettimeofday () in
           let state = ref (Mini_live.create ~options session) in
           let printed = ref 0 in
+          let timing_shown = ref false in
           let frame_height = ref 0 in
           let drop n list =
             List.filteri (fun i _ -> i >= n) list
@@ -7285,7 +7302,19 @@ let mini_live_terminal ctx ~options session =
             end;
             printed := List.length settled;
             frame_height := List.length frame;
-            flush stdout
+            flush stdout;
+            (* mini/runtime.ts showTiming: after first paint append
+               a system entry "startup <n>ms". *)
+            if options.Mini.show_timing && not !timing_shown then begin
+              timing_shown := true;
+              let ms =
+                max 0
+                  (int_of_float
+                     ((Unix.gettimeofday () -. startup_start) *. 1000.))
+              in
+              Printf.printf "\r\027[2Kstartup %dms\r\n" ms;
+              flush stdout
+            end
           in
           let run_text text =
             (* Permission blocker: read keys until the footer
@@ -14401,8 +14430,8 @@ let api_command args =
                                          Buffer.contents buf
                                          ^ if query = "" then ""
                                            else "?" ^ query )))
-                        | Error _ ->
-                            Error "SyntaxError: JSON Parse error")
+                        | Error e ->
+                            Error (Json.syntax_error_string body e))
                     | None ->
                         Error
                           ("Could not reach server at " ^ endpoint.Service.url))

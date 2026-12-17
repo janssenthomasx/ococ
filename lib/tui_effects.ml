@@ -84,13 +84,56 @@ let read_file path =
       in
       Some text
 
-let load_config path =
-  match read_file path with
-  | None -> Json.Object []
-  | Some text -> (
+(* cli/src/config/config.ts mergeRecords: deep-merge records,
+   overlay wins; OPENCODE_CLI_CONFIG_CONTENT (parsed as a record,
+   invalid ignored) merges over the cli.json file content. *)
+let rec merge_records base overlay =
+  match (base, overlay) with
+  | Json.Object base_fields, Json.Object overlay_fields ->
+      Json.Object
+        (List.fold_left
+           (fun fields (key, value) ->
+             match List.assoc_opt key fields with
+             | Some (Json.Object _ as existing) -> (
+                 match value with
+                 | Json.Object _ ->
+                     List.map
+                       (fun (k, v) ->
+                         if k = key then (k, merge_records existing value)
+                         else (k, v))
+                       fields
+                 | _ ->
+                     List.map
+                       (fun (k, v) -> if k = key then (k, value) else (k, v))
+                       fields)
+             | Some _ ->
+                 List.map
+                   (fun (k, v) -> if k = key then (k, value) else (k, v))
+                   fields
+             | None -> fields @ [ (key, value) ])
+           base_fields overlay_fields)
+  | _, overlay -> overlay
+
+let cli_config_content () =
+  match Sys.getenv_opt "OPENCODE_CLI_CONFIG_CONTENT" with
+  | Some text when text <> "" -> (
       match Json.parse text with
-      | Ok json -> json
-      | Error _ -> Json.Object [])
+      | Ok (Json.Object _ as json) -> Some json
+      | _ -> None)
+  | _ -> None
+
+let load_config path =
+  let file =
+    match read_file path with
+    | None -> Json.Object []
+    | Some text -> (
+        match Json.parse text with
+        | Ok json -> json
+        | Error _ -> Json.Object [])
+  in
+  match cli_config_content () with
+  | Some content -> merge_records file content
+  | None -> file
 
 let stored_of_config config (setting : Tui_dialogs.setting) =
   match get_path config setting.path with

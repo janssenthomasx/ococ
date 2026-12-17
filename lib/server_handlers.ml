@@ -198,15 +198,37 @@ let parse_body (request : Http_server.request) =
     | Ok _ -> Error (payload_error "Expected object")
     | Error _ -> Error (payload_error "Expected a valid JSON body")
 
-let string_field payload name =
+(* Effect Schema payload wording: "Expected <type>\n  at [\"field\"]"
+   / "Missing key\n  at [\"field\"]", kind Payload (v2.5.1 probe). *)
+let payload_expected expected path =
+  payload_error
+    (Printf.sprintf "Expected %s\n  at %s" expected
+       (String.concat ""
+          (List.map (fun key -> Printf.sprintf "[%S]" key) path)))
+
+let payload_missing path =
+  payload_error
+    (Printf.sprintf "Missing key\n  at %s"
+       (String.concat ""
+          (List.map (fun key -> Printf.sprintf "[%S]" key) path)))
+
+let string_field ?(expected = "string | null") payload name =
   match Json.find name payload with
   | None -> Ok None
+  | Some Json.Null -> Ok None
   | Some (Json.String value) -> Ok (Some value)
-  | Some _ -> Error (invalid_request ~field:name (name ^ " must be a string"))
+  | Some _ -> Error (payload_expected expected [ name ])
+
+let required_string_field payload name =
+  match Json.find name payload with
+  | None -> Error (payload_missing [ name ])
+  | Some (Json.String value) -> Ok value
+  | Some _ -> Error (payload_expected "string" [ name ])
 
 let model_ref_field payload =
   match Json.find "model" payload with
   | None -> Ok None
+  | Some Json.Null -> Ok None
   | Some (Json.Object _ as model) -> (
       match (Json.find "id" model, Json.find "providerID" model) with
       | Some (Json.String id), Some (Json.String providerID) ->
@@ -216,12 +238,11 @@ let model_ref_field payload =
             | _ -> None
           in
           Ok (Some { Message.id; providerID; variant })
-      | _ ->
-          Error
-            (invalid_request ~field:"model"
-               "model must have id and providerID"))
-  | Some _ ->
-      Error (invalid_request ~field:"model" "model must be an object")
+      | None, _ -> Error (payload_missing [ "model"; "id" ])
+      | _, None -> Error (payload_missing [ "model"; "providerID" ])
+      | Some _, _ ->
+          Error (payload_expected "Model.ID" [ "model"; "id" ]))
+  | Some _ -> Error (payload_expected "Model.Ref | null" [ "model" ])
 
 let ( let* ) = Result.bind
 
@@ -514,7 +535,15 @@ let session_create ctx request =
   let* id = string_field payload "id" in
   let* parentID = string_field payload "parentID" in
   let* title = string_field payload "title" in
-  let* agent = string_field payload "agent" in
+  let* agent =
+    string_field ~expected:"Agent.ID | null" payload "agent"
+  in
+  let* _location =
+    match Json.find "location" payload with
+    | None | Some Json.Null | Some (Json.Object _) -> Ok ()
+    | Some _ ->
+        Error (payload_expected "Location.PublicRef | null" [ "location" ])
+  in
   let* model = model_ref_field payload in
   match
     Session_store.create ctx.store ?id ?parentID ?agent ?model ?title ()
@@ -591,7 +620,7 @@ let session_prompt ctx request params =
   with_session ctx params (fun session_id session ->
       let* payload = parse_body request in
       let* id = string_field payload "id" in
-      let* text = string_field payload "text" in
+      let* text = required_string_field payload "text" in
       let* delivery = string_field payload "delivery" in
       let delivery = Option.value delivery ~default:"steer" in
       if delivery <> "steer" && delivery <> "queue" then
@@ -599,8 +628,8 @@ let session_prompt ctx request params =
           (invalid_request ~field:"delivery"
              "delivery must be steer or queue")
       else
-        match text with
-        | None -> Error (invalid_request ~field:"text" "text is required")
+        match Some text with
+        | None -> Error (payload_missing [ "text" ])
         | Some text -> (
             let pending =
               match id with
@@ -1568,10 +1597,8 @@ let session_command ctx request params =
                   | Error (_, message) ->
                       command_execution_error name message)
               | None -> execute_goal name text)
-          | None, _ ->
-              Error (invalid_request ~field:"name" "name is required")
-          | _, None ->
-              Error (invalid_request ~field:"text" "text is required")))
+          | None, _ -> Error (payload_missing [ "name" ])
+          | _, None -> Error (payload_missing [ "text" ])))
 
 let closed_conflict session_id =
   error "ConflictError"
@@ -1713,10 +1740,9 @@ let session_shell ctx request params =
         Error (closed_conflict session_id)
       else
         let* payload = parse_body request in
-        let* command = string_field payload "command" in
-        match command with
-        | None ->
-            Error (invalid_request ~field:"command" "command is required")
+        let* command = required_string_field payload "command" in
+        match Some command with
+        | None -> Error (payload_missing [ "command" ])
         | Some command ->
             (* Session.shell (core/session/session.ts): start on the
                shell registry (timeout 0, background metadata),

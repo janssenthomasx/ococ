@@ -2345,7 +2345,7 @@ let persistent_handler state request operation params =
                 match Pty.Persistent.rename registry pty_id (Some title) with
                 | Some info -> Some (data info)
                 | None -> Some (pty_not_found pty_id))
-            | Some _ -> Some (invalid ~field:"title" "title must be a string or null")))
+            | Some _ -> Some (invalid ~field:"title" "Expected string | null\n  at [\"title\"]")))
   | "experimental.persistentPty.snapshot" -> (
       match Pty.Persistent.snapshot registry pty_id with
       | Some snapshot -> Some (data snapshot)

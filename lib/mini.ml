@@ -29,6 +29,7 @@ type options = {
   mono : bool;
   footer_show : bool;
   splash_show : bool;
+  show_timing : bool;
 }
 
 let default_options =
@@ -46,6 +47,7 @@ let default_options =
     mono = false;
     footer_show = true;
     splash_show = true;
+    show_timing = false;
   }
 
 let default_replay_limit = 200
