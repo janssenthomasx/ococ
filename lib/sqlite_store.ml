@@ -2216,19 +2216,6 @@ let get_session store session_id =
       session.Session.messages_rev <- List.rev history;
       Ok (Some session)
 
-(* Session row without history, like a [list_sessions] entry: the
-   lazy store's existence / parent-inheritance probe. *)
-let get_session_metadata store session_id =
-  let* row =
-    query_one store session_columns
-      ("FROM session_v2 WHERE id = " ^ sql_text session_id)
-  in
-  match row with
-  | None -> Ok None
-  | Some row ->
-      let* session = session_of_row row in
-      Ok (Some session)
-
 (* store.ts titlePattern: % -> *, _ -> ?, cased letters become a
    case class, GLOB metacharacters stay literal. ASCII case folding
    here; the original also folds single-char Unicode case forms. *)

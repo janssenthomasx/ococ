@@ -11,11 +11,12 @@
      backgrounded notice) and snapshots.ts (save/restore state)
    - packages/core/src/codemode/agents.ts (agent/agent.start/llm)
    The original runs programs in the psychoscript confined
-   interpreter; here a Bun/Node subprocess host runs them in a vm
-   context whose guest-visible functions, promises, errors and
-   objects are all context-realm (only JSON strings cross the host
-   bridge closure), reverse-calling this process over NDJSON for
-   tools/search/agent/llm/fetch. Suspend/resume is journal replay:
+   interpreter; here OCaml tool-call programs run in-process via
+   Codemode_ocaml (the JS host was deleted: no Bun/Node process is
+   ever spawned for codemode, and JS/TS programs fail with a
+   migration error). Host calls (tools/search, and the retained
+   bun_*/fetch/agent authorization plumbing) go through the
+   journal below. Suspend/resume is journal replay:
    completed calls return recorded outcomes, queued idempotent
    calls rerun with the same key, started durable calls reconnect
    through wait(data); limits and active time carry across resumes.
@@ -27,7 +28,11 @@
    snapshot hooks encode/decode journaled extension results). The
    cli wires durable shell/agent phases and plugin execute hooks
    into the execute host (ensure_codemode); program suspend from
-   the cli surface remains unwired. *)
+   the cli surface remains unwired. The OCaml evaluator exposes
+   tools/search/inputs/session_id/log only, so fetch/agent/llm and
+   Bun.* guest globals have no OCaml surface yet; their host-call
+   authorization, permission rows and journal kinds are retained
+   below so wiring them into the evaluator needs no new plumbing. *)
 
 (* ---------- diagnostics / result (codemode.ts Result) ---------- *)
 
@@ -1399,16 +1404,6 @@ let agents_handler_of_ops ops =
 
 (* ---------- JSON conversion ---------- *)
 
-let rec json_of_message = function
-  | Message.Null -> Json.Null
-  | Message.Bool b -> Json.Bool b
-  | Message.Int i -> Json.Number (string_of_int i)
-  | Message.Float f -> Json.Number (Printf.sprintf "%g" f)
-  | Message.String s -> Json.String s
-  | Message.Array items -> Json.Array (List.map json_of_message items)
-  | Message.Object fields ->
-      Json.Object (List.map (fun (k, v) -> (k, json_of_message v)) fields)
-
 let rec message_of_json = function
   | Json.Null -> Message.Null
   | Json.Bool b -> Message.Bool b
@@ -1421,986 +1416,7 @@ let rec message_of_json = function
   | Json.Object fields ->
       Message.Object (List.map (fun (k, v) -> (k, message_of_json v)) fields)
 
-(* ---------- JS host script ---------- *)
-
-let host_script =
-  {host|const vm = require("node:vm");
-const fs = require("node:fs");
-const crypto = require("node:crypto");
-/* REPL blob store (repl.ts makeStore): cold bindings unload to
-   SHA-256-addressed blobs and fault back in on first read. */
-const blobStore = new Map();
-const sha256 = (text) => crypto.createHash("sha256").update(text, "utf8").digest("hex");
-const pathMod = require("node:path");
-let nextReverse = 1;
-const pending = new Map();
-let buffer = "";
-function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
-function reverse(method, params) {
-  return new Promise((resolve, reject) => {
-    const id = nextReverse++;
-    pending.set(id, { resolve, reject });
-    send({ reverseId: id, method, params });
-  });
-}
-const sessions = new Map();
-
-/* Local host work that never crosses to the OCaml side as a journaled
-   call: Bun file/glob and path (full mode only). Fetch is journaled
-   through fetch_begin/fetch_end so suspend can classify it. */
-async function localCall(method, params) {
-  if (method === "bun_file_text" || method === "bun_file_bytes") {
-    const buf = fs.readFileSync(params.path);
-    const sliced = params.range ? buf.subarray(params.range.offset, params.range.offset + params.range.length) : buf;
-    return method === "bun_file_text" ? sliced.toString("utf8").replace(/^\uFEFF/, "") : sliced.toString("base64");
-  }
-  if (method === "bun_file_json") return JSON.parse(fs.readFileSync(params.path, "utf8").replace(/^\uFEFF/, ""));
-  if (method === "bun_file_exists") { try { return fs.statSync(params.path).isFile(); } catch (e) { return false; } }
-  if (method === "bun_file_stat") {
-    try { const st = fs.statSync(params.path); return { size: st.size, mtimeMs: st.mtimeMs, type: st.isDirectory() ? "directory" : st.isFile() ? "file" : "other" }; }
-    catch (e) { if (params.missingOk) return null; throw e; }
-  }
-  if (method === "bun_file_delete") { const st = fs.statSync(params.path); if (st.isDirectory()) { const e = new Error("EISDIR: illegal operation on a directory, unlink '" + params.path + "'"); e.code = "EISDIR"; throw e; } fs.unlinkSync(params.path); return null; }
-  if (method === "bun_write") {
-    if (params.createPath !== false) fs.mkdirSync(pathMod.dirname(params.path) || ".", { recursive: true });
-    const data = params.dataBase64 ? Buffer.from(params.data, "base64") : params.data;
-    if (params.append) fs.appendFileSync(params.path, data); else fs.writeFileSync(params.path, data);
-    return Buffer.byteLength(data);
-  }
-  if (method === "bun_glob") {
-    const root = params.cwd || ".";
-    const out = [];
-    const walk = (dir, prefix) => {
-      let entries;
-      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { if (!prefix) throw e; return; }
-      for (const e of entries) {
-        const rel = prefix ? prefix + "/" + e.name : e.name;
-        const type = e.isSymbolicLink() ? "symlink" : e.isDirectory() ? "directory" : "file";
-        out.push({ path: rel, type });
-        if (type === "directory" && (params.dot || !e.name.startsWith("."))) walk(pathMod.join(dir, e.name), rel);
-      }
-    };
-    walk(root, "");
-    return out;
-  }
-  if (method === "path") {
-    const mod = params.flavor === "posix" ? pathMod.posix : params.flavor === "win32" ? pathMod.win32 : pathMod;
-    const fn = mod[params.op];
-    if (typeof fn !== "function") throw new Error("path." + params.op + " is not a function");
-    return fn(...params.args);
-  }
-  if (method === "fetch_http") {
-    /* fetch.ts: redirects followed here so each hop meets the same
-       deny rules (fetch_check reverse call); manual returns the
-       redirect response; 30s timeout. */
-    let target = String(params.url).split("#")[0];
-    let request = { method: params.method || "GET", headers: params.headers || undefined };
-    if (params.body !== undefined && params.body !== null) request.body = params.bodyBase64 ? Buffer.from(params.body, "base64") : params.body;
-    const redirectMode = params.redirect || "follow";
-    const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined;
-    for (let redirects = 0; ; redirects++) {
-      const response = await fetch(target, { ...request, redirect: "manual", signal });
-      const location = response.headers.get("location");
-      if (![301, 302, 303, 307, 308].includes(response.status) || location === null || redirectMode === "manual") {
-        const bytes = Buffer.from(await response.arrayBuffer());
-        const headers = [];
-        response.headers.forEach((value, key) => headers.push([key, value]));
-        return { status: response.status, statusText: response.statusText, url: target, redirected: redirects > 0, headers, bodyBase64: bytes.toString("base64") };
-      }
-      try { if (response.body) await response.body.cancel(); } catch (e) {}
-      if (redirectMode === "error") throw new TypeError("fetch got a redirect from " + target + " with redirect: \"error\".");
-      if (redirects >= 20) throw new Error("Too many redirects (more than 20)");
-      const next = new URL(location, target);
-      if (next.protocol !== "http:" && next.protocol !== "https:") throw new Error("fetch cannot follow a redirect to " + next.protocol + " URLs.");
-      if (next.username || next.password) throw new Error("fetch cannot follow a redirect with credentials in the URL.");
-      next.hash = "";
-      const checked = await reverse("fetch_check", { url: next.href, redirectedFrom: params.url });
-      const methodNow = String(request.method || "GET").toUpperCase();
-      const toGet = response.status === 303 ? methodNow !== "HEAD" : (response.status === 301 || response.status === 302) && methodNow === "POST";
-      const headers = new Headers(request.headers);
-      if (toGet) for (const name of ["content-type", "content-length", "content-encoding", "content-language", "content-location"]) headers.delete(name);
-      if (new URL(target).origin !== next.origin) for (const name of ["authorization", "cookie", "proxy-authorization"]) headers.delete(name);
-      request = { method: toGet ? "GET" : request.method, headers: [...headers.entries()], body: toGet ? undefined : request.body };
-      target = checked && checked.url ? checked.url : next.href;
-    }
-  }
-  throw new Error("unknown local method " + method);
-}
-
-/* The guest bootstrap runs inside the vm context, so every function,
-   promise, error and object the program can reach is context-realm:
-   tools.read.constructor is the context Function, whose global has no
-   process/require. The host bridge exists only in this closure and
-   only JSON strings cross it. */
-const bootstrapSource = `(function (bridge, optsJson) {
-  const opts = JSON.parse(optsJson);
-  const logs = [];
-  function call(method, params) {
-    return new Promise((resolve, reject) => {
-      bridge(method, JSON.stringify(params === undefined ? null : params), (errJson, resJson) => {
-        if (errJson) {
-          const e = JSON.parse(errJson);
-          const err = new Error(e.message);
-          err.__kind = e.kind;
-          err.__suggestions = e.suggestions || [];
-          reject(err);
-        } else resolve(resJson === undefined ? undefined : JSON.parse(resJson));
-      });
-    });
-  }
-  let seed = (opts.seed >>> 0) || 1;
-  Math.random = function () {
-    seed = (seed + 0x6D2B79F5) >>> 0;
-    let t = seed;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  function fmt(x) {
-    if (typeof x === "string") return x;
-    if (typeof x === "number" || typeof x === "boolean" || typeof x === "bigint") return String(x);
-    if (x === undefined) return "undefined";
-    if (x === null) return "null";
-    if (typeof x === "function") return "[Function" + (x.name ? ": " + x.name : "") + "]";
-    if (typeof x === "symbol") return String(x);
-    try {
-      const text = JSON.stringify(x, (k, v) => typeof v === "number" && !Number.isFinite(v) ? String(v) : typeof v === "bigint" ? String(v) + "n" : v);
-      return text === undefined ? String(x) : text;
-    } catch (e) { return "[Circular]"; }
-  }
-  const writeLog = (...a) => logs.push(a.map(fmt).join(" "));
-  globalThis.console = { log: writeLog, info: writeLog, warn: writeLog, error: writeLog, debug: writeLog,
-    dir: (x) => logs.push(fmt(x)), table: (x) => logs.push(fmt(x)), trace: writeLog,
-    assert: (cond, ...a) => { if (!cond) logs.push("Assertion failed" + (a.length ? ": " + a.map(fmt).join(" ") : "")); },
-    count: () => {}, time: () => {}, timeEnd: () => {}, group: () => {}, groupEnd: () => {} };
-  function toolProxy(path) {
-    const fn = function (input) { return call("tool", { path: path.join("."), input: input === undefined ? {} : input }); };
-    return new Proxy(fn, {
-      get(_t, prop) {
-        if (typeof prop !== "string") return undefined;
-        if (prop === "then") return undefined;
-        if (["constructor", "prototype", "name", "length", "call", "apply", "bind", "toString", "valueOf", "hasOwnProperty"].includes(prop)) return fn[prop];
-        return toolProxy([...path, prop]);
-      },
-      apply(_t, _this, args) { return fn(args[0]); },
-    });
-  }
-  globalThis.tools = toolProxy([]);
-  globalThis.search = (q) => call("search", { input: q === undefined ? {} : q });
-  globalThis.sessionID = opts.sessionID;
-  globalThis.inputs = opts.inputs || {};
-  function b64decode(text) {
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const clean = String(text).replace(/[^A-Za-z0-9+/=]/g, "");
-    const bytes = [];
-    let acc = 0, bits = 0;
-    for (const c of clean) {
-      if (c === "=") break;
-      acc = (acc << 6) | chars.indexOf(c); bits += 6;
-      if (bits >= 8) { bits -= 8; bytes.push((acc >> bits) & 255); }
-    }
-    return new Uint8Array(bytes);
-  }
-  function b64encode(bytes) {
-    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let out = "";
-    for (let i = 0; i < bytes.length; i += 3) {
-      const a = bytes[i], b = i + 1 < bytes.length ? bytes[i + 1] : 0, c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-      out += chars[a >> 2] + chars[((a & 3) << 4) | (b >> 4)] + (i + 1 < bytes.length ? chars[((b & 15) << 2) | (c >> 6)] : "=") + (i + 2 < bytes.length ? chars[c & 63] : "=");
-    }
-    return out;
-  }
-  globalThis.atob = (text) => { const bytes = b64decode(text); let out = ""; for (const b of bytes) out += String.fromCharCode(b); return out; };
-  globalThis.btoa = (text) => { const bytes = new Uint8Array(text.length); for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 255; return b64encode(bytes); };
-  globalThis.TextEncoder = class { encode(text) { const s = unescape(encodeURIComponent(String(text))); const bytes = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i); return bytes; } };
-  globalThis.TextDecoder = class { decode(bytes) { const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes); let s = ""; for (const b of view) s += String.fromCharCode(b); try { return decodeURIComponent(escape(s)); } catch (e) { return s; } } };
-  globalThis.structuredClone = (value) => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-  globalThis.crypto = {
-    randomUUID: () => { const h = () => Math.floor(Math.random() * 65536).toString(16).padStart(4, "0"); return h() + h() + "-" + h() + "-4" + h().slice(1) + "-" + (8 + Math.floor(Math.random() * 4)).toString(16) + h().slice(1) + "-" + h() + h() + h(); },
-    getRandomValues: (array) => { for (let i = 0; i < array.length; i++) array[i] = Math.floor(Math.random() * 256); return array; },
-  };
-  class URLSearchParams {
-    constructor(init) {
-      this._pairs = [];
-      if (typeof init === "string") {
-        for (const part of init.replace(/^\\?/, "").split("&")) {
-          if (!part) continue;
-          const eq = part.indexOf("=");
-          const dec = (s) => { try { return decodeURIComponent(s.replace(/\\+/g, " ")); } catch (e) { return s; } };
-          this._pairs.push(eq < 0 ? [dec(part), ""] : [dec(part.slice(0, eq)), dec(part.slice(eq + 1))]);
-        }
-      } else if (Array.isArray(init)) for (const pair of init) this._pairs.push([String(pair[0]), String(pair[1])]);
-      else if (init && typeof init === "object") for (const k of Object.keys(init)) this._pairs.push([k, String(init[k])]);
-    }
-    get(name) { const found = this._pairs.find((p) => p[0] === name); return found ? found[1] : null; }
-    getAll(name) { return this._pairs.filter((p) => p[0] === name).map((p) => p[1]); }
-    has(name) { return this._pairs.some((p) => p[0] === name); }
-    set(name, value) { this.delete(name); this._pairs.push([String(name), String(value)]); }
-    append(name, value) { this._pairs.push([String(name), String(value)]); }
-    delete(name) { this._pairs = this._pairs.filter((p) => p[0] !== name); }
-    toString() { const enc = (s) => encodeURIComponent(s).replace(/%20/g, "+"); return this._pairs.map((p) => enc(p[0]) + "=" + enc(p[1])).join("&"); }
-    get size() { return this._pairs.length; }
-    sort() { this._pairs.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); }
-    entries() { return this._pairs[Symbol.iterator](); }
-    keys() { return this._pairs.map((p) => p[0])[Symbol.iterator](); }
-    values() { return this._pairs.map((p) => p[1])[Symbol.iterator](); }
-    forEach(fn) { for (const p of this._pairs) fn(p[1], p[0], this); }
-    [Symbol.iterator]() { return this.entries(); }
-  }
-  /* WHATWG URL host parsing for special schemes: percent-decode,
-     IDNA (UTS46 non-transitional subset: lowercase + punycode
-     xn-- per label), forbidden host code points rejected. */
-  const punycodeEncode = (input) => {
-    const points = [...input].map((c) => c.codePointAt(0));
-    let out = points.filter((cp) => cp < 128).map((cp) => String.fromCharCode(cp)).join("");
-    const basic = out.length;
-    if (basic > 0 && basic < points.length) out += "-";
-    let n = 128, delta = 0, bias = 72, handled = basic;
-    const adapt = (d, numPoints, first) => { d = first ? Math.floor(d / 700) : Math.floor(d / 2); d += Math.floor(d / numPoints); let k = 0; while (d > 455) { d = Math.floor(d / 35); k += 36; } return k + Math.floor(36 * d / (d + 38)); };
-    const digit = (d) => String.fromCharCode(d < 26 ? 97 + d : 48 + d - 26);
-    while (handled < points.length) {
-      let m = Infinity;
-      for (const cp of points) if (cp >= n && cp < m) m = cp;
-      delta += (m - n) * (handled + 1); n = m;
-      for (const cp of points) {
-        if (cp < n) delta++;
-        else if (cp === n) {
-          let q = delta;
-          for (let k = 36; ; k += 36) {
-            const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
-            if (q < t) break;
-            out += digit(t + ((q - t) % (36 - t))); q = Math.floor((q - t) / (36 - t));
-          }
-          out += digit(q); bias = adapt(delta, handled + 1, handled === basic); delta = 0; handled++;
-        }
-      }
-      delta++; n++;
-    }
-    return out;
-  };
-  /* WHATWG IPv4 parser: 1-4 dot parts, each decimal/octal(0)/hex(0x);
-     last part spans the remaining bytes. Returns dotted quad, null
-     when not an IPv4 form, throws on overflow like the spec. */
-  const ipv4Number = (part) => {
-    if (part === "") return null;
-    let radix = 10, digits = part;
-    if (/^0[xX]/.test(part)) { radix = 16; digits = part.slice(2); }
-    else if (part.length > 1 && part[0] === "0") { radix = 8; digits = part.slice(1); }
-    if (digits === "") return 0;
-    const valid = radix === 16 ? /^[0-9a-fA-F]+$/ : radix === 8 ? /^[0-7]+$/ : /^[0-9]+$/;
-    if (!valid.test(digits)) return null;
-    return parseInt(digits, radix);
-  };
-  const ipv4Host = (host) => {
-    const parts = host.split(".");
-    if (parts.length > 1 && parts[parts.length - 1] === "") parts.pop();
-    if (parts.length > 4) return null;
-    const last = parts[parts.length - 1];
-    if (!(/^[0-9]+$/.test(last) || ipv4Number(last) !== null)) return null;
-    const numbers = [];
-    for (const part of parts) {
-      const n = ipv4Number(part);
-      if (n === null) return null;
-      numbers.push(n);
-    }
-    for (let i = 0; i < numbers.length - 1; i++) if (numbers[i] > 255) throw new TypeError("Invalid URL");
-    const tail = numbers[numbers.length - 1];
-    if (tail >= Math.pow(256, 5 - numbers.length)) throw new TypeError("Invalid URL");
-    let value = tail;
-    for (let i = 0; i < numbers.length - 1; i++) value += numbers[i] * Math.pow(256, 3 - i);
-    return [24, 16, 8, 0].map((shift) => Math.floor(value / Math.pow(2, shift)) % 256).join(".");
-  };
-  const idnaHost = (hostname) => {
-    let host = hostname;
-    try { host = decodeURIComponent(host); } catch (e) { throw new TypeError("Invalid URL"); }
-    host = host.replace(/[。．｡]/g, ".").toLowerCase();
-    if (/[\0-\x20#%\/:<>?@\[\\\]^|]/.test(host)) throw new TypeError("Invalid URL");
-    if (host.startsWith("[")) return host;
-    const ipv4 = ipv4Host(host);
-    if (ipv4 !== null) return ipv4;
-    return host.split(".").map((label) => {
-      if (label === "") return label;
-      if (/^xn--/i.test(label)) return label.toLowerCase();
-      return /^[\x00-\x7f]*$/.test(label) ? label : "xn--" + punycodeEncode(label);
-    }).join(".");
-  };
-  class URL {
-    constructor(url, base) {
-      let text = String(url).trim();
-      if (base !== undefined) {
-        const b = new URL(base);
-        if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(text)) {
-          if (text.startsWith("//")) text = b.protocol + text;
-          else if (text.startsWith("/")) text = b.origin + text;
-          else if (text.startsWith("?")) text = b.origin + b.pathname + text;
-          else if (text.startsWith("#")) text = b.origin + b.pathname + b.search + text;
-          else if (text === "") text = b.href;
-          else text = b.origin + b.pathname.replace(/[^/]*$/, "") + text;
-        }
-      }
-      const m = /^([A-Za-z][A-Za-z0-9+.-]*:)(?:\\/\\/([^/?#]*))?([^?#]*)(\\?[^#]*)?(#.*)?$/.exec(text);
-      if (!m) throw new TypeError("Invalid URL: " + text);
-      this._protocol = m[1].toLowerCase();
-      const special = ["http:", "https:", "ws:", "wss:", "ftp:", "file:"].includes(this._protocol);
-      if (special && m[2] === undefined && this._protocol !== "file:") throw new TypeError("Invalid URL: " + text);
-      const authority = m[2] || "";
-      const at = authority.lastIndexOf("@");
-      const userinfo = at >= 0 ? authority.slice(0, at) : "";
-      this._username = userinfo.split(":")[0] || "";
-      this._password = userinfo.includes(":") ? userinfo.split(":").slice(1).join(":") : "";
-      const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
-      let hostname = hostPort, port = "";
-      if (hostPort.startsWith("[")) { const close = hostPort.indexOf("]"); hostname = hostPort.slice(0, close + 1); if (hostPort[close + 1] === ":") port = hostPort.slice(close + 2); }
-      else { const colon = hostPort.lastIndexOf(":"); if (colon > 0 && /^\\d*$/.test(hostPort.slice(colon + 1))) { hostname = hostPort.slice(0, colon); port = hostPort.slice(colon + 1); } }
-      if (special && this._protocol !== "file:" && hostname === "") throw new TypeError("Invalid URL: " + text);
-      const defaults = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443", "ftp:": "21" };
-      if (port !== "" && Number(port) > 65535) throw new TypeError("Invalid URL: " + text);
-      this._hostname = special ? idnaHost(hostname) : hostname;
-      this._port = port === defaults[this._protocol] ? "" : port.replace(/^0+(?=\\d)/, "");
-      this._hasAuthority = m[2] !== undefined;
-      let pathname = m[3] || (m[2] !== undefined ? "/" : "");
-      if (special) {
-        const segs = [];
-        for (const seg of pathname.split("/")) { if (seg === ".") continue; else if (seg === "..") segs.pop(); else segs.push(seg); }
-        pathname = segs.join("/");
-        if (m[2] !== undefined && !pathname.startsWith("/")) pathname = "/" + pathname;
-        if (pathname === "" && m[2] !== undefined) pathname = "/";
-      }
-      this._pathname = pathname;
-      this._search = m[4] && m[4] !== "?" ? m[4] : "";
-      this._hash = m[5] && m[5] !== "#" ? m[5] : "";
-      const self = this;
-      this.searchParams = new URLSearchParams(this._search);
-      const sync = () => { const q = self.searchParams.toString(); self._search = q ? "?" + q : ""; };
-      for (const op of ["set", "append", "delete"]) { const orig = this.searchParams[op].bind(this.searchParams); this.searchParams[op] = (...a) => { const r = orig(...a); sync(); return r; }; }
-    }
-    get protocol() { return this._protocol; } set protocol(v) { const t = String(v).replace(/:$/, "").toLowerCase(); if (/^[A-Za-z][A-Za-z0-9+.-]*$/.test(t)) this._protocol = t + ":"; }
-    get username() { return this._username; } set username(v) { this._username = String(v); }
-    get password() { return this._password; } set password(v) { this._password = String(v); }
-    get hostname() { return this._hostname; } set hostname(v) { try { this._hostname = idnaHost(String(v)); } catch (e) {} }
-    get port() { return this._port; } set port(v) { const t = String(v); if (/^\\d*$/.test(t) && Number(t || 0) <= 65535) this._port = t; }
-    get host() { return this._port ? this._hostname + ":" + this._port : this._hostname; }
-    set host(v) { const u = new URL(this._protocol + "//" + v); this._hostname = u._hostname; this._port = u._port; }
-    get pathname() { return this._pathname; } set pathname(v) { const t = String(v); this._pathname = this._hasAuthority && t && !t.startsWith("/") ? "/" + t : t; }
-    get search() { return this._search; } set search(v) { const t = String(v); this._search = t === "" || t === "?" ? "" : t.startsWith("?") ? t : "?" + t; this.searchParams = new URLSearchParams(this._search); }
-    get hash() { return this._hash; } set hash(v) { const t = String(v); this._hash = t === "" || t === "#" ? "" : t.startsWith("#") ? t : "#" + t; }
-    get origin() { return ["http:", "https:", "ws:", "wss:", "ftp:"].includes(this._protocol) ? this._protocol + "//" + this.host : "null"; }
-    get href() {
-      const auth = this._username ? this._username + (this._password ? ":" + this._password : "") + "@" : "";
-      return this._protocol + (this._hasAuthority ? "//" + auth + this.host : "") + this._pathname + this._search + this._hash;
-    }
-    set href(v) { const u = new URL(v); Object.assign(this, u); }
-    toString() { return this.href; }
-    toJSON() { return this.href; }
-    static parse(url, base) { try { return new URL(url, base); } catch (e) { return null; } }
-    static canParse(url, base) { try { new URL(url, base); return true; } catch (e) { return false; } }
-  }
-  globalThis.URL = URL;
-  globalThis.URLSearchParams = URLSearchParams;
-  class Headers {
-    constructor(init) {
-      this._map = new Map();
-      if (Array.isArray(init)) for (const pair of init) this.set(pair[0], pair[1]);
-      else if (init && typeof init === "object") for (const k of Object.keys(init)) this.set(k, init[k]);
-    }
-    get(name) { const v = this._map.get(String(name).toLowerCase()); return v === undefined ? null : v; }
-    has(name) { return this._map.has(String(name).toLowerCase()); }
-    set(name, value) { this._map.set(String(name).toLowerCase(), String(value)); }
-    append(name, value) { const k = String(name).toLowerCase(); this._map.set(k, this._map.has(k) ? this._map.get(k) + ", " + value : String(value)); }
-    delete(name) { this._map.delete(String(name).toLowerCase()); }
-    entries() { return this._map.entries(); }
-    keys() { return this._map.keys(); }
-    values() { return this._map.values(); }
-    forEach(fn) { this._map.forEach((v, k) => fn(v, k, this)); }
-    [Symbol.iterator]() { return this.entries(); }
-  }
-  globalThis.Headers = Headers;
-  class Response {
-    constructor(data) {
-      this.status = data.status;
-      this.statusText = data.statusText || "";
-      this.ok = data.status >= 200 && data.status < 300;
-      this.url = data.url || "";
-      this.redirected = !!data.redirected;
-      this.headers = new Headers(data.headers || []);
-      this._bytes = data.bodyBase64 ? b64decode(data.bodyBase64) : new TextEncoder().encode(data.body || "");
-      this.bodyUsed = false;
-      const self = this;
-      this.body = {
-        getReader: () => { let done = false; return { read: async () => { if (done) return { done: true, value: undefined }; done = true; self.bodyUsed = true; return { done: false, value: self._bytes }; }, cancel: async () => { done = true; }, releaseLock: () => {} }; },
-        [Symbol.asyncIterator]: async function* () { self.bodyUsed = true; yield self._bytes; },
-      };
-    }
-    async text() { this.bodyUsed = true; return new TextDecoder().decode(this._bytes); }
-    async json() { return JSON.parse(await this.text()); }
-    async arrayBuffer() { this.bodyUsed = true; return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
-    async bytes() { this.bodyUsed = true; return this._bytes; }
-    async blob() { const type = this.headers.get("content-type") || ""; const bytes = this._bytes; return { type, size: bytes.length, text: async () => new TextDecoder().decode(bytes), arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }; }
-    clone() { const copy = new Response({ status: this.status, statusText: this.statusText, url: this.url, redirected: this.redirected, headers: [...this.headers.entries()], bodyBase64: b64encode(this._bytes) }); return copy; }
-  }
-  globalThis.Response = Response;
-  globalThis.fetch = async (url, init) => {
-    const text = String(url && url.href ? url.href : url);
-    const given = init || {};
-    if (given.method !== undefined && typeof given.method !== "string") throw new TypeError("fetch method must be a string");
-    const method = typeof given.method === "string" ? given.method.toUpperCase() : "GET";
-    let body = given.body;
-    let bodyBase64 = false;
-    if (body !== undefined && body !== null) {
-      if (typeof body === "string") {}
-      else if (body instanceof URLSearchParams) body = body.toString();
-      else if (body instanceof Uint8Array) { body = b64encode(body); bodyBase64 = true; }
-      else if (body instanceof ArrayBuffer) { body = b64encode(new Uint8Array(body)); bodyBase64 = true; }
-      else if (body && typeof body.text === "function" && typeof body.name === "string") body = await body.text();
-      else throw new TypeError("A fetch body must be a string, a Uint8Array, an ArrayBuffer, URLSearchParams, or a file from Bun.file().");
-    }
-    const headers = given.headers instanceof Headers ? [...given.headers.entries()] : given.headers;
-    const begun = await call("fetch_begin", { url: text, method, body: body === undefined ? null : body, bodyBase64, headers: headers || null, redirect: given.redirect || null });
-    if (begun && begun.replayed) return new Response(begun.replayed);
-    if (begun && begun.api) return new Response(begun.api);
-    try {
-      const data = await call("fetch_http", { url: text, method, body: body === undefined ? null : body, bodyBase64, headers: headers || null, redirect: given.redirect || null });
-      await call("fetch_end", { seq: begun.seq, result: data });
-      return new Response(data);
-    } catch (e) {
-      await call("fetch_end", { seq: begun.seq, error: { kind: e.__kind || "ExecutionFailure", message: e.message } }).catch(() => {});
-      throw e;
-    }
-  };
-  if (opts.agents) {
-    const agent = Object.assign(
-      (prompt, options) => call("agent", { args: [prompt, options || {}] }),
-      { start: (options) => call("agent_start", { args: [options || {}] }).then((h) => ({
-          id: h && h.id,
-          ask: (message, options2) => call("worker", { op: "ask", id: h && h.id, args: [message, options2 || {}] }),
-          jobs: () => call("worker", { op: "jobs", id: h && h.id, args: [] }),
-          stop: () => call("worker", { op: "stop", id: h && h.id, args: [] }),
-          close: () => call("worker", { op: "close", id: h && h.id, args: [] }),
-        })) });
-    globalThis.agent = agent;
-    globalThis.llm = (prompt, options) => call("llm", { args: [prompt, options || {}] });
-  }
-  if (opts.full) {
-    const pathFlavor = (flavor) => {
-      const flavored = {};
-      for (const op of ["join", "resolve", "normalize", "dirname", "basename", "extname", "isAbsolute", "relative", "parse", "format", "toNamespacedPath"]) {
-        flavored[op] = (...args) => {
-          let result;
-          bridge("path_sync", JSON.stringify({ flavor, op, args }), (errJson, resJson) => {
-            if (errJson) throw new Error(JSON.parse(errJson).message);
-            result = JSON.parse(resJson);
-          });
-          return result;
-        };
-      }
-      flavored.sep = flavor === "win32" ? "\\\\" : "/";
-      flavored.delimiter = flavor === "win32" ? ";" : ":";
-      return flavored;
-    };
-    const pathGlobal = pathFlavor("default");
-    pathGlobal.posix = pathFlavor("posix");
-    pathGlobal.win32 = pathFlavor("win32");
-    globalThis.path = pathGlobal;
-    const globMatch = (pattern, name, dot) => {
-      const esc = (c) => ".+^$()|".includes(c) || c === String.fromCharCode(92) ? String.fromCharCode(92) + c : c;
-      const seg = (part) => {
-        let out = "";
-        for (let i = 0; i < part.length; i++) {
-          const c = part[i];
-          if (c === "*") out += "[^/]*";
-          else if (c === "?") out += "[^/]";
-          else if (c === "[") { let j = i + 1; if (part[j] === "!") j++; if (part[j] === "]") j++; while (j < part.length && part[j] !== "]") j++; if (j >= part.length) out += String.fromCharCode(92) + "["; else { let cls = part.slice(i + 1, j); if (cls.startsWith("!")) cls = "^" + cls.slice(1); out += "[" + cls.split(String.fromCharCode(92)).join(String.fromCharCode(92, 92)) + "]"; i = j; } }
-          else if (c === "{") { let depth = 1, j = i + 1; while (j < part.length && depth > 0) { if (part[j] === "{") depth++; else if (part[j] === "}") depth--; j++; } if (depth > 0) out += String.fromCharCode(92) + "{"; else { const alts = part.slice(i + 1, j - 1).split(","); out += "(?:" + alts.map(seg).join("|") + ")"; i = j - 1; } }
-          else out += esc(c);
-        }
-        return out;
-      };
-      const parts = String(pattern).replace(/^(\\.\\/)+/, "").split("/");
-      let source = "^";
-      parts.forEach((part, idx) => {
-        const last = idx === parts.length - 1;
-        if (part === "**") source += last ? "(?:[^/]+/)*[^/]*" : "(?:[^/]+/)*";
-        else {
-          const dotGuard = !dot && !part.startsWith(".") ? "(?!" + String.fromCharCode(92) + ".)" : "";
-          source += dotGuard + seg(part) + (last ? "" : "/");
-        }
-      });
-      source += "$";
-      return new RegExp(source).test(name);
-    };
-    const supports = (api, options, supported) => {
-      const bad = Object.keys(options || {}).find((k) => !supported.includes(k));
-      if (bad !== undefined) throw new TypeError(api + " does not support the \\"" + bad + "\\" option in Code Mode. Supported options: " + supported.join(", ") + ".");
-    };
-    const mimeTypes = { txt: "text/plain;charset=utf-8", log: "text/plain;charset=utf-8", ini: "text/plain;charset=utf-8", js: "text/javascript;charset=utf-8", mjs: "text/javascript;charset=utf-8", cjs: "text/javascript;charset=utf-8", jsx: "text/javascript;charset=utf-8", ts: "text/javascript;charset=utf-8", mts: "text/javascript;charset=utf-8", cts: "text/javascript;charset=utf-8", tsx: "text/javascript;charset=utf-8", json: "application/json;charset=utf-8", map: "application/json;charset=utf-8", html: "text/html;charset=utf-8", htm: "text/html;charset=utf-8", css: "text/css;charset=utf-8", md: "text/markdown", csv: "text/csv", yaml: "text/yaml", yml: "text/yaml", toml: "application/toml", xml: "application/xml", pdf: "application/pdf", zip: "application/zip", gz: "application/gzip", tar: "application/x-tar", wasm: "application/wasm", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", ico: "image/x-icon", mp3: "audio/mpeg", wav: "audio/x-wav", mp4: "video/mp4", webm: "video/webm", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf" };
-    const mimeOf = (name) => { const dot = name.lastIndexOf("."); return (dot >= 0 && mimeTypes[name.slice(dot + 1).toLowerCase()]) || "application/octet-stream"; };
-    const syncCall = (method, params) => {
-      let result, failure;
-      bridge("bun_sync", JSON.stringify({ method, params }), (errJson, resJson) => { if (errJson) failure = JSON.parse(errJson); else result = JSON.parse(resJson); });
-      if (failure) { const e = new Error(failure.message); e.__kind = failure.kind; throw e; }
-      return result;
-    };
-    const bunFile = (name, type, size, lastModified, range) => {
-      const readParams = range ? { path: name, range } : { path: name };
-      const index = (value, fallback) => typeof value !== "number" ? fallback : value < 0 ? Math.max(size + value, 0) : Math.min(value, size);
-      const unlink = () => call("bun_file_delete", { path: name });
-      return {
-        name, type, size, lastModified,
-        text: () => call("bun_file_text", readParams),
-        json: async () => JSON.parse(await call("bun_file_text", readParams)),
-        bytes: async () => b64decode(await call("bun_file_bytes", readParams)),
-        arrayBuffer: async () => { const bytes = b64decode(await call("bun_file_bytes", readParams)); return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
-        exists: () => call("bun_file_exists", { path: name }),
-        stat: async () => { const info = await call("bun_file_stat", { path: name }); return { size: info.size, mtimeMs: info.mtimeMs, mtime: new Date(info.mtimeMs), isFile: () => info.type === "file", isDirectory: () => info.type === "directory", isSymbolicLink: () => info.type === "symlink" }; },
-        slice: (...args) => { const start = index(args[0], 0); const length = Math.max(index(args[1], size) - start, 0); return bunFile(name, args.find((a) => typeof a === "string") ?? type, length, lastModified, { offset: (range ? range.offset : 0) + start, length }); },
-        write: (data) => bunWrite(name, data),
-        delete: unlink, unlink,
-        writer: (options) => {
-          supports("A file writer", options, ["highWaterMark"]);
-          const chunks = []; let buffered = 0, started = false;
-          const flush = async () => { if (chunks.length === 0) return 0; const data = chunks.join(""); chunks.length = 0; buffered = 0; const n = await call("bun_write", { path: name, data, createPath: false, append: started }); started = true; return n; };
-          return { write: (chunk) => { const text = typeof chunk === "string" ? chunk : chunk instanceof Uint8Array ? new TextDecoder().decode(chunk) : chunk instanceof ArrayBuffer ? new TextDecoder().decode(new Uint8Array(chunk)) : undefined; if (text === undefined) throw new TypeError("A file writer takes a string, a Uint8Array, or an ArrayBuffer."); chunks.push(text); buffered += text.length; return buffered < (options && options.highWaterMark !== undefined ? options.highWaterMark : Infinity) ? text.length : flush().then(() => text.length); }, flush, end: flush };
-        },
-      };
-    };
-    const bunWrite = async (dest, data, options) => {
-      supports("Bun.write", options, ["createPath"]);
-      const name = String(dest && dest.name ? dest.name : dest && dest.href ? dest.href.replace(/^file:\\/\\//, "") : dest);
-      let text, dataBase64 = false;
-      if (typeof data === "string") text = data;
-      else if (typeof data === "number" || typeof data === "boolean") text = String(data);
-      else if (data instanceof Uint8Array) { text = b64encode(data); dataBase64 = true; }
-      else if (data instanceof ArrayBuffer) { text = b64encode(new Uint8Array(data)); dataBase64 = true; }
-      else if (data && typeof data.text === "function") text = await data.text();
-      else throw new TypeError("Bun.write expects a string, a Uint8Array, an ArrayBuffer, a BunFile, or a Response as the data to write.");
-      return call("bun_write", { path: name, data: text, dataBase64, createPath: !options || options.createPath !== false });
-    };
-    const scanEntries = (pattern, input, entries) => {
-      const options = typeof input === "string" ? { cwd: input } : input;
-      supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]);
-      const cwd = (options && options.cwd) || ".";
-      const absolutePattern = pattern.startsWith("/");
-      return entries.filter((e) => (!options || options.onlyFiles !== false ? e.type === "file" : true))
-        .filter((e) => globMatch(pattern, absolutePattern ? cwd.replace(/\\/$/, "") + "/" + e.path : e.path, !!(options && options.dot)))
-        .map((e) => options && options.absolute ? cwd.replace(/\\/$/, "") + "/" + e.path : e.path);
-    };
-    globalThis.Bun = {
-      file: (p, options) => {
-        supports("Bun.file", options, ["type"]);
-        const name = String(p && p.href ? p.href.replace(/^file:\\/\\//, "") : p);
-        let info = null;
-        try { info = syncCall("bun_file_stat", { path: name, missingOk: true }); } catch (e) { info = null; }
-        return bunFile(name, (options && options.type) || mimeOf(name), info ? info.size : 0, info ? Math.trunc(info.mtimeMs) : 4503599627370495, null);
-      },
-      write: bunWrite,
-      Glob: class {
-        constructor(pattern) { if (typeof pattern !== "string") throw new TypeError("Bun.Glob expects a pattern string."); this.pattern = pattern; }
-        match(name) { return globMatch(this.pattern, String(name), true); }
-        async scan(input) { const options = typeof input === "string" ? { cwd: input } : input; supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]); const entries = await call("bun_glob", { pattern: this.pattern, cwd: (options && options.cwd) || ".", dot: !!(options && options.dot) }); return scanEntries(this.pattern, input, entries); }
-        scanSync(input) { const options = typeof input === "string" ? { cwd: input } : input; supports("A Bun.Glob scan", options, ["cwd", "dot", "absolute", "onlyFiles"]); const entries = syncCall("bun_glob", { pattern: this.pattern, cwd: (options && options.cwd) || ".", dot: !!(options && options.dot) }); return scanEntries(this.pattern, input, entries); }
-      },
-    };
-  }
-  const modules = {};
-  modules.url = { URL, URLSearchParams, default: { URL, URLSearchParams } };
-  modules.crypto = { randomUUID: globalThis.crypto.randomUUID, getRandomValues: globalThis.crypto.getRandomValues, webcrypto: globalThis.crypto };
-  modules.util = { TextEncoder, TextDecoder, format: (...a) => a.map(fmt).join(" "), inspect: (x) => fmt(x) };
-  modules.buffer = { Buffer: undefined };
-  if (opts.full) { modules.path = globalThis.path; modules.bun = globalThis.Bun; }
-  const moduleError = (name) => {
-    if (name.startsWith(".") || name.startsWith("/")) return new Error("Cannot import " + JSON.stringify(name) + ": local files can't be imported.");
-    const bare = name.replace(/^node:/, "");
-    if (["fs", "fs/promises", "child_process", "os", "net", "http", "https", "stream", "events", "worker_threads", "path", "bun"].includes(bare))
-      return new Error("Cannot import " + JSON.stringify(name) + ": this runtime doesn't provide it.");
-    return new Error("Cannot import " + JSON.stringify(name) + ": packages can't be installed here.");
-  };
-  const loadModule = (name) => {
-    const bare = String(name).replace(/^node:/, "");
-    if (Object.prototype.hasOwnProperty.call(modules, bare)) return modules[bare];
-    throw moduleError(String(name));
-  };
-  globalThis.require = (name) => loadModule(name);
-  globalThis.__importModule = (name) => {
-    try { const mod = loadModule(name); return Promise.resolve(mod && mod.default !== undefined && (mod === modules.url) ? { ...mod } : Object.assign({ default: mod }, mod)); }
-    catch (e) { return Promise.reject(e); }
-  };
-  globalThis.__importNamed = (name, names) => {
-    const mod = loadModule(name);
-    for (const wanted of names) {
-      if (!(wanted in mod) && !(mod.default && wanted in mod.default))
-        throw new SyntaxError(JSON.stringify(name) + " has no export named " + JSON.stringify(wanted) + ".");
-    }
-    return mod;
-  };
-  for (const name of ["process", "module", "exports", "Buffer", "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "Deno", "global", "__dirname", "__filename", "WebSocket", "XMLHttpRequest", "Worker", "navigator", "location", "document", "window", "alert", "prompt", "confirm"]) {
-    if (!(name in globalThis) || name !== "Buffer") globalThis[name] = undefined;
-  }
-  if (!opts.full) globalThis.Bun = undefined;
-  const skipBindings = new Set(["console", "tools", "search", "sessionID", "inputs", "fetch", "agent", "llm", "path", "Bun", "globalThis", "require", "__importModule", "__importNamed", "URL", "URLSearchParams", "Headers", "Response", "TextEncoder", "TextDecoder", "structuredClone", "crypto", "atob", "btoa", "process", "module", "exports", "Buffer", "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "Deno", "global", "__dirname", "__filename", "WebSocket", "XMLHttpRequest", "Worker", "navigator", "location", "document", "window", "alert", "prompt", "confirm"]);
-  /* LostNative: a host function has no data form, so a saved binding
-     holding one restores as a placeholder whose call fails clearly. */
-  const lostNative = (name) => {
-    const fn = function () { throw new TypeError("The function " + name + " came from the host and was lost when the run was suspended; get it again after resuming."); };
-    Object.defineProperty(fn, "name", { value: name });
-    fn.__lostNative = name;
-    return fn;
-  };
-  const syncBridge = (method, params) => {
-    let result, failure;
-    bridge(method, JSON.stringify(params), (errJson, resJson) => {
-      if (errJson) failure = JSON.parse(errJson); else result = JSON.parse(resJson);
-    });
-    if (failure) { const e = new Error(failure.message); e.__kind = failure.kind; throw e; }
-    return result;
-  };
-  const encodeValue = (value, name, seen) => {
-    if (typeof value === "function") return { $lostNative: value.__lostNative || value.name || name };
-    if (value === undefined) return { $undefined: true };
-    if (value === null || typeof value !== "object") return value;
-    if (seen.has(value)) return { $circular: true };
-    seen.add(value);
-    let out;
-    if (value instanceof Date) out = { $date: value.toISOString() };
-    else if (value instanceof Map) out = { $map: [...value.entries()].map((pair) => [encodeValue(pair[0], name, seen), encodeValue(pair[1], name, seen)]) };
-    else if (value instanceof Set) out = { $set: [...value.values()].map((item) => encodeValue(item, name, seen)) };
-    else if (value instanceof Uint8Array) out = { $bytes: b64encode(value) };
-    else if (Array.isArray(value)) out = value.map((item) => encodeValue(item, name, seen));
-    else {
-      out = {};
-      for (const key of Object.keys(value)) {
-        try { out[key] = encodeValue(value[key], key, seen); } catch (e) {}
-      }
-    }
-    seen.delete(value);
-    return out;
-  };
-  const decodeValue = (value) => {
-    if (value === null || typeof value !== "object") return value;
-    if (Array.isArray(value)) return value.map(decodeValue);
-    const keys = Object.keys(value);
-    if (keys.length === 1 && keys[0] === "$lostNative") return lostNative(String(value.$lostNative));
-    if (keys.length === 1 && keys[0] === "$undefined") return undefined;
-    if (keys.length === 1 && keys[0] === "$date") return new Date(value.$date);
-    if (keys.length === 1 && keys[0] === "$map") return new Map(value.$map.map((pair) => [decodeValue(pair[0]), decodeValue(pair[1])]));
-    if (keys.length === 1 && keys[0] === "$set") return new Set(value.$set.map(decodeValue));
-    if (keys.length === 1 && keys[0] === "$bytes") return b64decode(value.$bytes);
-    if (keys.length === 1 && keys[0] === "$circular") return {};
-    if (keys.length === 1 && keys[0] === "$blob") return decodeValue(JSON.parse(syncBridge("blob_get", { hash: value.$blob }).text));
-    const out = {};
-    for (const key of keys) out[key] = decodeValue(value[key]);
-    return out;
-  };
-  let cellIndex = 0;
-  let reloadCount = 0;
-  const bindingMeta = new Map();
-  const unloadedBindings = new Set();
-  const bindingKeys = () => Object.keys(globalThis).filter((key) => !skipBindings.has(key));
-  const installBlobBinding = (key, hash) => {
-    unloadedBindings.add(key);
-    Object.defineProperty(globalThis, key, {
-      configurable: true, enumerable: true,
-      get() {
-        const text = syncBridge("blob_get", { hash }).text;
-        const value = decodeValue(JSON.parse(text));
-        unloadedBindings.delete(key);
-        reloadCount++;
-        bindingMeta.set(key, { cell: cellIndex, text });
-        Object.defineProperty(globalThis, key, { configurable: true, enumerable: true, writable: true, value });
-        return value;
-      },
-      set(value) {
-        unloadedBindings.delete(key);
-        Object.defineProperty(globalThis, key, { configurable: true, enumerable: true, writable: true, value });
-      },
-    });
-  };
-  return {
-    resetLogs: () => { logs.length = 0; },
-    logsJson: () => JSON.stringify(logs),
-    setInputs: (json) => { globalThis.inputs = JSON.parse(json); },
-    noteCell: () => {
-      cellIndex++;
-      for (const key of bindingKeys()) {
-        if (unloadedBindings.has(key)) continue;
-        let text;
-        try { text = JSON.stringify(encodeValue(globalThis[key], key, new Set())); } catch (e) { continue; }
-        const meta = bindingMeta.get(key);
-        if (!meta || meta.text !== text) bindingMeta.set(key, { cell: cellIndex, text });
-      }
-    },
-    snapshotJson: () => {
-      const bindings = {};
-      const info = [];
-      for (const key of bindingKeys()) {
-        if (unloadedBindings.has(key)) {
-          const meta = bindingMeta.get(key);
-          const hash = meta && meta.hash;
-          bindings[key] = { $blob: hash };
-          info.push({ name: key, kind: "blob", bytes: meta ? meta.bytes : 0 });
-          continue;
-        }
-        const value = globalThis[key];
-        const kind = typeof value === "function" ? "function" : Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
-        let size = 0;
-        try {
-          const encoded = encodeValue(value, key, new Set());
-          const text = JSON.stringify(encoded);
-          size = text === undefined ? 0 : text.length;
-          if (text !== undefined) bindings[key] = encoded;
-        } catch (e) {}
-        info.push({ name: key, kind, bytes: size });
-      }
-      return JSON.stringify({ bindings, info });
-    },
-    restoreJson: (json, blobsJson) => {
-      if (blobsJson) syncBridge("blob_load_all", { blobs: JSON.parse(blobsJson) });
-      const bindings = JSON.parse(json);
-      for (const key of Object.keys(bindings)) {
-        const value = bindings[key];
-        if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 1 && typeof value.$blob === "string") {
-          bindingMeta.set(key, { cell: cellIndex, hash: value.$blob, bytes: 0 });
-          installBlobBinding(key, value.$blob);
-        } else {
-          globalThis[key] = decodeValue(value);
-        }
-      }
-    },
-    /* session.trim: unload cold bindings (none changed since the
-       previous cell) big enough to be worth a blob; all unloads
-       every unloadable binding. Reloads fault back in on read. */
-    trimJson: (all) => {
-      const unloaded = [];
-      const skipped = [];
-      for (const key of bindingKeys()) {
-        if (unloadedBindings.has(key)) continue;
-        const value = globalThis[key];
-        let text;
-        try { text = JSON.stringify(encodeValue(value, key, new Set())); } catch (e) { text = undefined; }
-        const bytes = text === undefined ? 0 : text.length;
-        const meta = bindingMeta.get(key);
-        const cold = !meta || meta.cell < cellIndex;
-        if (typeof value === "function" || text === undefined) {
-          if (all) skipped.push({ name: key, bytes });
-          continue;
-        }
-        if (!all && (!cold || bytes < 8192)) continue;
-        const hash = syncBridge("blob_put", { text }).hash;
-        bindingMeta.set(key, { cell: meta ? meta.cell : 0, hash, bytes, text });
-        installBlobBinding(key, hash);
-        unloaded.push({ name: key, bytes });
-      }
-      const result = { unloaded, skipped, reloads: reloadCount };
-      reloadCount = 0;
-      return JSON.stringify(result);
-    },
-  };
-})`;
-
-function bridgeFor() {
-  return (method, paramsJson, cb) => {
-    const params = JSON.parse(paramsJson);
-    const done = (result) => cb(null, JSON.stringify(result === undefined ? null : result));
-    const fail = (e) => cb(JSON.stringify({ kind: e && e.__kind ? e.__kind : "ExecutionFailure", message: e && e.message ? String(e.message) : String(e), suggestions: e && e.__suggestions ? e.__suggestions : [] }), null);
-    if (method === "blob_put") {
-      const hash = sha256(params.text);
-      if (!blobStore.has(hash)) blobStore.set(hash, params.text);
-      done({ hash });
-      return;
-    }
-    if (method === "blob_get") {
-      const text = blobStore.get(params.hash);
-      if (text === undefined) { fail(Object.assign(new Error("Missing REPL blob " + params.hash + ": a saved variable can't be loaded anymore. Store what you need under a new name instead of reading or redeclaring it."), { __kind: "SnapshotError" })); return; }
-      if (sha256(text) !== params.hash) { fail(Object.assign(new Error("Unreadable REPL blob " + params.hash + ": a saved variable can't be loaded anymore. Store what you need under a new name instead of reading or redeclaring it."), { __kind: "SnapshotError" })); return; }
-      done({ text });
-      return;
-    }
-    if (method === "blob_load_all") {
-      for (const hash of Object.keys(params.blobs || {})) blobStore.set(hash, Buffer.from(params.blobs[hash], "base64").toString("utf8"));
-      done({ ok: true });
-      return;
-    }
-    if (method === "bun_sync") {
-      /* Synchronous host work (Bun.file stat at open, Glob scanSync):
-         fs calls here are sync, so the guest callback fires before
-         bridge() returns, as path_sync does. */
-      try {
-        const m = params.method, q = params.params;
-        if (m === "bun_file_stat") {
-          try { const st = fs.statSync(q.path); done({ size: st.size, mtimeMs: st.mtimeMs, type: st.isDirectory() ? "directory" : st.isFile() ? "file" : "other" }); }
-          catch (e) { if (q.missingOk) done(null); else throw e; }
-        } else if (m === "bun_glob") {
-          const root = q.cwd || ".";
-          const out = [];
-          const walk = (dir, prefix) => {
-            let entries;
-            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { if (!prefix) throw e; return; }
-            for (const e of entries) {
-              const rel = prefix ? prefix + "/" + e.name : e.name;
-              const type = e.isSymbolicLink() ? "symlink" : e.isDirectory() ? "directory" : "file";
-              out.push({ path: rel, type });
-              if (type === "directory" && (q.dot || !e.name.startsWith("."))) walk(pathMod.join(dir, e.name), rel);
-            }
-          };
-          walk(root, "");
-          done(out);
-        } else throw new Error("unknown sync method " + m);
-      } catch (e) { fail(e); }
-      return;
-    }
-    if (method === "path_sync") {
-      try {
-        const mod = params.flavor === "posix" ? pathMod.posix : params.flavor === "win32" ? pathMod.win32 : pathMod;
-        done(mod[params.op](...params.args));
-      } catch (e) { fail(e); }
-      return;
-    }
-    if (["fetch_http"].includes(method)) {
-      localCall(method, params).then(done, fail);
-      return;
-    }
-    reverse(method, params).then(done, fail);
-  };
-}
-
-function makeContext(opts) {
-  const sandbox = {};
-  const ctx = vm.createContext(sandbox);
-  const api = vm.runInContext(bootstrapSource, ctx, { filename: "<bootstrap>" })(
-    bridgeFor(),
-    JSON.stringify({ sessionID: opts.sessionID, inputs: opts.inputs || {}, agents: !!opts.agents, full: !!opts.full, seed: opts.seed || 1 })
-  );
-  return { ctx, api };
-}
-function transform(code) {
-  let src = code;
-  if (typeof Bun !== "undefined" && Bun.Transpiler) {
-    try { const out = new Bun.Transpiler({ loader: "ts" }).transformSync(src); const text = typeof out === "string" ? out : out && out.code; if (typeof text === "string") src = text; } catch (e) { /* compile reports */ }
-  }
-  /* Static imports load extension/builtin globals by module name. */
-  src = src.replace(/^[ \t]*import\s+["']([^"']+)["'];?[ \t]*$/gm, "require(\"$1\");");
-  src = src.replace(/^[ \t]*import\s+([A-Za-z_$][\w$]*)\s*,\s*\{([^}]*)\}\s+from\s+["']([^"']+)["'];?[ \t]*$/gm, (m, def, named, mod) => {
-    const names = named.split(",").map((s) => s.trim()).filter(Boolean);
-    const checks = names.map((n) => JSON.stringify(n.split(/\s+as\s+/)[0].trim())).join(",");
-    const binds = names.map((n) => { const parts = n.split(/\s+as\s+/); return parts.length > 1 ? parts[0].trim() + ": " + parts[1].trim() : n; }).join(", ");
-    return "const __mod = __importNamed(\"" + mod + "\", [" + checks + "]); const " + def + " = __mod.default !== undefined ? __mod.default : __mod; const { " + binds + " } = __mod;";
-  });
-  src = src.replace(/^[ \t]*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'];?[ \t]*$/gm, "const $1 = __importNamed(\"$2\", []);");
-  src = src.replace(/^[ \t]*import\s+\{([^}]*)\}\s+from\s+["']([^"']+)["'];?[ \t]*$/gm, (m, named, mod) => {
-    const names = named.split(",").map((s) => s.trim()).filter(Boolean);
-    const checks = names.map((n) => JSON.stringify(n.split(/\s+as\s+/)[0].trim())).join(",");
-    const binds = names.map((n) => { const parts = n.split(/\s+as\s+/); return parts.length > 1 ? parts[0].trim() + ": " + parts[1].trim() : n; }).join(", ");
-    return "const { " + binds + " } = __importNamed(\"" + mod + "\", [" + checks + "]);";
-  });
-  src = src.replace(/^[ \t]*import\s+([A-Za-z_$][\w$]*)\s+from\s+["']([^"']+)["'];?[ \t]*$/gm,
-    "const $1 = (() => { const __mod = __importNamed(\"$2\", []); return __mod.default !== undefined ? __mod.default : __mod; })();");
-  src = src.replace(/\bimport\s*\(\s*(["'][^"']*["'])\s*\)/g, "__importModule($1)");
-  /* redeclarable top-level declarations persist on the context */
-  src = src.replace(/^([ \t]*)(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*=/gm, "$1globalThis.$2 =");
-  src = src.replace(/^([ \t]*)(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*;/gm, "$1globalThis.$2 = globalThis.$2;");
-  src = src.replace(/^([ \t]*)function\s+([A-Za-z_$][\w$]*)\s*\(/gm, "$1globalThis.$2 = function $2(");
-  src = src.replace(/^([ \t]*)class\s+([A-Za-z_$][\w$]*)/gm, "$1globalThis.$2 = class $2");
-  return src;
-}
-function wrap(code) {
-  const src = transform(code);
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  try { new AsyncFunction(src); } catch (e) { return { error: e }; }
-  if (/\breturn\b/.test(src)) return { src };
-  try { new AsyncFunction("return (" + src + "\n)"); return { src: "return (" + src + "\n)" }; } catch (e) {}
-  const lines = src.split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i].trim();
-    if (!line || line.startsWith("//")) continue;
-    if (/^(if|for|while|switch|try|catch|finally|else|do|throw|var|function|class|}|;)/.test(line)) break;
-    const candidate = [...lines.slice(0, i), "return (" + lines[i].replace(/;\s*$/, "") + ")", ...lines.slice(i + 1)].join("\n");
-    try { new AsyncFunction(candidate); return { src: candidate }; } catch (e) { break; }
-  }
-  return { src };
-}
-function diagOf(e) {
-  const message = e && e.message ? String(e.message) : String(e);
-  let kind = "ExecutionFailure";
-  if (e && e.__kind) kind = e.__kind;
-  else if (e instanceof SyntaxError) kind = "ParseError";
-  const m = /<program>:(\d+):(\d+)/.exec(e && e.stack ? e.stack : "");
-  return { kind, message, line: m ? Number(m[1]) : undefined, column: m ? Number(m[2]) : undefined,
-           suggestions: e && e.__suggestions ? e.__suggestions : [] };
-}
-async function runEval(params) {
-  let session;
-  if (params.repl && sessions.has(params.sessionID)) session = sessions.get(params.sessionID);
-  else { session = makeContext({ sessionID: params.sessionID, inputs: params.inputs, agents: params.agents, full: params.full, seed: params.seed }); if (params.repl) sessions.set(params.sessionID, session); }
-  session.api.resetLogs();
-  session.api.setInputs(JSON.stringify(params.inputs || {}));
-  if (params.bindings) session.api.restoreJson(JSON.stringify(params.bindings), params.blobs ? JSON.stringify(params.blobs) : undefined);
-  const wrapped = wrap(params.code);
-  if (wrapped.error) return { ok: false, error: diagOf(wrapped.error), logs: JSON.parse(session.api.logsJson()) };
-  try {
-    const script = new vm.Script("(async () => {\n" + wrapped.src + "\n})()", { filename: "<program>" });
-    let value = await script.runInContext(session.ctx);
-    session.api.noteCell();
-    if (value === undefined) value = null;
-    JSON.stringify(value);
-    return { ok: true, value, logs: JSON.parse(session.api.logsJson()) };
-  } catch (e) {
-    session.api.noteCell();
-    if (e instanceof TypeError && /circular|BigInt/.test(e.message)) return { ok: false, error: { kind: "InvalidDataValue", message: e.message, suggestions: [] }, logs: JSON.parse(session.api.logsJson()) };
-    return { ok: false, error: diagOf(e), logs: JSON.parse(session.api.logsJson()) };
-  }
-}
-function snapshotOf(sessionID) {
-  const session = sessions.get(sessionID);
-  if (!session) return { bindings: {}, info: [] };
-  return JSON.parse(session.api.snapshotJson());
-}
-async function handle(msg) {
-  try {
-    let result;
-    if (msg.method === "eval") result = await runEval(msg.params);
-    else if (msg.method === "compile") {
-      const wrapped = wrap(msg.params.code);
-      result = wrapped.error ? { ok: false, error: diagOf(wrapped.error) } : { ok: true };
-    } else if (msg.method === "snapshot") result = snapshotOf(msg.params.sessionID);
-    else if (msg.method === "restore") {
-      const session = makeContext({ sessionID: msg.params.sessionID, inputs: {}, agents: msg.params.agents, full: msg.params.full, seed: msg.params.seed });
-      session.api.restoreJson(JSON.stringify(msg.params.bindings || {}), msg.params.blobs ? JSON.stringify(msg.params.blobs) : undefined);
-      sessions.set(msg.params.sessionID, session);
-      result = { ok: true };
-    } else if (msg.method === "bindings") result = { names: Object.keys(snapshotOf(msg.params.sessionID).bindings), info: snapshotOf(msg.params.sessionID).info };
-    else if (msg.method === "drop") { sessions.delete(msg.params.sessionID); result = { ok: true }; }
-    else if (msg.method === "trim") {
-      const session = sessions.get(msg.params.sessionID);
-      result = session ? JSON.parse(session.api.trimJson(!!msg.params.all)) : { unloaded: [], skipped: [], reloads: 0 };
-    } else if (msg.method === "blobs") {
-      const blobs = {};
-      for (const [hash, text] of blobStore) blobs[hash] = Buffer.from(text, "utf8").toString("base64");
-      result = { blobs };
-    }
-    else result = { ok: false, error: { kind: "ExecutionFailure", message: "unknown method " + msg.method, suggestions: [] } };
-    send({ id: msg.id, result });
-  } catch (e) { send({ id: msg.id, result: { ok: false, error: diagOf(e), logs: [] } }); }
-}
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  buffer += chunk;
-  let idx;
-  while ((idx = buffer.indexOf("\n")) >= 0) {
-    const line = buffer.slice(0, idx); buffer = buffer.slice(idx + 1);
-    if (!line.trim()) continue;
-    const msg = JSON.parse(line);
-    if (msg.reverseId !== undefined && pending.has(msg.reverseId)) {
-      const p = pending.get(msg.reverseId); pending.delete(msg.reverseId);
-      if (msg.error) { const e = new Error(msg.error.message); e.__kind = msg.error.kind; e.__suggestions = msg.error.suggestions || []; p.reject(e); }
-      else p.resolve(msg.result);
-    } else if (msg.id !== undefined) handle(msg);
-  }
-});
-process.on("unhandledRejection", () => {});
-process.stdin.on("end", () => process.exit(0));
-send({ ready: true });
-|host}
-
-(* ---------- subprocess host ---------- *)
+(* ---------- host + journal ---------- *)
 
 (* One admitted host call of a run, journaled so a suspended run can
    resume by replay: completed calls return their recorded outcome,
@@ -2481,19 +1497,12 @@ type api_response = {
 type api_fn = api_request -> (api_response, diagnostic) result
 
 type host = {
-  mutable pid : int;
-  mutable stdin : Unix.file_descr;
-  mutable stdout : Unix.file_descr;
-  mutable next_id : int;
-  mutable buffer : string;
   entries : tool_entry list;
   handler : handler;
   mutable limits : limits;
   mutable calls : tool_call_record list;
   mutable call_count : int;
   api : api_fn option;
-  runtime : string;
-  write_mutex : Mutex.t;
   kinds : (string, call_kind) Hashtbl.t;
   mutable current_run : run_state option;
   mutable seed : int;
@@ -2554,169 +1563,33 @@ let set_fetch_permission host ~authorize ~assert_not_denied ?api_authorize () =
 
 let set_file_authorize host authorize = host.file_authorize <- Some authorize
 
-let find_in_path name =
-  match Sys.getenv_opt "PATH" with
-  | None -> None
-  | Some path ->
-      String.split_on_char ':' path
-      |> List.find_map (fun dir ->
-             let candidate = Filename.concat dir name in
-             if Sys.file_exists candidate then Some candidate else None)
-
-let write_all fd text =
-  let bytes = Bytes.of_string text in
-  let rec go offset =
-    if offset < Bytes.length bytes then
-      let written = Unix.write fd bytes offset (Bytes.length bytes - offset) in
-      go (offset + written)
-  in
-  go 0
-
-let send_json host json =
-  Mutex.lock host.write_mutex;
-  (try write_all host.stdin (Json.to_string json ^ "\n") with _ -> ());
-  Mutex.unlock host.write_mutex
-
-let read_line host ~deadline =
-  let rec find_newline () =
-    match String.index_opt host.buffer '\n' with
-    | Some i ->
-        let line = String.sub host.buffer 0 i in
-        host.buffer <-
-          String.sub host.buffer (i + 1) (String.length host.buffer - i - 1);
-        Some line
-    | None ->
-        let timeout = deadline -. Unix.gettimeofday () in
-        if timeout <= 0. then None
-        else
-          let ready, _, _ = Unix.select [ host.stdout ] [] [] timeout in
-          if ready = [] then None
-          else
-            let chunk = Bytes.create 65536 in
-            let n = Unix.read host.stdout chunk 0 (Bytes.length chunk) in
-            if n = 0 then None
-            else (
-              host.buffer <- host.buffer ^ Bytes.sub_string chunk 0 n;
-              find_newline ())
-  in
-  find_newline ()
-
-(* 0.1.13: the JS host is legacy and starts lazily — creating a
-   codemode host must not need Bun/Node installed, because OCaml
-   programs (the default tool-call language) run in-process via
-   Codemode_ocaml. pid = -1 marks "no JS host process yet". *)
-let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
+(* OCaml codemode only: creating a host never spawns Bun/Node.
+   [?runtime] is accepted and ignored for call-site compatibility
+   (it named the deleted JS host executable). *)
+let spawn ?runtime:_ ~entries ~handler ?(limits = no_limits) ?api () =
   validate_limits limits;
-  let runtime =
-    match runtime with
-    | Some r -> r
-    | None -> (
-        match Bun_path.find () with
-        | Some _ -> "bun"
-        | None -> "node")
-  in
-  let host =
-    {
-      pid = -1;
-      stdin = Unix.stdin;
-      stdout = Unix.stdout;
-      next_id = 1;
-      buffer = "";
-      entries;
-      handler;
-      limits;
-      calls = [];
-      call_count = 0;
-      api;
-      runtime;
-      write_mutex = Mutex.create ();
-      kinds = Hashtbl.create 8;
-      current_run = None;
-      seed = 1;
-      hooks = no_hooks;
-      snapshot_hooks = Hashtbl.create 4;
-      agent_durable = None;
-      fetch_authorize = None;
-      fetch_assert_not_denied = None;
-      api_authorize = None;
-      file_authorize = None;
-      diffs = make_diff_collector ();
-    }
-  in
-  host
+  {
+    entries;
+    handler;
+    limits;
+    calls = [];
+    call_count = 0;
+    api;
+    kinds = Hashtbl.create 8;
+    current_run = None;
+    seed = 1;
+    hooks = no_hooks;
+    snapshot_hooks = Hashtbl.create 4;
+    agent_durable = None;
+    fetch_authorize = None;
+    fetch_assert_not_denied = None;
+    api_authorize = None;
+    file_authorize = None;
+    diffs = make_diff_collector ();
+  }
 
-let shutdown host =
-  if host.pid > 0 then begin
-    (try Unix.close host.stdin with _ -> ());
-    (try Unix.kill host.pid Sys.sigterm with _ -> ());
-    (try Unix.close host.stdout with _ -> ());
-    (try ignore (Unix.waitpid [] host.pid) with _ -> ());
-    host.pid <- -1
-  end
-
-let kill_host host =
-  if host.pid > 0 then begin
-    (try Unix.kill host.pid Sys.sigkill with _ -> ());
-    (try ignore (Unix.waitpid [ Unix.WNOHANG ] host.pid) with _ -> ());
-    host.pid <- -1
-  end
-
-(* Replace a killed host process in place (same entries/handler/
-   limits/kinds), so a timed-out execute leaves a usable runtime. *)
-let respawn_host host =
-  let program =
-    match
-      if host.runtime = "bun" then Bun_path.find ()
-      else find_in_path host.runtime
-    with
-    | Some p -> p
-    | None -> host.runtime
-  in
-  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
-  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
-  let pid =
-    Unix.create_process program [| program; "-e"; host_script |] stdin_read
-      stdout_write Unix.stderr
-  in
-  Unix.close stdin_read;
-  Unix.close stdout_write;
-  if host.pid > 0 then begin
-    (try Unix.close host.stdin with _ -> ());
-    (try Unix.close host.stdout with _ -> ())
-  end;
-  host.pid <- pid;
-  host.stdin <- stdin_write;
-  host.stdout <- stdout_read;
-  host.buffer <- "";
-  (* preserve current_run: lazy first start happens inside request,
-     after execute installed the run *)
-  ignore (read_line host ~deadline:(Unix.gettimeofday () +. 10.))
-
-let diagnostic_json d =
-  Json.Object
-    [
-      ("kind", Json.String d.kind);
-      ("message", Json.String d.message);
-      ( "suggestions",
-        Json.Array (List.map (fun s -> Json.String s) d.suggestions) );
-    ]
-
-let reverse_result host reverse_id outcome =
-  match outcome with
-  | Ok value ->
-      send_json host
-        (Json.Object
-           [
-             ("reverseId", Json.Number (string_of_int reverse_id));
-             ("result", json_of_message value);
-           ])
-  | Error d ->
-      send_json host
-        (Json.Object
-           [
-             ("reverseId", Json.Number (string_of_int reverse_id));
-             ("error", diagnostic_json d);
-           ])
+(* No host process to stop; kept for call-site compatibility. *)
+let shutdown _host = ()
 
 (* tools["a-b"].work display for a dotted path. *)
 let tool_display path =
@@ -3522,10 +2395,11 @@ let execute_call host run entry method_name params =
   in
   outcome
 
-(* Handle one reverse call in its own thread so Promise.all calls run
-   concurrently, as in the original. Admission (seq, journal, limit)
-   happens in the request loop, in call order. *)
-let handle_reverse host run entry method_name params reverse_id =
+(* Run one admitted host call synchronously and return its outcome
+   (the deleted JS host received it over NDJSON; the OCaml evaluator
+   calls in-process, on [all] threads for parallel calls). Admission
+   (seq, journal, limit) happens in [admit]/[over_limit] before. *)
+let reverse_call host run entry method_name params =
   let replayed =
     with_run_lock run (fun () ->
         match Hashtbl.find_opt run.replay entry.seq with
@@ -3605,35 +2479,7 @@ let handle_reverse host run entry method_name params reverse_id =
             if not pending_fetch then settle host run entry outcome;
             outcome)
   in
-  reverse_result host reverse_id outcome
-
-let handle_fetch_end host run params reverse_id =
-  let seq =
-    match field_of params "seq" with Some (Message.Int n) -> n | _ -> -1
-  in
-  let entry =
-    with_run_lock run (fun () ->
-        List.find_opt (fun e -> e.seq = seq) run.journal)
-  in
-  (match entry with
-  | Some entry ->
-      let outcome =
-        match field_of params "result" with
-        | Some result -> Ok result
-        | None ->
-            let error =
-              Option.value (field_of params "error") ~default:Message.Null
-            in
-            Error
-              (diagnostic
-                 (match field_of error "kind" with
-                 | Some (Message.String k) -> k
-                 | _ -> "ExecutionFailure")
-                 (string_field error "message"))
-      in
-      settle host run entry outcome
-  | None -> ());
-  reverse_result host reverse_id (Ok Message.Null)
+  outcome
 
 (* Admit a reverse call: assign its seq/key in call order, journal
    it, and enforce maxToolCalls. A call over the limit is not
@@ -3703,79 +2549,6 @@ let over_limit host run entry =
                 run.admitted <- run.admitted + 1;
                 host.call_count <- run.admitted;
                 false))
-
-let request host ~timeout_ms method_name params =
-  if host.pid < 0 then respawn_host host;
-  let id = host.next_id in
-  host.next_id <- id + 1;
-  send_json host
-    (Json.Object
-       [
-         ("id", Json.Number (string_of_int id));
-         ("method", Json.String method_name);
-         ("params", json_of_message params);
-       ]);
-  let deadline = Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.) in
-  let rec loop () =
-    match read_line host ~deadline with
-    | None -> None
-    | Some line -> (
-        match Json.parse line with
-        | Error _ -> loop ()
-        | Ok msg -> (
-            match Json.find "reverseId" msg with
-            | Some (Json.Number raw) ->
-                let reverse_id = int_of_string raw in
-                let reverse_method =
-                  match Json.find "method" msg with
-                  | Some (Json.String m) -> m
-                  | _ -> ""
-                in
-                let reverse_params =
-                  match Json.find "params" msg with
-                  | Some p -> message_of_json p
-                  | None -> Message.Null
-                in
-                (match host.current_run with
-                | Some run when reverse_method = "fetch_end" ->
-                    ignore
-                      (Thread.create
-                         (fun () ->
-                           handle_fetch_end host run reverse_params reverse_id)
-                         ())
-                | Some run ->
-                    let entry = admit host run reverse_method reverse_params in
-                    if over_limit host run entry then
-                      reverse_result host reverse_id
-                        (Error
-                           (diagnostic "ToolCallLimitExceeded"
-                              (Printf.sprintf
-                                 "Tool call limit of %d exceeded."
-                                 (Option.value host.limits.max_tool_calls
-                                    ~default:0))))
-                    else
-                      ignore
-                        (Thread.create
-                           (fun () ->
-                             handle_reverse host run entry reverse_method
-                               reverse_params reverse_id)
-                           ())
-                | None ->
-                    reverse_result host reverse_id
-                      (Error
-                         (diagnostic "ExecutionFailure"
-                            "Code Mode host call outside a run.")));
-                loop ()
-            | _ -> (
-                match Json.find "id" msg with
-                | Some (Json.Number raw) when int_of_string raw = id ->
-                    Some
-                      (match Json.find "result" msg with
-                      | Some r -> message_of_json r
-                      | None -> Message.Null)
-                | _ -> loop ())))
-  in
-  loop ()
 
 (* Cancel started durable work left in flight when a run ends or is
    interrupted for real. Never called on suspend. *)
@@ -3849,38 +2622,43 @@ let blocking_calls run =
 
 (* ---------- compile / execute ---------- *)
 
-let diagnostic_of_json value =
-  let field name =
-    match value with Message.Object fields -> List.assoc_opt name fields | _ -> None
-  in
-  {
-    kind =
-      (match field "kind" with Some (Message.String k) -> k | _ -> "ExecutionFailure");
-    message =
-      (match field "message" with Some (Message.String m) -> m | _ -> "");
-    line = (match field "line" with Some (Message.Int n) -> Some n | _ -> None);
-    column =
-      (match field "column" with Some (Message.Int n) -> Some n | _ -> None);
-    suggestions =
-      (match field "suggestions" with
-      | Some (Message.Array items) ->
-          List.filter_map (function Message.String s -> Some s | _ -> None) items
-      | _ -> []);
-  }
+(* Language dispatch: OPENCODE_CODEMODE=ocaml|js forces a language
+   (js now only selects the migration error below); otherwise the
+   Codemode_ocaml.looks_like_ocaml heuristic decides. Every entry
+   point (execute, compile, run_program) dispatches through here. *)
+let codemode_language code =
+  match Sys.getenv_opt "OPENCODE_CODEMODE" with
+  | Some "js" -> `Js
+  | Some "ocaml" -> `Ocaml
+  | _ -> if Codemode_ocaml.looks_like_ocaml code then `Ocaml else `Js
 
-let compile host code =
-  match
-    request host ~timeout_ms:30_000 "compile"
-      (Message.Object [ ("code", Message.String code) ])
-  with
-  | Some (Message.Object fields) -> (
-      match List.assoc_opt "ok" fields with
-      | Some (Message.Bool true) -> Ok ()
-      | _ ->
-          Error
-            (diagnostic_of_json
-               (Option.value (List.assoc_opt "error" fields) ~default:Message.Null)))
-  | _ -> Error (diagnostic "ExecutionFailure" "Code Mode host did not respond.")
+(* JS/TS codemode programs are never run or silently skipped: the
+   Bun/Node host is deleted, so they fail with this migration error
+   (same style as the JS/TS plugin migration error). *)
+let js_migration_diagnostic =
+  diagnostic "ExecutionFailure"
+    "JS/TS codemode program is not supported: opencode-fast removed \
+     the Bun/Node codemode runtime. Migrate the program to OCaml \
+     codemode: let result = tools.read {|{\"path\":\"README.md\"}|} in \
+     return result (tools.<path> <input>, search \"query\", \
+     inputs.<name>, session_id, log \"msg\")."
+
+let js_migration_failure =
+  Failure
+    { error = js_migration_diagnostic; logs = []; truncated = false; tool_calls = [] }
+
+let compile _host code =
+  match Codemode.parse_input_blocks code with
+  | Error e -> Error (diagnostic ~line:e.line ~column:e.column e.kind e.message)
+  | Ok parsed -> (
+      match codemode_language parsed.Codemode.code with
+      | `Js -> Error js_migration_diagnostic
+      | `Ocaml -> (
+          try
+            ignore (Codemode_ocaml.parse parsed.Codemode.code);
+            Ok ()
+          with Codemode_ocaml.Eval_error message ->
+            Error (diagnostic "ParseError" message)))
 
 let truncate_output limits value logs =
   match limits.max_output_bytes with
@@ -3918,94 +2696,11 @@ let seed_of_run_id run_id =
     run_id;
   if !hash = 0 then 1 else !hash
 
-let outcome_of_response host run parsed response ~timeout_ms =
-  match response with
-  | None ->
-      Failure
-        {
-          error =
-            diagnostic "TimeoutExceeded"
-              (match timeout_ms with
-              | Some t ->
-                  Printf.sprintf "Code Mode execution timed out after %dms." t
-              | None -> "Code Mode execution timed out.");
-          logs = [];
-          truncated = false;
-          tool_calls = calls_of_run run;
-        }
-  | Some (Message.Object fields) -> (
-      let logs =
-        match List.assoc_opt "logs" fields with
-        | Some (Message.Array items) ->
-            List.filter_map
-              (function Message.String s -> Some s | _ -> None)
-              items
-        | _ -> []
-      in
-      match List.assoc_opt "ok" fields with
-      | Some (Message.Bool true) ->
-          let value =
-            Option.value (List.assoc_opt "value" fields) ~default:Message.Null
-          in
-          let value, logs, truncated = truncate_output host.limits value logs in
-          Success
-            { value; warnings = []; logs; truncated; tool_calls = calls_of_run run }
-      | _ ->
-          let error =
-            diagnostic_of_json
-              (Option.value (List.assoc_opt "error" fields)
-                 ~default:Message.Null)
-          in
-          let error =
-            let explained =
-              Codemode.explain_input_error parsed
-                {
-                  Codemode.kind = error.kind;
-                  message = error.message;
-                  line = Option.value error.line ~default:0;
-                  column = Option.value error.column ~default:0;
-                }
-            in
-            { error with message = explained.message }
-          in
-          Failure { error; logs; truncated = false; tool_calls = calls_of_run run })
-  | Some _ ->
-      Failure
-        {
-          error = diagnostic "ExecutionFailure" "Code Mode host error.";
-          logs = [];
-          truncated = false;
-          tool_calls = calls_of_run run;
-        }
+(* ---------- OCaml codemode ---------- *)
 
-let eval_params ~session_id ~mode ~inputs ?bindings ~seed code =
-  Message.Object
-    ([
-       ("code", Message.String code);
-       ("sessionID", Message.String session_id);
-       ("inputs", inputs);
-       ("repl", Message.Bool mode.Codemode.repl);
-       ("agents", Message.Bool mode.Codemode.agents);
-       ("full", Message.Bool mode.Codemode.full);
-       ("seed", Message.Int seed);
-     ]
-    @
-    match bindings with
-    | Some bindings -> [ ("bindings", bindings) ]
-    | None -> [])
-
-let inputs_of_parsed parsed =
-  match parsed.Codemode.inputs with
-  | None -> Message.Object []
-  | Some pairs ->
-      Message.Object (List.map (fun (k, v) -> (k, Message.String v)) pairs)
-
-
-(* ---------- OCaml codemode (0.1.13 default) ---------- *)
-
-(* Run an OCaml tool-call program in-process. Same handler,
-   catalog, limits and call records as the JS host path; no
-   Bun/Node process is spawned. *)
+(* Run an OCaml tool-call program in-process (execute path). Same
+   handler, catalog, limits and call records as before; no Bun/Node
+   process is spawned. *)
 let execute_ocaml host ~session_id parsed =
   let logs = ref [] in
   let calls = ref [] in
@@ -4080,13 +2775,101 @@ let execute_ocaml host ~session_id parsed =
           tool_calls = !calls;
         }
 
-let codemode_language code =
-  match Sys.getenv_opt "OPENCODE_CODEMODE" with
-  | Some "js" -> `Js
-  | Some "ocaml" -> `Ocaml
-  | _ -> if Codemode_ocaml.looks_like_ocaml code then `Ocaml else `Js
+(* Run an OCaml program through the journal (program/suspend/resume
+   path): tool/search calls are admitted, limited, hooked and
+   settled exactly as host calls were, so a suspended run resumes
+   by replay (settled calls return recorded outcomes, queued
+   idempotent calls rerun with the same key, started durable calls
+   reconnect through wait(data)). [timeout_ms] is the remaining
+   active-time budget; it is checked before each host call (a pure
+   OCaml computation cannot be preempted in-process). *)
+let execute_ocaml_journaled host run ~session_id ~timeout_ms parsed =
+  let logs = ref [] in
+  let last_diagnostic = ref None in
+  let mutex = Mutex.create () in
+  let started = Unix.gettimeofday () in
+  let call method_name params =
+    let timed_out =
+      match timeout_ms with
+      | Some budget
+        when Unix.gettimeofday () -. started
+             > float_of_int budget /. 1000. ->
+          Some
+            (diagnostic "TimeoutExceeded"
+               (match host.limits.timeout_ms with
+               | Some total ->
+                   Printf.sprintf "Code Mode execution timed out after %dms."
+                     total
+               | None -> "Code Mode execution timed out."))
+      | _ -> None
+    in
+    let outcome =
+      match timed_out with
+      | Some d -> Error d
+      | None ->
+          let entry = admit host run method_name params in
+          if over_limit host run entry then
+            Error
+              (diagnostic "ToolCallLimitExceeded"
+                 (Printf.sprintf "Tool call limit of %d exceeded."
+                    (Option.value host.limits.max_tool_calls ~default:0)))
+          else reverse_call host run entry method_name params
+    in
+    (match outcome with
+    | Error d ->
+        Mutex.lock mutex;
+        last_diagnostic := Some d;
+        Mutex.unlock mutex
+    | Ok _ -> ());
+    outcome
+  in
+  let ctx : Codemode_ocaml.context =
+    {
+      call_tool =
+        (fun path input ->
+          match
+            call "tool"
+              (Message.Object
+                 [ ("path", Message.String path); ("input", input) ])
+          with
+          | Ok json -> Ok json
+          | Error d -> Error d.message);
+      search =
+        (fun input ->
+          match call "search" (Message.Object [ ("input", input) ]) with
+          | Ok json -> json
+          | Error d -> raise (Codemode_ocaml.Eval_error d.message));
+      inputs =
+        (match parsed.Codemode.inputs with Some pairs -> pairs | None -> []);
+      session_id;
+      log =
+        (fun message ->
+          Mutex.lock mutex;
+          logs := !logs @ [ message ];
+          Mutex.unlock mutex);
+    }
+  in
+  match
+    with_collector host.diffs (fun () ->
+        Codemode_ocaml.run ctx parsed.Codemode.code)
+  with
+  | Ok value ->
+      let value, logs, truncated = truncate_output host.limits value !logs in
+      host.calls <- calls_of_run run;
+      Success
+        { value; warnings = []; logs; truncated; tool_calls = host.calls }
+  | Error message ->
+      host.calls <- calls_of_run run;
+      let error =
+        match !last_diagnostic with
+        | Some d when d.message = message -> d
+        | _ -> diagnostic "ExecutionFailure" message
+      in
+      Failure { error; logs = !logs; truncated = false; tool_calls = host.calls }
 
-let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings ?diffs code =
+let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings:_ ?diffs
+    code =
+  ignore mode;
   (match diffs with Some collector -> host.diffs <- collector | None -> ());
   host.diffs.diff_calls <-
     Some
@@ -4107,35 +2890,7 @@ let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings ?diffs code
         }
   | Ok parsed when codemode_language parsed.Codemode.code = `Ocaml ->
       execute_ocaml host ~session_id parsed
-  | Ok parsed ->
-      let run_id = new_run_id () in
-      let run = make_run_state ~run_id () in
-      host.current_run <- Some run;
-      host.seed <- seed_of_run_id run_id;
-      let timeout_ms =
-        match host.limits.timeout_ms with Some t -> t + 5_000 | None -> 600_000
-      in
-      let response =
-        with_collector host.diffs (fun () ->
-            request host ~timeout_ms "eval"
-              (eval_params ~session_id ~mode
-                 ~inputs:(inputs_of_parsed parsed) ?bindings ~seed:host.seed
-                 parsed.code))
-      in
-      (* Unfinished work is interrupted when the program ends; started
-         durable work is cancelled. *)
-      cancel_started host run;
-      host.current_run <- None;
-      host.calls <- calls_of_run run;
-      (match response with
-      | None ->
-          (* A busy loop outlived the timeout: replace the host so the
-             runtime stays usable (repl sessions in it are lost). *)
-          kill_host host;
-          respawn_host host
-      | Some _ -> ());
-      outcome_of_response host run parsed response
-        ~timeout_ms:host.limits.timeout_ms
+  | Ok _parsed -> js_migration_failure
 
 (* ---------- program / suspend / resume ---------- *)
 
@@ -4365,6 +3120,8 @@ and run_program_started program state =
                    truncated = false;
                    tool_calls = [];
                  })))
+  | Ok parsed when codemode_language parsed.Codemode.code = `Js ->
+      finish_program program (Ok (Completed js_migration_failure))
   | Ok parsed ->
       let limits =
         match state with Some state -> state.limits | None -> program.limits
@@ -4421,45 +3178,65 @@ and run_program_started program state =
       Mutex.unlock program.mutex;
       if interrupted then (
         cancel_started host run;
-        kill_host host;
-        shutdown host;
+        host.current_run <- None;
         finish_program program (Ok Interrupted))
       else
         let remaining_ms =
           match limits.timeout_ms with
-          | Some t -> max 1 (t - active_ms)
-          | None -> 600_000
+          | Some t -> Some (max 1 (t - active_ms))
+          | None -> None
         in
-        let response =
-          with_collector program.diffs (fun () ->
-              request host ~timeout_ms:remaining_ms "eval"
-                (eval_params ~session_id:program.session_id
-                   ~mode:program.mode ~inputs:(inputs_of_parsed parsed)
-                   ?bindings:program.bindings ~seed:program.seed parsed.code))
-        in
+        (* The OCaml evaluator runs on its own thread: suspend and
+           interrupt finish the program (waking this waiter) without
+           killing a thread, which OCaml cannot do. The detached
+           execution thread then stops at its next host call
+           (run.detached), and its late finish is discarded because
+           the program already Ended. *)
+        ignore
+          (Thread.create
+             (fun () ->
+               let outcome =
+                 try
+                   execute_ocaml_journaled host run
+                     ~session_id:program.session_id ~timeout_ms:remaining_ms
+                     parsed
+                 with exn ->
+                   Failure
+                     {
+                       error =
+                         diagnostic "ExecutionFailure"
+                           (Printexc.to_string exn);
+                       logs = [];
+                       truncated = false;
+                       tool_calls = calls_of_run run;
+                     }
+               in
+               Mutex.lock program.mutex;
+               let ended =
+                 match program.status with Ended _ -> true | _ -> false
+               in
+               Mutex.unlock program.mutex;
+               if not ended then (
+                 (* Unfinished work is interrupted when the program
+                    ends; started durable work is cancelled. *)
+                 cancel_started host run;
+                 host.current_run <- None;
+                 ignore
+                   (finish_program program (Ok (Completed outcome)))))
+             ());
         Mutex.lock program.mutex;
-        let status = program.status in
-        let interrupted = program.interrupt_requested in
+        while
+          (match program.status with Ended _ -> false | _ -> true)
+        do
+          Condition.wait program.cond program.mutex
+        done;
+        let result =
+          match program.status with
+          | Ended result -> result
+          | Not_started | Running _ -> assert false
+        in
         Mutex.unlock program.mutex;
-        (match status with
-        | Ended result ->
-            (* Suspended from another thread: run() returns the same
-               Suspended. *)
-            shutdown host;
-            result
-        | Not_started | Running _ ->
-            if interrupted then (
-              shutdown host;
-              finish_program program (Ok Interrupted))
-            else (
-              cancel_started host run;
-              host.current_run <- None;
-              shutdown host;
-              finish_program program
-                (Ok
-                   (Completed
-                      (outcome_of_response host run parsed response
-                         ~timeout_ms:limits.timeout_ms)))))
+        result
 
 let extension_global_of entry =
   match entry.method_name with
@@ -4591,10 +3368,11 @@ let rec suspend_program ?max_bytes program =
                   running = [];
                 }
           | _ ->
+              (* No host process to kill: the detached execution
+                 thread stops at its next host call. *)
               let result =
                 finish_program program (Ok (Suspended state))
               in
-              kill_host host;
               (match result with
               | Ok outcome -> Ok outcome
               | Error e -> Error { message = e.message; running = [] })))
@@ -4929,7 +3707,9 @@ let interrupt_program program =
   match running with
   | Some (host, run) ->
       cancel_started host run;
-      kill_host host
+      (* Wake the run waiter; the detached execution thread stops
+         at its next host call and its late finish is discarded. *)
+      ignore (finish_program program (Ok Interrupted))
   | None -> ()
 
 (* execute() over a program: a suspended outcome is the original's
@@ -4978,32 +3758,16 @@ type snapshot = {
 
 type binding_info = { binding_name : string; binding_kind : string; binding_bytes : int }
 
-let snapshot host ~session_id =
-  let bindings =
-    match
-      request host ~timeout_ms:30_000 "snapshot"
-        (Message.Object [ ("sessionID", Message.String session_id) ])
-    with
-    | Some (Message.Object fields) ->
-        Option.value (List.assoc_opt "bindings" fields)
-          ~default:(Message.Object [])
-    | _ -> Message.Object []
-  in
-  let blobs =
-    match request host ~timeout_ms:30_000 "blobs" (Message.Object []) with
-    | Some (Message.Object fields) ->
-        Option.value (List.assoc_opt "blobs" fields)
-          ~default:(Message.Object [])
-    | _ -> Message.Object []
-  in
-  { session_id; bindings; blobs }
+(* OCaml codemode has no persistent repl bindings (each program is
+   fresh; JS repl programs get the migration error), so snapshots
+   are empty and restore/trim/drop are no-ops. The types and JSON
+   shape are kept for call-site compatibility. *)
+let snapshot _host ~session_id =
+  { session_id; bindings = Message.Object []; blobs = Message.Object [] }
 
 let snapshot_to_json snap =
   Message.Object
-    ([
-       ("sessionID", Message.String snap.session_id);
-       ("bindings", snap.bindings);
-     ]
+    ([ ("sessionID", Message.String snap.session_id); ("bindings", snap.bindings) ]
     @
     match snap.blobs with
     | Message.Object (_ :: _) -> [ ("blobs", snap.blobs) ]
@@ -5042,52 +3806,11 @@ let session_save host ~session_id ?max_bytes () =
         }
   | _ -> Ok snap
 
-let restore host ?(mode = Codemode.plain_mode) snap =
-  ignore
-    (request host ~timeout_ms:30_000 "restore"
-       (Message.Object
-          [
-            ("sessionID", Message.String snap.session_id);
-            ("bindings", snap.bindings);
-            ("blobs", snap.blobs);
-            ("agents", Message.Bool mode.agents);
-            ("full", Message.Bool mode.full);
-            ("seed", Message.Int host.seed);
-          ]))
+let restore _host ?mode:_ _snap = ()
 
-let bindings host ~session_id =
-  match
-    request host ~timeout_ms:30_000 "bindings"
-      (Message.Object [ ("sessionID", Message.String session_id) ])
-  with
-  | Some (Message.Object fields) -> (
-      match List.assoc_opt "names" fields with
-      | Some (Message.Array items) ->
-          List.filter_map (function Message.String s -> Some s | _ -> None) items
-      | _ -> [])
-  | _ -> []
+let bindings _host ~session_id:_ = []
 
-let session_bindings_info host ~session_id =
-  match
-    request host ~timeout_ms:30_000 "bindings"
-      (Message.Object [ ("sessionID", Message.String session_id) ])
-  with
-  | Some (Message.Object fields) -> (
-      match List.assoc_opt "info" fields with
-      | Some (Message.Array items) ->
-          List.map
-            (fun item ->
-              {
-                binding_name = string_field item "name";
-                binding_kind = string_field item "kind";
-                binding_bytes =
-                  (match field_of item "bytes" with
-                  | Some (Message.Int n) -> n
-                  | _ -> 0);
-              })
-            items
-      | _ -> [])
-  | _ -> []
+let session_bindings_info _host ~session_id:_ = []
 
 type trim_group = { trim_name : string; trim_bytes : int }
 
@@ -5097,46 +3820,10 @@ type trim_result = {
   reloads : int;
 }
 
-(* session.trim (repl.ts unloadCold): unload cold bindings big
-   enough to be worth a blob, or every unloadable binding with
-   [all]. Unloaded bindings fault back in on first read; a missing
-   or corrupt blob fails that read with the lost-blob wording. *)
-let session_trim host ~session_id ?(all = false) () =
-  match
-    request host ~timeout_ms:30_000 "trim"
-      (Message.Object
-         [ ("sessionID", Message.String session_id); ("all", Message.Bool all) ])
-  with
-  | Some (Message.Object fields) ->
-      let groups name =
-        match List.assoc_opt name fields with
-        | Some (Message.Array items) ->
-            List.map
-              (fun item ->
-                {
-                  trim_name = string_field item "name";
-                  trim_bytes =
-                    (match field_of item "bytes" with
-                    | Some (Message.Int n) -> n
-                    | _ -> 0);
-                })
-              items
-        | _ -> []
-      in
-      {
-        unloaded = groups "unloaded";
-        skipped = groups "skipped";
-        reloads =
-          (match List.assoc_opt "reloads" fields with
-          | Some (Message.Int n) -> n
-          | _ -> 0);
-      }
-  | _ -> { unloaded = []; skipped = []; reloads = 0 }
+let session_trim _host ~session_id:_ ?all:_ () =
+  { unloaded = []; skipped = []; reloads = 0 }
 
-let drop_session host ~session_id =
-  ignore
-    (request host ~timeout_ms:30_000 "drop"
-       (Message.Object [ ("sessionID", Message.String session_id) ]))
+let drop_session _host ~session_id:_ = ()
 
 (* ---------- handoff signal + snapshot store ----------
 
@@ -5307,7 +3994,7 @@ let begin_handoff () =
 
 (* ---------- jobs (job.ts) ----------
 
-   A background script runs on its own host subprocess in a thread,
+   A background script runs on its own host in a thread,
    so the call returns at once and the session keeps working; the
    outcome is collected with wait_job or delivered as the notice. *)
 
@@ -5437,7 +4124,7 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs cod
           try
             if mode.repl then (
               let clone =
-                spawn ~runtime:host.runtime ~entries:host.entries
+                spawn ~entries:host.entries
                   ~handler:host.handler ~limits:host.limits ?api:host.api ()
               in
               (match bindings with

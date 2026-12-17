@@ -240,7 +240,7 @@ let () =
       Codemode_exec.execute_tool host ~session_id:parent.id ~mode
         (Message.Object
            [
-             ("code", Message.String "return await agent('bg task')");
+             ("code", Message.String "let x = \"bg task\" in return x");
              ("background", Message.Bool true);
            ])
     with

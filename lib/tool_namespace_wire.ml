@@ -593,12 +593,7 @@ let session_search_memory env input =
                    session.title
                in
                let matches =
-                 (* listed may be metadata; scan history uncached *)
-                 (match
-                    Session_store.load_uncached env.store session.Session.id
-                  with
-                  | Some full -> Session.history full
-                  | None -> Session.history session)
+                 Session.history session
                  |> List.filter (fun message ->
                         let text = message_text message in
                         text <> ""

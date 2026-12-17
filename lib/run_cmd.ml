@@ -712,13 +712,7 @@ let resolve_target store (options : options) ~directory ~explicit_model =
             Session_store.list store ~parent:Session_store.Root
               ~directory ~archived:false ~limit:50 ()
           with
-          | listed :: _ ->
-              (* materialize with history; listed may be metadata *)
-              let session =
-                Option.value
-                  (Session_store.get store listed.Session.id)
-                  ~default:listed
-              in
+          | session :: _ ->
               if options.fork then
                 (Some (fork_session store session), Some session.Session.id)
               else (Some session, None)

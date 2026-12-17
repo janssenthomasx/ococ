@@ -318,7 +318,10 @@ let () =
   (* ---- async jobs ---- *)
   let handler =
     {
-      Codemode_exec.call_tool = (fun _ _ -> Ok Message.Null);
+      Codemode_exec.call_tool =
+        (fun path _ ->
+          if path = "github.get_issue" then Thread.delay 0.4;
+          Ok Message.Null);
       agents = Some agents;
     }
   in
@@ -329,7 +332,7 @@ let () =
      Codemode_exec.execute_tool host ~session_id:"ses_job" ~mode:full_mode
        (obj
           [
-            ("code", str "return 11");
+            ("code", str "let x = 11 in return x");
             ("background", Message.Bool true);
           ])
    with
@@ -349,8 +352,7 @@ let () =
           [
             ( "code",
               str
-                "await tools.github.get_issue({}); const end = Date.now() + \
-                 400; while (Date.now() < end) {} return 3" );
+                "let a = tools.github.get_issue {|{}|} in return 3" );
             ("timeout", Message.Int 50);
           ])
    with

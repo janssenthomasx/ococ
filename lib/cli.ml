@@ -8908,15 +8908,7 @@ let mini_command args =
                            ~directory:(Sys.getcwd ()) ~archived:false
                            ~limit:1 ()
                        with
-                       | listed :: _ ->
-                           (* list returns metadata for unloaded
-                              sessions; materialize the live session
-                              (with history) before continuing/forking *)
-                           let session =
-                             Option.value
-                               (Session_store.get ctx.store listed.Session.id)
-                               ~default:listed
-                           in
+                       | session :: _ ->
                            Ok
                              (if fork then
                                 Run_cmd.fork_session ctx.store session
@@ -9172,11 +9164,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
           match
             Session_store.list ctx.store ~parent:Session_store.Root ~limit:1 ()
           with
-          | listed :: _ ->
-              (* materialize with history; listed may be metadata *)
-              Option.value
-                (Session_store.get ctx.store listed.Session.id)
-                ~default:listed
+          | session :: _ -> session
           | [] -> Session.create_new ()
         else Session.create_new ()
   in
@@ -11757,14 +11745,7 @@ let stats_of_store store options range : Stats_debug.stats =
       }
   in
   List.iter
-    (fun (listed : Session.t) ->
-      (* listed may be metadata; scan history uncached, one
-         session at a time, without pinning it in the store *)
-      let session =
-        Option.value
-          (Session_store.load_uncached store listed.Session.id)
-          ~default:listed
-      in
+    (fun (session : Session.t) ->
       List.iter
         (fun message ->
           if in_range (Message.time_created message) then

@@ -1,8 +1,8 @@
-(* codemode psychoscript sandbox + suspend/resume: confined globals,
-   plain/idempotent/durable call rules, limits and active time across
-   resumes, snapshot refusals. Aligned with packages/codemode
-   suspend.test.ts / extensions.test.ts and core codemode fetch/agents
-   extension kinds. *)
+(* codemode OCaml sandbox + suspend/resume: JS programs get the
+   migration error (JS host deleted); OCaml programs run through the
+   journal with plain/idempotent/durable call rules, limits and
+   active time across resumes, snapshot refusals. Aligned with
+   packages/codemode suspend.test.ts / extensions.test.ts. *)
 open Ocaml_opencode_lib
 
 let entry path =
@@ -95,7 +95,7 @@ let int_field input name =
   | _ -> 0
 
 let () =
-  print_endline "section: sandbox confinement";
+  print_endline "section: sandbox confinement / JS migration";
   let handler =
     {
       Codemode_exec.call_tool =
@@ -107,115 +107,61 @@ let () =
     }
   in
   let host = Codemode_exec.spawn ~entries ~handler () in
-  let exec code = value_of (Codemode_exec.execute host ~session_id:"ses_1" code) in
-  assert (exec "return typeof process" = Message.String "undefined");
-  assert (exec "return typeof setTimeout" = Message.String "undefined");
-  assert (exec "return typeof Buffer" = Message.String "undefined");
-  assert (exec "return typeof Bun" = Message.String "undefined");
-  (* host-realm escapes: every reachable function is context-realm *)
-  assert (
-    exec "return tools.read.constructor('return typeof process')()"
-    = Message.String "undefined");
-  assert (
-    exec
-      "const p = tools.read({}); return p.constructor.constructor('return \
-       typeof process')()"
-    = Message.String "undefined");
-  assert (
-    exec "return console.log.constructor('return typeof require')()"
-    = Message.String "function");
-  assert (
-    exec
-      "try { return require('fs') } catch (e) { return e.message }"
-    = Message.String "Cannot import \"fs\": this runtime doesn't provide it.");
-  assert (
-    exec
-      "try { return require('yaml') } catch (e) { return e.message }"
-    = Message.String
-        "Cannot import \"yaml\": packages can't be installed here.");
-  assert (
-    exec
-      "try { return require('./local.js') } catch (e) { return e.message }"
-    = Message.String
-        "Cannot import \"./local.js\": local files can't be imported.");
-  (* stdlib globals *)
-  assert (
-    exec "return new URL('https://a.test/x?q=1').pathname"
-    = Message.String "/x");
-  assert (
-    exec "return new URLSearchParams('a=1&b=2').get('b')"
-    = Message.String "2");
-  assert (
-    exec "return new TextDecoder().decode(new TextEncoder().encode('hi'))"
-    = Message.String "hi");
-  assert (exec "return crypto.randomUUID().length" = Message.Int 36);
-  assert (
-    exec "import { URL } from 'url'; return new URL('https://a.test/y').pathname"
-    = Message.String "/y");
-  (match
-     Codemode_exec.execute host ~session_id:"ses_1" "import { file } from 'bun'"
-   with
-  | Codemode_exec.Failure { error; _ } ->
-      assert (String.length error.message > 0);
-      assert (
-        let needle = "Cannot import \"bun\"" in
-        let rec find i =
-          i + String.length needle <= String.length error.message
-          && (String.sub error.message i (String.length needle) = needle
-             || find (i + 1))
-        in
-        find 0)
-  | _ -> assert false);
-  (* search burns maxToolCalls *)
-  let limited =
-    Codemode_exec.spawn ~entries ~handler
-      ~limits:{ Codemode_exec.no_limits with max_tool_calls = Some 1 }
-      ()
+  let contains haystack needle =
+    let rec go i =
+      i + String.length needle <= String.length haystack
+      && (String.sub haystack i (String.length needle) = needle || go (i + 1))
+    in
+    needle = "" || go 0
   in
+  let migration code =
+    match Codemode_exec.execute host ~session_id:"ses_1" code with
+    | Codemode_exec.Failure { error; _ } ->
+        assert
+          (contains error.message "JS/TS codemode program is not supported")
+    | Codemode_exec.Success _ -> assert false
+  in
+  (* JS guest surface (globals, imports, stdlib, Bun/path, fetch) is
+     gone with the JS host: every JS program migrates, none runs. *)
+  migration "return typeof process";
+  migration "return typeof setTimeout";
+  migration "return tools.read.constructor('return typeof process')()";
+  migration "try { return require('fs') } catch (e) { return e.message }";
+  migration "return new URL('https://a.test/x?q=1').pathname";
+  migration "import { file } from 'bun'; return file";
+  migration "return path.join('a', 'b')";
+  migration "await Bun.write('/tmp/x', 'hi'); return await Bun.file('/tmp/x').text()";
+  migration "return new Bun.Glob('*.txt').match('a.txt')";
+  (* OCaml evaluator confinement: no host globals to reach *)
   (match
-     Codemode_exec.execute limited ~session_id:"ses_1"
-       "await search({}); return await search({})"
+     Codemode_exec.execute host ~session_id:"ses_1"
+       "let x = process in return x"
    with
-  | Codemode_exec.Failure { error; tool_calls; _ } ->
-      assert (error.kind = "ToolCallLimitExceeded");
-      assert (List.map (fun (c : Codemode_exec.tool_call_record) -> c.name) tool_calls = [ "search" ])
-  | _ -> assert false);
-  Codemode_exec.shutdown limited;
-  (* full mode path/Bun, still context-realm *)
-  let full_mode = { Codemode.plain_mode with full = true } in
-  let exec_full code =
+  | Codemode_exec.Failure _ -> ()
+  | Codemode_exec.Success _ -> assert false);
+  assert (
     value_of
-      (Codemode_exec.execute host ~session_id:"ses_1" ~mode:full_mode code)
+      (Codemode_exec.execute host ~session_id:"ses_1"
+         "let a = tools.read { value = 21 } in return a.value")
+    = Message.Int 1);
+  (* search burns maxToolCalls (journaled program path) *)
+  let program =
+    Codemode_exec.make_program ~entries ~handler ~run_id:"search-limit"
+      ~limits:{ Codemode_exec.no_limits with max_tool_calls = Some 1 }
+      "let a = search {|{}|} in let b = search {|{}|} in return b"
   in
-  assert (exec_full "return path.join('a', 'b')" = Message.String "a/b");
-  assert (
-    exec_full "import path2 from 'node:path'; return path2.basename('/a/b.txt')"
-    = Message.String "b.txt");
-  assert (
-    exec_full "return path.join.constructor('return typeof process')()"
-    = Message.String "undefined");
-  let tmp = Filename.temp_file "codemode2" ".txt" in
-  assert (
-    exec_full
-      (Printf.sprintf
-         "await Bun.write(%S, 'hello'); return await Bun.file(%S).text()" tmp
-         tmp)
-    = Message.String "hello");
-  assert (
-    exec_full "return new Bun.Glob('*.txt').match('a.txt')"
-    = Message.Bool true);
-  Sys.remove tmp;
-  (* session bindings info + save maxBytes *)
+  (match Codemode_exec.run_program program with
+  | Ok (Codemode_exec.Completed (Codemode_exec.Failure { error; tool_calls; _ })) ->
+      assert (error.kind = "ToolCallLimitExceeded");
+      assert (
+        List.map (fun (c : Codemode_exec.tool_call_record) -> c.name) tool_calls
+        = [ "search" ])
+  | _ -> assert false);
+  (* session bindings info + save maxBytes: no repl bindings anymore *)
   let repl_mode = { Codemode.plain_mode with repl = true } in
-  ignore
-    (Codemode_exec.execute host ~session_id:"ses_repl" ~mode:repl_mode
-       "let count = 41; let label = 'x'");
-  let info = Codemode_exec.session_bindings_info host ~session_id:"ses_repl" in
-  assert (
-    List.exists
-      (fun (b : Codemode_exec.binding_info) ->
-        b.binding_name = "count" && b.binding_kind = "number")
-      info);
+  migration "let count = 41; let label = 'x'";
+  ignore repl_mode;
+  assert (Codemode_exec.session_bindings_info host ~session_id:"ses_repl" = []);
   (match Codemode_exec.session_save host ~session_id:"ses_repl" ~max_bytes:10 () with
   | Error e -> assert (e.running = [])
   | Ok _ -> assert false);
@@ -245,7 +191,7 @@ let () =
   in
   let program =
     Codemode_exec.make_program ~entries ~handler ~run_id:"b"
-      "return (await tools.slow({ value: 1 })).value"
+      "let a = tools.slow { value = 1 } in return a.value"
   in
   let running = run_async program in
   wait_until "slow called" (fun () -> !slow_called = 1);
@@ -289,8 +235,8 @@ let () =
   let program =
     Codemode_exec.make_program ~entries ~handler ~run_id:"rr"
       ~limits:{ Codemode_exec.no_limits with max_tool_calls = Some 2 }
-      "const a = await tools.read({ value: 20 }); const b = await \
-       tools.read({ value: 22 }); return a.value + b.value"
+      "let a = tools.read { value = 20 } in let b = tools.read \
+       { value = 22 } in return (a.value + b.value)"
   in
   Codemode_exec.set_program_tool_kind program "read" Codemode_exec.Idempotent;
   let running = run_async program in
@@ -333,8 +279,8 @@ let () =
   let program =
     Codemode_exec.make_program ~entries ~handler:handler2 ~run_id:"lim"
       ~limits:{ Codemode_exec.no_limits with max_tool_calls = Some 1 }
-      "const first = await tools.read({ value: 1 }); const second = await \
-       tools.read({ value: 2 }); return first.value + second.value"
+      "let first = tools.read { value = 1 } in let second = tools.read \
+       { value = 2 } in return (first.value + second.value)"
   in
   Codemode_exec.set_program_tool_kind program "read" Codemode_exec.Idempotent;
   let running = run_async program in
@@ -392,7 +338,7 @@ let () =
   in
   let program =
     Codemode_exec.make_program ~entries ~handler ~run_id:"rec"
-      "const a = await tools.job({ value: 41 }); return a.value + 1"
+      "let a = tools.job { value = 41 } in return (a.value + 1)"
   in
   Codemode_exec.set_program_tool_kind program "job"
     (Codemode_exec.Durable phases);
@@ -454,7 +400,7 @@ let () =
   in
   let program =
     Codemode_exec.make_program ~entries ~handler ~run_id:"c2"
-      "return (await tools.job({ value: 2 })).value"
+      "let a = tools.job { value = 2 } in return a.value"
   in
   Codemode_exec.set_program_tool_kind program "job"
     (Codemode_exec.Durable phases2);
@@ -466,34 +412,24 @@ let () =
   | _ -> assert false);
   assert (!cancelled2 = 1);
   open_latch job_done2;
-  let job_done3 = latch () in
-  let phases3 : Codemode_exec.durable_phases =
-    {
-      phases2 with
-      wait =
-        (fun ~key:_ _ ->
-          wait_latch job_done3;
-          Ok (Message.Object [ ("value", Message.Int 1) ]));
-    }
-  in
-  let program =
-    Codemode_exec.make_program ~entries ~handler ~run_id:"c1"
-      "tools.job({ value: 1 }); return 'left'"
-  in
-  Codemode_exec.set_program_tool_kind program "job"
-    (Codemode_exec.Durable phases3);
-  assert (
-    completed_value (Codemode_exec.run_program program)
-    = Message.String "left");
-  assert (!cancelled2 = 2);
+  (* No left-running case: OCaml tool calls are sequential (there is
+     no fire-and-forget promise to abandon), so a started durable
+     call is always awaited, suspended, or interrupted above. *)
 
-  (* ---------- limits/active time across resume, busy-loop suspend ---------- *)
+  (* ---------- limits/active time across resume ----------
+     Timeout is checked before each host call (pure OCaml cannot be
+     preempted in-process): suspend during an idempotent step, then
+     the resumed rerun burns the remaining budget, so the next call
+     trips TimeoutExceeded with the total limit in the wording. *)
   let busy_calls = ref 0 in
+  let busy_gate = latch () in
   let handler =
     {
       Codemode_exec.call_tool =
         (fun _ input ->
           incr busy_calls;
+          if !busy_calls = 1 then wait_latch busy_gate
+          else Thread.delay 0.45;
           Ok (Message.Object [ ("value", Message.Int (int_field input "value" * 2)) ]));
       agents = None;
     }
@@ -501,9 +437,10 @@ let () =
   let program =
     Codemode_exec.make_program ~entries ~handler ~run_id:"busy"
       ~limits:{ Codemode_exec.no_limits with timeout_ms = Some 400 }
-      "await tools.step({ value: 1 }); const started = Date.now(); while \
-       (Date.now() - started < 100000) {} return 'done'"
+      "let a = tools.step { value = 1 } in let b = tools.step \
+       { value = 2 } in return b.value"
   in
+  Codemode_exec.set_program_tool_kind program "step" Codemode_exec.Idempotent;
   let running = run_async program in
   wait_until "busy step" (fun () -> !busy_calls = 1);
   Thread.delay 0.15;
@@ -511,6 +448,7 @@ let () =
   assert (state.active_ms >= 100);
   ignore (suspended_run_state (join_result "busy suspended" running));
   let resumed = Codemode_exec.resume_program ~entries ~handler state in
+  Codemode_exec.set_program_tool_kind resumed "step" Codemode_exec.Idempotent;
   (match Codemode_exec.run_program resumed with
   | Ok (Codemode_exec.Completed (Codemode_exec.Failure { error; tool_calls; _ })) ->
       assert (error.kind = "TimeoutExceeded");
@@ -524,15 +462,28 @@ let () =
         find 0);
       assert (List.map (fun (c : Codemode_exec.tool_call_record) -> c.name) tool_calls = [ "step" ])
   | _ -> assert false);
+  open_latch busy_gate;
 
   print_endline "section: snapshot refusals";
+  let refuse_calls = ref 0 in
+  let refuse_gate = latch () in
+  let handler =
+    {
+      Codemode_exec.call_tool =
+        (fun _ input ->
+          incr refuse_calls;
+          wait_latch refuse_gate;
+          Ok (Message.Object [ ("value", Message.Int (int_field input "value")) ]));
+      agents = None;
+    }
+  in
   let program =
     Codemode_exec.make_program ~entries ~handler ~run_id:"refuse"
-      "await tools.step({ value: 1 }); const started = Date.now(); while \
-       (Date.now() - started < 100000) {} return 1"
+      "let a = tools.step { value = 1 } in return a.value"
   in
+  Codemode_exec.set_program_tool_kind program "step" Codemode_exec.Idempotent;
   let running = run_async program in
-  Thread.delay 0.05;
+  wait_until "refuse step" (fun () -> !refuse_calls = 1);
   let state = suspended_state (Codemode_exec.suspend_program program) in
   ignore (suspended_run_state (join_result "refuse suspended" running));
   let refusal state ?mode () =
@@ -556,6 +507,7 @@ let () =
         String.length e.message >= 17
         && String.sub e.message 0 17 = "Invalid snapshot:")
   | Ok _ -> assert false);
+  open_latch refuse_gate;
 
   print_endline "section: maxBytes: suspend fails, run goes on";
   let attempts3 = ref 0 in
@@ -572,7 +524,7 @@ let () =
   in
   let program =
     Codemode_exec.make_program ~entries ~handler:handler3 ~run_id:"big"
-      "return (await tools.read({ value: 7 })).value"
+      "let a = tools.read { value = 7 } in return a.value"
   in
   Codemode_exec.set_program_tool_kind program "read" Codemode_exec.Idempotent;
   let running = run_async program in
@@ -584,9 +536,23 @@ let () =
   assert (completed_value (join_result "big run" running) = Message.Int 7);
 
   print_endline "section: suspend before run waits for it to start";
-  let program =
-    Codemode_exec.make_program ~entries ~handler ~run_id:"early" "return 3"
+  let early_calls = ref 0 in
+  let early_gate = latch () in
+  let early_handler =
+    {
+      Codemode_exec.call_tool =
+        (fun _ input ->
+          incr early_calls;
+          if !early_calls = 1 then wait_latch early_gate;
+          Ok (Message.Object [ ("value", Message.Int (int_field input "value")) ]));
+      agents = None;
+    }
   in
+  let program =
+    Codemode_exec.make_program ~entries ~handler:early_handler ~run_id:"early"
+      "let a = tools.read { value = 3 } in return a.value"
+  in
+  Codemode_exec.set_program_tool_kind program "read" Codemode_exec.Idempotent;
   let suspend_result = ref None in
   let suspend_thread =
     Thread.create
@@ -595,22 +561,25 @@ let () =
       ()
   in
   Thread.delay 0.05;
-  (* The suspend waited for the start, then suspended the run at once:
-     run() returns the same Suspended, and resuming finishes it. *)
+  (* The suspend waited for the start, then suspended the run while
+     its idempotent call was queued: run() returns the same
+     Suspended, and resuming reruns the call and finishes. *)
   let state =
     suspended_run_state (Codemode_exec.run_program program)
   in
   Thread.join suspend_thread;
   ignore (suspended_state (Option.get !suspend_result));
-  let resumed = Codemode_exec.resume_program ~entries ~handler state in
+  open_latch early_gate;
+  let resumed =
+    Codemode_exec.resume_program ~entries ~handler:early_handler state
+  in
+  Codemode_exec.set_program_tool_kind resumed "read" Codemode_exec.Idempotent;
   assert (completed_value (Codemode_exec.run_program resumed) = Message.Int 3);
 
-  print_endline "section: fetch kind: GET idempotent, POST blocks";
+  print_endline "section: fetch programs migrate, api never called";
   let api_calls = ref 0 in
-  let api_gate = latch () in
   let api (_request : Codemode_exec.api_request) =
     incr api_calls;
-    if !api_calls = 1 then wait_latch api_gate;
     Ok
       {
         Codemode_exec.api_status = 200;
@@ -623,39 +592,17 @@ let () =
     Codemode_exec.make_program ~entries ~handler ~api ~run_id:"fetch-get"
       "const r = await fetch('opencode:///api/session'); return (await r.json()).ok"
   in
-  let running = run_async program in
-  wait_until "api call" (fun () -> !api_calls = 1);
-  let state = suspended_state (Codemode_exec.suspend_program program) in
-  let resumed = Codemode_exec.resume_program ~entries ~handler ~api state in
-  assert (
-    completed_value (Codemode_exec.run_program resumed) = Message.Bool true);
-  assert (!api_calls = 2);
-  open_latch api_gate;
-  ignore (suspended_run_state (join_result "fetch suspended" running));
-  let api_calls2 = ref 0 in
-  let api_gate2 = latch () in
-  let api2 (_request : Codemode_exec.api_request) =
-    incr api_calls2;
-    wait_latch api_gate2;
-    Ok
-      {
-        Codemode_exec.api_status = 200;
-        api_status_text = "OK";
-        api_response_headers = [];
-        api_response_body = "{\"ok\":true}";
-      }
-  in
-  let program =
-    Codemode_exec.make_program ~entries ~handler ~api:api2 ~run_id:"fetch-post"
-      "const r = await fetch('opencode:///api/session', { method: 'POST', body: \
-       '{}' }); return r.status"
-  in
-  let running = run_async program in
-  wait_until "api post" (fun () -> !api_calls2 = 1);
-  (match Codemode_exec.suspend_program program with
-  | Error e -> assert (e.running = [ ("fetch-post:0", "fetch") ])
-  | Ok _ -> assert false);
-  open_latch api_gate2;
-  assert (completed_value (join_result "fetch post" running) = Message.Int 200);
+  (match Codemode_exec.run_program program with
+  | Ok (Codemode_exec.Completed (Codemode_exec.Failure { error; _ })) ->
+      assert (
+        let needle = "JS/TS codemode program is not supported" in
+        let rec find i =
+          i + String.length needle <= String.length error.message
+          && (String.sub error.message i (String.length needle) = needle
+             || find (i + 1))
+        in
+        find 0)
+  | _ -> assert false);
+  assert (!api_calls = 0);
 
   print_endline "test_codemode2 ok"

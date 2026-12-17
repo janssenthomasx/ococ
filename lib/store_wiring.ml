@@ -26,12 +26,9 @@
      Completed ids unknown to this build are reported in
      [migration_status.unknown] and otherwise ignored, as applyOnly
      ignores them;
-   - loads credentials into the in-memory [Credential.store] cache
-     and installs a lazy [Session_store.backend] over SQLite: no
-     session (and no history) is loaded at open, whatever the
-     database holds. Sessions materialize one at a time on
-     [Session_store.get]; [list]/[children] merge cached sessions
-     with metadata rows. Mutations through this module write
+   - loads sessions (with history) and credentials into the
+     in-memory [Session_store.t] / [Credential.store] caches the
+     rest of the replica already speaks, and writes every mutation
      through to SQLite before updating the cache.
 
    [:memory:] semantics: each open is a fresh empty database, data
@@ -215,74 +212,20 @@ let upgrade db ~data_dir =
   in
   Ok (status_of completed false)
 
-(* --- lazy session backend -------------------------------------------------
-   The Session_store cache starts empty and fills on demand; see
-   session_store.ml for the merge/limit argument. Callbacks are
-   total (backend failure or a closed store reads as absence) and
-   check [closed] themselves, since the SQLite layer alone would
-   lazily respawn a file database after close. *)
+(* --- cache loading -------------------------------------------------------- *)
 
-let install_backend store =
-  let db = store.db in
-  let live () = not store.closed in
-  Session_store.set_backend store.sessions
-    {
-      Session_store.load =
-        (fun session_id ->
-          if not (live ()) then None
-          else
-            match Sqlite_store.get_session db session_id with
-            | Ok session -> session
-            | Error _ -> None);
-      load_metadata =
-        (fun session_id ->
-          if not (live ()) then None
-          else
-            match Sqlite_store.get_session_metadata db session_id with
-            | Ok session -> session
-            | Error _ -> None);
-      list =
-        (fun ~order ~parent ~search ~directory ~project_id ~subpath
-             ~archived ~limit ->
-          if not (live ()) then []
-          else
-            (* sqlite list_sessions has no subpath filter and treats
-               an empty search as absent, while Session_store
-               semantics filter on both; fetch all metadata and
-               post-filter in those cases so the returned rows are
-               exactly the top-[limit] matches. *)
-            let post_filter = subpath <> None || search = Some "" in
-            let fetch_limit = if post_filter then max_int else limit in
-            match
-              Sqlite_store.list_sessions db ~order ~parent ?search
-                ?directory ?project_id ?archived ~limit:fetch_limit ()
-            with
-            | Error _ -> []
-            | Ok rows ->
-                rows
-                |> List.filter (fun (session : Session.t) ->
-                       (match subpath with
-                        | None -> true
-                        | Some sp -> session.Session.subpath = Some sp)
-                       && (search <> Some "" || session.Session.title <> None))
-                |> Session_store.take limit);
-      remove =
-        (fun session_id ->
-          if live () then
-            (* Unknown id is a no-op (already deleted recursively,
-               or never persisted). Other failures leave the row in
-               place; the cache entry is already gone, so the
-               session would reappear on next access rather than
-               silently diverge. *)
-            ignore (Sqlite_store.remove_session db session_id));
-      message_owner =
-        (fun message_id ->
-          if not (live ()) then None
-          else
-            match Sqlite_store.get_message db message_id with
-            | Ok owner -> owner
-            | Error _ -> None);
-    }
+let load_sessions db cache =
+  let* listed =
+    lift (Sqlite_store.list_sessions db ~limit:max_int ())
+  in
+  List.fold_left
+    (fun acc (session : Session.t) ->
+      let* () = acc in
+      let* full = lift (Sqlite_store.get_session db session.Session.id) in
+      ignore
+        (Session_store.put cache (Option.value full ~default:session));
+      Ok ())
+    (Ok ()) listed
 
 let load_credentials db =
   let* entries = lift (Sqlite_store.credential_all db) in
@@ -319,33 +262,9 @@ let load_credentials db =
   in
   Ok cache
 
-(* Refresh from the database without loading any history:
-   credentials reload wholesale; cached sessions that also exist
-   in the database are dropped so the next [get] re-reads them
-   (picking up external changes), while cache-only sessions
-   (drafts never persisted) are kept. At open the cache is empty,
-   so this is just the credential load. Dropping a cached copy
-   breaks object identity for anyone still holding it, exactly as
-   the old reload-and-overwrite sync did; callers should sync at
-   quiescent points. *)
 let sync store =
   let* () = ensure_open store in
-  let cached_ids = Session_store.cached_ids store.sessions in
-  let* () =
-    if cached_ids = [] then Ok ()
-    else
-      let* listed =
-        lift (Sqlite_store.list_sessions store.db ~limit:max_int ())
-      in
-      let persisted =
-        List.map (fun (session : Session.t) -> session.Session.id) listed
-      in
-      List.iter
-        (fun id ->
-          if List.mem id persisted then Session_store.forget store.sessions id)
-        cached_ids;
-      Ok ()
-  in
+  let* () = load_sessions store.db store.sessions in
   let* credentials = load_credentials store.db in
   store.credentials <- credentials;
   Ok ()
@@ -399,7 +318,6 @@ let open_store ?(sqlite3 = "sqlite3") ?location ?data_dir path =
         closed = false;
       }
     in
-    install_backend store;
     match sync store with
     | Ok () -> Ok store
     | Error error ->
@@ -428,32 +346,26 @@ let ensure_project store =
 
 let create_session store ?id ?parentID ?agent ?model ?title () =
   let* () = ensure_open store in
-  (* Create with an existing id returns the recorded session; the
-     cached copy wins so identity (and unsaved mutations) survive. *)
-  match Option.bind id (Session_store.cached store.sessions) with
-  | Some recorded -> Ok recorded
-  | None ->
-      let* () = ensure_project store in
-      let* session =
-        lift
-          (Sqlite_store.create_session store.db ?id ?parentID ?agent ?model
-             ?title ~location:store.location ())
-      in
-      (* The recorded session may already exist in the database with
-         history; materialize it through the lazy cache. *)
-      let session =
-        Option.value
-          (Session_store.get store.sessions session.Session.id)
-          ~default:session
-      in
-      ignore (Session_store.put store.sessions session);
-      Ok session
+  let* () = ensure_project store in
+  let* session =
+    lift
+      (Sqlite_store.create_session store.db ?id ?parentID ?agent ?model
+         ?title ~location:store.location ())
+  in
+  (* create returns the recorded session for an existing id; make sure
+     the cache holds its full history. *)
+  let* full = lift (Sqlite_store.get_session store.db session.Session.id) in
+  let session = Option.value full ~default:session in
+  ignore (Session_store.put store.sessions session);
+  Ok session
 
-(* Through the lazy cache: a hit returns the live object, a miss
-   loads and caches exactly this session. *)
 let get_session store session_id =
   let* () = ensure_open store in
-  Ok (Session_store.get store.sessions session_id)
+  let* session = lift (Sqlite_store.get_session store.db session_id) in
+  (match session with
+   | Some session -> ignore (Session_store.put store.sessions session)
+   | None -> ());
+  Ok session
 
 let put_session store session =
   let* () = ensure_open store in
@@ -476,27 +388,32 @@ let children store session_id =
   let* () = ensure_open store in
   lift (Sqlite_store.children store.db session_id)
 
-(* Session_store.remove settles asks/forms, drops cache entries for
-   the whole tree, and deletes through the backend, including for
-   sessions that were never loaded. *)
 let remove_session store session_id =
   let* () = ensure_open store in
-  match Session_store.remove store.sessions session_id with
-  | Ok () -> Ok ()
-  | Error (Session_store.Not_found id) ->
-      Error (Store (Sqlite_store.Not_found id))
+  let* () = lift (Sqlite_store.remove_session store.db session_id) in
+  (match Session_store.remove store.sessions session_id with
+   | Ok () -> ()
+   | Error _ ->
+       (* Deleted settles pending asks/forms even when the session
+          lived only in the database, not the in-memory store. *)
+       ignore (Session_execution.interrupt session_id);
+       Permission.reject_session session_id;
+       Session_execution.settle_asks session_id;
+       if not (Session_execution.is_owner session_id) then
+         Session_execution.await_idle session_id;
+       Background_jobs.cancel_session session_id;
+       Session_environment.clear Session_environment.global session_id;
+       Session_execution.notify_deleted session_id);
+  Ok ()
 
 let append_message store session_id message =
   let* () = ensure_open store in
   let* seq =
     lift (Sqlite_store.append_message store.db session_id message)
   in
-  (* Keep a cached copy in step; an unloaded session stays unloaded
-     (the database already holds the message, and [get] would load
-     it exactly once). *)
-  (match Session_store.cached store.sessions session_id with
+  (match Session_store.get store.sessions session_id with
    | Some session -> ignore (Session.add_message session message)
-   | None -> ());
+   | None -> ignore (get_session store session_id));
   Ok seq
 
 let instruction_entries store session_id =

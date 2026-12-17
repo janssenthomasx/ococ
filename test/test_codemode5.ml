@@ -1,5 +1,7 @@
 (* gap16 codemode residual: catalog instructions entry, fetch
-   opencode: shell permission, Bun.file permission wiring, URL IDNA. *)
+   opencode: header injection (pure). JS guest programs (URL IDNA,
+   Bun.file, fetch opencode:) get the migration error now that the
+   JS host is deleted; no api/permission call is made for them. *)
 
 open Ocaml_opencode_lib
 
@@ -15,11 +17,6 @@ let contains haystack needle =
 
 let handler =
   { Codemode_exec.call_tool = (fun _ _ -> Ok Message.Null); agents = None }
-
-let value_of = function
-  | Codemode_exec.Success { value; _ } -> value
-  | Codemode_exec.Failure { error; _ } ->
-      failwith ("expected success: " ^ error.kind ^ " " ^ error.message)
 
 let tool name pinned =
   Codemode.Tool
@@ -114,87 +111,24 @@ let () =
       else Ok ())
     ();
   let full = { Codemode.plain_mode with full = true } in
-  let run code =
-    value_of (Codemode_exec.execute host ~session_id:"ses_5" ~mode:full code)
+  let migration name code =
+    match Codemode_exec.execute host ~session_id:"ses_5" ~mode:full code with
+    | Codemode_exec.Failure { error; _ } ->
+        check name
+          (contains error.message "JS/TS codemode program is not supported")
+    | Codemode_exec.Success _ -> failwith (name ^ ": JS must not run")
   in
-  check "idna hostname"
-    (run "return new URL('https://münchen.de/p').hostname"
-    = Message.String "xn--mnchen-3ya.de");
-  check "idna href"
-    (run "return new URL('https://bücher.example/').href"
-    = Message.String "https://xn--bcher-kva.example/");
-  check "idna setter"
-    (run
-       "const u = new URL('https://a.b/'); u.hostname = 'münchen.de'; \
-        return u.href"
-    = Message.String "https://xn--mnchen-3ya.de/");
-  check "idna percent host"
-    (run "return new URL('https://%6d%C3%BCnchen.de/').hostname"
-    = Message.String "xn--mnchen-3ya.de");
-  check "bun file read allowed"
-    (run (Printf.sprintf "return await Bun.file(%S).text()" file)
-    = Message.String "hello");
+  migration "idna guest migrates"
+    "return new URL('https://m\xc3\xbcnchen.de/p').hostname";
+  migration "bun file guest migrates"
+    (Printf.sprintf "return await Bun.file(%S).text()" file);
   denied := [ file ];
-  check "bun file read denied"
-    (run
-       (Printf.sprintf
-          "try { await Bun.file(%S).text(); return 'allowed' } catch (e) \
-           { return e.message }"
-          file)
-    = Message.String "Permission denied: read");
-  check "bun write denied"
-    (run
-       (Printf.sprintf
-          "try { await Bun.write(%S, 'x'); return 'allowed' } catch (e) \
-           { return e.message }"
-          file)
-    = Message.String "Permission denied: edit");
+  migration "bun write guest migrates"
+    (Printf.sprintf "return await Bun.write(%S, 'x')" file);
   denied := [];
-  check "bun write allowed"
-    (run
-       (Printf.sprintf
-          "const n = await Bun.write(%S, 'bye'); return n + '|' + await \
-           Bun.file(%S).text()"
-          file file)
-    = Message.String "3|bye");
-  check "fetch opencode allowed"
-    (run
-       "const r = await fetch('opencode:///api/session'); return r.status + \
-        '|' + await r.text()"
-    = Message.String "200|{\"ok\":true}");
-  check "fetch opencode shell resource"
-    (!api_calls = [ ("GET", "/api/session") ]);
-  check "fetch opencode denied"
-    (run
-       "try { await fetch('opencode:///api/session', { method: 'DELETE' \
-        }); return 'allowed' } catch (e) { return e.message }"
-    = Message.String
-        "The user rejected fetching opencode:///api/session: no");
-  (* ---- gap18: URL IPv4 normalization (WHATWG) ---- *)
-  check "ipv4 hex"
-    (run "return new URL('https://0x7f.1/').hostname"
-    = Message.String "127.0.0.1");
-  check "ipv4 octal"
-    (run "return new URL('https://0177.0.0.1/').href"
-    = Message.String "https://127.0.0.1/");
-  check "ipv4 single number"
-    (run "return new URL('https://2130706433/').hostname"
-    = Message.String "127.0.0.1");
-  check "ipv4 short tail"
-    (run "return new URL('https://127.1/').hostname"
-    = Message.String "127.0.0.1");
-  check "ipv4 trailing dot"
-    (run "return new URL('https://127.0.0.1./').hostname"
-    = Message.String "127.0.0.1");
-  check "ipv4 overflow refused"
-    (run
-       "try { return new URL('https://256.0.0.1/').hostname } catch (e) { \
-        return 'invalid' }"
-    = Message.String "invalid");
-  check "ipv4-like name kept"
-    (run "return new URL('https://123.example/').hostname"
-    = Message.String "123.example");
-
+  migration "fetch opencode guest migrates"
+    "const r = await fetch('opencode:///api/session'); return r.status";
+  check "no api authorize call for migrated program" (!api_calls = []);
   (* ---- gap18: fetch opencode headers injection (pure) ---- *)
   check "opencode headers inject"
     (Codemode_fetch.opencode_headers ~directory:"/tmp/a b"
@@ -208,40 +142,16 @@ let () =
     (Codemode_fetch.opencode_headers ~directory:"/tmp"
        ~path:"/api/session?location[directory]=%2Fx" []
     = []);
-  check "fetch opencode request shape"
-    (match !api_requests with
-     | [ request ] ->
-         request.api_method = "GET" && request.api_path = "/api/session"
-         && request.api_body = None
-     | _ -> false);
+  check "no api request for migrated program" (!api_requests = []);
 
-  (* ---- gap18: Bun.file diff record + mutation lock ---- *)
+  (* ---- Bun.write diff record was JS-host behavior: migrated ---- *)
   let diff_file = Filename.concat dir "diff.txt" in
   host.diffs <- Codemode_exec.make_diff_collector ();
-  ignore
-    (run
-       (Printf.sprintf "await Bun.write(%S, 'one\\ntwo\\n'); return 1"
-          diff_file));
-  check "diff recorded added"
-    (match Codemode_exec.diff_files host.diffs with
-     | [ entry ] ->
-         entry.status = "added" && entry.additions = Some 2
-         && entry.deletions = Some 0 && entry.patch <> None
-     | _ -> false);
-  ignore
-    (run
-       (Printf.sprintf
-          "await Promise.all([Bun.write(%S, 'a'), Bun.write(%S, 'bb')]); \
-           return 1"
-          diff_file diff_file));
-  check "diff concurrent writes serialized"
-    (let content =
-       let ic = open_in diff_file in
-       let text = really_input_string ic (in_channel_length ic) in
-       close_in ic;
-       text
-     in
-     content = "a" || content = "bb");
+  migration "bun write diff guest migrates"
+    (Printf.sprintf "await Bun.write(%S, 'one\\ntwo\\n'); return 1" diff_file);
+  check "no diff recorded for migrated program"
+    (Codemode_exec.diff_files host.diffs = []);
+  check "diff file not written" (not (Sys.file_exists diff_file));
   (* ---- gap18: catalog delta state persistence rows ---- *)
   let db_path = Filename.concat dir "opencode.db" in
   (match Sqlite_store.open_store db_path with

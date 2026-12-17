@@ -790,14 +790,7 @@ let stats_lines_of store =
   let tokens = ref 0. in
   let days = Hashtbl.create 64 in
   List.iter
-    (fun (listed : Session.t) ->
-      (* listed may be metadata; scan history uncached, one
-         session at a time, without pinning it in the store *)
-      let session =
-        Option.value
-          (Session_store.load_uncached store listed.Session.id)
-          ~default:listed
-      in
+    (fun (session : Session.t) ->
       List.iter
         (function
           | Message.Assistant message ->
@@ -1127,10 +1120,7 @@ let stats_input_of_store store =
   in
   let from_ms = fst jan1 *. 1000. in
   let to_ms = Unix.gettimeofday () *. 1000. in
-  Tui_feature.stats_of_sessions
-    ~load_history:(fun (listed : Session.t) ->
-      Session_store.load_uncached store listed.Session.id)
-    ~from_ms ~to_ms
+  Tui_feature.stats_of_sessions ~from_ms ~to_ms
     (Session_store.list store ~limit:100000 ())
 
 (* config/index.tsx leader.timeout / v1 leader_timeout:

@@ -824,10 +824,7 @@ let stats_poster_lines ~terminal_width ~terminal_height ~logo_lines stats =
    session.stats year-to-date shape): tokens from assistant
    messages, activity steps per local day, streak = longest run
    of active days, sessions = root sessions in range. *)
-(* [load_history] materializes a listed (possibly metadata-only)
-   session's history for the scan; default is the session itself. *)
-let stats_of_sessions ?(load_history = fun session -> Some session) ~from_ms
-    ~to_ms (sessions : Session.t list) =
+let stats_of_sessions ~from_ms ~to_ms (sessions : Session.t list) =
   let tokens = ref 0. in
   let activity = Hashtbl.create 64 in
   let in_range ms =
@@ -840,8 +837,7 @@ let stats_of_sessions ?(load_history = fun session -> Some session) ~from_ms
       sessions
   in
   List.iter
-    (fun (listed : Session.t) ->
-      let session = Option.value (load_history listed) ~default:listed in
+    (fun (session : Session.t) ->
       List.iter
         (fun message ->
           match message with

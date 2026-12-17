@@ -669,7 +669,11 @@ let session_switch_model ctx request params =
 (* --- prompt admission --- *)
 
 let find_message_owner ctx message_id =
-  Session_store.find_message_owner ctx.store message_id
+  Session_store.list ctx.store ~limit:max_int ()
+  |> List.find_map (fun session ->
+         Session.history session
+         |> List.find_opt (fun message -> Message.id message = message_id)
+         |> Option.map (fun message -> (Session.id session, message)))
 
 let session_prompt ctx request params =
   with_session ctx params (fun session_id session ->
@@ -1277,16 +1281,9 @@ let session_move ctx request params =
                        ~payload:(Session_deep.move_payload destination)
                        ~delivery ~admitted_after:(Session.count sess));
                 Session_store.children ctx.store id
-                |> List.iter (fun listed ->
-                       let child_location = location_of ctx listed in
+                |> List.iter (fun child ->
+                       let child_location = location_of ctx child in
                        if child_location.directory = here.directory then
-                         (* move mutates the session; materialize the
-                            live copy (listed may be metadata) *)
-                         let child =
-                           Option.value
-                             (Session_store.get ctx.store (Session.id listed))
-                             ~default:listed
-                         in
                          move_one (Session.id child) child)
               in
               move_one session_id session;
@@ -2536,13 +2533,7 @@ let session_stats ctx request =
         in
         let messages =
           List.concat_map
-            (fun listed ->
-              (* listed may be metadata; scan history uncached *)
-              let session =
-                Option.value
-                  (Session_store.load_uncached ctx.store listed.Session.id)
-                  ~default:listed
-              in
+            (fun session ->
               Session.history session
               |> List.filter (in_scope session)
               |> List.map (fun message -> (session, message)))
