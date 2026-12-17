@@ -2073,20 +2073,36 @@ let session_stats ctx request =
     Error (invalid_request ("Invalid time zone: " ^ timezone))
   else
     let now = int_of_float (Unix.gettimeofday () *. 1000.) in
-    let explicit_from =
-      Option.bind (Http_server.query_param request "from")
-        int_of_string_opt
+    (* NumberFromString: fractional milliseconds parse, then the
+       range math is on the number; a non-number is a schema
+       rejection (kind Query), not a silent default. *)
+    let number_param name =
+      match Http_server.query_param request name with
+      | None -> Ok None
+      | Some raw -> (
+          match float_of_string_opt raw with
+          | Some value when Float.is_finite value ->
+              Ok (Some (int_of_float value))
+          | _ ->
+              Error
+                (invalid_request ~field:name
+                   (Printf.sprintf "Expected a number for %s, got %s" name
+                      raw)))
     in
-    let to_ =
-      Option.value
-        (Option.bind (Http_server.query_param request "to") int_of_string_opt)
-        ~default:now
-    in
+    match (number_param "from", number_param "to") with
+    | Error response, _ | _, Error response -> Error response
+    | Ok explicit_from, Ok explicit_to ->
+    let to_ = Option.value explicit_to ~default:now in
     match explicit_from with
     | Some from when from >= to_ ->
         Error (invalid_request "Stats range must end after it starts")
     | _ ->
-        let project = Http_server.query_param request "project" in
+        (* projectID = input.projectID || undefined: empty is absent. *)
+        let project =
+          match Http_server.query_param request "project" with
+          | Some "" | None -> None
+          | some -> some
+        in
         let sessions =
           Session_store.list ctx.store ~limit:max_int ()
           |> List.filter (fun session ->
@@ -2162,7 +2178,10 @@ let session_stats ctx request =
         let cost = ref 0. in
         let activity = Hashtbl.create 16 in
         let models = Hashtbl.create 16 in
+        let model_order = ref [] in
         let tools = Hashtbl.create 16 in
+        let tool_order = ref [] in
+        let unnamed_tool_totals = ref (0, 0, 0, 0) in
         List.iter
           (fun (session, message) ->
             match message with
@@ -2199,15 +2218,27 @@ let session_stats ctx request =
                 add_tokens message_tokens;
                 let message_cost = Option.value assistant.cost ~default:0. in
                 cost := !cost +. message_cost;
-                let model_key =
-                  assistant.model.providerID ^ "/" ^ assistant.model.id
-                  ^ (match assistant.model.variant with
-                     | Some variant -> "#" ^ variant
-                     | None -> "")
+                (* Rows without provider/model count as steps only;
+                   an empty variant is no variant. *)
+                if
+                  assistant.model.providerID <> ""
+                  && assistant.model.id <> ""
+                then begin
+                let variant =
+                  match assistant.model.variant with
+                  | Some "" | None -> None
+                  | some -> some
                 in
+                let model_ref = { assistant.model with variant } in
+                let model_key =
+                  model_ref.providerID ^ "/" ^ model_ref.id ^ "#"
+                  ^ Option.value variant ~default:""
+                in
+                if not (Hashtbl.mem models model_key) then
+                  model_order := model_key :: !model_order;
                 let entry =
                   Option.value (Hashtbl.find_opt models model_key)
-                    ~default:(assistant.model, 0, Session.zero_tokens, 0.)
+                    ~default:(model_ref, 0, Session.zero_tokens, 0.)
                 in
                 let model, model_steps, model_tokens, model_cost = entry in
                 Hashtbl.replace models model_key
@@ -2230,10 +2261,13 @@ let session_stats ctx request =
                         model_tokens.cache_write
                         + int_of_float (clamp message_tokens.cache_write);
                     },
-                    model_cost +. message_cost );
+                    model_cost +. message_cost )
+                end;
                 List.iter
                   (function
-                    | Message.Tool tool ->
+                    | Message.Tool tool when tool.name <> "" ->
+                        if not (Hashtbl.mem tools tool.name) then
+                          tool_order := tool.name :: !tool_order;
                         let calls, succeeded, failed, unfinished, durations =
                           Option.value (Hashtbl.find_opt tools tool.name)
                             ~default:(0, 0, 0, 0, [])
@@ -2262,6 +2296,17 @@ let session_stats ctx request =
                             (match duration with
                              | Some duration -> duration :: durations
                              | None -> durations) )
+                    | Message.Tool tool ->
+                        let status = Message.tool_state_status tool.state in
+                        let c, s, f, u = !unnamed_tool_totals in
+                        unnamed_tool_totals :=
+                          ( c + 1,
+                            s + (if status = "completed" then 1 else 0),
+                            f + (if status = "error" then 1 else 0),
+                            u
+                            + if status <> "completed" && status <> "error"
+                              then 1
+                              else 0 )
                     | _ -> ())
                   assistant.content
             | _ -> ())
@@ -2271,14 +2316,44 @@ let session_stats ctx request =
         (match Server_gap.db_of Server_gap.default_state with
          | None -> ()
          | Some db ->
+             let project_sessions =
+               List.map (fun session -> session.Session.id) sessions
+             in
              Sqlite_store.event_scan_type db
                ~type_:"session.usage.recorded"
              |> List.iter (fun (event : Sqlite_store.durable_event) ->
                     let created = Int64.to_int event.created in
+                    (* Only sessions in scope (the project filter
+                       applies to compaction usage too), and only
+                       rows that decode as UsageRecorded: source
+                       literal, finite cost, full TokenUsage. *)
+                    let finite name value =
+                      match Json.find name value with
+                      | Some (Json.Number raw) ->
+                          Option.map Float.is_finite (float_of_string_opt raw)
+                          = Some true
+                      | _ -> false
+                    in
+                    let decodes =
+                      Json.find "source" event.data
+                      = Some (Json.String "compaction")
+                      && finite "cost" event.data
+                      &&
+                      match Json.find "tokens" event.data with
+                      | Some tokens_json ->
+                          finite "input" tokens_json
+                          && finite "output" tokens_json
+                          && finite "reasoning" tokens_json
+                          &&
+                          (match Json.find "cache" tokens_json with
+                           | Some cache ->
+                               finite "read" cache && finite "write" cache
+                           | None -> false)
+                      | None -> false
+                    in
                     if
-                      created >= from && created < to_
-                      && Json.find "source" event.data
-                         = Some (Json.String "compaction")
+                      created >= from && created < to_ && decodes
+                      && List.mem event.aggregate_id project_sessions
                     then begin
                       (match Json.find "tokens" event.data with
                        | Some tokens_json ->
@@ -2372,12 +2447,27 @@ let session_stats ctx request =
           Option.value (Http_server.query_param request "tools")
             ~default:"summary"
         in
+        if
+          tools_mode <> "none" && tools_mode <> "summary"
+          && tools_mode <> "detail"
+        then
+          Error
+            (invalid_request ~field:"tools"
+               (Printf.sprintf
+                  "Expected \"none\" | \"summary\" | \"detail\" for tools, got %s"
+                  tools_mode))
+        else
         let tool_totals =
-          Hashtbl.fold
-            (fun _ (calls, succeeded, failed, unfinished, _) acc ->
-              let c, s, f, u = acc in
-              (c + calls, s + succeeded, f + failed, u + unfinished))
-            tools (0, 0, 0, 0)
+          let named =
+            Hashtbl.fold
+              (fun _ (calls, succeeded, failed, unfinished, _) acc ->
+                let c, s, f, u = acc in
+                (c + calls, s + succeeded, f + failed, u + unfinished))
+              tools (0, 0, 0, 0)
+          in
+          let c, s, f, u = named in
+          let uc, us, uf, uu = !unnamed_tool_totals in
+          (c + uc, s + us, f + uf, u + uu)
         in
         let totals_json =
           let calls, succeeded, failed, unfinished = tool_totals in
@@ -2411,9 +2501,14 @@ let session_stats ctx request =
                 ("totals", totals_json);
                 ( "usage",
                   Json.Array
-                    (Hashtbl.fold
-                       (fun name (calls, succeeded, failed, unfinished, durations)
-                            acc ->
+                    (List.rev !tool_order
+                    |> List.filter_map (fun name ->
+                           Option.map
+                             (fun entry -> (name, entry))
+                             (Hashtbl.find_opt tools name))
+                    |> List.fold_left
+                       (fun acc
+                            (name, (calls, succeeded, failed, unfinished, durations)) ->
                          ( calls,
                            Json.Object
                              ([
@@ -2436,8 +2531,9 @@ let session_stats ctx request =
                                  ]
                              | None -> []) )
                          :: acc)
-                       tools []
-                    |> List.sort (fun (a, _) (b, _) -> compare b a)
+                       []
+                    |> List.rev
+                    |> List.stable_sort (fun (a, _) (b, _) -> compare b a)
                     |> List.map snd) );
               ]
           else
@@ -2448,8 +2544,10 @@ let session_stats ctx request =
               ]
         in
         let models_json =
-          Hashtbl.fold
-            (fun _ ((model : Message.model_ref), steps, model_tokens, model_cost) acc ->
+          List.rev !model_order
+          |> List.filter_map (fun key -> Hashtbl.find_opt models key)
+          |> List.fold_left
+            (fun acc ((model : Message.model_ref), steps, model_tokens, model_cost) ->
               let total =
                 model_tokens.Session.input + model_tokens.output
                 + model_tokens.reasoning + model_tokens.cache_read
@@ -2475,8 +2573,9 @@ let session_stats ctx request =
                     ("cost", Json.Number (Printf.sprintf "%g" model_cost));
                   ] )
               :: acc)
-            models []
-          |> List.sort (fun (a, _) (b, _) -> compare b a)
+            []
+          |> List.rev
+          |> List.stable_sort (fun (a, _) (b, _) -> compare b a)
           |> List.map snd
         in
         Ok

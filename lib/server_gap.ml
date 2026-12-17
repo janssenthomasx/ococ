@@ -18,6 +18,38 @@ type machine = {
   mutable online : bool;
 }
 
+(* randomUUID (automation ownerID): version-4 shape from urandom. *)
+let random_uuid () =
+  let bytes = Bytes.create 16 in
+  (try
+     let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+     let rec fill offset =
+       if offset < 16 then
+         let n = Unix.read fd bytes offset (16 - offset) in
+         if n > 0 then fill (offset + n)
+     in
+     fill 0;
+     Unix.close fd
+   with _ ->
+     let seed =
+       int_of_float (Unix.gettimeofday () *. 1_000_000.) lxor Unix.getpid ()
+     in
+     for i = 0 to 15 do
+       Bytes.set bytes i
+         (Char.chr (((seed lsr ((i mod 4) * 8)) lxor (i * 37)) land 0xff))
+     done);
+  Bytes.set bytes 6
+    (Char.chr ((Char.code (Bytes.get bytes 6) land 0x0f) lor 0x40));
+  Bytes.set bytes 8
+    (Char.chr ((Char.code (Bytes.get bytes 8) land 0x3f) lor 0x80));
+  let hex i = Printf.sprintf "%02x" (Char.code (Bytes.get bytes i)) in
+  String.concat ""
+    [
+      hex 0; hex 1; hex 2; hex 3; "-"; hex 4; hex 5; "-"; hex 6; hex 7;
+      "-"; hex 8; hex 9; "-"; hex 10; hex 11; hex 12; hex 13; hex 14;
+      hex 15;
+    ]
+
 type push_device = {
   id : string;
   name : string;
@@ -121,7 +153,47 @@ type state = {
      stacked by name; the most recent live one serves the name
      (core/mcp/index.ts attach). *)
   mcp_attached : (string, Mcp.socket_attach list ref) Hashtbl.t;
+  (* Automation scheduler (automation.ts): leader lease owner,
+     leadership, RUN_CONCURRENCY slots, in-flight counts (the
+     [running] info flag), Run-now exclusivity, watch delivery
+     serialization and the last SEEN_EVENTS event ids per watch. *)
+  automation_owner : string;
+  mutable automation_leadership : [ `Unchecked | `Leader | `Follower ];
+  automation_mutex : Mutex.t;
+  automation_slot_cond : Condition.t;
+  mutable automation_slots_used : int;
+  automation_inflight : (string, int) Hashtbl.t;
+  automation_manual : (string, unit) Hashtbl.t;
+  automation_scheduled : (string, unit) Hashtbl.t;
+  automation_delivery : (string, Mutex.t) Hashtbl.t;
+  automation_seen : (string, string list) Hashtbl.t;
+  (* checkWatch re-authorization, fed by the session layer: item ->
+     server -> Ok, or the InvalidError reason that pauses the watch.
+     Unfed, the placement checks that need no session store still
+     run (see automation_check_watch). *)
+  mutable automation_watch_check :
+    (Json.t -> string -> (unit, string) result) option;
+  (* MCP follow source, fed by the MCP wiring: server -> name ->
+     arguments -> cursor -> on_update -> result. Unfed, watches
+     cannot open and pause with the not-connected wording. *)
+  mutable automation_event_source :
+    (string ->
+     string ->
+     Json.t option ->
+     string option ->
+     (automation_watch_update -> bool) ->
+     (unit, string) result)
+    option;
 }
+
+and automation_watch_update =
+  | Watch_pending
+  | Watch_position of { cursor : string option }
+  | Watch_event of {
+      event : Json.t;
+      cursor : string option;
+      truncated : bool;
+    }
 
 let record_event state type_ data =
   state.events <- state.events @ [ (type_, data) ]
@@ -219,6 +291,18 @@ let make_state ?(password = None) ?(machines_enabled = false)
     automation_prompt = None;
     browser_tickets = Hashtbl.create 16;
     mcp_attached = Hashtbl.create 8;
+    automation_owner = random_uuid ();
+    automation_leadership = `Unchecked;
+    automation_mutex = Mutex.create ();
+    automation_slot_cond = Condition.create ();
+    automation_slots_used = 0;
+    automation_inflight = Hashtbl.create 8;
+    automation_manual = Hashtbl.create 8;
+    automation_scheduled = Hashtbl.create 8;
+    automation_delivery = Hashtbl.create 8;
+    automation_seen = Hashtbl.create 8;
+    automation_watch_check = None;
+    automation_event_source = None;
   }
 
 let default_state = make_state ()
@@ -4375,9 +4459,18 @@ let run_shell_capture ~directory ~command ~timeout_ms =
   in
   let out_r, out_w = Unix.pipe () in
   let pid =
-    Unix.create_process_env shell
-      [| shell; "-c"; command |]
-      (Unix.environment ()) Unix.stdin out_w out_w
+    match Unix.fork () with
+    | 0 ->
+        (try
+           Unix.chdir directory;
+           Unix.dup2 out_w Unix.stdout;
+           Unix.dup2 out_w Unix.stderr;
+           Unix.close out_r;
+           Unix.close out_w;
+           Unix.execve shell [| shell; "-c"; command |] (Unix.environment ())
+         with _ -> ());
+        exit 127
+    | pid -> pid
   in
   Unix.close out_w;
   Unix.set_nonblock out_r;
@@ -4404,7 +4497,6 @@ let run_shell_capture ~directory ~command ~timeout_ms =
     | _, final -> status := Some final
     | exception Unix.Unix_error (Unix.ECHILD, _, _) -> ()
   in
-  ignore directory;
   loop ();
   (try
      let rec drain () =
@@ -4476,13 +4568,8 @@ let automation_execute ?event state item ~run_number =
           if not (Sys.file_exists directory) then
             Error ("Directory no longer exists: " ^ directory)
           else
-            let previous = Sys.getcwd () in
             let exit, output =
-              Fun.protect
-                ~finally:(fun () -> try Sys.chdir previous with _ -> ())
-                (fun () ->
-                  Sys.chdir directory;
-                  run_shell_capture ~directory ~command ~timeout_ms)
+              run_shell_capture ~directory ~command ~timeout_ms
             in
             let outcome = if exit = Some 0 then "fired" else "failed" in
             let output =
@@ -6420,71 +6507,529 @@ let automation_run_scheduled state item ~now =
     in
     automation_set_next_due updated (if finished then None else next)
 
-(* Scheduler tick: run every due active timer in nextDueAt order.
-   Event watches and paused/done automations never run here. *)
+(* --- automation lease / concurrency / watch delivery ---
+   automation.ts constants: MAX_SLEEP 30s, LEADER_TTL 2*MAX_SLEEP,
+   RUN_CONCURRENCY 4, DISABLED_RETRY 1h, FAILED_RETRY 5m (in
+   automation_run_scheduled). The lease lives in kv at
+   "automation:leader" (kv/lease.ts LeaderLease); claimed per run,
+   not once per tick, so a lease that passed to another process
+   stops this one mid-tick. Without a database there is no other
+   process to elect against and every claim succeeds. *)
+let automation_max_sleep_ms = 30_000
+let automation_leader_ttl_ms = 2 * automation_max_sleep_ms
+let automation_run_concurrency = 4
+let automation_disabled_retry_ms = 3_600_000
+let automation_seen_events = 100
+let automation_max_cursor = 4096
+
+let automation_lease state =
+  Option.map
+    (fun db ->
+      Kv.Leader_lease.make db ~key:"automation:leader"
+        ~owner:state.automation_owner ~ttl:automation_leader_ttl_ms)
+    state.db
+
+let automation_claim state now =
+  match automation_lease state with
+  | None -> true
+  | Some lease ->
+      let claimed = Kv.Leader_lease.claim lease now in
+      if claimed then state.automation_leadership <- `Leader
+      else state.automation_leadership <- `Follower;
+      claimed
+
+let automation_release_leader state =
+  (match automation_lease state with
+   | Some lease -> Kv.Leader_lease.release lease
+   | None -> ());
+  state.automation_leadership <- `Follower
+
+(* Semaphore.make(RUN_CONCURRENCY) withPermit. *)
+let automation_with_slot state f =
+  Mutex.lock state.automation_mutex;
+  while state.automation_slots_used >= automation_run_concurrency do
+    Condition.wait state.automation_slot_cond state.automation_mutex
+  done;
+  state.automation_slots_used <- state.automation_slots_used + 1;
+  Mutex.unlock state.automation_mutex;
+  Fun.protect
+    ~finally:(fun () ->
+      Mutex.lock state.automation_mutex;
+      state.automation_slots_used <- state.automation_slots_used - 1;
+      Condition.signal state.automation_slot_cond;
+      Mutex.unlock state.automation_mutex)
+    f
+
+(* running(id, effect): in-flight count behind Info.running. *)
+let automation_running state id f =
+  Mutex.lock state.automation_mutex;
+  Hashtbl.replace state.automation_inflight id
+    (Option.value (Hashtbl.find_opt state.automation_inflight id) ~default:0
+    + 1);
+  Mutex.unlock state.automation_mutex;
+  Fun.protect
+    ~finally:(fun () ->
+      Mutex.lock state.automation_mutex;
+      (match Hashtbl.find_opt state.automation_inflight id with
+       | Some count when count > 1 ->
+           Hashtbl.replace state.automation_inflight id (count - 1)
+       | _ -> Hashtbl.remove state.automation_inflight id);
+      Mutex.unlock state.automation_mutex)
+    f
+
+let automation_is_running state id =
+  Mutex.lock state.automation_mutex;
+  let running = Hashtbl.mem state.automation_inflight id in
+  Mutex.unlock state.automation_mutex;
+  running
+
+(* Info view (toInfo): internal schedule fields (retryAt, failures,
+   lastMessageID, eventPosition) never leave; expiresAt is the
+   stored name of Info.expires; running only while in flight. *)
+let automation_info state item =
+  match item with
+  | Json.Object fields ->
+      let fields =
+        List.filter_map
+          (fun (name, value) ->
+            match name with
+            | "retryAt" | "failures" | "lastMessageID" | "eventPosition" ->
+                None
+            | "expiresAt" -> Some ("expires", value)
+            | "running" -> None
+            | _ -> Some (name, value))
+          fields
+      in
+      let fields =
+        match string_field item "id" with
+        | Some id when automation_is_running state id ->
+            fields @ [ ("running", Json.Bool true) ]
+        | _ -> fields
+      in
+      Json.Object fields
+  | other -> other
+
+let automation_replace state updated =
+  let automations = collection state "automation" in
+  let id = string_field updated "id" in
+  automations :=
+    List.map
+      (fun candidate ->
+        if string_field candidate "id" = id then updated else candidate)
+      !automations;
+  persist_automation state updated
+
+let automation_find state id =
+  List.find_opt
+    (fun item -> string_field item "id" = Some id)
+    !(collection state "automation")
+
+(* checkWatch: the authorizing session must still sit in the
+   automation's project/directory with no workspace, the session
+   agent must still be the watch's agent, and the
+   opencode_watch_mcp_event grant for the server must hold. The
+   session/agent/permission half is fed by the session layer
+   (set_automation_watch_check); unfed, placement cannot be
+   verified from this state and delivery proceeds. *)
+let set_automation_watch_check state hook =
+  state.automation_watch_check <- Some hook
+
+let automation_check_watch state item server =
+  match state.automation_watch_check with
+  | Some check -> check item server
+  | None -> Ok ()
+
+let set_automation_event_source state source =
+  state.automation_event_source <- Some source
+
+(* Watch cursor/agent as stored in event_position
+   ({agent, cursor}); seen ids are process-local (follow opens
+   with seen: []). *)
+let automation_watch_cursor item =
+  match Json.find "eventPosition" item with
+  | Some position -> string_field position "cursor"
+  | None -> None
+
+let automation_watch_agent item =
+  match Json.find "eventPosition" item with
+  | Some position -> string_field position "agent"
+  | None -> None
+
+let automation_with_cursor item cursor =
+  let position =
+    Json.Object
+      ((match automation_watch_agent item with
+        | Some agent -> [ ("agent", Json.String agent) ]
+        | None -> [])
+      @
+      match cursor with
+      | Some cursor -> [ ("cursor", Json.String cursor) ]
+      | None -> [ ("cursor", Json.Null) ])
+  in
+  merge (Json.Object [ ("eventPosition", position) ]) item
+
+(* Delivery is serialized per watch (Semaphore.make(1)): expiry
+   cannot cut a delivery between its inbox write and cursor
+   commit, and two events never run the same watch at once. *)
+let automation_delivery_mutex state id =
+  Mutex.lock state.automation_mutex;
+  let mutex =
+    match Hashtbl.find_opt state.automation_delivery id with
+    | Some mutex -> mutex
+    | None ->
+        let mutex = Mutex.create () in
+        Hashtbl.replace state.automation_delivery id mutex;
+        mutex
+  in
+  Mutex.unlock state.automation_mutex;
+  mutex
+
+(* pauseWith: a watch that cannot go on pauses with the reason
+   (truncated to 1024 chars by the caller in automation.ts). *)
+let automation_pause_with state item reason =
+  let reason =
+    if String.length reason > 1024 then String.sub reason 0 1024 else reason
+  in
+  let updated =
+    merge
+      (Json.Object
+         [
+           ("status", Json.String "paused");
+           ("lastOutcome", Json.String "failed");
+           ("lastOutput", Json.String reason);
+         ])
+      item
+  in
+  automation_replace state updated;
+  updated
+
+(* One watch update (automation.ts watch takeWhileEffect): pending
+   keeps waiting; position settles the cursor without a run; event
+   re-checks leadership, expiry, enabled and checkWatch, dedupes
+   against the last SEEN_EVENTS ids, then runs the action and
+   commits the cursor with the outcome. Returns whether the watch
+   stays open. *)
+let automation_watch_deliver state id update =
+  let mutex = automation_delivery_mutex state id in
+  Mutex.lock mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock mutex)
+    (fun () ->
+      match update with
+      | Watch_pending -> true
+      | Watch_position { cursor } -> (
+          match automation_find state id with
+          | Some item when string_field item "status" = Some "active" ->
+              if
+                match cursor with
+                | Some cursor ->
+                    String.length cursor > automation_max_cursor
+                | None -> false
+              then begin
+                ignore
+                  (automation_pause_with state item
+                     "The MCP server sent an oversized event cursor.");
+                false
+              end
+              else begin
+                automation_replace state (automation_with_cursor item cursor);
+                true
+              end
+          | _ -> false)
+      | Watch_event { event; cursor; truncated = _ } -> (
+          match automation_find state id with
+          | None -> false
+          | Some item ->
+              let now = now_ms () in
+              let trigger =
+                Option.value (Json.find "trigger" item) ~default:Json.Null
+              in
+              let server =
+                Option.value (string_field trigger "server") ~default:""
+              in
+              if string_field item "status" <> Some "active" then false
+              else if
+                match cursor with
+                | Some cursor ->
+                    String.length cursor > automation_max_cursor
+                | None -> false
+              then begin
+                ignore
+                  (automation_pause_with state item
+                     "The MCP server sent an oversized event cursor.");
+                false
+              end
+              else if not (automation_claim state now) then false
+              else if
+                match automation_expires_at item with
+                | Some expires -> now >= expires
+                | None -> false
+              then begin
+                automation_replace state
+                  (merge
+                     (Json.Object
+                        [
+                          ("status", Json.String "done");
+                          ("lastOutcome", Json.String "expired");
+                        ])
+                     (automation_with_cursor item cursor));
+                false
+              end
+              else if not (flag_enabled state "automations") then begin
+                automation_replace state
+                  (merge
+                     (Json.Object
+                        [
+                          ("lastOutcome", Json.String "disabled");
+                          ( "retryAt",
+                            Json.Number
+                              (string_of_int
+                                 (now + automation_disabled_retry_ms)) );
+                        ])
+                     item);
+                false
+              end
+              else
+                match automation_check_watch state item server with
+                | Error reason ->
+                    ignore (automation_pause_with state item reason);
+                    false
+                | Ok () -> (
+                    let event_id = string_field event "id" in
+                    let seen =
+                      Option.value
+                        (Hashtbl.find_opt state.automation_seen id)
+                        ~default:[]
+                    in
+                    match event_id with
+                    | Some event_id when List.mem event_id seen ->
+                        (* Replayed from an older cursor: move the
+                           cursor, do not run again. *)
+                        automation_replace state
+                          (automation_with_cursor item cursor);
+                        true
+                    | _ ->
+                        (match event_id with
+                         | Some event_id ->
+                             let seen = seen @ [ event_id ] in
+                             let seen =
+                               let excess =
+                                 List.length seen - automation_seen_events
+                               in
+                               if excess > 0 then
+                                 List.filteri
+                                   (fun index _ -> index >= excess)
+                                   seen
+                               else seen
+                             in
+                             Hashtbl.replace state.automation_seen id seen
+                         | None -> ());
+                        let run_count =
+                          Option.value
+                            (Option.bind (Json.find "runCount" item)
+                               Json.as_int)
+                            ~default:0
+                        in
+                        let run_number = run_count + 1 in
+                        let outcome, output, message_id, state_update, done_ =
+                          automation_running state id (fun () ->
+                              match
+                                automation_execute ~event state item
+                                  ~run_number
+                              with
+                              | Ok result -> result
+                              | Error message ->
+                                  ( "failed",
+                                    Some (bounded_output message),
+                                    None,
+                                    None,
+                                    false ))
+                        in
+                        let updated =
+                          merge
+                            (Json.Object
+                               ([
+                                  ( "runCount",
+                                    Json.Number (string_of_int run_number) );
+                                  ( "lastRunAt",
+                                    Json.Number (string_of_int now) );
+                                  ("lastOutcome", Json.String outcome);
+                                ]
+                               @ (match output with
+                                  | Some output ->
+                                      [ ("lastOutput", Json.String output) ]
+                                  | None -> [])
+                               @ (match message_id with
+                                  | Some mid ->
+                                      [ ("lastMessageID", Json.String mid) ]
+                                  | None -> [])
+                               @ (match state_update with
+                                  | Some value -> [ ("state", value) ]
+                                  | None -> [])
+                               @
+                               if done_ then
+                                 [ ("status", Json.String "done") ]
+                               else []))
+                            (automation_with_cursor item cursor)
+                        in
+                        automation_replace state updated;
+                        string_field updated "status" = Some "active")))
+
+(* Open one watch through the fed MCP follow source
+   (AutomationEvent.follow from the stored cursor). A source
+   failure pauses the watch with the reason, as a broken stream
+   does; pending/position/event updates go through delivery. *)
+let automation_watch_open state id =
+  match automation_find state id with
+  | None -> Error "Automation not found"
+  | Some item -> (
+      let trigger =
+        Option.value (Json.find "trigger" item) ~default:Json.Null
+      in
+      let server = Option.value (string_field trigger "server") ~default:"" in
+      let event_name =
+        Option.value (string_field trigger "event") ~default:""
+      in
+      let now = now_ms () in
+      if string_field item "status" <> Some "active" then Ok ()
+      else if
+        match automation_expires_at item with
+        | Some expires -> now >= expires
+        | None -> false
+      then begin
+        automation_replace state
+          (merge
+             (Json.Object
+                [
+                  ("status", Json.String "done");
+                  ("lastOutcome", Json.String "expired");
+                ])
+             item);
+        Ok ()
+      end
+      else if not (flag_enabled state "automations") then begin
+        automation_replace state
+          (merge
+             (Json.Object
+                [
+                  ("lastOutcome", Json.String "disabled");
+                  ( "retryAt",
+                    Json.Number
+                      (string_of_int (now + automation_disabled_retry_ms)) );
+                ])
+             item);
+        Ok ()
+      end
+      else
+        match automation_check_watch state item server with
+        | Error reason ->
+            ignore (automation_pause_with state item reason);
+            Error reason
+        | Ok () -> (
+            match state.automation_event_source with
+            | None ->
+                let reason =
+                  Printf.sprintf
+                    "MCP server %s is not connected or offers no events"
+                    server
+                in
+                ignore (automation_pause_with state item reason);
+                Error reason
+            | Some source -> (
+                match
+                  source server event_name (Json.find "args" trigger)
+                    (automation_watch_cursor item)
+                    (automation_watch_deliver state id)
+                with
+                | Ok () -> Ok ()
+                | Error reason ->
+                    (match automation_find state id with
+                     | Some current
+                       when string_field current "status" = Some "active" ->
+                         ignore (automation_pause_with state current reason)
+                     | _ -> ());
+                    Error reason)))
+
+(* Scheduler tick (startDue + tick): due active timers in
+   nextDueAt order, at most RUN_CONCURRENCY at once, one scheduled
+   run per automation, a Run now in progress keeps its slot due.
+   Selection is not admission: each run re-reads eligibility and
+   claims the lease before running. Joins every started run and
+   returns their settled items in due order. *)
 let automation_tick state ~now =
   if not (flag_enabled state "automations") then []
   else
     let automations = collection state "automation" in
+    let eligible item =
+      string_field item "status" = Some "active"
+      &&
+      (match Option.bind (Json.find "nextDueAt" item) Json.as_int with
+       | Some due -> due <= now
+       | None -> false)
+      &&
+      match Option.bind (Json.find "retryAt" item) Json.as_int with
+      | Some retry -> retry <= now
+      | None -> true
+    in
     let due =
-      !automations
-      |> List.filter (fun item ->
-             string_field item "status" = Some "active"
-             &&
-             (match Option.bind (Json.find "nextDueAt" item) Json.as_int with
-              | Some due -> due <= now
-              | None -> false)
-             &&
-             match Option.bind (Json.find "retryAt" item) Json.as_int with
-             | Some retry -> retry <= now
-             | None -> true)
+      !automations |> List.filter eligible
       |> List.sort (fun a b ->
              compare
                (Option.bind (Json.find "nextDueAt" a) Json.as_int)
                (Option.bind (Json.find "nextDueAt" b) Json.as_int))
     in
-    List.map
-      (fun item ->
-        let id = string_field item "id" in
-        (* Re-read: an earlier run in this tick may have replaced it. *)
-        let current =
-          List.find_opt
-            (fun candidate -> string_field candidate "id" = id)
-            !automations
-        in
-        match current with
-        | Some current
-          when string_field current "status" = Some "active"
-               &&
-               (match
-                  Option.bind (Json.find "nextDueAt" current) Json.as_int
-                with
-                | Some due -> due <= now
-                | None -> false)
-               &&
-               (match
-                  Option.bind (Json.find "retryAt" current) Json.as_int
-                with
-                | Some retry -> retry <= now
-                | None -> true) ->
-            let updated = automation_run_scheduled state current ~now in
-            automations :=
-              List.map
-                (fun candidate ->
-                  if string_field candidate "id" = id then updated
-                  else candidate)
-                !automations;
-            persist_automation state updated;
-            updated
-        | _ -> item)
-      due
+    let started =
+      List.filter_map
+        (fun item ->
+          match string_field item "id" with
+          | None -> None
+          | Some id ->
+              Mutex.lock state.automation_mutex;
+              let busy =
+                Hashtbl.mem state.automation_manual id
+                || Hashtbl.mem state.automation_scheduled id
+              in
+              if not busy then
+                Hashtbl.replace state.automation_scheduled id ();
+              Mutex.unlock state.automation_mutex;
+              if busy then None else Some id)
+        due
+    in
+    let results = Array.make (List.length started) None in
+    let threads =
+      List.mapi
+        (fun index id ->
+          Thread.create
+            (fun () ->
+              Fun.protect
+                ~finally:(fun () ->
+                  Mutex.lock state.automation_mutex;
+                  Hashtbl.remove state.automation_scheduled id;
+                  Mutex.unlock state.automation_mutex)
+                (fun () ->
+                  automation_with_slot state (fun () ->
+                      (* Claimed for each run, not once per tick. *)
+                      if automation_claim state (now_ms ()) then
+                        match automation_find state id with
+                        | Some current when eligible current ->
+                            let updated =
+                              automation_running state id (fun () ->
+                                  automation_run_scheduled state current ~now)
+                            in
+                            automation_replace state updated;
+                            results.(index) <- Some updated
+                        | _ -> ())))
+            ())
+        started
+    in
+    List.iter Thread.join threads;
+    Array.to_list results |> List.filter_map Fun.id
 
-(* Event watch delivery (automation/event.ts + lifecycle Watch):
-   run every active event automation matching server/event, with
-   input.event = {id, timestamp, data}. Disabled automations
-   defer retryAt by DISABLED_RETRY (1 hour), outcome disabled. *)
+(* Event watch delivery entry (automation/event.ts): every active
+   watch matching server/event receives the update through the
+   serialized delivery path, so cursor/seen/checkWatch/lease all
+   apply. Returns the settled items that ran. *)
 let automation_event state ~server ~event_name ~event =
-  let automations = collection state "automation" in
   let matching =
     List.filter
       (fun item ->
@@ -6496,61 +7041,33 @@ let automation_event state ~server ~event_name ~event =
             && string_field trigger "server" = Some server
             && string_field trigger "event" = Some event_name
         | None -> false)
-      !automations
+      !(collection state "automation")
   in
-  List.map
+  List.filter_map
     (fun item ->
-      let id = string_field item "id" in
-      let now = now_ms () in
-      let updated =
-        if not (flag_enabled state "automations") then
-          merge
-            (Json.Object
-               [
-                 ("lastOutcome", Json.String "disabled");
-                 ( "retryAt",
-                   Json.Number (string_of_int (now + 3_600_000)) );
-               ])
-            item
-        else
-          let run_count =
-            Option.value
-              (Option.bind (Json.find "runCount" item) Json.as_int)
-              ~default:0
+      match string_field item "id" with
+      | None -> None
+      | Some id ->
+          let before =
+            Option.bind (Json.find "runCount" item) Json.as_int
           in
-          let run_number = run_count + 1 in
-          let outcome, output, message_id, state_update, done_ =
-            match automation_execute ~event state item ~run_number with
-            | Ok result -> result
-            | Error message ->
-                ("failed", Some (bounded_output message), None, None, false)
-          in
-          merge
-            (Json.Object
-               ([
-                  ("runCount", Json.Number (string_of_int run_number));
-                  ("lastRunAt", Json.Number (string_of_int now));
-                  ("lastOutcome", Json.String outcome);
-                ]
-               @ (match output with
-                  | Some output -> [ ("lastOutput", Json.String output) ]
-                  | None -> [])
-               @ (match message_id with
-                  | Some mid -> [ ("lastMessageID", Json.String mid) ]
-                  | None -> [])
-               @ (match state_update with
-                  | Some value -> [ ("state", value) ]
-                  | None -> [])
-               @ if done_ then [ ("status", Json.String "done") ] else []))
-            item
-      in
-      automations :=
-        List.map
-          (fun candidate ->
-            if string_field candidate "id" = id then updated else candidate)
-          !automations;
-      persist_automation state updated;
-      updated)
+          ignore
+            (automation_watch_deliver state id
+               (Watch_event
+                  {
+                    event;
+                    cursor =
+                      Option.bind (Json.find "cursor" event) Json.as_string;
+                    truncated =
+                      Json.find "truncated" event = Some (Json.Bool true);
+                  }));
+          (match automation_find state id with
+           | Some updated
+             when Option.bind (Json.find "runCount" updated) Json.as_int
+                  <> before
+                  || string_field updated "lastOutcome" = Some "disabled" ->
+               Some updated
+           | _ -> None))
     matching
 
 let automation_handler state request operation params =
@@ -6649,7 +7166,7 @@ let automation_handler state request operation params =
                     in
                     automations := !automations @ [ info ];
                     persist_automation state info;
-                    Some (data info))
+                    Some (data (automation_info state info)))
               | _ ->
                   Some
                     (invalid ~kind:"automation"
@@ -6669,10 +7186,11 @@ let automation_handler state request operation params =
                        match directory with
                        | None -> true
                        | Some dir -> string_field item "directory" = Some dir)
-                     !automations)))
+                     !automations
+                   |> List.map (automation_info state))))
       | "experimental.automation.get" -> (
           match find () with
-          | Some item -> Some (data item)
+          | Some item -> Some (data (automation_info state item))
           | None -> Some (automation_not_found automation_id))
       | "experimental.automation.update" -> (
           match find () with
@@ -6715,10 +7233,10 @@ let automation_handler state request operation params =
                               first_due
                           in
                           replace updated;
-                          Some (data updated))
+                          Some (data (automation_info state updated)))
                   | _ ->
                       replace updated;
-                      Some (data updated))))
+                      Some (data (automation_info state updated)))))
       | "experimental.automation.pause"
       | "experimental.automation.resume" -> (
           match find () with
@@ -6732,7 +7250,7 @@ let automation_handler state request operation params =
                 else None
               in
               (match next with
-              | None -> Some (data item)
+              | None -> Some (data (automation_info state item))
               | Some status ->
                   let updated =
                     merge
@@ -6782,7 +7300,7 @@ let automation_handler state request operation params =
                           else automation_set_next_due updated (Some next)
                   in
                   replace updated;
-                  Some (data updated)))
+                  Some (data (automation_info state updated))))
       | "experimental.automation.run" -> (
           match find () with
           | None -> Some (automation_not_found automation_id)
@@ -6799,7 +7317,29 @@ let automation_handler state request operation params =
                 Some
                   (invalid ~kind:"automation"
                      "Resume the automation before running it")
+              else if
+                (* exclusive: a Run now or scheduled run already in
+                   progress in this process holds the automation. *)
+                Mutex.lock state.automation_mutex;
+                let busy =
+                  Hashtbl.mem state.automation_manual automation_id
+                  || Hashtbl.mem state.automation_scheduled automation_id
+                in
+                if not busy then
+                  Hashtbl.replace state.automation_manual automation_id ();
+                Mutex.unlock state.automation_mutex;
+                busy
+              then
+                Some
+                  (invalid ~kind:"automation"
+                     "The automation is already running")
               else
+                Fun.protect
+                  ~finally:(fun () ->
+                    Mutex.lock state.automation_mutex;
+                    Hashtbl.remove state.automation_manual automation_id;
+                    Mutex.unlock state.automation_mutex)
+                  (fun () ->
                 let run_count =
                   Option.value
                     (Option.bind (Json.find "runCount" item) Json.as_int)
@@ -6840,7 +7380,7 @@ let automation_handler state request operation params =
                     item
                 in
                 replace updated;
-                Some (data updated))
+                Some (data (automation_info state updated))))
       | "experimental.automation.delete" ->
           if find () = None then Some (automation_not_found automation_id)
           else begin

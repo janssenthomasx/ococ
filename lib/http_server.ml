@@ -160,6 +160,115 @@ let error_response tag message =
   json_response ~status
     (Json.Object [ ("_tag", Json.String tag); ("message", Json.String message) ])
 
+(* middleware/defect-response.ts + schema-error.ts: an unhandled
+   handler defect answers 500 UnknownError {message, ref} where ref
+   is err_<first 8 of a uuid>; the stack trace goes to the server
+   log annotated with ref and route, never to the client. A storage
+   failure (core/database/storage-failure.ts) is the one reason a
+   person can act on, so its message replaces the generic one. *)
+let defect_ref () =
+  let bytes = Bytes.create 4 in
+  (try
+     let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+     let rec fill offset =
+       if offset < 4 then
+         let n = Unix.read fd bytes offset (4 - offset) in
+         if n > 0 then fill (offset + n)
+     in
+     fill 0;
+     Unix.close fd
+   with _ ->
+     let seed =
+       int_of_float (Unix.gettimeofday () *. 1_000_000.) lxor Unix.getpid ()
+     in
+     for i = 0 to 3 do
+       Bytes.set bytes i (Char.chr ((seed lsr (i * 8)) land 0xff))
+     done);
+  let buf = Buffer.create 12 in
+  Buffer.add_string buf "err_";
+  Bytes.iter
+    (fun c -> Printf.bprintf buf "%02x" (Char.code c))
+    bytes;
+  Buffer.contents buf
+
+(* StorageFailure.messages keyed by SQLite primary result code; the
+   replica's sqlite failures surface as text, so match the engine
+   wording and any embedded result code. *)
+let storage_failure_message text =
+  let lower = String.lowercase_ascii text in
+  let contains needle =
+    let n = String.length needle and m = String.length lower in
+    let rec go i =
+      i + n <= m && (String.sub lower i n = needle || go (i + 1))
+    in
+    n = 0 || go 0
+  in
+  if contains "database is locked" || contains "database table is locked"
+     || contains "sqlite_busy" || contains "sqlite_locked"
+  then Some "Storage is in use by another process"
+  else if contains "readonly" || contains "read-only"
+          || contains "sqlite_readonly"
+  then Some "Storage is read-only"
+  else if contains "disk i/o" || contains "sqlite_ioerr" then
+    Some "Storage couldn't be read or written"
+  else if contains "malformed" || contains "not a database"
+          || contains "sqlite_corrupt" || contains "sqlite_notadb"
+  then Some "Storage is damaged"
+  else if contains "database or disk is full" || contains "sqlite_full" then
+    Some "Storage is full"
+  else if contains "unable to open database" || contains "sqlite_cantopen"
+  then Some "Storage couldn't be opened"
+  else None
+
+(* Log sink for defect stack traces; serve wiring may redirect it.
+   Default mirrors Effect.logError("request failed", cause) with
+   ref/route annotations: one line per defect on stderr. *)
+let defect_log : (string -> unit) ref =
+  ref (fun line -> output_string stderr (line ^ "\n"); flush stderr)
+
+let defect_response request exn =
+  let ref_ = defect_ref () in
+  let stack = Printexc.get_backtrace () in
+  let cause = Printexc.to_string exn in
+  !defect_log
+    (Printf.sprintf "request failed ref=%s route=%s %s cause=%s%s" ref_
+       request.method_ request.path cause
+       (if stack = "" then "" else "\n" ^ stack));
+  let message =
+    Option.value (storage_failure_message cause)
+      ~default:"Server failed to handle the request. Check server logs for details."
+  in
+  json_response ~status:500
+    (Json.Object
+       [
+         ("_tag", Json.String "UnknownError");
+         ("message", Json.String message);
+         ("ref", Json.String ref_);
+       ])
+
+(* schema-error.ts response-encoding failure shape. *)
+let encode_failure_response ~kind ~endpoint ~route ~reason =
+  let ref_ = defect_ref () in
+  let reason =
+    if String.length reason <= 1024 then reason
+    else
+      String.sub reason 0 1024
+      ^ Printf.sprintf "... (%d more chars)" (String.length reason - 1024)
+  in
+  !defect_log
+    (Printf.sprintf
+       "failed to encode response ref=%s kind=%s endpoint=%s route=%s reason=%s"
+       ref_ kind endpoint route reason);
+  json_response ~status:500
+    (Json.Object
+       [
+         ("_tag", Json.String "UnknownError");
+         ( "message",
+           Json.String
+             "Server failed to encode its response. Check server logs for details." );
+         ("ref", Json.String ref_);
+       ])
+
 let base64_decode s =
   let table =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -279,14 +388,17 @@ let handle ?password ~(handler : handler) request =
         let params =
           List.map (fun (k, v) -> (k, percent_decode v)) params
         in
-        match handler request route params with
+        match
+          (try handler request route params
+           with exn -> Some (defect_response request exn))
+        with
         | Some response -> response
         | None ->
             if route.Protocol.operation = "event.subscribe" then
               event_response request
             else
-              error_response "UnknownError"
-                ("No handler for " ^ route.Protocol.operation))
+              defect_response request
+                (Failure ("No handler for " ^ route.Protocol.operation)))
     | None -> (
         match allowed_methods request.path with
         | []
@@ -434,7 +546,20 @@ let serve_n ?password ~(handler : handler) fd count =
        | Error message ->
            write_all client
              (render_response (error_response "InvalidRequestError" message))
-     with _ -> ());
+     with exn ->
+       (try
+          write_all client
+            (render_response
+               (defect_response
+                  {
+                    method_ = "";
+                    path = "";
+                    query = [];
+                    headers = [];
+                    body = "";
+                  }
+                  exn))
+        with _ -> ()));
     if not !upgraded then Unix.close client
   done
 
