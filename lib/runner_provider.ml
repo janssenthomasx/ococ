@@ -1602,6 +1602,8 @@ let default_base_url route package provider_id =
         package = "@opencode/ai/providers/openai/chat"
         || provider_id = "openai"
       then Some Provider_openai.default_base_url
+      else if package = "@opencode/ai/providers/groq" || provider_id = "groq"
+      then Some "https://api.groq.com/openai/v1"
       else if provider_id = "opencode" then Some "https://opencode.ai/zen/v1"
       else None
 
@@ -3339,6 +3341,16 @@ let prepare_inner config (request : Session_runner.request) =
                 freeform_formats =
                   Option.value resolved.model.capabilities.tools_freeform
                     ~default:[];
+                groq =
+                  resolved.package = "@opencode/ai/providers/groq"
+                  || resolved.model.provider_id = "groq";
+                reasoning_format =
+                  generation_string [ "reasoningFormat" ] settings overlay;
+                include_reasoning =
+                  first_some
+                    [ json_bool_field "includeReasoning" overlay;
+                      json_bool_field "includeReasoning" settings ];
+                user = generation_string [ "user" ] settings overlay;
               }
             in
             Provider_openai.body provider_request

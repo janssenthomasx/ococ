@@ -469,9 +469,9 @@ let merge_body_overlay resolved route body =
               match Json.find "input" json with
               | Some (Json.Object _ as input) ->
                   PM.merge json
-                    (Json.Object [ ("input", PM.merge input overlay) ])
+                    (Json.Object [ ("input", PM.merge overlay input) ])
               | _ -> PM.merge json overlay
-            else PM.merge json overlay
+            else PM.merge overlay json
           in
           Json.to_string merged
       | _ -> body)
@@ -579,6 +579,10 @@ let google_outcome_error ?status provider modality json =
 
 let base_url_of resolved route =
   match setting_of resolved "baseURL" with
+  | Some url
+    when route.PM.id = "cloudflare-workers-ai-images"
+         && Filename.check_suffix url "/ai/v1" ->
+      Some (String.sub url 0 (String.length url - 3) ^ "run")
   | Some url -> Some url
   | None -> (
       let provider = resolved.model.provider_id in
@@ -611,6 +615,20 @@ let base_url_of resolved route =
                ^ "/locations/" ^ location)
           | None ->
               Some ("https://" ^ host ^ "/v1beta1/locations/" ^ location))
+      | "alibaba", "alibaba-images" -> (
+          match
+            ( setting_of resolved "workspaceID",
+              setting_of resolved "region" )
+          with
+          | Some workspace, Some region ->
+              Some
+                (Printf.sprintf "https://%s.%s.maas.aliyuncs.com/api/v1"
+                   workspace region)
+          | _, Some "ap-southeast-1" ->
+              Some "https://dashscope-intl.aliyuncs.com/api/v1"
+          | _, Some "us-east-1" ->
+              Some "https://dashscope-us.aliyuncs.com/api/v1"
+          | _ -> Some "https://dashscope.aliyuncs.com/api/v1")
       | "alibaba", "openai-embeddings" -> (
           match setting_of resolved "region" with
           | Some "ap-southeast-1" ->
@@ -854,6 +872,46 @@ let multipart_body fields file =
   Buffer.add_string buf (Printf.sprintf "--%s--\r\n" boundary);
   (boundary, Buffer.contents buf)
 
+let multipart_files fields files =
+  let boundary = "----opencode" ^ string_of_int (Random.int 1_000_000_000) in
+  let buf = Buffer.create 1024 in
+  List.iter
+    (fun (name, value) ->
+      Buffer.add_string buf
+        (Printf.sprintf
+           "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+           boundary name value))
+    fields;
+  List.iter
+    (fun (name, filename, mime, bytes) ->
+      Buffer.add_string buf
+        (Printf.sprintf
+           "--%s\r\nContent-Disposition: form-data; name=\"%s\"; \
+            filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+           boundary name filename mime);
+      Buffer.add_string buf bytes;
+      Buffer.add_string buf "\r\n")
+    files;
+  Buffer.add_string buf (Printf.sprintf "--%s--\r\n" boundary);
+  (boundary, Buffer.contents buf)
+
+let data_uri_parts image =
+  if String.length image > 5 && String.sub image 0 5 = "data:" then
+    match String.index_opt image ',' with
+    | Some comma ->
+        let header = String.sub image 5 (comma - 5) in
+        let mime =
+          match String.split_on_char ';' header with
+          | mime :: _ when mime <> "" -> mime
+          | _ -> "image/png"
+        in
+        ( mime,
+          PM.base64_decode
+            (String.sub image (comma + 1)
+               (String.length image - comma - 1)) )
+    | None -> ("image/png", image)
+  else ("image/png", image)
+
 let generate_image_inner env payload =
   let ref = Option.get (SM.model_ref payload) in
   let* resolved = resolve env ref "image" in
@@ -918,7 +976,16 @@ let generate_image_inner env payload =
            in
            let body =
              match Option.bind http (fun h -> Json.find "body" h) with
-             | Some overlay -> PM.merge body overlay
+             | Some overlay -> (
+                 (* Alibaba http.body.parameters merges field by
+                    field into the native parameters. *)
+                 match
+                   (Json.find "parameters" body, Json.find "parameters" overlay)
+                 with
+                 | Some (Json.Object _ as base), Some (Json.Object _ as over) ->
+                     PM.merge (PM.merge body overlay)
+                       (Json.Object [ ("parameters", PM.merge base over) ])
+                 | _ -> PM.merge body overlay)
              | None -> body
            in
            let query =
@@ -939,6 +1006,34 @@ let generate_image_inner env payload =
            in
            let* info, text =
              match (ref.provider, images) with
+             | "cloudflare-workers-ai", _ :: _
+               when PM.contains_sub
+                      (String.lowercase_ascii resolved.model.model_id)
+                      "flux-2" ->
+                 let files =
+                   List.mapi
+                     (fun index image ->
+                       let mime, bytes = data_uri_parts image in
+                       ( Printf.sprintf "input_image_%d" index,
+                         Printf.sprintf "image-%d" index,
+                         mime,
+                         bytes ))
+                     images
+                 in
+                 let boundary, multipart =
+                   multipart_files
+                     [
+                       ( "prompt",
+                         Option.value (string_field payload "prompt")
+                           ~default:"" );
+                     ]
+                     files
+                 in
+                 post env resolved route ~path ~body:multipart
+                   ~headers:extra_headers
+                   ~content_type:
+                     ("multipart/form-data; boundary=" ^ boundary)
+                   secret
              | "deepinfra", [ image ] ->
                  let mime, bytes =
                    if
@@ -1203,6 +1298,25 @@ let generate_image_inner env payload =
                                  | Some usage -> [ ("usage", usage) ]
                                  | None -> [])
                               @ [ ("native", result.native) ]))))
+           else if
+             route.PM.id = "cloudflare-workers-ai-images"
+             && (match Json.parse text with Ok _ -> false | Error _ -> true)
+           then
+             (* Run API JSON models answer raw image bytes. *)
+             Ok
+               (Json.Object
+                  [
+                    ( "images",
+                      Json.Array
+                        [
+                          Json.Object
+                            [
+                              ("type", Json.String "image");
+                              ("data", Json.String (base64_encode text));
+                              ("mime", Json.String "image/png");
+                            ];
+                        ] );
+                  ])
            else
            let* json =
              parse_json_body ~status:info.status ref.provider text
@@ -1264,9 +1378,12 @@ let generate_image_inner env payload =
                                     (function Ok v -> Some v | Error _ -> None)
                                     outputs) ) ]
                           @ usage_fields json
-                          @ (match Json.find "native" json with
+                          @ (match result.native with
                              | Some native -> [ ("native", native) ]
-                             | None -> [])
+                             | None -> (
+                                 match Json.find "native" json with
+                                 | Some native -> [ ("native", native) ]
+                                 | None -> []))
                           @
                           if result.warnings = [] then []
                           else
@@ -1975,9 +2092,10 @@ let generate_transcription env payload =
 
 (* ---------- generate.speech ---------- *)
 
-let speech_body route (request : PM.speech_request) =
+let speech_body ?(provider = "") route (request : PM.speech_request) =
   match route.PM.id with
-  | "openai-speech" -> PM.openai_speech_body request
+  | "openai-speech" ->
+      PM.openai_speech_body ~language_allowed:(provider = "opencode") request
   | "cartesia-speech" -> Ok (PM.cartesia_speech_body request)
   | "deepgram-speech" -> Ok (PM.deepgram_speech_body request)
   | "elevenlabs-speech" -> Ok (PM.elevenlabs_speech_body request)
@@ -2033,7 +2151,7 @@ let generate_speech env payload =
           ?language:(string_field payload "language")
           ?native:(Json.find "native" payload) ()
       in
-      (match speech_body route request with
+      (match speech_body ~provider:ref.provider route request with
        | Error error -> Error (media_error ref.provider error)
        | Ok body ->
            let path =

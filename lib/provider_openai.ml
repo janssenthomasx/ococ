@@ -107,6 +107,13 @@ type request = {
      (openai-freeform.ts tools(request)); empty: freeform tools
      go out as JSON tools. *)
   freeform_formats : string list;
+  (* Groq (providers/groq.ts): parsed reasoning by default except
+     the GPT-OSS family, include_reasoning/user typed options,
+     reasoning replay under [reasoning], no strict on tools. *)
+  groq : bool;
+  reasoning_format : string option;
+  include_reasoning : bool option;
+  user : string option;
 }
 
 let default_request ~provider ~model messages =
@@ -138,6 +145,10 @@ let default_request ~provider ~model messages =
     cache_manual = Ai_core.Cache_policy.empty_manual;
     cache_marker_writer = None;
     freeform_formats = [];
+    groq = false;
+    reasoning_format = None;
+    include_reasoning = None;
+    user = None;
   }
 
 (* --- JSON helpers over Message.json --- *)
@@ -365,7 +376,7 @@ let lower_user_content marker parts =
                lower_media_part asset filename)
          parts)
 
-let lower_message ?(custom = []) = function
+let lower_message ?(custom = []) ?(groq = false) = function
   | System text -> obj [ ("role", str "system"); ("content", str text) ]
   | User text -> obj [ ("role", str "user"); ("content", str text) ]
   | Assistant { text; reasoning; tool_calls } ->
@@ -377,7 +388,8 @@ let lower_message ?(custom = []) = function
         ]
       in
       let fields =
-        opt_field "reasoning_content"
+        opt_field
+          (if groq then "reasoning" else "reasoning_content")
           (Option.map str reasoning)
           fields
       in
@@ -499,7 +511,7 @@ let text_content text marker =
             ];
         ]
 
-let lower_message_cached ?(custom = []) marker = function
+let lower_message_cached ?(custom = []) ?(groq = false) marker = function
   | System text -> obj [ ("role", str "system"); ("content", text_content text marker) ]
   | User text -> obj [ ("role", str "user"); ("content", text_content text marker) ]
   | Assistant { text; reasoning; tool_calls } ->
@@ -511,7 +523,10 @@ let lower_message_cached ?(custom = []) marker = function
             else text_content text marker );
         ]
       in
-      let fields = opt_field "reasoning_content" (Option.map str reasoning) fields in
+      let fields =
+        opt_field (if groq then "reasoning" else "reasoning_content")
+          (Option.map str reasoning) fields
+      in
       let fields =
         if tool_calls = [] then fields
         else
@@ -593,14 +608,14 @@ let lower_message_cached ?(custom = []) marker = function
 
 (* lowerMessages: a tool result with media emits the tool message
    then a user message carrying the media parts. *)
-let lower_messages_cached ?(custom = []) marker = function
+let lower_messages_cached ?(custom = []) ?(groq = false) marker = function
   | Tool_result_content { content; _ } as message ->
       let media =
         List.filter
           (function Ai_core.Content_part.Media _ -> true | _ -> false)
           content
       in
-      lower_message_cached ~custom marker message
+      lower_message_cached ~custom ~groq marker message
       :: (if media = [] then []
           else
             [
@@ -610,7 +625,7 @@ let lower_messages_cached ?(custom = []) marker = function
                   ("content", lower_user_content None media);
                 ];
             ])
-  | message -> [ lower_message_cached ~custom marker message ]
+  | message -> [ lower_message_cached ~custom ~groq marker message ]
 
 let has_tool_history messages =
   List.exists
@@ -845,7 +860,7 @@ let body request =
           (List.concat
              (List.mapi
                 (fun index message ->
-                  lower_messages_cached ~custom
+                  lower_messages_cached ~custom ~groq:request.groq
                     (Option.join (List.assoc_opt index message_markers))
                     message)
                 request.messages)) );
@@ -915,7 +930,7 @@ let body request =
                                   ("parameters", tool.input_schema);
                                 ]
                                @
-                               if supports_strict_mode request then
+                               if supports_strict_mode request && not request.groq then
                                  [ ("strict", Message.Bool false) ]
                                else []) );
                          ]
@@ -1028,6 +1043,23 @@ let body request =
       opt_field "parallel_tool_calls"
         (Option.map (fun b -> Message.Bool b) request.parallel_tool_calls)
         fields
+  in
+  let fields =
+    if not request.groq then fields
+    else
+      let gpt_oss = contains_sub (String.lowercase_ascii request.model) "gpt-oss" in
+      let format =
+        match request.reasoning_format with
+        | Some _ as value -> value
+        | None ->
+            if request.include_reasoning <> None || gpt_oss then None
+            else Some "parsed"
+      in
+      fields
+      |> opt_field "reasoning_format" (Option.map str format)
+      |> opt_field "include_reasoning"
+           (Option.map (fun b -> Message.Bool b) request.include_reasoning)
+      |> opt_field "user" (Option.map str request.user)
   in
   let fields =
     opt_field "metadata"

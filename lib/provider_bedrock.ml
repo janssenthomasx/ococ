@@ -1546,16 +1546,16 @@ let body (request : request) =
     []
     |> opt_field "top_k" (Option.map (fun v -> Message.Int v) request.top_k)
     |> opt_field "thinking" thinking_json
+    |> fun fields ->
+    (match options.effort with
+     | None -> fields
+     | Some effort -> fields @ effort_fields request.model effort)
     |> opt_field "anthropic_beta"
          (if has_binding then
             Some
               (Message.Array
                  [ str Provider_anthropic.thinking_binding_beta ])
           else None)
-    |> fun fields ->
-    match options.effort with
-    | None -> fields
-    | Some effort -> fields @ effort_fields request.model effort
   in
   let inference =
     if
@@ -1647,13 +1647,15 @@ let body (request : request) =
                             [
                               ( "jsonSchema",
                                 obj
-                                  ([ ( "schema",
-                                       str
-                                         (Provider_openai.json_to_string
-                                            schema) ) ]
+                                  ([]
                                   |> opt_field "name" (Option.map str name)
                                   |> opt_field "description"
-                                       (Option.map str description)) );
+                                       (Option.map str description)
+                                  |> opt_field "schema"
+                                       (Some
+                                          (str
+                                             (Provider_openai.json_to_string
+                                                schema)))) );
                             ] );
                       ] );
                 ])
