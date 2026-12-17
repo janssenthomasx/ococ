@@ -547,12 +547,18 @@ let step state key =
 (* --- raw terminal loop --- *)
 
 let terminal_size () =
-  let env_int name fallback =
-    match Sys.getenv_opt name with
-    | Some value -> (try int_of_string value with _ -> fallback)
-    | None -> fallback
-  in
-  (env_int "COLUMNS" 80, env_int "LINES" 24)
+  (* Live winsize first: COLUMNS/LINES are set once by the shell
+     and never track a window resize, so mini painted at the
+     startup width forever. Env stays as the non-tty fallback. *)
+  match Notty_unix.winsize Unix.stdout with
+  | Some (width, height) when width > 0 && height > 0 -> (width, height)
+  | _ ->
+      let env_int name fallback =
+        match Sys.getenv_opt name with
+        | Some value -> (try int_of_string value with _ -> fallback)
+        | None -> fallback
+      in
+      (env_int "COLUMNS" 80, env_int "LINES" 24)
 
 let read_key fd =
   let buf = Bytes.create 1 in

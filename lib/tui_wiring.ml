@@ -931,6 +931,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        transcript, resize): notty diffing alone can leave ghost
        placeholder text on terminals that mishandle its sequences. *)
     let prev_input_empty = ref true in
+    let prev_size = ref (width, height) in
     let graphics_shown = ref false in
     (* Spinner animation runs on a 40ms ticker: the knight-rider
        blocks (ui/spinner.ts interval 40) advance every tick,
@@ -975,8 +976,16 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             graphics_shown := false
           end);
       let empty = !state.Tui_app.input.Tui_input.text = "" in
-      if empty <> !prev_input_empty then Notty_unix.Term.refresh !term;
+      (* resize: notty diffing leaves ghost cells where the old
+         frame painted outside the new layout (dialog over the
+         prompt, footer remnants), so repaint the whole screen
+         on the first frame at a new size, as the original
+         renderer does on resize *)
+      let size = (Tui_app.width !state, Tui_app.height !state) in
+      if empty <> !prev_input_empty || size <> !prev_size then
+        Notty_unix.Term.refresh !term;
       prev_input_empty := empty;
+      prev_size := size;
       Notty_unix.Term.cursor !term (Tui_app.cursor_of_state !state);
       let frame_ms = (Unix.gettimeofday () -. t0) *. 1000. in
       if interval > 0. && interval < 1. then begin
@@ -1526,7 +1535,12 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                    let dialog, action =
                      match event with
                      | `End -> (dialog, Tui_dialog.Close)
-                     | `Resize _ -> (dialog, Tui_dialog.Continue)
+                     | `Resize _ as event ->
+                         let next, _ =
+                           Tui_app.step_term_event !state event
+                         in
+                         state := Tui_app.open_plugin_dialog next dialog;
+                         (dialog, Tui_dialog.Continue)
                      | #Notty.Unescape.event as event ->
                          Tui_dialog.step dialog
                            (Tui_notty.dialog_key_of_event event)

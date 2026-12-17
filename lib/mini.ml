@@ -732,6 +732,25 @@ let step state key =
 let terminal_size = Tui.terminal_size
 
 let read_key fd =
+  (* Idle resize must repaint: poll the winsize while waiting
+     for a key (OCaml restarts an interrupted read after a
+     SIGWINCH handler, so the signal alone never wakes it).
+     A size change surfaces as Other, which every loop paints
+     after without changing state. *)
+  let start_size = terminal_size () in
+  let rec wait_readable () =
+    match Unix.select [ fd ] [] [] 0.25 with
+    | [], _, _ ->
+        if terminal_size () <> start_size then `Resized
+        else wait_readable ()
+    | _ -> `Ready
+    | exception Unix.Unix_error (Unix.EINTR, _, _) ->
+        if terminal_size () <> start_size then `Resized
+        else wait_readable ()
+  in
+  match wait_readable () with
+  | `Resized -> Other
+  | `Ready ->
   let buf = Bytes.create 1 in
   match Unix.read fd buf 0 1 with
   | 0 -> Ctrl_d

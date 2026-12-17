@@ -7420,6 +7420,7 @@ let mini_live_terminal ctx ~options session =
           let printed = ref 0 in
           let timing_shown = ref false in
           let frame_height = ref 0 in
+          let paint_width = ref 0 in
           let drop n list =
             List.filteri (fun i _ -> i >= n) list
           in
@@ -7428,6 +7429,19 @@ let mini_live_terminal ctx ~options session =
             let settled =
               Mini.scrollback_lines ~width (!state).Mini_live.mini
             in
+            (* resize rewraps settled scrollback, so its line
+               count no longer matches what was printed: skip
+               reprinting it (the terminal reflows it) and only
+               repaint the live frame at the new width *)
+            if !paint_width <> 0 && width <> !paint_width then begin
+              printed := List.length settled;
+              (* the old frame's line count no longer maps to
+                 rows after reflow; clear and repaint it whole
+                 instead of leaving a duplicate prompt row *)
+              print_string "\027[H\027[2J";
+              frame_height := 0
+            end;
+            paint_width := width;
             if List.length settled < !printed then
               printed := List.length settled;
             let fresh = drop !printed settled in
