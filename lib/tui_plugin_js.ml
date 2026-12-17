@@ -174,10 +174,11 @@ const ANSI_COLORS = { black: 0, red: 1, green: 2, yellow: 3, blue: 4, magenta: 5
 const colorCode = (value, bg) => {
   if (value == null) return null;
   if (typeof value === "object") {
-    if (typeof value.toInts === "function") { const [r, g, b] = value.toInts(); return `${bg ? 48 : 38};2;${r};${g};${b}`; }
+    if (typeof value.toInts === "function") { const [r, g, b] = value.toInts().map((v) => Math.max(0, Math.min(255, Math.round(v)))); return `${bg ? 48 : 38};2;${r};${g};${b}`; }
     if (Number.isFinite(value.r) && Number.isFinite(value.g) && Number.isFinite(value.b)) {
       const scale = value.r <= 1 && value.g <= 1 && value.b <= 1 ? 255 : 1;
-      return `${bg ? 48 : 38};2;${Math.round(value.r * scale)};${Math.round(value.g * scale)};${Math.round(value.b * scale)}`;
+      const ch = (v) => Math.max(0, Math.min(255, Math.round(v * scale)));
+      return `${bg ? 48 : 38};2;${ch(value.r)};${ch(value.g)};${ch(value.b)}`;
     }
     if (typeof value.hex === "string") value = value.hex;
     else return null;
@@ -191,7 +192,7 @@ const colorCode = (value, bg) => {
     return `${bg ? 48 : 38};2;${parseInt(h.slice(0, 2), 16)};${parseInt(h.slice(2, 4), 16)};${parseInt(h.slice(4, 6), 16)}`;
   }
   const rgb = text.match(/^rgba?\((\d+)[, ]+(\d+)[, ]+(\d+)/);
-  if (rgb) return `${bg ? 48 : 38};2;${rgb[1]};${rgb[2]};${rgb[3]}`;
+  if (rgb) { const ch = (v) => Math.max(0, Math.min(255, parseInt(v, 10))); return `${bg ? 48 : 38};2;${ch(rgb[1])};${ch(rgb[2])};${ch(rgb[3])}`; }
   const ansi = ANSI_COLORS[text.replace(/[\s_-]/g, "")];
   if (ansi !== undefined) return ansi < 8 ? String((bg ? 40 : 30) + ansi) : String((bg ? 100 : 90) + ansi - 8);
   return null;

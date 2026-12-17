@@ -1160,7 +1160,9 @@ let vt_parse_color spec =
 let vt_color_reply code index (color : Tui_theme.color) =
   Printf.sprintf "\027]%d;%srgb:%02x%02x/%02x%02x/%02x%02x\027\\" code
     (match index with Some i -> string_of_int i ^ ";" | None -> "")
-    color.r color.r color.g color.g color.b color.b
+    (Tui_theme.clamp_channel color.r) (Tui_theme.clamp_channel color.r)
+    (Tui_theme.clamp_channel color.g) (Tui_theme.clamp_channel color.g)
+    (Tui_theme.clamp_channel color.b) (Tui_theme.clamp_channel color.b)
 
 (* OSC 0/2 title; OSC 4 palette set/query (pairs), OSC 10/11
    foreground/background set/query, OSC 104/110/111 reset *)
@@ -1404,7 +1406,8 @@ let vt_styled_lines vt =
 let sgr_through_palette palette fg bg sgr =
   let colors = Array.of_list palette in
   let truecolor prefix (c : Tui_theme.color) =
-    Printf.sprintf "%s;2;%d;%d;%d" prefix c.r c.g c.b
+    Printf.sprintf "%s;2;%d;%d;%d" prefix (Tui_theme.clamp_channel c.r)
+      (Tui_theme.clamp_channel c.g) (Tui_theme.clamp_channel c.b)
   in
   let params =
     if sgr = "" then []
@@ -1429,9 +1432,17 @@ let sgr_through_palette palette fg bg sgr =
     | 38 :: 5 :: n :: rest -> go (Printf.sprintf "38;5;%d" n :: acc) rest
     | 48 :: 5 :: n :: rest -> go (Printf.sprintf "48;5;%d" n :: acc) rest
     | 38 :: 2 :: r :: g :: b :: rest ->
-        go (Printf.sprintf "38;2;%d;%d;%d" r g b :: acc) rest
+        go
+          (Printf.sprintf "38;2;%d;%d;%d" (Tui_theme.clamp_channel r)
+             (Tui_theme.clamp_channel g) (Tui_theme.clamp_channel b)
+          :: acc)
+          rest
     | 48 :: 2 :: r :: g :: b :: rest ->
-        go (Printf.sprintf "48;2;%d;%d;%d" r g b :: acc) rest
+        go
+          (Printf.sprintf "48;2;%d;%d;%d" (Tui_theme.clamp_channel r)
+             (Tui_theme.clamp_channel g) (Tui_theme.clamp_channel b)
+          :: acc)
+          rest
     | 39 :: rest -> go (truecolor "38" fg :: acc) rest
     | 49 :: rest -> go (truecolor "48" bg :: acc) rest
     | n :: rest -> go (string_of_int n :: acc) rest

@@ -1487,12 +1487,9 @@ let cycle_variant state =
    session.half.page.up/down height/4, session.line.up/down 1,
    session.first top, session.last bottom (toBottom). *)
 let transcript_bottom_height ~width ~height state =
-  let autocomplete =
-    match state.input.autocomplete with
-    | None -> 0
-    | Some ac ->
-        if ac.options = [] then 1 else min 10 (List.length ac.options)
-  in
+  (* autocomplete.tsx is position absolute above the prompt: it
+     overlays the transcript and never moves the prompt box or
+     its bottom border while typing *)
   let composer =
     List.length (Tui_sidebar.render_composer ~width state.composer)
   in
@@ -1501,7 +1498,7 @@ let transcript_bottom_height ~width ~height state =
   in
   (* prompt box (text + padding/metadata/border 4) + footer row
      + trailing pad row, matching content_lines_inner bottom *)
-  autocomplete + composer + prompt_text + 4 + 1 + 1
+  composer + prompt_text + 4 + 1 + 1
 
 (* Session column inner width: content_lines pads 2 each side
    (1 under width 44); transcript wraps at the inner width. *)
@@ -4261,6 +4258,26 @@ let slot_compose state path children =
 let slot_compose_inline state path children =
   Tui_slot.compose_inline (slot_resolved state) path children
 
+(* Autocomplete overlay (autocomplete.tsx position absolute,
+   top = prompt y - height): splice its rows over the rows
+   immediately above the prompt instead of inserting them into
+   the layout, so the prompt and its bottom border stay fixed
+   while typing opens/closes/changes the completion list. *)
+let overlay_autocomplete ~prompt_start autocomplete lines =
+  let n = List.length autocomplete in
+  if n = 0 then lines
+  else
+    let shown = min n prompt_start in
+    let rows =
+      List.filteri (fun i _ -> i >= n - shown) autocomplete
+    in
+    List.mapi
+      (fun i line ->
+        if i >= prompt_start - shown && i < prompt_start then
+          List.nth rows (i - (prompt_start - shown))
+        else line)
+      lines
+
 let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
      computing it unconditionally rendered the whole transcript
@@ -4390,7 +4407,7 @@ let content_lines_inner ?color ~width ~height state =
       in
       let block =
         logo @ [ Tui.pad width ""; Tui.pad width "" ] @ update_line
-        @ autocomplete @ composer @ prompt @ prompt_footer
+        @ composer @ prompt @ prompt_footer
       in
       (* feature-plugins/home/footer: paddingTop/Bottom 1 around
          the version row at the bottom right *)
@@ -4541,6 +4558,13 @@ let content_lines_inner ?color ~width ~height state =
         @ slot_lines
         @ [ Tui.pad width ""; home_footer; Tui.pad width "" ]
       in
+      let lines =
+        overlay_autocomplete
+          ~prompt_start:
+            (top + List.length logo + 2 + List.length update_line
+           + List.length composer)
+          autocomplete lines
+      in
       (* routes/home.tsx: full-screen background.base *)
       let theme = (tui state).Tui.theme in
       List.map
@@ -4554,16 +4578,18 @@ let content_lines_inner ?color ~width ~height state =
       let composer_top = slot_compose state "session.composer.top" [] in
       let bottom =
         List.map (Tui.pad width) composer_top
-        @ autocomplete @ composer @ prompt @ prompt_footer
-        @ [ Tui.pad width "" ]
+        @ composer @ prompt @ prompt_footer @ [ Tui.pad width "" ]
       in
       let body_height = max 0 (height - List.length bottom) in
       let body =
         Tui_live.transcript_body_window ?color ~width
           ~height:body_height ~offset:state.transcript_offset state.live
       in
-      ignore body;
-      body @ bottom
+      overlay_autocomplete
+        ~prompt_start:
+          (body_height + List.length composer_top
+         + List.length composer)
+        autocomplete (body @ bottom)
 
 
 (* routes/session/index.tsx: session column paddingLeft/Right
@@ -7872,9 +7898,6 @@ let cursor_of_state state =
     let col = visual.pv_cursor_col in
     let shown = visual.pv_shown in
     let visible_index = visual.pv_cursor_row - visual.pv_start in
-    let autocomplete =
-      List.length (autocomplete_lines ~width:content state)
-    in
     let composer =
       List.length
         (Tui_sidebar.render_composer ~width:content state.composer)
@@ -7902,14 +7925,11 @@ let cursor_of_state state =
                 else 0
             | None -> 0
         in
-        let block =
-          logo + 2 + update_rows + autocomplete + composer + shown + 5
-        in
+        let block = logo + 2 + update_rows + composer + shown + 5 in
         let avail = max 0 (height state - 3) in
         let slack = max 0 (avail - block) in
         let top = min slack (max 0 ((slack - 3) / 2) + 4) in
-        top + logo + 2 + update_rows + autocomplete + composer + 1
-        + visible_index
+        top + logo + 2 + update_rows + composer + 1 + visible_index
       else
         (if layout.tabs_horizontal then 1 else 0)
         + height state - 6 - (shown - 1 - visible_index)

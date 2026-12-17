@@ -17,7 +17,36 @@
    bold whenever a fg followed), rendering most themed text in
    the terminal default white. Dim/strikethrough have no notty
    style and are dropped. Unknown sequences are dropped too. *)
+let clamp_channel v = max 0 (min 255 v)
+
+(* SGR parameter list from a raw CSI body. Tool/shell output in
+   the transcript carries its own ANSI (apt/dpkg truecolor and
+   256-color, colon subparameter form 38:2::r:g:b); a
+   non-numeric channel used to parse as the -1 sentinel and
+   reach Notty.A.rgb_888, crashing the TUI with channel out of
+   range. Colon color forms normalize to semicolon form here;
+   channels clamp in attr_of_sgr. *)
+let parse_sgr_params raw =
+  let num p =
+    if p = "" then 0
+    else Option.value (int_of_string_opt p) ~default:(-1)
+  in
+  String.split_on_char ';' raw
+  |> List.concat_map (fun segment ->
+         if String.contains segment ':' then
+           match String.split_on_char ':' segment |> List.map num with
+           | [ (38 | 48) as kind; 2; _colorspace; r; g; b ] ->
+               [ kind; 2; r; g; b ]
+           | [ (38 | 48) as kind; 2; r; g; b ] -> [ kind; 2; r; g; b ]
+           | [ (38 | 48) as kind; 5; n ] -> [ kind; 5; n ]
+           | parts -> parts
+         else [ num segment ])
+
 let attr_of_sgr current params =
+  let ansi_color n =
+    let c = Tui_themes.ansi_to_rgba (clamp_channel n) in
+    Notty.A.rgb_888 ~r:c.Tui_theme.r ~g:c.g ~b:c.b
+  in
   let rec go attr = function
     | [] -> attr
     | 0 :: rest -> go Notty.A.empty rest
@@ -29,9 +58,23 @@ let attr_of_sgr current params =
     | 7 :: rest -> go Notty.A.(attr ++ st reverse) rest
     | 9 :: rest -> go attr rest (* strikethrough: no notty style *)
     | 38 :: 2 :: r :: g :: b :: rest ->
-        go Notty.A.(attr ++ fg (rgb_888 ~r ~g ~b)) rest
+        go
+          Notty.A.(
+            attr
+            ++ fg
+                 (rgb_888 ~r:(clamp_channel r) ~g:(clamp_channel g)
+                    ~b:(clamp_channel b)))
+          rest
     | 48 :: 2 :: r :: g :: b :: rest ->
-        go Notty.A.(attr ++ bg (rgb_888 ~r ~g ~b)) rest
+        go
+          Notty.A.(
+            attr
+            ++ bg
+                 (rgb_888 ~r:(clamp_channel r) ~g:(clamp_channel g)
+                    ~b:(clamp_channel b)))
+          rest
+    | 38 :: 5 :: n :: rest -> go Notty.A.(attr ++ fg (ansi_color n)) rest
+    | 48 :: 5 :: n :: rest -> go Notty.A.(attr ++ bg (ansi_color n)) rest
     | _ :: rest -> go attr rest
   in
   go current params
@@ -148,10 +191,7 @@ let image_of_line line =
         | Some j ->
             flush i;
             let params =
-              String.sub line (i + 2) (j - i - 2)
-              |> String.split_on_char ';'
-              |> List.map (fun p ->
-                     if p = "" then 0 else int_of_string_opt p |> Option.value ~default:(-1))
+              parse_sgr_params (String.sub line (i + 2) (j - i - 2))
             in
             (if params = [ 0 ] then
                match !attr_stack with
@@ -257,7 +297,7 @@ let image_of_lines lines =
    the ANSI base lines by (255-150)/255 before parsing them back.
    Segments without an explicit color keep the terminal default,
    where the original darkens the default background too. *)
-let dim_channel c = c * (255 - 150) / 255
+let dim_channel c = clamp_channel c * (255 - 150) / 255
 
 let dim_line line =
   let len = String.length line in
@@ -273,11 +313,7 @@ let dim_line line =
         match find_m (i + 2) with
         | Some j ->
             let params =
-              String.sub line (i + 2) (j - i - 2)
-              |> String.split_on_char ';'
-              |> List.map (fun p ->
-                     if p = "" then 0
-                     else int_of_string_opt p |> Option.value ~default:(-1))
+              parse_sgr_params (String.sub line (i + 2) (j - i - 2))
             in
             let rec dim = function
               | (38 | 48) as kind :: 2 :: r :: g :: b :: rest ->

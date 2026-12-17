@@ -20,7 +20,10 @@ let mode_of_string = function
 (* RGBA as in @opentui/core; alpha 0 is "transparent". *)
 type color = { r : int; g : int; b : int; a : int }
 
-let rgb r g b = { r; g; b; a = 255 }
+let clamp_channel v = max 0 (min 255 v)
+
+let rgb r g b =
+  { r = clamp_channel r; g = clamp_channel g; b = clamp_channel b; a = 255 }
 
 let transparent = { r = 0; g = 0; b = 0; a = 0 }
 
@@ -50,13 +53,28 @@ let of_hex s =
     | _ -> invalid_arg ("Tui_theme.of_hex: " ^ s)
 
 let to_hex c =
-  if c.a = 255 then Printf.sprintf "#%02x%02x%02x" c.r c.g c.b
-  else Printf.sprintf "#%02x%02x%02x%02x" c.r c.g c.b c.a
+  if c.a = 255 then
+    Printf.sprintf "#%02x%02x%02x" (clamp_channel c.r) (clamp_channel c.g)
+      (clamp_channel c.b)
+  else
+    Printf.sprintf "#%02x%02x%02x%02x" (clamp_channel c.r)
+      (clamp_channel c.g) (clamp_channel c.b) (clamp_channel c.a)
 
 (* theme/color.ts tint: overlay blended over base by alpha. *)
 let tint base overlay alpha =
+  (* alpha outside 0..1 (or NaN) extrapolated channels past
+     0..255 and crashed notty rgb_888; opentui RGBA clamps *)
+  let alpha =
+    if Float.is_nan alpha then 0. else max 0. (min 1. alpha)
+  in
   let mix x y =
-    int_of_float (Float.round ((float_of_int x +. ((float_of_int y -. float_of_int x) *. alpha))))
+    clamp_channel
+      (int_of_float
+         (Float.round
+            (float_of_int (clamp_channel x)
+            +. ((float_of_int (clamp_channel y)
+                 -. float_of_int (clamp_channel x))
+               *. alpha))))
   in
   rgb (mix base.r overlay.r) (mix base.g overlay.g) (mix base.b overlay.b)
 
@@ -459,10 +477,16 @@ let decrease theme color amount = shift theme color (-amount)
 let reset = "\027[0m"
 
 let fg_code c =
-  if is_transparent c then "" else Printf.sprintf "\027[38;2;%d;%d;%dm" c.r c.g c.b
+  if is_transparent c then ""
+  else
+    Printf.sprintf "\027[38;2;%d;%d;%dm" (clamp_channel c.r)
+      (clamp_channel c.g) (clamp_channel c.b)
 
 let bg_code c =
-  if is_transparent c then "" else Printf.sprintf "\027[48;2;%d;%d;%dm" c.r c.g c.b
+  if is_transparent c then ""
+  else
+    Printf.sprintf "\027[48;2;%d;%d;%dm" (clamp_channel c.r)
+      (clamp_channel c.g) (clamp_channel c.b)
 
 (* Truecolor SGR styling; disabled or empty text passes through plain,
    so pure rendering stays testable with color off. *)
@@ -569,7 +593,7 @@ let terminal_palette theme =
    embedded terminal on mount/theme change/checkpoint restore *)
 let terminal_palette_osc theme =
   let palette, fg, bg = terminal_palette theme in
-  let hex color = Printf.sprintf "#%02x%02x%02x" color.r color.g color.b in
+  let hex color = to_hex { color with a = 255 } in
   String.concat ""
     (List.mapi
        (fun index color ->

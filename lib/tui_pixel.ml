@@ -20,7 +20,9 @@ module A = Notty.A
 
 (* ---------- attributes / primitives ---------- *)
 
-let color_attr (c : Tui_theme.color) = A.rgb_888 ~r:c.r ~g:c.g ~b:c.b
+let color_attr (c : Tui_theme.color) =
+  A.rgb_888 ~r:(Tui_theme.clamp_channel c.r)
+    ~g:(Tui_theme.clamp_channel c.g) ~b:(Tui_theme.clamp_channel c.b)
 
 let attr ?fg ?bg ?(bold = false) () =
   let a = A.empty in
@@ -71,7 +73,7 @@ let overlay ~x ~y top base =
    form. *)
 let backdrop_alpha = 150
 
-let dim_channel c = c * (255 - backdrop_alpha) / 255
+let dim_channel c = Tui_theme.clamp_channel c * (255 - backdrop_alpha) / 255
 
 let dim_color (c : Tui_theme.color) : Tui_theme.color =
   { c with r = dim_channel c.r; g = dim_channel c.g; b = dim_channel c.b }
@@ -842,9 +844,9 @@ let sample_pixels ~bg ~src_width ~src_height ~cols ~rows pixels =
     done;
     if !n = 0 then (bg.r, bg.g, bg.b)
     else
-      ( int_of_float (!r /. float_of_int !n),
-        int_of_float (!g /. float_of_int !n),
-        int_of_float (!b /. float_of_int !n) )
+      ( Tui_theme.clamp_channel (int_of_float (!r /. float_of_int !n)),
+        Tui_theme.clamp_channel (int_of_float (!g /. float_of_int !n)),
+        Tui_theme.clamp_channel (int_of_float (!b /. float_of_int !n)) )
   in
   Array.init (rows * 2) (fun py ->
       Array.init cols (fun px ->
@@ -870,8 +872,14 @@ let halfblock_image ~bg ~src_width ~src_height ~width ~height pixels =
               let br, bgc, bb = samples.((row * 2) + 1).(col) in
               I.uchar
                 A.(
-                  fg (rgb_888 ~r:tr ~g:tg ~b:tb)
-                  ++ bg (rgb_888 ~r:br ~g:bgc ~b:bb))
+                  fg
+                    (rgb_888 ~r:(Tui_theme.clamp_channel tr)
+                       ~g:(Tui_theme.clamp_channel tg)
+                       ~b:(Tui_theme.clamp_channel tb))
+                  ++ bg
+                       (rgb_888 ~r:(Tui_theme.clamp_channel br)
+                          ~g:(Tui_theme.clamp_channel bgc)
+                          ~b:(Tui_theme.clamp_channel bb)))
                 upper 1 1)
           |> I.hcat)
     in
