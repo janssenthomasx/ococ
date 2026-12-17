@@ -1682,6 +1682,108 @@ let decode_message_row store = function
        | Ok _ -> Error (Decode_error "session_message.data is not an object"))
   | _ -> Error (Decode_error "bad session_message row")
 
+(* session/asset.ts catchUp/indexSession: reindex the whole
+   session from its messages (correct for sessions from before
+   the index and after a restart), returning the diff against
+   the previous rows for Added/Updated/Removed publication.
+   Rows equal except time_updated count as unchanged. *)
+type asset_diff = {
+  added : asset_row list;
+  updated : asset_row list;
+  removed : asset_row list;
+}
+
+let asset_row_equal a b =
+  { a with asset_time_updated = 0L } = { b with asset_time_updated = 0L }
+
+let all_session_assets store session_id =
+  let columns =
+    [
+      "id"; "session_id"; "message_id"; "seq"; "position"; "call_id";
+      "source"; "type"; "mime"; "name"; "key"; "blob_id"; "path";
+      "environment_id"; "bytes"; "width"; "height"; "duration_ms"; "text";
+      "time_created"; "time_updated";
+    ]
+  in
+  match
+    query store columns
+      ("FROM session_asset WHERE session_id = " ^ sql_text session_id
+       ^ " ORDER BY seq ASC, position ASC")
+  with
+  | Ok rows -> List.filter_map asset_row_of_columns rows
+  | Error _ -> []
+
+let catch_up_session_assets store session_id =
+  let before = all_session_assets store session_id in
+  let message_rows =
+    match
+      query store [ "id"; "session_id"; "type"; "seq"; "data" ]
+        ("FROM session_message WHERE session_id = " ^ sql_text session_id
+         ^ " ORDER BY seq ASC")
+    with
+    | Ok rows -> rows
+    | Error _ -> []
+  in
+  let undecodable =
+    List.exists
+      (fun row ->
+        match decode_message_row store row with Ok _ -> false | Error _ -> true)
+      message_rows
+  in
+  if message_rows = [] || undecodable then
+    (* No messages: placement is undefined (deleted session);
+       existing rows stay, as in the original catchUp. A message
+       that fails to decode likewise keeps the previous rows:
+       what failed is indexed again on the next list. *)
+    Ok { added = []; updated = []; removed = [] }
+  else
+  let inserts =
+    List.filter_map
+      (fun row ->
+        match row with
+        | [ _; _; _; Some seq; _ ] -> (
+            match
+              (int_of_string_opt seq, decode_message_row store row)
+            with
+            | Some seq, Ok message ->
+                Some (asset_rows_sql store session_id seq message)
+            | _ -> None)
+        | _ -> None)
+      message_rows
+  in
+  let script =
+    "BEGIN IMMEDIATE;\nDELETE FROM session_asset WHERE session_id = "
+    ^ sql_text session_id ^ ";\n"
+    ^ String.concat "\n" inserts
+    ^ "\nCOMMIT;"
+  in
+  match exec store script with
+  | Error _ as error -> error
+  | Ok _ ->
+      let after = all_session_assets store session_id in
+      let before_by_id =
+        List.map (fun row -> (row.asset_id, row)) before
+      in
+      let after_ids = List.map (fun row -> row.asset_id) after in
+      Ok
+        {
+          added =
+            List.filter
+              (fun row -> not (List.mem_assoc row.asset_id before_by_id))
+              after;
+          updated =
+            List.filter
+              (fun row ->
+                match List.assoc_opt row.asset_id before_by_id with
+                | Some old -> not (asset_row_equal old row)
+                | None -> false)
+              after;
+          removed =
+            List.filter
+              (fun row -> not (List.mem row.asset_id after_ids))
+              before;
+        }
+
 let messages store session_id ?(order = Session_store.Desc) ?limit ?type_ () =
   let* present = exists store "session_v2" session_id in
   if not present then Error (Not_found session_id)

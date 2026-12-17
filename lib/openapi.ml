@@ -288,3 +288,89 @@ let stabilize document =
     List.sort (fun (a, _) (b, _) -> String.compare a b) stable
   in
   collapse_copies (with_schemas result stable)
+
+(* --- bundled document (full schema snapshot) --- *)
+
+let base64_decode text =
+  let value = function
+    | 'A' .. 'Z' as c -> Char.code c - Char.code 'A'
+    | 'a' .. 'z' as c -> Char.code c - Char.code 'a' + 26
+    | '0' .. '9' as c -> Char.code c - Char.code '0' + 52
+    | '+' -> 62
+    | '/' -> 63
+    | '=' -> -1
+    | _ -> -2
+  in
+  let length = String.length text in
+  if length mod 4 <> 0 then None
+  else
+    let buf = Buffer.create (length / 4 * 3) in
+    let ok = ref true in
+    let rec loop i =
+      if i < length && !ok then begin
+        let v j = value text.[i + j] in
+        let a, b, c, d = (v 0, v 1, v 2, v 3) in
+        if a < 0 || b < 0 || c = -2 || d = -2 then ok := false
+        else begin
+          Buffer.add_char buf (Char.chr ((a lsl 2) lor (b lsr 4)));
+          if c >= 0 then
+            Buffer.add_char buf (Char.chr (((b land 15) lsl 4) lor (c lsr 2)));
+          if d >= 0 && c >= 0 then
+            Buffer.add_char buf (Char.chr (((c land 3) lsl 6) lor d))
+        end;
+        loop (i + 4)
+      end
+    in
+    loop 0;
+    if !ok then Some (Buffer.contents buf) else None
+
+let gunzip_text text =
+  try
+    let in_read, in_write = Unix.pipe ~cloexec:true () in
+    let out_read, out_write = Unix.pipe ~cloexec:true () in
+    let pid =
+      Unix.create_process "gzip" [| "gzip"; "-dc" |] in_read out_write
+        Unix.stderr
+    in
+    Unix.close in_read;
+    Unix.close out_write;
+    let writer =
+      Thread.create
+        (fun () ->
+          (try
+             let channel = Unix.out_channel_of_descr in_write in
+             output_string channel text;
+             close_out channel
+           with _ -> ()))
+        ()
+    in
+    let channel = Unix.in_channel_of_descr out_read in
+    let buf = Buffer.create 65536 in
+    (try
+       while true do
+         Buffer.add_channel buf channel 65536
+       done
+     with End_of_file -> ());
+    close_in_noerr channel;
+    ignore (Thread.join writer);
+    match Unix.waitpid [] pid with
+    | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
+    | _ -> None
+  with _ -> None
+
+let document_cache : string option ref = ref None
+
+(* The full HttpApi document text, decoded once. None only when
+   gzip is unavailable; callers fall back to the generated
+   paths-only document. *)
+let document_text () =
+  match !document_cache with
+  | Some text -> Some text
+  | None -> (
+      match
+        Option.bind (base64_decode Openapi_snapshot.gzip_base64) gunzip_text
+      with
+      | Some text when String.length text = Openapi_snapshot.raw_length ->
+          document_cache := Some text;
+          Some text
+      | _ -> None)

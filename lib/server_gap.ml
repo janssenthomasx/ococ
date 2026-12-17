@@ -203,6 +203,11 @@ type state = {
   (* Creating session's agent, fed by the session layer: a watch
      records it as its authorizing agent (event_position.agent). *)
   mutable automation_session_agent : (string -> string option) option;
+  (* Per-directory config (location config): whether automations
+     are enabled for an automation's directory, fed by the cli
+     config loader. None from the hook = no per-directory
+     opinion, fall back to the process flag. *)
+  mutable automation_directory_config : (string -> bool option) option;
 }
 
 and automation_watch_update =
@@ -330,6 +335,7 @@ let make_state ?(password = None) ?(machines_enabled = false)
     automation_heartbeat_stop = None;
     automation_wake = None;
     automation_session_agent = None;
+    automation_directory_config = None;
   }
 
 let default_state = make_state ()
@@ -6045,6 +6051,23 @@ let automations_disabled state =
          "Automations are disabled. Set automations to true in config to \
           enable them.")
 
+let set_automation_directory_config state hook =
+  state.automation_directory_config <- Some hook
+
+(* automations enabled for one directory: per-directory config
+   opinion wins, else the process flag. *)
+let automations_enabled_for state directory =
+  match state.automation_directory_config with
+  | Some hook -> (
+      match hook directory with
+      | Some enabled -> enabled
+      | None -> flag_enabled state "automations")
+  | None -> flag_enabled state "automations"
+
+let automation_item_enabled state item =
+  automations_enabled_for state
+    (Option.value (string_field item "directory") ~default:"")
+
 let automation_not_found id =
   error "AutomationNotFoundError"
     [ ("automationID", Json.String id) ]
@@ -6892,7 +6915,7 @@ let automation_watch_deliver state id update =
                      (automation_with_cursor item cursor));
                 false
               end
-              else if not (flag_enabled state "automations") then begin
+              else if not (automation_item_enabled state item) then begin
                 automation_replace state
                   (merge
                      (Json.Object
@@ -7024,7 +7047,7 @@ let automation_watch_open ?generation state id =
              item);
         Ok ()
       end
-      else if not (flag_enabled state "automations") then begin
+      else if not (automation_item_enabled state item) then begin
         automation_replace state
           (merge
              (Json.Object
@@ -7085,11 +7108,15 @@ let automation_watch_open ?generation state id =
    claims the lease before running. Joins every started run and
    returns their settled items in due order. *)
 let automation_tick state ~now =
-  if not (flag_enabled state "automations") then []
+  if
+    state.automation_directory_config = None
+    && not (flag_enabled state "automations")
+  then []
   else
     let automations = collection state "automation" in
     let eligible item =
-      string_field item "status" = Some "active"
+      automation_item_enabled state item
+      && string_field item "status" = Some "active"
       &&
       (match Option.bind (Json.find "nextDueAt" item) Json.as_int with
        | Some due -> due <= now
@@ -7222,8 +7249,8 @@ let automation_has_active_timers state =
 
 (* A process whose config turns automations off for every active
    directory never takes the lease. A missing directory counts as
-   enabled: the leader pauses it. Directory config is the state
-   flag here (per-location config is not fed to this state). *)
+   enabled: the leader pauses it. Per-directory config is fed
+   through automation_directory_config. *)
 let automation_has_enabled_rows state =
   let directories =
     List.fold_left
@@ -7237,7 +7264,7 @@ let automation_has_enabled_rows state =
   List.exists
     (fun directory ->
       (not (Sys.file_exists directory))
-      || flag_enabled state "automations")
+      || automations_enabled_for state directory)
     directories
 
 (* A run still in flight keeps leadership after its automation is
@@ -7342,7 +7369,7 @@ let automation_reconcile_watches state ~now =
             in
             let enabled =
               (not (Sys.file_exists directory))
-              || flag_enabled state "automations"
+              || automations_enabled_for state directory
             in
             if not enabled then begin
               automation_close_watch state id;

@@ -2038,10 +2038,65 @@ let session_asset ctx request params =
         let rows =
           match Server_gap.db_of Server_gap.default_state with
           | None -> []
-          | Some db -> (
-              match Sqlite_store.list_session_assets db session_id with
-              | Ok rows -> rows
-              | Error _ -> [])
+          | Some db ->
+              (* asset.ts list: catch the index up with the
+                 session's messages first, publishing the
+                 Added/Updated/Removed diff (staged-revert
+                 hidden rows stay unpublished until cleared). *)
+              let shown_before =
+                match Sqlite_store.list_session_assets db session_id with
+                | Ok rows ->
+                    List.map
+                      (fun (row : Sqlite_store.asset_row) -> row.asset_id)
+                      rows
+                | Error _ -> []
+              in
+              (match Sqlite_store.catch_up_session_assets db session_id with
+               | Ok diff ->
+                   let shown_after =
+                     match Sqlite_store.list_session_assets db session_id with
+                     | Ok rows ->
+                         List.map
+                           (fun (row : Sqlite_store.asset_row) -> row.asset_id)
+                           rows
+                     | Error _ -> []
+                   in
+                   let publish type_ data =
+                     Server_gap.record_event Server_gap.default_state type_
+                       data
+                   in
+                   let asset_event type_ row =
+                     publish type_
+                       (Json.Object
+                          [
+                            ("sessionID", Json.String session_id);
+                            ("asset", session_asset_info row);
+                          ])
+                   in
+                   List.iter
+                     (fun (row : Sqlite_store.asset_row) ->
+                       if List.mem row.asset_id shown_after then
+                         asset_event "session.asset.added" row)
+                     diff.added;
+                   List.iter
+                     (fun (row : Sqlite_store.asset_row) ->
+                       if List.mem row.asset_id shown_after then
+                         asset_event "session.asset.updated" row)
+                     diff.updated;
+                   List.iter
+                     (fun (row : Sqlite_store.asset_row) ->
+                       if List.mem row.asset_id shown_before then
+                         publish "session.asset.removed"
+                           (Json.Object
+                              [
+                                ("sessionID", Json.String session_id);
+                                ("assetID", Json.String row.asset_id);
+                              ]))
+                     diff.removed
+               | Error _ -> ());
+              (match Sqlite_store.list_session_assets db session_id with
+               | Ok rows -> rows
+               | Error _ -> [])
         in
         let source = Http_server.query_param request "source" in
         let message_id = Http_server.query_param request "messageID" in

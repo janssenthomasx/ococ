@@ -10090,6 +10090,31 @@ let generate_for_session ctx ~session_id ~prompt ~payload =
    AutomationEvent.follow), fed from this context's store, agent
    registry and MCP registry. *)
 let configure_automation_hooks ctx ~mcp_registry =
+  (* Per-directory config: automations enablement resolves from
+     each automation directory's own config chain (location
+     config), cached per directory. *)
+  let directory_config_cache = Hashtbl.create 8 in
+  Server_gap.set_automation_directory_config Server_gap.default_state
+    (fun directory ->
+      if directory = "" then ctx.config.Config.automations
+      else
+        match Hashtbl.find_opt directory_config_cache directory with
+        | Some value -> value
+        | None ->
+            let value =
+              try
+                let paths = Global_paths.current () in
+                let sources = discover_sources paths directory in
+                let loaded =
+                  Config_load.load
+                    ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT")
+                    ~paths ~sources ~start:directory ()
+                in
+                loaded.Config_load.config.Config.automations
+              with _ -> None
+            in
+            Hashtbl.replace directory_config_cache directory value;
+            value);
   Server_gap.set_automation_session_agent Server_gap.default_state
     (fun session_id ->
       match Session_store.get ctx.store session_id with

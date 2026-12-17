@@ -384,7 +384,17 @@ let allowed_methods path =
 (* GET /openapi.json: the HttpApi OpenAPI document (info verbatim
    from the original; paths from Protocol.routes with operationId
    and group tag, path params as {name}). *)
-let openapi_response () =
+let rec openapi_response () =
+  match Openapi.document_text () with
+  | Some text ->
+      {
+        status = 200;
+        headers = [ ("content-type", "application/json") ];
+        body = text;
+      }
+  | None -> openapi_generated_response ()
+
+and openapi_generated_response () =
   let convert_path path =
     String.split_on_char '/' path
     |> List.map (fun segment ->
