@@ -551,12 +551,22 @@ let run_capture argv stdin_text =
   | pid ->
       Unix.close stdin_read;
       Unix.close stdout_write;
-      (try
-         ignore
-           (Unix.write stdin_write (Bytes.of_string stdin_text) 0
-              (String.length stdin_text))
-       with _ -> ());
-      Unix.close stdin_write;
+      let writer =
+        Thread.create
+          (fun () ->
+            (try
+               let rec loop pos =
+                 if pos < String.length stdin_text then
+                   loop
+                     (pos
+                     + Unix.write_substring stdin_write stdin_text pos
+                         (String.length stdin_text - pos))
+               in
+               loop 0
+             with Unix.Unix_error _ -> ());
+            try Unix.close stdin_write with Unix.Unix_error _ -> ())
+          ()
+      in
       let buf = Buffer.create 4096 in
       let chunk = Bytes.create 4096 in
       let rec read_all () =
@@ -568,6 +578,7 @@ let run_capture argv stdin_text =
         | exception _ -> ()
       in
       read_all ();
+      Thread.join writer;
       Unix.close stdout_read;
       let _, status = Unix.waitpid [] pid in
       (status, Buffer.contents buf)
@@ -4123,7 +4134,13 @@ let curl_transport (request : http_request) =
     [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; request.meth;
       request.url ]
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) request.headers
-    @ (if request.body = "" then [] else [ "--data-binary"; "@-" ])
+    @ (if request.body = "" then
+         (* Bodyless POST/PUT/PATCH sends Content-Length: 0 like
+            fetch (2.6.1 #72112); curl -X POST alone sends none. *)
+         match String.uppercase_ascii request.meth with
+         | "POST" | "PUT" | "PATCH" -> [ "-H"; "content-length: 0" ]
+         | _ -> []
+       else [ "--data-binary"; "@-" ])
   in
   let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
   let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
@@ -4138,12 +4155,22 @@ let curl_transport (request : http_request) =
   | pid ->
       Unix.close stdin_read;
       Unix.close stdout_write;
-      (try
-         ignore
-           (Unix.write stdin_write (Bytes.of_string request.body) 0
-              (String.length request.body))
-       with _ -> ());
-      Unix.close stdin_write;
+      let writer =
+        Thread.create
+          (fun () ->
+            (try
+               let rec loop pos =
+                 if pos < String.length request.body then
+                   loop
+                     (pos
+                     + Unix.write_substring stdin_write request.body pos
+                         (String.length request.body - pos))
+               in
+               loop 0
+             with Unix.Unix_error _ -> ());
+            try Unix.close stdin_write with Unix.Unix_error _ -> ())
+          ()
+      in
       let buffer = Buffer.create 4096 in
       let chunk = Bytes.create 8192 in
       let rec loop () =
@@ -4154,6 +4181,7 @@ let curl_transport (request : http_request) =
             loop ()
       in
       (try loop () with _ -> ());
+      Thread.join writer;
       Unix.close stdout_read;
       let text = Buffer.contents buffer in
       let _, status = Unix.waitpid [] pid in

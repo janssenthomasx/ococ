@@ -676,8 +676,21 @@ let load_stored_tabs ?path ?(scope = "cwd") ~directory () =
   match read_tabs_file path with
   | None -> []
   | Some json -> (
-      if scope = "global" then
+      (* Legacy shapes from older builds (flat array, {tabs:[...]},
+         {global:[...]}): migrate on load instead of landing on an
+         empty tab list after upgrade (2.6.1 #72087 class). *)
+      let legacy =
+        match json with
+        | Json.Array _ -> tabs_of_json (Some json)
+        | _ -> (
+            match Json.find "tabs" json with
+            | Some (Json.Array _ as tabs) -> tabs_of_json (Some tabs)
+            | _ -> [])
+      in
+      if legacy <> [] then legacy
+      else if scope = "global" then
         match Json.find "global" json with
+        | Some (Json.Array _ as tabs) -> tabs_of_json (Some tabs)
         | Some entry -> tabs_of_json (Json.find "tabs" entry)
         | None -> []
       else
@@ -743,9 +756,13 @@ let save_stored_tabs ?path ?(scope = "cwd") ~directory tabs =
       end
     in
     mkdir_p dir;
-    let channel = open_out_bin path in
+    (* Atomic replace: a crash mid-write must not corrupt the
+       stored tabs into an empty landing on next start. *)
+    let tmp = path ^ ".tmp" in
+    let channel = open_out_bin tmp in
     output_string channel (Json.to_string json);
-    close_out channel
+    close_out channel;
+    Unix.rename tmp path
   with _ -> ()
 
 (* sidebar/footer.tsx storage.store("getting-started",

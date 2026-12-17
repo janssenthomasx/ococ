@@ -3753,10 +3753,22 @@ let request ?(timeout_ms = 30_000) host method_name params =
           ("params", params);
         ]
     in
-    match write_all host.stdin (Json.to_string payload ^ "\n") with
-    | exception Unix.Unix_error (error, _, _) ->
-        Error (Unix.error_message error)
-    | () -> (
+    (* Writer thread: a >4KiB payload written inline deadlocks
+       when the host fills stdout (reverse RPC / events) before
+       consuming stdin; reading replies concurrently drains it. *)
+    let write_error = ref None in
+    let _writer =
+      Thread.create
+        (fun () ->
+          match write_all host.stdin (Json.to_string payload ^ "\n") with
+          | () -> ()
+          | exception Unix.Unix_error (error, _, _) ->
+              write_error := Some (Unix.error_message error))
+        ()
+    in
+    match !write_error with
+    | Some message -> Error message
+    | None -> (
         let reply_of message =
           match Json.find "error" message with
           | Some (Json.String text) -> Error text

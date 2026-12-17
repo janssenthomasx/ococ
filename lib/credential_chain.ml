@@ -61,9 +61,24 @@ let run ?(input = "") argv =
     Unix.close stdin_r;
     Unix.close stdout_w;
     Unix.close stderr_w;
-    let oc = Unix.out_channel_of_descr stdin_w in
-    output_string oc input;
-    close_out oc;
+    (* Writer thread: inline write-then-read deadlocks when the
+       child fills stdout/stderr before consuming a >4KiB stdin. *)
+    let writer =
+      Thread.create
+        (fun () ->
+          (try
+             let rec loop pos =
+               if pos < String.length input then
+                 loop
+                   (pos
+                   + Unix.write_substring stdin_w input pos
+                       (String.length input - pos))
+             in
+             loop 0
+           with Unix.Unix_error _ -> ());
+          try Unix.close stdin_w with Unix.Unix_error _ -> ())
+        ()
+    in
     let read_all fd =
       let buf = Buffer.create 4096 in
       let chunk = Bytes.create 4096 in
@@ -78,8 +93,14 @@ let run ?(input = "") argv =
       Unix.close fd;
       Buffer.contents buf
     in
+    let err_text = ref "" in
+    let err_thread =
+      Thread.create (fun () -> err_text := read_all stderr_r) ()
+    in
     let out = read_all stdout_r in
-    let _ = read_all stderr_r in
+    Thread.join writer;
+    Thread.join err_thread;
+    ignore !err_text;
     let _, status = Unix.waitpid [] pid in
     match status with Unix.WEXITED 0 -> Ok out | _ -> Error out
   with Unix.Unix_error (err, _, _) -> Error (Unix.error_message err)
@@ -94,7 +115,12 @@ let http ?(timeout = 10) ?(headers = []) ?body ~meth url =
     @ header_args
     @ (match body with
        | Some _ -> [ "-H"; "expect:"; "--data-binary"; "@-" ]
-       | None -> [])
+       | None ->
+           (* Bodyless POST/PUT/PATCH still sends Content-Length: 0
+              like fetch (2.6.1 #72112). *)
+           (match String.uppercase_ascii meth with
+            | "POST" | "PUT" | "PATCH" -> [ "-H"; "content-length: 0" ]
+            | _ -> []))
     @ [ url ]
   in
   match run ~input:(Option.value body ~default:"") argv with

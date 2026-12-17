@@ -10062,6 +10062,35 @@ let auth_prompt_text message =
 (* Console device flow over curl (connect.ml request shapes); the
    attempt state lives in this closure. Non-console OAuth and
    command methods run through Oauth_exec. *)
+(* Write all of [text] to a subprocess stdin on a writer thread:
+   a single Unix.write may partial-write a >4KiB payload, and
+   writing inline before reading stdout deadlocks when the child
+   fills its stdout pipe before consuming stdin (2.6.1 #72058
+   class). The thread closes the fd at EOF. *)
+let spawn_stdin_writer fd text =
+  Thread.create
+    (fun () ->
+      (try
+         let rec loop pos =
+           if pos < String.length text then
+             loop
+               (pos
+               + Unix.write_substring fd text pos
+                   (String.length text - pos))
+         in
+         loop 0
+       with Unix.Unix_error _ -> ());
+      try Unix.close fd with Unix.Unix_error _ -> ())
+    ()
+
+(* Bodyless POST/PUT/PATCH must still send Content-Length: 0
+   (fetch does; curl -X POST without data sends no length at all,
+   which some servers treat as a dropped request, 2.6.1 #72112). *)
+let bodyless_length_args method_ =
+  match String.uppercase_ascii method_ with
+  | "POST" | "PUT" | "PATCH" -> [ "-H"; "content-length: 0" ]
+  | _ -> []
+
 let auth_http_json ~url ~body ~headers =
   let args =
     [ "curl"; "-sS"; "--max-time"; "30"; "-X"; "POST"; url;
@@ -10082,14 +10111,9 @@ let auth_http_json ~url ~body ~headers =
   | pid ->
       Unix.close stdin_read;
       Unix.close stdout_write;
-      (try
-         let payload = Json.to_string body in
-         ignore
-           (Unix.write stdin_write (Bytes.of_string payload) 0
-              (String.length payload))
-       with _ -> ());
-      Unix.close stdin_write;
+      let writer = spawn_stdin_writer stdin_write (Json.to_string body) in
       let text = read_fd_all stdout_read in
+      Thread.join writer;
       Unix.close stdout_read;
       let _, status = Unix.waitpid [] pid in
       (match status with
@@ -10130,7 +10154,8 @@ let oauth_transport (request : Oauth_exec.http_request) =
     [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; request.meth;
       request.url ]
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) request.headers
-    @ (if request.body = "" then [] else [ "--data-binary"; "@-" ])
+    @ (if request.body = "" then bodyless_length_args request.meth
+       else [ "--data-binary"; "@-" ])
   in
   let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
   let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
@@ -10145,13 +10170,9 @@ let oauth_transport (request : Oauth_exec.http_request) =
   | pid ->
       Unix.close stdin_read;
       Unix.close stdout_write;
-      (try
-         ignore
-           (Unix.write stdin_write (Bytes.of_string request.body) 0
-              (String.length request.body))
-       with _ -> ());
-      Unix.close stdin_write;
+      let writer = spawn_stdin_writer stdin_write request.body in
       let text = read_fd_all stdout_read in
+      Thread.join writer;
       Unix.close stdout_read;
       let _, status = Unix.waitpid [] pid in
       (match status with
@@ -15870,7 +15891,7 @@ let http_request ~method_ ~url ~headers ~body =
         header_args
         @ [ "-H"; "content-length: " ^ string_of_int (String.length body);
             "-H"; "expect:" ]
-    | None -> header_args
+    | None -> header_args @ bodyless_length_args method_
   in
   let argv =
     [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; method_ ] @ header_args
@@ -15889,12 +15910,9 @@ let http_request ~method_ ~url ~headers ~body =
     Unix.close stdin_r;
     Unix.close stdout_w;
     Unix.close stderr_w;
-    (match body with
-     | Some body ->
-         let oc = Unix.out_channel_of_descr stdin_w in
-         output_string oc body;
-         close_out oc
-     | None -> Unix.close stdin_w);
+    let writer =
+      spawn_stdin_writer stdin_w (Option.value body ~default:"")
+    in
     let read_all fd =
       let buf = Buffer.create 4096 in
       let chunk = Bytes.create 4096 in
@@ -15909,8 +15927,14 @@ let http_request ~method_ ~url ~headers ~body =
       Unix.close fd;
       Buffer.contents buf
     in
+    let stderr_text = ref "" in
+    let stderr_thread =
+      Thread.create (fun () -> stderr_text := read_all stderr_r) ()
+    in
     let raw = read_all stdout_r in
-    let _stderr = read_all stderr_r in
+    Thread.join writer;
+    Thread.join stderr_thread;
+    ignore !stderr_text;
     let _, status = Unix.waitpid [] pid in
     match status with
     | Unix.WEXITED 0 -> (
@@ -16431,7 +16455,7 @@ let http_stream ~method_ ~url ~headers ~body =
         header_args
         @ [ "-H"; "content-length: " ^ string_of_int (String.length body);
             "-H"; "expect:" ]
-    | None -> header_args
+    | None -> header_args @ bodyless_length_args method_
   in
   let argv =
     [ "curl"; "-sS"; "-i"; "-N"; "-X"; method_ ] @ header_args
@@ -16449,12 +16473,9 @@ let http_stream ~method_ ~url ~headers ~body =
     Unix.close stdin_r;
     Unix.close stdout_w;
     Unix.close stderr_w;
-    (match body with
-     | Some body ->
-         let oc = Unix.out_channel_of_descr stdin_w in
-         output_string oc body;
-         close_out oc
-     | None -> Unix.close stdin_w);
+    let writer =
+      spawn_stdin_writer stdin_w (Option.value body ~default:"")
+    in
     let chunk = Bytes.create 16384 in
     let pending = Buffer.create 4096 in
     let status = ref None in
@@ -16531,10 +16552,23 @@ let http_stream ~method_ ~url ~headers ~body =
           if not !output_closed then loop ()
       | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop ()
     in
+    let stderr_thread =
+      Thread.create
+        (fun () ->
+          let chunk = Bytes.create 4096 in
+          (try
+             while Unix.read stderr_r chunk 0 (Bytes.length chunk) > 0 do
+               ()
+             done
+           with Unix.Unix_error _ -> ());
+          try Unix.close stderr_r with Unix.Unix_error _ -> ())
+        ()
+    in
     Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
     loop ();
+    Thread.join writer;
+    Thread.join stderr_thread;
     Unix.close stdout_r;
-    Unix.close stderr_r;
     let _, process_status = Unix.waitpid [] pid in
     match (!status, process_status) with
     | Some (code, text), _ ->

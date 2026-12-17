@@ -3259,8 +3259,13 @@ let run_capture argv =
       Unix.close fd;
       Buffer.contents buffer
     in
+    let stderr_ref = ref "" in
+    let err_thread =
+      Thread.create (fun () -> stderr_ref := read_all err_r) ()
+    in
     let stdout = read_all out_r in
-    let stderr = read_all err_r in
+    Thread.join err_thread;
+    let stderr = !stderr_ref in
     let _, status = Unix.waitpid [] pid in
     let exit_code = match status with Unix.WEXITED code -> code | _ -> 1 in
     (exit_code, stdout, stderr)
@@ -4186,12 +4191,22 @@ let run_capture_stdin argv stdin_text =
     Unix.close in_r;
     Unix.close out_w;
     Unix.close err_w;
-    (try
-       ignore
-         (Unix.write in_w (Bytes.of_string stdin_text) 0
-            (String.length stdin_text))
-     with _ -> ());
-    Unix.close in_w;
+    let writer =
+      Thread.create
+        (fun () ->
+          (try
+             let rec loop pos =
+               if pos < String.length stdin_text then
+                 loop
+                   (pos
+                   + Unix.write_substring in_w stdin_text pos
+                       (String.length stdin_text - pos))
+             in
+             loop 0
+           with Unix.Unix_error _ -> ());
+          try Unix.close in_w with Unix.Unix_error _ -> ())
+        ()
+    in
     let read_all fd =
       let buffer = Buffer.create 4096 in
       let chunk = Bytes.create 8192 in
@@ -4206,8 +4221,14 @@ let run_capture_stdin argv stdin_text =
       Unix.close fd;
       Buffer.contents buffer
     in
+    let stderr_ref = ref "" in
+    let err_thread =
+      Thread.create (fun () -> stderr_ref := read_all err_r) ()
+    in
     let stdout = read_all out_r in
-    let stderr = read_all err_r in
+    Thread.join writer;
+    Thread.join err_thread;
+    let stderr = !stderr_ref in
     let _, status = Unix.waitpid [] pid in
     let exit_code = match status with Unix.WEXITED code -> code | _ -> 1 in
     (exit_code, stdout, stderr)
