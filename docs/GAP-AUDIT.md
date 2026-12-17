@@ -1,12 +1,14 @@
-# Gap audit (2026-12-17, updated through gap batch 25 + user-test fixes)
+# Gap audit (2026-12-17, updated through gap batch 26 + user-test fixes)
 
-Full-surface census of `lib/*.ml` (244 modules, ~262k lines, 311
-test files, ~97k test lines, all 311 registered in test/dune)
+Full-surface census of `lib/*.ml` (248 modules, ~267k lines, 322
+test files, ~100k test lines, 321 registered in test/dune;
+test_perm.ml exists but was missed by the batch-26 registration
+commit and is not yet in test/dune)
 for stub/TODO/FIXME/not-implemented/
 not-wired/approximation/subset markers (excluding the bundled
 catalog snapshot and generated completions), cross-checked against
 the original source read as plain text and the section reports of
-gap batches 5-25 plus the user-test fix lines. Marker search finds
+gap batches 5-26 plus the user-test fix lines. Marker search finds
 no TODO/FIXME (only hit is the home placeholder suggestion
 "Fix a TODO in the codebase") and no command stub.
 Conformance vs the original v2.5.1 binary: 461/461 cases verified
@@ -26,9 +28,10 @@ recheck shows the original timing out (exit 124, service
 connection) where the replica errors immediately with the
 expected wording; run-agent-unknown rechecked identical.
 No new byte diff found; rerun idle for a clean 461 figure. Releases v2.5.1-0.1.0 through
-v2.5.1-0.1.8 published (batch 24, 302 registered tests);
-batch 25 (311 registered tests, internal 0.1.9 in --help)
-integrated at census8, release pending push
+v2.5.1-0.1.9 published (batch 25, 311 registered tests);
+batch 26 (321 registered tests + test_perm unregistered,
+internal 0.1.10 in --help) integrated at census9, release
+pending push
 (opencode-fast-linux-x64, no binaries in
 chat); each completed binary is also copied to InstaBox main for
 testing (free quota on that egress IP exhausted for
@@ -51,7 +54,11 @@ incl. dialog/mini, prompt soft wrap + cursor row/col +
 shift/ctrl/alt+enter newline, async startup + catalog decoded
 cache, 429 upsell crash fix, sidebar Todo/Limit/Context
 feeding, transcript scrollbar geometry + palette scroll
-commands, glibc 2.35 floor for Ubuntu 22.04), deep semantic
+commands, glibc 2.35 floor for Ubuntu 22.04, async slash/
+startup (first frame ~0.9s -> ~0.13s, /models ~0.5s ->
+~0.03s), cursor geometry + prompt footer single row,
+permission dialog 1:1 presentation, home/sidebar/dialog/
+palette detail alignment), deep semantic
 coverage ~89% (only a subset of the original 624 ai+core
 unit-test files is ported and the pure-layer/wiring gaps in
 section A remain).
@@ -76,7 +83,29 @@ test_server2 (missing data envelope), test_audit5 line 92
 (home footer path column moved by batch-24 sidebar/scroll
 layout). Census7 also verified
 dune build bin/main.exe passes (--help shows opencode-fast
-0.1.8) and objdump highest GLIBC_2.35.
+0.1.8) and objdump highest GLIBC_2.35. Batch 26 fix line
+cleared the census7 5. Census9 full-runtest rerun at
+batch-26 HEAD (321 registered + test_perm unregistered,
+dune runtest --force, 31m53s under parallel batch-27 load,
+exit 1): 309 ok, 12 failures. Compile (5, stale test
+signatures): test_tui_dialog (Leader_pending now takes a
+deadline argument), test_tui_wiring (usage_of_session now
+returns a triple), test_tools2 (artifact record gained
+visibility/destination/manifest/server_files/receipt),
+test_provider11 (transport error retained_body renamed in
+the ut-ai22 retention union), test_fix24 (diff_branch_search
+now returns a result). Runtime (6): test_tui_live:132,
+test_tui_app:315, test_audit5:88, test_tui16:71 assertion
+failures (batch-26 TUI geometry/detail changes, stale
+expectations or regressions to triage), test_mcp2 remote
+pooled connected, test_fps2 5000-message frame 67.65ms
+over the 16ms assert under load (load-sensitive).
+test_tui18 hung over 14 minutes in its JS plugin host
+under load and was killed (signal TERM) to let the run
+finish; counted as the 12th failure, needs an idle rerun
+to classify. Census9 also verified dune build
+bin/main.exe passes (--help shows opencode-fast 0.1.10)
+and objdump highest GLIBC_2.35.
 
 ## Cleared since the gap-4 audit
 
@@ -411,9 +440,64 @@ dune build bin/main.exe passes (--help shows opencode-fast
   scrollbox + thumb, session.panel composition (split/
   fullscreen, claims in panel surface), dialog centered +
   live clear/set during open, leader timeout/cancel/suffix
-  keys. Census7 full-runtest 5 stale failures (server_gap,
-  session_deep, cohere_embed, server2, audit5) still open for
-  the next fix line; batch 25 did not rerun full runtest.
+  keys. Census7 full-runtest 5 stale failures were cleared
+  in batch 26 (see below); batch 25 did not rerun full
+  runtest.
+
+- Gap batch 26 + user-test fixes: census7 5 full-runtest
+  failures cleared (blob id format Blob.ID regex, prompt
+  footer single centering, space unsubscribe string array,
+  stale form/automation/import payload expectations,
+  test_tui_notty Leader_pending match); core unit-test ports
+  (verbosity defaults + Responses text_verbosity, plan
+  execute.after file-block wording, internal-flag gated-tool
+  snapshots, config project overlay, repository-cache
+  ensure/throttle/lock, bus session routing) + new
+  verbosity/repository_cache modules; ai unit-test ports
+  (tool-history, Responses conversation-lowering,
+  anthropic thinking-binding defaults + required betas,
+  bedrock Mistral tool-id projection, compaction-websocket
+  wire/fold/replay, open-responses untyped error envelope);
+  provider video download auth + cross-origin credential
+  stripping, Google Files resumable upload/download/delete,
+  transcription (AssemblyAI queued) and speech job ops
+  (Unsupported where original is stream-only), provider12
+  image-job/Files block restored after ut-ai23 merge loss;
+  cli DRIVE SimulatedProvider backend WebSocket (handshake/
+  llm attach/chunk/finish, OpenAI chat SSE route, tool
+  attach/update/finish/fail state machine) + FFF DP optimal
+  alignment scoring (boundary/camel/consecutive bonuses);
+  server compaction session.retry hook consulted, JS
+  artifact reload registry auto-refresh, shared sign-in
+  auth resolution (identity No_auth + Identity_token,
+  shared connections order); TUI panel render input/focus
+  events, dialog fit/tight, leader config validation,
+  JSX Show/For/Switch reactive re-render; cursor geometry
+  unified with render (home/session strip/padding/centering,
+  prompt footer status/file same row, bottom border fixed
+  while typing), Getting-started card click tolerance +
+  connect/dismiss, device-code poll time-gated (no sleep
+  freezing the main loop; c/enter/esc/click verified);
+  form asks presented as TUI dialog (websearch provider
+  selection no longer dead-waits on cooked stdin), websearch
+  permission.assert, curl transport stdin EOF
+  (close-on-exec pipe ends); slash/startup latency async
+  (refresh off the draw path, catalog decode deferred off
+  first frame, git diff scan 1s TTL cache; first frame
+  0.87-1.0s -> 0.11-0.16s, /models 0.5s -> 0.017-0.035s,
+  frame height verified equal to terminal height at
+  40x12..200x50); detail alignment vs original tmux
+  same-size (home update row/centering, sidebar title
+  char-wrap + Getting-started card geometry, dialog
+  centered initial selection + footer secondary grouping,
+  command palette category order + missing commands +
+  Suggested conditions, free-limit reset time, Go upsell
+  art/URL/button geometry, permission dialog 1:1
+  SessionQuestion presentation per action with
+  Allow once/Always allow/Reject + reject feedback for
+  child sessions, embedded in session layout).
+  Internal 0.1.10 in --help, glibc floor still 2.35
+  (objdump verified at census9).
 
 ## Remaining: A. Basic functionality still missing (priority)
 
@@ -427,17 +511,18 @@ validation, free dialog/upsell/autocomplete). What remains:
 
 1. JS TUI plugin depth: slot resolver + JSX layout/style +
    dialog confirm/prompt/select + bind layer done batch 24,
-   but JSX is not true Solid/OpenTUI (no reactive/mouse/focus/
-   animation, width approximate), slot render input
-   sessionID/width/focused not real, panel slot render input
-   not injected and panel claims are static text (no in-panel
-   key/mouse focus), dialog show custom JSX is text+ok,
-   dialog fit/tight missing, select action side/group +
+   panel render input/focus events + dialog fit/tight +
+   leader config + JSX Show/For/Switch re-render done
+   batch 26, but JSX is not true Solid/OpenTUI (2Hz tick
+   re-render approximation, no fine-grained reactive/mouse/
+   focus/animation, width approximate), panel in-panel
+   key/mouse focus is a state bit only, dialog show custom
+   JSX is text+ok, dialog fit wired only for connect oauth
+   views (as in original), select action side/group +
    search debounce missing, bind target focus identity /
-   reactive enabled incomplete (leader timeout/cancel/suffix
-   done batch 25);
-   data/client/renderer are proxy stubs; storage is host
-   memory, not persisted.
+   reactive enabled incomplete, leader config reads tui.json
+   only; data/client/renderer are proxy stubs; storage is
+   host memory, not persisted.
 2. Pure layers not yet wired: session archive durable-event
    counts; session-list cursor pagination live coverage.
 3. Server depth: placement/environment cold-hot not split,
@@ -446,11 +531,12 @@ validation, free dialog/upsell/autocomplete). What remains:
    embedded (shell snapshot + OPENCODE_WEB_DIR disk bundle,
    recapture on original upgrade); automation demote in-flight
    races; turn publisher fresh retry + session.retry hook +
-   precise credentialID done batch 25, remaining: retry wait
-   uninterruptible, compaction retry hook not consulted,
-   artifact reload registry not auto-refreshed, shared
-   sign-in credential not in auth resolution, wake assistant
-   message lacks
+   precise credentialID done batch 25, compaction retry
+   hook + artifact reload auto-refresh + shared sign-in
+   auth done batch 26, remaining: retry wait
+   uninterruptible, artifact reload listener single-slot,
+   shared sign-in required status via experimental_status,
+   wake assistant message lacks
    credentialID/cost/snapshot/files fields; asset candidate
    scan serial per draft (original concurrent), home/placement
    timeout approximate.
@@ -474,17 +560,39 @@ validation, free dialog/upsell/autocomplete). What remains:
    revert boundary not fed to context/todo; catalog cold
    parse once
    per day/upgrade, async server-plugin window may miss tools
-   on immediate submit; Personal workspace from credential
-   orgName only, no real-login pty verification.
+   on immediate submit (catalog decode deferred batch 26:
+   /models may briefly show empty then fill, file_candidates
+   directory walk uncached); Personal workspace from
+   credential orgName only, no real-login pty verification;
+   form asks render as dialog, not original FormPrompt
+   footer replacement (no tab/review page, mini form path
+   unverified); device-code token HTTP still synchronous
+   (poll time-gated batch 26, single poll can block on
+   network hang); palette setting:* search entries missing,
+   Suggested Switch-session depends on loaded history,
+   models list content/order is catalog freshness, upsell
+   art static (original animated rings), permission edit
+   diff is text +/- coloring not PatchDiff split/unified,
+   permission expanded only widens body cap;
+   app.console/service.restart/location.reload dispatch
+   Command without wiring execution; test_perm.ml not yet
+   registered in test/dune.
 6. CLI/config depth: domain reload does not re-run plugin
    transforms; config watcher is 500ms polling;
    UnsupportedContentType judged by non-JSON body (no
    content-type header); pair stack frames generic, not
-   per-error-point line-exact; DRIVE manifest done batch 25,
-   SimulatedProvider WebSocket drive not done (sim generate
-   immediate 503 vs original retry hang); FFF loose scoring
-   is LCS approximation, empty-query order approximate;
-   session variant:"default" done batch 25.
+   per-error-point line-exact; DRIVE manifest + Simulated
+   Provider backend WebSocket done batches 25-26, remaining:
+   simulated tool registrations not wired into the tool
+   registry (model cannot call them yet), frontend ui
+   endpoint not done, control queue limits partial; FFF DP
+   scoring done batch 26 but no frecency, empty-query order
+   approximate; session variant:"default" done batch 25;
+   verbosity hook not covering compaction/generate/title
+   paths, internal-flag snapshot pure layer not wired to
+   registry rebuild, config overlay no watcher hot pickup,
+   repository-cache not wired to reference ensure, bus
+   session routing not wired to server SSE.
 7. Provider depth: instruction epoch seq approximated by
    event max seq, reference delta persistence approximate;
    hosted native non-Responses declaration assembly limits;
@@ -493,8 +601,13 @@ validation, free dialog/upsell/autocomplete). What remains:
    catalog text dual channel on delta turns; stream-mid
    error retention has body without http in some paths;
    Mantle/Gemini/Bedrock/media
-   recorded approximations; real provider HTTP live tests
-   need keys.
+   recorded approximations; thinking-binding capability
+   override not fed (model-id fallback + explicit native
+   only), compaction-websocket not over real WebSocket
+   transport, Google Files no chunked resume/Vertex,
+   transcription result lacks segments/words/native, media
+   job ops not mounted as HTTP routes (ai-layer semantics,
+   as image job); real provider HTTP live tests need keys.
 8. Original unit tests: only a subset of 624 ai+core files
    ported (~160+ core files unreferenced in replica tests, ai
    exports/testing/image/loop/promise-api/surface/provider and
