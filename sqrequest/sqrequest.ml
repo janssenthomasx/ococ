@@ -1,0 +1,1481 @@
+(* sqrequest — standalone request program replacing the Bun fetch host.
+   Two modes, both speaking the frame contracts in lib/sqrequest.ml
+   (aligned with the resident Bun fetch host, gap29-bunhost):
+
+   - Host mode (no arguments): resident, multiplexed, one thread
+     per request.
+       stdin:  {"id":N,"url":..,"method":..,"headers":{..},
+                "body_len":M}\n<M raw body bytes>
+               {"id":N,"cancel":true}\n
+       stdout: {"id":N,"type":"head","status":S,"statusText":..,
+                "headers":[[k,v],..]}\n
+               {"id":N,"type":"chunk","len":M}\n<M raw bytes>
+               {"id":N,"type":"end"}\n
+               {"id":N,"type":"error","message":..,"code":..}\n
+     A cancelled request emits no end/error frame, like the Bun
+     host aborting its fetch.
+   - One-shot mode (--curl-compat): one meta JSON line
+     {"url":..,"method":..,"headers":{..}} + raw body to EOF on
+     stdin; "HTTP/1.1 <status> <text>\r\n" + headers + "\r\n" +
+     body streamed on stdout; stderr + exit 1 on transport error.
+
+   Fetch semantics reproduced from the Bun host: redirects followed
+   (301/302/303 -> GET, 307/308 preserve, max 20), response body
+   dechunked AND decompressed here (fetch decompresses
+   transparently; the caller transport never sees encoded bytes,
+   while content-encoding/content-length headers are retained
+   verbatim, as Bun retains them). Bodies stream in bounded
+   chunks end to end; nothing buffers a whole response, keeping
+   RSS flat for low-spec machines (red line: total RSS < 1G).
+
+   Decompression: gzip/deflate is a pure-OCaml streaming inflate
+   below (no library dependency). br/zstd go through dlopen of
+   the system libbrotlidec.so.1 / libzstd.so.1 in sq_stubs.c,
+   loaded only when a server actually sends those encodings, so
+   the binary still starts on a minimal glibc 2.31 system without
+   them (and fails that one request loudly if they are absent).
+   We advertise Bun's exact Accept-Encoding, so all four must be
+   decodable.
+
+   Plain HTTP/1.1 is implemented here. HTTPS goes through [Tls]
+   below: the interface where bear's ocaml-sci components plug in
+   (shaped_profile for the Bun ClientHello/JA3 shape, mlkem for
+   X25519MLKEM768, chacha / AES-GCM record layer). Until
+   Tls.connect lands, https fails loudly instead of silently
+   downgrading. *)
+
+module Tls = struct
+  type conn = {
+    read : Bytes.t -> int -> int -> int;
+    write_all : string -> unit;
+    close : unit -> unit;
+    shutdown : unit -> unit;
+  }
+
+  let connect ~host:_ ~port:_ : (conn, string) result =
+    Error
+      "sqrequest: https not yet implemented (TLS shaped-profile \
+       handshake pending; bear ocaml-sci mlkem/shaped_profile)"
+end
+
+(* dlopen-based brotli/zstd streaming decode (sq_stubs.c):
+   [decode_dl kind read write] pulls compressed bytes through
+   [read] (fills the buffer, returns count, 0 = EOF) and pushes
+   decompressed chunks through [write]. *)
+external decode_dl :
+  string -> (Bytes.t -> int) -> (string -> unit) -> unit
+  = "sq_decode_dl"
+
+exception Cancelled
+
+(* ---------- minimal JSON (meta lines, order-preserving) ---------- *)
+
+type json =
+  | JStr of string
+  | JNum of int
+  | JBool of bool
+  | JObj of (string * json) list
+  | JArr of json list
+  | JOther
+
+let parse_json s =
+  let n = String.length s in
+  let pos = ref 0 in
+  let peek () = if !pos < n then s.[!pos] else '\000' in
+  let skip_ws () =
+    while !pos < n && (s.[!pos] = ' ' || s.[!pos] = '\t') do
+      incr pos
+    done
+  in
+  let parse_string () =
+    incr pos;
+    let buf = Buffer.create 64 in
+    let rec loop () =
+      if !pos >= n then ()
+      else
+        match s.[!pos] with
+        | '"' -> incr pos
+        | '\\' ->
+            incr pos;
+            if !pos < n then begin
+              (match s.[!pos] with
+               | 'n' -> Buffer.add_char buf '\n'
+               | 'r' -> Buffer.add_char buf '\r'
+               | 't' -> Buffer.add_char buf '\t'
+               | 'b' -> Buffer.add_char buf '\b'
+               | 'f' -> Buffer.add_char buf '\012'
+               | 'u' when !pos + 4 < n ->
+                   let hex = String.sub s (!pos + 1) 4 in
+                   pos := !pos + 4;
+                   (match int_of_string_opt ("0x" ^ hex) with
+                    | Some cp when cp < 0x80 ->
+                        Buffer.add_char buf (Char.chr cp)
+                    | Some cp ->
+                        if cp < 0x800 then begin
+                          Buffer.add_char buf
+                            (Char.chr (0xC0 lor (cp lsr 6)));
+                          Buffer.add_char buf
+                            (Char.chr (0x80 lor (cp land 0x3F)))
+                        end
+                        else begin
+                          Buffer.add_char buf
+                            (Char.chr (0xE0 lor (cp lsr 12)));
+                          Buffer.add_char buf
+                            (Char.chr
+                               (0x80 lor ((cp lsr 6) land 0x3F)));
+                          Buffer.add_char buf
+                            (Char.chr (0x80 lor (cp land 0x3F)))
+                        end
+                    | None -> ())
+               | c -> Buffer.add_char buf c);
+              incr pos;
+              loop ()
+            end
+        | c ->
+            Buffer.add_char buf c;
+            incr pos;
+            loop ()
+    in
+    loop ();
+    Buffer.contents buf
+  in
+  let rec parse_value () =
+    skip_ws ();
+    match peek () with
+    | '"' -> JStr (parse_string ())
+    | '{' ->
+        incr pos;
+        let rec fields acc =
+          skip_ws ();
+          if peek () = '}' then begin
+            incr pos;
+            List.rev acc
+          end
+          else begin
+            skip_ws ();
+            let key = parse_string () in
+            skip_ws ();
+            if peek () = ':' then incr pos;
+            let value = parse_value () in
+            skip_ws ();
+            if peek () = ',' then incr pos;
+            fields ((key, value) :: acc)
+          end
+        in
+        JObj (fields [])
+    | '[' ->
+        incr pos;
+        let rec items acc =
+          skip_ws ();
+          if peek () = ']' then begin
+            incr pos;
+            List.rev acc
+          end
+          else begin
+            let value = parse_value () in
+            skip_ws ();
+            if peek () = ',' then incr pos;
+            items (value :: acc)
+          end
+        in
+        JArr (items [])
+    | 't' ->
+        pos := min n (!pos + 4);
+        JBool true
+    | 'f' ->
+        pos := min n (!pos + 5);
+        JBool false
+    | '-' | '0' .. '9' ->
+        let start = !pos in
+        while
+          !pos < n
+          && (match s.[!pos] with
+              | '0' .. '9' | '-' | '+' | '.' | 'e' | 'E' -> true
+              | _ -> false)
+        do
+          incr pos
+        done;
+        JNum
+          (int_of_string_opt (String.sub s start (!pos - start))
+           |> Option.value ~default:0)
+    | _ ->
+        while
+          !pos < n
+          && (match s.[!pos] with ',' | '}' | ']' -> false | _ -> true)
+        do
+          incr pos
+        done;
+        JOther
+  in
+  parse_value ()
+
+let json_field obj name =
+  match obj with
+  | JObj fields -> List.assoc_opt name fields
+  | _ -> None
+
+let json_string_field obj name =
+  match json_field obj name with Some (JStr v) -> Some v | _ -> None
+
+let json_int_field obj name =
+  match json_field obj name with Some (JNum v) -> Some v | _ -> None
+
+let json_bool_field obj name =
+  match json_field obj name with Some (JBool v) -> v | _ -> false
+
+let json_headers obj =
+  match json_field obj "headers" with
+  | Some (JObj hs) ->
+      List.filter_map
+        (fun (k, v) -> match v with JStr v -> Some (k, v) | _ -> None)
+        hs
+  | _ -> []
+
+let json_escape value =
+  let buf = Buffer.create (String.length value + 8) in
+  String.iter
+    (fun c ->
+      match c with
+      | '"' -> Buffer.add_string buf "\\\""
+      | '\\' -> Buffer.add_string buf "\\\\"
+      | '\n' -> Buffer.add_string buf "\\n"
+      | '\r' -> Buffer.add_string buf "\\r"
+      | '\t' -> Buffer.add_string buf "\\t"
+      | c when Char.code c < 0x20 ->
+          Buffer.add_string buf (Printf.sprintf "\\u%04x" (Char.code c))
+      | c -> Buffer.add_char buf c)
+    value;
+  Buffer.contents buf
+
+(* ---------- URL ---------- *)
+
+type url = {
+  scheme : string;
+  host : string;
+  port : int;
+  path : string;
+  host_header : string;
+}
+
+let parse_url s =
+  let find_sub sub start =
+    let ls = String.length sub and ln = String.length s in
+    let rec go i =
+      if i + ls > ln then None
+      else if String.sub s i ls = sub then Some i
+      else go (i + 1)
+    in
+    go start
+  in
+  match find_sub "://" 0 with
+  | None -> Error ("sqrequest: bad url " ^ s)
+  | Some i ->
+      let scheme = String.lowercase_ascii (String.sub s 0 i) in
+      let rest = String.sub s (i + 3) (String.length s - i - 3) in
+      let authority, path =
+        match String.index_opt rest '/' with
+        | Some j ->
+            ( String.sub rest 0 j,
+              String.sub rest j (String.length rest - j) )
+        | None -> (rest, "/")
+      in
+      let authority =
+        match String.rindex_opt authority '@' with
+        | Some j ->
+            String.sub authority (j + 1) (String.length authority - j - 1)
+        | None -> authority
+      in
+      let default_port = if scheme = "https" then 443 else 80 in
+      let host, port =
+        if String.length authority > 0 && authority.[0] = '[' then
+          match String.index_opt authority ']' with
+          | Some j ->
+              let host = String.sub authority 1 (j - 1) in
+              let port =
+                if j + 1 < String.length authority && authority.[j + 1] = ':'
+                then
+                  int_of_string_opt
+                    (String.sub authority (j + 2)
+                       (String.length authority - j - 2))
+                  |> Option.value ~default:default_port
+                else default_port
+              in
+              (host, port)
+          | None -> (authority, default_port)
+        else
+          match String.rindex_opt authority ':' with
+          | Some j -> (
+              match
+                int_of_string_opt
+                  (String.sub authority (j + 1)
+                     (String.length authority - j - 1))
+              with
+              | Some p -> (String.sub authority 0 j, p)
+              | None -> (authority, default_port))
+          | None -> (authority, default_port)
+      in
+      if host = "" then Error ("sqrequest: bad url " ^ s)
+      else
+        Ok
+          {
+            scheme;
+            host;
+            port;
+            path;
+            host_header =
+              (if port = default_port then
+                 if String.contains host ':' then "[" ^ host ^ "]" else host
+               else authority);
+          }
+
+(* ---------- transport channel ---------- *)
+
+type channel = {
+  read : Bytes.t -> int -> int -> int;
+  write_all : string -> unit;
+  close : unit -> unit;
+  shutdown : unit -> unit;
+}
+
+let connect_plain ~host ~port =
+  let addr =
+    match
+      Unix.getaddrinfo host (string_of_int port)
+        [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+    with
+    | { Unix.ai_addr; _ } :: _ -> ai_addr
+    | [] -> failwith ("sqrequest: cannot resolve " ^ host)
+  in
+  let family =
+    match addr with
+    | Unix.ADDR_INET _ -> Unix.PF_INET
+    | Unix.ADDR_UNIX _ -> Unix.PF_UNIX
+  in
+  let fd = Unix.socket family Unix.SOCK_STREAM 0 in
+  Unix.set_close_on_exec fd;
+  (try Unix.connect fd addr
+   with e ->
+     Unix.close fd;
+     raise e);
+  let closed = ref false in
+  {
+    read = (fun buf off len -> Unix.read fd buf off len);
+    write_all =
+      (fun s ->
+        let b = Bytes.unsafe_of_string s in
+        let rec go off =
+          if off < Bytes.length b then
+            go (off + Unix.write fd b off (Bytes.length b - off))
+        in
+        go 0);
+    close =
+      (fun () ->
+        if not !closed then begin
+          closed := true;
+          try Unix.close fd with _ -> ()
+        end);
+    shutdown =
+      (fun () -> try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ());
+  }
+
+let connect url =
+  if url.scheme = "https" then
+    match Tls.connect ~host:url.host ~port:url.port with
+    | Ok c ->
+        Ok
+          {
+            read = c.Tls.read;
+            write_all = c.Tls.write_all;
+            close = c.Tls.close;
+            shutdown = c.Tls.shutdown;
+          }
+    | Error e -> Error e
+  else if url.scheme = "http" then
+    Ok (connect_plain ~host:url.host ~port:url.port)
+  else Error ("sqrequest: unsupported scheme " ^ url.scheme)
+
+(* Bun fetch header shape (docs/OCAML-FETCH.md): caller headers in
+   order, then Connection, User-Agent, Accept, Host,
+   Accept-Encoding, Content-Length. Caller-supplied copies of the
+   synthesized headers are dropped so they cannot duplicate. *)
+let build_request ~meth ~url ~headers ~body =
+  let synthesized =
+    [ "connection"; "user-agent"; "accept"; "host"; "accept-encoding";
+      "content-length" ]
+  in
+  let headers =
+    List.filter
+      (fun (k, _) ->
+        not (List.mem (String.lowercase_ascii k) synthesized))
+      headers
+  in
+  let buf = Buffer.create (1024 + String.length body) in
+  Buffer.add_string buf meth;
+  Buffer.add_char buf ' ';
+  Buffer.add_string buf url.path;
+  Buffer.add_string buf " HTTP/1.1\r\n";
+  List.iter
+    (fun (k, v) ->
+      Buffer.add_string buf k;
+      Buffer.add_string buf ": ";
+      Buffer.add_string buf v;
+      Buffer.add_string buf "\r\n")
+    headers;
+  Buffer.add_string buf "Connection: keep-alive\r\n";
+  Buffer.add_string buf "User-Agent: Bun/1.4.4\r\n";
+  Buffer.add_string buf "Accept: */*\r\n";
+  Buffer.add_string buf "Host: ";
+  Buffer.add_string buf url.host_header;
+  Buffer.add_string buf "\r\n";
+  Buffer.add_string buf "Accept-Encoding: gzip, deflate, br, zstd\r\n";
+  if meth <> "GET" && meth <> "HEAD" then begin
+    Buffer.add_string buf "Content-Length: ";
+    Buffer.add_string buf (string_of_int (String.length body));
+    Buffer.add_string buf "\r\n"
+  end;
+  Buffer.add_string buf "\r\n";
+  if meth <> "GET" && meth <> "HEAD" then Buffer.add_string buf body;
+  Buffer.contents buf
+
+(* ---------- buffered reader over a channel ---------- *)
+
+type reader = {
+  ch : channel;
+  buf : Bytes.t;
+  mutable start : int;
+  mutable len : int;
+  mutable eof : bool;
+}
+
+let make_reader ch =
+  { ch; buf = Bytes.create 65536; start = 0; len = 0; eof = false }
+
+let fill r =
+  if r.eof then 0
+  else begin
+    if r.start > 0 then begin
+      Bytes.blit r.buf r.start r.buf 0 r.len;
+      r.start <- 0
+    end;
+    if r.len = Bytes.length r.buf then r.len
+    else begin
+      let n = r.ch.read r.buf r.len (Bytes.length r.buf - r.len) in
+      if n = 0 then r.eof <- true;
+      r.len <- r.len + n;
+      n
+    end
+  end
+
+(* Read up to [len] bytes into [out] at [off]; 0 at EOF. Drains the
+   internal buffer first, then reads straight into the caller's
+   buffer so streaming never copies through a second staging area. *)
+let reader_read r out off len =
+  if len = 0 then 0
+  else if r.len > 0 then begin
+    let take = min len r.len in
+    Bytes.blit r.buf r.start out off take;
+    r.start <- r.start + take;
+    r.len <- r.len - take;
+    if r.len = 0 then r.start <- 0;
+    take
+  end
+  else if r.eof then 0
+  else begin
+    let n = r.ch.read out off len in
+    if n = 0 then r.eof <- true;
+    n
+  end
+
+let read_head r =
+  let acc = Buffer.create 4096 in
+  let rec go () =
+    let s = Bytes.sub_string r.buf r.start r.len in
+    let rec find i =
+      if i + 4 > String.length s then None
+      else if String.sub s i 4 = "\r\n\r\n" then Some i
+      else find (i + 1)
+    in
+    match find 0 with
+    | Some i ->
+        Buffer.add_substring acc s 0 i;
+        r.start <- r.start + i + 4;
+        r.len <- r.len - i - 4;
+        if r.len = 0 then r.start <- 0;
+        Buffer.contents acc
+    | None ->
+        let keep = min 3 r.len in
+        Buffer.add_substring acc s 0 (r.len - keep);
+        r.start <- r.start + (r.len - keep);
+        r.len <- keep;
+        if Buffer.length acc > 262144 then
+          failwith "sqrequest: response headers too large";
+        if fill r = 0 then begin
+          Buffer.add_substring acc
+            (Bytes.sub_string r.buf r.start r.len) 0 r.len;
+          r.len <- 0;
+          r.start <- 0;
+          Buffer.contents acc
+        end
+        else go ()
+  in
+  go ()
+
+let read_line r =
+  let acc = Buffer.create 128 in
+  let rec go () =
+    let s = Bytes.sub_string r.buf r.start r.len in
+    match String.index_opt s '\n' with
+    | Some i ->
+        Buffer.add_substring acc s 0 i;
+        r.start <- r.start + i + 1;
+        r.len <- r.len - i - 1;
+        if r.len = 0 then r.start <- 0;
+        let line = Buffer.contents acc in
+        let l = String.length line in
+        if l > 0 && line.[l - 1] = '\r' then String.sub line 0 (l - 1)
+        else line
+    | None ->
+        Buffer.add_string acc s;
+        r.start <- 0;
+        r.len <- 0;
+        if fill r = 0 then Buffer.contents acc else go ()
+  in
+  go ()
+
+let parse_head head =
+  match String.split_on_char '\n' head with
+  | [] -> (0, "", [])
+  | status_line :: lines ->
+      let strip_cr s =
+        let l = String.length s in
+        if l > 0 && s.[l - 1] = '\r' then String.sub s 0 (l - 1) else s
+      in
+      let parts = String.split_on_char ' ' (strip_cr status_line) in
+      let status, text =
+        match parts with
+        | _ :: code :: rest ->
+            ( int_of_string_opt code |> Option.value ~default:0,
+              String.concat " " rest )
+        | _ -> (0, "")
+      in
+      let headers =
+        List.filter_map
+          (fun line ->
+            let line = strip_cr line in
+            match String.index_opt line ':' with
+            | Some i ->
+                let k = String.sub line 0 i in
+                let v =
+                  String.sub line (i + 1) (String.length line - i - 1)
+                  |> String.trim
+                in
+                Some (String.lowercase_ascii k, v)
+            | None -> None)
+          lines
+      in
+      (status, text, headers)
+
+(* ---------- pull source: framed response body ---------- *)
+
+type source = { read : Bytes.t -> int -> int -> int }
+
+let empty_source = { read = (fun _ _ _ -> 0) }
+
+let body_source r ~meth ~status ~headers =
+  let header name = List.assoc_opt name headers in
+  if
+    meth = "HEAD" || status = 204 || status = 304
+    || (status >= 100 && status < 200)
+  then empty_source
+  else
+    match header "transfer-encoding" with
+    | Some te
+      when String.lowercase_ascii (String.trim te) = "chunked" ->
+        let remaining = ref 0 in
+        let finished = ref false in
+        let need_crlf = ref false in
+        {
+          read =
+            (fun out off len ->
+              if !finished || len = 0 then 0
+              else begin
+                if !need_crlf then begin
+                  ignore (read_line r);
+                  need_crlf := false
+                end;
+                if !remaining = 0 then begin
+                  let line = read_line r in
+                  let size_s =
+                    match String.index_opt line ';' with
+                    | Some i -> String.sub line 0 i
+                    | None -> line
+                  in
+                  match
+                    int_of_string_opt ("0x" ^ String.trim size_s)
+                  with
+                  | Some 0 ->
+                      let rec trailers () =
+                        if read_line r <> "" then trailers ()
+                      in
+                      trailers ();
+                      finished := true
+                  | Some size -> remaining := size
+                  | None ->
+                      failwith "sqrequest: bad chunk size"
+                end;
+                if !finished then 0
+                else begin
+                  let want = min len !remaining in
+                  let n = reader_read r out off want in
+                  if n = 0 then begin
+                    finished := true;
+                    0
+                  end
+                  else begin
+                    remaining := !remaining - n;
+                    if !remaining = 0 then need_crlf := true;
+                    n
+                  end
+                end
+              end);
+        }
+    | _ -> (
+        match header "content-length" with
+        | Some cl -> (
+            match int_of_string_opt (String.trim cl) with
+            | Some total ->
+                let remaining = ref total in
+                {
+                  read =
+                    (fun out off len ->
+                      if !remaining <= 0 || len = 0 then 0
+                      else begin
+                        let n =
+                          reader_read r out off (min len !remaining)
+                        in
+                        remaining := !remaining - n;
+                        n
+                      end);
+                }
+            | None -> empty_source)
+        | None -> { read = (fun out off len -> reader_read r out off len) })
+
+(* ---------- pure-OCaml streaming inflate (gzip/deflate) ---------- *)
+
+let crc_table =
+  Array.init 256 (fun i ->
+      let c = ref i in
+      for _ = 1 to 8 do
+        c :=
+          if !c land 1 <> 0 then 0xEDB88320 lxor (!c lsr 1)
+          else !c lsr 1
+      done;
+      !c)
+
+type huff = { counts : int array; symbols : int array }
+
+let build_huff lengths =
+  let counts = Array.make 16 0 in
+  Array.iter (fun l -> counts.(l) <- counts.(l) + 1) lengths;
+  counts.(0) <- 0;
+  let offsets = Array.make 16 0 in
+  for len = 1 to 14 do
+    offsets.(len + 1) <- offsets.(len) + counts.(len)
+  done;
+  let total = Array.fold_left ( + ) 0 counts in
+  let symbols = Array.make total 0 in
+  Array.iteri
+    (fun sym l ->
+      if l <> 0 then begin
+        symbols.(offsets.(l)) <- sym;
+        offsets.(l) <- offsets.(l) + 1
+      end)
+    lengths;
+  { counts; symbols }
+
+let fixed_lit =
+  build_huff
+    (Array.init 288 (fun i ->
+         if i < 144 then 8 else if i < 256 then 9
+         else if i < 280 then 7
+         else 8))
+
+let fixed_dist = build_huff (Array.make 30 5)
+
+let length_bases =
+  [| 3; 4; 5; 6; 7; 8; 9; 10; 11; 13; 15; 17; 19; 23; 27; 31; 35;
+     43; 51; 59; 67; 83; 99; 115; 131; 163; 195; 227; 258 |]
+
+let length_extra =
+  [| 0; 0; 0; 0; 0; 0; 0; 0; 1; 1; 1; 1; 2; 2; 2; 2; 3; 3; 3; 3;
+     4; 4; 4; 4; 5; 5; 5; 5; 0 |]
+
+let dist_bases =
+  [| 1; 2; 3; 4; 5; 7; 9; 13; 17; 25; 33; 49; 65; 97; 129; 193;
+     257; 385; 513; 769; 1025; 1537; 2049; 3073; 4097; 6145; 8193;
+     12289; 16385; 24577 |]
+
+let dist_extra =
+  [| 0; 0; 0; 0; 1; 1; 2; 2; 3; 3; 4; 4; 5; 5; 6; 6; 7; 7; 8; 8;
+     9; 9; 10; 10; 11; 11; 12; 12; 13; 13 |]
+
+type wrapper = Gzip | Zlib_or_raw
+
+type inflate_stage =
+  | Need_wrapper_header
+  | Need_block_header
+  | Stored of int ref
+  | Compressed of huff * huff
+  | Need_trailer
+  | Done
+
+let inflate_source wrapper src =
+  let in_buf = Bytes.create 32768 in
+  let in_pos = ref 0 in
+  let in_len = ref 0 in
+  let in_eof = ref false in
+  let pushback = ref [] in
+  let bitbuf = ref 0 in
+  let bitcnt = ref 0 in
+  let window = Bytes.create 32768 in
+  let win_pos = ref 0 in
+  let out_buf = Bytes.create 32768 in
+  let out_pos = ref 0 in
+  let out_len = ref 0 in
+  let stage = ref Need_wrapper_header in
+  let block_final = ref false in
+  let pending_match = ref None in
+  let crc = ref 0xFFFFFFFF in
+  let member_total = ref 0 in
+  let is_gzip = ref (wrapper = Gzip) in
+  let is_zlib = ref false in
+  let truncated () =
+    failwith "sqrequest: truncated compressed stream"
+  in
+  let next_byte_opt () =
+    match !pushback with
+    | b :: rest ->
+        pushback := rest;
+        Some b
+    | [] ->
+        if !in_pos >= !in_len then begin
+          if !in_eof then None
+          else begin
+            let n = src.read in_buf 0 (Bytes.length in_buf) in
+            if n = 0 then begin
+              in_eof := true;
+              None
+            end
+            else begin
+              in_pos := 0;
+              in_len := n;
+              let b = Char.code (Bytes.get in_buf 0) in
+              in_pos := 1;
+              Some b
+            end
+          end
+        end
+        else begin
+          let b = Char.code (Bytes.get in_buf !in_pos) in
+          incr in_pos;
+          Some b
+        end
+  in
+  let next_byte () =
+    match next_byte_opt () with Some b -> b | None -> truncated ()
+  in
+  let bits n =
+    while !bitcnt < n do
+      let b = next_byte () in
+      bitbuf := !bitbuf lor (b lsl !bitcnt);
+      bitcnt := !bitcnt + 8
+    done;
+    let v = !bitbuf land ((1 lsl n) - 1) in
+    bitbuf := !bitbuf lsr n;
+    bitcnt := !bitcnt - n;
+    v
+  in
+  let decode h =
+    let code = ref 0 in
+    let first = ref 0 in
+    let index = ref 0 in
+    let result = ref (-1) in
+    let len = ref 1 in
+    while !result < 0 && !len <= 15 do
+      code := !code lor bits 1;
+      let count = h.counts.(!len) in
+      if !code - !first < count then
+        result := h.symbols.(!index + !code - !first)
+      else begin
+        index := !index + count;
+        first := (!first + count) lsl 1;
+        code := !code lsl 1;
+        incr len
+      end
+    done;
+    if !result < 0 then
+      failwith "sqrequest: invalid deflate Huffman code";
+    !result
+  in
+  let emit b =
+    Bytes.set out_buf !out_len (Char.chr b);
+    incr out_len;
+    Bytes.set window !win_pos (Char.chr b);
+    win_pos := (!win_pos + 1) land 32767;
+    crc :=
+      crc_table.((!crc lxor b) land 0xFF) lxor (!crc lsr 8);
+    incr member_total
+  in
+  let parse_gzip_header first =
+    if first <> 0x1F || next_byte () <> 0x8B then
+      failwith "sqrequest: bad gzip header";
+    if next_byte () <> 8 then
+      failwith "sqrequest: bad gzip method";
+    let flags = next_byte () in
+    for _ = 1 to 6 do
+      ignore (next_byte ())
+    done;
+    if flags land 0x04 <> 0 then begin
+      let xlen_lo = next_byte () in
+      let xlen = xlen_lo lor (next_byte () lsl 8) in
+      for _ = 1 to xlen do
+        ignore (next_byte ())
+      done
+    end;
+    if flags land 0x08 <> 0 then
+      while next_byte () <> 0 do
+        ()
+      done;
+    if flags land 0x10 <> 0 then
+      while next_byte () <> 0 do
+        ()
+      done;
+    if flags land 0x02 <> 0 then begin
+      ignore (next_byte ());
+      ignore (next_byte ())
+    end;
+    crc := 0xFFFFFFFF;
+    member_total := 0;
+    win_pos := 0;
+    stage := Need_block_header
+  in
+  let parse_wrapper_header () =
+    match wrapper with
+    | Gzip -> parse_gzip_header (next_byte ())
+    | Zlib_or_raw -> (
+        match next_byte_opt () with
+        | None -> stage := Done
+        | Some b0 -> (
+            match next_byte_opt () with
+            | None -> truncated ()
+            | Some b1 ->
+                if
+                  b0 land 0x0F = 8
+                  && ((b0 lsl 8) lor b1) mod 31 = 0
+                then begin
+                  is_zlib := true;
+                  stage := Need_block_header
+                end
+                else begin
+                  pushback := [ b0; b1 ];
+                  stage := Need_block_header
+                end))
+  in
+  let parse_block_header () =
+    block_final := bits 1 = 1;
+    match bits 2 with
+    | 0 ->
+        bitbuf := 0;
+        bitcnt := 0;
+        (* sequential lets: OCaml argument evaluation order is
+           unspecified, so multi-byte reads must not share an
+           expression *)
+        let len_lo = next_byte () in
+        let len = len_lo lor (next_byte () lsl 8) in
+        let nlen_lo = next_byte () in
+        let nlen = nlen_lo lor (next_byte () lsl 8) in
+        if len lxor nlen <> 0xFFFF then
+          failwith "sqrequest: bad stored block length";
+        stage := Stored (ref len)
+    | 1 -> stage := Compressed (fixed_lit, fixed_dist)
+    | 2 ->
+        let hlit = bits 5 + 257 in
+        let hdist = bits 5 + 1 in
+        let hclen = bits 4 + 4 in
+        let order =
+          [| 16; 17; 18; 0; 8; 7; 9; 6; 10; 5; 11; 4; 12; 3; 13; 2;
+             14; 1; 15 |]
+        in
+        let code_lengths = Array.make 19 0 in
+        for i = 0 to hclen - 1 do
+          code_lengths.(order.(i)) <- bits 3
+        done;
+        let code_huff = build_huff code_lengths in
+        let lengths = Array.make (hlit + hdist) 0 in
+        let i = ref 0 in
+        while !i < hlit + hdist do
+          let sym = decode code_huff in
+          if sym < 16 then begin
+            lengths.(!i) <- sym;
+            incr i
+          end
+          else if sym = 16 then begin
+            if !i = 0 then
+              failwith "sqrequest: bad dynamic Huffman repeat";
+            let prev = lengths.(!i - 1) in
+            let repeat = 3 + bits 2 in
+            for _ = 1 to repeat do
+              if !i < Array.length lengths then
+                lengths.(!i) <- prev;
+              incr i
+            done
+          end
+          else if sym = 17 then i := !i + 3 + bits 3
+          else i := !i + 11 + bits 7
+        done;
+        let lit =
+          build_huff (Array.sub lengths 0 hlit)
+        in
+        let dist =
+          build_huff (Array.sub lengths hlit hdist)
+        in
+        stage := Compressed (lit, dist)
+    | _ -> failwith "sqrequest: invalid deflate block type"
+  in
+  let parse_trailer () =
+    bitbuf := 0;
+    bitcnt := 0;
+    if !is_gzip then begin
+      let read_u32 () =
+        let b0 = next_byte () in
+        let b1 = next_byte () in
+        let b2 = next_byte () in
+        let b3 = next_byte () in
+        b0 lor (b1 lsl 8) lor (b2 lsl 16) lor (b3 lsl 24)
+      in
+      let expected_crc = read_u32 () in
+      let isize = read_u32 () in
+      if expected_crc <> (!crc lxor 0xFFFFFFFF) land 0xFFFFFFFF
+         || isize <> !member_total land 0xFFFFFFFF
+      then failwith "sqrequest: gzip CRC/size mismatch";
+      (* concatenated members: another header may follow *)
+      match next_byte_opt () with
+      | None -> stage := Done
+      | Some first -> parse_gzip_header first
+    end
+    else if !is_zlib then begin
+      for _ = 1 to 4 do
+        ignore (next_byte ())
+      done;
+      stage := Done
+    end
+    else stage := Done
+  in
+  let step () =
+    match !stage with
+    | Done -> ()
+    | Need_wrapper_header -> parse_wrapper_header ()
+    | Need_block_header -> parse_block_header ()
+    | Need_trailer -> parse_trailer ()
+    | Stored remaining ->
+        if !remaining = 0 then
+          stage :=
+            (if !block_final then Need_trailer
+             else Need_block_header)
+        else begin
+          let space = Bytes.length out_buf - !out_len in
+          let want = min space !remaining in
+          let copied = ref 0 in
+          while !copied < want do
+            emit (next_byte ());
+            incr copied
+          done;
+          remaining := !remaining - !copied
+        end
+    | Compressed (lit, dist) -> (
+        match !pending_match with
+        | Some (len, distance) ->
+            let space = Bytes.length out_buf - !out_len in
+            let n = min space len in
+            for _ = 1 to n do
+              let b =
+                Char.code
+                  (Bytes.get window
+                     ((!win_pos - distance) land 32767))
+              in
+              emit b
+            done;
+            pending_match :=
+              (if len - n = 0 then None else Some (len - n, distance))
+        | None ->
+            let sym = decode lit in
+            if sym < 256 then emit sym
+            else if sym = 256 then
+              stage :=
+                (if !block_final then Need_trailer
+                 else Need_block_header)
+            else begin
+              let idx = sym - 257 in
+              if idx >= Array.length length_bases then
+                failwith "sqrequest: bad deflate length symbol";
+              let len =
+                length_bases.(idx) + bits length_extra.(idx)
+              in
+              let dsym = decode dist in
+              if dsym >= Array.length dist_bases then
+                failwith "sqrequest: bad deflate distance symbol";
+              let distance =
+                dist_bases.(dsym) + bits dist_extra.(dsym)
+              in
+              if distance > !member_total then
+                failwith "sqrequest: deflate distance too far back";
+              pending_match := Some (len, distance)
+            end)
+  in
+  let fill_out () =
+    out_pos := 0;
+    out_len := 0;
+    while
+      !out_len < Bytes.length out_buf && !stage <> Done
+    do
+      step ()
+    done
+  in
+  {
+    read =
+      (fun out off len ->
+        if len = 0 then 0
+        else begin
+          if !out_pos >= !out_len then fill_out ();
+          let take = min len (!out_len - !out_pos) in
+          Bytes.blit out_buf !out_pos out off take;
+          out_pos := !out_pos + take;
+          take
+        end);
+  }
+
+(* br/zstd through dlopen (sq_stubs.c), bridged to a pull source
+   with a pipe + thread so it composes with the inflate source
+   and streams with bounded memory (pipe buffer backpressure). *)
+let dl_decoder_source kind src =
+  let pipe_r, pipe_w = Unix.pipe ~cloexec:true () in
+  let error = ref None in
+  let worker =
+    Thread.create
+      (fun () ->
+        (try
+           decode_dl kind
+             (fun buf -> src.read buf 0 (Bytes.length buf))
+             (fun chunk ->
+               let b = Bytes.unsafe_of_string chunk in
+               let rec go off =
+                 if off < Bytes.length b then
+                   go
+                     (off
+                      + Unix.write pipe_w b off
+                          (Bytes.length b - off))
+               in
+               go 0)
+         with e -> error := Some e);
+        (try Unix.close pipe_w with _ -> ()))
+      ()
+  in
+  let joined = ref false in
+  {
+    read =
+      (fun out off len ->
+        let n = Unix.read pipe_r out off len in
+        if n = 0 && not !joined then begin
+          joined := true;
+          Thread.join worker;
+          (try Unix.close pipe_r with _ -> ());
+          match !error with
+          | Some e -> raise e
+          | None -> ()
+        end;
+        n);
+  }
+
+let decoder_source encoding src =
+  match String.lowercase_ascii (String.trim encoding) with
+  | "" | "identity" -> src
+  | "gzip" | "x-gzip" -> inflate_source Gzip src
+  | "deflate" -> inflate_source Zlib_or_raw src
+  | "br" -> dl_decoder_source "br" src
+  | "zstd" -> dl_decoder_source "zstd" src
+  | other ->
+      failwith ("sqrequest: unsupported content-encoding " ^ other)
+
+(* fetch decompresses transparently; encodings list in the order
+   they were applied, so decode in reverse. *)
+let decoded_source headers src =
+  match List.assoc_opt "content-encoding" headers with
+  | None -> src
+  | Some value ->
+      let encodings = String.split_on_char ',' value in
+      List.fold_left
+        (fun s enc -> decoder_source enc s)
+        src (List.rev encodings)
+
+(* ---------- perform one request, streaming ---------- *)
+
+type callbacks = {
+  on_head : int -> string -> (string * string) list -> unit;
+  on_chunk : string -> unit;
+  is_cancelled : unit -> bool;
+  register_close : (unit -> unit) -> unit;
+}
+
+let check_cancelled cb = if cb.is_cancelled () then raise Cancelled
+
+let drain_source cb src =
+  let buf = Bytes.create 65536 in
+  let rec go () =
+    check_cancelled cb;
+    if src.read buf 0 (Bytes.length buf) > 0 then go ()
+  in
+  go ()
+
+let stream_source cb src =
+  let buf = Bytes.create 65536 in
+  let rec go () =
+    check_cancelled cb;
+    let n = src.read buf 0 (Bytes.length buf) in
+    if n > 0 then begin
+      cb.on_chunk (Bytes.sub_string buf 0 n);
+      go ()
+    end
+  in
+  go ()
+
+let rec perform ~meth ~url_s ~headers ~body ~redirects cb =
+  check_cancelled cb;
+  let url =
+    match parse_url url_s with
+    | Ok u -> u
+    | Error e -> failwith e
+  in
+  let ch = match connect url with Ok c -> c | Error e -> failwith e in
+  cb.register_close (fun () ->
+      ch.shutdown ();
+      ch.close ());
+  let close () = ch.close () in
+  try
+    ch.write_all (build_request ~meth ~url ~headers ~body);
+    let r = make_reader ch in
+    let rec read_final_head () =
+      let head = read_head r in
+      if head = "" then
+        failwith "sqrequest: empty response from server";
+      let status, text, resp_headers = parse_head head in
+      if status >= 100 && status < 200 && status <> 101 then
+        read_final_head ()
+      else (status, text, resp_headers)
+    in
+    let status, text, resp_headers = read_final_head () in
+    let src = body_source r ~meth ~status ~headers:resp_headers in
+    if
+      List.mem status [ 301; 302; 303; 307; 308 ]
+      && redirects > 0
+      && List.mem_assoc "location" resp_headers
+    then begin
+      let loc = List.assoc "location" resp_headers in
+      drain_source cb src;
+      close ();
+      let next_url =
+        if
+          (String.length loc >= 7 && String.sub loc 0 7 = "http://")
+          || (String.length loc >= 8
+              && String.sub loc 0 8 = "https://")
+        then loc
+        else if String.length loc > 0 && loc.[0] = '/' then
+          url.scheme ^ "://" ^ url.host_header ^ loc
+        else if String.length loc >= 2 && String.sub loc 0 2 = "//"
+        then url.scheme ^ ":" ^ loc
+        else url.scheme ^ "://" ^ url.host_header ^ "/" ^ loc
+      in
+      let meth', body' =
+        if List.mem status [ 307; 308 ] || meth = "HEAD" then
+          (meth, body)
+        else ("GET", "")
+      in
+      perform ~meth:meth' ~url_s:next_url ~headers ~body:body'
+        ~redirects:(redirects - 1) cb
+    end
+    else begin
+      check_cancelled cb;
+      cb.on_head status text resp_headers;
+      stream_source cb (decoded_source resp_headers src);
+      close ()
+    end
+  with e ->
+    close ();
+    raise e
+
+(* ---------- stdout ---------- *)
+
+let write_fd_all fd s =
+  let b = Bytes.unsafe_of_string s in
+  let rec go off =
+    if off < Bytes.length b then
+      go (off + Unix.write fd b off (Bytes.length b - off))
+  in
+  go 0
+
+let write_stdout s = write_fd_all Unix.stdout s
+
+(* ---------- one-shot (--curl-compat) ---------- *)
+
+let read_all_stdin () =
+  let buf = Buffer.create 65536 in
+  let chunk = Bytes.create 65536 in
+  let rec go () =
+    let n = Unix.read Unix.stdin chunk 0 (Bytes.length chunk) in
+    if n > 0 then begin
+      Buffer.add_subbytes buf chunk 0 n;
+      go ()
+    end
+  in
+  go ();
+  Buffer.contents buf
+
+let error_message_of = function
+  | Unix.Unix_error (err, _, _) -> Unix.error_message err
+  | Failure msg -> msg
+  | e -> Printexc.to_string e
+
+let error_code_of = function
+  | Unix.Unix_error (err, _, _) -> (
+      match err with
+      | Unix.ECONNREFUSED -> Some "ECONNREFUSED"
+      | Unix.ECONNRESET -> Some "ECONNRESET"
+      | Unix.ETIMEDOUT -> Some "ETIMEDOUT"
+      | Unix.EHOSTUNREACH -> Some "EHOSTUNREACH"
+      | Unix.ENETUNREACH -> Some "ENETUNREACH"
+      | Unix.EPIPE -> Some "EPIPE"
+      | _ -> None)
+  | _ -> None
+
+let run_one_shot () =
+  let input = read_all_stdin () in
+  let meta, body =
+    match String.index_opt input '\n' with
+    | Some i ->
+        ( String.sub input 0 i,
+          String.sub input (i + 1) (String.length input - i - 1) )
+    | None -> failwith "sqrequest: missing meta line"
+  in
+  let meta = parse_json meta in
+  let url_s =
+    match json_string_field meta "url" with
+    | Some u -> u
+    | None -> failwith "sqrequest: meta missing url"
+  in
+  let meth =
+    json_string_field meta "method" |> Option.value ~default:"GET"
+  in
+  let headers = json_headers meta in
+  let cb =
+    {
+      on_head =
+        (fun status text resp_headers ->
+          let head = Buffer.create 1024 in
+          Buffer.add_string head
+            (Printf.sprintf "HTTP/1.1 %d %s\r\n" status text);
+          List.iter
+            (fun (k, v) ->
+              Buffer.add_string head k;
+              Buffer.add_string head ": ";
+              Buffer.add_string head v;
+              Buffer.add_string head "\r\n")
+            resp_headers;
+          Buffer.add_string head "\r\n";
+          write_stdout (Buffer.contents head));
+      on_chunk = write_stdout;
+      is_cancelled = (fun () -> false);
+      register_close = (fun _ -> ());
+    }
+  in
+  perform ~meth ~url_s ~headers ~body ~redirects:20 cb
+
+(* ---------- resident host mode ---------- *)
+
+type host_entry = {
+  cancelled : bool ref;
+  close_fn : (unit -> unit) option ref;
+}
+
+let run_host () =
+  let stdout_mutex = Mutex.create () in
+  let registry : (int, host_entry) Hashtbl.t = Hashtbl.create 16 in
+  let registry_mutex = Mutex.create () in
+  let send_frame line payload =
+    Mutex.lock stdout_mutex;
+    (try
+       write_stdout line;
+       (match payload with
+        | Some p -> write_stdout p
+        | None -> ())
+     with e ->
+       Mutex.unlock stdout_mutex;
+       raise e);
+    Mutex.unlock stdout_mutex
+  in
+  let stdin_channel =
+    {
+      read = (fun buf off len -> Unix.read Unix.stdin buf off len);
+      write_all = (fun _ -> ());
+      close = (fun () -> ());
+      shutdown = (fun () -> ());
+    }
+  in
+  let stdin_reader = make_reader stdin_channel in
+  let read_exact_string n =
+    let buf = Buffer.create n in
+    let chunk = Bytes.create (min 65536 (max 1 n)) in
+    let remaining = ref n in
+    while !remaining > 0 do
+      let got =
+        reader_read stdin_reader chunk 0
+          (min !remaining (Bytes.length chunk))
+      in
+      if got = 0 then failwith "sqrequest: truncated request frame";
+      Buffer.add_subbytes buf chunk 0 got;
+      remaining := !remaining - got
+    done;
+    Buffer.contents buf
+  in
+  let worker id entry meta body =
+    let finish () =
+      Mutex.lock registry_mutex;
+      (match Hashtbl.find_opt registry id with
+       | Some e when e == entry -> Hashtbl.remove registry id
+       | _ -> ());
+      Mutex.unlock registry_mutex
+    in
+    (try
+       let url_s =
+         match json_string_field meta "url" with
+         | Some u -> u
+         | None -> failwith "sqrequest: meta missing url"
+       in
+       let meth =
+         json_string_field meta "method"
+         |> Option.value ~default:"GET"
+       in
+       let headers = json_headers meta in
+       let cb =
+         {
+           on_head =
+             (fun status text resp_headers ->
+               let headers_json =
+                 resp_headers
+                 |> List.map (fun (k, v) ->
+                        Printf.sprintf "[\"%s\",\"%s\"]"
+                          (json_escape k) (json_escape v))
+                 |> String.concat ","
+               in
+               send_frame
+                 (Printf.sprintf
+                    "{\"id\":%d,\"type\":\"head\",\"status\":%d,\
+                     \"statusText\":\"%s\",\"headers\":[%s]}\n"
+                    id status (json_escape text) headers_json)
+                 None);
+           on_chunk =
+             (fun chunk ->
+               send_frame
+                 (Printf.sprintf
+                    "{\"id\":%d,\"type\":\"chunk\",\"len\":%d}\n" id
+                    (String.length chunk))
+                 (Some chunk));
+           is_cancelled = (fun () -> !(entry.cancelled));
+           register_close =
+             (fun close ->
+               entry.close_fn := Some close;
+               if !(entry.cancelled) then close ());
+         }
+       in
+       perform ~meth ~url_s ~headers ~body ~redirects:20 cb;
+       if not !(entry.cancelled) then
+         send_frame
+           (Printf.sprintf "{\"id\":%d,\"type\":\"end\"}\n" id)
+           None
+     with
+     | Cancelled -> ()
+     | e ->
+         if not !(entry.cancelled) then begin
+           let code =
+             match error_code_of e with
+             | Some c ->
+                 Printf.sprintf ",\"code\":\"%s\"" (json_escape c)
+             | None -> ""
+           in
+           try
+             send_frame
+               (Printf.sprintf
+                  "{\"id\":%d,\"type\":\"error\",\"message\":\"%s\"%s}\n"
+                  id
+                  (json_escape (error_message_of e))
+                  code)
+               None
+           with _ -> ()
+         end);
+    finish ()
+  in
+  let rec loop () =
+    let line = read_line stdin_reader in
+    if line = "" && stdin_reader.eof && stdin_reader.len = 0 then ()
+    else begin
+      let meta = parse_json line in
+      let id = json_int_field meta "id" |> Option.value ~default:0 in
+      if json_bool_field meta "cancel" then begin
+        Mutex.lock registry_mutex;
+        let entry = Hashtbl.find_opt registry id in
+        Mutex.unlock registry_mutex;
+        (match entry with
+         | Some entry ->
+             entry.cancelled := true;
+             (match !(entry.close_fn) with
+              | Some close -> (try close () with _ -> ())
+              | None -> ())
+         | None -> ());
+        loop ()
+      end
+      else begin
+        let body_len =
+          json_int_field meta "body_len" |> Option.value ~default:0
+        in
+        let body = read_exact_string body_len in
+        let entry =
+          { cancelled = ref false; close_fn = ref None }
+        in
+        Mutex.lock registry_mutex;
+        Hashtbl.replace registry id entry;
+        Mutex.unlock registry_mutex;
+        ignore (Thread.create (fun () -> worker id entry meta body) ());
+        loop ()
+      end
+    end
+  in
+  loop ()
+
+let () =
+  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+  try
+    match Array.to_list Sys.argv with
+    | [ _ ] -> run_host ()
+    | [ _; "--curl-compat" ] -> run_one_shot ()
+    | [ _; ("--help" | "-h") ] ->
+        print_string
+          "sqrequest — standalone Bun-fetch replacement\n\
+           usage: sqrequest             resident host mode (frames \
+           on stdin/stdout)\n\
+           \       sqrequest --curl-compat  one-shot meta+body on \
+           stdin, curl -i shape on stdout\n"
+    | _ ->
+        prerr_string "sqrequest: unknown arguments\n";
+        exit 2
+  with e ->
+    prerr_string (error_message_of e);
+    prerr_newline ();
+    exit 1

@@ -1,0 +1,7 @@
+(executable
+ (name sqrequest)
+ (libraries unix threads)
+ (foreign_stubs
+  (language c)
+  (names sq_stubs)
+  (flags -D_GNU_SOURCE -fPIC)))

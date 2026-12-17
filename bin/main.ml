@@ -1,15 +1,4 @@
 let () =
-  (* Memory red line (low-spec machines, RSS far under 1G):
-     trade a little CPU for a smaller major heap. Defaults are
-     space_overhead=120 / max_overhead=500, which let the heap
-     sit at several times the live data after catalog parse or
-     a long session; 80/200 collect and compact sooner. *)
-  Gc.set
-    {
-      (Gc.get ()) with
-      Gc.space_overhead = 80;
-      Gc.max_overhead = 200;
-    };
   (* The same binary is the opencode-pty daemon when spawned as one
      (argv0 opencode-pty, or the marker the daemon transport sets when
      it execs itself): opencode-pty daemon --runtime-dir <root>

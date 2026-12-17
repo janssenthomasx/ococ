@@ -521,553 +521,21 @@ let json_escape value =
     value;
   Buffer.contents buf
 
-let fetch_headers_fields headers =
-  headers
-  |> List.filter (fun (name, value) ->
-         value <> ""
-         && not
-              (List.mem (String.lowercase_ascii name)
-                 [ "content-length"; "expect"; "host" ]))
-  |> List.map (fun (name, value) ->
-         Printf.sprintf "\"%s\":\"%s\"" (json_escape name)
-           (json_escape value))
-  |> String.concat ","
-
 let fetch_meta (request : request) headers =
+  let fields =
+    headers
+    |> List.filter (fun (name, value) ->
+           value <> ""
+           && not
+                (List.mem (String.lowercase_ascii name)
+                   [ "content-length"; "expect"; "host" ]))
+    |> List.map (fun (name, value) ->
+           Printf.sprintf "\"%s\":\"%s\"" (json_escape name)
+             (json_escape value))
+    |> String.concat ","
+  in
   Printf.sprintf "{\"url\":\"%s\",\"method\":\"%s\",\"headers\":{%s}}\n"
-    (json_escape request.url) (json_escape request.method_)
-    (fetch_headers_fields headers)
-
-(* --- resident Bun fetch host (multiplexed) ---
-
-   One long-lived [bun -e] host serves every provider request
-   instead of spawning Bun per request (50-100ms and a fresh
-   ~14MB RSS each time, title/main/compaction alike). The fetch
-   itself is byte-identical to the one-off host above, so the
-   free-model Bun TLS fingerprint path is unchanged; only the
-   framing around it differs:
-
-     OCaml -> host : {"id":N,"url":..,"method":..,"headers":{..},
-                      "body_len":M}\n <M raw body bytes>
-                     {"id":N,"cancel":true}\n
-     host -> OCaml : {"id":N,"type":"head","status":S,
-                      "headers":[[k,v],..]}\n
-                     {"id":N,"type":"chunk","len":M}\n <M raw bytes>
-                     {"id":N,"type":"end"}\n
-                     {"id":N,"type":"error","message":..}\n
-
-   A reader thread demultiplexes frames into per-request queues;
-   the requesting thread consumes its queue through the same
-   response state machine as the spawn engine. Memory is bounded
-   for low-spec machines: one host process, at most
-   [pool_max_active] concurrent requests (overflow falls back to
-   a one-off spawn), and at most [pool_queue_cap] queued response
-   bytes per request before the reader applies backpressure.
-   OPENCODE_BUN_HOST=0 disables pooling (one-off spawn per
-   request, the previous behaviour). *)
-
-let pool_enabled () =
-  match Sys.getenv_opt "OPENCODE_BUN_HOST" with
-  | Some ("0" | "false") -> false
-  | _ -> true
-
-let pool_max_active = 8
-let pool_queue_cap = 4 * 1024 * 1024
-
-let pool_host_script =
-  {js|(async()=>{
-const controllers=new Map();
-let buf=Buffer.alloc(0);
-let writeChain=Promise.resolve();
-function send(obj,payload){
-  const head=Buffer.from(JSON.stringify(obj)+"\n");
-  const data=payload?Buffer.concat([head,payload]):head;
-  writeChain=writeChain.then(()=>new Promise(r=>{
-    if(process.stdout.write(data))r();
-    else process.stdout.once('drain',r);
-  }));
-  return writeChain;
-}
-async function handle(meta,body){
-  const ctl=new AbortController();
-  controllers.set(meta.id,ctl);
-  try{
-    const init={method:meta.method,headers:meta.headers,signal:ctl.signal};
-    if(meta.method!=='GET'&&meta.method!=='HEAD')init.body=body;
-    const res=await fetch(meta.url,init);
-    const headers=[];
-    res.headers.forEach((v,k)=>headers.push([k,v]));
-    await send({id:meta.id,type:'head',status:res.status,statusText:res.statusText||'',headers});
-    if(res.body){
-      const reader=res.body.getReader();
-      for(;;){
-        const{done,value}=await reader.read();
-        if(done)break;
-        await send({id:meta.id,type:'chunk',len:value.length},Buffer.from(value));
-      }
-    }
-    await send({id:meta.id,type:'end'});
-  }catch(e){
-    if(!ctl.signal.aborted){
-      const code=(e&&e.cause&&e.cause.code)||(e&&e.code)||'';
-      await send({id:meta.id,type:'error',
-        message:String((e&&e.message)||e)+(code?' ('+code+')':'')});
-    }
-  }finally{
-    controllers.delete(meta.id);
-  }
-}
-process.stdin.on('data',chunk=>{
-  buf=Buffer.concat([buf,chunk]);
-  for(;;){
-    const nl=buf.indexOf(10);
-    if(nl<0)break;
-    let meta;
-    try{meta=JSON.parse(buf.subarray(0,nl).toString());}
-    catch{process.exit(2);}
-    const need=nl+1+(meta.body_len||0);
-    if(buf.length<need)break;
-    const body=Buffer.from(buf.subarray(nl+1,need));
-    buf=buf.subarray(need);
-    if(meta.cancel){
-      const ctl=controllers.get(meta.id);
-      if(ctl)ctl.abort();
-      continue;
-    }
-    handle(meta,body);
-  }
-});
-process.stdin.on('end',()=>process.exit(0));
-})();|js}
-
-type pool_item = Pool_chunk of string | Pool_end | Pool_failed of string
-
-type pool_entry = {
-  id : int;
-  queue : pool_item Queue.t;
-  mutable queue_bytes : int;
-  wake_r : Unix.file_descr;
-  wake_w : Unix.file_descr;
-  mutable cancelled : bool;
-  mutable closed : bool;
-  mutable head_seen : bool;
-  mutable fetch_error : bool;
-  mutable host_died : bool;
-}
-
-type pool_host = {
-  pid : int;
-  stdin_w : Unix.file_descr;
-  stdout_r : Unix.file_descr;
-  err_fd : Unix.file_descr;
-  write_mutex : Mutex.t;
-  entries : (int, pool_entry) Hashtbl.t;
-  entries_mutex : Mutex.t;
-  queue_cond : Condition.t;
-  mutable next_id : int;
-  mutable dead : bool;
-}
-
-let pool_state : pool_host option ref = ref None
-let pool_state_mutex = Mutex.create ()
-let pool_script_override : string option ref = ref None
-
-let pool_write_all fd text =
-  let rec go pos =
-    if pos < String.length text then
-      go (pos + Unix.write_substring fd text pos (String.length text - pos))
-  in
-  go 0
-
-(* Enqueue one demultiplexed item and wake its consumer. Chunk
-   items apply backpressure at [pool_queue_cap] queued bytes so a
-   slow consumer cannot grow memory without bound; the wait is
-   released by the consumer draining, cancelling, or the host
-   dying. The wake byte is written under [entries_mutex] so it
-   cannot race the consumer closing the wake pipe. *)
-let pool_enqueue host entry item =
-  Mutex.lock host.entries_mutex;
-  (match item with
-   | Pool_chunk text ->
-       while
-         entry.queue_bytes > pool_queue_cap
-         && (not entry.cancelled) && not host.dead
-       do
-         Condition.wait host.queue_cond host.entries_mutex
-       done;
-       entry.queue_bytes <- entry.queue_bytes + String.length text
-   | Pool_end | Pool_failed _ -> ());
-  if (not entry.cancelled) && not entry.closed then begin
-    Queue.add item entry.queue;
-    (try ignore (Unix.write entry.wake_w (Bytes.of_string "x") 0 1)
-     with Unix.Unix_error _ -> ())
-  end;
-  Mutex.unlock host.entries_mutex
-
-let pool_lookup host id =
-  Mutex.lock host.entries_mutex;
-  let entry = Hashtbl.find_opt host.entries id in
-  Mutex.unlock host.entries_mutex;
-  entry
-
-let pool_remove host entry =
-  Mutex.lock host.entries_mutex;
-  Hashtbl.remove host.entries entry.id;
-  Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex
-
-let pool_err_tail host =
-  try
-    ignore (Unix.lseek host.err_fd 0 Unix.SEEK_SET);
-    let buf = Buffer.create 256 in
-    let chunk = Bytes.create 1024 in
-    let rec go () =
-      match Unix.read host.err_fd chunk 0 (Bytes.length chunk) with
-      | 0 -> Buffer.contents buf
-      | n ->
-          Buffer.add_subbytes buf chunk 0 n;
-          go ()
-    in
-    String.trim (go ())
-  with _ -> ""
-
-(* Host stdout EOF or a protocol break: fail every pending
-   request, reap the process, and clear the pool so the next
-   request starts a fresh host. Requests that never saw a head
-   frame are retried by the caller through a one-off spawn. *)
-let pool_host_died host =
-  Mutex.lock pool_state_mutex;
-  (match !pool_state with
-   | Some current when current == host -> pool_state := None
-   | _ -> ());
-  Mutex.unlock pool_state_mutex;
-  Mutex.lock host.entries_mutex;
-  let already = host.dead in
-  host.dead <- true;
-  let pending =
-    Hashtbl.fold (fun _ entry acc -> entry :: acc) host.entries []
-  in
-  Hashtbl.clear host.entries;
-  Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex;
-  if not already then begin
-    Mutex.lock host.write_mutex;
-    (try Unix.close host.stdin_w with _ -> ());
-    Mutex.unlock host.write_mutex;
-    (try Unix.close host.stdout_r with _ -> ());
-    (try ignore (Unix.waitpid [] host.pid) with _ -> ());
-    let tail = pool_err_tail host in
-    (try Unix.close host.err_fd with _ -> ());
-    let message =
-      if tail = "" then "bun fetch host exited"
-      else "bun fetch host exited: " ^ tail
-    in
-    List.iter
-      (fun entry ->
-        entry.host_died <- true;
-        pool_enqueue host entry (Pool_failed message))
-      pending
-  end
-
-let pool_frame_field name fields =
-  List.assoc_opt name fields
-
-let pool_frame_int name fields =
-  match pool_frame_field name fields with
-  | Some (Message.Int n) -> Some n
-  | Some (Message.Float f) -> Some (int_of_float f)
-  | _ -> None
-
-let pool_frame_string name fields =
-  match pool_frame_field name fields with
-  | Some (Message.String s) -> Some s
-  | _ -> None
-
-let pool_reader host =
-  let buf = ref "" in
-  let pos = ref 0 in
-  let refill () =
-    let chunk = Bytes.create 65536 in
-    match Unix.read host.stdout_r chunk 0 (Bytes.length chunk) with
-    | 0 -> false
-    | n ->
-        buf :=
-          String.sub !buf !pos (String.length !buf - !pos)
-          ^ Bytes.sub_string chunk 0 n;
-        pos := 0;
-        true
-  in
-  let read_line () =
-    let rec go () =
-      match String.index_from_opt !buf !pos '\n' with
-      | Some i ->
-          let line = String.sub !buf !pos (i - !pos) in
-          pos := i + 1;
-          line
-      | None -> if refill () then go () else raise End_of_file
-    in
-    go ()
-  in
-  let read_exact n =
-    let out = Buffer.create n in
-    let rec go () =
-      let available = String.length !buf - !pos in
-      if Buffer.length out >= n then Buffer.contents out
-      else if available > 0 then begin
-        let take = min available (n - Buffer.length out) in
-        Buffer.add_substring out !buf !pos take;
-        pos := !pos + take;
-        go ()
-      end
-      else if refill () then go ()
-      else raise End_of_file
-    in
-    go ()
-  in
-  (try
-     while true do
-       let line = read_line () in
-       match Stream.Json.parse_opt line with
-       | Some (Message.Object fields) -> (
-           match
-             (pool_frame_int "id" fields, pool_frame_string "type" fields)
-           with
-           | Some id, Some "head" ->
-               let status =
-                 Option.value (pool_frame_int "status" fields) ~default:0
-               in
-               let headers =
-                 match pool_frame_field "headers" fields with
-                 | Some (Message.Array pairs) ->
-                     List.filter_map
-                       (function
-                         | Message.Array [ Message.String k; Message.String v ]
-                           ->
-                             Some (k, v)
-                         | _ -> None)
-                       pairs
-                 | _ -> []
-               in
-               let reason =
-                 Option.value (pool_frame_string "statusText" fields)
-                   ~default:""
-                 |> String.map (fun c ->
-                        if c = '\r' || c = '\n' then ' ' else c)
-               in
-               let head =
-                 Printf.sprintf "HTTP/1.1 %d %s\r\n%s\r\n" status reason
-                   (headers
-                   |> List.map (fun (k, v) -> k ^ ": " ^ v ^ "\r\n")
-                   |> String.concat "")
-               in
-               (match pool_lookup host id with
-                | Some entry ->
-                    entry.head_seen <- true;
-                    pool_enqueue host entry (Pool_chunk head)
-                | None -> ())
-           | Some id, Some "chunk" ->
-               let len =
-                 Option.value (pool_frame_int "len" fields) ~default:0
-               in
-               let payload = read_exact len in
-               (match pool_lookup host id with
-                | Some entry -> pool_enqueue host entry (Pool_chunk payload)
-                | None -> ())
-           | Some id, Some "end" -> (
-               match pool_lookup host id with
-               | Some entry ->
-                   pool_remove host entry;
-                   pool_enqueue host entry Pool_end
-               | None -> ())
-           | Some id, Some "error" -> (
-               let message =
-                 Option.value (pool_frame_string "message" fields)
-                   ~default:"fetch failed"
-               in
-               match pool_lookup host id with
-               | Some entry ->
-                   entry.fetch_error <- true;
-                   pool_remove host entry;
-                   pool_enqueue host entry (Pool_failed message)
-               | None -> ())
-           | _ -> raise End_of_file)
-       | _ -> raise End_of_file
-     done
-   with _ -> ());
-  pool_host_died host
-
-let pool_start bun =
-  let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
-  let stdout_r, stdout_w = Unix.pipe ~cloexec:true () in
-  let err_path = Filename.temp_file "opencode-bunhost-" ".err" in
-  let err_fd =
-    Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600
-  in
-  Unix.unlink err_path;
-  let script = Option.value !pool_script_override ~default:pool_host_script in
-  let pid =
-    try Unix.create_process bun [| bun; "-e"; script |] stdin_r stdout_w err_fd
-    with exn ->
-      List.iter
-        (fun fd -> try Unix.close fd with _ -> ())
-        [ stdin_r; stdin_w; stdout_r; stdout_w; err_fd ];
-      raise exn
-  in
-  Unix.close stdin_r;
-  Unix.close stdout_w;
-  let host =
-    {
-      pid;
-      stdin_w;
-      stdout_r;
-      err_fd;
-      write_mutex = Mutex.create ();
-      entries = Hashtbl.create 16;
-      entries_mutex = Mutex.create ();
-      queue_cond = Condition.create ();
-      next_id = 1;
-      dead = false;
-    }
-  in
-  ignore (Thread.create pool_reader host);
-  host
-
-let pool_acquire bun =
-  Mutex.lock pool_state_mutex;
-  let result =
-    match !pool_state with
-    | Some host when not host.dead -> Some host
-    | _ -> (
-        pool_state := None;
-        try
-          let host = pool_start bun in
-          pool_state := Some host;
-          Some host
-        with _ -> None)
-  in
-  Mutex.unlock pool_state_mutex;
-  result
-
-(* Register and dispatch one request. [None] means the caller
-   should fall back to a one-off spawn: pool full, host dead, or
-   the frame could not be written. *)
-let pool_submit host (request : request) headers =
-  Mutex.lock host.entries_mutex;
-  if host.dead || Hashtbl.length host.entries >= pool_max_active then begin
-    Mutex.unlock host.entries_mutex;
-    None
-  end
-  else begin
-    let id = host.next_id in
-    host.next_id <- id + 1;
-    let wake_r, wake_w = Unix.pipe ~cloexec:true () in
-    Unix.set_nonblock wake_r;
-    Unix.set_nonblock wake_w;
-    let entry =
-      {
-        id;
-        queue = Queue.create ();
-        queue_bytes = 0;
-        wake_r;
-        wake_w;
-        cancelled = false;
-        closed = false;
-        head_seen = false;
-        fetch_error = false;
-        host_died = false;
-      }
-    in
-    Hashtbl.add host.entries id entry;
-    Mutex.unlock host.entries_mutex;
-    let meta =
-      Printf.sprintf
-        "{\"id\":%d,\"url\":\"%s\",\"method\":\"%s\",\"headers\":{%s},\"body_len\":%d}\n"
-        id (json_escape request.url) (json_escape request.method_)
-        (fetch_headers_fields headers)
-        (String.length request.body)
-    in
-    Mutex.lock host.write_mutex;
-    let written =
-      (not host.dead)
-      &&
-      try
-        pool_write_all host.stdin_w meta;
-        pool_write_all host.stdin_w request.body;
-        true
-      with Unix.Unix_error _ -> false
-    in
-    Mutex.unlock host.write_mutex;
-    if written then Some entry
-    else begin
-      pool_remove host entry;
-      Mutex.lock host.entries_mutex;
-      entry.closed <- true;
-      Mutex.unlock host.entries_mutex;
-      (try Unix.close wake_r with _ -> ());
-      (try Unix.close wake_w with _ -> ());
-      None
-    end
-  end
-
-let pool_cancel host entry =
-  Mutex.lock host.entries_mutex;
-  entry.cancelled <- true;
-  Hashtbl.remove host.entries entry.id;
-  Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex;
-  Mutex.lock host.write_mutex;
-  if not host.dead then
-    (try
-       pool_write_all host.stdin_w
-         (Printf.sprintf "{\"id\":%d,\"cancel\":true}\n" entry.id)
-     with Unix.Unix_error _ -> ());
-  Mutex.unlock host.write_mutex
-
-let pool_finish_entry host entry =
-  pool_remove host entry;
-  Mutex.lock host.entries_mutex;
-  let already = entry.closed in
-  entry.closed <- true;
-  Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex;
-  if not already then begin
-    (try Unix.close entry.wake_r with _ -> ());
-    (try Unix.close entry.wake_w with _ -> ())
-  end
-
-let pool_pop host entry =
-  Mutex.lock host.entries_mutex;
-  let item =
-    if Queue.is_empty entry.queue then None
-    else begin
-      let item = Queue.pop entry.queue in
-      (match item with
-       | Pool_chunk text ->
-           entry.queue_bytes <- entry.queue_bytes - String.length text;
-           Condition.broadcast host.queue_cond
-       | Pool_end | Pool_failed _ -> ());
-      Some item
-    end
-  in
-  Mutex.unlock host.entries_mutex;
-  item
-
-(* Test hooks: observe/kill the resident host and swap its script
-   to exercise crash recovery and spawn fallback. *)
-let pool_pid_for_test () =
-  match !pool_state with
-  | Some host when not host.dead -> Some host.pid
-  | _ -> None
-
-let pool_kill_for_test () =
-  match !pool_state with
-  | Some host -> (try Unix.kill host.pid Sys.sigkill with _ -> ())
-  | None -> ()
-
-let pool_set_script_for_test script =
-  pool_script_override := script;
-  pool_kill_for_test ()
-
+    (json_escape request.url) (json_escape request.method_) fields
 
 let validate_timeouts timeouts =
   let bad = function Some ms -> ms < 0 | None -> false in
@@ -1149,475 +617,7 @@ let simulation_enabled () =
   | Some value -> value = "1" || String.lowercase_ascii value = "true"
   | None -> false
 
-(* Response state machine shared by both engines: the spawn
-   engine (curl or one-off Bun host) and the resident pooled Bun
-   host. [poll wait] yields the next raw curl -i shaped bytes,
-   [`Eof] at end of stream, [`Again] when [wait] elapsed with no
-   data, or [`Failed message] for a transport-level failure
-   (pooled fetch error / host death). [abort] stops the transfer
-   (kill the child / cancel the pooled request); [finish] reaps
-   and returns the exit status plus captured stderr. *)
-let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
-  let started = Unix.gettimeofday () in
-  let deadline_of = function
-    | None -> None
-    | Some ms -> Some (started +. (float_of_int ms /. 1000.))
-  in
-  let total_deadline =
-    match request.timeouts.total_ms with
-    | Some 0 -> None
-    | other -> deadline_of other
-  in
-  let headers_deadline = deadline_of request.timeouts.headers_ms in
-  let last_chunk_at = ref started in
-  let phase = ref Awaiting_headers in
-  let header_buf = Buffer.create 1024 in
-  let status = ref 0 in
-  let resp_headers = ref [] in
-  let error_body = Buffer.create 1024 in
-  let failure = ref None in
-  let transport_failure = ref None in
-  let eof = ref false in
-  let parse_header_block block =
-    match String.split_on_char '\n' block with
-    | status_line :: lines ->
-        let status_line = String.trim status_line in
-        let reason =
-          match String.split_on_char ' ' status_line with
-          | _proto :: code :: rest ->
-              status := Option.value (int_of_string_opt code) ~default:0;
-              String.concat " " rest
-          | _ ->
-              status := 0;
-              ""
-        in
-        resp_headers :=
-          List.filter_map
-            (fun line ->
-              let line = String.trim line in
-              match String.index_opt line ':' with
-              | Some i when i > 0 ->
-                  Some
-                    ( String.lowercase_ascii (String.trim (String.sub line 0 i)),
-                      String.trim
-                        (String.sub line (i + 1)
-                           (String.length line - i - 1)) )
-              | _ -> None)
-            lines;
-        reason
-    | [] -> ""
-  in
-  let feed_body chunk =
-    match !phase with
-    | Streaming -> on_chunk chunk
-    | Collecting_error | Collecting_json ->
-        Buffer.add_string error_body chunk
-    | Awaiting_headers -> ()
-  in
-  let feed chunk =
-    match !phase with
-    | Streaming | Collecting_error | Collecting_json -> feed_body chunk
-    | Awaiting_headers ->
-        Buffer.add_string header_buf chunk;
-        let rec drain () =
-          let text = Buffer.contents header_buf in
-          let sep =
-            let rec find i =
-              if
-                i + 4 <= String.length text
-                && String.sub text i 4 = "\r\n\r\n"
-              then Some (i, 4)
-              else if
-                i + 2 <= String.length text && String.sub text i 2 = "\n\n"
-              then Some (i, 2)
-              else if i < String.length text then find (i + 1)
-              else None
-            in
-            find 0
-          in
-          match sep with
-          | None -> ()
-          | Some (i, len) ->
-              let block = String.sub text 0 i in
-              let rest =
-                String.sub text (i + len) (String.length text - i - len)
-              in
-              Buffer.clear header_buf;
-              let reason = parse_header_block block in
-              (* Interim header blocks curl -i prints before the
-                 real response: 1xx, a proxy CONNECT answer
-                 (200 Connection established, after which the
-                 origin response follows on the tunnel), and
-                 redirect responses curl is following. Taking
-                 the CONNECT 200 as final would stream the real
-                 status line and error body into the protocol
-                 parser, losing e.g. a 429 FreeUsageLimitError
-                 as "stream ended without a finish event". The
-                 pooled host synthesizes a single head frame, so
-                 only the spawn engine can produce these. *)
-              let interim =
-                (!status >= 100 && !status < 200 && !status <> 101)
-                || (!status = 200
-                    && Provider_openai.contains_ci reason
-                         "connection established")
-                || (List.mem !status [ 301; 302; 303; 307; 308 ]
-                    && header_value "location" !resp_headers <> None)
-              in
-              if interim then begin
-                status := 0;
-                resp_headers := [];
-                Buffer.add_string header_buf rest;
-                drain ()
-              end
-              else begin
-                let content_type =
-                  Option.value
-                    (header_value "content-type" !resp_headers)
-                    ~default:""
-                in
-                phase :=
-                  if !status >= 400 then Collecting_error
-                  else if
-                    Provider_openai.contains_ci content_type
-                      "application/json"
-                    || Provider_openai.contains_ci content_type "+json"
-                  then
-                    (* A JSON body where a stream was asked for
-                       is a gateway error envelope even on 2xx;
-                       collect it so it classifies instead of
-                       being dropped by the SSE framing. A JSON
-                       body without an error is replayed below. *)
-                    Collecting_json
-                  else Streaming;
-                last_chunk_at := Unix.gettimeofday ();
-                (match on_info with
-                 | Some on_info ->
-                     on_info { status = !status; headers = !resp_headers }
-                 | None -> ());
-                if rest <> "" then feed_body rest
-              end
-        in
-        drain ()
-  in
-  let timeout_failure scope ms message =
-    failure :=
-      Some
-        (make_error ~message ~problem:"timeout" ~retryable:true ~scope
-           ?timeout_ms:ms ~headers:!resp_headers ())
-  in
-  (try
-     while (not !eof) && !failure = None do
-       let now = Unix.gettimeofday () in
-       let deadlines =
-         List.filter_map
-           (fun x -> x)
-           [
-             Option.map (fun d -> (d, "total")) total_deadline;
-             (if !phase = Awaiting_headers then
-                Option.map (fun d -> (d, "headers")) headers_deadline
-              else None);
-             (if !phase <> Awaiting_headers then
-                Option.map
-                  (fun ms ->
-                    (!last_chunk_at +. (float_of_int ms /. 1000.), "chunk"))
-                  request.timeouts.chunk_ms
-              else None);
-           ]
-       in
-       let wait, expired =
-         List.fold_left
-           (fun (wait, expired) (deadline, scope) ->
-             if deadline <= now then (wait, Some scope)
-             else (min wait (deadline -. now), expired))
-           (1.0, None) deadlines
-       in
-       match expired with
-       | Some scope ->
-           let message, ms =
-             match scope with
-             | "headers" ->
-                 ( "Timed out waiting for response headers",
-                   request.timeouts.headers_ms )
-             | "chunk" ->
-                 ("Timed out waiting for response data", request.timeouts.chunk_ms)
-             | _ ->
-                 ( "Timed out waiting for the response to complete",
-                   request.timeouts.total_ms )
-           in
-           timeout_failure scope ms message
-       | None -> (
-           match poll wait with
-           | `Data chunk ->
-               last_chunk_at := Unix.gettimeofday ();
-               feed chunk
-           | `Eof -> eof := true
-           | `Again -> ()
-           | `Failed message ->
-               transport_failure := Some message;
-               eof := true)
-     done
-   with exn ->
-     (try abort () with _ -> ());
-     (try ignore (finish ()) with _ -> ());
-     raise exn);
-  if !failure <> None then (try abort () with _ -> ());
-  let wait_status, stderr_text = finish () in
-  match !failure with
-  | Some e -> Error e
-  | None -> (
-      match !transport_failure with
-      | Some detail ->
-          Error
-            (make_error ~message:detail ~problem:"network" ~retryable:true ())
-      | None -> (
-          match wait_status with
-          | Unix.WEXITED 0 ->
-              if !status >= 400 then
-                Error
-                  (error_of_response ~url:request.url ~status:!status
-                     ~headers:!resp_headers (Buffer.contents error_body))
-              else if !phase = Collecting_json then
-                let body = Buffer.contents error_body in
-                let has_error =
-                  match Stream.Json.parse_opt (String.trim body) with
-                  | Some json -> Provider_openai.field "error" json <> None
-                  | None -> false
-                in
-                if has_error then
-                  Error
-                    (error_of_response ~url:request.url ~status:!status
-                       ~headers:!resp_headers body)
-                else begin
-                  if body <> "" then on_chunk body;
-                  Ok { status = !status; headers = !resp_headers }
-                end
-              else if !status = 0 then
-                Error
-                  (make_error
-                     ~message:"Connection lost while reading the response"
-                     ~problem:"network" ~retryable:true ())
-              else Ok { status = !status; headers = !resp_headers }
-          | Unix.WEXITED code ->
-              let detail =
-                let text = String.trim stderr_text in
-                if text = "" then
-                  Printf.sprintf "curl exited with code %d" code
-                else text
-              in
-              let net_code = network_code_of_curl_exit code in
-              let problem = if code = 28 then "timeout" else "network" in
-              Error
-                (make_error ~message:detail ~problem ?code:net_code
-                   ~retryable:
-                     (retryable_of ~problem ~status:None ~headers:[]
-                        ~message:detail ~code:net_code)
-                   ())
-          | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
-              Error
-                (make_error
-                   ~message:"Connection lost while reading the response"
-                   ~problem:"network" ~retryable:true ())))
-
-(* Spawn engine: one curl or one-off Bun fetch host process per
-   request. This is also the fallback when pooling is disabled,
-   the pool is full, or the resident host died before answering. *)
-let send_stream_spawn ?on_info ~bun (request : request) headers ~on_chunk =
-  let config_r, config_w = Unix.pipe ~cloexec:false () in
-  (* Parent ends must not leak into curl: a leaked write end
-     keeps its config/body reads from ever seeing EOF. *)
-  Unix.set_close_on_exec config_w;
-  let body_r, body_w = Unix.pipe ~cloexec:true () in
-  let out_r, out_w = Unix.pipe ~cloexec:true () in
-  let err_path = Filename.temp_file "opencode-transport-" ".err" in
-  let err_fd = Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600 in
-  Unix.unlink err_path;
-  Unix.set_close_on_exec body_w;
-  Unix.set_close_on_exec out_r;
-  Unix.set_close_on_exec err_fd;
-  let request =
-    match bun with
-    | Some _ -> { request with body = fetch_meta request headers ^ request.body }
-    | None -> request
-  in
-  let program, args =
-    match bun with
-    | Some bun -> (bun, [| bun; "-e"; fetch_host_script |])
-    | None ->
-        ( request.curl_path,
-          [|
-            request.curl_path;
-            "-sS";
-            "-N";
-            "--no-buffer";
-            "-i";
-            (* No --http1.1: fetch negotiates HTTP/2 over TLS. *)
-            (* fetch follows redirects; keep the POST body
-               across 301/302/303 like the original runtime
-               does. *)
-            "--location";
-            "--max-redirs";
-            "20";
-            "--post301";
-            "--post302";
-            "--post303";
-            "-K";
-            Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
-            "-X";
-            request.method_;
-            "--data-binary";
-            "@-";
-            request.url;
-          |] )
-  in
-  let pid =
-    try Unix.create_process program args body_r out_w err_fd
-    with Unix.Unix_error (err, _, _) ->
-      List.iter Unix.close
-        [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
-      raise (Unix.Unix_error (err, "create_process", program))
-  in
-  Unix.close config_r;
-  Unix.close body_r;
-  Unix.close out_w;
-  (* Config first: curl reads it before sending. *)
-  let config = curl_config headers in
-  (try pool_write_all config_w config with Unix.Unix_error _ -> ());
-  Unix.close config_w;
-  Unix.set_nonblock out_r;
-  Unix.set_nonblock body_w;
-  let body_pos = ref 0 in
-  let body_done = ref (request.body = "") in
-  if !body_done then Unix.close body_w;
-  let finished = ref false in
-  let poll wait =
-    let readers = [ out_r ] in
-    let writers = if !body_done then [] else [ body_w ] in
-    match Unix.select readers writers [] wait with
-    | exception Unix.Unix_error (Unix.EINTR, _, _) -> `Again
-    | readable, writable, _ ->
-        if writable <> [] && not !body_done then begin
-          try
-            let n =
-              Unix.write_substring body_w request.body !body_pos
-                (String.length request.body - !body_pos)
-            in
-            body_pos := !body_pos + n;
-            if !body_pos >= String.length request.body then begin
-              body_done := true;
-              Unix.close body_w
-            end
-          with Unix.Unix_error (Unix.EAGAIN, _, _) -> ()
-        end;
-        if readable <> [] then begin
-          let buf = Bytes.create 16384 in
-          match Unix.read out_r buf 0 (Bytes.length buf) with
-          | 0 -> `Eof
-          | n -> `Data (Bytes.sub_string buf 0 n)
-          | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> `Again
-        end
-        else `Again
-  in
-  let abort () = try Unix.kill pid Sys.sigkill with _ -> () in
-  let finish () =
-    if !finished then (Unix.WEXITED 0, "")
-    else begin
-      finished := true;
-      let _, wait_status = Unix.waitpid [] pid in
-      Unix.close out_r;
-      if not !body_done then (try Unix.close body_w with _ -> ());
-      let stderr_text =
-        try
-          ignore (Unix.lseek err_fd 0 Unix.SEEK_SET);
-          let buf = Buffer.create 256 in
-          let chunk = Bytes.create 1024 in
-          let rec go () =
-            match Unix.read err_fd chunk 0 (Bytes.length chunk) with
-            | 0 -> Buffer.contents buf
-            | n ->
-                Buffer.add_subbytes buf chunk 0 n;
-                go ()
-          in
-          go ()
-        with _ -> ""
-      in
-      Unix.close err_fd;
-      (wait_status, stderr_text)
-    end
-  in
-  run_source ?on_info request ~on_chunk ~poll ~abort ~finish
-
-(* Pooled engine: dispatch on the resident host. [`Retry_spawn]
-   means the request never reached a head frame because the host
-   died or could not take it, so the caller replays it through a
-   one-off spawn; a fetch-level error or a death after the head
-   is a real result and is not replayed. *)
-let send_stream_pooled ?on_info ~bun (request : request) headers ~on_chunk =
-  match pool_acquire bun with
-  | None -> `Retry_spawn
-  | Some host -> (
-      match pool_submit host request headers with
-      | None -> `Retry_spawn
-      | Some entry ->
-          let poll wait =
-            match pool_pop host entry with
-            | Some (Pool_chunk text) -> `Data text
-            | Some Pool_end -> `Eof
-            | Some (Pool_failed message) -> `Failed message
-            | None -> (
-                match Unix.select [ entry.wake_r ] [] [] wait with
-                | exception Unix.Unix_error (Unix.EINTR, _, _) -> `Again
-                | [], _, _ -> `Again
-                | _ ->
-                    let buf = Bytes.create 256 in
-                    (try
-                       while Unix.read entry.wake_r buf 0 (Bytes.length buf) > 0
-                       do
-                         ()
-                       done
-                     with Unix.Unix_error (Unix.EAGAIN, _, _) -> ());
-                    match pool_pop host entry with
-                    | Some (Pool_chunk text) -> `Data text
-                    | Some Pool_end -> `Eof
-                    | Some (Pool_failed message) -> `Failed message
-                    | None -> `Again)
-          in
-          let abort () = pool_cancel host entry in
-          let finish () =
-            pool_finish_entry host entry;
-            (Unix.WEXITED 0, "")
-          in
-          let result =
-            run_source ?on_info request ~on_chunk ~poll ~abort ~finish
-          in
-          if entry.host_died && (not entry.head_seen) && not entry.fetch_error
-          then `Retry_spawn
-          else `Done result)
-
-let prepare_request (request : request) =
-  (* compressBodyAsync + buildJsonPost: only JSON bodies compress;
-     failure or a missing compressor falls back to plain JSON. *)
-  let request =
-    if request.content_type = "application/json" then
-      match Ai_core.Request_encoding.compress request.body request.encoding with
-      | Some (encoding, body) ->
-          {
-            request with
-            body;
-            headers =
-              set_header request.headers
-                ("content-encoding", Ai_core.Request_encoding.to_string encoding);
-          }
-      | None -> request
-    else request
-  in
-  match validate_timeouts request.timeouts with
-  | Error e -> Error e
-  | Ok () -> (
-      match request_headers request with
-      | Error e -> Error e
-      | Ok headers -> Ok (request, headers))
-
-let send_stream ?on_info (request : request) ~on_chunk =
+let send_stream_once ?on_info (request : request) ~on_chunk =
   if simulation_enabled () then
     (* backend/index.ts route table: the driver-answered OpenAI
        endpoint first, the empty models catalog, everything else
@@ -1650,24 +650,466 @@ let send_stream ?on_info (request : request) ~on_chunk =
                 request.method_ request.url)
            ~problem:"network" ~retryable:true ())
   else
-    match prepare_request request with
-    | Error e -> Error e
-    | Ok (request, headers) ->
-        (* Bun fetch host when available (see engine note above);
-           a custom curl_path pins the curl engine. *)
-        let bun = if request.curl_path = "curl" then find_bun () else None in
-        (match bun with
-         | Some _ -> ()
-         | None -> warn_free_fallback request);
-        match bun with
-        | Some bun when pool_enabled () -> (
-            match send_stream_pooled ?on_info ~bun request headers ~on_chunk with
-            | `Done result -> result
-            | `Retry_spawn ->
-                send_stream_spawn ?on_info ~bun:(Some bun) request headers
-                  ~on_chunk)
-        | _ -> send_stream_spawn ?on_info ~bun request headers ~on_chunk
+  (* compressBodyAsync + buildJsonPost: only JSON bodies compress;
+     failure or a missing compressor falls back to plain JSON. *)
+  let request =
+    if request.content_type = "application/json" then
+      match Ai_core.Request_encoding.compress request.body request.encoding with
+      | Some (encoding, body) ->
+          {
+            request with
+            body;
+            headers =
+              set_header request.headers
+                ("content-encoding", Ai_core.Request_encoding.to_string encoding);
+          }
+      | None -> request
+    else request
+  in
+  match validate_timeouts request.timeouts with
+  | Error e -> Error e
+  | Ok () -> (
+      match request_headers request with
+      | Error e -> Error e
+      | Ok headers -> (
+          let config_r, config_w = Unix.pipe ~cloexec:false () in
+          (* Parent ends must not leak into curl: a leaked write end
+             keeps its config/body reads from ever seeing EOF. *)
+          Unix.set_close_on_exec config_w;
+          let body_r, body_w = Unix.pipe ~cloexec:true () in
+          let out_r, out_w = Unix.pipe ~cloexec:true () in
+          let err_path =
+            Filename.temp_file "opencode-transport-" ".err"
+          in
+          let err_fd =
+            Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600
+          in
+          Unix.unlink err_path;
+          Unix.set_close_on_exec body_w;
+          Unix.set_close_on_exec out_r;
+          Unix.set_close_on_exec err_fd;
+          (* Engine selection (Sqrequest.resolve): auto prefers
+             sqrequest, then the Bun fetch host, then curl; a
+             custom curl_path pins curl. Default behavior is
+             unchanged while no sqrequest binary is installed. *)
+          let engine =
+            Sqrequest.resolve ~curl_path:request.curl_path ~find_bun
+          in
+          (match engine with
+           | Sqrequest.Curl -> warn_free_fallback request
+           | Sqrequest.Bun _ | Sqrequest.Sqrequest _ -> ());
+          let request =
+            match engine with
+            | Sqrequest.Bun _ | Sqrequest.Sqrequest _ ->
+                { request with body = fetch_meta request headers ^ request.body }
+            | Sqrequest.Curl -> request
+          in
+          let program, args =
+            match engine with
+            | Sqrequest.Sqrequest path -> (path, [| path; "--curl-compat" |])
+            | Sqrequest.Bun bun -> (bun, [| bun; "-e"; fetch_host_script |])
+            | Sqrequest.Curl ->
+                ( request.curl_path,
+                  [|
+                    request.curl_path;
+                    "-sS";
+                    "-N";
+                    "--no-buffer";
+                    "-i";
+                    (* No --http1.1: fetch negotiates HTTP/2 over TLS. *)
+                    (* fetch follows redirects; keep the POST body
+                       across 301/302/303 like the original runtime
+                       does. *)
+                    "--location";
+                    "--max-redirs";
+                    "20";
+                    "--post301";
+                    "--post302";
+                    "--post303";
+                    "-K";
+                    Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
+                    "-X";
+                    request.method_;
+                    "--data-binary";
+                    "@-";
+                    request.url;
+                  |] )
+          in
+          let pid =
+            try Unix.create_process program args body_r out_w err_fd
+            with Unix.Unix_error (err, _, _) ->
+              List.iter Unix.close [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
+              raise (Unix.Unix_error (err, "create_process", program))
+          in
+          Unix.close config_r;
+          Unix.close body_r;
+          Unix.close out_w;
+          (* Config first: curl reads it before sending. *)
+          let config = curl_config headers in
+          (try
+             let rec write_all fd text pos =
+               if pos < String.length text then
+                 let n =
+                   Unix.write_substring fd text pos (String.length text - pos)
+                 in
+                 write_all fd text (pos + n)
+             in
+             write_all config_w config 0
+           with Unix.Unix_error _ -> ());
+          Unix.close config_w;
+          Unix.set_nonblock out_r;
+          Unix.set_nonblock body_w;
+          let started = Unix.gettimeofday () in
+          let deadline_of = function
+            | None -> None
+            | Some ms -> Some (started +. (float_of_int ms /. 1000.))
+          in
+          let total_deadline =
+            match request.timeouts.total_ms with
+            | Some 0 -> None
+            | other -> deadline_of other
+          in
+          let headers_deadline = deadline_of request.timeouts.headers_ms in
+          let last_chunk_at = ref started in
+          let phase = ref Awaiting_headers in
+          let header_buf = Buffer.create 1024 in
+          let status = ref 0 in
+          let resp_headers = ref [] in
+          let error_body = Buffer.create 1024 in
+          let body_pos = ref 0 in
+          let body_done = ref (request.body = "") in
+          if !body_done then Unix.close body_w;
+          let failure = ref None in
+          let eof = ref false in
+          let parse_header_block block =
+            match String.split_on_char '\n' block with
+            | status_line :: lines ->
+                let status_line = String.trim status_line in
+                let reason =
+                  match String.split_on_char ' ' status_line with
+                  | _proto :: code :: rest ->
+                      status :=
+                        Option.value (int_of_string_opt code) ~default:0;
+                      String.concat " " rest
+                  | _ ->
+                      status := 0;
+                      ""
+                in
+                resp_headers :=
+                  List.filter_map
+                    (fun line ->
+                      let line = String.trim line in
+                      match String.index_opt line ':' with
+                      | Some i when i > 0 ->
+                          Some
+                            ( String.lowercase_ascii
+                                (String.trim (String.sub line 0 i)),
+                              String.trim
+                                (String.sub line (i + 1)
+                                   (String.length line - i - 1)) )
+                      | _ -> None)
+                    lines;
+                reason
+            | [] -> ""
+          in
+          let feed_body chunk =
+            match !phase with
+            | Streaming -> on_chunk chunk
+            | Collecting_error | Collecting_json ->
+                Buffer.add_string error_body chunk
+            | Awaiting_headers -> ()
+          in
+          let feed chunk =
+            match !phase with
+            | Streaming | Collecting_error | Collecting_json ->
+                feed_body chunk
+            | Awaiting_headers ->
+                Buffer.add_string header_buf chunk;
+                let rec drain () =
+                  let text = Buffer.contents header_buf in
+                  let sep =
+                    let rec find i =
+                      if i + 4 <= String.length text
+                         && String.sub text i 4 = "\r\n\r\n"
+                      then Some (i, 4)
+                      else if
+                        i + 2 <= String.length text
+                        && String.sub text i 2 = "\n\n"
+                      then Some (i, 2)
+                      else if i < String.length text then find (i + 1)
+                      else None
+                    in
+                    find 0
+                  in
+                  match sep with
+                  | None -> ()
+                  | Some (i, len) ->
+                      let block = String.sub text 0 i in
+                      let rest =
+                        String.sub text (i + len)
+                          (String.length text - i - len)
+                      in
+                      Buffer.clear header_buf;
+                      let reason = parse_header_block block in
+                      (* Interim header blocks curl -i prints before the
+                         real response: 1xx, a proxy CONNECT answer
+                         (200 Connection established, after which the
+                         origin response follows on the tunnel), and
+                         redirect responses curl is following. Taking
+                         the CONNECT 200 as final would stream the real
+                         status line and error body into the protocol
+                         parser, losing e.g. a 429 FreeUsageLimitError
+                         as "stream ended without a finish event". *)
+                      let interim =
+                        (!status >= 100 && !status < 200 && !status <> 101)
+                        || (!status = 200
+                            && Provider_openai.contains_ci reason
+                                 "connection established")
+                        || (List.mem !status [ 301; 302; 303; 307; 308 ]
+                            && header_value "location" !resp_headers <> None)
+                      in
+                      if interim then begin
+                        status := 0;
+                        resp_headers := [];
+                        Buffer.add_string header_buf rest;
+                        drain ()
+                      end
+                      else begin
+                        let content_type =
+                          Option.value
+                            (header_value "content-type" !resp_headers)
+                            ~default:""
+                        in
+                        phase :=
+                          if !status >= 400 then Collecting_error
+                          else if
+                            Provider_openai.contains_ci content_type
+                              "application/json"
+                            || Provider_openai.contains_ci content_type
+                                 "+json"
+                          then
+                            (* A JSON body where a stream was asked for
+                               is a gateway error envelope even on 2xx;
+                               collect it so it classifies instead of
+                               being dropped by the SSE framing. A JSON
+                               body without an error is replayed below. *)
+                            Collecting_json
+                          else Streaming;
+                        last_chunk_at := Unix.gettimeofday ();
+                        (match on_info with
+                         | Some on_info ->
+                             on_info
+                               { status = !status; headers = !resp_headers }
+                         | None -> ());
+                        if rest <> "" then feed_body rest
+                      end
+                in
+                drain ()
+          in
+          let timeout_failure scope ms message =
+            failure :=
+              Some
+                (make_error ~message ~problem:"timeout" ~retryable:true
+                   ~scope ?timeout_ms:ms ~headers:!resp_headers ())
+          in
+          (try
+             while (not !eof) && !failure = None do
+               let now = Unix.gettimeofday () in
+               let deadlines =
+                 List.filter_map
+                   (fun x -> x)
+                   [
+                     Option.map (fun d -> (d, "total")) total_deadline;
+                     (if !phase = Awaiting_headers then
+                        Option.map (fun d -> (d, "headers")) headers_deadline
+                      else None);
+                     (if !phase <> Awaiting_headers then
+                        Option.map
+                          (fun ms ->
+                            ( !last_chunk_at +. (float_of_int ms /. 1000.),
+                              "chunk" ))
+                          request.timeouts.chunk_ms
+                      else None);
+                   ]
+               in
+               let wait, expired =
+                 List.fold_left
+                   (fun (wait, expired) (deadline, scope) ->
+                     if deadline <= now then (wait, Some scope)
+                     else (min wait (deadline -. now), expired))
+                   (1.0, None) deadlines
+               in
+               match expired with
+               | Some scope ->
+                   let message, ms =
+                     match scope with
+                     | "headers" ->
+                         ( "Timed out waiting for response headers",
+                           request.timeouts.headers_ms )
+                     | "chunk" ->
+                         ( "Timed out waiting for response data",
+                           request.timeouts.chunk_ms )
+                     | _ ->
+                         ( "Timed out waiting for the response to complete",
+                           request.timeouts.total_ms )
+                   in
+                   timeout_failure scope ms message
+               | None -> (
+                   let readers = [ out_r ] in
+                   let writers = if !body_done then [] else [ body_w ] in
+                   match Unix.select readers writers [] wait with
+                   | exception Unix.Unix_error (Unix.EINTR, _, _) -> ()
+                   | readable, writable, _ ->
+                       if writable <> [] && not !body_done then begin
+                         try
+                           let n =
+                             Unix.write_substring body_w request.body !body_pos
+                               (String.length request.body - !body_pos)
+                           in
+                           body_pos := !body_pos + n;
+                           if !body_pos >= String.length request.body then begin
+                             body_done := true;
+                             Unix.close body_w
+                           end
+                         with Unix.Unix_error (Unix.EAGAIN, _, _) -> ()
+                       end;
+                       if readable <> [] then begin
+                         let buf = Bytes.create 16384 in
+                         match Unix.read out_r buf 0 (Bytes.length buf) with
+                         | 0 -> eof := true
+                         | n ->
+                             last_chunk_at := Unix.gettimeofday ();
+                             feed (Bytes.sub_string buf 0 n)
+                         | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> ()
+                       end)
+             done
+           with exn ->
+             (try Unix.kill pid Sys.sigkill with _ -> ());
+             (try ignore (Unix.waitpid [] pid) with _ -> ());
+             (try Unix.close out_r with _ -> ());
+             (try Unix.close err_fd with _ -> ());
+             if not !body_done then (try Unix.close body_w with _ -> ());
+             raise exn);
+          if !failure <> None then (try Unix.kill pid Sys.sigkill with _ -> ());
+          let _, wait_status = Unix.waitpid [] pid in
+          Unix.close out_r;
+          if not !body_done then (try Unix.close body_w with _ -> ());
+          let stderr_text =
+            try
+              ignore (Unix.lseek err_fd 0 Unix.SEEK_SET);
+              let buf = Buffer.create 256 in
+              let chunk = Bytes.create 1024 in
+              let rec go () =
+                match Unix.read err_fd chunk 0 (Bytes.length chunk) with
+                | 0 -> Buffer.contents buf
+                | n ->
+                    Buffer.add_subbytes buf chunk 0 n;
+                    go ()
+              in
+              go ()
+            with _ -> ""
+          in
+          Unix.close err_fd;
+          match !failure with
+          | Some e -> Error e
+          | None -> (
+              match wait_status with
+              | Unix.WEXITED 0 ->
+                  if !status >= 400 then
+                    Error
+                      (error_of_response ~url:request.url ~status:!status
+                         ~headers:!resp_headers
+                         (Buffer.contents error_body))
+                  else if !phase = Collecting_json then
+                    let body = Buffer.contents error_body in
+                    let has_error =
+                      match Stream.Json.parse_opt (String.trim body) with
+                      | Some json ->
+                          Provider_openai.field "error" json <> None
+                      | None -> false
+                    in
+                    if has_error then
+                      Error
+                        (error_of_response ~url:request.url
+                           ~status:!status ~headers:!resp_headers body)
+                    else begin
+                      if body <> "" then on_chunk body;
+                      Ok { status = !status; headers = !resp_headers }
+                    end
+                  else if !status = 0 then
+                    Error
+                      (make_error
+                         ~message:"Connection lost while reading the response"
+                         ~problem:"network" ~retryable:true ())
+                  else Ok { status = !status; headers = !resp_headers }
+              | Unix.WEXITED code ->
+                  let detail =
+                    let text = String.trim stderr_text in
+                    if text = "" then
+                      Printf.sprintf "curl exited with code %d" code
+                    else text
+                  in
+                  let net_code = network_code_of_curl_exit code in
+                  let problem, scope =
+                    if code = 28 then ("timeout", None) else ("network", None)
+                  in
+                  Error
+                    (make_error ~message:detail ~problem ?code:net_code
+                       ~retryable:
+                         (retryable_of ~problem ~status:None ~headers:[]
+                            ~message:detail ~code:net_code)
+                       ?scope ())
+              | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
+                  Error
+                    (make_error
+                       ~message:"Connection lost while reading the response"
+                       ~problem:"network" ~retryable:true ()))))
 
+(* Auto-mode fallback: a sqrequest failure before any chunk
+   reaches the caller (spawn failure, fetch-level error, dead
+   host pre-head) retries once on Bun, then curl -- the same
+   pre-head fallback semantics as the resident Bun host.
+   Failures after chunks were delivered are never replayed.
+   OPENCODE_TRANSPORT=sqrequest disables the fallback so
+   acceptance runs prove no Bun was involved; 0.1.13 removes
+   the fallback entirely. *)
+let send_stream ?on_info (request : request) ~on_chunk =
+  let delivered = ref false in
+  let on_chunk chunk =
+    delivered := true;
+    on_chunk chunk
+  in
+  let attempt () =
+    try send_stream_once ?on_info request ~on_chunk
+    with Unix.Unix_error (err, _, program) as exn ->
+      (match !Sqrequest.last_engine with
+       | Some (Sqrequest.Sqrequest _) -> ()
+       | _ -> raise exn);
+      Error
+        (make_error
+           ~message:
+             (Printf.sprintf "%s: %s" program (Unix.error_message err))
+           ~problem:"network" ~retryable:true ())
+  in
+  match attempt () with
+  | Error _ as failure
+    when (not !delivered)
+         && Sqrequest.mode () = Sqrequest.Auto
+         && (match !Sqrequest.last_engine with
+             | Some (Sqrequest.Sqrequest _) -> true
+             | _ -> false) ->
+      Sqrequest.forced :=
+        Some
+          (match find_bun () with
+           | Some bun -> Sqrequest.Bun bun
+           | None -> Sqrequest.Curl);
+      Fun.protect
+        ~finally:(fun () -> Sqrequest.forced := None)
+        (fun () ->
+          match attempt () with
+          | Ok _ as ok -> ok
+          | Error _ -> failure)
+  | result -> result
 
 (* SSE over [send_stream]: chunks feed Stream framing incrementally,
    payloads are delivered as each event completes. *)
