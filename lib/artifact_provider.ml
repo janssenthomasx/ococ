@@ -6,12 +6,20 @@
    this server; the console provider publishes to OpenCode Console
    (prepare -> missing blobs -> publish, slug from the title). *)
 
+(* plugin/effect/artifact.ts ArtifactPublishInput *)
 type publish_input = {
   id : string;
   title : string;
   entry : string;
+  visibility : string;
+  destination : string;
+  manifest : Json.t;
   (* Asset path -> bytes. *)
   assets : (string * string) list;
+  (* Server bundle/migration files, never served. *)
+  server_files : (string * string) list;
+  (* What the last create/update returned. *)
+  receipt : Json.t option;
   session_id : string option;
 }
 

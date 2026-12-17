@@ -86,6 +86,8 @@ type diff_collector = {
   (* Live rows of the run owning this collector, installed by
      execute/run_program_started where the host is known. *)
   mutable diff_calls : (unit -> tool_call_record list) option;
+  (* tool.ts shown.chars: row input/metadata budget across a run *)
+  mutable diff_shown : int;
 }
 
 let make_diff_collector ?on_changed () =
@@ -95,6 +97,7 @@ let make_diff_collector ?on_changed () =
     diff_mutex = Mutex.create ();
     diff_changed = on_changed;
     diff_calls = None;
+    diff_shown = 0;
   }
 
 let set_diff_changed collector on_changed =
@@ -158,6 +161,7 @@ let restore_diff_collector (entries, budget) =
     diff_mutex = Mutex.create ();
     diff_changed = None;
     diff_calls = None;
+    diff_shown = 0;
   }
 
 (* Per-job collector binding: each execute run/job owns its
@@ -2774,7 +2778,44 @@ let journal_input method_name params =
   | "search" -> Option.value (field_of params "input") ~default:Message.Null
   | _ -> params
 
-let record_call _host _entry _status = ()
+(* tool.ts displayInput: empty object shows nothing, a non-object
+   wraps as {input}. *)
+let display_input = function
+  | Message.Object [] -> None
+  | Message.Object _ as input -> Some input
+  | Message.Null -> None
+  | other -> Some (Message.Object [ ("input", other) ])
+
+(* tool.ts capInput: each string keeps a 16000-char head, past the
+   1M row budget a 200-char preview; shown counts kept chars. *)
+let row_string_chars = 16_000
+let row_budget_chars = 1_000_000
+let row_preview_chars = 200
+
+let cap_input shown input =
+  let rec cap = function
+    | Message.String value ->
+        let limit =
+          if !shown < row_budget_chars then row_string_chars
+          else row_preview_chars
+        in
+        shown := !shown + min (String.length value) limit;
+        if String.length value > limit then
+          Message.String
+            (String.sub value 0 limit
+            ^ Printf.sprintf "\u{2026} [%d more chars]"
+                (String.length value - limit))
+        else Message.String value
+    | Message.Array items -> Message.Array (List.map cap items)
+    | Message.Object fields ->
+        Message.Object (List.map (fun (k, v) -> (k, cap v)) fields)
+    | other -> other
+  in
+  cap input
+
+(* progressHooks start/settle: every inner call row change publishes
+   progress (throttled by the execute publisher), not only diffs. *)
+let record_call host _entry _status = notify_diff_changed host.diffs
 
 (* toolCalls in admission order, from the journal. *)
 let calls_of_run run =
@@ -2793,7 +2834,8 @@ let calls_of_run run =
                   | Running_blocking | Running_idempotent
                   | Durable_started _ ->
                       "running");
-                input = Some entry.input;
+                input =
+                  Option.map (cap_input (ref 0)) (display_input entry.input);
               })
         run.journal)
 
@@ -3522,7 +3564,8 @@ let handle_fetch_end host run params reverse_id =
    admitted and does not appear in toolCalls. *)
 let admit host run method_name params =
   let display, name, counted, kind = classify host method_name params in
-  with_run_lock run (fun () ->
+  let entry =
+    with_run_lock run (fun () ->
       let seq = run.next_seq in
       run.next_seq <- seq + 1;
       match Hashtbl.find_opt run.replay seq with
@@ -3553,6 +3596,11 @@ let admit host run method_name params =
           in
           run.journal <- run.journal @ [ entry ];
           entry)
+  in
+  (* progressHooks tool.before: the running row publishes at once
+     (outside the run lock; the publisher reads rows under it). *)
+  if counted then notify_diff_changed host.diffs;
+  entry
 
 let over_limit host run entry =
   entry.counted

@@ -1460,6 +1460,191 @@ let with_completed_diffs ~cwd source update =
          | other -> other)
   | _ -> update
 
+
+(* --- child sessions (acp/child.ts) --- *)
+
+let child_update_method = "opencode/session/child_update"
+let child_meta_key = "opencode/child-session"
+
+type child_session = {
+  child_id : string;
+  parent_id : string;
+  depth : int;
+  child_title : string option;
+}
+
+let child_meta child =
+  obj
+    [
+      ( child_meta_key,
+        obj
+          ([
+             ("id", str child.child_id);
+             ("parentID", str child.parent_id);
+             ("depth", int child.depth);
+           ]
+          |> opt_field "title" (Option.map str child.child_title)) );
+    ]
+
+let child_tool_call_id child id =
+  match child with Some child -> child.child_id ^ ":" ^ id | None -> id
+
+let child_prefix_title child value =
+  match child with
+  | Some { child_title = Some title; _ } -> title ^ ": " ^ value
+  | _ -> value
+
+(* child.ts project: _meta gains the child identity; tool calls get
+   the child-scoped id and title prefix. *)
+let child_project child update =
+  match update with
+  | Json.Object fields ->
+      let meta =
+        match List.assoc_opt "_meta" fields with
+        | Some (Json.Object existing) ->
+            Json.Object
+              (existing
+              @ (match child_meta child with
+                 | Json.Object extra -> extra
+                 | _ -> []))
+        | _ -> child_meta child
+      in
+      let is_tool =
+        match List.assoc_opt "sessionUpdate" fields with
+        | Some (Json.String ("tool_call" | "tool_call_update")) -> true
+        | _ -> false
+      in
+      Json.Object
+        (List.map
+           (fun (key, value) ->
+             match (key, value) with
+             | "_meta", _ -> (key, meta)
+             | "toolCallId", Json.String id when is_tool ->
+                 (key, str (child_tool_call_id (Some child) id))
+             | "title", Json.String title when is_tool ->
+                 (key, str (child_prefix_title (Some child) title))
+             | _ -> (key, value))
+           fields
+        @ if List.mem_assoc "_meta" fields then [] else [ ("_meta", meta) ])
+  | other -> other
+
+type child_event =
+  | Child_update of Json.t
+  | Child_status of {
+      status : string;
+      error : (string * string) option;
+    }
+
+(* child.ts update: the opencode/session/child_update params. *)
+let child_update_params ~root_session_id child event =
+  obj
+    ([
+       ("rootSessionId", str root_session_id);
+       ("childSessionId", str child.child_id);
+       ("parentSessionId", str child.parent_id);
+       ("depth", int child.depth);
+     ]
+    |> opt_field "title" (Option.map str child.child_title)
+    |> fun fields ->
+    fields
+    @
+    match event with
+    | Child_update update ->
+        [ ("type", str "update"); ("update", update) ]
+    | Child_status { status; error } ->
+        [ ("type", str "status"); ("status", str status) ]
+        @
+        match error with
+        | Some (type_, message) ->
+            [
+              ( "error",
+                obj [ ("type", str type_); ("message", str message) ] );
+            ]
+        | None -> [])
+
+let child_update_notification ~root_session_id child event =
+  obj
+    [
+      ("jsonrpc", str "2.0");
+      ("method", str child_update_method);
+      ("params", child_update_params ~root_session_id child event);
+    ]
+
+(* --- replay (acp/replay.ts updates) --- *)
+
+(* History updates for one stored message: user text, assistant
+   text/reasoning (ordinals count reasoning parts only) and tool
+   call + terminal update, completed enriched with diffs. *)
+let replay_updates ~cwd (message : Message.t) : Json.t list =
+  match message with
+  | Message.User { base; text; _ } ->
+      [ user_message_chunk ~message_id:base.id text ]
+  | Message.Assistant { base; content; _ } ->
+      let reasoning_total =
+        List.fold_left
+          (fun acc part ->
+            match part with Message.Reasoning _ -> acc + 1 | _ -> acc)
+          0 content
+      in
+      ignore reasoning_total;
+      let ordinal = ref (-1) in
+      List.concat_map
+        (fun part ->
+          match part with
+          | Message.Text { text; _ } ->
+              [ agent_message_chunk ~message_id:base.id text ]
+          | Message.Reasoning { text; _ } ->
+              incr ordinal;
+              [
+                agent_thought_chunk ~message_id:base.id ~ordinal:!ordinal
+                  text;
+              ]
+          | Message.Compaction_part _ -> []
+          | Message.Tool { id; name; state; _ } ->
+              let input_fields, metadata =
+                match state with
+                | Message.Streaming _ -> ([], None)
+                | Message.Running { input; metadata; _ } ->
+                    (input, Some metadata)
+                | Message.Completed { input; metadata; _ } ->
+                    (input, metadata)
+                | Message.Error { input; metadata; _ } -> (input, metadata)
+              in
+              let input = Message.Object input_fields in
+              let call =
+                pending_tool_call ~cwd ~tool_call_id:id ~tool_name:name
+                  ~input:(Some input)
+              in
+              (match state with
+              | Message.Streaming _ -> [ call ]
+              | Message.Running _ ->
+                  [
+                    call;
+                    running_tool_update ~cwd ~tool_call_id:id
+                      ~tool_name:name ~input:(Some input);
+                  ]
+              | Message.Completed { content; _ } ->
+                  [
+                    call;
+                    with_completed_diffs ~cwd
+                      { tool_name = name; input = Some input; metadata }
+                      (completed_tool_update ~cwd ~tool_call_id:id
+                         ~tool_name:name ~input:(Some input) ~metadata ~content);
+                  ]
+              | Message.Error { error; content; _ } ->
+                  [
+                    call;
+                    error_tool_update ~cwd ~tool_call_id:id ~tool_name:name
+                      ~input:(Some input) ~metadata
+                      ~content:(Option.value content ~default:[])
+                      ~error:error.Message.message;
+                  ]))
+        content
+  | _ -> []
+
+let replay_history ~cwd session =
+  List.concat_map (replay_updates ~cwd) (Session.history session)
+
 let permission_reply_of_response response =
   match field "outcome" response with
   | Some outcome
@@ -1555,13 +1740,20 @@ let get_existing server params =
                      ~directory:known_cwd)
               else Ok (attach server session cwd additional)))
 
-let load_session server params =
+(* session/load replays history as session/update notifications
+   before the response (replay.ts history); resume does not. *)
+let load_session server ~emit params =
+  match get_existing server params with
+  | Error e -> Error e
+  | Ok attached ->
+      List.iter emit (replay_history ~cwd:attached.cwd attached.session);
+      Ok (obj [ ("configOptions", arr (server.config_options attached)) ])
+
+let resume_session server params =
   match get_existing server params with
   | Error e -> Error e
   | Ok attached ->
       Ok (obj [ ("configOptions", arr (server.config_options attached)) ])
-
-let resume_session = load_session
 
 let fork_session server params =
   match get_existing server params with
@@ -1759,7 +1951,7 @@ let handle server message =
         Ok (initialize_result ~version:server.version params)
     | Some "authenticate" -> authenticate params
     | Some "session/new" -> new_session server params
-    | Some "session/load" -> load_session server params
+    | Some "session/load" -> load_session server ~emit params
     | Some "session/list" -> list_sessions server params
     | Some "session/delete" -> delete_session server params
     | Some "session/resume" -> resume_session server params

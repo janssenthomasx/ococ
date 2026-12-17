@@ -1018,6 +1018,7 @@ type artifact_record = {
      a read leaves out from them. *)
   files : (string * string) list;
   manifest : Json.t;
+  receipt : Json.t option;
 }
 
 let artifact_record_db : Sqlite_store.t option ref = ref None
@@ -1045,10 +1046,12 @@ let artifact_record_json record =
               record.files) );
        ("manifest", record.manifest);
      ]
-    @
-    match record.session_id with
-    | Some session_id -> [ ("sessionID", Json.String session_id) ]
-    | None -> [])
+    @ (match record.session_id with
+       | Some session_id -> [ ("sessionID", Json.String session_id) ]
+       | None -> [])
+    @ match record.receipt with
+      | Some receipt -> [ ("receipt", receipt) ]
+      | None -> [])
 
 let artifact_record_of_json json =
   let string name =
@@ -1085,6 +1088,7 @@ let artifact_record_of_json json =
                    | _ -> None)
                  fields
            | _ -> []);
+        receipt = Json.find "receipt" json;
         manifest =
           Option.value (Json.find "manifest" json)
             ~default:
@@ -1280,13 +1284,36 @@ let require_support (provider : Artifact_provider.provider) needs visibility
                    capable)
             ^ "."))
 
-let artifact_publish_input (env : env) ~entry ~assets id title :
-    Artifact_provider.publish_input =
+(* Published files that are not public assets: the manifest file
+   itself is neither asset nor server file; everything outside the
+   assets folder is the server bundle (artifact.ts readBundle). *)
+let bundle_server_files (bundle : Server_gap.artifact_bundle) =
+  let assets = bundle_assets bundle in
+  List.filter
+    (fun (path, _) ->
+      path <> Server_gap.artifact_manifest_file
+      && not (List.mem_assoc path assets)
+      &&
+      match bundle.manifest.assets with
+      | None -> false
+      | Some folder ->
+          not
+            (String.length path > String.length folder + 1
+            && String.sub path 0 (String.length folder + 1) = folder ^ "/"))
+    bundle.published
+
+let artifact_publish_input (env : env) ~bundle ~visibility ~destination
+    ?receipt id title : Artifact_provider.publish_input =
   {
     Artifact_provider.id;
     title;
-    entry;
-    assets;
+    entry = bundle.Server_gap.entry;
+    visibility;
+    destination;
+    manifest = Server_gap.manifest_json bundle.manifest;
+    assets = bundle_assets bundle;
+    server_files = bundle_server_files bundle;
+    receipt;
     session_id = Some env.session_id;
   }
 
@@ -1384,6 +1411,8 @@ let artifact_via_provider (env : env) path input =
       time_updated = now;
       files = bundle.published;
       manifest = Server_gap.manifest_json bundle.manifest;
+      receipt =
+        (match existing with Some record -> record.receipt | None -> None);
     }
   in
   match path with
@@ -1434,10 +1463,8 @@ let artifact_via_provider (env : env) path input =
                                    in
                                    match
                                      provider.create
-                                       (artifact_publish_input env
-                                          ~entry:bundle.entry
-                                          ~assets:(bundle_assets bundle) id
-                                          title)
+                                       (artifact_publish_input env ~bundle
+                                          ~visibility ~destination id title)
                                    with
                                    | Error message ->
                                        provider_failed provider message
@@ -1583,10 +1610,14 @@ let artifact_via_provider (env : env) path input =
                                            match
                                              provider.update id
                                                (artifact_publish_input env
-                                                  ~entry:bundle.entry
-                                                  ~assets:
-                                                    (bundle_assets bundle) id
-                                                  title)
+                                                  ~bundle ~visibility
+                                                  ~destination
+                                                  ?receipt:
+                                                    (match existing with
+                                                    | Some record ->
+                                                        record.receipt
+                                                    | None -> None)
+                                                  id title)
                                            with
                                            | Error message ->
                                                provider_failed provider
@@ -1655,6 +1686,7 @@ let artifact_via_provider (env : env) path input =
                              manifest =
                                Server_gap.manifest_json
                                  Server_gap.empty_manifest;
+                             receipt = None;
                            },
                            live_files,
                            "live" )
