@@ -101,7 +101,13 @@ let () =
     (fun cmd ->
       let _, action = Tui_app.submit_prompt (fresh ()) cmd in
       match action with Tui_app.Command _ -> () | _ -> assert false)
-    [ "/undo"; "/redo"; "/copy"; "/reload" ];
+    [ "/copy"; "/reload" ];
+  (* undo/redo stage/clear the revert internally *)
+  List.iter
+    (fun cmd ->
+      let _, action = Tui_app.submit_prompt (fresh ()) cmd in
+      assert (action = Tui_app.Continue))
+    [ "/undo"; "/redo" ];
   (* compact/diff/plugins/stats/terminal open dedicated panels *)
   List.iter
     (fun cmd ->

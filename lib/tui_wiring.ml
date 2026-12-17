@@ -14,6 +14,10 @@
 
 let timing_log = Tui_util.timing_log
 
+(* app.exit requested mid-turn: deferred until the turn settles,
+   then unwinds the loop *)
+exception Exit_loop
+
 (* --- snapshot data fed to Tui_app --- *)
 
 type data = {
@@ -1355,14 +1359,31 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       | exception End_of_file -> 0
       | line ->
           let text = String.trim line in
-          if text <> "" then begin
-            Session.add_user session text;
-            let live, _ =
-              Tui_live.drive ~transport !state.live text
-            in
-            state := { !state with live }
-          end;
-          lines ()
+          if text = "" then lines ()
+          else
+            (* same admission as the tty loop: slash commands
+               dispatch (session.clear/new switch the live
+               session) and prompts are admitted to the CURRENT
+               session, never the startup-captured one *)
+            let next, action = Tui_app.submit_prompt !state text in
+            state := next;
+            match action with
+            | Tui_app.Exit -> 0
+            | Tui_app.Submit prompt ->
+                let next, _ =
+                  Tui_app.drive ~transport !state prompt
+                in
+                state := next;
+                lines ()
+            | Tui_app.Activate_session session_id -> (
+                (match hooks.on_activate_session !state session_id with
+                 | Some session ->
+                     state := Tui_app.switch_session !state session
+                 | None -> ());
+                lines ())
+            | Tui_app.Command command ->
+                if hooks.on_command command then lines () else 0
+            | _ -> lines ()
     in
     lines ()
   end
@@ -1834,14 +1855,133 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       | None -> `End
     in
     let drive prompt =
-      let poll_interrupt _ =
+      (* mid-turn terminal events step the drive state itself:
+         typing, queueing, dialogs and tab clicks survive stream
+         renders; surface-moving actions are deferred by
+         Tui_app.drive and applied below once the turn settles *)
+      let poll_event drive_state =
         if Tui_notty.reader_pending !reader then begin
           let event = next_event () in
-          let next, action = Tui_app.step_term_event !state event in
+          let next, action = Tui_app.step_term_event drive_state event in
+          Mutex.lock draw_mutex;
           state := next;
-          action = Tui_app.Interrupt
+          Mutex.unlock draw_mutex;
+          (next, action)
         end
-        else false
+        else (drive_state, Tui_app.Continue)
+      in
+      let on_pending_action action pending_state =
+        state := pending_state;
+        (match action with
+         | Tui_app.Exit -> raise Exit_loop
+         | Tui_app.Activate_session session_id -> (
+             match hooks.on_activate_session !state session_id with
+             | Some session ->
+                 state := Tui_app.switch_session !state session
+             | None -> ())
+         | Tui_app.Command command ->
+             let starts prefix =
+               String.length command > String.length prefix
+               && String.sub command 0 (String.length prefix) = prefix
+             in
+             if command = "session.fork" || starts "session.fork:" then begin
+               let before =
+                 if command = "session.fork" then None
+                 else
+                   Some
+                     (String.sub command 13
+                        (String.length command - 13))
+               in
+               match hooks.on_fork !state before with
+               | Ok (forked, restored) ->
+                   state :=
+                     Tui_app.fork_settled !state forked
+                       ~restored_prompt:restored
+               | Error message ->
+                   state := Tui_app.fork_failed !state message
+             end
+             else if starts "session.revert:" then begin
+               let message_id =
+                 String.sub command 15 (String.length command - 15)
+               in
+               match hooks.on_revert !state message_id with
+               | Ok restored ->
+                   state :=
+                     Tui_app.revert_settled !state
+                       ~restored_prompt:restored
+               | Error message ->
+                   state :=
+                     Tui_app.show_toast !state
+                       (Tui_screens.toast_make
+                          ~variant:Tui_screens.Toast_error
+                          ~duration_ms:5000 message)
+             end
+             else ignore (hooks.on_command command)
+         | Tui_app.Shell_command command -> ignore (hooks.on_shell command)
+         | Tui_app.Terminal_input bytes -> (
+             match !pty_current with
+             | Some id -> ignore (Pty.write pty_registry id bytes)
+             | None -> ())
+         | Tui_app.Model_selected value -> hooks.on_model_selected value
+         | Tui_app.Agent_selected value -> hooks.on_agent_selected value
+         | Tui_app.Theme_selected value -> hooks.on_theme_selected value
+         | Tui_app.Variant_selected variant ->
+             let tui = (!state).live.app.tui in
+             if tui.Tui.provider <> "" && tui.Tui.model <> "" then
+               Model_preference.save_variant
+                 {
+                   Model_preference.provider_id = tui.Tui.provider;
+                   model_id = tui.Tui.model;
+                 }
+                 variant
+         | Tui_app.Setting_changed (id, value) ->
+             hooks.on_setting_changed id value
+         | Tui_app.Mcp_toggle name ->
+             hooks.on_mcp_toggle name;
+             state := Tui_app.mcp_settled !state name
+         | Tui_app.Rename_submit (session_id, title) ->
+             ignore (hooks.on_rename_submit session_id title)
+         | Tui_app.Session_delete session_id ->
+             ignore (hooks.on_session_delete session_id)
+         | Tui_app.Session_pin_toggle session_id ->
+             hooks.on_session_pin_toggle session_id
+         | Tui_app.Session_all_projects all_projects ->
+             hooks.on_session_all_projects all_projects
+         | Tui_app.Open_selected target -> (
+             match hooks.on_open_selected target with
+             | Some session ->
+                 state := Tui_app.switch_session !state session
+             | None -> ())
+         | Tui_app.Open_editor text -> (
+             let result =
+               Tui_input.open_editor ~cwd:directory ~suspend:suspend_term
+                 ~resume:resume_term text
+             in
+             match result with
+             | Ok content ->
+                 state :=
+                   {
+                     !state with
+                     input =
+                       Tui_input.apply_editor_result !state.input content;
+                   }
+             | Error _ -> ())
+         | Tui_app.Connect_selected value ->
+             state := hooks.on_connect_selected !state value
+         | Tui_app.Connect_prompt_warning ->
+             state := hooks.on_connect_prompt_warning !state
+         | ( Tui_app.Connect_method_selected _
+           | Tui_app.Connect_key_submit _
+           | Tui_app.Connect_account_activate _
+           | Tui_app.Connect_account_rename _
+           | Tui_app.Connect_account_delete _
+           | Tui_app.Connect_oauth_open _
+           | Tui_app.Connect_oauth_copy _
+           | Tui_app.Connect_oauth_complete _
+           | Tui_app.Connect_form_answer _ ) as connect_action ->
+             state := hooks.on_connect_action !state connect_action
+         | _ -> ());
+        !state
       in
       (* Permission footer: the transport blocks in [ask] while
          the footer is up; drive terminal events here until the
@@ -1893,7 +2033,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                 state := s;
                 Mutex.unlock draw_mutex;
                 draw ())
-              ~ask ~poll_interrupt ~transport !state prompt)
+              ~ask ~poll_event ~on_pending_action ~transport !state
+              prompt)
       in
       state := next
     in
@@ -3053,9 +3194,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              loop ()
        in
        loop ()
-     with e ->
-       cleanup ();
-       raise e);
+     with
+     | Exit_loop -> ()
+     | e ->
+         cleanup ();
+         raise e);
     cleanup ();
     0
   end

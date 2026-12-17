@@ -136,7 +136,10 @@ type state = {
   theme_name : string;
   theme_mode : Tui_theme.mode;
   theme_error : string option;
-  queued : string list;
+  (* prompts queued mid-turn, tagged with the session they were
+     typed for: a switch must neither drop them nor run them
+     against the wrong session's history *)
+  queued : (string * string) list;
   paste_buffer : string;
   debug_copied : bool;
   mcp_loading : string list;
@@ -956,7 +959,6 @@ let switch_session state (session : Session.t) =
       dialog = None;
       panel = None;
       transcript_offset = None;
-      queued = [];
       debug_copied = false;
       rename_text = "";
       rename_cursor = 0;
@@ -1904,6 +1906,37 @@ let plugin_toggle_revert state id =
   { state with plugin_disabled = disabled }
 
 
+(* Admission-time revert commit (revert.ts commit on the next
+   prompt): a staged revert truncates history at its boundary
+   before the new prompt is appended, so the request never
+   carries the reverted conversation. The TUI stages reverts on
+   the session object (hooks use a throwaway deep state), so
+   this is the commit point for the TUI path; server admission
+   commits through Session_deep. *)
+let commit_staged_revert (session : Session.t) =
+  match session.Session.revert with
+  | None -> ()
+  | Some revert ->
+      let history = Session.history session in
+      let rec find index = function
+        | [] -> None
+        | message :: rest ->
+            if Message.id message = revert.Session.messageID then Some index
+            else find (index + 1) rest
+      in
+      (match find 0 history with
+       | Some index ->
+           session.Session.messages_rev <-
+             List.rev (List.filteri (fun i _ -> i < index) history)
+       | None -> ());
+      session.Session.revert <- None;
+      Session.touch session
+
+let admit_user state text =
+  let session = (tui state).Tui.session in
+  commit_staged_revert session;
+  Session.add_user session text
+
 (* Command dispatch: commands this layer can perform itself
    (dialogs, sidebar, composer, theme, exit, editor) are done;
    everything else is returned for the caller, as Tui_live does. *)
@@ -1937,6 +1970,81 @@ let rec dispatch_command state command =
         Continue )
   | "session.timeline" -> (open_dialog state Timeline, Continue)
   | "session.fork" -> (open_dialog state Fork, Continue)
+  | "session.undo" ->
+      (* session.undo: stage a revert at the last user message
+         before the current boundary (repeated undo walks back),
+         restoring its prompt to the composer. The truncation
+         itself commits at the next prompt admission. *)
+      if is_running state then (state, Continue)
+      else
+        let session = (tui state).Tui.session in
+        let history = Session.history session in
+        let boundary =
+          match session.Session.revert with
+          | None -> List.length history
+          | Some revert ->
+              let rec find index = function
+                | [] -> List.length history
+                | message :: rest ->
+                    if Message.id message = revert.Session.messageID then index
+                    else find (index + 1) rest
+              in
+              find 0 history
+        in
+        let rec last_user index = function
+          | [] -> None
+          | message :: rest ->
+              if index >= boundary then None
+              else
+                match last_user (index + 1) rest with
+                | Some _ as found -> found
+                | None ->
+                    if Message.type_name message = "user" then Some message
+                    else None
+        in
+        (match last_user 0 history with
+         | None -> (state, Continue)
+         | Some message ->
+             session.Session.revert <-
+               Some
+                 {
+                   Session.messageID = Message.id message;
+                   partID = None;
+                   snapshot = None;
+                   files = None;
+                 };
+             Session.touch session;
+             ( revert_settled state
+                 ~restored_prompt:(Tui_feature.restored_prompt_text message),
+               Continue ))
+  | "session.redo" ->
+      (* session.redo: clear the staged revert; the restored
+         prompt leaves the composer so resubmitting cannot
+         duplicate it against the restored history *)
+      let session = (tui state).Tui.session in
+      (match session.Session.revert with
+       | None -> (state, Continue)
+       | Some revert ->
+           let restored =
+             Session.history session
+             |> List.find_opt (fun message ->
+                    Message.id message = revert.Session.messageID)
+             |> Option.map Tui_feature.restored_prompt_text
+             |> Option.join
+           in
+           session.Session.revert <- None;
+           Session.touch session;
+           let state =
+             match restored with
+             | Some text when String.trim state.input.Tui_input.text = text ->
+                 {
+                   state with
+                   input =
+                     Tui_input.create ~width:state.input.Tui_input.width ();
+                 }
+             | _ -> state
+           in
+           (state, Continue))
   | "session.compact" -> (open_panel state Compact, Continue)
   | "diff.open" ->
       (* deactivated feature plugin: its command/slot is gone *)
@@ -1983,7 +2091,9 @@ let rec dispatch_command state command =
       if text = "" then (state, Continue)
       else
         ( { state with
-            queued = state.queued @ [ text ];
+            queued =
+              state.queued
+              @ [ (Session.id (tui state).Tui.session, text) ];
             input = Tui_input.create ~width:state.input.Tui_input.width ();
           },
           Continue )
@@ -2824,12 +2934,13 @@ let submit_prompt_inner state text =
     (* runtime.queue: a prompt submitted mid-turn queues, it does
        not start a parallel turn *)
     ( { state with
-        queued = state.queued @ [ text ];
+        queued =
+          state.queued @ [ (Session.id (tui state).Tui.session, text) ];
         transcript_offset = None;
       },
       Continue )
   else begin
-    Session.add_user (tui state).Tui.session text;
+    admit_user state text;
     let app = state.live.app in
     let tui =
       { app.tui with placeholder_index = app.tui.placeholder_index + 1 }
@@ -3006,48 +3117,233 @@ let diff_base_timeout state =
   | Some (due, _, _) -> Some (max 0.01 (due -. Unix.gettimeofday ()))
   | None -> None
 
-(* After a turn settles, the next queued prompt submits at once. *)
+(* After a turn settles, the next queued prompt submits at once:
+   only the head, and only when it was typed for the session now
+   current -- a prompt queued for another session stays held
+   until that session is current again. *)
 let dequeue state =
   match state.queued with
-  | [] -> (state, Continue)
-  | text :: rest -> submit_prompt { state with queued = rest } text
+  | (session_id, text) :: rest
+    when session_id = Session.id (tui state).Tui.session ->
+      submit_prompt { state with queued = rest } text
+  | _ -> (state, Continue)
 
 let finish_turn state =
-  let live, error = Tui_live.finish_turn state.live in
-  let state = { state with live } in
-  match error with
-  | Some _ -> (state, Continue)
-  | None -> dequeue state
+  let live, _error = Tui_live.finish_turn state.live in
+  dequeue { state with live }
 
 let fail_turn state message =
   let live, _ = Tui_live.fail_turn state.live message in
-  ({ state with live }, Continue)
+  dequeue { state with live }
 
 let interrupt_turn state =
   dequeue { state with live = Tui_live.interrupt_turn state.live }
 
 (* Synchronous drive with a mock/real transport, draining the
-   queue; on_render sees the composed app state. *)
-let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ~transport state
-    prompt =
+   queue; on_render sees the composed app state.
+
+   Terminal events arriving mid-turn go through [poll_event],
+   which steps the DRIVE state (not a side copy): typed text,
+   queued prompts and dialog state survive stream renders
+   instead of being overwritten by the next frame. Actions that
+   would move the surface off the running session (tab/session
+   activation, session.new/clear, fork, commands, exit, ...)
+   are deferred until the turn settles and its queued prompts
+   for this session have run, then applied in order through
+   [on_pending_action]; prompts queued after a switch was
+   requested are retagged to the switch target so they run
+   against that session, never the running one. The queue
+   drains after every settle -- error and interrupt included --
+   so a queued prompt cannot be overtaken by a newer one. *)
+let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
+    ?on_pending_action ~transport state prompt =
   let state = ref state in
+  let pending : [ `Switch of Session.t | `Action of action ] list ref =
+    ref []
+  in
+  let switch_target : string option ref = ref None in
+  let apply_pending () =
+    let actions = !pending in
+    pending := [];
+    switch_target := None;
+    List.iter
+      (fun pending_action ->
+        state :=
+          match pending_action with
+          | `Switch session -> switch_session !state session
+          | `Action action -> (
+              match on_pending_action with
+              | Some apply -> apply action !state
+              | None -> !state))
+      actions;
+    (* prompts queued for a fork carry the placeholder target;
+       they belong to whatever session the pending actions
+       landed on *)
+    let current = Session.id (tui !state).Tui.session in
+    state :=
+      {
+        !state with
+        queued =
+          List.map
+            (fun (session_id, text) ->
+              if session_id = "" then (current, text)
+              else (session_id, text))
+            !state.queued;
+      }
+  in
   let rec run prompt =
+    let drive_session = (tui !state).Tui.session in
+    let poll_interrupt live =
+      match poll_event with
+      | None -> (
+          match poll_interrupt with
+          | Some poll -> poll live
+          | None -> false)
+      | Some poll_event ->
+          let before = !state in
+          let next, action = poll_event before in
+          let next =
+            if
+              Session.id (tui next).Tui.session
+              <> Session.id drive_session
+            then begin
+              pending := !pending @ [ `Switch (tui next).Tui.session ];
+              switch_target := Some (Session.id (tui next).Tui.session);
+              (* keep rendering/settling against the running
+                 session until the deferred switch applies *)
+              let app = next.live.app in
+              {
+                next with
+                live =
+                  {
+                    next.live with
+                    app =
+                      {
+                        app with
+                        tui = { app.tui with Tui.session = drive_session };
+                      };
+                  };
+              }
+            end
+            else next
+          in
+          let next =
+            match action with
+            | Continue | Interrupt | Permission_reply _ -> next
+            | Activate_session session_id ->
+                pending := !pending @ [ `Action action ];
+                switch_target := Some session_id;
+                next
+            | Command command
+              when command = "session.fork"
+                   || (String.length command > 13
+                       && String.sub command 0 13 = "session.fork:") ->
+                pending := !pending @ [ `Action action ];
+                switch_target := Some "";
+                next
+            | _ ->
+                pending := !pending @ [ `Action action ];
+                next
+          in
+          let next =
+            match !switch_target with
+            | None -> next
+            | Some target ->
+                let known = List.length before.queued in
+                {
+                  next with
+                  queued =
+                    List.mapi
+                      (fun index (session_id, text) ->
+                        if index >= known then (target, text)
+                        else (session_id, text))
+                      next.queued;
+                }
+          in
+          state := next;
+          action = Interrupt
+    in
     let live, result =
       Tui_live.drive
         ~on_render:(fun live ->
+          (* selection changes made mid-turn (model/agent dialog,
+             cycle keys) live in the drive state; the stream
+             state's copy is the turn's own and must not clobber
+             them, or the queued prompt runs on the old model *)
+          let current = tui !state in
+          let app = live.Tui_live.app in
+          let live =
+            {
+              live with
+              Tui_live.app =
+                {
+                  app with
+                  tui =
+                    {
+                      app.tui with
+                      Tui.agent = current.Tui.agent;
+                      model = current.Tui.model;
+                      provider = current.Tui.provider;
+                      variant = current.Tui.variant;
+                      model_label = current.Tui.model_label;
+                      provider_label = current.Tui.provider_label;
+                    };
+                };
+            }
+          in
           state := { !state with live };
           on_render !state)
-        ?ask ?poll_interrupt ~transport !state.live prompt
+        ?ask ~poll_interrupt ~transport !state.live prompt
     in
-    state := { !state with live };
-    match (result, !state.queued) with
-    | Ok (), text :: rest ->
+    let current = tui !state in
+    let app = live.Tui_live.app in
+    state :=
+      {
+        !state with
+        live =
+          {
+            live with
+            Tui_live.app =
+              {
+                app with
+                tui =
+                  {
+                    app.tui with
+                    Tui.agent = current.Tui.agent;
+                    model = current.Tui.model;
+                    provider = current.Tui.provider;
+                    variant = current.Tui.variant;
+                    model_label = current.Tui.model_label;
+                    provider_label = current.Tui.provider_label;
+                  };
+              };
+          };
+      };
+    match !state.queued with
+    | (session_id, text) :: rest
+      when session_id = Session.id drive_session ->
         state := { !state with queued = rest };
-        Session.add_user (tui !state).Tui.session text;
+        admit_user !state text;
         state :=
           { !state with live = Tui_live.begin_turn !state.live text };
         run text
-    | _ -> result
+    | _ ->
+        if !pending <> [] then begin
+          apply_pending ();
+          match !state.queued with
+          | (session_id, text) :: rest
+            when session_id = Session.id (tui !state).Tui.session ->
+              state := { !state with queued = rest };
+              admit_user !state text;
+              state :=
+                {
+                  !state with
+                  live = Tui_live.begin_turn !state.live text;
+                };
+              run text
+          | _ -> result
+        end
+        else result
   in
   let result = run prompt in
   (!state, result)

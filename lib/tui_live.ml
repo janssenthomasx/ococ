@@ -59,6 +59,12 @@ type permission_footer = {
 
 type state = {
   app : Tui_notty.app;
+  (* the session/agent/model the running turn was admitted with:
+     switching session or selection mid-turn must not move the
+     settle (or its attribution) to the new target *)
+  turn_session : Session.t option;
+  turn_agent : string;
+  turn_model : Message.model_ref;
   phase : phase;
   turn : Turn.state option;
   frame : int;
@@ -80,6 +86,10 @@ type action =
 let create ?width ?height tui =
   {
     app = Tui_notty.create_app ?width ?height tui;
+    turn_session = None;
+    turn_agent = tui.Tui.agent;
+    turn_model =
+      { Message.id = tui.Tui.model; providerID = tui.Tui.provider; variant = tui.Tui.variant };
     phase = Idle;
     turn = None;
     frame = 0;
@@ -93,6 +103,14 @@ let create ?width ?height tui =
 let of_app app =
   {
     app;
+    turn_session = None;
+    turn_agent = app.tui.Tui.agent;
+    turn_model =
+      {
+        Message.id = app.tui.Tui.model;
+        providerID = app.tui.Tui.provider;
+        variant = app.tui.Tui.variant;
+      };
     phase = Idle;
     turn = None;
     frame = 0;
@@ -128,6 +146,9 @@ let request_of_prompt state prompt =
 let begin_turn ?(now = Unix.gettimeofday ()) state _prompt =
   {
     state with
+    turn_session = Some state.app.tui.session;
+    turn_agent = state.app.tui.agent;
+    turn_model = model_ref state;
     phase = Running;
     turn = Some (Turn.empty ());
     frame = 0;
@@ -150,8 +171,8 @@ let live_message state =
   | None -> None
   | Some turn ->
       Some
-        (Message.assistant ~agent:state.app.tui.agent
-           ~model:(model_ref state) (Turn.content turn))
+        (Message.assistant ~agent:state.turn_agent ~model:state.turn_model
+           (Turn.content turn))
 
 let started_ms state =
   Option.map (fun started -> Int64.of_float (started *. 1000.)) state.started_at
@@ -162,7 +183,10 @@ let duration_ms ?(now = Unix.gettimeofday ()) state =
   | Some started -> Some (int_of_float ((now -. started) *. 1000.))
 
 let settle state message =
-  ignore (Session.add_message state.app.tui.session message);
+  let session =
+    Option.value state.turn_session ~default:state.app.tui.session
+  in
+  ignore (Session.add_message session message);
   {
     state with
     phase = Idle;
@@ -186,7 +210,7 @@ let finish_turn state =
               ?time_first_token:turn.Turn.time_first_token
               ?time_streamed:turn.Turn.time_streamed
               ~time_completed:(Message.now_ms ())
-              ~agent:state.app.tui.agent ~model:(model_ref state)
+              ~agent:state.turn_agent ~model:state.turn_model
               (Turn.content turn)
           in
           ({ (settle state assistant) with last_error = Some message },
@@ -211,7 +235,7 @@ let finish_turn state =
               ?time_first_token:result.Turn.time_first_token
               ?time_streamed:result.Turn.time_streamed
               ~time_completed:(Message.now_ms ())
-              ~agent:state.app.tui.agent ~model:(model_ref state)
+              ~agent:state.turn_agent ~model:state.turn_model
               result.Turn.content
           in
           let state = settle state assistant in
@@ -233,7 +257,7 @@ let fail_turn state message =
           ?time_first_token:turn.Turn.time_first_token
           ?time_streamed:turn.Turn.time_streamed
           ~time_completed:(Message.now_ms ())
-          ~agent:state.app.tui.agent ~model:(model_ref state)
+          ~agent:state.turn_agent ~model:state.turn_model
           (Turn.content turn)
       in
       ({ (settle state assistant) with last_error = Some message },
@@ -259,7 +283,7 @@ let interrupt_turn state =
           ?time_first_token:turn.Turn.time_first_token
           ?time_streamed:turn.Turn.time_streamed
           ~time_completed:(Message.now_ms ())
-          ~agent:state.app.tui.agent ~model:(model_ref state)
+          ~agent:state.turn_agent ~model:state.turn_model
           (Turn.content turn)
       in
       settle state assistant
@@ -1363,13 +1387,29 @@ let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled
         ?color_enabled session
     in
     let state = ref (create tui) in
+    let session = ref session in
     let rec lines () =
       match input_line stdin with
       | exception End_of_file -> 0
       | line ->
           let text = String.trim line in
-          if text <> "" then begin
-            Session.add_user session text;
+          if text = "/clear" || text = "/new" then begin
+            (* session.clear/session.new: fresh session, same
+               project/location; never send the command itself or
+               the old history to the model *)
+            let fresh =
+              Session.create_new
+                ~projectID:!session.Session.projectID
+                ~location:!session.Session.location ()
+            in
+            session := fresh;
+            let app = !state.app in
+            state :=
+              create
+                { app.tui with Tui.session = fresh; input = "" }
+          end
+          else if text <> "" then begin
+            Session.add_user !session text;
             let next, _ = drive ~transport !state text in
             state := next
           end;

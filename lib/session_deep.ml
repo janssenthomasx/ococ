@@ -770,7 +770,29 @@ let clear_revert state store ~session_id =
 let commit_revert state store ~session_id =
   if is_active state session_id then Error Revert_busy
   else
-    match revert_of state session_id with
+    (* fall back to the staged revert on the session object: the
+       TUI stages through a throwaway deep state, so this state's
+       table may not hold it, but the boundary is recorded on the
+       session and admission must still truncate there *)
+    let staged =
+      match revert_of state session_id with
+      | Some _ as found -> found
+      | None -> (
+          match Session_store.get store session_id with
+          | Some session -> (
+              match session.Session.revert with
+              | Some revert ->
+                  Some
+                    {
+                      message_id = revert.Session.messageID;
+                      snapshot = revert.Session.snapshot;
+                      files =
+                        Option.value revert.Session.files ~default:[];
+                    }
+              | None -> None)
+          | None -> None)
+    in
+    match staged with
     | None -> Ok ()
     | Some revert -> (
         match Session_store.get store session_id with
