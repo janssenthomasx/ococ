@@ -2200,7 +2200,7 @@ let stream ?on_event ?(include_raw = false) config request =
                       code = None;
                       retry_after_ms = None;
                       body = None;
-                      http = None;
+                      http = None; cause = None;
                     })
               ~on_event:emit
         | Meta_messages -> (
