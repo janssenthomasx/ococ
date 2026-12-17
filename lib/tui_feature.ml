@@ -414,6 +414,66 @@ let jump_hunk ~anchors ~selected ~scroll_top offset =
     List.rev sorted
     |> List.find_opt (fun (_, _, line) -> line < content_top)
 
+(* Split view (patch-diff.tsx view=split): old/new columns side
+   by side. Within a hunk, a run of deletions pairs line-by-line
+   with the following run of additions (shorter side blank),
+   context lines appear in both columns, file/hunk headers span
+   the full width. Columns are half the pane width each. *)
+let split_diff_lines ~width lines =
+  let half = max 1 ((width - 3) / 2) in
+  let pad text =
+    let text = Tui.truncate half text in
+    text ^ String.make (max 0 (half - Tui.text_width text)) ' '
+  in
+  let pair left right = pad left ^ " │ " ^ pad right in
+  let is_del line =
+    starts_with line "-" && not (starts_with line "---")
+  in
+  let is_add line =
+    starts_with line "+" && not (starts_with line "+++")
+  in
+  let rec go acc = function
+    | [] -> List.rev acc
+    | line :: rest when is_del line ->
+        let rec take pred taken = function
+          | l :: tail when pred l -> take pred (l :: taken) tail
+          | tail -> (List.rev taken, tail)
+        in
+        let dels, rest = take is_del [] (line :: rest) in
+        let adds, rest = take is_add [] rest in
+        let rows =
+          List.init (max (List.length dels) (List.length adds)) (fun i ->
+              pair
+                (Option.value (List.nth_opt dels i) ~default:"")
+                (Option.value (List.nth_opt adds i) ~default:""))
+        in
+        go (List.rev_append rows acc) rest
+    | line :: rest when is_add line ->
+        let rec take taken = function
+          | l :: tail when is_add l -> take (l :: taken) tail
+          | tail -> (List.rev taken, tail)
+        in
+        let adds, rest = take [] (line :: rest) in
+        go
+          (List.rev_append (List.map (pair "") adds) acc)
+          rest
+    | line :: rest
+      when starts_with line "diff --git" || starts_with line "---"
+           || starts_with line "+++" || starts_with line "@@"
+           || starts_with line "index " || starts_with line "new file"
+           || starts_with line "deleted file" || line = "" ->
+        go (line :: acc) rest
+    | line :: rest ->
+        (* context line: both columns *)
+        let text =
+          if starts_with line " " then
+            String.sub line 1 (String.length line - 1)
+          else line
+        in
+        go (pair text text :: acc) rest
+  in
+  go [] lines
+
 (* ---------- plugins dialog (plugins.tsx) ---------- *)
 
 type plugin_entry = {
@@ -480,14 +540,14 @@ let visible_plugin_entries ~show_internal entries =
       show_internal || not entry.internal || entry.status = "failed")
     entries
 
-(* Server entries from Plugin.info inventory (plugin.list):
-   packages without a server part are dropped unless failed. *)
+(* Entries from Plugin.info inventory (plugins.tsx): a package
+   with a TUI part gets a TUI row (external list), a package with
+   a server part (or failed) gets a Server row; both parts = both
+   rows, as the original TUI registry and plugin.list are separate
+   inventories over the same packages. *)
 let plugin_entries_of_infos (infos : Plugin.info list) =
   infos
-  |> List.filter (fun (info : Plugin.info) ->
-         info.features.server
-         || match info.state with Plugin.Failed _ -> true | Active -> false)
-  |> List.map (fun (info : Plugin.info) ->
+  |> List.concat_map (fun (info : Plugin.info) ->
          let target, version, outdated, updating, package_target, local =
            match info.source with
            | Plugin.Package { target; version; outdated; updating } ->
@@ -501,22 +561,40 @@ let plugin_entries_of_infos (infos : Plugin.info list) =
            | Plugin.Active -> ("active", None)
            | Plugin.Failed { error; _ } -> ("failed", Some error)
          in
-         {
-           key =
-             "server:"
-             ^ (match info.id with Some id -> id | None -> target);
-           runtime = `Server;
-           internal = info.source = Plugin.Builtin;
-           id = info.id;
-           target;
-           status;
-           error;
-           version;
-           outdated;
-           updating;
-           local;
-           package_target;
-         })
+         let base =
+           {
+             key = "";
+             runtime = `Server;
+             internal = info.source = Plugin.Builtin;
+             id = info.id;
+             target;
+             status;
+             error;
+             version;
+             outdated;
+             updating;
+             local;
+             package_target;
+           }
+         in
+         let label = match info.id with Some id -> id | None -> target in
+         (if info.features.tui then
+            [
+              {
+                base with
+                key = "tui:" ^ label;
+                runtime = `Tui;
+                version = None;
+                outdated = false;
+                updating = false;
+                package_target = None;
+              };
+            ]
+          else [])
+         @
+         if info.features.server || status = "failed" then
+           [ { base with key = "server:" ^ label } ]
+         else [])
 
 (* Built-in TUI feature plugins registered by the original
    (feature-plugins/system + home); opencode.plugins itself is
@@ -831,16 +909,21 @@ let update_notification_text notification =
 (* Cell grid fed by pty output. Handles printable UTF-8, CR/LF/
    BS/TAB/BEL, CSI cursor movement/erase/insert/delete lines and
    chars, scroll regions ignored, OSC/DCS/APC strings skipped,
-   SGR ignored (theme palette is applied by the pane chrome).
+   SGR tracked per cell, OSC 0/2 title captured.
    Scrollback keeps the last [scrollback] lines above the grid. *)
+(* cell = text + SGR parameter string ("" = default); the pane
+   re-emits SGR runs so program colors survive (terminal-pane.tsx
+   theme palette is the terminal default fg/bg) *)
 type vt = {
   mutable cols : int;
   mutable rows : int;
-  mutable grid : string array array;
+  mutable grid : (string * string) array array;
   mutable cx : int;
   mutable cy : int;
   mutable scrollback : string list;
   mutable pending : string;
+  mutable sgr : string;
+  mutable title : string option;
 }
 
 let vt_create ~cols ~rows =
@@ -848,7 +931,9 @@ let vt_create ~cols ~rows =
   {
     cols;
     rows;
-    grid = Array.init rows (fun _ -> Array.make cols " ");
+    grid = Array.init rows (fun _ -> Array.make cols (" ", ""));
+    sgr = "";
+    title = None;
     cx = 0;
     cy = 0;
     scrollback = [];
@@ -860,7 +945,7 @@ let vt_resize vt ~cols ~rows =
   let grid =
     Array.init rows (fun y ->
         Array.init cols (fun x ->
-            if y < vt.rows && x < vt.cols then vt.grid.(y).(x) else " "))
+            if y < vt.rows && x < vt.cols then vt.grid.(y).(x) else (" ", "")))
   in
   vt.cols <- cols;
   vt.rows <- rows;
@@ -869,7 +954,9 @@ let vt_resize vt ~cols ~rows =
   vt.cy <- min vt.cy (rows - 1)
 
 let vt_scroll_up vt =
-  let top = String.concat "" (Array.to_list vt.grid.(0)) in
+  let top =
+    String.concat "" (Array.to_list (Array.map fst vt.grid.(0)))
+  in
   vt.scrollback <- vt.scrollback @ [ top ];
   if List.length vt.scrollback > 1000 then
     vt.scrollback <-
@@ -878,7 +965,7 @@ let vt_scroll_up vt =
   for y = 0 to vt.rows - 2 do
     vt.grid.(y) <- vt.grid.(y + 1)
   done;
-  vt.grid.(vt.rows - 1) <- Array.make vt.cols " "
+  vt.grid.(vt.rows - 1) <- Array.make vt.cols (" ", "")
 
 let vt_newline vt =
   if vt.cy >= vt.rows - 1 then vt_scroll_up vt else vt.cy <- vt.cy + 1
@@ -889,9 +976,9 @@ let vt_put vt text =
     vt.cx <- 0;
     vt_newline vt
   end;
-  vt.grid.(vt.cy).(vt.cx) <- text;
+  vt.grid.(vt.cy).(vt.cx) <- (text, vt.sgr);
   for i = 1 to width - 1 do
-    if vt.cx + i < vt.cols then vt.grid.(vt.cy).(vt.cx + i) <- ""
+    if vt.cx + i < vt.cols then vt.grid.(vt.cy).(vt.cx + i) <- ("", vt.sgr)
   done;
   vt.cx <- vt.cx + width;
   if vt.cx >= vt.cols then begin
@@ -901,7 +988,7 @@ let vt_put vt text =
 
 let vt_erase_line vt from to_ =
   for x = max 0 from to min (vt.cols - 1) to_ do
-    vt.grid.(vt.cy).(x) <- " "
+    vt.grid.(vt.cy).(x) <- (" ", "")
   done
 
 let vt_csi vt params final =
@@ -946,16 +1033,16 @@ let vt_csi vt params final =
       | 0 ->
           vt_erase_line vt vt.cx (vt.cols - 1);
           for y = vt.cy + 1 to vt.rows - 1 do
-            vt.grid.(y) <- Array.make vt.cols " "
+            vt.grid.(y) <- Array.make vt.cols (" ", "")
           done
       | 1 ->
           vt_erase_line vt 0 vt.cx;
           for y = 0 to vt.cy - 1 do
-            vt.grid.(y) <- Array.make vt.cols " "
+            vt.grid.(y) <- Array.make vt.cols (" ", "")
           done
       | _ ->
           for y = 0 to vt.rows - 1 do
-            vt.grid.(y) <- Array.make vt.cols " "
+            vt.grid.(y) <- Array.make vt.cols (" ", "")
           done;
           vt.scrollback <- [])
   | 'K' -> (
@@ -969,7 +1056,7 @@ let vt_csi vt params final =
         for y = vt.rows - 1 downto vt.cy + 1 do
           vt.grid.(y) <- vt.grid.(y - 1)
         done;
-        vt.grid.(vt.cy) <- Array.make vt.cols " "
+        vt.grid.(vt.cy) <- Array.make vt.cols (" ", "")
       done
   | 'M' ->
       let n = arg 0 1 in
@@ -977,25 +1064,30 @@ let vt_csi vt params final =
         for y = vt.cy to vt.rows - 2 do
           vt.grid.(y) <- vt.grid.(y + 1)
         done;
-        vt.grid.(vt.rows - 1) <- Array.make vt.cols " "
+        vt.grid.(vt.rows - 1) <- Array.make vt.cols (" ", "")
       done
   | 'P' ->
       let n = arg 0 1 in
       for x = vt.cx to vt.cols - 1 do
         vt.grid.(vt.cy).(x) <-
-          (if x + n < vt.cols then vt.grid.(vt.cy).(x + n) else " ")
+          (if x + n < vt.cols then vt.grid.(vt.cy).(x + n) else (" ", ""))
       done
   | '@' ->
       let n = arg 0 1 in
       for x = vt.cols - 1 downto vt.cx do
         vt.grid.(vt.cy).(x) <-
-          (if x - n >= vt.cx then vt.grid.(vt.cy).(x - n) else " ")
+          (if x - n >= vt.cx then vt.grid.(vt.cy).(x - n) else (" ", ""))
       done
   | 'X' -> vt_erase_line vt vt.cx (vt.cx + arg 0 1 - 1)
   | 'S' ->
       for _ = 1 to arg 0 1 do
         vt_scroll_up vt
       done
+  | 'm' ->
+      (* SGR: 0/empty resets, otherwise accumulate parameters *)
+      if params = "" || params = "0" then vt.sgr <- ""
+      else if vt.sgr = "" then vt.sgr <- params
+      else vt.sgr <- vt.sgr ^ ";" ^ params
   | 's' -> ()
   | 'u' -> ()
   | _ -> ()
@@ -1051,7 +1143,32 @@ let vt_feed vt input =
               else incr j
             done;
             (match !stop with
-             | Some next -> i := next
+             | Some next ->
+                 (* OSC 0/2 sets the terminal title *)
+                 if text.[!i + 1] = ']' then begin
+                   let body =
+                     String.sub text (!i + 2) (max 0 (next - !i - 3))
+                   in
+                   let body =
+                     if
+                       String.length body >= 2
+                       && String.sub body (String.length body - 2) 2
+                          = "\027\\"
+                     then String.sub body 0 (String.length body - 2)
+                     else body
+                   in
+                   match String.index_opt body ';' with
+                   | Some sep
+                     when String.sub body 0 sep = "0"
+                          || String.sub body 0 sep = "2" ->
+                       let title =
+                         String.sub body (sep + 1)
+                           (String.length body - sep - 1)
+                       in
+                       if title <> "" then vt.title <- Some title
+                   | _ -> ()
+                 end;
+                 i := next
              | None ->
                  vt.pending <- String.sub text !i (n - !i);
                  i := n)
@@ -1063,7 +1180,7 @@ let vt_feed vt input =
             else i := !i + 3
         | 'c' ->
             for y = 0 to vt.rows - 1 do
-              vt.grid.(y) <- Array.make vt.cols " "
+              vt.grid.(y) <- Array.make vt.cols (" ", "")
             done;
             vt.cx <- 0;
             vt.cy <- 0;
@@ -1114,11 +1231,40 @@ let vt_feed vt input =
 let vt_lines vt =
   Array.to_list vt.grid
   |> List.map (fun row ->
-         let line = String.concat "" (Array.to_list row) in
+         let line =
+           String.concat "" (Array.to_list (Array.map fst row))
+         in
          let rec trim_end i =
            if i > 0 && line.[i - 1] = ' ' then trim_end (i - 1) else i
          in
          String.sub line 0 (trim_end (String.length line)))
+
+let vt_title vt = vt.title
+
+(* Styled lines: SGR runs re-emitted as ANSI, reset at line end
+   when a run is open. Plain text equals vt_lines. *)
+let vt_styled_lines vt =
+  Array.to_list vt.grid
+  |> List.map (fun row ->
+         let buf = Buffer.create 128 in
+         let current = ref "" in
+         Array.iter
+           (fun (text, sgr) ->
+             if sgr <> !current then begin
+               Buffer.add_string buf
+                 (if sgr = "" then "\027[0m"
+                  else "\027[0;" ^ sgr ^ "m");
+               current := sgr
+             end;
+             Buffer.add_string buf text)
+           row;
+         if !current <> "" then Buffer.add_string buf "\027[0m";
+         let line = Buffer.contents buf in
+         let plain = String.concat "" (Array.to_list (Array.map fst row)) in
+         let rec trim_end i =
+           if i > 0 && plain.[i - 1] = ' ' then trim_end (i - 1) else i
+         in
+         if trim_end (String.length plain) = 0 then "" else line)
 
 let vt_cursor vt = (vt.cx, vt.cy)
 

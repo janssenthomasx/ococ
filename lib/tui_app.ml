@@ -1302,10 +1302,13 @@ let close_terminal_pane state =
   { state with terminal_active = false; terminal_screen = None }
 
 let feed_terminal state output =
-  (match state.terminal_screen with
-   | Some screen -> Tui_feature.vt_feed screen output
-   | None -> ());
-  state
+  match state.terminal_screen with
+  | Some screen ->
+      Tui_feature.vt_feed screen output;
+      (match Tui_feature.vt_title screen with
+       | Some title -> { state with terminal_title = title }
+       | None -> state)
+  | None -> state
 
 let resize_terminal state ~cols ~rows =
   (match state.terminal_screen with
@@ -1346,6 +1349,16 @@ let set_plugin_checking state checking =
 
 let set_plugin_updating state keys = { state with plugin_updating = keys }
 
+(* plugins.tsx toggle failure: registration state is unchanged,
+   so the optimistic disabled flip rolls back. *)
+let plugin_toggle_revert state id =
+  let disabled =
+    if List.mem id state.plugin_disabled then
+      List.filter (fun x -> x <> id) state.plugin_disabled
+    else id :: state.plugin_disabled
+  in
+  { state with plugin_disabled = disabled }
+
 
 (* Command dispatch: commands this layer can perform itself
    (dialogs, sidebar, composer, theme, exit, editor) are done;
@@ -1363,9 +1376,16 @@ let rec dispatch_command state command =
   | "session.timeline" -> (open_dialog state Timeline, Continue)
   | "session.fork" -> (open_dialog state Fork, Continue)
   | "session.compact" -> (open_panel state Compact, Continue)
-  | "diff.open" -> (open_panel state Diff, Continue)
+  | "diff.open" ->
+      (* deactivated feature plugin: its command/slot is gone *)
+      if List.mem "opencode.diff" state.plugin_disabled then
+        (state, Continue)
+      else (open_panel state Diff, Continue)
   | "plugins.list" -> (open_panel state Plugins, Continue)
-  | "stats.open" -> (open_panel state Stats, Continue)
+  | "stats.open" ->
+      if List.mem "opencode.stats" state.plugin_disabled then
+        (state, Continue)
+      else (open_panel state Stats, Continue)
   | "session.terminal" ->
       ( open_panel
           {
@@ -3555,7 +3575,8 @@ let content_lines ?color ~width ~height state =
          logo gap when an update is available/installed and not
          dismissed (routes/home.tsx) *)
       let update_line =
-        if state.update_dismissed then []
+        if state.update_dismissed
+           || List.mem "opencode.home" state.plugin_disabled then []
         else
           match
             Tui_screens.update_notification_of_state
@@ -3633,21 +3654,8 @@ let diff_body state =
   Tui_feature.diff_body_lines ~files:state.screens.diff_files
     ~visible:(diff_visible_files state) ~reviewed:state.diff_reviewed
 
-let split_transform lines =
-  let rec go acc = function
-    | [] -> List.rev acc
-    | line :: rest
-      when String.length line > 0 && line.[0] = '-'
-           && not (Tui_feature.starts_with line "---") -> (
-        match rest with
-        | next :: rest'
-          when String.length next > 0 && next.[0] = '+'
-               && not (Tui_feature.starts_with next "+++") ->
-            go ((line ^ " │ " ^ next) :: acc) rest'
-        | _ -> go (line :: acc) rest)
-    | line :: rest -> go (line :: acc) rest
-  in
-  go [] lines
+let split_transform ~width lines =
+  Tui_feature.split_diff_lines ~width lines
 
 let diff_panel_lines ~width ~height state =
   let files = state.screens.diff_files in
@@ -3710,18 +3718,18 @@ let diff_panel_lines ~width ~height state =
          | None -> "")
         reviewed_count (List.length files)
     in
-    let body, _, _ = diff_body state in
-    let body =
-      if state.diff_view = "split" && width >= 100 then
-        split_transform body
-      else body
-    in
     let show_tree =
       Tui_feature.show_file_tree state.diff_tree (List.length files)
       && width >= 110
     in
     let tree_width =
       if show_tree then max 30 (min 40 (width / 4)) else 0
+    in
+    let body, _, _ = diff_body state in
+    let body =
+      if state.diff_view = "split" && width >= 100 then
+        split_transform ~width:(width - tree_width) body
+      else body
     in
     let tree_lines =
       if not show_tree then []
@@ -3920,7 +3928,7 @@ let terminal_pane_lines ~width ~height state =
     | Some failure -> [ failure ]
     | None -> (
         match state.terminal_screen with
-        | Some screen -> Tui_feature.vt_lines screen
+        | Some screen -> Tui_feature.vt_styled_lines screen
         | None -> [])
   in
   let lines = ("┃ " ^ title) :: List.map (fun line -> " " ^ line) body in
@@ -4073,10 +4081,18 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         }
       in
       let content = (layout state).content_width in
-      ( { state with
+      let state =
+        {
+          state with
           input = { state.input with width = input_width_of content };
-        },
-        Continue )
+        }
+      in
+      let state =
+        if state.terminal_active then
+          resize_terminal state ~cols:width ~rows:(max 1 (height - 1))
+        else state
+      in
+      (state, Continue)
   | `End -> (state, Exit)
   | `Mouse (kind, (x, y), _) ->
       (* Mouse layer (dialog-select onMouseMove/Down/Up, dialog.tsx
@@ -4383,7 +4399,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                  && not (is_running state)
                in
                let update_click =
-                 if not home || state.update_dismissed then None
+                 if
+                 not home || state.update_dismissed
+                 || List.mem "opencode.home" state.plugin_disabled
+               then None
                  else
                    match
                      Tui_screens.update_notification_of_state
@@ -4419,6 +4438,59 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                             | _ -> None))
                    | None -> None
                in
+               (* reasoning group onMouseUp toggle
+                  (group-view.tsx): click the collapsed/expanded
+                  Thought row to flip its disclosure *)
+               let thought_click =
+                 if update_click <> None then None
+                 else
+                   let lines =
+                     render_lines ~color:false ~width:w ~height:h state
+                   in
+                   let is_thought line =
+                     let rec contains j =
+                       j + 9 <= String.length line
+                       && (String.sub line j 9 = "+ Thought"
+                           || String.sub line j 9 = "- Thought"
+                           || contains (j + 1))
+                     in
+                     contains 0
+                   in
+                   let rows =
+                     List.mapi (fun i line -> (i, line)) lines
+                     |> List.filter (fun (_, line) -> is_thought line)
+                     |> List.map fst
+                   in
+                   match
+                     List.mapi (fun i row -> (i, row)) rows
+                     |> List.find_opt (fun (_, row) -> row = y)
+                     |> Option.map fst
+                   with
+                   | None -> None
+                   | Some ordinal ->
+                       List.nth_opt
+                         (Tui_message.reasoning_group_keys
+                            (Session.history (tui state).Tui.session))
+                         ordinal
+               in
+               match thought_click with
+               | Some key ->
+                   let groups = state.live.expanded_reasoning_groups in
+                   let groups =
+                     if List.mem key groups then
+                       List.filter (fun k -> k <> key) groups
+                     else key :: groups
+                   in
+                   ( {
+                       state with
+                       live =
+                         {
+                           state.live with
+                           expanded_reasoning_groups = groups;
+                         };
+                     },
+                     Continue )
+               | None -> (
                match update_click with
                | Some notification ->
                    if notification.remote then
@@ -4456,7 +4528,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                        (match action with
                         | Some label -> (state, Toast_action label)
                         | None -> (state, Continue))
-                   | _ -> (state, Continue))))
+                   | _ -> (state, Continue)))))
            | _ -> (
            (* toast hover pauses, click activates (ui/toast.tsx) *)
            match Tui_pixel.toast_box ~theme ~width:w state.toast_queue with
@@ -6357,7 +6429,10 @@ let cursor_of_state state =
            autocomplete/composer + prompt padding row *)
         let logo = if height state < 12 then 0 else 4 in
         let update_rows =
-          if state.update_dismissed then 0
+          if
+            state.update_dismissed
+            || List.mem "opencode.home" state.plugin_disabled
+          then 0
           else
             match
               Tui_screens.update_notification_of_state

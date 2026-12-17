@@ -334,7 +334,7 @@ type hooks = {
   on_plugin_action : string -> (unit, string) result;
   (* diff-viewer source switch: files + source detail *)
   on_diff_source :
-    string -> Tui_feature.diff_file list * string option;
+    Tui_app.state -> string -> Tui_feature.diff_file list * string option;
 }
 
 let default_hooks =
@@ -372,7 +372,7 @@ let default_hooks =
               (Tui_feature.message_copy_text message)
         | None -> false);
     on_plugin_action = (fun _ -> Ok ());
-    on_diff_source = (fun _ -> ([], None));
+    on_diff_source = (fun _ _ -> ([], None));
   }
 
 (* Real hooks over a Tui_data.env: settings/experiments persist to
@@ -469,36 +469,15 @@ let hooks_of_env (env : Tui_data.env) =
         | Error (Session_deep.Revert_message_not_found id) ->
             Error ("Message not found: " ^ id));
     on_diff_source =
-      (fun mode ->
-        let git args =
-          let command =
-            Printf.sprintf "git -C %s %s 2>/dev/null"
-              (Filename.quote env.directory) args
-          in
-          match Unix.open_process_in command with
-          | exception _ -> ""
-          | channel ->
-              let buffer = Buffer.create 8192 in
-              (try
-                 while true do
-                   Buffer.add_channel buffer channel 8192
-                 done
-               with End_of_file -> ());
-              ignore (Unix.close_process_in channel);
-              Buffer.contents buffer
+      (fun state mode ->
+        let turn_files =
+          if mode = "turn" then
+            Tui_data.turn_files_of_messages ~directory:env.directory
+              (Session.history (Tui_app.tui state).Tui.session)
+          else []
         in
-        match mode with
-        | "working" ->
-            ( Tui_feature.parse_patch (git "diff --no-color -U12 HEAD"),
-              Some "vs HEAD" )
-        | "committed" ->
-            ( Tui_feature.parse_patch
-                (git "diff --no-color -U12 HEAD^ HEAD"),
-              Some "vs HEAD^" )
-        | "turn" -> ([], None)
-        | _ ->
-            ( Tui_feature.parse_patch (git "diff --no-color -U12 HEAD"),
-              Some "vs HEAD" ));
+        Tui_data.diff_files_of_source ~directory:env.directory ~mode
+          ~turn_files ());
   }
 
 (* Drop-in for Tui_live.run: same transport, same non-tty line
@@ -655,6 +634,15 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Some event ->
          let next, action = Tui_app.step_term_event !state event in
          state := next;
+         (match event with
+          | `Resize (width, height) when !state.Tui_app.terminal_active -> (
+              match !pty_current with
+              | Some id ->
+                  ignore
+                    (Pty.update pty_registry id ~title:None
+                       ~size:(Some (max 1 (width - 2), max 1 (height - 1))))
+              | None -> ())
+          | _ -> ());
          match action with
          | Tui_app.Exit -> ()
          | Continue | Interrupt | Permission_reply _ -> loop ()
@@ -727,6 +715,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                (match hooks.on_plugin_action command with
                 | Ok () -> ()
                 | Error message ->
+                    if starts "plugins.toggle:" then
+                      state :=
+                        Tui_app.plugin_toggle_revert !state
+                          (arg "plugins.toggle:");
                     let message =
                       if starts "plugins.toggle:" then
                         "Failed to update plugin " ^ arg "plugins.toggle:"
@@ -742,7 +734,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              end
              else if starts "diff.source:" then begin
                let files, detail =
-                 hooks.on_diff_source (arg "diff.source:")
+                 hooks.on_diff_source !state (arg "diff.source:")
                in
                state :=
                  {

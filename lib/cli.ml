@@ -6921,38 +6921,47 @@ let plugins_of_ctx ctx =
         | _ -> None)
       entries
   in
+  let info_of_local path =
+    if is_directory path then
+      {
+        Plugin.id = Some (Plugin.package_id path);
+        source = Plugin.Local path;
+        features =
+          Plugin.features_of_entrypoints (Plugin.resolve_entrypoints path);
+        state = Plugin.Active;
+      }
+    else
+      (* a discovered/configured source file is a server plugin *)
+      {
+        Plugin.id = None;
+        source = Plugin.Local path;
+        features = { Plugin.no_features with server = true };
+        state = Plugin.Active;
+      }
+  in
   let info_of_target target =
     let resolved =
       Plugin.resolve_target ~config_directory:paths.config target
     in
-    let source =
-      if is_directory resolved || Sys.file_exists resolved then
-        Plugin.Local resolved
-      else
-        Plugin.Package
-          { target; version = None; outdated = false; updating = false }
-    in
-    {
-      Plugin.id = None;
-      source;
-      features = Plugin.no_features;
-      state = Plugin.Active;
-    }
+    if is_directory resolved || Sys.file_exists resolved then
+      info_of_local resolved
+    else
+      {
+        Plugin.id = None;
+        source =
+          Plugin.Package
+            { target; version = None; outdated = false; updating = false };
+        (* config plugin entries are server plugins until the
+           installed package entrypoints say otherwise *)
+        features = { Plugin.no_features with server = true };
+        state = Plugin.Active;
+      }
   in
   let discovered =
     Plugin.discover_in paths.config
     @ Plugin.discover_in (Filename.concat (Sys.getcwd ()) ".opencode")
   in
-  List.map info_of_target operations
-  @ List.map
-      (fun path ->
-        {
-          Plugin.id = None;
-          source = Plugin.Local path;
-          features = Plugin.no_features;
-          state = Plugin.Active;
-        })
-      discovered
+  List.map info_of_target operations @ List.map info_of_local discovered
 
 (* Plugins panel rows (feature-plugins/system/plugins.tsx):
    the same inventory the plugin list command prints. *)
@@ -7072,6 +7081,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
            ~screens:
              (Tui_data.screens_of_env
                 ~plugin_lines:(plugin_panel_lines ctx)
+                ~plugin_infos:(plugins_of_ctx ctx)
                 ~terminal_lines:(terminal_panel_lines ()) env)
            ~usage_view:(Tui_data.usage_view_of_env env)
            ~settings_stored:(Tui_data.settings_stored_of_env env)

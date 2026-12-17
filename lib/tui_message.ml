@@ -1420,14 +1420,18 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
 
 (* config session.thinking defaults to "hide"
    (routes/session/index.tsx thinkingMode) *)
+let reasoning_group_key message_id index =
+  message_id ^ ":" ^ string_of_int index
+
 let message_lines ?(color = true) ?(theme = Tui_theme.default)
-    ?(thinking = Hide) ?(expanded_reasoning = false) ?(markdown = Rendered)
+    ?(thinking = Hide) ?(expanded_reasoning = false)
+    ?(expanded_groups = []) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
     ?duration ~width (message : Message.t) =
   match message with
   | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
   | Message.Assistant { content; base; time_completed; _ } ->
-      let rec render acc = function
+      let rec render index acc = function
         | [] -> List.concat (List.rev acc)
         | Message.Reasoning _ :: _ as rest
           when thinking = Hide && not expanded_reasoning ->
@@ -1437,19 +1441,31 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
               | tail -> (List.rev group, tail)
             in
             let group, tail = take [] rest in
-            render
-              (reasoning_group_lines ~color ~theme ~animations ~frame
-                 ?message_completed:time_completed
-                 ~message_created:base.time_created ~width group
-              :: acc)
-              tail
+            let expanded =
+              List.mem (reasoning_group_key base.id index) expanded_groups
+            in
+            let lines =
+              if expanded then
+                List.concat_map
+                  (fun part ->
+                    reasoning_part_lines ~color ~theme ~thinking
+                      ~expanded:true ~markdown ~animations ~frame
+                      ?message_completed:time_completed
+                      ~message_created:base.time_created ~width part)
+                  group
+              else
+                reasoning_group_lines ~color ~theme ~animations ~frame
+                  ?message_completed:time_completed
+                  ~message_created:base.time_created ~width group
+            in
+            render (index + List.length group) (lines :: acc) tail
         | Message.Text { text; _ } :: tail ->
-            render
+            render (index + 1)
               (text_part_lines ~color ~theme ~mode:markdown ~width text
               :: acc)
               tail
         | (Message.Reasoning _ as part) :: tail ->
-            render
+            render (index + 1)
               (reasoning_part_lines ~color ~theme ~thinking
                  ~expanded:expanded_reasoning ~markdown ~animations ~frame
                  ?message_completed:time_completed
@@ -1457,13 +1473,13 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
               :: acc)
               tail
         | (Message.Tool _ as part) :: tail ->
-            render
+            render (index + 1)
               (tool_part_lines ~color ~theme ~animations ~frame ~width part
               :: acc)
               tail
-        | Message.Compaction_part _ :: tail -> render acc tail
+        | Message.Compaction_part _ :: tail -> render (index + 1) acc tail
       in
-      let parts = render [] content in
+      let parts = render 0 [] content in
       parts
       @ assistant_footer_lines ~color ~theme ~agent_index ?model_name
           ?duration ~width message
@@ -1585,11 +1601,69 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
             ^ styled ~color theme.Tui_theme.text_feedback_error.base
                 ("Error: " ^ error.message) ])
 
-let render_messages ?color ?theme ?thinking ?expanded_reasoning ?markdown
-    ?animations ?frame ?agent_index ?model_name ?duration ~width messages =
+(* Reasoning group keys in transcript order (group-view.tsx
+   disclosure ids): one per consecutive reasoning run, merging
+   runs that continue across an assistant-message boundary with
+   nothing between them (grouping/session.ts adjacent thoughts). *)
+let reasoning_group_keys messages =
+  let keys = ref [] in
+  let prev_open = ref false in
+  List.iter
+    (fun message ->
+      match message with
+      | Message.Assistant { content; base; _ } ->
+          List.iteri
+            (fun index part ->
+              match part with
+              | Message.Reasoning { text; _ } ->
+                  if reasoning_content text = "" then ()
+                  else if not !prev_open then begin
+                    keys := reasoning_group_key base.id index :: !keys;
+                    prev_open := true
+                  end
+              | _ -> prev_open := false)
+            content
+      | _ -> prev_open := false)
+    messages;
+  List.rev !keys
+
+let render_messages ?color ?theme ?thinking ?expanded_reasoning
+    ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ~width messages =
+  let thinking_mode = Option.value thinking ~default:Hide in
+  (* Global grouping: an assistant message ending in reasoning
+     followed by one starting with reasoning is one group; render
+     the merged run once (in the first message) and drop the
+     continuation run from the next. *)
+  let rec merge acc = function
+    | Message.Assistant a :: (Message.Assistant b :: rest as tail)
+      when thinking_mode = Hide
+           && (match List.rev a.content with
+               | Message.Reasoning _ :: _ -> true
+               | _ -> false)
+           && (match b.content with
+               | Message.Reasoning _ :: _ -> true
+               | _ -> false) ->
+        let rec take group = function
+          | (Message.Reasoning _ as part) :: tail -> take (part :: group) tail
+          | tail -> (List.rev group, tail)
+        in
+        let group, b_rest = take [] b.content in
+        let merged =
+          Message.Assistant { a with content = a.content @ group }
+        in
+        let b' = Message.Assistant { b with content = b_rest } in
+        ignore tail;
+        merge acc (merged :: b' :: rest)
+    | message :: rest -> merge (message :: acc) rest
+    | [] -> List.rev acc
+  in
+  let messages =
+    if thinking_mode = Hide then merge [] messages else messages
+  in
   messages
   |> List.concat_map (fun message ->
-         message_lines ?color ?theme ?thinking ?expanded_reasoning ?markdown
-           ?animations ?frame ?agent_index ?model_name ?duration ~width
-           message
+         message_lines ?color ?theme ?thinking ?expanded_reasoning
+           ~expanded_groups ?markdown ?animations ?frame ?agent_index
+           ?model_name ?duration ~width message
          @ [ "" ])

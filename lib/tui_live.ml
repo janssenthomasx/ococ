@@ -44,6 +44,7 @@ type state = {
   interrupt_armed_at : float option;
   permission : permission_footer option;
   last_error : string option;
+  expanded_reasoning_groups : string list;
 }
 
 type action =
@@ -64,6 +65,7 @@ let create ?width ?height tui =
     interrupt_armed_at = None;
     permission = None;
     last_error = None;
+    expanded_reasoning_groups = [];
   }
 
 let of_app app =
@@ -76,6 +78,7 @@ let of_app app =
     interrupt_armed_at = None;
     permission = None;
     last_error = None;
+    expanded_reasoning_groups = [];
   }
 
 let is_running state = state.phase = Running
@@ -434,6 +437,7 @@ let transcript_lines ?color ~width ~height state =
   else
     Tui_message.render_messages ~color ~theme:tui.theme
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+      ~expanded_groups:state.expanded_reasoning_groups
       ~frame:state.frame ~width history
     @ (match live_message state with
        | None -> []

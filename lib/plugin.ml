@@ -729,6 +729,16 @@ type features = { server : bool; tui : bool; rpc : bool; gui : bool }
 
 let no_features = { server = false; tui = false; rpc = false; gui = false }
 
+(* Plugin.Info features from resolved entrypoints (host.ts):
+   a part exists iff its entrypoint resolved. *)
+let features_of_entrypoints (entrypoints : entrypoints) =
+  {
+    server = entrypoints.server <> None;
+    tui = entrypoints.tui <> None;
+    rpc = entrypoints.rpc <> None;
+    gui = entrypoints.gui <> None;
+  }
+
 type state = Active | Failed of { error : string; ref_ : string option }
 
 type info = {

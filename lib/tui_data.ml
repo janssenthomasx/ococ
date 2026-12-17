@@ -771,6 +771,185 @@ let diff_files_of_directory directory =
       ignore (Unix.close_process_in channel);
       Tui_feature.parse_patch (Buffer.contents buffer)
 
+(* diff-viewer sources (diff-viewer.tsx + vcs.diff modes):
+   working = vs HEAD, branch = merge-base(default branch, HEAD)
+   vs working tree, committed = merge-base vs HEAD, turn =
+   session.diff (files the latest turn touched, vs HEAD).
+   Returns files + source detail ("vs <base>" / "vs HEAD" /
+   "Base not reported" when no base resolves). *)
+let git_text_of directory args =
+  let code, stdout, _ = Worktree.git_run ~cwd:directory args in
+  (code, String.trim stdout)
+
+let diff_base_of directory =
+  let candidates =
+    let code, ref_ =
+      git_text_of directory
+        [ "symbolic-ref"; "--short"; "refs/remotes/origin/HEAD" ]
+    in
+    (if code = 0 && ref_ <> "" then [ ref_ ] else [])
+    @ [ "origin/main"; "origin/master"; "main"; "master" ]
+  in
+  let current =
+    match git_text_of directory [ "branch"; "--show-current" ] with
+    | 0, name when name <> "" -> Some name
+    | _ -> None
+  in
+  List.find_map
+    (fun candidate ->
+      let name =
+        match String.index_opt candidate '/' with
+        | Some i when String.sub candidate 0 i = "origin" ->
+            String.sub candidate (i + 1) (String.length candidate - i - 1)
+        | _ -> candidate
+      in
+      if current = Some name && candidate = name then None
+      else
+        match
+          git_text_of directory
+            [ "rev-parse"; "--verify"; "--quiet"; candidate ^ "^{commit}" ]
+        with
+        | 0, _ -> (
+            match git_text_of directory [ "merge-base"; candidate; "HEAD" ] with
+            | 0, merge_base when merge_base <> "" ->
+                Some (name, merge_base)
+            | _ -> None)
+        | _ -> None)
+    candidates
+
+let diff_files_of_source ~directory ~mode ?(turn_files = []) () =
+  let patch args =
+    let _, stdout, _ = Worktree.git_run ~cwd:directory args in
+    Tui_feature.parse_patch stdout
+  in
+  let untracked_patch files =
+    (* untracked files as added patches (vcs.diff untracked) *)
+    let _, porcelain, _ =
+      Worktree.git_run ~cwd:directory
+        [
+          "status"; "--porcelain=v1"; "--untracked-files=all";
+          "--no-renames"; "-z"; "--"; ".";
+        ]
+    in
+    String.split_on_char '\000' porcelain
+    |> List.filter_map (fun item ->
+           if String.length item >= 4 && String.sub item 0 2 = "??" then
+             let file = String.sub item 3 (String.length item - 3) in
+             if
+               List.exists
+                 (fun (f : Tui_feature.diff_file) -> f.file = file)
+                 files
+             then None
+             else
+               match Tui_effects.read_file (Filename.concat directory file) with
+               | None -> None
+               | Some body ->
+                   let lines = String.split_on_char '\n' body in
+                   let lines =
+                     if body <> "" && body.[String.length body - 1] = '\n'
+                     then
+                       List.filteri
+                         (fun i _ -> i < List.length lines - 1)
+                         lines
+                     else lines
+                   in
+                   Some
+                     {
+                       Tui_feature.file;
+                       patch =
+                         Printf.sprintf
+                           "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n%s"
+                           file file file (List.length lines)
+                           (String.concat ""
+                              (List.map (fun l -> "+" ^ l ^ "\n") lines));
+                       additions = List.length lines;
+                       deletions = 0;
+                       status = "added";
+                     }
+           else None)
+  in
+  match mode with
+  | "working" ->
+      let files = patch [ "diff"; "--no-color"; "-U12"; "HEAD" ] in
+      (files @ untracked_patch files, Some "vs HEAD")
+  | "committed" -> (
+      match diff_base_of directory with
+      | Some (name, merge_base) ->
+          ( patch
+              [ "diff"; "--no-color"; "-U12"; merge_base; "HEAD" ],
+            Some ("vs " ^ name) )
+      | None -> ([], Some "Base not reported"))
+  | "turn" ->
+      let files =
+        if turn_files = [] then []
+        else
+          patch
+            ([ "diff"; "--no-color"; "-U12"; "HEAD"; "--" ]
+            @ List.map (fun f -> ":(literal)" ^ f) turn_files)
+      in
+      let untracked =
+        untracked_patch files
+        |> List.filter (fun (f : Tui_feature.diff_file) ->
+               List.mem f.file turn_files)
+      in
+      (files @ untracked, None)
+  | _ -> (
+      (* branch (default): merge-base vs working tree + untracked *)
+      match diff_base_of directory with
+      | Some (name, merge_base) ->
+          let files = patch [ "diff"; "--no-color"; "-U12"; merge_base ] in
+          (files @ untracked_patch files, Some ("vs " ^ name))
+      | None ->
+          let files = patch [ "diff"; "--no-color"; "-U12"; "HEAD" ] in
+          (files @ untracked_patch files, Some "Base not reported"))
+
+(* session.diff turn files: paths edit/write/patch tools touched
+   in the latest assistant turn (after the last user message),
+   relative to the session directory. *)
+let turn_files_of_messages ~directory messages =
+  let rec last_turn acc = function
+    | [] -> acc
+    | Message.User _ :: rest -> last_turn [] rest
+    | Message.Assistant { content; _ } :: rest ->
+        let files =
+          List.concat_map
+            (function
+              | Message.Tool { name; state; _ }
+                when List.mem name [ "edit"; "write"; "patch"; "apply_patch" ] ->
+                  let input =
+                    match state with
+                    | Message.Running { input; _ }
+                    | Message.Completed { input; _ }
+                    | Message.Error { input; _ } ->
+                        input
+                    | Message.Streaming _ -> []
+                  in
+                  List.filter_map
+                    (fun key ->
+                      match List.assoc_opt key input with
+                      | Some (Message.String path) -> Some path
+                      | _ -> None)
+                    [ "filePath"; "path"; "file" ]
+              | _ -> [])
+            content
+        in
+        last_turn (acc @ files) rest
+    | _ :: rest -> last_turn acc rest
+  in
+  last_turn [] messages
+  |> List.map (fun path ->
+         if Filename.is_relative path then path
+         else
+           let prefix = directory ^ "/" in
+           if
+             String.length path > String.length prefix
+             && String.sub path 0 (String.length prefix) = prefix
+           then
+             String.sub path (String.length prefix)
+               (String.length path - String.length prefix)
+           else path)
+  |> List.sort_uniq String.compare
+
 (* stats page: experimental.session.stats from Jan 1 local,
    tools none. *)
 let stats_input_of_store store =
@@ -791,7 +970,8 @@ let stats_input_of_store store =
   Tui_feature.stats_of_sessions ~from_ms ~to_ms
     (Session_store.list store ~limit:100000 ())
 
-let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
+let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
+    ?(terminal_lines = []) env =
   let config = Tui_effects.load_config (tui_config_path env.paths) in
   let sessions =
     open_sessions_of_store ~directory:env.directory
@@ -801,6 +981,9 @@ let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
          | Some id -> [ id ]
          | None -> [])
       env.store
+  in
+  let diff_files, diff_source_detail =
+    diff_files_of_source ~directory:env.directory ~mode:"branch" ()
   in
   {
     Tui_screens.default_data with
@@ -835,13 +1018,14 @@ let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
     plugin_lines;
     stats_lines = stats_lines_of env.store;
     terminal_lines;
-    diff_files = diff_files_of_directory env.directory;
-    diff_source = "working";
-    diff_source_detail = Some "vs HEAD";
+    diff_files;
+    diff_source = "branch";
+    diff_source_detail;
     plugin_entries =
       Tui_feature.sort_plugin_entries
         (Tui_feature.builtin_plugin_entries
-           ~active:Tui_feature.builtin_tui_plugins);
+           ~active:Tui_feature.builtin_tui_plugins
+        @ Tui_feature.plugin_entries_of_infos plugin_infos);
     stats_input = Some (stats_input_of_store env.store);
   }
 
