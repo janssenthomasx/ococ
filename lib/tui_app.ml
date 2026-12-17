@@ -596,8 +596,22 @@ let open_dialog state kind =
         Tui_dialog.agent_dialog ~theme ~color_enabled
           ~current:tui.Tui.agent state.agents
     | Sessions ->
+        let sessions =
+          if state.sessions = [] then
+            [
+              {
+                Tui_dialog.id = Session.id tui.Tui.session;
+                title =
+                  Option.value tui.Tui.session.Session.title
+                    ~default:"Untitled session";
+                category = "Today";
+                footer = None;
+              };
+            ]
+          else state.sessions
+        in
         Tui_dialog.session_dialog ~theme ~color_enabled
-          ~current:(Session.id tui.Tui.session) state.sessions
+          ~current:(Session.id tui.Tui.session) sessions
     | Connect ->
         Connect.dialog ~theme ~color_enabled state.integrations
     | Variants ->
@@ -978,6 +992,17 @@ let transcript_last state = { state with transcript_offset = None }
 let rec dispatch_command state command =
   match command with
   | "app.exit" -> (state, Exit)
+  | "session.new" | "session.clear" ->
+      let current = (tui state).Tui.session in
+      let fresh =
+        Session.create_new ~location:current.Session.location ()
+      in
+      ( set_toast (switch_session state fresh) (Some "New session"),
+        Continue )
+  | "session.timeline" | "session.fork" ->
+      (open_dialog state Sessions, Continue)
+  | "session.find" ->
+      (set_toast state (Some "Find in session"), Continue)
   | "command.palette.show" -> (open_dialog state Palette, Continue)
   | "model.list" -> (open_dialog state Models, Continue)
   | "agent.list" -> (open_dialog state Agents, Continue)
@@ -1513,7 +1538,7 @@ let select_dialog state kind value =
 
 (* --- submit / turn passthrough --- *)
 
-let submit_prompt state text =
+let submit_prompt_inner state text =
   (* /secret <NAME> [discarded...]: masked write-only entry; only
      the name token is read so a typed value is never echoed or
      stored. /secret remove <NAME> removes. *)
@@ -1564,6 +1589,46 @@ let submit_prompt state text =
        (routes/session toBottom on submit) *)
     ({ state with live; transcript_offset = None }, Submit text)
   end
+
+(* typed slash command (autocomplete dismissed, pasted, or with
+   arguments): dispatch, never send to the model as a prompt *)
+let submit_prompt state text =
+  let trimmed = String.trim text in
+  let slash =
+    if String.length trimmed > 1 && trimmed.[0] = '/' then
+      let body = String.sub trimmed 1 (String.length trimmed - 1) in
+      let name, args =
+        match String.index_opt body ' ' with
+        | Some i ->
+            ( String.sub body 0 i,
+              String.trim
+                (String.sub body (i + 1) (String.length body - i - 1)) )
+        | None -> (body, "")
+      in
+      if name = "secret" then None
+      else
+        match Tui_slash.resolve name with
+        | Some command -> Some (command.Tui_slash.id, args)
+        | None when name = "goal" -> Some ("goal", args)
+        | None -> None
+    else None
+  in
+  match slash with
+  | Some ("session.rename", args) when args <> "" ->
+      (state, Rename_submit (Session.id (tui state).Tui.session, args))
+  | Some ("session.cd", args) ->
+      ( set_toast state
+          (Some
+             (if args = "" then "Usage: /cd <directory>"
+              else "Change working directory: " ^ args)),
+        Command ("session.cd:" ^ args) )
+  | Some ("session.aside", args) ->
+      if args = "" then
+        (set_toast state (Some "Usage: /btw <question>"), Continue)
+      else (open_btw state ~question:args ~answer:"", Command ("btw:" ^ args))
+  | Some ("goal", args) -> (state, Command ("goal:" ^ args))
+  | Some (id, _) -> dispatch_command state id
+  | None -> submit_prompt_inner state text
 
 let on_turn_event state event =
   { state with live = Tui_live.on_turn_event state.live event }

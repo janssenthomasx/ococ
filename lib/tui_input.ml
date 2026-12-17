@@ -647,6 +647,16 @@ let filter_options mode query options =
         else combined)
       query options
     |> List.map (fun i -> arr.(i))
+    |> fun ranked ->
+    (* exact name/alias match ranks first: typing /exit + Enter must
+       run exit, not the fuzzy neighbour (editor/export) *)
+    let exact, rest =
+      List.partition
+        (fun (opt : completion_option) ->
+          opt.value = query || List.mem query opt.aliases)
+        ranked
+    in
+    exact @ rest
   end
 
 let take n list = List.filteri (fun i _ -> i < n) list

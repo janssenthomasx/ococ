@@ -492,7 +492,22 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Shell_command command ->
              ignore (hooks.on_shell command);
              loop ()
-         | Command command -> if hooks.on_command command then loop ()
+         | Command command ->
+             (* visible feedback for commands handled by the caller
+                (compact/undo/redo/copy/terminal/diff/plugins/stats/
+                reload/restart/custom): toast the command title *)
+             let title =
+               match
+                 List.find_opt
+                   (fun c -> c.Tui_slash.id = command)
+                   Tui_slash.registry
+               with
+               | Some c -> c.Tui_slash.title
+               | None -> command
+             in
+             state := Tui_app.set_toast !state (Some title);
+             draw ~force:true ();
+             if hooks.on_command command then loop ()
          | Activate_session session_id ->
              (match hooks.on_activate_session session_id with
               | Some session ->

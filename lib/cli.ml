@@ -6458,14 +6458,20 @@ let root_tui ~directory ~prompt ~session_id ~continue_ =
                 ~scope:Tool_hooks.Env_secret.Project);
           on_command =
             (fun name ->
-              if name = "goal" then
+              if name = "goal" || String.starts_with ~prefix:"goal:" name
+              then
+                let goal_text =
+                  if String.length name > 5 then
+                    String.sub name 5 (String.length name - 5)
+                  else ""
+                in
                 match goal_of ctx with
                 | Some goal ->
                     ignore
                       (Goal_wire.execute goal
                          ~session_id:session.Session.id
                          {
-                           Goal_wire.text = "";
+                           Goal_wire.text = goal_text;
                            files = [];
                            agents = [];
                            skills = [];
