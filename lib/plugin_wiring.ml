@@ -171,6 +171,50 @@ type t = {
   retained : bool ref;
 }
 
+
+(* experimental.artifact reload: the host replays transform
+   callbacks and pushes the fresh provider snapshot through the
+   artifact.reload reverse RPC; the loaded record updates in
+   place and listeners (the cli artifact registry) refresh
+   without waiting for the next refresh_artifact_providers. *)
+let artifact_loaded_by_id : (string, Plugin_js.loaded) Hashtbl.t =
+  Hashtbl.create 8
+
+let artifact_reload_listener : (unit -> unit) option ref = ref None
+
+(* A reload issued from setup arrives before load returns and the
+   plugin is registered; stash its snapshot for registration. *)
+let artifact_reload_pending : (string, Json.t) Hashtbl.t = Hashtbl.create 8
+
+let on_artifact_reload listener = artifact_reload_listener := Some listener
+
+let spawn_host ?runtime () =
+  let on_reverse method_name params =
+    if method_name = "artifact.reload" then begin
+      (match Json.find "pluginID" params with
+       | Some (Json.String plugin_id) -> (
+           match Hashtbl.find_opt artifact_loaded_by_id plugin_id with
+           | Some loaded ->
+               Plugin_js.apply_artifact_reload loaded params;
+               Option.iter (fun listener -> listener ())
+                 !artifact_reload_listener
+           | None -> Hashtbl.replace artifact_reload_pending plugin_id params)
+       | _ -> ());
+      Ok Json.Null
+    end
+    else Error ("Unknown reverse method: " ^ method_name)
+  in
+  Plugin_js.spawn ?runtime ~on_reverse ()
+
+let register_artifact_loaded (loaded : Plugin_js.loaded) =
+  Hashtbl.replace artifact_loaded_by_id loaded.id loaded;
+  match Hashtbl.find_opt artifact_reload_pending loaded.id with
+  | Some params ->
+      Hashtbl.remove artifact_reload_pending loaded.id;
+      Plugin_js.apply_artifact_reload loaded params;
+      Option.iter (fun listener -> listener ()) !artifact_reload_listener
+  | None -> ()
+
 let infos wiring = List.map (fun plugin -> plugin.info) wiring.plugins
 
 let active wiring =
@@ -246,7 +290,7 @@ let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
     | Some host, _ -> Ok host
     | None, Some message -> Error message
     | None, None -> (
-        match Plugin_js.spawn ?runtime () with
+        match spawn_host ?runtime () with
         | Ok spawned ->
             host := Some spawned;
             Ok spawned
@@ -302,6 +346,7 @@ let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
                 with
                 | Error message -> failed message
                 | Ok loaded ->
+                    register_artifact_loaded loaded;
                     let diagnostics = ref [] in
                     let dispose_transforms =
                       Plugin_transform.apply_snapshot registry
@@ -1169,7 +1214,7 @@ let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
     match previous.host with
     | Some _ as found -> found
     | None -> (
-        match Plugin_js.spawn () with Ok host -> Some host | Error _ -> None)
+        match spawn_host () with Ok host -> Some host | Error _ -> None)
   in
   let revision_of (item : plan_item) =
     match entrypoint_of item with

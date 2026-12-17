@@ -3161,7 +3161,15 @@ function makeContext(record, options, location, form) {
       record.artifactProviders.clear();
       record.artifactDefault = undefined;
       for (const e of record.artifactTransforms) e.callback(artifactEditor());
-      await reverse("artifact.reload", { pluginID: record.id }).catch(() => {});
+      await reverse("artifact.reload", {
+        pluginID: record.id,
+        artifactProviders: [...record.artifactProviders.values()].map((d) => ({
+          id: d.id, name: d.name, capabilities: d.capabilities || [],
+          audiences: d.audiences || [], defaultAudience: d.defaultAudience,
+          prompt: d.prompt || "", hasRead: typeof d.read === "function",
+        })),
+        artifactDefault: record.artifactDefault ?? null,
+      }).catch(() => {});
     }),
   };
   return {
@@ -3758,12 +3766,59 @@ type loaded = {
   rpcs : string list;
   commands : command_info list;
   transforms : Json.t;
-  artifact_providers : artifact_provider_info list;
-  artifact_default : string option;
+  (* Mutable: experimental.artifact reload replays the transform
+     callbacks in the host and pushes a fresh snapshot back
+     (artifact.reload reverse RPC). *)
+  mutable artifact_providers : artifact_provider_info list;
+  mutable artifact_default : string option;
 }
 
 let string_field name json =
   match Json.find name json with Some (Json.String s) -> Some s | _ -> None
+
+let artifact_providers_of_json result =
+  let strings name item =
+    match Json.find name item with
+    | Some (Json.Array items) ->
+        List.filter_map
+          (function Json.String value -> Some value | _ -> None)
+          items
+    | _ -> []
+  in
+  match Json.find "artifactProviders" result with
+  | Some (Json.Array items) ->
+      List.filter_map
+        (fun item ->
+          match string_field "id" item with
+          | Some artifact_id ->
+              Some
+                {
+                  artifact_id;
+                  artifact_name =
+                    Option.value (string_field "name" item)
+                      ~default:artifact_id;
+                  capabilities = strings "capabilities" item;
+                  audiences = strings "audiences" item;
+                  default_audience =
+                    Option.value (string_field "defaultAudience" item)
+                      ~default:"local";
+                  prompt =
+                    Option.value (string_field "prompt" item) ~default:"";
+                  has_read =
+                    (match Json.find "hasRead" item with
+                     | Some (Json.Bool value) -> value
+                     | _ -> false);
+                }
+          | None -> None)
+        items
+  | _ -> []
+
+(* artifact.reload reverse RPC: replace a loaded plugin's provider
+   snapshot with the host's replayed transform result. *)
+let apply_artifact_reload (loaded : loaded) params =
+  loaded.artifact_providers <- artifact_providers_of_json params;
+  loaded.artifact_default <- string_field "artifactDefault" params
+
 
 let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
     ?(state = Json.Object []) host ~path =
@@ -3872,45 +3927,7 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
               | Some value -> value
               | None -> Json.Object []
             in
-            let strings name item =
-              match Json.find name item with
-              | Some (Json.Array items) ->
-                  List.filter_map
-                    (function Json.String value -> Some value | _ -> None)
-                    items
-              | _ -> []
-            in
-            let artifact_providers =
-              match Json.find "artifactProviders" result with
-              | Some (Json.Array items) ->
-                  List.filter_map
-                    (fun item ->
-                      match string_field "id" item with
-                      | Some artifact_id ->
-                          Some
-                            {
-                              artifact_id;
-                              artifact_name =
-                                Option.value (string_field "name" item)
-                                  ~default:artifact_id;
-                              capabilities = strings "capabilities" item;
-                              audiences = strings "audiences" item;
-                              default_audience =
-                                Option.value
-                                  (string_field "defaultAudience" item)
-                                  ~default:"local";
-                              prompt =
-                                Option.value (string_field "prompt" item)
-                                  ~default:"";
-                              has_read =
-                                (match Json.find "hasRead" item with
-                                 | Some (Json.Bool value) -> value
-                                 | _ -> false);
-                            }
-                      | None -> None)
-                    items
-              | _ -> []
-            in
+            let artifact_providers = artifact_providers_of_json result in
             let artifact_default = string_field "artifactDefault" result in
             Ok
               {

@@ -179,7 +179,13 @@ type ops = {
   classify_error : Message.error -> Session_runner.provider_error;
   retry_sleep : int -> unit;
   retry_hook :
-    attempt:int -> error:Message.error -> delay_ms:int -> int option;
+    session_id:string ->
+    agent:string ->
+    model:Message.model_ref ->
+    attempt:int ->
+    error:Message.error ->
+    delay_ms:int ->
+    int option;
   (* fitOutput cap for the summary call in flight; the cli's
      summarize reads it into the transport request. *)
   output_cap : int option ref;
@@ -234,7 +240,9 @@ let default_ops ~summarize =
                ])
           error);
     retry_sleep = (fun ms -> Unix.sleepf (float_of_int ms /. 1000.));
-    retry_hook = (fun ~attempt:_ ~error:_ ~delay_ms -> Some delay_ms);
+    retry_hook =
+      (fun ~session_id:_ ~agent:_ ~model:_ ~attempt:_ ~error:_ ~delay_ms ->
+        Some delay_ms);
     output_cap = ref None;
   }
 
@@ -274,7 +282,7 @@ let append_compaction session ~id ~reason ~metadata status =
    [on_delta]; a background summary passes None and streams none.
    [keep_id] is the tail kept beside the summary (undefined for a
    non-idle background summary, whose tail is whatever follows). *)
-let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
+let run_summary ops ~session_id ~agent ~entries ~window ~keep_id ~prompt ~budget
     ~(limit : Compaction.limit) ~model ~estimate:_ ~trigger ~spend ~on_delta =
                (* deliver() inputs (summarize): the unchanged
                   conversation window, the same window without the
@@ -412,8 +420,8 @@ let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
                  | Some delay ->
                      incr retry_attempt;
                      (match
-                        ops.retry_hook ~attempt:!retry_attempt ~error
-                          ~delay_ms:delay
+                        ops.retry_hook ~session_id ~agent ~model
+                          ~attempt:!retry_attempt ~error ~delay_ms:delay
                       with
                       | None -> None
                       | Some override ->
@@ -552,7 +560,7 @@ let run_summary ops ~session_id ~entries ~window ~keep_id ~prompt ~budget
    the flattened transcript aimed at each shrink step after a
    too-long rejection. The window replays only on its model, so
    the summary text stays empty. *)
-let run_native ops ~session_id ~entries ~window ~budget ~spend =
+let run_native ops ~session_id ~agent ~model ~entries ~window ~budget ~spend =
   let estimate_messages messages =
     Compaction.estimate_request ~system:(ops.system_of session_id)
       ~tools:(ops.tools_of session_id)
@@ -617,7 +625,8 @@ let run_native ops ~session_id ~entries ~window ~budget ~spend =
           | Some delay -> (
               incr retry_attempt;
               match
-                ops.retry_hook ~attempt:!retry_attempt ~error ~delay_ms:delay
+                ops.retry_hook ~session_id ~agent ~model
+                  ~attempt:!retry_attempt ~error ~delay_ms:delay
               with
               | None -> Error error
               | Some override ->
@@ -791,11 +800,18 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
                  | Some _ as acquired -> Ok acquired
                  | None ->
                      if native then
-                       run_native ops ~session_id ~entries ~window ~budget
-                         ~spend
+                       run_native ops ~session_id
+                         ~agent:
+                           (Option.value session.Session.agent
+                              ~default:Session.default_agent)
+                         ~model:model_ref ~entries ~window ~budget ~spend
                        |> Result.map Option.some
                      else
-                       run_summary ops ~session_id ~entries ~window
+                       run_summary ops ~session_id
+                         ~agent:
+                           (Option.value session.Session.agent
+                              ~default:Session.default_agent)
+                         ~entries ~window
                          ~keep_id:split.keep_id ~prompt ~budget ~limit
                          ~model:model_ref ~estimate ~trigger ~spend
                          ~on_delta:
@@ -1477,6 +1493,9 @@ let start_summary t session entries ?window ?(idle = false) () =
                               if idle then split.keep_id else None
                             in
                             run_summary t.ops ~session_id
+                              ~agent:
+                                (Option.value session.Session.agent
+                                   ~default:Session.default_agent)
                               ~entries:background_entries
                               ~window:window_messages ~keep_id ~prompt
                               ~budget:cap ~limit ~model

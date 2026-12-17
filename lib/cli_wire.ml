@@ -75,6 +75,7 @@ let connect_integrations ~entries ~credentials integrations =
   Identity_wire.register_connect ~entries:(entries_configs entries)
     ~required:(flag_enabled entries "identity_status")
     ~credentials:(latest_credential_value credentials)
+    ~credential_entries:(Credential.list credentials)
     integrations
 
 let auth_integrations ~entries ~credentials integrations =

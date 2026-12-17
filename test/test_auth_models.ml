@@ -118,7 +118,7 @@ let () =
   let integrations =
     [
       Auth_models.integration_of_store ~store ~id:"anthropic" ~name:"Anthropic"
-        ~env_names:[ "ANTHROPIC_API_KEY"; "MISSING_KEY" ] ~getenv;
+        ~env_names:[ "ANTHROPIC_API_KEY"; "MISSING_KEY" ] ~getenv ();
       { Auth_models.id = "openai"; name = "OpenAI"; connections = [] };
     ]
   in

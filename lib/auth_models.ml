@@ -35,7 +35,30 @@ let format_of_string = function
    credentials, each group reversed from store order, then present
    environment variables in method order. Shared sign-ins join with
    the integration segment; own credentials and env are here. *)
-let connections ~store ~integration_id ~env_names ~getenv =
+type shared_group = {
+  identity_name : string;
+  shared_integration_id : string;
+  status_of : Credential.value -> status option;
+}
+
+let connections ~store ~integration_id ~env_names ~getenv
+    ?(shared = []) () =
+  let shared_connections =
+    List.concat_map
+      (fun group ->
+        Credential.list store group.shared_integration_id
+        |> List.rev
+        |> List.map (fun (entry : Credential.entry) ->
+               Credential_connection
+                 {
+                   id = entry.id;
+                   label = entry.label;
+                   method_name = Credential.method_name entry.value;
+                   status = group.status_of entry.value;
+                   identity = Some group.identity_name;
+                 }))
+      shared
+  in
   let credentials =
     Credential.list store integration_id
     |> List.rev
@@ -55,10 +78,15 @@ let connections ~store ~integration_id ~env_names ~getenv =
            match getenv name with Some value -> value <> "" | None -> false)
     |> List.map (fun name -> Env_connection { name; status = None })
   in
-  credentials @ env
+  shared_connections @ credentials @ env
 
-let integration_of_store ~store ~id ~name ~env_names ~getenv =
-  { id; name; connections = connections ~store ~integration_id:id ~env_names ~getenv }
+let integration_of_store ~store ~id ~name ~env_names ~getenv ?shared () =
+  {
+    id;
+    name;
+    connections =
+      connections ~store ~integration_id:id ~env_names ~getenv ?shared ();
+  }
 
 let status_to_json status =
   Json.Object

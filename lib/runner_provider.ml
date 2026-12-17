@@ -1771,6 +1771,15 @@ let resolve_auth config snapshot model route settings =
                model.Models_catalog.cost))
   in
   if explicit_keyless then Ok (Provider_transport.No_auth, Keyless, None)
+  else if provider.identity <> None then
+    (* A provider naming an identity sends the identity token
+       (identity_apply fills it); a saved key/env/configured
+       secret is never sent and none is required, and the
+       connection carries no credentialID. *)
+    Ok
+      ( Provider_transport.No_auth,
+        Identity_token (Option.get provider.identity),
+        None )
   else
   match credential with
   | Some entry -> (

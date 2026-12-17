@@ -4459,7 +4459,11 @@ let namespace_gates ctx =
 (* Artifact provider registry (artifact.ts + opencode-artifacts.ts):
    local always, Console while an opencode credential is active
    (the x-opencode-artifacts sync signal), Console default then. *)
-let refresh_artifact_providers ctx =
+let rec refresh_artifact_providers ctx =
+  (* artifact.reload from a JS plugin refreshes the active
+     registry immediately, not only on the next explicit refresh. *)
+  Plugin_wiring.on_artifact_reload (fun () ->
+      ignore (refresh_artifact_providers ctx));
   let registry = Artifact_provider.create_registry () in
   let local : Artifact_provider.provider =
     {
@@ -5822,6 +5826,56 @@ let take_turn_error session_id message =
       Some error
   | _ -> None
 
+(* runner/retry.ts decide: the session.retry plugin hook may
+   refuse or override the delay. Shared by step retries and
+   compaction deliver() retries (compaction.ts policy input:
+   agent/model are the session context's). *)
+let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
+    ~delay_ms =
+  match ctx.plugin_wiring with
+  | Some wiring
+    when Plugin_wiring.has_hook_point wiring ~domain:"session"
+           ~name:"retry" -> (
+      let event =
+        Json.Object
+          [
+            ("sessionID", Json.String session_id);
+            ("agent", Json.String agent_id);
+            ( "model",
+              Session_cmd.json_of_message_json
+                (Message_json.model_ref_to_json model) );
+            ( "error",
+              Session_cmd.json_of_message_json
+                (Message_json.error_to_json (session_error error)) );
+            ("attempt", Json.Number (string_of_int attempt));
+            ( "decision",
+              Json.Object
+                [
+                  ("retry", Json.Bool true);
+                  ("delay", Json.Number (string_of_int delay_ms));
+                ] );
+          ]
+      in
+      match
+        Plugin_wiring.trigger wiring ~domain:"session" ~name:"retry" event
+      with
+      | Error _ -> Some delay_ms
+      | Ok edited -> (
+          match Json.find "decision" edited with
+          | Some decision -> (
+              match Json.find "retry" decision with
+              | Some (Json.Bool false) -> None
+              | _ ->
+                  Session_runner.apply_retry_hook ~delay_ms
+                    (Some
+                       (match Json.find "delay" decision with
+                        | Some (Json.Number text) ->
+                            Option.value (float_of_string_opt text)
+                              ~default:(float_of_int delay_ms)
+                        | _ -> float_of_int delay_ms)))
+          | None -> Some delay_ms))
+  | _ -> Some delay_ms
+
 let rec stream_turn ?ask ?on_retry ctx ~session ~agent_id ~model ~emit =
   maybe_generate_title ctx ~session ~model;
   stream_turn_depth ?ask ?on_retry ctx ~depth:0 ~overflow_recovered:false
@@ -6623,50 +6677,8 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
       { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
     in
     let retry_hook_decision ~attempt ~error ~delay_ms =
-      match ctx.plugin_wiring with
-      | Some wiring
-        when Plugin_wiring.has_hook_point wiring ~domain:"session"
-               ~name:"retry" -> (
-          let event =
-            Json.Object
-              [
-                ("sessionID", Json.String session.Session.id);
-                ("agent", Json.String agent_id);
-                ( "model",
-                  Session_cmd.json_of_message_json
-                    (Message_json.model_ref_to_json model) );
-                ( "error",
-                  Session_cmd.json_of_message_json
-                    (Message_json.error_to_json (session_error error)) );
-                ("attempt", Json.Number (string_of_int attempt));
-                ( "decision",
-                  Json.Object
-                    [
-                      ("retry", Json.Bool true);
-                      ("delay", Json.Number (string_of_int delay_ms));
-                    ] );
-              ]
-          in
-          match
-            Plugin_wiring.trigger wiring ~domain:"session" ~name:"retry"
-              event
-          with
-          | Error _ -> Some delay_ms
-          | Ok edited -> (
-              match Json.find "decision" edited with
-              | Some decision -> (
-                  match Json.find "retry" decision with
-                  | Some (Json.Bool false) -> None
-                  | _ ->
-                      Session_runner.apply_retry_hook ~delay_ms
-                        (Some
-                           (match Json.find "delay" decision with
-                            | Some (Json.Number text) ->
-                                Option.value (float_of_string_opt text)
-                                  ~default:(float_of_int delay_ms)
-                            | _ -> float_of_int delay_ms)))
-              | None -> Some delay_ms))
-      | _ -> Some delay_ms
+      retry_hook_decision ctx ~session_id:session.Session.id ~agent_id
+        ~model ~attempt ~error ~delay_ms
     in
     let rec attempt_loop attempt history =
       events := [];
@@ -7300,6 +7312,10 @@ and build_compaction_executor ctx =
                        ])
                   error);
         output_cap;
+        retry_hook =
+          (fun ~session_id ~agent ~model ~attempt ~error ~delay_ms ->
+            retry_hook_decision ctx ~session_id ~agent_id:agent ~model
+              ~attempt ~error ~delay_ms);
         (* Job.runningBackground: codemode + shell/image/video +
            subagent jobs, as OutstandingItem shapes. *)
         running_background =
@@ -7518,7 +7534,12 @@ let integrations ctx =
         | _ -> id
       in
       Auth_models.integration_of_store ~store:ctx.credentials ~id ~name
-        ~env_names:(provider_env_names ctx id) ~getenv:Sys.getenv_opt)
+        ~env_names:(provider_env_names ctx id) ~getenv:Sys.getenv_opt
+        ~shared:
+          (Identity_wire.shared_groups
+             ~entries:(Cli_wire.entries_configs ctx.config_entries)
+             ~provider_id:id)
+        ())
     ids
 
 (* Configured providers.<id>.models are listed alongside the
@@ -8602,6 +8623,11 @@ let auth_fail message =
 let auth_connections ctx id =
   Auth_models.connections ~store:ctx.credentials ~integration_id:id
     ~env_names:(provider_env_names ctx id) ~getenv:Sys.getenv_opt
+    ~shared:
+      (Identity_wire.shared_groups
+             ~entries:(Cli_wire.entries_configs ctx.config_entries)
+         ~provider_id:id)
+    ()
 
 (* integration.list equivalent: built-in console/plan/plugin
    integrations, then catalog/configured/credential-only providers
@@ -8624,6 +8650,9 @@ let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
   let connections id =
     Auth_models.connections ~store:credentials ~integration_id:id
       ~env_names:(env_names id) ~getenv:Sys.getenv_opt
+      ~shared:(Identity_wire.shared_groups
+        ~entries:(Cli_wire.entries_configs entries) ~provider_id:id)
+      ()
   in
   let catalog_name id =
     List.find_map

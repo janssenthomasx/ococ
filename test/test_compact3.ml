@@ -276,7 +276,7 @@ let () =
         (fun _ -> { Compaction.context = 20_000; input = 0; output = 16_000 });
       retry_sleep = (fun ms -> sleeps := ms :: !sleeps);
       retry_hook =
-        (fun ~attempt ~error:_ ~delay_ms ->
+        (fun ~session_id:_ ~agent:_ ~model:_ ~attempt ~error:_ ~delay_ms ->
           hooks := (attempt, delay_ms) :: !hooks;
           Some delay_ms);
       output_cap = cap_ref;
@@ -303,7 +303,7 @@ let () =
            Error (error "rate-limit", None)))
       with
       retry_sleep = (fun _ -> assert false);
-      retry_hook = (fun ~attempt:_ ~error:_ ~delay_ms:_ -> None);
+      retry_hook = (fun ~session_id:_ ~agent:_ ~model:_ ~attempt:_ ~error:_ ~delay_ms:_ -> None);
     }
   in
   let exec2 = Compaction_exec.create ~deep:deep2 ~store:store2 ~ops:ops2 in

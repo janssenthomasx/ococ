@@ -72,6 +72,31 @@ let provider_headers (service : Identity.service) ~identity ~headers =
 (* --- /connect sign-in registration (config/plugin/identity.ts
    + integration.ts offered/shared connections) --- *)
 
+
+(* Shared sign-in groups an integration offers (integration.ts
+   sharedSignIns): a provider naming an oidc identity lists that
+   identity's credentials first, with its status. *)
+let shared_groups ~entries ~provider_id : Auth_models.shared_group list =
+  let identities = configured entries in
+  match List.assoc_opt provider_id (providers entries) with
+  | Some (identity_id, _) -> (
+      match List.assoc_opt identity_id identities with
+      | Some (Identity.Oidc identity) ->
+          [
+            {
+              Auth_models.identity_name = identity.name;
+              shared_integration_id = Identity.integration_id identity_id;
+              status_of =
+                (fun credential ->
+                  Option.map
+                    (fun (_status, message) ->
+                      { Auth_models.message; url = None })
+                    (Identity.sign_in_status identity credential));
+            };
+          ]
+      | _ -> [])
+  | None -> []
+
 let sign_in_method ~id (identity : Identity.oidc) : Auth_login.method_ =
   Auth_login.OAuth_method
     { id = "identity:" ^ id; label = "Sign in with " ^ identity.name; form = None }
@@ -84,7 +109,8 @@ let sign_in_method ~id (identity : Identity.oidc) : Auth_login.method_ =
    first. A saved identity credential shows as a connection
    labelled by Identity.sign_in_label with its status; signed
    out + required shows experimental needs_auth status. *)
-let register_connect ~entries ~required ~credentials integrations =
+let register_connect ~entries ~required ~credentials
+    ?(credential_entries = fun _ -> []) integrations =
   let identities = configured entries in
   let refs = providers entries in
   List.map
@@ -98,23 +124,48 @@ let register_connect ~entries ~required ~credentials integrations =
               { item with methods = [] }
           | Some (Identity.Oidc identity) ->
               let saved = credentials (Identity.integration_id identity_id) in
+              let shared_entries =
+                credential_entries (Identity.integration_id identity_id)
+              in
               let connections =
-                match saved with
-                | Some credential ->
-                    Auth_models.Credential_connection
-                      {
-                        id = Identity.integration_id identity_id;
-                        label = Identity.sign_in_label identity credential;
-                        method_name = "oauth";
-                        status =
-                          Option.map
-                            (fun (_status, message) ->
-                              { Auth_models.message; url = None })
-                            (Identity.sign_in_status identity credential);
-                        identity = Some identity.name;
-                      }
-                    :: item.connections
-                | None -> item.connections
+                if shared_entries <> [] then
+                  (* resolveConnections: shared credentials first,
+                     reversed from store order, real ids. *)
+                  List.rev_map
+                    (fun (entry : Credential.entry) ->
+                      Auth_models.Credential_connection
+                        {
+                          id = entry.id;
+                          label =
+                            Identity.sign_in_label identity entry.value;
+                          method_name =
+                            Credential.method_name entry.value;
+                          status =
+                            Option.map
+                              (fun (_status, message) ->
+                                { Auth_models.message; url = None })
+                              (Identity.sign_in_status identity entry.value);
+                          identity = Some identity.name;
+                        })
+                    shared_entries
+                  @ item.connections
+                else
+                  match saved with
+                  | Some credential ->
+                      Auth_models.Credential_connection
+                        {
+                          id = Identity.integration_id identity_id;
+                          label = Identity.sign_in_label identity credential;
+                          method_name = "oauth";
+                          status =
+                            Option.map
+                              (fun (_status, message) ->
+                                { Auth_models.message; url = None })
+                              (Identity.sign_in_status identity credential);
+                          identity = Some identity.name;
+                        }
+                      :: item.connections
+                  | None -> item.connections
               in
               {
                 item with

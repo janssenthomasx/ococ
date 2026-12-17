@@ -301,6 +301,24 @@ let connection_credential_id store ~integration_id
                  env_names);
             None)
 
+(* integration.ts resolveConnections[0] as an entry: shared
+   sign-in credentials first (each group reversed from store
+   order), then own credentials reversed. Env connections carry
+   no entry. *)
+let connection_entry store ~integration_id
+    ?(shared_integration_ids = []) () =
+  let first ids =
+    List.find_map
+      (fun id ->
+        match List.rev (list store id) with
+        | entry :: _ -> Some entry
+        | [] -> None)
+      ids
+  in
+  match first shared_integration_ids with
+  | Some _ as entry -> entry
+  | None -> first [ integration_id ]
+
 let set_active store integration_id active_id =
   store.rows <-
     List.map

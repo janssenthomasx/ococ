@@ -212,6 +212,12 @@ let setting_string settings names =
 let resolve_secret config snapshot (model : Models_catalog.model_info) settings
     ~env_names =
   let provider = snapshot.Models_catalog.provider in
+  match provider.identity with
+  | Some identity ->
+      (* Shared sign-in: identity token only, no saved key, no
+         credentialID (see Runner_provider.resolve_auth). *)
+      Ok (None, RP.Identity_token identity, None)
+  | None -> (
   let credential =
     Credential.active_entry config.RP.credentials (RP.integration_id snapshot)
   in
@@ -254,7 +260,7 @@ let resolve_secret config snapshot (model : Models_catalog.model_info) settings
                 Ok (None, RP.Keyless, None)
               else
                 Error
-                  (RP.model_unavailable provider.id model.id)))
+                  (RP.model_unavailable provider.id model.id))))
 
 let trim_trailing_slashes = RP.trim_trailing_slashes
 
