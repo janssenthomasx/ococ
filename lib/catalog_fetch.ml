@@ -266,6 +266,66 @@ let ensure_dir dir =
   in
   make dir
 
+(* Decoded-catalog disk cache (replica-internal, not observable):
+   the bundled snapshot / KV base is multi-MB JSON whose parse +
+   decode dominated TUI first-frame time on every start. The
+   decoded catalog is plain data, so cache it marshaled keyed by
+   app version + UTC day (date-cost rollover) + payload digest;
+   any mismatch/corruption falls back to the JSON decode. *)
+let decoded_cache_path options payload =
+  let digest =
+    Digest.to_hex
+      (Digest.string
+         (options.app_version ^ "\n" ^ utc_day () ^ "\n" ^ payload))
+  in
+  Filename.concat options.cache_dir
+    ("catalog-decoded-" ^ digest ^ ".marshal")
+
+let decoded_cache_read options payload =
+  try
+    let channel = open_in_bin (decoded_cache_path options payload) in
+    Fun.protect
+      ~finally:(fun () -> close_in_noerr channel)
+      (fun () ->
+        let magic = input_line channel in
+        if magic <> "ocaml-opencode-catalog-v1" then None
+        else
+          let catalog : Models_catalog.catalog =
+            Marshal.from_channel channel
+          in
+          if catalog = [] then None else Some catalog)
+  with _ -> None
+
+let decoded_cache_write options payload catalog =
+  try
+    ensure_dir options.cache_dir;
+    let path = decoded_cache_path options payload in
+    let tmp = path ^ ".tmp" in
+    let fd =
+      Unix.openfile tmp [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
+    in
+    Fun.protect
+      ~finally:(fun () -> Unix.close fd)
+      (fun () ->
+        let channel = Unix.out_channel_of_descr fd in
+        output_string channel "ocaml-opencode-catalog-v1\n";
+        Marshal.to_channel channel catalog [];
+        flush channel);
+    Unix.rename tmp path
+  with _ -> ()
+
+(* decode_base through the decoded cache: warm starts skip
+   base64 + gunzip subprocess + JSON parse + decode entirely. *)
+let decode_base_cached options base =
+  match decoded_cache_read options base with
+  | Some _ as hit -> hit
+  | None ->
+      let decoded = decode_base base in
+      (match decoded with
+       | Some catalog -> decoded_cache_write options base catalog
+       | None -> ());
+      decoded
+
 let kv_get options key =
   try
     let channel = open_in_bin (kv_path options key) in
@@ -359,7 +419,7 @@ let load_from_cache t =
           None
         end
         else
-          match decode_base entry.base with
+          match decode_base_cached t.options entry.base with
           | Some catalog ->
               Some
                 (match Models_catalog.date_costs_of_json entry.date_costs with
@@ -619,7 +679,20 @@ let bundled_snapshot t =
         (match t.bundled_cache with
          | Some (cached_day, catalog) when cached_day = day -> Some catalog
          | _ ->
-             let catalog = decode_bundled bundled in
+             let catalog =
+               match bundled with
+               | Raw_gzip_base64 encoded -> (
+                   match decoded_cache_read t.options encoded with
+                   | Some _ as hit -> hit
+                   | None ->
+                       let decoded = decode_bundled bundled in
+                       (match decoded with
+                        | Some catalog ->
+                            decoded_cache_write t.options encoded catalog
+                        | None -> ());
+                       decoded)
+               | _ -> decode_bundled bundled
+             in
              (match catalog with
               | Some catalog -> t.bundled_cache <- Some (day, catalog)
               | None -> ());

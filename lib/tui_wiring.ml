@@ -919,8 +919,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     lines ()
   end
   else begin
-    let term = Tui_notty.create_term () in
-    let width, height = Notty_unix.Term.size term in
+    let term = ref (Tui_notty.create_term ()) in
+    let width, height = Notty_unix.Term.size !term in
     let state =
       ref
         (create_state ~width ~height ?agent ?model ?provider ?variant
@@ -959,7 +959,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       let interval = now -. !last_draw_at in
       last_draw_at := now;
       let t0 = Unix.gettimeofday () in
-      Notty_unix.Term.image term (Tui_app.image_of_state !state);
+      Notty_unix.Term.image !term (Tui_app.image_of_state !state);
       (* Kitty/Sixel image preview rides over the cell frame; the
          Kitty image is deleted when the preview closes. *)
       (match Tui_app.graphics_overlay !state with
@@ -975,9 +975,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             graphics_shown := false
           end);
       let empty = !state.Tui_app.input.Tui_input.text = "" in
-      if empty <> !prev_input_empty then Notty_unix.Term.refresh term;
+      if empty <> !prev_input_empty then Notty_unix.Term.refresh !term;
       prev_input_empty := empty;
-      Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state);
+      Notty_unix.Term.cursor !term (Tui_app.cursor_of_state !state);
       let frame_ms = (Unix.gettimeofday () -. t0) *. 1000. in
       if interval > 0. && interval < 1. then begin
         let fps = 1. /. interval in
@@ -993,7 +993,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         ~finally:(fun () -> Mutex.unlock draw_mutex)
         (fun () -> draw_locked ?force ())
     in
-    let reader = Tui_notty.create_input_reader term in
+    let reader = ref (Tui_notty.create_input_reader !term) in
     (* embedded terminal pane: pty registry + output buffer fed
        into the app VT screen on the loop tick *)
     let pty_registry = Pty.make_registry ~directory () in
@@ -1002,19 +1002,39 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     let pty_attachments : (string, Pty.attachment) Hashtbl.t =
       Hashtbl.create 4
     in
+    let cleaned = ref false in
     let cleanup () =
-      Tui_notty.release_input_reader reader;
-      Pty.shutdown pty_registry;
-      Tui_notty.release_term term
+      if not !cleaned then begin
+        cleaned := true;
+        Tui_notty.release_input_reader !reader;
+        Pty.shutdown pty_registry;
+        Tui_notty.release_term !term
+      end
+    in
+    (* External editor suspend/resume: release only the terminal
+       + input reader, never the pty registry; resume recreates
+       both and forces a full repaint, so input (CR submit, kitty
+       keys, SIGWINCH) works after the editor exits. The old path
+       suspended through [cleanup], permanently killing the
+       reader/pty and refreshing a released term. *)
+    let suspend_term () =
+      Tui_notty.release_input_reader !reader;
+      Tui_notty.release_term !term
+    in
+    let resume_term () =
+      term := Tui_notty.create_term ();
+      reader := Tui_notty.create_input_reader !term;
+      prev_input_empty := not (!state.Tui_app.input.Tui_input.text = "");
+      last_draw_at := 0.
     in
     let next_event () =
-      match Tui_notty.reader_event reader term with
+      match Tui_notty.reader_event !reader !term with
       | Some event -> event
       | None -> `End
     in
     let drive prompt =
       let poll_interrupt _ =
-        if Tui_notty.reader_pending reader then begin
+        if Tui_notty.reader_pending !reader then begin
           let event = next_event () in
           let next, action = Tui_app.step_term_event !state event in
           state := next;
@@ -1108,7 +1128,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            if !state.Tui_app.terminal_active then Some 0.05
            else Some 0.5
          in
-         let event = Tui_notty.reader_event ?timeout reader term in
+         let event = Tui_notty.reader_event ?timeout !reader !term in
          match event with
          | None ->
              if !state.Tui_app.terminal_active then begin
@@ -1411,7 +1431,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                            Buffer.add_string pty_output attachment.replay;
                            attachment.activate ()
                        | Error _ -> ());
-                    let width, height = Notty_unix.Term.size term in
+                    let width, height = Notty_unix.Term.size !term in
                     state :=
                       Tui_app.open_terminal_pane !state
                         ~title:info.Pty.title ~cols:width
@@ -1733,11 +1753,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              loop ()
          | Open_editor text ->
              let result =
-               Tui_input.open_editor ~cwd:directory
-                 ~suspend:cleanup
-                 ~resume:(fun () ->
-                   Tui_notty.resume_term term)
-                 text
+               Tui_input.open_editor ~cwd:directory ~suspend:suspend_term
+                 ~resume:resume_term text
              in
              (match result with
               | Ok content ->

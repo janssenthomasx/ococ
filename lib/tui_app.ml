@@ -3938,6 +3938,37 @@ let slot_text_lines state path =
   |> List.filter (fun (_, p, _) -> p = path)
   |> List.concat_map (fun (_, _, text) -> String.split_on_char '\n' text)
 
+(* Placement buckets for one anchor (plugin slot resolver):
+   prepend/before render ahead of the anchor's own content,
+   append/after behind it, replace suppresses the anchor content
+   (last replace claim wins). Anchors in the original:
+   app, home.footer, home.footer.status, prompt.footer,
+   prompt.footer.status, prompt.footer.file, session.composer.top,
+   sidebar.content, sidebar.footer. *)
+let slot_lines_for state placements path =
+  state.screens.plugin_slot_texts
+  |> List.filter (fun (placement, p, _) ->
+         p = path && List.mem placement placements)
+  |> List.concat_map (fun (_, _, text) -> String.split_on_char '\n' text)
+
+let slot_before state path = slot_lines_for state [ "prepend"; "before" ] path
+let slot_after state path = slot_lines_for state [ "append"; "after" ] path
+
+let slot_replace state path =
+  match
+    List.filter
+      (fun (placement, p, _) -> placement = "replace" && p = path)
+      state.screens.plugin_slot_texts
+  with
+  | [] -> None
+  | claims ->
+      let _, _, text = List.nth claims (List.length claims - 1) in
+      Some (String.split_on_char '\n' text)
+
+let slot_inline state path =
+  String.concat "  "
+    (slot_before state path @ slot_after state path)
+
 let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
      computing it unconditionally rendered the whole transcript
@@ -3972,6 +4003,10 @@ let content_lines_inner ?color ~width ~height state =
     (* component/prompt footer row sits directly under the prompt:
        location left, hints right (feature-plugins/prompt/footer) *)
     let prompt_footer =
+      match slot_replace state "prompt.footer" with
+      | Some lines -> center_prompt lines
+      | None ->
+      let prompt_footer =
       if is_running state then
         (* prompt/index.tsx running footer: spinner + esc
            interrupt left, shortcut hints right; no location *)
@@ -4008,6 +4043,34 @@ let content_lines_inner ?color ~width ~height state =
       else
         center_prompt
           [ Tui.footer_line ?color ~width:prompt_width (tui state) ]
+      in
+      let status_inline =
+        match slot_replace state "prompt.footer.status" with
+        | Some lines -> String.concat "  " lines
+        | None -> slot_inline state "prompt.footer.status"
+      in
+      let file_inline =
+        match slot_replace state "prompt.footer.file" with
+        | Some lines -> String.concat "  " lines
+        | None -> slot_inline state "prompt.footer.file"
+      in
+      let inline =
+        String.concat "  "
+          (List.filter (fun text -> text <> "")
+             [ status_inline; file_inline ])
+      in
+      let prompt_footer =
+        if inline = "" then prompt_footer
+        else
+          (* status/file segments (prompt/index.tsx Slot
+             prompt.footer.status + prompt.footer.file) render as
+             their own row under the footer row in the text
+             approximation, so they never truncate the hints *)
+          prompt_footer @ center_prompt [ inline ]
+      in
+      center_prompt (slot_before state "prompt.footer")
+      @ prompt_footer
+      @ center_prompt (slot_after state "prompt.footer")
     in
     if home then
       (* routes/home.tsx: flexGrow spacer, height-3 spacer, logo,
@@ -4141,11 +4204,22 @@ let content_lines_inner ?color ~width ~height state =
                   ^ styled ?color state ~fg:theme.text_muted "/plugins"
                 else ""
           in
+          (* home/footer.tsx Slot home.footer.status: after
+             MCP/plugins, before the version spacer *)
+          let status_visible =
+            match slot_replace state "home.footer.status" with
+            | Some lines -> String.concat "  " lines
+            | None -> slot_inline state "home.footer.status"
+          in
           let left_visible =
             mcp_visible
-            ^ if plugins_visible = "" then ""
-              else if mcp_visible = "" then "  " ^ plugins_visible
-              else "  " ^ plugins_visible
+            ^ (if plugins_visible = "" then ""
+               else if mcp_visible = "" then "  " ^ plugins_visible
+               else "  " ^ plugins_visible)
+            ^ if status_visible = "" then ""
+              else if mcp_visible = "" && plugins_visible = "" then
+                "  " ^ status_visible
+              else "  " ^ status_visible
           in
           let version_visible = if width >= 64 then version else "" in
           let gap =
@@ -4155,12 +4229,21 @@ let content_lines_inner ?color ~width ~height state =
           in
           Tui.pad width
             (mcp_left ^ plugins_left
+            ^ (if status_visible = "" then ""
+               else "  " ^ status_visible)
             ^ String.make gap ' '
             ^ styled ?color state ~fg:theme.text_muted version_visible)
         else Tui.pad width ""
       in
+      let home_footer =
+        match slot_replace state "home.footer" with
+        | Some lines ->
+            Tui.pad width ("  " ^ String.concat "  " lines)
+        | None -> home_footer
+      in
       let slot_lines =
-        slot_text_lines state "home.footer"
+        (slot_before state "home.footer"
+         @ slot_after state "home.footer")
         |> List.map (fun line -> Tui.pad width ("  " ^ line))
       in
       let avail = max 0 (height - 3 - List.length slot_lines) in
@@ -4184,8 +4267,16 @@ let content_lines_inner ?color ~width ~height state =
               (String.make (max 0 (width - visible)) ' '))
         lines
     else
+      let composer_top =
+        match slot_replace state "session.composer.top" with
+        | Some lines -> lines
+        | None ->
+            slot_before state "session.composer.top"
+            @ slot_after state "session.composer.top"
+      in
       let bottom =
-        autocomplete @ composer @ prompt @ prompt_footer
+        List.map (Tui.pad width) composer_top
+        @ autocomplete @ composer @ prompt @ prompt_footer
         @ [ Tui.pad width "" ]
       in
       let body_height = max 0 (height - List.length bottom) in
@@ -4570,18 +4661,34 @@ let render_lines ?color ~width ~height state =
               ~width:layout.sidebar_width ~height:body_height
               state.sidebar
           in
-          let slot_lines =
-            (slot_text_lines state "sidebar.content"
-            @ slot_text_lines state "sidebar.footer")
+          let top_lines =
+            slot_before state "sidebar.content"
             |> List.map (fun line ->
                    pad_line layout.sidebar_width (" " ^ line))
           in
-          if slot_lines = [] then lines
+          let slot_lines =
+            (slot_after state "sidebar.content"
+             @ (match slot_replace state "sidebar.content" with
+                | Some lines -> lines
+                | None -> [])
+             @ slot_before state "sidebar.footer"
+             @ slot_after state "sidebar.footer"
+             @ (match slot_replace state "sidebar.footer" with
+                | Some lines -> lines
+                | None -> []))
+            |> List.map (fun line ->
+                   pad_line layout.sidebar_width (" " ^ line))
+          in
+          if top_lines = [] && slot_lines = [] then lines
           else
             let keep =
-              max 0 (body_height - List.length slot_lines)
+              max 0
+                (body_height - List.length top_lines
+               - List.length slot_lines)
             in
-            List.filteri (fun i _ -> i < keep) lines @ slot_lines
+            top_lines
+            @ List.filteri (fun i _ -> i < keep) lines
+            @ slot_lines
       in
       let body =
         List.init body_height (fun i ->
@@ -4611,6 +4718,22 @@ let render_lines ?color ~width ~height state =
              | None -> state.tabs)
           :: body
         else body
+      in
+      let lines =
+        let app_lines =
+          match slot_replace state "app" with
+          | Some lines -> lines
+          | None -> slot_before state "app" @ slot_after state "app"
+        in
+        if app_lines = [] then lines
+        else
+          let app_lines =
+            List.map (fun line -> pad_line width line) app_lines
+          in
+          let keep =
+            max 0 (List.length lines - List.length app_lines)
+          in
+          List.filteri (fun i _ -> i < keep) lines @ app_lines
       in
       let lines =
         Tui_screens.overlay_toast ~theme:(tui state).Tui.theme

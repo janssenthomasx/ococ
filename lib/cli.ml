@@ -2036,9 +2036,13 @@ type context = {
   formatter : Formatter.t;
   identity_service : Identity.service option ref;
   goal : Goal_wire.t option ref;
-  plugin_commands : (string * string option) list;
-  plugin_default_model : Model_ref.t option;
-  plugin_wiring : Plugin_wiring.t option;
+  mutable plugin_commands : (string * string option) list;
+  mutable plugin_default_model : Model_ref.t option;
+  mutable plugin_wiring : Plugin_wiring.t option;
+  (* Server plugin load deferred off the TUI first frame
+     (root_tui); run once by the startup thread, merging plugin
+     agents/catalog/commands into this context. *)
+  deferred_plugin_load : (unit -> unit) option ref;
   (* Session deep state (inbox/fork/move/revert/form), shared by
      the server handlers and the goal plugin's compact admission,
      attached to the database when wired. *)
@@ -2211,7 +2215,7 @@ let load_config_only () =
     (paths, loaded.Config_load.config, loaded.Config_load.entries)
   with _ -> (paths, Config.empty, [])
 
-let load_context () =
+let load_context ?(defer_plugins = false) () =
   let paths = Global_paths.current () in
   let start = Sys.getcwd () in
   let config, config_entries =
@@ -2278,7 +2282,10 @@ let load_context () =
      key and paid opencode models are disabled. *)
   let catalog =
     let base = Models_catalog.prepare (load_catalog paths) in
-    Gc.compact ();
+    (* No synchronous Gc.compact here: it paused first frame for
+       the whole major-heap compaction. The TUI startup thread
+       compacts after the first frame lands (idle RSS returns
+       the catalog parse pages then). *)
     let overlaid, _configured = Models_catalog.apply_config base config in
     overlaid
   in
@@ -2304,56 +2311,86 @@ let load_context () =
                    | _ -> None )
            | _ -> None)
   in
-  let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
+  (* Attribution plugins (plugin/provider/attribution.ts): stamp
+     gateway attribution headers on matching providers; llmgateway
+     only for configured+active integrations. Then the free-model
+     transforms over the merged catalog. *)
+  let finalize_catalog catalog =
+    let catalog =
+      List.fold_left
+        (fun catalog (rule : Provider_plugins.Attribution.rule) ->
+          let configured =
+            if rule.configured_only then Some connected_ids else None
+          in
+          let providers =
+            Provider_plugins.Attribution.apply ?configured rule
+              (List.map
+                 (fun (snap : Models_catalog.snapshot) -> snap.provider)
+                 catalog)
+          in
+          List.map2
+            (fun (snap : Models_catalog.snapshot) provider ->
+              { snap with provider })
+            catalog providers)
+        catalog Provider_plugins.Attribution.rules
+    in
+    Free_models.prepare ~getenv:Sys.getenv_opt ~connected catalog
+  in
+  let load_server_plugins agents catalog =
     Cli_wire.load_plugins ~install:!plugin_install_hook
       ~config_directories:
         [ paths.config; Filename.concat start ".opencode" ]
       ~config_directory:paths.config ~entries:plugin_entries ~agents
       ~catalog ~commands:seed_commands
   in
-  (* Attribution plugins (plugin/provider/attribution.ts): stamp
-     gateway attribution headers on matching providers; llmgateway
-     only for configured+active integrations. *)
-  let catalog =
-    List.fold_left
-      (fun catalog (rule : Provider_plugins.Attribution.rule) ->
-        let configured =
-          if rule.configured_only then Some connected_ids else None
-        in
-        let providers =
-          Provider_plugins.Attribution.apply ?configured rule
-            (List.map
-               (fun (snap : Models_catalog.snapshot) -> snap.provider)
-               catalog)
-        in
-        List.map2
-          (fun (snap : Models_catalog.snapshot) provider ->
-            { snap with provider })
-          catalog providers)
-      catalog Provider_plugins.Attribution.rules
+  let ctx =
+    {
+      config;
+      config_entries;
+      wired;
+      store;
+      credentials;
+      catalog = finalize_catalog catalog;
+      connected;
+      connected_ids;
+      agents;
+      formatter = Cli_wire.formatter_of_config ~directory:start config;
+      identity_service = ref None;
+      goal = ref None;
+      plugin_commands = [];
+      plugin_default_model = None;
+      plugin_wiring = None;
+      deferred_plugin_load = ref None;
+      deep;
+      config_wire;
+    }
   in
-  let catalog =
-    Free_models.prepare ~getenv:Sys.getenv_opt ~connected catalog
+  let apply_server_plugins () =
+    let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
+      load_server_plugins agents catalog
+    in
+    ctx.agents <- agents;
+    ctx.catalog <- finalize_catalog catalog;
+    ctx.plugin_commands <- plugin_commands;
+    ctx.plugin_default_model <- plugin_default_model;
+    ctx.plugin_wiring <- plugin_wiring
   in
-  {
-    config;
-    config_entries;
-    wired;
-    store;
-    credentials;
-    catalog;
-    connected;
-    connected_ids;
-    agents;
-    formatter = Cli_wire.formatter_of_config ~directory:start config;
-    identity_service = ref None;
-    goal = ref None;
-    plugin_commands;
-    plugin_default_model;
-    plugin_wiring;
-    deep;
-    config_wire;
-  }
+  if defer_plugins then
+    (* Server plugins (npm install + JS host setup) load off the
+       first frame; the startup thread runs this and the startup
+       refresh re-feeds agents/models/commands/plugin failures. *)
+    ctx.deferred_plugin_load := Some apply_server_plugins
+  else apply_server_plugins ();
+  ctx
+
+(* Run a deferred server-plugin load exactly once (TUI startup
+   thread); no-op when plugins already loaded synchronously. *)
+let run_deferred_plugins ctx =
+  match !(ctx.deferred_plugin_load) with
+  | Some load ->
+      ctx.deferred_plugin_load := None;
+      (try load () with _ -> ())
+  | None -> ()
 
 let close_context ctx =
   (match ctx.plugin_wiring with
@@ -7687,7 +7724,7 @@ let config_watcher_hook :
   ref None
 
 let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
-  let ctx = load_context () in
+  let ctx = load_context ~defer_plugins:true () in
   (* plugin/context.tsx: external TUI plugins activate
      asynchronously after the first frame (plugin loading never
      blocks startup); the startup refresh below lands their
@@ -7894,6 +7931,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   ignore
     (Thread.create
        (fun () ->
+         run_deferred_plugins ctx;
          (match !tui_plugin_startup_hook with
           | Some start -> (try start ctx with _ -> ())
           | None -> ());
@@ -7907,7 +7945,11 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
          do
            Thread.delay 0.05
          done;
-         startup_ready := true)
+         startup_ready := true;
+         (* return catalog-parse heap pages after the first
+            frames, not on the startup path *)
+         Thread.delay 2.;
+         Gc.compact ())
        ());
   let code =
     Tui_wiring.run ?model ?provider ?variant ~auto ~directory
