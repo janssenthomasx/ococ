@@ -7,19 +7,14 @@
 # Known remaining diffs (probed 2026-12-17, not covered by cases
 # here): handler errors lack the original's stack traces (service
 # get+set+unset unknown key verified; plugin
-# check+update/session import missing file recorded earlier);
-# integer-flag schema errors echo the raw token here vs the
-# normalized number in the original (+0, 0e3, +70000);
-# auth login --method bogus and auth export <unknown> error
-# immediately without a TTY in the original but hang here;
-# session delete <non-ses id> is a schema error in the original
-# (Expected a string starting with "ses") vs Session not found
-# here; machine remove <unknown> reports machines-disabled in
-# the original vs a server-start failure here.
-# Integer-flag schema ranges/safe-integer wording, mini and
-# auth switch/logout non-TTY immediate errors, and run --agent
-# validation before model resolution were aligned in gap11 and
-# are covered by cases below.
+# check+update/session import missing file recorded earlier).
+# Integer-flag schema ranges/safe-integer wording and normalized
+# schema-error echo (+0, 0e3, +70000), mini and auth
+# switch/logout/login/export non-TTY immediate errors, session
+# delete non-ses schema error, machine machines-disabled, and
+# run --agent validation before model resolution were aligned in
+# gap11/gap13; the state-dependent ones (auth/session/machine)
+# are covered by test_cli_fix2 instead of cases here.
 # State/network-dependent surfaces (api, upgrade, machine remove,
 # stats content, auth logout, models --search) are excluded by
 # design.
@@ -495,6 +490,9 @@ run_case stats-year-low stats --year 1969
 run_case stats-year-high stats --year 10000
 run_case serve-port-negative serve --port -1
 run_case serve-port-high serve --port 70000
+run_case session-list-max-count-plus-zero session list --max-count +0
+run_case session-list-max-count-exp-zero session list --max-count 0e3
+run_case serve-port-plus-high serve --port +70000
 run_case serve-port-fraction serve --port 1.5
 run_case mini-replay-limit-fraction mini --replay-limit 1.5
 run_case mini-no-tty mini

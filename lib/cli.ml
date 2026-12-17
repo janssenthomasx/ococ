@@ -1221,15 +1221,24 @@ let parse_int_flag canonical text =
     then invalid "Expected an integer"
     else
       let n = int_of_float value in
+      (* Schema range errors echo the normalized number, not the
+         raw token (+0 / 0e3 / -0 report "0", +70000 reports
+         "70000"); the finite/integer errors above echo the raw
+         token. Verified against the original binary. *)
+      let invalid_schema expected =
+        Error
+          (Printf.sprintf "Invalid value for flag %s: %S. %s" canonical
+             (string_of_int n) expected)
+      in
       match int_flag_range canonical with
       | Some (minimum, None) when n < minimum ->
-          invalid
+          invalid_schema
             (Printf.sprintf
                "Expected: Schema validation failed: Expected a value \
                 greater than or equal to %d"
                minimum)
       | Some (minimum, Some maximum) when n < minimum || n > maximum ->
-          invalid
+          invalid_schema
             (Printf.sprintf
                "Expected: Schema validation failed: Expected a value \
                 between %d and %d"
@@ -1809,7 +1818,7 @@ let env_nonempty name =
    providers still apply, instead of failing the command. The
    original refreshes in the background on the TTL; this shell is
    synchronous, so a stale cache refreshes inline. *)
-let load_catalog (paths : Global_paths.t) =
+let catalog_fetch_of (paths : Global_paths.t) =
   let options =
     {
       (Catalog_fetch.default_options ~app_version:version
@@ -1821,7 +1830,10 @@ let load_catalog (paths : Global_paths.t) =
       fetch_enabled = not (truthy_env "OPENCODE_DISABLE_MODELS_FETCH");
     }
   in
-  let fetch = Catalog_fetch.create options in
+  (options, Catalog_fetch.create options)
+
+let load_catalog (paths : Global_paths.t) =
+  let options, fetch = catalog_fetch_of paths in
   match Catalog_fetch.get fetch with
   | Error _ -> []
   | Ok base ->
@@ -1830,6 +1842,25 @@ let load_catalog (paths : Global_paths.t) =
         | Catalog_fetch.Refreshed_catalog catalog -> catalog
         | _ -> base
       else base
+
+(* Populate only (file/cache/bundled), never the network refresh:
+   for commands the original answers from the already-running
+   service without waiting on a catalog fetch (auth export). *)
+let load_catalog_cached (paths : Global_paths.t) =
+  let _options, fetch = catalog_fetch_of paths in
+  match Catalog_fetch.get fetch with Error _ -> [] | Ok base -> base
+
+(* Config discovery/load only, without store/catalog/plugins:
+   for flag checks the original resolves before starting or
+   contacting a server (machine commands). *)
+let load_config_only () =
+  let paths = Global_paths.current () in
+  let start = Sys.getcwd () in
+  try
+    let sources = Config_discovery.discover ~paths ~start () in
+    let loaded = Config_load.load ~paths ~sources ~start () in
+    (paths, loaded.Config_load.config, loaded.Config_load.entries)
+  with _ -> (paths, Config.empty, [])
 
 let load_context () =
   let paths = Global_paths.current () in
@@ -6516,21 +6547,35 @@ let auth_connections ctx id =
 (* integration.list equivalent: built-in console/plan/plugin
    integrations, then catalog/configured/credential-only providers
    with key+env methods. Names prefer config, then catalog. *)
-let auth_integrations ctx : Auth_login.integration list =
+let auth_integrations_of ~config ~entries ~catalog ~credentials :
+    Auth_login.integration list =
+  let configured = Option.value config.Config.providers ~default:[] in
+  let env_names id =
+    let configured_env =
+      match List.assoc_opt id configured with
+      | Some provider -> provider.Config.env
+      | None -> None
+    in
+    Provider_env.env_names ?configured:configured_env id
+  in
+  let connections id =
+    Auth_models.connections ~store:credentials ~integration_id:id
+      ~env_names:(env_names id) ~getenv:Sys.getenv_opt
+  in
   let catalog_name id =
     List.find_map
       (fun (snapshot : Models_catalog.snapshot) ->
         if snapshot.provider.id = id then Some snapshot.provider.name
         else None)
-      ctx.catalog
+      catalog
   in
   let name_of id =
-    match List.assoc_opt id (configured_providers ctx) with
+    match List.assoc_opt id configured with
     | Some { Config.name = Some name; _ } -> name
     | _ -> Option.value (catalog_name id) ~default:id
   in
   let builtin =
-    Connect.builtin_integrations ~connections_of:(auth_connections ctx)
+    Connect.builtin_integrations ~connections_of:connections
     |> List.map (fun item ->
            let item = Connect.to_auth_login item in
            if item.Auth_login.name = item.id then
@@ -6543,15 +6588,14 @@ let auth_integrations ctx : Auth_login.integration list =
       (known_provider_ids
       @ List.map
          (fun (snapshot : Models_catalog.snapshot) -> snapshot.provider.id)
-         ctx.catalog
-      @ List.map fst (configured_providers ctx)
+         catalog
+      @ List.map fst configured
       @ List.map
           (fun (entry : Credential.entry) -> entry.integration_id)
-          (Credential.all ctx.credentials))
+          (Credential.all credentials))
     |> List.filter (fun id -> not (List.mem id known))
   in
-  Cli_wire.auth_integrations ~entries:ctx.config_entries
-    ~credentials:ctx.credentials
+  Cli_wire.auth_integrations ~entries ~credentials
     (builtin
     @ List.map
         (fun id ->
@@ -6562,12 +6606,15 @@ let auth_integrations ctx : Auth_login.integration list =
             methods =
               [
                 Auth_login.Key_method { label = None; form = None };
-                Auth_login.Env_method
-                  { names = provider_env_names ctx id };
+                Auth_login.Env_method { names = env_names id };
               ];
-            connections = auth_connections ctx id;
+            connections = connections id;
           })
         extra_ids)
+
+let auth_integrations ctx =
+  auth_integrations_of ~config:ctx.config ~entries:ctx.config_entries
+    ~catalog:ctx.catalog ~credentials:ctx.credentials
 
 let auth_credential_create ctx ?label ?activate ~integration_id value =
   match ctx.wired with
@@ -7239,6 +7286,14 @@ let auth_login_command args =
   | Ok parsed -> (
       match parsed.positionals with
       | [] | [ _ ] ->
+          (* login.ts requireInteractive runs before intro/client
+             creation: no target without a TTY fails immediately
+             (even with a bogus --method), before context load. *)
+          if parsed.positionals = [] && not (auth_interactive ()) then
+            auth_fail
+              "Pass an integration ID or name when running without an \
+               interactive terminal"
+          else
           let ctx = load_context () in
           let answers =
             List.filter_map
@@ -7404,17 +7459,45 @@ let auth_export_command args =
   | Ok parsed -> (
       match parsed.positionals with
       | [] | [ _ ] ->
-          let ctx = load_context () in
+          (* Export answers from the integration/credential lists
+             only; the original resolves an unknown target
+             immediately instead of waiting on a catalog refresh
+             or plugin load, so build those lists lightweight
+             (cached/bundled catalog, direct store open). *)
+          let paths, config, entries = load_config_only () in
+          let start = Sys.getcwd () in
+          let wired =
+            match
+              Store_wiring.open_default
+                ~location:(Store_wiring.default_location ~version start)
+                ()
+            with
+            | Ok wired -> Some wired
+            | Error _ -> None
+          in
+          let credentials =
+            match wired with
+            | Some wired -> Store_wiring.credentials wired
+            | None -> Credential.create_store ()
+          in
+          let catalog =
+            let base = Models_catalog.prepare (load_catalog_cached paths) in
+            fst (Models_catalog.apply_config base config)
+          in
           let result =
             Auth_login.export_output ~tty:(Unix.isatty Unix.stdout)
-              ~integrations:(auth_integrations ctx)
+              ~integrations:
+                (auth_integrations_of ~config ~entries ~catalog
+                   ~credentials)
               ~target:
                 (match parsed.positionals with
                  | [ target ] -> Some target
                  | _ -> None)
-              (Credential.all ctx.credentials)
+              (Credential.all credentials)
           in
-          close_context ctx;
+          (match wired with
+           | Some wired -> Store_wiring.close wired
+           | None -> ());
           (match result with
            | Ok (warning, text) ->
                (match warning with
@@ -7672,6 +7755,23 @@ let session_delete_command args =
             error_exit session_delete_help
               "Missing required argument: sessionID"
         | session_id :: _ ->
+            (* The sessionID schema (string starting with "ses")
+               is validated by the server route before any lookup;
+               an empty id never reaches it (empty path segment).
+               Both error immediately, before context load. *)
+            if session_id = "" then begin
+              prerr_endline "UnsupportedContentType";
+              1
+            end
+            else if
+              String.length session_id < 3
+              || String.sub session_id 0 3 <> "ses"
+            then begin
+              prerr_endline "Expected a string starting with \"ses\"";
+              prerr_endline "  at [\"sessionID\"]";
+              1
+            end
+            else
             let ctx = load_context () in
             let result = Session_cmd.delete ctx.store session_id in
             (match result with
@@ -12270,6 +12370,31 @@ let machine_client parsed =
       Error
         (Machine.plain_error
            "Managing machines requires the background service; run `opencode service unset disabled` first.")
+    else if
+      (* The server gates every machine route on the machines
+         flag and answers ForbiddenError; resolve the same flag
+         locally (OPENCODE_FLAGS / experimental.machines) so a
+         disabled setup reports that immediately instead of
+         after a background-service start attempt. An explicit
+         --server still decides for itself. *)
+      server = None
+      &&
+      let _paths, _config, entries = load_config_only () in
+      not
+        (Server_seed.resolve_flags ~channel:app_channel entries
+         |> List.assoc_opt "machines"
+         |> Option.map (fun (state : Server_seed.flag_state) ->
+                state.enabled)
+         |> Option.value ~default:false)
+    then
+      Error
+        {
+          Machine.tag = "ForbiddenError";
+          message = "";
+          kind = None;
+          resource = None;
+          machine = None;
+        }
     else
       match
         Service.resolve_connection paths ?server ~standalone:false ()
