@@ -3172,6 +3172,77 @@ function makeContext(record, options, location, form) {
       }).catch(() => {});
     }),
   };
+
+  // vcs / worktree (plugin/{effect,promise}/{vcs,worktree}.ts +
+  // core/plugin/host.ts): transform editor add/default over
+  // provider/strategy definitions whose callbacks stay in this
+  // host; the OCaml side registers metadata and calls back
+  // through vcs_call/worktree_call with an AbortSignal (promise
+  // form) so interruption reaches the callback. Reload replays
+  // the transform callbacks and pushes a fresh snapshot.
+  const callbackDomain = (kind) => {
+    const providers = () => record[kind + "Providers"];
+    const editor = () => ({
+      add: (definition) => {
+        providers().set(definition.id, definition);
+        // Worktree add selects the strategy as default; later
+        // active registrations win (worktree.ts editor).
+        if (kind === "worktree") record.worktreeDefault = definition.id;
+      },
+      default: {
+        get: () => record[kind + "Default"],
+        set: (selection) => { record[kind + "Default"] = selection; },
+      },
+    });
+    const snapshot = () => ({
+      pluginID: record.id,
+      [kind + "Providers"]: [...providers().values()].map((d) => ({
+        id: d.id, name: d.name ?? null,
+        hasInit: typeof d.init === "function",
+        hasBase: typeof d.base === "function",
+      })),
+      [kind + "Default"]: record[kind + "Default"] ?? null,
+    });
+    const replay = () => {
+      providers().clear();
+      record[kind + "Default"] = undefined;
+      for (const e of record[kind + "Transforms"]) e.callback(editor());
+    };
+    const api = (name) => (input) => wrap(async () => {
+      const result = await reverse(kind + "." + name, input || {});
+      return result && result.data !== undefined ? result : { data: result };
+    });
+    const domain = {
+      transform: (callback) => {
+        const entry = { callback };
+        record[kind + "Transforms"].push(entry);
+        callback(editor());
+        const dispose = () => {
+          const i = record[kind + "Transforms"].indexOf(entry);
+          if (i >= 0) { record[kind + "Transforms"].splice(i, 1); replay(); }
+        };
+        if (isEffect) record.scope.finalizers.push(dispose);
+        return registration(dispose);
+      },
+      reload: () => wrap(async () => {
+        replay();
+        await reverse(kind + ".reload", snapshot()).catch(() => {});
+      }),
+    };
+    if (kind === "vcs") {
+      domain.get = api("get");
+      domain.base = api("base");
+      domain.branch = { list: api("branch.list") };
+      domain.status = api("status");
+      domain.diff = api("diff");
+    } else {
+      domain.list = api("list");
+      domain.create = api("create");
+      domain.refresh = api("refresh");
+      domain.remove = api("remove");
+    }
+    return domain;
+  };
   return {
     app: {},
     location: location || {},
@@ -3206,6 +3277,8 @@ function makeContext(record, options, location, form) {
     rpc,
     plugin: { list: () => wrap(() => reverse("plugin.list", {}).catch(() => ({ data: [] }))) },
     credential: { activate: (input) => wrap(() => reverse("credential.activate", input || {})) },
+    vcs: callbackDomain("vcs"),
+    worktree: callbackDomain("worktree"),
   };
 }
 const hostEventSubscribers = new Set();
@@ -3240,6 +3313,8 @@ async function load(params) {
     seed: params.state || {},
     transforms: { agent: [], command: [], provider: [], model: [] },
     artifactProviders: new Map(), artifactTransforms: [], artifactDefault: undefined,
+    vcsProviders: new Map(), vcsTransforms: [], vcsDefault: undefined,
+    worktreeProviders: new Map(), worktreeTransforms: [], worktreeDefault: undefined,
     state: {
       agent: (params.state && params.state.agent) || { agents: {}, default: undefined },
       command: (params.state && params.state.command) || {},
@@ -3280,6 +3355,16 @@ async function load(params) {
       prompt: d.prompt || "", hasRead: typeof d.read === "function",
     })),
     artifactDefault: record.artifactDefault ?? null,
+    vcsProviders: [...record.vcsProviders.values()].map((d) => ({
+      id: d.id, name: d.name ?? null,
+      hasInit: typeof d.init === "function",
+      hasBase: typeof d.base === "function",
+    })),
+    vcsDefault: record.vcsDefault ?? null,
+    worktreeProviders: [...record.worktreeProviders.values()].map((d) => ({
+      id: d.id, name: d.name ?? null, hasInit: false, hasBase: false,
+    })),
+    worktreeDefault: record.worktreeDefault ?? null,
     commands: Object.values(record.state.command).map((c) => ({ name: c.name, description: c.description ?? null })),
     transforms: JSON.parse(JSON.stringify({
       agent: { agents: Object.values(record.state.agent.agents), default: record.state.agent.default ?? null },
@@ -3337,6 +3422,34 @@ async function tool(params) {
   const result = await runEff(t.execute(params.input, params.context || {}), record.scope);
   if (typeof result === "string") return { content: result };
   return result ?? {};
+}
+
+
+// Invoke a vcs/worktree definition callback. Promise-form
+// definitions receive (input, { signal }); abortAfterMs aborts
+// the signal so a hung callback observes interruption, matching
+// the Effect fiber interrupt the original delivers.
+async function callbackCall(kind, params) {
+  const record = plugins.get(params.pluginID);
+  if (!record) throw new Error("Plugin not loaded: " + params.pluginID);
+  const definition = record[kind + "Providers"].get(params.providerID);
+  if (!definition)
+    throw new Error((kind === "vcs" ? "VCS provider" : "Worktree strategy") +
+      " not found: " + params.providerID);
+  const fn = definition[params.op];
+  if (typeof fn !== "function")
+    throw new Error("Unknown " + kind + " operation: " + params.op);
+  const controller = new AbortController();
+  const timer = params.abortAfterMs
+    ? setTimeout(() => controller.abort(), params.abortAfterMs) : null;
+  try {
+    const result = record.form === "effect"
+      ? await runEff(fn(params.input), record.scope)
+      : await fn(params.input, { signal: controller.signal });
+    return result ?? null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 const methods = {
@@ -3412,6 +3525,9 @@ const methods = {
     }
     throw new Error("Unknown artifact operation: " + params.op);
   },
+
+  vcs_call: async (params) => callbackCall("vcs", params),
+  worktree_call: async (params) => callbackCall("worktree", params),
   dispose: async (params) => {
     const record = plugins.get(params.pluginID);
     if (record) { plugins.delete(params.pluginID); await disposeRecord(record); }
@@ -3758,6 +3874,16 @@ type artifact_provider_info = {
   has_read : bool;
 }
 
+(* vcs/worktree provider metadata (plugin/{effect,promise}/
+   {vcs,worktree}.ts): callbacks stay in the JS host
+   (vcs_call/worktree_call). *)
+type callback_provider_info = {
+  provider_id : string;
+  provider_name : string option;
+  has_init : bool;
+  has_base : bool;
+}
+
 type loaded = {
   id : string;
   form : form;
@@ -3771,6 +3897,10 @@ type loaded = {
      (artifact.reload reverse RPC). *)
   mutable artifact_providers : artifact_provider_info list;
   mutable artifact_default : string option;
+  mutable vcs_providers : callback_provider_info list;
+  mutable vcs_default : string option;
+  mutable worktree_providers : callback_provider_info list;
+  mutable worktree_default : string option;
 }
 
 let string_field name json =
@@ -3818,6 +3948,44 @@ let artifact_providers_of_json result =
 let apply_artifact_reload (loaded : loaded) params =
   loaded.artifact_providers <- artifact_providers_of_json params;
   loaded.artifact_default <- string_field "artifactDefault" params
+
+let callback_providers_of_json kind result =
+  match Json.find (kind ^ "Providers") result with
+  | Some (Json.Array items) ->
+      List.filter_map
+        (fun item ->
+          match string_field "id" item with
+          | Some provider_id ->
+              Some
+                {
+                  provider_id;
+                  provider_name = string_field "name" item;
+                  has_init =
+                    (match Json.find "hasInit" item with
+                     | Some (Json.Bool value) -> value
+                     | _ -> false);
+                  has_base =
+                    (match Json.find "hasBase" item with
+                     | Some (Json.Bool value) -> value
+                     | _ -> false);
+                }
+          | None -> None)
+        items
+  | _ -> []
+
+(* vcs.reload / worktree.reload reverse RPC: replace the loaded
+   plugin's provider snapshot with the host's replayed result. *)
+let apply_callback_reload (loaded : loaded) kind params =
+  if Json.find (kind ^ "Providers") params = None then ()
+  else if kind = "vcs" then begin
+    loaded.vcs_providers <- callback_providers_of_json "vcs" params;
+    loaded.vcs_default <- string_field "vcsDefault" params
+  end
+  else begin
+    loaded.worktree_providers <-
+      callback_providers_of_json "worktree" params;
+    loaded.worktree_default <- string_field "worktreeDefault" params
+  end
 
 
 let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
@@ -3929,6 +4097,12 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
             in
             let artifact_providers = artifact_providers_of_json result in
             let artifact_default = string_field "artifactDefault" result in
+            let vcs_providers = callback_providers_of_json "vcs" result in
+            let vcs_default = string_field "vcsDefault" result in
+            let worktree_providers =
+              callback_providers_of_json "worktree" result
+            in
+            let worktree_default = string_field "worktreeDefault" result in
             Ok
               {
                 id;
@@ -3940,6 +4114,10 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
                 transforms;
                 artifact_providers;
                 artifact_default;
+                vcs_providers;
+                vcs_default;
+                worktree_providers;
+                worktree_default;
               })
 
 (* Trigger one plugin's callbacks for a hook point over the shared
@@ -4004,6 +4182,27 @@ let artifact_call ?timeout_ms host ~plugin_id ~provider_id ~op ~input =
       ]
   in
   request ?timeout_ms host "artifact_call" params
+
+(* Invoke a vcs/worktree definition callback in the host. The
+   abort deadline fires just before the request timeout so a
+   hung promise-form callback observes its AbortSignal. *)
+let callback_call kind ?timeout_ms host ~plugin_id ~provider_id ~op ~input =
+  let timeout_ms = Option.value timeout_ms ~default:30_000 in
+  let params =
+    Json.Object
+      [
+        ("pluginID", Json.String plugin_id);
+        ("providerID", Json.String provider_id);
+        ("op", Json.String op);
+        ("input", input);
+        ( "abortAfterMs",
+          Json.Number (string_of_int (max 1 (timeout_ms - 50))) );
+      ]
+  in
+  request ~timeout_ms host (kind ^ "_call") params
+
+let vcs_call = callback_call "vcs"
+let worktree_call = callback_call "worktree"
 
 let dispose ?timeout_ms host ~plugin_id =
   match

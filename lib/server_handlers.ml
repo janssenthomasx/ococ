@@ -62,6 +62,11 @@ type context = {
   (* durable session writes (create/update/remove/switch): the
      in-memory store alone loses serve-created sessions on exit,
      so /sessions history must persist through the wired store *)
+  (* session/prompt.ts prepare: plugin session.prompt hook runs
+     before admission and may rewrite prompt/metadata/delivery. *)
+  prompt_hook :
+    (session_id:string -> message_id:string -> event:Json.t -> Json.t)
+    option;
   persist_session : (Session.t -> unit) option;
   remove_session : (string -> (unit, string) result) option;
 }
@@ -72,7 +77,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
     ?compaction_wake ?prompt_wake ?on_inbox_enqueued ?prompt_wake_inbox
-    ?persist_session ?remove_session store =
+    ?prompt_hook ?persist_session ?remove_session store =
   {
     store;
     directory;
@@ -93,6 +98,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     prompt_wake;
     on_inbox_enqueued;
     prompt_wake_inbox;
+    prompt_hook;
     persist_session;
     remove_session;
   }
@@ -730,6 +736,79 @@ let session_prompt ctx request params =
                           ("delivery", Json.String delivery);
                         ]))
             | _ ->
+                let message_id =
+                  Option.value id ~default:(Message.create_id ())
+                in
+                let text, delivery, payload =
+                  match ctx.prompt_hook with
+                  | None -> (text, delivery, payload)
+                  | Some hook ->
+                      let prompt_fields =
+                        [ ("text", Json.String text) ]
+                        @ (match Json.find "files" payload with
+                           | Some value -> [ ("files", value) ]
+                           | None -> [])
+                        @ (match Json.find "agents" payload with
+                           | Some value -> [ ("agents", value) ]
+                           | None -> [])
+                        @ (match Json.find "skills" payload with
+                           | Some value -> [ ("skills", value) ]
+                           | None -> [])
+                      in
+                      let event =
+                        Json.Object
+                          ([
+                             ("sessionID", Json.String session_id);
+                             ("messageID", Json.String message_id);
+                             ("prompt", Json.Object prompt_fields);
+                             ("delivery", Json.String delivery);
+                           ]
+                          @ (match Json.find "metadata" payload with
+                             | Some value -> [ ("metadata", value) ]
+                             | None -> []))
+                      in
+                      let edited =
+                        hook ~session_id ~message_id ~event
+                      in
+                      let edited_prompt =
+                        Option.value (Json.find "prompt" edited)
+                          ~default:(Json.Object prompt_fields)
+                      in
+                      let text =
+                        match Json.find "text" edited_prompt with
+                        | Some (Json.String value) -> value
+                        | _ -> text
+                      in
+                      let delivery =
+                        match Json.find "delivery" edited with
+                        | Some (Json.String ("steer" | "queue" as value)) ->
+                            value
+                        | _ -> delivery
+                      in
+                      let payload =
+                        Json.Object
+                          ([
+                             ("text", Json.String text);
+                             ("delivery", Json.String delivery);
+                           ]
+                          @ (match Json.find "files" edited_prompt with
+                             | Some value -> [ ("files", value) ]
+                             | None -> [])
+                          @ (match Json.find "agents" edited_prompt with
+                             | Some value -> [ ("agents", value) ]
+                             | None -> [])
+                          @ (match Json.find "skills" edited_prompt with
+                             | Some value -> [ ("skills", value) ]
+                             | None -> [])
+                          @ (match Json.find "metadata" edited with
+                             | Some value -> [ ("metadata", value) ]
+                             | None -> [])
+                          @ (match Json.find "resume" payload with
+                             | Some value -> [ ("resume", value) ]
+                             | None -> []))
+                      in
+                      (text, delivery, payload)
+                in
                 let files =
                   match Json.find "files" payload with
                   | Some (Json.Array items) ->
@@ -763,9 +842,7 @@ let session_prompt ctx request params =
                     {
                       base =
                         {
-                          Message.id =
-                            Option.value id
-                              ~default:(Message.create_id ());
+                          Message.id = message_id;
                           metadata;
                           time_created = Message.now_ms ();
                         };

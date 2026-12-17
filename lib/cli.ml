@@ -13137,6 +13137,16 @@ let serve_command args =
                      ~prompt_wake_inbox:(fun ~session_id ~inbox_id ->
                        wake_session_ids ctx ~inbox_ids:[ inbox_id ]
                          session_id)
+                     ~prompt_hook:(fun ~session_id:_ ~message_id:_ ~event ->
+                       match ctx.plugin_wiring with
+                       | None -> event
+                       | Some wiring -> (
+                           match
+                             Plugin_wiring.trigger wiring
+                               ~domain:"session" ~name:"prompt" event
+                           with
+                           | Ok edited -> edited
+                           | Error _ -> event))
                      ~config_entries:
                        (Server_seed.entries_json ctx.config_entries)
                      ~persist_session:(persist_session ctx)

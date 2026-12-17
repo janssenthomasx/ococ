@@ -190,7 +190,20 @@ let on_artifact_reload listener = artifact_reload_listener := Some listener
 
 let spawn_host ?runtime () =
   let on_reverse method_name params =
-    if method_name = "artifact.reload" then begin
+    if method_name = "vcs.reload" || method_name = "worktree.reload" then begin
+      let kind =
+        if method_name = "vcs.reload" then "vcs" else "worktree"
+      in
+      (match Json.find "pluginID" params with
+       | Some (Json.String plugin_id) -> (
+           match Hashtbl.find_opt artifact_loaded_by_id plugin_id with
+           | Some loaded ->
+               Plugin_js.apply_callback_reload loaded kind params
+           | None -> Hashtbl.replace artifact_reload_pending plugin_id params)
+       | _ -> ());
+      Ok Json.Null
+    end
+    else if method_name = "artifact.reload" then begin
       (match Json.find "pluginID" params with
        | Some (Json.String plugin_id) -> (
            match Hashtbl.find_opt artifact_loaded_by_id plugin_id with

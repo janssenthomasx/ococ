@@ -71,6 +71,10 @@ let () =
       transforms = Json.Object [];
       artifact_providers = [];
       artifact_default = None;
+      vcs_providers = [];
+      vcs_default = None;
+      worktree_providers = [];
+      worktree_default = None;
     }
   in
   Plugin_js.apply_artifact_reload loaded
