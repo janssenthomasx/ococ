@@ -704,10 +704,27 @@ let run_loop ~(initial : request) ~(tools : loop_tool list)
                     | None -> (
                         match
                           List.find_opt
-                            (fun t -> t.tool_name = item.call.name)
+                            (fun t ->
+                              let qualified =
+                                match t.namespace with
+                                | Some namespace -> namespace ^ "." ^ t.tool_name
+                                | None -> t.tool_name
+                              in
+                              let call_qualified =
+                                match item.call.namespace with
+                                | Some namespace -> namespace ^ "." ^ item.call.name
+                                | None -> item.call.name
+                              in
+                              qualified = call_qualified
+                              || t.tool_name = call_qualified)
                             tools
                         with
                         | None ->
+                            let qualified =
+                              match item.call.namespace with
+                              | Some namespace -> namespace ^ "." ^ item.call.name
+                              | None -> item.call.name
+                            in
                             results :=
                               !results
                               @ [
@@ -718,7 +735,9 @@ let run_loop ~(initial : request) ~(tools : loop_tool list)
                                           ("type", Json.String "error");
                                           ( "value",
                                             Json.String
-                                              ("Unknown tool: " ^ item.call.name) );
+                                              (Printf.sprintf
+                                                 "No tool named \"%s\" is currently available. Please use a tool from the available tool list."
+                                                 qualified) );
                                         ];
                                     events = [];
                                   };
@@ -757,22 +776,11 @@ let run_loop ~(initial : request) ~(tools : loop_tool list)
                                     | None -> value
                                   in
                                   let result =
-                                    match projected with
-                                    | Json.Object fields
-                                      when List.mem_assoc "type" fields ->
+                                    if Ai_http_runtime.is_tool_result_value projected
+                                    then projected
+                                    else
+                                      Ai_http_runtime.default_tool_result_value
                                         projected
-                                    | Json.String text ->
-                                        Json.Object
-                                          [
-                                            ("type", Json.String "text");
-                                            ("value", Json.String text);
-                                          ]
-                                    | other ->
-                                        Json.Object
-                                          [
-                                            ("type", Json.String "text");
-                                            ("value", other);
-                                          ]
                                   in
                                   results :=
                                     !results @ [ { result; events = [] } ])))
