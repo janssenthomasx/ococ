@@ -13274,8 +13274,46 @@ let api_command args =
                        (/$bunfs/root/chunk-x7nj3rpb.js:2:1026)" ]));
           match resolve_endpoint parsed with
           | Error message ->
-              Printf.eprintf "Error: %s\n%!" message;
-              1
+              (* server-connection resolve failure: Error + frames
+                 + ClientError cause chain (handlers/api.ts). *)
+              let detail =
+                if
+                  String.starts_with ~prefix:"Could not reach server at "
+                    message
+                then
+                  "ECONNREFUSED: Unable to connect. Is the computer \
+                   able to access the url?"
+                else message
+              in
+              let headline =
+                if detail = message then message
+                else message ^ ": " ^ detail
+              in
+              raise
+                (Handler_pretty
+                   ( Fail,
+                     "Error: " ^ headline
+                     ^ "\n    at cli.server-connection.resolve \
+                        (/$bunfs/root/chunk-x7nj3rpb.js:2:1066)\n    \
+                        at cli.server-connection.resolve (definition) \
+                        (/$bunfs/root/chunk-11a2388v.js:2:471)\n    at \
+                        cli.api (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    \
+                        at cli.api (definition) \
+                        (/$bunfs/root/chunk-x7nj3rpb.js:2:1026) {\n  \
+                        [cause]: ClientError: "
+                     ^ (if detail = message then message
+                        else "Transport: " ^ detail)
+                     ^ "\n      at <anonymous> \
+                        (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      \
+                        at async <anonymous> \
+                        (/$bunfs/root/chunk-yskkk1tv.js:2:1315)"
+                     ^ (if detail = message then "\n}"
+                        else
+                          " {\n    [cause]: TypeError: " ^ detail
+                          ^ "\n        at async <anonymous> \
+                             (/$bunfs/root/chunk-yskkk1tv.js:2:1031)\n        \
+                             at async <anonymous> \
+                             (/$bunfs/root/chunk-yskkk1tv.js:2:1315)\n  }\n}")) )
           | Ok endpoint ->
               let params =
                 parsed.values

@@ -1932,6 +1932,175 @@ let normalize_legacy value =
                 | _ -> false)
         | _ -> false
       in
+
+      (* --- nested deep schemas: settings / compatibility /
+         capabilities / variants / realtime / request
+         (schema/provider.ts, model.ts, model-compatibility.ts,
+         config/provider.ts). Named leaves validated, rest kept. --- *)
+      let enum_leaf values = function
+        | Json.String text -> List.mem text values
+        | _ -> false
+      in
+      let timeout_leaf = function
+        | Json.Number _ | Json.Bool false -> true
+        | _ -> false
+      in
+      let compaction_leaf = function
+        | Json.Object fields ->
+            enum_leaf [ "summary"; "native" ]
+              (Option.value (List.assoc_opt "type" fields)
+                 ~default:Json.Null)
+        | _ -> false
+      in
+      let cache_leaf = function
+        | Json.Object fields ->
+            (match List.assoc_opt "ttl" fields with
+             | None -> true
+             | Some (Json.String ttl) ->
+                 let n = String.length ttl in
+                 n >= 2
+                 && List.exists
+                      (fun suffix ->
+                        String.ends_with ~suffix ttl
+                        && String.for_all
+                             (fun c -> c >= '0' && c <= '9')
+                             (String.sub ttl 0 (n - String.length suffix))
+                        && n > String.length suffix)
+                      [ "ms"; "s"; "m"; "h"; "d" ]
+             | Some _ -> false)
+            && (match List.assoc_opt "warming" fields with
+                | None | Some (Json.Bool _) -> true
+                | Some (Json.Object warming) ->
+                    (match List.assoc_opt "interval" warming with
+                     | None | Some (Json.String _) -> true
+                     | Some _ -> false)
+                    && (match List.assoc_opt "duration" warming with
+                        | None | Some (Json.String _) -> true
+                        | Some _ -> false)
+                | Some _ -> false)
+        | _ -> false
+      in
+      let tls_leaf = function
+        | Json.Object fields ->
+            (match List.assoc_opt "cert" fields with
+             | Some (Json.String _) -> true
+             | _ -> false)
+            && (match List.assoc_opt "key" fields with
+                | Some (Json.String _) -> true
+                | _ -> false)
+            && (match List.assoc_opt "passphrase" fields with
+                | None | Some (Json.String _) -> true
+                | Some _ -> false)
+        | _ -> false
+      in
+      (* Validate named settings leaves in place; [model] settings
+         only name compaction/cache/encoding (rest is provider
+         options), provider settings also name timeouts/transport/
+         tls. Returns filtered fields. *)
+      let settings_filter path model fields =
+        leaf_filter path
+          ((if model then []
+            else
+              [ ("timeout", timeout_leaf);
+                ("headerTimeout", timeout_leaf);
+                ("chunkTimeout", timeout_leaf);
+                ("transport", enum_leaf [ "http"; "websocket" ]);
+                ("tls", tls_leaf) ])
+          @ [ ("compaction", compaction_leaf); ("cache", cache_leaf);
+              ("encoding", enum_leaf [ "zstd"; "gzip"; "none" ]) ])
+          fields
+      in
+      let compatibility_filter path fields =
+        leaf_filter path
+          [ ("reasoningField", string_leaf);
+            ("requireReasoning", bool_leaf);
+            ( "maxTokensField",
+              enum_leaf [ "max_completion_tokens"; "max_tokens" ] );
+            ("requireFinishReason", bool_leaf);
+            ("requireAssistantAfterTool", bool_leaf);
+            ("supportsPromptCacheKey", bool_leaf);
+            ("streamUsage", bool_leaf);
+            ("cacheFormat", enum_leaf [ "anthropic"; "alibaba" ]);
+            ("requireSignature", bool_leaf);
+            ("supportsThinkingBlockBinding", bool_leaf);
+            ("supportsEffortUpdates", bool_leaf);
+            ("supportsSystemUpdates", bool_leaf);
+            ("mediaInput", enum_leaf [ "assets"; "state"; "root" ]) ]
+          fields
+      in
+      let reasoning_leaf = function
+        | Json.Object fields -> (
+            match List.assoc_opt "supported" fields with
+            | Some (Json.Bool false) -> true
+            | Some (Json.Bool true) ->
+                (match List.assoc_opt "toggle" fields with
+                 | None | Some (Json.Bool _) -> true
+                 | Some _ -> false)
+                && (match List.assoc_opt "effort" fields with
+                    | None -> true
+                    | Some value -> string_array value)
+                && (match List.assoc_opt "budget" fields with
+                    | None -> true
+                    | Some (Json.Object budget) ->
+                        List.for_all
+                          (fun key ->
+                            match List.assoc_opt key budget with
+                            | None -> true
+                            | Some (Json.Number text) ->
+                                (match float_of_string_opt text with
+                                 | Some value -> Float.is_integer value
+                                 | None -> false)
+                            | Some _ -> false)
+                          [ "min"; "max" ]
+                    | Some _ -> false)
+            | _ -> false)
+        | _ -> false
+      in
+      let capabilities_filter path fields =
+        leaf_filter path
+          [ ("tools", bool_leaf);
+            ( "freeform",
+              function
+              | Json.Array items ->
+                  List.for_all
+                    (enum_leaf [ "text"; "regex"; "lark" ])
+                    items
+              | _ -> false );
+            ("input", string_array); ("output", string_array);
+            ("temperature", bool_leaf); ("reasoning", reasoning_leaf) ]
+          fields
+      in
+      let realtime_leaf = function
+        | Json.Object fields ->
+            (match List.assoc_opt "protocol" fields with
+             | Some (Json.String _) -> true
+             | _ -> false)
+            && (match List.assoc_opt "transports" fields with
+                | None -> true
+                | Some (Json.Array items) ->
+                    List.for_all
+                      (enum_leaf [ "webrtc"; "websocket" ])
+                      items
+                | Some _ -> false)
+            && (match List.assoc_opt "auth" fields with
+                | None -> true
+                | Some value ->
+                    enum_leaf [ "ephemeral"; "none"; "direct" ] value)
+        | _ -> false
+      in
+      (* Nested object leaf: filter inside when object, diagnose
+         and drop when not. *)
+      let nested_filter path key filter fields =
+        match List.assoc_opt key fields with
+        | Some (Json.Object inner) ->
+            (key, Json.Object (filter (path @ [ key ]) inner))
+            :: List.remove_assoc key fields
+        | Some _ ->
+            diagnose Invalid (path @ [ key ])
+              "skipped malformed recognized value";
+            List.remove_assoc key fields
+        | None -> fields
+      in
       (match get "experimental" with
        | Some (Json.Object experimental) ->
            let flag_keys =
@@ -2025,7 +2194,16 @@ let normalize_legacy value =
                                 ( "permissions",
                                   function
                                   | Json.Array _ -> true | _ -> false ) ]
-                              fields) )
+                              fields
+                           |> nested_filter [ "agents"; name ] "request"
+                                (fun path inner ->
+                                  leaf_filter path
+                                    [ ("headers", string_record);
+                                      ( "body",
+                                        function
+                                        | Json.Object _ -> true
+                                        | _ -> false ) ]
+                                    inner)) )
                  | _ ->
                      diagnose Invalid [ "agents"; name ]
                        "skipped malformed recognized value";
@@ -2060,6 +2238,76 @@ let normalize_legacy value =
                      fields
                  in
                  let fields =
+                   fields
+                   |> nested_filter
+                        [ "providers"; provider; "models"; name ]
+                        "settings" (fun path -> settings_filter path true)
+                   |> nested_filter
+                        [ "providers"; provider; "models"; name ]
+                        "compatibility" compatibility_filter
+                   |> nested_filter
+                        [ "providers"; provider; "models"; name ]
+                        "capabilities" capabilities_filter
+                in
+                let fields =
+                   leaf_filter
+                     [ "providers"; provider; "models"; name ]
+                     [ ("type", string_leaf); ("realtime", realtime_leaf) ]
+                     fields
+                in
+                let fields =
+                   match List.assoc_opt "variants" fields with
+                   | Some (Json.Array variants) ->
+                       ( "variants",
+                         Json.Array
+                           (List.filter_map
+                              (fun (index, variant) ->
+                                match variant with
+                                | Json.Object vfields
+                                  when (match
+                                          List.assoc_opt "id" vfields
+                                        with
+                                        | Some (Json.String _) -> true
+                                        | _ -> false) ->
+                                    Some
+                                      (Json.Object
+                                         (vfields
+                                         |> leaf_filter
+                                              [ "providers"; provider;
+                                                "models"; name; "variants";
+                                                string_of_int index ]
+                                              [ ("headers", string_record);
+                                                ( "body",
+                                                  function
+                                                  | Json.Object _ -> true
+                                                  | _ -> false ) ]
+                                         |> nested_filter
+                                              [ "providers"; provider;
+                                                "models"; name; "variants";
+                                                string_of_int index ]
+                                              "settings"
+                                              (fun path ->
+                                                settings_filter path true)))
+                                | _ ->
+                                    diagnose Invalid
+                                      [ "providers"; provider; "models";
+                                        name; "variants";
+                                        string_of_int index ]
+                                      "skipped malformed recognized value";
+                                    None)
+                              (List.mapi
+                                 (fun index v -> (index, v))
+                                 variants)) )
+                       :: List.remove_assoc "variants" fields
+                   | Some _ ->
+                       diagnose Invalid
+                         [ "providers"; provider; "models"; name;
+                           "variants" ]
+                         "skipped malformed recognized value";
+                       List.remove_assoc "variants" fields
+                   | None -> fields
+                in
+                let fields =
                    match List.assoc_opt "limit" fields with
                    | Some (Json.Object limit) ->
                        ( "limit",
@@ -2147,6 +2395,10 @@ let normalize_legacy value =
                                      | Some _ -> false)
                              | _ -> false ) ]
                          fields
+                       |> nested_filter [ "providers"; name ] "settings"
+                            (fun path -> settings_filter path false)
+                       |> nested_filter [ "providers"; name ]
+                            "compatibility" compatibility_filter
                      in
                      let fields =
                        match List.assoc_opt "models" fields with
