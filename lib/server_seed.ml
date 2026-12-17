@@ -33,6 +33,7 @@ let builtin_commands =
     ("init", Some "guided AGENTS.md setup");
     ( "review",
       Some "review changes [commit|branch|pr], defaults to uncommitted" );
+    ("goal", Some "keep working until an objective is met [pause|resume|clear]");
   ]
 
 let command_info name description =

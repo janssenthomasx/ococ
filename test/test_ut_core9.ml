@@ -516,6 +516,10 @@ let () =
 
 module State = Plugin_transform.State
 
+(* transform returns a dispose thunk; most cases ignore it. *)
+let transform_ignore state update =
+  ignore (State.transform state update : unit -> unit)
+
 type values = { mutable values : string list }
 type counter = { mutable value : int }
 
@@ -542,7 +546,7 @@ let () =
   let first = make "first" in
   let second = make "second" in
   ignore
-    (State.transform first (fun editor ->
+    (transform_ignore first (fun editor ->
          editor.values <- editor.values @ [ "healthy" ]));
   let registration =
     State.with_group grouped (fun () ->
@@ -551,11 +555,11 @@ let () =
   in
   ignore
     (State.with_group grouped (fun () ->
-         State.transform first (fun editor ->
+         transform_ignore first (fun editor ->
              editor.values <- editor.values @ [ "also grouped" ])));
   ignore
     (State.with_group grouped (fun () ->
-         State.transform second (fun editor ->
+         transform_ignore second (fun editor ->
              incr calls;
              editor.values <- editor.values @ [ "partial" ];
              if !fail then failwith "broken")));
@@ -577,7 +581,7 @@ let () =
   assert (List.length !notices = 2);
   ignore
     (State.with_group grouped (fun () ->
-         State.transform first (fun editor ->
+         transform_ignore first (fun editor ->
              editor.values <- editor.values @ [ "resurrected" ])));
   assert ((State.get first).values = [ "healthy" ]);
   assert (List.length !failures = 1)
@@ -594,14 +598,14 @@ let () =
   let outer = make () in
   ignore
     (State.with_group grouped (fun () ->
-         State.transform outer (fun editor -> editor.value <- editor.value + 10)));
+         transform_ignore outer (fun editor -> editor.value <- editor.value + 10)));
   ignore
     (State.with_group grouped (fun () ->
-         State.transform inner (fun editor ->
+         transform_ignore inner (fun editor ->
              editor.value <- 5;
              if !fail then failwith "inner failed")));
   ignore
-    (State.transform outer (fun editor ->
+    (transform_ignore outer (fun editor ->
          editor.value <- editor.value + (State.get inner).value + 1));
   assert ((State.get outer).value = 16);
   fail := true;
@@ -623,16 +627,16 @@ let () =
   State.batch (fun () ->
       ignore
         (State.with_group first (fun () ->
-             State.transform state (fun editor ->
+             transform_ignore state (fun editor ->
                  editor.values <- editor.values @ [ "first" ];
                  failwith "first failed")));
       ignore
         (State.with_group second (fun () ->
-             State.transform state (fun editor ->
+             transform_ignore state (fun editor ->
                  editor.values <- editor.values @ [ "second" ];
                  failwith "second failed")));
       ignore
-        (State.transform state (fun editor ->
+        (transform_ignore state (fun editor ->
              editor.values <- editor.values @ [ "healthy" ])));
   assert ((State.get state).values = [ "healthy" ]);
   assert (!reported = [ "first"; "second" ]);
@@ -653,7 +657,7 @@ let () =
   (try
      ignore
        (State.with_group grouped (fun () ->
-            State.transform state (fun editor ->
+            transform_ignore state (fun editor ->
                 editor.value <- editor.value + 1)))
    with Failure _ -> ());
   assert (!reported = 0);

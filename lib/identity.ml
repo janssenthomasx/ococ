@@ -2,9 +2,11 @@
    - packages/schema/src/config/identity.ts (Oidc / Command config)
    - packages/core/src/identity.ts (token service, header filling,
      owns/invalidated, signIn method, command tokens)
-   - packages/core/src/identity/oidc.ts (discovery, authorization
-     code + PKCE over the loopback callback or a pasted redirect,
-     refresh with RefreshRejected classification)
+   - packages/core/src/identity/oidc.ts (discovery with issuer
+     validation, authorization code + PKCE over the loopback
+     callback or a pasted redirect, token-endpoint client auth
+     negotiated from the discovered metadata, refresh with
+     RefreshRejected classification)
    Transport and clock are injected through Oauth_exec.env; the
    loopback listener and command spawn are real. No login happens
    until a caller drives authorize/token. *)
@@ -366,6 +368,19 @@ let sign_in_label (identity : oidc) credential =
 
 type metadata = Mcp_remote.server_metadata
 
+(* Candidates are tried in order until one answers with usable
+   metadata. A document that names another issuer is not skipped
+   for the next candidate: discoverMetadata throws the SDK's
+   IssuerMismatchError (forgiving only a trailing slash, see
+   Mcp_remote.validate_metadata_issuer), so a code or refresh
+   token is never sent to an endpoint a different issuer
+   advertised. 推定: a candidate that answers without usable
+   metadata (non-2xx, unparseable, missing endpoints) is passed
+   over for the next well-known spelling, as the fixture's 404 on
+   oauth-authorization-server before openid-configuration
+   requires; only exhausting every candidate is the
+   "No OpenID configuration" failure oidc.ts reports when
+   discovery returns nothing. *)
 let discover env (identity : oidc) =
   let urls = Mcp_remote.authorization_server_metadata_urls identity.issuer in
   let rec loop = function
@@ -390,8 +405,13 @@ let discover env (identity : oidc) =
                 match Mcp_remote.decode_server_metadata json with
                 | Some metadata
                   when metadata.Mcp_remote.authorization_endpoint <> None
-                       && metadata.Mcp_remote.token_endpoint <> None ->
-                    Ok metadata
+                       && metadata.Mcp_remote.token_endpoint <> None -> (
+                    match
+                      Mcp_remote.validate_metadata_issuer
+                        ~expected:identity.issuer metadata
+                    with
+                    | Ok () -> Ok metadata
+                    | Error _ as error -> error)
                 | _ -> loop rest)
             | Error _ -> loop rest)
         | _ -> loop rest)
@@ -500,32 +520,38 @@ type refresh_error =
 let refresh_error_message = function
   | Refresh_rejected message | Refresh_failed message -> message
 
+(* RefreshRejected classification (oidc.ts rejections): an
+   OAuthError whose code is invalid_grant, invalid_client or
+   unauthorized_client; Mcp_remote.refresh_rejected is the same
+   set mcp/oauth.ts uses. Any other error -- including the
+   server_error an unparseable body parses to -- is a transient
+   Refresh_failed. *)
 let rejections = [ "invalid_grant"; "invalid_client"; "unauthorized_client" ]
 
-let post_token env ~url fields =
+(* One token request, exchange or refresh: the grant fields plus
+   client authentication negotiated from the discovered metadata
+   (Mcp_remote.token_client_auth). The identity client is static
+   (oidc.ts client(): client_id and the configured secret, no
+   registered method), so with a secret basic wins when the
+   server advertises it, and without one the request is "none"
+   with client_id only. *)
+let post_token env ~url ~metadata (identity : oidc) fields =
+  let auth_headers, auth_fields =
+    Mcp_remote.token_client_auth
+      ~supported:metadata.Mcp_remote.token_endpoint_auth_methods_supported
+      ~registered_method:None ~client_id:identity.client_id
+      ~client_secret:identity.client_secret
+  in
   env.Oauth_exec.transport
     {
       Oauth_exec.meth = "POST";
       url;
       headers =
         [ ("Content-Type", "application/x-www-form-urlencoded");
-          ("Accept", "application/json") ];
-      body = Mcp_remote.form_encode fields;
+          ("Accept", "application/json") ]
+        @ auth_headers;
+      body = Mcp_remote.form_encode (fields @ auth_fields);
     }
-
-let client_fields (identity : oidc) =
-  [ ("client_id", identity.client_id) ]
-  @ match identity.client_secret with
-    | Some secret -> [ ("client_secret", secret) ]
-    | None -> []
-
-let oauth_error_of body =
-  match Json.parse body with
-  | Ok (Json.Object fields) ->
-      let code = string_field fields "error" in
-      let description = string_field fields "error_description" in
-      (code, description)
-  | _ -> (None, None)
 
 let refresh env (identity : oidc) current =
   if not (owns identity current) then
@@ -552,9 +578,8 @@ let refresh env (identity : oidc) current =
                    ("refresh_token", refresh_token);
                    ( "scope",
                      Option.value ~default:default_scope identity.scope ) ]
-                 @ client_fields identity
                in
-               match post_token env ~url fields with
+               match post_token env ~url ~metadata identity fields with
                | Error message -> Error (Refresh_failed message)
                | Ok response
                  when response.Oauth_exec.status >= 200
@@ -578,22 +603,13 @@ let refresh env (identity : oidc) current =
                               "the refresh returned no ID token and the \
                                previous one expired")
                        else Ok renewed)
-               | Ok response -> (
-                   let code, description =
-                     oauth_error_of response.Oauth_exec.body
+               | Ok response ->
+                   let error =
+                     Mcp_remote.parse_oauth_error response.Oauth_exec.body
                    in
-                   let message =
-                     match (description, code) with
-                     | Some description, _ -> description
-                     | None, Some code -> code
-                     | None, None ->
-                         Printf.sprintf "OAuth token request failed: %d"
-                           response.Oauth_exec.status
-                   in
-                   match code with
-                   | Some code when List.mem code rejections ->
-                       Error (Refresh_rejected message)
-                   | _ -> Error (Refresh_failed message))))
+                   if List.mem error.Mcp_remote.code rejections then
+                     Error (Refresh_rejected error.Mcp_remote.message)
+                   else Error (Refresh_failed error.Mcp_remote.message)))
     | _ -> Error (Refresh_rejected "no refresh token")
 
 (* --- authorize (oidc.ts authorize) --- *)
@@ -798,9 +814,8 @@ let authorize env ~id ~(identity : oidc) =
                            ("code", code);
                            ("redirect_uri", redirect_uri);
                            ("code_verifier", verifier) ]
-                         @ client_fields identity
                        in
-                       (match post_token env ~url fields with
+                       (match post_token env ~url ~metadata identity fields with
                         | Error _ as error -> error
                         | Ok response
                           when response.Oauth_exec.status >= 200
@@ -814,17 +829,10 @@ let authorize env ~id ~(identity : oidc) =
                                       ~now_ms:(env.Oauth_exec.now_ms ())
                                       ~identity ~tokens ~previous:None ))
                         | Ok response ->
-                            let code, description =
-                              oauth_error_of response.Oauth_exec.body
-                            in
                             Error
-                              (match (description, code) with
-                               | Some description, _ -> description
-                               | None, Some code -> code
-                               | None, None ->
-                                   Printf.sprintf
-                                     "OAuth token request failed: %d"
-                                     response.Oauth_exec.status))
+                              (Mcp_remote.parse_oauth_error
+                                 response.Oauth_exec.body)
+                                .Mcp_remote.message)
                    in
                    let poll () =
                      let rec drain () =

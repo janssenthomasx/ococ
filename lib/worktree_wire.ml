@@ -78,9 +78,15 @@ type wiring = {
   resolve_project : string -> Worktree.project option;
 }
 
+(* Stored-row backend for cli wiring: the sqlite worktree table over
+   an open database (Store_wiring.db). The project row must exist
+   before seed_root/create write rows (worktree.project_id cascades
+   from project); without [~store], make keeps the in-memory rows. *)
+let sqlite_store db = Worktree.store_create_sqlite db
+
 let make ~data_dir ~resolve_project ?config ?plugins ?(local = true)
-    ?(on_updated = fun _ -> ()) () =
-  let store = Worktree.store_create () in
+    ?(on_updated = fun _ -> ()) ?store () =
+  let store = Option.value store ~default:(Worktree.store_create ()) in
   let service =
     {
       Worktree.store;
@@ -97,6 +103,13 @@ let make ~data_dir ~resolve_project ?config ?plugins ?(local = true)
     }
   in
   { service; resolve_project }
+
+(* make over the persistent sqlite worktree table; the cli passes
+   its wired database here instead of the in-memory default. *)
+let make_sqlite ~db ~data_dir ~resolve_project ?config ?plugins ?local
+    ?on_updated () =
+  make ~data_dir ~resolve_project ?config ?plugins ?local ?on_updated
+    ~store:(sqlite_store db) ()
 
 (* Seed the stored inventory with the project's own checkout as an
    unowned root, as refresh discovery records it; create() requires
@@ -270,16 +283,27 @@ let dialog_loading =
 
 let dialog_failed state = { state with loading = false; error = true }
 
+(* DialogSelect filtered (ui/dialog-select.tsx): no needle keeps the
+   option order; otherwise fuzzysort.go over title/category/searchText
+   with scoreFn title*2 + category + searchText and no filterThreshold
+   (dialog-workspaces.tsx passes none, and its options carry no
+   searchText), best score first. The needle is lowercased first, as
+   store.filter.toLowerCase() does (ASCII here, as in Tui_dialog). *)
 let filtered state =
   if state.query = "" then state.options
   else
-    let query = String.lowercase_ascii state.query in
-    List.filter
-      (fun (option : Worktree.dialog_option) ->
-        Worktree.contains_sub
-          (String.lowercase_ascii option.title)
-          query)
+    let options = Array.of_list state.options in
+    Fuzzy.go
+      ~keys:(fun (option : Worktree.dialog_option) ->
+        [ Some option.title; Some option.category; None ])
+      ~score_fn:(fun scores _combined _index ->
+        match scores with
+        | [ title; category; search_text ] ->
+            (title *. 2.0) +. category +. search_text
+        | _ -> 0.0)
+      (String.lowercase_ascii state.query)
       state.options
+    |> List.map (fun index -> options.(index))
 
 let selected_option state =
   match filtered state with
@@ -348,8 +372,11 @@ let dialog_render ~in_session state =
           let _, lines =
             List.fold_left
               (fun (index, lines) (option : Worktree.dialog_option) ->
+                (* flat={true}: a non-empty filter flattens the list,
+                   so category headers only show unfiltered *)
                 let category_line =
-                  if
+                  if state.query <> "" then []
+                  else if
                     index = 0
                     || (List.nth options (index - 1)).category
                        <> option.category
@@ -389,6 +416,7 @@ let name_render ~new_designs state =
 
 (* Gaps: plugin strategies arrive as already-loaded definitions (the
    JS plugin host does not yet expose worktree.transform callbacks);
-   stored rows are in-memory, not the sqlite worktree table; the TUI
-   dialog renders plain lines for the TUI layer to style, fuzzy
-   filtering is substring (original DialogSelect fuzzy score). *)
+   make still defaults to in-memory stored rows until the cli passes
+   make_sqlite/sqlite_store with its wired database (and ensures the
+   project row exists for the worktree foreign key); the TUI dialog
+   renders plain lines for the TUI layer to style. *)

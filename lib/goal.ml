@@ -326,9 +326,65 @@ let collapse_ws text =
     text;
   Buffer.contents buf
 
+(* JS string length/slice count UTF-16 code units; objective
+   limits and truncations in goal.ts use those, not bytes. Decode
+   UTF-8 code points (invalid bytes count as one unit each) so a
+   multibyte objective is measured and cut the way the original
+   measures it, without splitting a code point. *)
+let code_points text =
+  let n = String.length text in
+  let rec go i acc =
+    if i >= n then List.rev acc
+    else
+      let byte = Char.code text.[i] in
+      let width, code =
+        if byte < 0x80 then (1, byte)
+        else if byte >= 0xc2 && byte <= 0xdf && i + 1 < n then
+          (2, ((byte land 0x1f) lsl 6) lor (Char.code text.[i + 1] land 0x3f))
+        else if byte >= 0xe0 && byte <= 0xef && i + 2 < n then
+          ( 3,
+            ((byte land 0x0f) lsl 12)
+            lor ((Char.code text.[i + 1] land 0x3f) lsl 6)
+            lor (Char.code text.[i + 2] land 0x3f) )
+        else if byte >= 0xf0 && byte <= 0xf4 && i + 3 < n then
+          ( 4,
+            ((byte land 0x07) lsl 18)
+            lor ((Char.code text.[i + 1] land 0x3f) lsl 12)
+            lor ((Char.code text.[i + 2] land 0x3f) lsl 6)
+            lor (Char.code text.[i + 3] land 0x3f) )
+        else (1, byte)
+      in
+      go (i + width) ((i, width, if code >= 0x10000 then 2 else 1) :: acc)
+  in
+  go 0 []
+
+let utf16_length text =
+  List.fold_left (fun acc (_, _, units) -> acc + units) 0 (code_points text)
+
+(* First [units] UTF-16 code units of [text], code-point aligned. *)
+let take_units text units =
+  let rec go used = function
+    | [] -> String.length text
+    | (offset, _, width) :: rest ->
+        if used + width > units then offset else go (used + width) rest
+  in
+  String.sub text 0 (go 0 (code_points text))
+
+(* Last [units] UTF-16 code units of [text], code-point aligned. *)
+let drop_units text units =
+  let total = utf16_length text in
+  let skip = total - units in
+  let rec go used = function
+    | [] -> String.length text
+    | (offset, _, width) :: rest ->
+        if used >= skip then offset else go (used + width) rest
+  in
+  let start = go 0 (code_points text) in
+  String.sub text start (String.length text - start)
+
 let truncate text length =
   let line = collapse_ws text in
-  if String.length line > length then String.sub line 0 (length - 1) ^ "…"
+  if utf16_length line > length then take_units line (length - 1) ^ "…"
   else line
 
 (* /goal "Ship the release" and /goal Ship the release set the same
@@ -398,9 +454,8 @@ let excerpts texts =
       Some
         (List.map
            (fun text ->
-             if String.length text > side * 2 then
-               String.sub text 0 side ^ "…"
-               ^ String.sub text (String.length text - side) side
+             if utf16_length text > side * 2 then
+               take_units text side ^ "…" ^ drop_units text side
              else text)
            texts)
 
@@ -454,11 +509,11 @@ let command ~goal ~text ~id ~boot ~now =
     match goal with
     | Some _ -> Write None
     | None -> Command_error "No goal is set."
-  else if String.length text > max_objective then
+  else if utf16_length text > max_objective then
     Command_error
       (Printf.sprintf
          "A goal objective is limited to %d characters (got %d)."
-         max_objective (String.length text))
+         max_objective (utf16_length text))
   else
     Create
       {

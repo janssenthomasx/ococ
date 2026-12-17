@@ -1455,29 +1455,56 @@ let session_command ctx request params =
       let* payload = parse_body request in
       let* name = string_field payload "name" in
       let* text = string_field payload "text" in
-      match (name, text) with
-      | Some name, Some text -> (
-          match !command_hook with
-          | Some hook -> (
-              match hook ~session_id ~name ~text ~payload with
-              | Ok () -> Ok no_content
-              | Error ("not_found", _) ->
-                  Error
-                    (error "CommandNotFoundError"
-                       [ ("command", Json.String name) ]
-                       ("Command not found: " ^ name))
-              | Error (_, message) ->
-                  Error
-                    (error "CommandExecutionError"
-                       [ ("command", Json.String name) ]
-                       message))
-          | None ->
-              Error
-                (error "CommandNotFoundError"
-                   [ ("command", Json.String name) ]
-                   ("Command not found: " ^ name)))
-      | None, _ -> Error (invalid_request ~field:"name" "name is required")
-      | _, None -> Error (invalid_request ~field:"text" "text is required"))
+      let* delivery = string_field payload "delivery" in
+      let command_not_found name =
+        Error
+          (error "CommandNotFoundError"
+             [ ("command", Json.String name) ]
+             ("Command not found: " ^ name))
+      in
+      let command_execution_error name message =
+        Error
+          (error "CommandExecutionError"
+             [ ("command", Json.String name) ]
+             message)
+      in
+      (* The goal plugin registers /goal on the same command
+         registry (plugin/goal.ts ctx.command.transform), after
+         the init/review builtins and before the config/plugin
+         commands that may replace it by name. The cli hook's
+         registry carries those later registrations, so /goal
+         executes here only when the hook has no such command:
+         set/pause/resume/clear/status run against the loaded
+         goal instance, and its failures surface verbatim as
+         CommandExecutionError. *)
+      let execute_goal name text =
+        match
+          Goal_wire.execute_server_command ~session_id ~name ~text ~payload
+        with
+        | Some (Ok ()) -> Ok no_content
+        | Some (Error message) -> command_execution_error name message
+        | None -> command_not_found name
+      in
+      match delivery with
+      | Some delivery when delivery <> "steer" && delivery <> "queue" ->
+          Error
+            (invalid_request ~field:"delivery"
+               "delivery must be steer or queue")
+      | _ -> (
+          match (name, text) with
+          | Some name, Some text -> (
+              match !command_hook with
+              | Some hook -> (
+                  match hook ~session_id ~name ~text ~payload with
+                  | Ok () -> Ok no_content
+                  | Error ("not_found", _) -> execute_goal name text
+                  | Error (_, message) ->
+                      command_execution_error name message)
+              | None -> execute_goal name text)
+          | None, _ ->
+              Error (invalid_request ~field:"name" "name is required")
+          | _, None ->
+              Error (invalid_request ~field:"text" "text is required")))
 
 let closed_conflict session_id =
   error "ConflictError"

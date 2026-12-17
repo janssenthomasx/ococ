@@ -431,6 +431,30 @@ let base64url text =
   loop 0;
   Buffer.contents buf
 
+(* Standard padded base64, for HTTP Basic client authentication. *)
+let base64_encode text =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let buf = Buffer.create ((String.length text + 2) / 3 * 4) in
+  let n = String.length text in
+  let rec loop i =
+    if i < n then begin
+      let a = Char.code text.[i] in
+      let b = if i + 1 < n then Char.code text.[i + 1] else 0 in
+      let c = if i + 2 < n then Char.code text.[i + 2] else 0 in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      Buffer.add_char buf
+        (if i + 1 < n then alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+         else '=');
+      Buffer.add_char buf (if i + 2 < n then alphabet.[c land 63] else '=');
+      loop (i + 3)
+    end
+  in
+  loop 0;
+  Buffer.contents buf
+
 let random_bytes count =
   let ic = open_in_bin "/dev/urandom" in
   let bytes = Bytes.create count in
@@ -469,6 +493,12 @@ let string_list_field fields key =
       List.filter_map (function Json.String text -> Some text | _ -> None) items
   | _ -> []
 
+(* token_endpoint_auth_methods_supported absent (or not a string
+   array) decodes as [], meaning "undeclared": it is not evidence
+   that "none" is supported (the CIMD check below requires an
+   explicit "none"), and token auth negotiation applies its
+   undeclared default instead. The identity and MCP test fixtures
+   both omit the field. *)
 let decode_server_metadata = function
   | Json.Object fields ->
       Some
@@ -486,6 +516,64 @@ let decode_server_metadata = function
             string_list_field fields "token_endpoint_auth_methods_supported";
         }
   | _ -> None
+
+(* Discovery issuer validation (McpOAuth.discoverMetadata over the
+   SDK's discoverAuthorizationServerMetadata): RFC 8414 section 3.3
+   holds the metadata issuer to the authorization server URL it was
+   discovered for. The SDK compares against that URL as parsed
+   (hence the trailing slash URL parsing adds to an origin), and
+   opencode's slashOnly retry additionally forgives one trailing
+   slash the server adds to its own issuer, and nothing else: the
+   MCP fixture's issuer "/" is accepted, "/other" is an issuer
+   mismatch. Net effect, implemented here: normalize the expected
+   URL the way URL parsing does (scheme/host case, default port,
+   origin path), then compare with at most one trailing slash
+   stripped from each side. The received issuer is compared as
+   published, not normalized. *)
+let strip_one_trailing_slash text =
+  let n = String.length text in
+  if n > 0 && text.[n - 1] = '/' then String.sub text 0 (n - 1) else text
+
+let normalize_expected_issuer expected =
+  match parse_url expected with
+  | None -> expected
+  | Some parts ->
+      let scheme = String.lowercase_ascii parts.scheme in
+      let authority = String.lowercase_ascii parts.authority in
+      let authority =
+        let suffix =
+          match scheme with "https" -> ":443" | "http" -> ":80" | _ -> ""
+        in
+        if
+          suffix <> ""
+          && String.length authority > String.length suffix
+          && String.sub authority
+               (String.length authority - String.length suffix)
+               (String.length suffix)
+             = suffix
+        then
+          String.sub authority 0 (String.length authority - String.length suffix)
+        else authority
+      in
+      let path = if parts.path = "/" then "" else parts.path in
+      scheme ^ "://" ^ authority ^ path
+      ^ match parts.query with Some query -> "?" ^ query | None -> ""
+
+let issuer_matches ~expected ~received =
+  strip_one_trailing_slash (normalize_expected_issuer expected)
+  = strip_one_trailing_slash received
+
+let validate_metadata_issuer ~expected metadata =
+  match metadata.issuer with
+  | Some received when issuer_matches ~expected ~received -> Ok ()
+  | Some received ->
+      Error
+        (Printf.sprintf "Issuer mismatch: expected %s, received %s"
+           (normalize_expected_issuer expected) received)
+  | None ->
+      Error
+        (Printf.sprintf "Issuer mismatch: expected %s, received no issuer"
+           (normalize_expected_issuer expected))
 
 type resource_metadata = {
   resource : string option;
@@ -703,13 +791,118 @@ let decode_tokens = function
       | None -> Error "OAuth token response did not include an access_token")
   | _ -> Error "OAuth token response was not an object"
 
+(* Token-endpoint client authentication, as the SDK's
+   exchangeAuthorization / refreshAuthorization negotiate it from
+   the metadata's token_endpoint_auth_methods_supported. The
+   originals pass the SDK a client_information of just client_id
+   plus client_secret when configured (identity oidc.ts client();
+   mcp/oauth.ts provider() also declares
+   token_endpoint_auth_method client_secret_post / none in the
+   registration metadata), and neither fixture declares
+   token_endpoint_auth_methods_supported or uses a secret, so the
+   secret cases are inferred (推定):
+   - no secret (or an empty one, which oidc.ts client() drops):
+     "none", the body carries client_id only;
+   - a method the registration settled on
+     (token_endpoint_auth_method in the stored client information)
+     wins over negotiation, since the server registered the client
+     for that method -- this keeps a dynamically registered
+     client_secret_post client on post even when basic is also
+     advertised;
+   - otherwise, with a secret, client_secret_basic is preferred
+     when advertised (推定: RFC 6749's recommended method), then
+     client_secret_post, then "none" when that is all the server
+     advertises (the secret is then not sent);
+   - when the server declares no methods, or none this client can
+     use (e.g. only private_key_jwt), the fallback is
+     client_secret_post (推定: the SDK's backwards-compatible
+     default, matching the method oauth.ts registers and this
+     replica's previous behavior; RFC 8414's own default of basic
+     is not assumed). *)
+type token_auth_method =
+  | Client_secret_basic
+  | Client_secret_post
+  | Token_auth_none
+
+let token_auth_method_name = function
+  | Client_secret_basic -> "client_secret_basic"
+  | Client_secret_post -> "client_secret_post"
+  | Token_auth_none -> "none"
+
+let token_auth_method_of_name = function
+  | "client_secret_basic" -> Some Client_secret_basic
+  | "client_secret_post" -> Some Client_secret_post
+  | "none" -> Some Token_auth_none
+  | _ -> None
+
+let select_token_auth_method ~supported ~registered_method ~client_secret =
+  match client_secret with
+  | None | Some "" -> Token_auth_none
+  | Some _ -> (
+      match Option.bind registered_method token_auth_method_of_name with
+      | Some method_ -> method_
+      | None ->
+          if List.mem "client_secret_basic" supported then
+            Client_secret_basic
+          else if List.mem "client_secret_post" supported then
+            Client_secret_post
+          else if supported <> [] && List.mem "none" supported then
+            Token_auth_none
+          else Client_secret_post)
+
+(* The headers and body fields that authenticate the client.
+   Basic carries the credentials in the Authorization header only
+   (推定: client_id is not repeated in the body), each part
+   percent-encoded before base64 as RFC 6749 section 2.3.1
+   requires; post and none put client_id (and the secret) in the
+   body and send no header. *)
+let token_client_auth ~supported ~registered_method ~client_id ~client_secret =
+  match
+    select_token_auth_method ~supported ~registered_method ~client_secret
+  with
+  | Client_secret_basic ->
+      let secret = Option.value ~default:"" client_secret in
+      ( [ ( "Authorization",
+            "Basic "
+            ^ base64_encode (url_encode client_id ^ ":" ^ url_encode secret) )
+        ],
+        [] )
+  | Client_secret_post ->
+      ( [],
+        [ ("client_id", client_id);
+          ("client_secret", Option.value ~default:"" client_secret) ] )
+  | Token_auth_none -> ([], [ ("client_id", client_id) ])
+
+let registered_token_auth_method client =
+  match client.raw with
+  | Json.Object fields -> string_field fields "token_endpoint_auth_method"
+  | _ -> None
+
+(* A full token request: grant fields (without client auth) plus
+   the negotiated client authentication. Returns (headers, body);
+   callers must send both, since basic lives in the header. *)
+let token_request ~supported ~client fields =
+  let headers, auth_fields =
+    token_client_auth ~supported
+      ~registered_method:(registered_token_auth_method client)
+      ~client_id:client.client_id ~client_secret:client.client_secret
+  in
+  (headers, form_encode (fields @ auth_fields))
+
+(* Body-only form for callers that cannot send the auth header
+   yet: negotiation is limited to what a body can express, so a
+   secret goes as client_secret_post (or "none" without one),
+   exactly as before. Callers with discovery metadata should use
+   token_request so basic is available. *)
 let token_request_body ~grant ~client ~redirect_uri ~code ~verifier
     ~refresh_token ~scope ~resource =
+  let _, auth_fields =
+    token_client_auth ~supported:[] ~registered_method:None
+      ~client_id:client.client_id ~client_secret:client.client_secret
+  in
   let fields =
-    [ ("grant_type", grant); ("client_id", client.client_id) ]
-    @ (match client.client_secret with
-       | Some secret -> [ ("client_secret", secret) ]
-       | None -> [])
+    [ ("grant_type", grant) ]
+    @ auth_fields
     @ (match code with Some code -> [ ("code", code) ] | None -> [])
     @ (match redirect_uri with
        | Some uri -> [ ("redirect_uri", uri) ]
@@ -726,6 +919,34 @@ let token_request_body ~grant ~client ~redirect_uri ~code ~verifier
       | None -> []
   in
   form_encode fields
+
+(* A token endpoint error response as the SDK's OAuthError
+   (parseErrorResponse): the code is the body's "error", the
+   message its error_description. 推定 from the fixtures: a body
+   that is not an OAuth error object (the MCP fixture's HTML 400)
+   yields code server_error, and a description, when present, is
+   the message (the invalid_client row's page shows it); without
+   one the message is the code itself. *)
+type oauth_error = { code : string; message : string; uri : string option }
+
+let parse_oauth_error body =
+  let server_error =
+    { code = "server_error"; message = "server_error"; uri = None }
+  in
+  match Json.parse body with
+  | Ok (Json.Object fields) -> (
+      match string_field fields "error" with
+      | Some code when code <> "" ->
+          {
+            code;
+            message =
+              (match string_field fields "error_description" with
+               | Some description when description <> "" -> description
+               | _ -> code);
+            uri = string_field fields "error_uri";
+          }
+      | _ -> server_error)
+  | _ -> server_error
 
 (* toCredential: expires 0 means no lifetime; metadata keeps what a
    refresh or the next login reads. *)

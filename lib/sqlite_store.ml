@@ -110,6 +110,7 @@ type t = {
   mutable counter : int;
   mutable media_blob : bool;
   mutable blob_dir : string option;
+  mutable in_transaction : bool;
 }
 
 let close_fds store =
@@ -131,7 +132,9 @@ let reap store =
 
 let mark_dead store =
   close_fds store;
-  reap store
+  reap store;
+  (* A dead connection rolls any open transaction back. *)
+  store.in_transaction <- false
 
 let spawn store =
   let in_read, in_write = Unix.pipe () in
@@ -742,6 +745,7 @@ let open_store ?(sqlite3 = "sqlite3") ?(schema = true) path =
       counter = 0;
       media_blob = false;
       blob_dir = None;
+      in_transaction = false;
     }
   in
   match connect store with Ok () -> Ok store | Error e -> Error e
@@ -1926,3 +1930,135 @@ let credential_remove store id =
              let* _ = exec store script in
              Ok true
          | _ -> Ok true)
+
+(* --- transaction ---------------------------------------------------------- *)
+
+(* db.transaction: BEGIN IMMEDIATE ... COMMIT over the one child
+   connection, ROLLBACK when [f] raises. A nested call joins the open
+   transaction instead of issuing a second BEGIN (which sqlite would
+   reject); scripts that embed their own BEGIN/COMMIT (append_message
+   and friends) must not run inside [f]. A SQL error under [.bail on]
+   kills the connection, which rolls the transaction back by itself;
+   the ROLLBACK attempt then simply fails and is ignored. *)
+let transaction store f =
+  if store.in_transaction then Ok (f ())
+  else
+    let* _ = exec store "BEGIN IMMEDIATE;" in
+    store.in_transaction <- true;
+    match f () with
+    | result ->
+        let committed = exec store "COMMIT;" in
+        store.in_transaction <- false;
+        let* _ = committed in
+        Ok result
+    | exception exn ->
+        ignore (exec store "ROLLBACK;");
+        store.in_transaction <- false;
+        raise exn
+
+(* --- worktree ------------------------------------------------------------- *)
+
+(* packages/core/src/worktree/sql.ts + the ops in worktree.ts:
+   worktree(project_id, directory, strategy, time_created), primary
+   key (project_id, directory), project_id cascading from project.
+   [directory] is an absoluteColumn (database/path.ts): on
+   non-Windows the stored value is the input unchanged, but a
+   non-absolute path is rejected on the way in and out. *)
+type worktree_entry = { directory : string; strategy : string option }
+
+let worktree_absolute directory =
+  let windows_drive =
+    String.length directory >= 3
+    && ((directory.[0] >= 'a' && directory.[0] <= 'z')
+        || (directory.[0] >= 'A' && directory.[0] <= 'Z'))
+    && directory.[1] = ':'
+    && directory.[2] = '/'
+  in
+  if (String.length directory > 0 && directory.[0] = '/') || windows_drive
+  then Ok directory
+  else Error (Invalid ("Path is not absolute: " ^ directory))
+
+let worktree_entry_of_row = function
+  | [ Some directory; strategy ] ->
+      let* directory = worktree_absolute directory in
+      Ok { directory; strategy }
+  | _ -> Error (Decode_error "bad worktree row")
+
+(* ops.list: orderBy desc(time_created), asc(directory) *)
+let worktree_list store ~project_id =
+  let* rows =
+    query store [ "directory"; "strategy" ]
+      ("FROM worktree WHERE project_id = " ^ sql_text project_id
+     ^ " ORDER BY time_created DESC, directory ASC")
+  in
+  List.fold_right
+    (fun row acc ->
+      let* rest = acc in
+      let* entry = worktree_entry_of_row row in
+      Ok (entry :: rest))
+    rows (Ok [])
+
+(* ops.find *)
+let worktree_find store ~project_id ~directory =
+  let* directory = worktree_absolute directory in
+  let* row =
+    query_one store [ "directory"; "strategy" ]
+      ("FROM worktree WHERE project_id = " ^ sql_text project_id
+     ^ " AND directory = " ^ sql_text directory)
+  in
+  match row with
+  | None -> Ok None
+  | Some row ->
+      let* entry = worktree_entry_of_row row in
+      Ok (Some entry)
+
+(* INSERT/DELETE ... RETURNING directory, hex-encoded like every
+   other result column; a returned row means the write landed. *)
+let worktree_returned store script =
+  let* lines = exec store script in
+  Ok
+    (List.exists
+       (fun line ->
+         is_encoded_row line
+         && match decode_row line with [ Some _ ] -> true | _ -> false)
+       lines)
+
+(* ops.create: insert, on conflict update strategy only (the row's
+   time_created, from the $default Date.now() at insert, is kept).
+   Discovery may claim an unowned row, but never replace another
+   strategy's ownership: without [replace], the update only lands
+   when a strategy is supplied and the stored strategy IS NULL; a
+   strategy-less rediscovery never updates (setWhere false).
+   Returns whether a row was returned (inserted or updated). *)
+let worktree_create store ~project_id ~directory ?strategy
+    ?(replace = false) () =
+  let* directory = worktree_absolute directory in
+  let set_where =
+    if replace then ""
+    else
+      match strategy with
+      | Some _ -> " WHERE strategy IS NULL"
+      | None -> " WHERE false"
+  in
+  worktree_returned store
+    ("INSERT INTO worktree (project_id, directory, strategy, \
+      time_created) VALUES ("
+    ^ String.concat ", "
+        [
+          sql_text project_id;
+          sql_text directory;
+          sql_text_opt strategy;
+          sql_int64 (now_ms ());
+        ]
+    ^ ") ON CONFLICT(project_id, directory) DO UPDATE SET strategy = \
+       excluded.strategy"
+    ^ set_where
+    ^ " RETURNING " ^ encoded_column "directory" ^ ";")
+
+(* ops.remove: returns whether a row was deleted. *)
+let worktree_remove store ~project_id ~directory =
+  let* directory = worktree_absolute directory in
+  worktree_returned store
+    ("DELETE FROM worktree WHERE project_id = " ^ sql_text project_id
+   ^ " AND directory = " ^ sql_text directory ^ " RETURNING "
+   ^ encoded_column "directory" ^ ";")

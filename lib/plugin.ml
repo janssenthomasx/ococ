@@ -34,8 +34,12 @@
    - packages/cli/src/commands/handlers/plugin: list/add/check/
      update/remove output wording transcribed below.
 
-   JS plugin execution lives in plugin_js.ml; exports-map
-   resolution below mirrors host.ts resolve/resolveGui. *)
+   JS plugin execution lives in plugin_js.ml; module resolution
+   below mirrors host.ts resolve/resolveGui over
+   util/runtime-import resolveModule (Bun.resolveSync, or Node
+   import.meta.resolve scoped to the package directory with
+   extension inference): self-referencing exports, node_modules
+   upward lookup, package.json main, and #imports. *)
 
 (* --- configured entries (schema/config/plugin.ts) --- *)
 
@@ -191,14 +195,68 @@ type entrypoints = {
 let no_entrypoints =
   { server = None; tui = None; rpc = None; gui = None; gui_error = None }
 
-let conventional_file directory base =
-  List.find_map
-    (fun extension ->
-      let candidate = Filename.concat directory (base ^ extension) in
-      if Sys.file_exists candidate && not (Sys.is_directory candidate) then
-        Some candidate
-      else None)
-    [ ".ts"; ".js"; ".mjs"; ".cjs" ]
+(* Extension inference order of the Node resolveModule wrapper
+   (runtime/import.node.ts), which retries a missing extensionless
+   specifier with each of these; Bun.resolveSync infers likewise. *)
+let module_extensions =
+  [ ".ts"; ".tsx"; ".js"; ".jsx"; ".mts"; ".mjs"; ".cts"; ".cjs" ]
+
+let is_file path =
+  Sys.file_exists path
+  && (try not (Sys.is_directory path) with Sys_error _ -> false)
+
+let is_directory path =
+  try Sys.is_directory path with Sys_error _ -> false
+
+(* Lexical "." / ".." collapsing, as path.resolve / file URLs present
+   resolved paths; symlinks are not chased. *)
+let normalize_path path =
+  let absolute = not (Filename.is_relative path) in
+  let parts =
+    List.fold_left
+      (fun parts part ->
+        match part with
+        | "" | "." -> parts
+        | ".." -> (
+            match parts with
+            | ".." :: _ -> ".." :: parts
+            | _ :: rest -> rest
+            | [] -> if absolute then [] else [ ".." ])
+        | part -> part :: parts)
+      [] (String.split_on_char '/' path)
+  in
+  let joined = String.concat "/" (List.rev parts) in
+  if absolute then "/" ^ joined
+  else if joined = "" then "."
+  else joined
+
+let absolutize path =
+  if Filename.is_relative path then
+    normalize_path (Filename.concat (Sys.getcwd ()) path)
+  else normalize_path path
+
+(* A file, or an extensionless path completed with an inferred
+   extension. *)
+let resolve_file path =
+  let path = normalize_path path in
+  if is_file path then Some path
+  else if Filename.extension path = "" then
+    List.find_map
+      (fun extension ->
+        let candidate = path ^ extension in
+        if is_file candidate then Some candidate else None)
+      module_extensions
+  else None
+
+(* A file (above) or a directory's index file, as Bun.resolveSync
+   resolves directory specifiers. *)
+let resolve_path path =
+  match resolve_file path with
+  | Some _ as found -> found
+  | None ->
+      if is_directory path then
+        resolve_file (Filename.concat path "index")
+      else None
 
 (* package.json manifest fields resolution reads (plugin/host.ts
    Manifest): name and exports, both unknown-typed. A manifest that
@@ -229,22 +287,23 @@ let package_manifest directory =
    file; a missing file is a missing entrypoint (MISSING_CODES). *)
 let export_conditions = [ "bun"; "node"; "import"; "default" ]
 
+let substitute_capture capture target =
+  match capture with
+  | None -> target
+  | Some middle ->
+      let buffer = Buffer.create (String.length target) in
+      String.iter
+        (fun c ->
+          if c = '*' then Buffer.add_string buffer middle
+          else Buffer.add_char buffer c)
+        target;
+      Buffer.contents buffer
+
 let rec resolve_export_target directory capture = function
   | Json.String target ->
       if not (String.starts_with ~prefix:"./" target) then None
       else
-        let target =
-          match capture with
-          | Some middle ->
-              let buffer = Buffer.create (String.length target) in
-              String.iter
-                (fun c ->
-                  if c = '*' then Buffer.add_string buffer middle
-                  else Buffer.add_char buffer c)
-                target;
-              Buffer.contents buffer
-          | None -> target
-        in
+        let target = substitute_capture capture target in
         let path =
           Filename.concat directory
             (String.sub target 2 (String.length target - 2))
@@ -262,60 +321,65 @@ let rec resolve_export_target directory capture = function
         conditions
   | _ -> None
 
+(* Exact key first, then pattern keys ("./x/*.js", "#x/*.js") with
+   the middle captured; longest literal prefix wins, then longest key
+   (Node PACKAGE_IMPORTS_EXPORTS_RESOLVE order). Shared by the
+   exports and #imports maps. *)
+let match_map_key fields key =
+  match List.assoc_opt key fields with
+  | Some target -> Some (None, target)
+  | None ->
+      let patterns =
+        List.filter_map
+          (fun (pattern, target) ->
+            match String.index_opt pattern '*' with
+            | None -> None
+            | Some star ->
+                let prefix = String.sub pattern 0 star in
+                let suffix =
+                  String.sub pattern (star + 1)
+                    (String.length pattern - star - 1)
+                in
+                if
+                  String.starts_with ~prefix key
+                  && String.ends_with ~suffix key
+                  && String.length key
+                     >= String.length prefix + String.length suffix
+                then
+                  let middle =
+                    String.sub key (String.length prefix)
+                      (String.length key - String.length prefix
+                     - String.length suffix)
+                  in
+                  Some (prefix, pattern, middle, target)
+                else None)
+          fields
+      in
+      let patterns =
+        List.sort
+          (fun (prefix_a, pattern_a, _, _) (prefix_b, pattern_b, _, _) ->
+            match compare (String.length prefix_b) (String.length prefix_a) with
+            | 0 -> compare (String.length pattern_b) (String.length pattern_a)
+            | order -> order)
+          patterns
+      in
+      (match patterns with
+      | (_, _, middle, target) :: _ -> Some (Some middle, target)
+      | [] -> None)
+
 let resolve_exports directory exports subpath =
   let key = if subpath = "" then "." else "./" ^ subpath in
   match exports with
   | Json.String _ | Json.Array _ ->
       if key = "." then resolve_export_target directory None exports else None
   | Json.Object fields ->
-      if List.exists (fun (name, _) -> String.starts_with ~prefix:"./" name || name = ".") fields
+      if
+        List.exists
+          (fun (name, _) -> String.starts_with ~prefix:"./" name || name = ".")
+          fields
       then
-        match List.assoc_opt key fields with
-        | Some target -> resolve_export_target directory None target
-        | None ->
-            (* Pattern keys: "./x/*.js" matches "./x/y.js" with the
-               middle captured; longest literal prefix wins, then
-               longest key (Node PACKAGE_EXPORTS_RESOLVE order). *)
-            let patterns =
-              List.filter_map
-                (fun (pattern, target) ->
-                  match String.index_opt pattern '*' with
-                  | None -> None
-                  | Some star ->
-                      let prefix = String.sub pattern 0 star in
-                      let suffix =
-                        String.sub pattern (star + 1)
-                          (String.length pattern - star - 1)
-                      in
-                      if
-                        String.starts_with ~prefix key
-                        && String.ends_with ~suffix key
-                        && String.length key
-                           >= String.length prefix + String.length suffix
-                      then
-                        let middle =
-                          String.sub key (String.length prefix)
-                            (String.length key - String.length prefix
-                           - String.length suffix)
-                        in
-                        Some (prefix, pattern, middle, target)
-                      else None)
-                fields
-            in
-            let patterns =
-              List.sort
-                (fun (prefix_a, pattern_a, _, _) (prefix_b, pattern_b, _, _) ->
-                  match
-                    compare (String.length prefix_b) (String.length prefix_a)
-                  with
-                  | 0 -> compare (String.length pattern_b) (String.length pattern_a)
-                  | order -> order)
-                patterns
-            in
-            (match patterns with
-            | (_, _, middle, target) :: _ ->
-                resolve_export_target directory (Some middle) target
-            | [] -> None)
+        Option.bind (match_map_key fields key) (fun (capture, target) ->
+            resolve_export_target directory capture target)
       else if key = "." then resolve_export_target directory None exports
       else None
   | _ -> None
@@ -327,6 +391,191 @@ let exports_declares exports subpath =
         (fun (name, value) -> name = "./" ^ subpath && value <> Json.Null)
         fields
   | _ -> false
+
+(* --- installed-package module resolution (resolveModule) ---
+
+   Host.resolve hands resolveModule a specifier scoped to the plugin
+   directory: "<name>", "<name>/server" etc. for a named (installed
+   or self-describing) package, an absolute path for a local one.
+   Node/Bun then apply, in order: #imports of the enclosing package,
+   self-referencing exports, node_modules upward lookup, and inside
+   the found package its exports map or, without one, the legacy
+   layout (main field / index at the root, plain subpath files).
+   Results are filesystem paths, not the file URLs the original
+   returns; [None] is its missing-module error (MISSING_CODES). *)
+
+(* The package scope of a directory: nearest ancestor holding a
+   package.json, never escaping through a node_modules segment
+   (Node's package-scope lookup). *)
+let package_scope directory =
+  let rec go directory =
+    if Filename.basename directory = "node_modules" then None
+    else if is_file (Filename.concat directory "package.json") then
+      Some directory
+    else
+      let parent = Filename.dirname directory in
+      if parent = directory then None else go parent
+  in
+  go (absolutize directory)
+
+let manifest_string manifest key =
+  match Option.bind manifest (Json.find key) with
+  | Some (Json.String value) when value <> "" -> Some value
+  | _ -> None
+
+(* package.json "main": the root entry of a package without exports,
+   defaulting to index (index.js, with the extension inference
+   above). A main naming a directory resolves its index; a declared
+   main that names nothing is missing, with no index fallback. *)
+let main_entrypoint directory =
+  match manifest_string (package_manifest directory) "main" with
+  | Some main ->
+      resolve_path
+        (if Filename.is_relative main then Filename.concat directory main
+         else main)
+  | None -> resolve_file (Filename.concat directory "index")
+
+(* Inside one package directory: exports map when declared (a
+   subpath it does not export is blocked, never a legacy file),
+   otherwise main/index at the root and plain files below it. *)
+let resolve_package_directory ~directory ~subpath =
+  let manifest = package_manifest directory in
+  match Option.bind manifest (Json.find "exports") with
+  | Some exports -> resolve_exports directory exports subpath
+  | None ->
+      if subpath = "" then main_entrypoint directory
+      else resolve_path (Filename.concat directory subpath)
+
+(* Bare specifier split: "@scope/name/sub" and "name/sub". *)
+let split_bare_specifier specifier =
+  match String.split_on_char '/' specifier with
+  | scope :: name :: rest
+    when String.starts_with ~prefix:"@" scope
+         && String.length scope > 1 && name <> "" ->
+      Some (scope ^ "/" ^ name, String.concat "/" rest)
+  | name :: rest when name <> "" && not (String.starts_with ~prefix:"@" name) ->
+      Some (name, String.concat "/" rest)
+  | _ -> None
+
+let rec resolve_import_target ~package_directory capture = function
+  | Json.String target ->
+      let target = substitute_capture capture target in
+      if
+        String.starts_with ~prefix:"./" target
+        || String.starts_with ~prefix:"../" target
+      then resolve_path (Filename.concat package_directory target)
+      else if not (Filename.is_relative target) then resolve_path target
+      else if
+        String.starts_with ~prefix:"#" target
+        || String.starts_with ~prefix:"node:" target
+      then None
+      else
+        (* An imports target may itself be a bare specifier, resolved
+           from the package that declares it. *)
+        resolve_module ~from_directory:package_directory target
+  | Json.Array targets ->
+      List.find_map (resolve_import_target ~package_directory capture) targets
+  | Json.Object conditions ->
+      List.find_map
+        (fun (condition, target) ->
+          if List.mem condition export_conditions then
+            resolve_import_target ~package_directory capture target
+          else None)
+        conditions
+  | _ -> None
+
+(* "#imports" of the enclosing package.json: exact and pattern keys,
+   condition objects and array fallbacks, like exports; targets may
+   be "./", "../", absolute or bare specifiers. *)
+and resolve_imports ~from_directory specifier =
+  match package_scope from_directory with
+  | None -> None
+  | Some package_directory -> (
+      let manifest = package_manifest package_directory in
+      match Option.bind manifest (Json.find "imports") with
+      | Some (Json.Object fields) ->
+          Option.bind (match_map_key fields specifier)
+            (fun (capture, target) ->
+              resolve_import_target ~package_directory capture target)
+      | _ -> None)
+
+and resolve_bare ~from_directory specifier =
+  match split_bare_specifier specifier with
+  | None -> None
+  | Some (package, subpath) -> (
+      (* Self-reference: the enclosing package naming itself resolves
+         through its exports, and only through them. Without exports
+         it falls through to node_modules, which is how an installed
+         package without exports finds itself from its own directory
+         (the ancestor node_modules holds it). *)
+      let self_reference =
+        match package_scope from_directory with
+        | Some scope ->
+            let manifest = package_manifest scope in
+            if manifest_string manifest "name" = Some package then
+              Option.map
+                (fun exports -> resolve_exports scope exports subpath)
+                (Option.bind manifest (Json.find "exports"))
+            else None
+        | None -> None
+      in
+      match self_reference with
+      | Some resolved -> resolved
+      | None ->
+          (* node_modules upward: each ancestor's node_modules, never
+             node_modules/node_modules. The first package directory
+             found decides, even when the subpath is missing inside
+             it; lookup does not continue past it. *)
+          let rec go directory =
+            let candidate =
+              if Filename.basename directory = "node_modules" then None
+              else
+                Some
+                  (Filename.concat
+                     (Filename.concat directory "node_modules")
+                     package)
+            in
+            match candidate with
+            | Some candidate when is_directory candidate ->
+                resolve_package_directory ~directory:candidate ~subpath
+            | _ ->
+                let parent = Filename.dirname directory in
+                if parent = directory then None else go parent
+          in
+          go (absolutize from_directory))
+
+and resolve_module_once ~from_directory specifier =
+  if specifier = "" then None
+  else if String.starts_with ~prefix:"#" specifier then
+    if specifier = "#" || String.starts_with ~prefix:"#/" specifier then None
+    else resolve_imports ~from_directory specifier
+  else if String.starts_with ~prefix:"node:" specifier then None
+  else if String.starts_with ~prefix:"file://" specifier then
+    resolve_path
+      (String.sub specifier 7 (String.length specifier - 7))
+  else if
+    specifier = "." || specifier = ".."
+    || String.starts_with ~prefix:"./" specifier
+    || String.starts_with ~prefix:"../" specifier
+  then
+    resolve_path (Filename.concat (absolutize from_directory) specifier)
+  else if not (Filename.is_relative specifier) then resolve_path specifier
+  else resolve_bare ~from_directory specifier
+
+(* resolveModule(specifier, directory): a missing extensionless
+   specifier is retried with each inferred extension, so an exports
+   map declaring only "./server.js" still answers "<name>/server"
+   and an imports map only "#foo.ts" answers "#foo". *)
+and resolve_module ~from_directory specifier =
+  match resolve_module_once ~from_directory specifier with
+  | Some _ as found -> found
+  | None ->
+      if Filename.extension specifier = "" then
+        List.find_map
+          (fun extension ->
+            resolve_module_once ~from_directory (specifier ^ extension))
+          module_extensions
+      else None
 
 (* classifyGui: plugin.toml is the Psychoscript manifest, .js/.cjs
    the legacy bundle; anything else (or a non-file) is unsupported. *)
@@ -340,10 +589,14 @@ let classify_gui path =
     else None
   else None
 
-(* host.ts resolve: a local directory whose package.json names the
-   package and maps exports resolves through them (server subpath
-   then package root, tui, rpc, ./gui-experimental); without them
-   it uses conventional root file names. A declared but invalid
+(* host.ts resolve: a named target -- an installed package, or a
+   local directory whose package.json names the package and maps
+   exports -- resolves "<name>", "<name>/server", ... through
+   resolveModule from its directory, so exports, node_modules upward
+   lookup and the legacy main/subpath layout all apply (server
+   subpath then package root, tui, rpc, ./gui-experimental).
+   Without a name it resolves conventional root paths instead and
+   package.json main is not consulted. A declared but invalid
    gui-experimental export is a guiError, not a silent miss; an
    undeclared one is simply absent. *)
 let resolve_entrypoints ?name directory =
@@ -354,85 +607,83 @@ let resolve_entrypoints ?name directory =
     | _ -> None
   in
   let exports = Option.bind manifest (Json.find "exports") in
-  let named =
+  let package =
     match name with
-    | Some _ -> true
-    | None -> manifest_name <> None && exports <> None
+    | Some _ as name -> name
+    | None ->
+        if manifest_name <> None && exports <> None then manifest_name
+        else None
   in
-  if named then
-    let entry subpaths =
-      List.find_map
-        (fun subpath ->
-          Option.bind exports (fun exports ->
-              resolve_exports directory exports subpath))
-        subpaths
-    in
-    let gui, gui_error =
-      match entry [ "gui-experimental" ] with
-      | Some file -> (
-          match classify_gui file with
-          | Some _ as gui -> (gui, None)
-          | None ->
-              (None, Some ("Unsupported ./gui-experimental target: " ^ file)))
-      | None ->
-          if
-            Option.fold ~none:false
-              ~some:(fun exports -> exports_declares exports "gui-experimental")
-              exports
-          then
-            ( None,
-              Some
-                (Printf.sprintf
-                   "Cannot find module '%s/gui-experimental'"
-                   (Option.value (Option.fold ~none:manifest_name ~some:(fun n -> Some n) name)
-                      ~default:"")) )
-          else (None, None)
-    in
-    {
-      server = entry [ "server"; "" ];
-      tui = entry [ "tui" ];
-      rpc = entry [ "rpc" ];
-      gui;
-      gui_error;
-    }
-  else
-    let server =
-      match conventional_file directory "server" with
-      | Some _ as found -> found
-      | None -> conventional_file directory "index"
-    in
-    let gui_file =
-      let manifest_file = Filename.concat directory "plugin.toml" in
-      if Sys.file_exists manifest_file then Some manifest_file
-      else
-        match
-          List.find_map
-            (fun base ->
-              let candidate = Filename.concat directory base in
-              if Sys.file_exists candidate then Some candidate else None)
-            [ "gui-experimental.cjs"; "gui-experimental.js" ]
-        with
-        | Some _ as found -> found
-        | None -> None
-    in
-    let gui, gui_error =
-      match gui_file with
-      | Some file -> (
-          match classify_gui file with
-          | Some _ as gui -> (gui, None)
-          | None ->
-              if Filename.basename file = "plugin.toml" then
-                (None, Some ("plugin.toml is not a file: " ^ file))
-              else (None, Some ("Invalid GUI entrypoint: " ^ file)))
-      | None -> (None, None)
-    in
-    {
-      server;
-      tui = conventional_file directory "tui";
-      rpc = conventional_file directory "rpc";
-      gui;
-      gui_error;
-    }
+  match package with
+  | Some package ->
+      let entry subpaths =
+        List.find_map
+          (fun subpath ->
+            resolve_module ~from_directory:directory
+              (if subpath = "" then package else package ^ "/" ^ subpath))
+          subpaths
+      in
+      let gui, gui_error =
+        match entry [ "gui-experimental" ] with
+        | Some file -> (
+            match classify_gui file with
+            | Some _ as gui -> (gui, None)
+            | None ->
+                (None, Some ("Unsupported ./gui-experimental target: " ^ file)))
+        | None ->
+            if
+              Option.fold ~none:false
+                ~some:(fun exports ->
+                  exports_declares exports "gui-experimental")
+                exports
+            then
+              ( None,
+                Some
+                  (Printf.sprintf "Cannot find module '%s/gui-experimental'"
+                     package) )
+            else (None, None)
+      in
+      {
+        server = entry [ "server"; "" ];
+        tui = entry [ "tui" ];
+        rpc = entry [ "rpc" ];
+        gui;
+        gui_error;
+      }
+  | None ->
+      let entry bases =
+        List.find_map
+          (fun base ->
+            resolve_module ~from_directory:directory
+              (Filename.concat (absolutize directory) base))
+          bases
+      in
+      let gui_file =
+        List.find_map
+          (fun base ->
+            let candidate = Filename.concat directory base in
+            if is_file candidate then Some candidate else None)
+          [ "plugin.toml"; "gui-experimental.cjs"; "gui-experimental.js" ]
+      in
+      let gui, gui_error =
+        match gui_file with
+        | Some file -> (
+            match classify_gui file with
+            | Some _ as gui -> (gui, None)
+            | None -> (None, Some ("Invalid GUI entrypoint: " ^ file)))
+        | None ->
+            let manifest_file = Filename.concat directory "plugin.toml" in
+            if Sys.file_exists manifest_file then
+              (None, Some ("plugin.toml is not a file: " ^ manifest_file))
+            else (None, None)
+      in
+      {
+        server = entry [ "server"; "index" ];
+        tui = entry [ "tui" ];
+        rpc = entry [ "rpc" ];
+        gui;
+        gui_error;
+      }
 
 let package_name directory =
   let manifest = Filename.concat directory "package.json" in

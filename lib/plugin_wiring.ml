@@ -160,6 +160,10 @@ type t = {
   plugins : loaded_plugin list;
   diagnostics : string list;
   registry : Plugin_transform.domain_registry;
+  (* Generation reuse (plugin supervisor): a retained wiring's host
+     survives context close and is reused by the next load with an
+     unchanged plan; only a superseding generation disposes it. *)
+  retained : bool ref;
 }
 
 let infos wiring = List.map (fun plugin -> plugin.info) wiring.plugins
@@ -307,12 +311,22 @@ let load ?runtime ?host:given_host ?timeout_ms ?(location = Json.Object [])
                     })))
       plan.items
   in
-  { host = !host; plugins; diagnostics = plan.diagnostics; registry }
+  { host = !host; plugins; diagnostics = plan.diagnostics; registry;
+    retained = ref false }
+
+let retain wiring = wiring.retained := true
 
 let shutdown wiring =
-  match wiring.host with
-  | Some host -> Plugin_js.shutdown host
-  | None -> ()
+  if !(wiring.retained) then ()
+  else
+    match wiring.host with
+    | Some host -> Plugin_js.shutdown host
+    | None -> ()
+
+(* Dispose a superseded retained generation. *)
+let dispose wiring =
+  wiring.retained := false;
+  shutdown wiring
 
 (* ---------- hook dispatch ---------- *)
 
@@ -984,4 +998,5 @@ let reload ?timeout_ms ?(location = Json.Object []) (previous : t)
             | _ -> assert false))
       plan.items
   in
-  { host; plugins; diagnostics = plan.diagnostics; registry = previous.registry }
+  { host; plugins; diagnostics = plan.diagnostics;
+    registry = previous.registry; retained = previous.retained }

@@ -625,6 +625,9 @@ let merge_transforms ~agents ~catalog ~commands transforms =
 (* Load configured/discovered plugins with the seeded state and
    merge each transform snapshot back in plan order. No plugins
    planned = no host spawned, registries unchanged. *)
+let plugin_generation_cache : (string * Plugin_wiring.t) option ref =
+  ref None
+
 let load_plugins ~config_directories ~config_directory ~entries ~agents
     ~catalog ~commands =
   let plan =
@@ -637,7 +640,36 @@ let load_plugins ~config_directories ~config_directory ~entries ~agents
        the real agent/command/provider/model state and later
        plugins load over the merged registry. *)
     let registry_seed = plugin_seed_state ~agents ~catalog ~commands in
-    let wiring = Plugin_wiring.load ~registry_seed plan in
+    (* Generation reuse: an unchanged plan+seed reloads against the
+       retained wiring (unchanged target+revision plugins keep
+       running, no host respawn); a changed plan supersedes and
+       disposes the previous generation. *)
+    let fingerprint =
+      Digest.to_hex
+        (Digest.string
+           (Json.to_string registry_seed
+           ^ String.concat "\n"
+               (List.map
+                  (fun (item : Plugin_wiring.plan_item) ->
+                    item.target ^ Json.to_string (Json.Object item.options))
+                  plan.items)))
+    in
+    let wiring =
+      match !plugin_generation_cache with
+      | Some (cached_fingerprint, previous)
+        when cached_fingerprint = fingerprint ->
+          let wiring = Plugin_wiring.reload previous plan in
+          plugin_generation_cache := Some (fingerprint, wiring);
+          wiring
+      | previous ->
+          (match previous with
+           | Some (_, old) -> Plugin_wiring.dispose old
+           | None -> ());
+          let wiring = Plugin_wiring.load ~registry_seed plan in
+          Plugin_wiring.retain wiring;
+          plugin_generation_cache := Some (fingerprint, wiring);
+          wiring
+    in
     let agents, catalog, commands, default_model =
       List.fold_left
         (fun (agents, catalog, commands, default_model)

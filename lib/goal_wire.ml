@@ -54,9 +54,27 @@ type ops = {
   log_warning : string -> unit;
 }
 
+(* [compacted] is goal.ts's in-memory Map<Session.ID, string>: one
+   compaction per round when the reviewer's request overflows,
+   keyed "goalID:rounds". It is deliberately not persisted; an
+   entry lives only until the reviewer answers or a second
+   overflow in the same round pauses the goal. Compaction does
+   not advance [rounds]; the continuation after a successful
+   re-judge does. *)
 type t = { ops : ops; compacted : (string, string) Hashtbl.t }
 
-let create ops = { ops; compacted = Hashtbl.create 8 }
+(* The loaded goal plugin instance, for the server session.command
+   handler: goal.ts registers /goal through ctx.command.transform
+   on the same command registry session.command executes, so the
+   handler needs the instance the plugin load created. The cli
+   builds exactly one per context (goal_of) and loads it before
+   serving; the last created wins. *)
+let current : t option ref = ref None
+
+let create ops =
+  let t = { ops; compacted = Hashtbl.create 8 } in
+  current := Some t;
+  t
 
 let read t session_id =
   Option.bind (t.ops.storage.get (Goal.storage_key session_id))
@@ -96,8 +114,8 @@ let metadata goal_id =
 
 (* ---- round scan over stored history (newest first, paged 20) ---- *)
 
-let round_message (message : Message.t) : Goal.round_message =
-  let goal_id =
+let round_message ~goal_id (message : Message.t) : Goal.round_message =
+  let marker_id =
     match (Message.base_of message).metadata with
     | Some fields -> (
         match List.assoc_opt "goalID" fields with
@@ -105,16 +123,25 @@ let round_message (message : Message.t) : Goal.round_message =
         | _ -> None)
     | None -> None
   in
-  match (message, goal_id) with
-  | (Message.Synthetic _ | Message.User _), Some id -> Goal.Round_marker id
-  | Message.User m, None -> Goal.Round_user m.text
-  | Message.Assistant m, _ ->
+  match message with
+  (* Kickoffs with attachments are stored as user messages; only
+     this goal's marker ends the round. Another goal's user
+     kickoff still counts as a user message this round. *)
+  | Message.Synthetic _ | Message.User _
+    when marker_id = Some goal_id ->
+      Goal.Round_marker goal_id
+  | Message.User m -> Goal.Round_user m.text
+  | Message.Assistant m ->
       if
         List.exists
           (function Message.Tool _ -> true | _ -> false)
           m.content
       then Goal.Round_assistant_tool
       else Goal.Round_assistant
+  (* A completed compaction hides earlier tool calls from the
+     active context and counts as progress. *)
+  | Message.Compaction { status = Message.Compaction_completed _; _ } ->
+      Goal.Round_compaction_completed
   | _ -> Goal.Round_other
 
 let round t session_id goal_id =
@@ -130,7 +157,7 @@ let round t session_id goal_id =
     in
     match
       Goal.round_page ~goal_id ~progress ~texts
-        (List.map round_message chunk)
+        (List.map (round_message ~goal_id) chunk)
     with
     | `Found result -> result
     | `More (progress, texts) ->
@@ -157,54 +184,77 @@ let judge t session_id goal shells users =
 
 (* ---- experimental.idle hook ---- *)
 
+(* One idle pass; returns true when it admitted a compaction for
+   a reviewer overflow. In goal.ts the runner compacts before
+   going idle and then runs this hook again on the smaller
+   history, so [idle] re-runs the pass after [ops.compact] (the
+   cli's compact admission wakes the compaction executor, which
+   settles the summary before returning). A second overflow in
+   the same round settles paused instead of compacting again:
+   the [compacted] key is still set, so the re-run cannot loop
+   on the same goal. *)
+let idle_pass t ~session_id ~background =
+  match
+    Goal.idle_gate ~goal:(read t session_id) ~boot:t.ops.boot ~session_id
+      ~background
+  with
+  | Some Goal.Idle_none -> false
+  | Some (Goal.Idle_settle (status, reason)) -> (
+      match read t session_id with
+      | Some goal ->
+          settle t session_id goal status reason;
+          false
+      | None -> false)
+  | Some _ -> false
+  | None -> (
+      let goal = Option.get (read t session_id) in
+      let shells = Goal.own_shells ~session_id background in
+      let progress, users = round t session_id goal.id in
+      let verdict = judge t session_id goal shells users in
+      if verdict <> `Overflow then Hashtbl.remove t.compacted session_id;
+      let latest = read t session_id in
+      match
+        Goal.idle_decide ~goal ~latest ~progress
+          ~compacted_key:(Hashtbl.find_opt t.compacted session_id)
+          ~now:(t.ops.now_ms ()) verdict
+      with
+      | Goal.Idle_none | Goal.Idle_wait -> false
+      | Goal.Idle_settle (status, reason) ->
+          (* Non-overflow verdicts already cleared the entry
+             above; this clears the second-overflow pause. *)
+          Hashtbl.remove t.compacted session_id;
+          (match latest with
+           | Some latest -> settle t session_id latest status reason
+           | None -> ());
+          false
+      | Goal.Idle_compact ->
+          let latest = Option.get latest in
+          Hashtbl.replace t.compacted session_id
+            (Printf.sprintf "%s:%d" latest.id latest.rounds);
+          t.ops.compact ~session_id;
+          true
+      | Goal.Idle_continue next -> (
+          match latest with
+          | Some latest when replace t session_id latest next ->
+              let verdict =
+                match verdict with
+                | `Verdict (Some verdict) -> verdict
+                | _ -> assert false
+              in
+              t.ops.synthetic ~session_id
+                ~text:
+                  (Goal.continuation next
+                     (Goal.continuation_feedback verdict))
+                ~description:None ~metadata:(metadata next.id)
+                ~delivery:Session_runner.Steer;
+              false
+          | _ -> false))
+
 let idle t ~session_id ~background =
   try
-    match Goal.idle_gate ~goal:(read t session_id) ~boot:t.ops.boot
-            ~session_id ~background with
-    | Some Goal.Idle_none -> ()
-    | Some (Goal.Idle_settle (status, reason)) -> (
-        match read t session_id with
-        | Some goal -> settle t session_id goal status reason
-        | None -> ())
-    | Some _ -> ()
-    | None -> (
-        let goal = Option.get (read t session_id) in
-        let shells = Goal.own_shells ~session_id background in
-        let progress, users = round t session_id goal.id in
-        let verdict = judge t session_id goal shells users in
-        if verdict <> `Overflow then Hashtbl.remove t.compacted session_id;
-        let latest = read t session_id in
-        match
-          Goal.idle_decide ~goal ~latest ~progress
-            ~compacted_key:(Hashtbl.find_opt t.compacted session_id)
-            ~now:(t.ops.now_ms ()) verdict
-        with
-        | Goal.Idle_none | Goal.Idle_wait -> ()
-        | Goal.Idle_settle (status, reason) ->
-            Hashtbl.remove t.compacted session_id;
-            (match latest with
-             | Some latest -> settle t session_id latest status reason
-             | None -> ())
-        | Goal.Idle_compact ->
-            let latest = Option.get latest in
-            Hashtbl.replace t.compacted session_id
-              (Printf.sprintf "%s:%d" latest.id latest.rounds);
-            t.ops.compact ~session_id
-        | Goal.Idle_continue next -> (
-            match latest with
-            | Some latest when replace t session_id latest next ->
-                let verdict =
-                  match verdict with
-                  | `Verdict (Some verdict) -> verdict
-                  | _ -> assert false
-                in
-                t.ops.synthetic ~session_id
-                  ~text:
-                    (Goal.continuation next
-                       (Goal.continuation_feedback verdict))
-                  ~description:None ~metadata:(metadata next.id)
-                  ~delivery:Session_runner.Steer
-            | _ -> ()))
+    while idle_pass t ~session_id ~background do
+      ()
+    done
   with Failure message ->
     t.ops.log_warning ("goal continuation failed: " ^ message);
     pause_active t session_id Goal.error_pause_reason
@@ -297,13 +347,21 @@ let sweep t =
 
 (* ---- /goal command execute ---- *)
 
+(* util/session-title-fallback isExactRootFallback: no title, or
+   exactly "New session - <created as ISO8601 UTC with millis>". *)
 let is_root_fallback (session : Session.t) =
   match session.title with
   | None -> true
   | Some title ->
-      let prefix = "New session - " in
-      String.length title > String.length prefix
-      && String.sub title 0 (String.length prefix) = prefix
+      let millis = Int64.to_float session.time_created in
+      let tm = Unix.gmtime (millis /. 1000.) in
+      let fallback =
+        Printf.sprintf "New session - %04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+          (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour
+          tm.tm_min tm.tm_sec
+          (Int64.to_int (Int64.rem session.time_created 1000L))
+      in
+      title = fallback
 
 let execute t ~session_id (input : prompt_input) =
   let goal = read t session_id in
@@ -347,3 +405,34 @@ let command_registration : Tui_slash.server_command =
     Tui_slash.server_name = Goal.command_name;
     server_description = Some Goal.command_description;
   }
+
+(* session.command invocation for /goal (session/command.ts:
+   prompt {text, files?, agents?, skills?}, delivery default
+   "steer"). Returns None when the name is not "goal" or the
+   goal plugin instance is not loaded, so the caller falls
+   through to its command registry / CommandNotFound; a goal
+   command failure is the verbatim Error message goal.ts throws
+   (usage/describe, "No active goal to pause.", ...), which the
+   handler wraps as CommandExecutionError. *)
+let prompt_input_of_payload ~text payload : prompt_input =
+  let items name =
+    match Json.find name payload with
+    | Some (Json.Array items) -> items
+    | _ -> []
+  in
+  {
+    text;
+    files = items "files";
+    agents = items "agents";
+    skills = items "skills";
+    delivery =
+      (match Json.find "delivery" payload with
+       | Some (Json.String "queue") -> Session_runner.Queue
+       | _ -> Session_runner.Steer);
+  }
+
+let execute_server_command ~session_id ~name ~text ~payload =
+  match !current with
+  | Some t when name = Goal.command_name ->
+      Some (execute t ~session_id (prompt_input_of_payload ~text payload))
+  | _ -> None

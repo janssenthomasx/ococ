@@ -303,66 +303,119 @@ type row = {
   time_created : int64;
 }
 
-type store = { mutable rows : row list; mutable clock : int64 }
+(* Two backends, one ops surface: in-memory rows (the original
+   construction, kept for existing callers and tests) or the sqlite
+   worktree table (the Sqlite_store worktree ops). The original ops pipe
+   every database failure through Effect.orDie, so the sqlite
+   backend raises Failure with the store's error text instead of
+   widening these signatures. *)
+type memory = { mutable rows : row list; mutable clock : int64 }
+type backend = Memory of memory | Sqlite of Sqlite_store.t
+type store = { backend : backend }
 
-let store_create () = { rows = []; clock = 0L }
+let store_create () = { backend = Memory { rows = []; clock = 0L } }
+
+(* Persistent backend over an open database. Rows reference
+   project(id) with ON DELETE CASCADE, so the project row must exist
+   before the first create (as it always does in the original). *)
+let store_create_sqlite db = { backend = Sqlite db }
+
+let or_die = function
+  | Ok value -> value
+  | Error error -> failwith (Sqlite_store.error_to_string error)
+
+let entry_of_sqlite (entry : Sqlite_store.worktree_entry) : directory_entry =
+  { directory = entry.directory; strategy = entry.strategy }
 
 (* ops.list: orderBy desc(time_created), asc(directory) *)
 let store_list store ~project_id =
-  store.rows
-  |> List.filter (fun row -> row.project_id = project_id)
-  |> List.sort (fun a b ->
-         let by_time = Int64.compare b.time_created a.time_created in
-         if by_time <> 0 then by_time else String.compare a.directory b.directory)
-  |> List.map (fun row -> { directory = row.directory; strategy = row.strategy })
+  match store.backend with
+  | Sqlite db ->
+      or_die (Sqlite_store.worktree_list db ~project_id)
+      |> List.map entry_of_sqlite
+  | Memory memory ->
+      memory.rows
+      |> List.filter (fun row -> row.project_id = project_id)
+      |> List.sort (fun a b ->
+             let by_time = Int64.compare b.time_created a.time_created in
+             if by_time <> 0 then by_time
+             else String.compare a.directory b.directory)
+      |> List.map (fun row ->
+             { directory = row.directory; strategy = row.strategy })
 
 let store_find store ~project_id ~directory =
-  List.find_opt
-    (fun row -> row.project_id = project_id && row.directory = directory)
-    store.rows
-  |> Option.map (fun row -> { directory = row.directory; strategy = row.strategy })
+  match store.backend with
+  | Sqlite db ->
+      or_die (Sqlite_store.worktree_find db ~project_id ~directory)
+      |> Option.map entry_of_sqlite
+  | Memory memory ->
+      List.find_opt
+        (fun row -> row.project_id = project_id && row.directory = directory)
+        memory.rows
+      |> Option.map (fun row ->
+             { directory = row.directory; strategy = row.strategy })
 
 (* ops.create onConflictDoUpdate: discovery may claim an unowned row, but
-   never replace another strategy's ownership; replace=true always writes.
-   Returns whether a row was returned (inserted or updated). *)
-let store_create_row store ~project_id ~directory ?strategy ?(replace = false) () =
-  match
-    List.find_opt
-      (fun row -> row.project_id = project_id && row.directory = directory)
-      store.rows
-  with
-  | None ->
-      store.clock <- Int64.succ store.clock;
-      store.rows <-
-        { project_id; directory; strategy; time_created = store.clock }
-        :: store.rows;
-      true
-  | Some existing ->
-      let allowed =
-        replace
-        ||
-        match strategy with
-        | Some _ -> existing.strategy = None
-        | None -> false
-      in
-      if not allowed then false
-      else (
-        store.rows <-
-          List.map
-            (fun row ->
-              if row.project_id = project_id && row.directory = directory then
-                { row with strategy }
-              else row)
-            store.rows;
-        true)
+   never replace another strategy's ownership; replace=true always writes
+   (including clearing the strategy). Returns whether a row was returned
+   (inserted or updated). *)
+let store_create_row store ~project_id ~directory ?strategy ?(replace = false)
+    () =
+  match store.backend with
+  | Sqlite db ->
+      or_die
+        (Sqlite_store.worktree_create db ~project_id ~directory ?strategy
+           ~replace ())
+  | Memory memory -> (
+      match
+        List.find_opt
+          (fun row -> row.project_id = project_id && row.directory = directory)
+          memory.rows
+      with
+      | None ->
+          memory.clock <- Int64.succ memory.clock;
+          memory.rows <-
+            { project_id; directory; strategy; time_created = memory.clock }
+            :: memory.rows;
+          true
+      | Some existing ->
+          let allowed =
+            replace
+            ||
+            match strategy with
+            | Some _ -> existing.strategy = None
+            | None -> false
+          in
+          if not allowed then false
+          else (
+            memory.rows <-
+              List.map
+                (fun row ->
+                  if row.project_id = project_id && row.directory = directory
+                  then { row with strategy }
+                  else row)
+                memory.rows;
+            true))
 
 let store_remove_row store ~project_id ~directory =
-  let before = List.length store.rows in
-  store.rows <-
-    List.filter
-      (fun row -> not (row.project_id = project_id && row.directory = directory))
-      store.rows;
-  List.length store.rows <> before
+  match store.backend with
+  | Sqlite db ->
+      or_die (Sqlite_store.worktree_remove db ~project_id ~directory)
+  | Memory memory ->
+      let before = List.length memory.rows in
+      memory.rows <-
+        List.filter
+          (fun row ->
+            not (row.project_id = project_id && row.directory = directory))
+          memory.rows;
+      List.length memory.rows <> before
+
+(* refresh wraps its discovered/removed writes in db.transaction;
+   the memory backend has nothing to roll back. *)
+let store_transaction store f =
+  match store.backend with
+  | Memory _ -> f ()
+  | Sqlite db -> or_die (Sqlite_store.transaction db f)
 
 (* ---------- strategies (worktree/strategies.ts) ---------- *)
 
@@ -837,18 +890,24 @@ let refresh service (project : project) =
       |> List.filter (fun (_, exists) -> not exists)
       |> List.map (fun ((entry : directory_entry), _) -> entry.directory)
     in
-    let updated =
-      List.filter
-        (fun (directory, strategy) ->
-          store_create_row service.store ~project_id:project.id ~directory
-            ?strategy ())
-        (List.rev !discovered)
-    in
-    let removed_done =
-      List.filter
-        (fun directory ->
-          store_remove_row service.store ~project_id:project.id ~directory)
-        removed
+    (* db.transaction around the discovered/removed writes *)
+    let updated, removed_done =
+      store_transaction service.store (fun () ->
+          let updated =
+            List.filter
+              (fun (directory, strategy) ->
+                store_create_row service.store ~project_id:project.id
+                  ~directory ?strategy ())
+              (List.rev !discovered)
+          in
+          let removed_done =
+            List.filter
+              (fun directory ->
+                store_remove_row service.store ~project_id:project.id
+                  ~directory)
+              removed
+          in
+          (updated, removed_done))
     in
     changed service ~project_id:project.id
       (updated <> [] || removed_done <> []);
@@ -1199,5 +1258,6 @@ let creating_dots_next dots = dots mod 3 + 1
    activation path (load_settings is the seam); git repo discovery is
    rev-parse based, not the original fingerprint/discover walk; the start
    command failure message is the process layer's, approximated here;
-   dialog rendering (DialogSelect layout, fuzzy filter, spinner, toasts)
-   stays with the TUI layer — this module carries its semantics/texts. *)
+   dialog rendering (DialogSelect layout, spinner, toasts) stays with
+   the TUI layer — this module carries its semantics/texts, and
+   Worktree_wire.filtered carries the DialogSelect fuzzy scoring. *)
