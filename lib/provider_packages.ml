@@ -163,3 +163,67 @@ let get specifier =
     | None -> specifier
   in
   List.assoc_opt key table
+
+(* AISDKNative.packageName: old scope maps onto the bundled scope. *)
+let package_name specifier =
+  let old_prefix = "@opencode-ai/ai/" in
+  if String.starts_with ~prefix:old_prefix specifier then
+    Some
+      ("@opencode/ai/"
+      ^ String.sub specifier (String.length old_prefix)
+          (String.length specifier - String.length old_prefix))
+  else if String.starts_with ~prefix:"@opencode/ai/" specifier then
+    Some specifier
+  else None
+
+let loadable specifier =
+  match package_name specifier with
+  | Some name -> get name <> None
+  | None -> false
+
+(* Explicit keyless allowlist (provider-packages.ts): only these
+   exact entrypoints plus every openai/azure subpath may run
+   keyless, gated by derived api-key/auth-token auth. *)
+let keyless_allowlist =
+  [
+    "@opencode/ai/providers/anthropic";
+    "@opencode/ai/providers/anthropic-compatible";
+    "@opencode/ai/providers/baseten";
+    "@opencode/ai/providers/cerebras";
+    "@opencode/ai/providers/cloudflare-ai-gateway";
+    "@opencode/ai/providers/cloudflare-workers-ai";
+    "@opencode/ai/providers/deepinfra";
+    "@opencode/ai/providers/deepseek";
+    "@opencode/ai/providers/fireworks";
+    "@opencode/ai/providers/google";
+    "@opencode/ai/providers/google/interactions";
+    "@opencode/ai/providers/groq";
+    "@opencode/ai/providers/mistral";
+    "@opencode/ai/providers/openai-compatible";
+    "@opencode/ai/providers/openai-compatible/decisions";
+    "@opencode/ai/providers/openai-compatible/transcriptions";
+    "@opencode/ai/providers/openrouter";
+    "@opencode/ai/providers/togetherai";
+    "@opencode/ai/providers/vercel-ai-gateway";
+    "@opencode/ai/providers/xai";
+  ]
+
+let uses_api_key_auth specifier =
+  match Option.bind specifier package_name with
+  | None -> false
+  | Some name -> (
+      match get name with
+      | None -> false
+      | Some spec ->
+          (spec.auth = Api_key || spec.auth = Auth_token)
+          && (spec.provider = "openai" || spec.provider = "azure"
+             || List.mem name keyless_allowlist))
+
+let oauth_token_key specifier =
+  if specifier = "@opencode/ai/providers/google-vertex-messages" then
+    "apiKey"
+  else
+    match get specifier with
+    | Some { auth = Auth_token; _ } -> "authToken"
+    | Some { auth = Access_token; _ } -> "accessToken"
+    | _ -> "apiKey"

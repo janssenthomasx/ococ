@@ -34,15 +34,18 @@ let database_path env data =
 let of_env env =
   let os_home = env_or env "HOME" "" in
   let home = env_or env "OPENCODE_TEST_HOME" os_home in
+  (* preload.ts isolation: with OPENCODE_TEST_HOME set, XDG roots
+     default under the test home, never the real home. *)
+  let root_home = if env "OPENCODE_TEST_HOME" <> None then home else os_home in
   let data =
-    join (env_or env "XDG_DATA_HOME" (join_all os_home [ ".local"; "share" ]))
+    join (env_or env "XDG_DATA_HOME" (join_all root_home [ ".local"; "share" ]))
       "opencode"
   in
   let cache =
-    join (env_or env "XDG_CACHE_HOME" (join os_home ".cache")) "opencode"
+    join (env_or env "XDG_CACHE_HOME" (join root_home ".cache")) "opencode"
   in
   let config_root =
-    join (env_or env "XDG_CONFIG_HOME" (join os_home ".config")) "opencode"
+    join (env_or env "XDG_CONFIG_HOME" (join root_home ".config")) "opencode"
   in
   (* OPENCODE_CONFIG_DIR uses [??] in the original: only unset falls back. *)
   let config =
@@ -51,7 +54,7 @@ let of_env env =
     | None -> config_root
   in
   let state =
-    join (env_or env "XDG_STATE_HOME" (join_all os_home [ ".local"; "state" ]))
+    join (env_or env "XDG_STATE_HOME" (join_all root_home [ ".local"; "state" ]))
       "opencode"
   in
   let tmp = join (env_or env "TMPDIR" "/tmp") "opencode" in
