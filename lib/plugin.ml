@@ -34,8 +34,9 @@
    - packages/cli/src/commands/handlers/plugin: list/add/check/
      update/remove output wording transcribed below.
 
-   JS plugin execution lives in plugin_js.ml; module resolution
-   below mirrors host.ts resolve/resolveGui over
+   Plugin execution is OCaml-only (plugin_ocaml.ml /
+   plugin_wiring.ml); module resolution below mirrors host.ts
+   resolve/resolveGui over
    util/runtime-import resolveModule (Bun.resolveSync, or Node
    import.meta.resolve scoped to the package directory with
    extension inference): self-referencing exports, node_modules

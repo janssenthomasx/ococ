@@ -18,58 +18,151 @@ let write_file path content =
   output_string channel content;
   close_out channel
 
-let plugin_source id extra =
-  Printf.sprintf
-    {|export default {
-  id: %S,
-  setup: async (ctx) => {
-    ctx.session.hook("prompt", async (event) => { event.text += " [%s]"; });
-    ctx.tool.hook("execute.before", async (event) => {
-      if (event.input && event.input.block) throw new Error("blocked by %s");
-      event.input = { ...event.input, seenBy: %S };
-    });
-    %s
-  },
-};
-|}
-    id id id id extra
+(* Compile an OCaml plugin fixture with the SDK (test_sqplugin
+   pattern); the repo root is found by walking up so this works
+   under both dune exec (cwd = repo root) and dune runtest
+   (cwd = _build/default/test). *)
+let repo_root () =
+  let rec go dir depth =
+    if
+      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
+      && Sys.file_exists (Filename.concat dir "dune-project")
+    then dir
+    else if depth = 0 then failwith "repo root not found"
+    else go (Filename.dirname dir) (depth - 1)
+  in
+  go (Sys.getcwd ()) 8
 
-let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
+let compile_plugin ~dir ~name source =
+  let repo = repo_root () in
+  write_file (Filename.concat dir (name ^ ".ml")) source;
+  let output = Filename.concat dir name in
+  let command =
+    Printf.sprintf
+      "cp %s %s %s && cd %s && ocamlopt -thread -o %s unix.cmxa \
+       threads.cmxa json.ml plugin_sdk.ml %s"
+      (Filename.quote (Filename.concat repo "lib/json.ml"))
+      (Filename.quote (Filename.concat repo "lib/plugin_sdk.ml"))
+      (Filename.quote dir) (Filename.quote dir) (Filename.quote output)
+      (Filename.quote (name ^ ".ml"))
+  in
+  if Sys.command command <> 0 then failwith ("compile plugin " ^ name);
+  output
+
+(* OCaml plugin fixture source: prompt hook, execute.before
+   hook, optional echo tool / failing context hook. *)
+let plugin_source id ~echo_tool ~context_hook =
+  Printf.sprintf
+    {|open Plugin_sdk
+
+let set_field name value = function
+  | Json.Object fields ->
+      Json.Object ((name, value) :: List.remove_assoc name fields)
+  | other -> other
+
+let () =
+  serve_server
+    { (default_server ~id:%S) with
+      hooks =
+        [ { domain = "session"; name = "prompt"; provider_id = None;
+            run =
+              (fun event ->
+                match Json.find "text" event with
+                | Some (Json.String text) ->
+                    Ok
+                      (set_field "text"
+                         (Json.String (text ^ " [%s]"))
+                         event)
+                | _ -> Ok event) };
+          { domain = "tool"; name = "execute.before"; provider_id = None;
+            run =
+              (fun event ->
+                let input =
+                  match Json.find "input" event with
+                  | Some value -> value
+                  | None -> Json.Object []
+                in
+                if Json.find "block" input = Some (Json.Bool true) then
+                  Error "blocked by %s"
+                else
+                  Ok
+                    (set_field "input"
+                       (set_field "seenBy" (Json.String %S) input)
+                       event)) }%s ];
+      tools =
+        [%s] }
+|}
+    id id id id
+    (if context_hook then
+       {|;
+          { domain = "session"; name = "context"; provider_id = None;
+            run = (fun _ -> Error "boom") }|}
+     else "")
+    (if echo_tool then
+       {| { name = "echo"; description = "Echo input";
+            input = Some (Json.Object [ ("type", Json.String "object") ]);
+            run =
+              (fun ~input ~context:_ ->
+                Ok
+                  (Json.Object
+                     [ ( "content",
+                         Json.String
+                           ("echo:"
+                           ^ match Json.find "text" input with
+                             | Some (Json.String text) -> text
+                             | _ -> "") ) ])) } |}
+     else "")
+
 let () =
   let root = Filename.temp_file "plugin-wiring" "" in
   Sys.remove root;
   Unix.mkdir root 0o755;
   let config_dir = Filename.concat root "config" in
-  (* discovered standalone file (legacy form) *)
-  let discovered =
-    Filename.concat config_dir "plugin/aaa.js"
-  in
-  write_file discovered
-    (plugin_source "test.aaa"
-       {|ctx.tool.transform((editor) => {
-      editor.add({
-        name: "echo",
-        description: "Echo input",
-        input: { type: "object" },
-        execute: async (input) => ({ content: "echo:" + input.text }),
-      });
-    });|});
-  (* discovered directory with server entrypoint, removed by config *)
+  (* discovered directory plugin *)
+  let discovered = Filename.concat config_dir "plugin/aaa" in
+  mkdir_p discovered;
+  ignore
+    (compile_plugin ~dir:discovered ~name:"server"
+       (plugin_source "test.aaa" ~echo_tool:true ~context_hook:false));
+  (* discovered directory plugin, removed by config (never loads) *)
   let removed_dir = Filename.concat config_dir "plugins/removed" in
   write_file (Filename.concat removed_dir "server.mjs")
-    (plugin_source "test.removed" "");
+    "export default { id: \"test.removed\", setup: async () => {} };\n";
   (* configured directory plugin *)
   let configured_dir = Filename.concat root "mine" in
-  write_file (Filename.concat configured_dir "index.mjs")
-    (plugin_source "test.mine"
-       {|ctx.session.hook("context", async () => { throw new Error("boom"); });|});
+  mkdir_p configured_dir;
+  ignore
+    (compile_plugin ~dir:configured_dir ~name:"server"
+       (plugin_source "test.mine" ~echo_tool:false ~context_hook:true));
   (* configured local file: warned and skipped *)
   let configured_file = Filename.concat root "single.mjs" in
-  write_file configured_file (plugin_source "test.single" "");
+  write_file configured_file
+    "export default { id: \"test.single\", setup: async () => {} };\n";
   (* broken plugin: failed state, others still load *)
   let broken_dir = Filename.concat root "broken" in
-  write_file (Filename.concat broken_dir "index.mjs")
-    "export default { nope: true };\n";
+  mkdir_p broken_dir;
+  ignore
+    (compile_plugin ~dir:broken_dir ~name:"server"
+       {|let () =
+  try
+    while true do
+      let line = input_line stdin in
+      let id =
+        match String.index_opt line ':' with
+        | Some index ->
+            let rest =
+              String.sub line (index + 1) (String.length line - index - 1)
+            in
+            (match String.index_opt rest ',' with
+             | Some stop -> String.sub rest 0 stop
+             | None -> "1")
+        | None -> "1"
+      in
+      print_string ("{\"id\":" ^ id ^ ",\"result\":{}}\n");
+      flush stdout
+    done
+  with End_of_file -> ()
+|});
   let entries =
     [
       Plugin.Spec ("-" ^ removed_dir);

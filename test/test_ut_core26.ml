@@ -19,6 +19,37 @@ let write_file path content =
   output_string oc content;
   close_out oc
 
+(* Compile an OCaml plugin fixture with the SDK (test_sqplugin
+   pattern); the repo root is found by walking up so this works
+   under both dune exec (cwd = repo root) and dune runtest
+   (cwd = _build/default/test). *)
+let repo_root () =
+  let rec go dir depth =
+    if
+      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
+      && Sys.file_exists (Filename.concat dir "dune-project")
+    then dir
+    else if depth = 0 then failwith "repo root not found"
+    else go (Filename.dirname dir) (depth - 1)
+  in
+  go (Sys.getcwd ()) 8
+
+let compile_plugin ~dir ~name source =
+  let repo = repo_root () in
+  write_file (Filename.concat dir (name ^ ".ml")) source;
+  let output = Filename.concat dir name in
+  let command =
+    Printf.sprintf
+      "cp %s %s %s && cd %s && ocamlopt -thread -o %s unix.cmxa \
+       threads.cmxa json.ml plugin_sdk.ml %s"
+      (Filename.quote (Filename.concat repo "lib/json.ml"))
+      (Filename.quote (Filename.concat repo "lib/plugin_sdk.ml"))
+      (Filename.quote dir) (Filename.quote dir) (Filename.quote output)
+      (Filename.quote (name ^ ".ml"))
+  in
+  if Sys.command command <> 0 then failwith ("compile plugin " ^ name);
+  output
+
 let wait_for name condition =
   let deadline = Unix.gettimeofday () +. 10.0 in
   let rec loop () =
@@ -36,56 +67,83 @@ let wait_for name condition =
    session-activation.test.ts (prompt hook) ---------- *)
 
 let plugin_source =
-  {|
-let aborted = false;
-export default {
-  id: "init-vcs",
-  async setup(ctx) {
-    await ctx.session.hook("prompt", (event) => {
-      event.prompt.text = "Prepared by plugin";
-    });
-    await ctx.command.transform((editor) =>
-      editor.add({ name: "ready", description: "Registered by plugin", execute: async () => {} }),
-    );
-    await ctx.vcs.transform((editor) =>
-      editor.add({
-        id: "custom",
-        name: "Custom VCS",
-        init: async (scope, { signal }) => {
-          if (signal.aborted) throw new Error("signal aborted at init");
-          aborted = scope.worktree;
-        },
-        info: async () => ({ branch: {} }),
-        branches: async () => [],
-        status: async () => [],
-        diff: async () => [],
-      }),
-    );
-    await ctx.worktree.transform((editor) =>
-      editor.add({
-        id: "cancel",
-        create: (_input, { signal }) =>
-          new Promise((_resolve, reject) => {
-            signal.addEventListener("abort", () => {
-              aborted = signal.aborted;
-              reject(new Error("cancelled"));
-            }, { once: true });
-          }),
-        remove: async () => {},
-        list: async () => [{ directory: String(aborted), type: "worktree" }],
-      }),
-    );
-  },
-};
+  {|open Plugin_sdk
+
+let aborted = ref false
+
+let set_field name value = function
+  | Json.Object fields ->
+      Json.Object ((name, value) :: List.remove_assoc name fields)
+  | other -> other
+
+let () =
+  serve_server
+    { (default_server ~id:"init-vcs") with
+      hooks =
+        [ { domain = "session"; name = "prompt"; provider_id = None;
+            run =
+              (fun event ->
+                let prompt =
+                  match Json.find "prompt" event with
+                  | Some value -> value
+                  | None -> Json.Object []
+                in
+                Ok
+                  (set_field "prompt"
+                     (set_field "text" (Json.String "Prepared by plugin")
+                        prompt)
+                     event)) } ];
+      commands =
+        [ { name = "ready";
+            description = Some "Registered by plugin";
+            run = (fun _ -> Ok ()) } ];
+      vcs_providers =
+        [ { id = "custom"; name = Some "Custom VCS"; has_init = true;
+            has_base = false;
+            run =
+              (fun ~op ~input ~abort_after_ms:_ ->
+                match op with
+                | "init" -> (
+                    match Json.find "worktree" input with
+                    | Some (Json.String _) -> Ok Json.Null
+                    | _ -> Error "signal aborted at init")
+                | "info" ->
+                    Ok (Json.Object [ ("branch", Json.Object []) ])
+                | "branches" | "status" | "diff" -> Ok (Json.Array [])
+                | _ -> Error ("unknown vcs op: " ^ op)) } ];
+      worktree_providers =
+        [ { id = "cancel"; name = None; has_init = false; has_base = false;
+            run =
+              (fun ~op ~input:_ ~abort_after_ms ->
+                match op with
+                | "create" ->
+                    (* observe the abort deadline like an AbortSignal *)
+                    let wait_s =
+                      match abort_after_ms with
+                      | Some ms -> float_of_int ms /. 1000.
+                      | None -> 5.
+                    in
+                    Unix.sleepf wait_s;
+                    aborted := true;
+                    Error "cancelled"
+                | "remove" -> Ok Json.Null
+                | "list" ->
+                    Ok
+                      (Json.Array
+                         [ Json.Object
+                             [ ( "directory",
+                                 Json.String (string_of_bool !aborted) );
+                               ("type", Json.String "worktree") ] ])
+                | _ -> Error ("unknown worktree op: " ^ op)) } ];
+      worktree_default = Some "cancel" }
 |}
 
 let () =
-  match Plugin_js.spawn () with
-  | Error message -> failwith ("spawn plugin host: " ^ message)
+  let dir = temp_dir () in
+  let path = compile_plugin ~dir ~name:"init_vcs_plugin" plugin_source in
+  match Plugin_js.spawn_ocaml ~program:path () with
+  | Error message -> failwith ("spawn plugin: " ^ message)
   | Ok host -> (
-      let dir = temp_dir () in
-      let path = Filename.concat dir "plugin.mjs" in
-      write_file path plugin_source;
       match Plugin_js.load host ~path with
       | Error message -> failwith ("load plugin: " ^ message)
       | Ok loaded ->
@@ -119,7 +177,7 @@ let () =
            with
            | Ok _ -> ()
            | Error message -> failwith ("vcs init: " ^ message));
-          (* worktree create interruption reaches the AbortSignal *)
+          (* worktree create interruption reaches the abort deadline *)
           (match
              Plugin_js.worktree_call ~timeout_ms:400 host
                ~plugin_id:loaded.id ~provider_id:"cancel" ~op:"create"
@@ -192,7 +250,8 @@ let () =
                  Json.find "text" payload
                  = Some (Json.String "Prepared by plugin")
              | None -> false);
-          ignore (Plugin_js.dispose host ~plugin_id:loaded.id))
+          ignore (Plugin_js.dispose host ~plugin_id:loaded.id);
+          Plugin_js.shutdown host)
 
 (* ---------- plugin/session-compact.test.ts ---------- *)
 
