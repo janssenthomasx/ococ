@@ -458,6 +458,79 @@ let transcript_lines ?color ~width ~height state =
               knight-rider (prompt/index.tsx) *)
            List.filteri (fun i _ -> i < List.length lines - 1) lines)
 
+(* Windowed session body: [Tui.pad width ""] :: transcript,
+   sliced to [height] by [offset] (None = sticky bottom) and
+   padded when short. Only visible history lines are
+   concatenated, so frame cost stays flat as history grows. *)
+let transcript_body_window ?color ~width ~height ~offset state =
+  let width = max 1 width and height = max 0 height in
+  let tui = state.app.tui in
+  let color = Option.value color ~default:tui.color_enabled in
+  let history = Session.history tui.session in
+  let live =
+    match live_message state with
+    | None -> []
+    | Some message ->
+        let lines =
+          Tui_message.message_lines ~color ~theme:tui.theme
+            ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+            ~frame:state.frame ~width message
+        in
+        List.filteri (fun i _ -> i < List.length lines - 1) lines
+        @ [
+            "   "
+            ^ Tui_message.spinner_line ~color ~theme:tui.theme
+                ~frame:state.frame "";
+          ]
+  in
+  (* ask for a window covering the whole body height from the
+     history, then merge the (small) live tail and re-slice:
+     total = 1 pad + history_total + live_len *)
+  let hist_total, _, hist_window =
+    Tui_message.render_messages_window ~color ~theme:tui.theme
+      ?model_name:
+        (if tui.model_label <> "" then Some tui.model_label else None)
+      ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+      ~expanded_groups:state.expanded_reasoning_groups ~frame:state.frame
+      ~width ~height:(height + List.length live)
+      ~offset:
+        (match offset with
+         | None -> None
+         | Some offset -> Some (max 0 (offset - 1)))
+      history
+  in
+  let total = 1 + hist_total + List.length live in
+  let max_offset = max 0 (total - height) in
+  let offset =
+    match offset with
+    | None -> max_offset
+    | Some offset -> max 0 (min offset max_offset)
+  in
+  (* hist_window starts at max 0 (offset-1) clamped to its own
+     bottom; rebuild the exact slice from pad+window+live when
+     the window reaches the tail, else it is already exact *)
+  let assembled =
+    if offset = 0 then Tui.pad width "" :: (hist_window @ live)
+    else hist_window @ live
+  in
+  let drop =
+    if offset = 0 then 0
+    else
+      (* hist_window may start before offset-1 when clamped at
+         the history bottom (live tail pushes total past it) *)
+      let hist_start =
+        min (max 0 (offset - 1)) (max 0 (hist_total - (height + List.length live)))
+      in
+      offset - 1 - hist_start
+  in
+  let visible =
+    assembled
+    |> List.filteri (fun i _ -> i >= drop && i < drop + height)
+  in
+  visible
+  @ List.init (max 0 (height - List.length visible)) (fun _ ->
+        Tui.pad width "")
+
 let render_lines ?color ~width ~height state =
   let width = max 1 width and height = max 1 height in
   let tui = state.app.tui in

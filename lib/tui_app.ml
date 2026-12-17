@@ -3768,16 +3768,15 @@ let prompt_lines ?color ~width ~height state =
     ]
 
 let content_lines_inner ?color ~width ~height state =
-  let live_lines =
+  (* only the permission footer needs the live shell rendering;
+     computing it unconditionally rendered the whole transcript
+     a second time every frame (long-session frame cost x2) *)
+  if Tui_live.awaiting_permission state.live then
     Tui_live.render_lines ?color ~width ~height state.live
-  in
-  if Tui_live.awaiting_permission state.live then live_lines
   else
-    (* independent transcript scroll state: full unsliced body,
-       windowed by transcript_offset (None = sticky bottom) *)
-    let body =
-      Tui_live.transcript_lines ?color ~width ~height state.live
-    in
+    (* session body is windowed by transcript_offset in the
+       else branch below (None = sticky bottom); home does not
+       render the transcript at all *)
     (* routes/home.tsx: home prompt is centered, max width 75;
        session prompt spans the content column *)
     let home = is_home state in
@@ -3920,24 +3919,12 @@ let content_lines_inner ?color ~width ~height state =
         autocomplete @ composer @ prompt @ prompt_footer
         @ [ Tui.pad width "" ]
       in
-      let body = Tui.pad width "" :: body in
       let body_height = max 0 (height - List.length bottom) in
       let body =
-        let len = List.length body in
-        if len > body_height then
-          let max_offset = len - body_height in
-          let offset =
-            match state.transcript_offset with
-            | None -> max_offset
-            | Some offset -> max 0 (min offset max_offset)
-          in
-          List.filteri
-            (fun i _ -> i >= offset && i < offset + body_height)
-            body
-        else
-          body
-          @ List.init (body_height - len) (fun _ -> Tui.pad width "")
+        Tui_live.transcript_body_window ?color ~width
+          ~height:body_height ~offset:state.transcript_offset state.live
       in
+      ignore body;
       body @ bottom
 
 

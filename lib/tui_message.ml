@@ -466,7 +466,7 @@ let list_item line =
 (* Per-source-line render cache: block rendering is line-local
    apart from fence state, so a streaming reply reuses every
    completed line and only re-renders the growing tail line.
-   Bounded: cleared past 8192 entries. *)
+   Bounded: oldest-first eviction past 16384 entries. *)
 type markdown_line_entry = {
   ml_theme : Tui_theme.t;
   ml_lines : string list;
@@ -476,22 +476,37 @@ type markdown_line_entry = {
 let markdown_line_cache : (string, markdown_line_entry) Hashtbl.t =
   Hashtbl.create 1024
 
+(* Bounded caches evict oldest-first via an insertion queue.
+   Clearing the whole table past a bound (the old behavior)
+   cliffs long sessions: once history exceeds the bound every
+   frame misses everywhere and re-renders all markdown. *)
+let cache_put table queue cap key value =
+  if not (Hashtbl.mem table key) then Queue.push key queue;
+  Hashtbl.replace table key value;
+  while Hashtbl.length table > cap && not (Queue.is_empty queue) do
+    Hashtbl.remove table (Queue.pop queue)
+  done
+
+let markdown_line_queue : string Queue.t = Queue.create ()
+
 let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(mode = Rendered) ?fg ~width text =
   let md = theme.Tui_theme.markdown in
   let base_fg = Option.value fg ~default:md.text in
   let width = max 1 width in
+  let key_prefix =
+    Printf.sprintf "%d|%b|%s|%s|" width color
+      (match mode with Rendered -> "r" | Source -> "s")
+      (match fg with
+       | Some c -> Printf.sprintf "%d,%d,%d" c.Tui_theme.r c.g c.b
+       | None -> "-")
+  in
   let lines = String.split_on_char '\n' text in
   let rec go in_fence acc = function
     | [] -> List.rev acc
     | line :: rest ->
         let cache_key =
-          Printf.sprintf "%d|%b|%s|%s|%b|%s" width color
-            (match mode with Rendered -> "r" | Source -> "s")
-            (match fg with
-             | Some c -> Printf.sprintf "%d,%d,%d" c.Tui_theme.r c.g c.b
-             | None -> "-")
-            in_fence line
+          key_prefix ^ (if in_fence then "1|" else "0|") ^ line
         in
         (match Hashtbl.find_opt markdown_line_cache cache_key with
          | Some entry when entry.ml_theme == theme ->
@@ -502,9 +517,8 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
              go_uncached in_fence acc line rest cache_key)
   and go_uncached in_fence acc line rest cache_key =
         let finish next_fence rendered =
-          if Hashtbl.length markdown_line_cache > 8192 then
-            Hashtbl.clear markdown_line_cache;
-          Hashtbl.replace markdown_line_cache cache_key
+          cache_put markdown_line_cache markdown_line_queue 16384
+            cache_key
             { ml_theme = theme; ml_lines = rendered; ml_fence = next_fence };
           go next_fence (List.rev_append rendered acc) rest
         in
@@ -1833,15 +1847,19 @@ let reasoning_group_keys messages =
    once per (message, width, display params, theme). Messages
    with frame-dependent content (running/streaming tools,
    unfinished reasoning, running shell/compaction) bypass it so
-   spinners keep animating. Bounded: cleared past 1024 entries. *)
+   spinners keep animating. Bounded: oldest-first eviction
+   past 8192 entries (clear-all cliffed long sessions). *)
 type message_cache_entry = {
   cached_message : Message.t;
   cached_theme : Tui_theme.t;
+  cached_params : string;
   cached_lines : string list;
 }
 
 let message_cache : (string, message_cache_entry) Hashtbl.t =
   Hashtbl.create 256
+
+let message_cache_queue : string Queue.t = Queue.create ()
 
 let message_static = function
   | Message.Assistant { content; time_completed; _ } ->
@@ -1862,7 +1880,10 @@ let message_static = function
 
 let message_cache_id = Message.id
 
-let render_messages ?color ?theme ?thinking ?expanded_reasoning
+(* Per-message rendered chunks (separator blank line not
+   included); windowed rendering slices these so a frame only
+   concatenates visible lines, not the whole history. *)
+let message_chunks ?color ?theme ?thinking ?expanded_reasoning
     ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ~width messages =
   let thinking_mode = Option.value thinking ~default:Hide in
@@ -1897,49 +1918,96 @@ let render_messages ?color ?theme ?thinking ?expanded_reasoning
     if thinking_mode = Hide then merge [] messages else messages
   in
   let theme_value = Option.value theme ~default:Tui_theme.default in
+  let params =
+    Printf.sprintf "%d|%b|%s|%b|%s|%s|%b|%d|%s|%s" width
+      (Option.value color ~default:true)
+      (match thinking_mode with Show -> "show" | Hide -> "hide")
+      (Option.value expanded_reasoning ~default:false)
+      (String.concat "," expanded_groups)
+      (match markdown with Some Source -> "source" | _ -> "rendered")
+      (Option.value animations ~default:true)
+      (Option.value agent_index ~default:0)
+      (Option.value model_name ~default:"")
+      (match duration with Some d -> string_of_int d | None -> "")
+  in
   let render_one message =
     message_lines ?color ?theme ?thinking ?expanded_reasoning
       ~expanded_groups ?markdown ?animations ?frame ?agent_index
       ?model_name ?duration ~width message
   in
   messages
-  |> List.concat_map (fun message ->
+  |> List.map (fun message ->
          let lines =
            if not (message_static message) then render_one message
            else begin
-             let key =
-               Printf.sprintf "%s|%d|%b|%s|%b|%s|%s|%b|%d|%s|%s"
-                 (message_cache_id message) width
-                 (Option.value color ~default:true)
-                 (match thinking_mode with Show -> "show" | Hide -> "hide")
-                 (Option.value expanded_reasoning ~default:false)
-                 (String.concat "," expanded_groups)
-                 (match markdown with
-                  | Some Source -> "source"
-                  | _ -> "rendered")
-                 (Option.value animations ~default:true)
-                 (Option.value agent_index ~default:0)
-                 (Option.value model_name ~default:"")
-                 (match duration with
-                  | Some d -> string_of_int d
-                  | None -> "")
-             in
+             let key = message_cache_id message in
              match Hashtbl.find_opt message_cache key with
              | Some entry
                when entry.cached_message == message
-                    && entry.cached_theme == theme_value ->
+                    && entry.cached_theme == theme_value
+                    && entry.cached_params = params ->
                  entry.cached_lines
              | _ ->
                  let lines = render_one message in
-                 if Hashtbl.length message_cache > 1024 then
-                   Hashtbl.clear message_cache;
-                 Hashtbl.replace message_cache key
+                 cache_put message_cache message_cache_queue 8192 key
                    {
                      cached_message = message;
                      cached_theme = theme_value;
+                     cached_params = params;
                      cached_lines = lines;
                    };
                  lines
            end
          in
-         lines @ [ "" ])
+         lines)
+
+let render_messages ?color ?theme ?thinking ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ~width messages =
+  message_chunks ?color ?theme ?thinking ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ~width messages
+  |> List.concat_map (fun lines -> lines @ [ "" ])
+
+(* Window over the chunk stream (each chunk followed by one
+   blank separator line): returns (total_lines, offset_used,
+   visible_lines). [offset] None sticks to the bottom. Only
+   visible lines are concatenated; off-screen chunks cost one
+   cache lookup + length each. *)
+let render_messages_window ?color ?theme ?thinking ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ~width ~height ~offset messages =
+  let chunks =
+    message_chunks ?color ?theme ?thinking ?expanded_reasoning
+      ?expanded_groups ?markdown ?animations ?frame ?agent_index
+      ?model_name ?duration ~width messages
+  in
+  let total =
+    List.fold_left (fun acc lines -> acc + List.length lines + 1) 0 chunks
+  in
+  let height = max 0 height in
+  let max_offset = max 0 (total - height) in
+  let offset =
+    match offset with
+    | None -> max_offset
+    | Some offset -> max 0 (min offset max_offset)
+  in
+  let rec slice pos remaining acc = function
+    | [] -> List.rev acc
+    | lines :: rest ->
+        let chunk_len = List.length lines + 1 in
+        if remaining <= 0 then List.rev acc
+        else if pos + chunk_len <= offset then
+          slice (pos + chunk_len) remaining acc rest
+        else begin
+          let skip = max 0 (offset - pos) in
+          let take = min remaining (chunk_len - skip) in
+          let visible =
+            lines @ [ "" ]
+            |> List.filteri (fun i _ -> i >= skip && i < skip + take)
+          in
+          slice (pos + chunk_len) (remaining - take)
+            (List.rev_append visible acc) rest
+        end
+  in
+  (total, offset, slice 0 height [] chunks)
