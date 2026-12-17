@@ -98,11 +98,27 @@ type error = {
   scope : string option; (* "headers" | "chunk" | "total" *)
   timeout_ms : int option;
   headers : (string * string) list;
+  (* Retained provider body (AIError reason.body) and request URL
+     (reason.http.url) for error retention. *)
+  retained_body : string option;
+  retained_url : string option;
 }
 
 let make_error ~message ~problem ?status ?code ?retry_after_ms
-    ?(retryable = false) ?scope ?timeout_ms ?(headers = []) () =
-  { message; problem; status; code; retry_after_ms; retryable; scope; timeout_ms; headers }
+    ?(retryable = false) ?scope ?timeout_ms ?(headers = []) ?retained_body ?retained_url () =
+  {
+    message;
+    problem;
+    status;
+    code;
+    retry_after_ms;
+    retryable;
+    scope;
+    timeout_ms;
+    headers;
+    retained_body;
+    retained_url;
+  }
 
 type response_info = { status : int; headers : (string * string) list }
 
@@ -372,7 +388,7 @@ let error_of_response ~url ~status ~headers body =
     ~retryable:
       (retryable_of ~problem:classified.problem ~status:(Some status)
          ~headers ~message ~code)
-    ~headers ()
+    ~headers ~retained_body:body ~retained_url:url ()
 
 (* --- subprocess engines ---
 
@@ -1015,8 +1031,13 @@ let of_provider_error (e : Provider_openai.error) =
   make_error ~message:e.message ~problem:e.problem ?status:e.status
     ?code:e.code ?retry_after_ms:e.retry_after_ms
     ~retryable:
-      (retryable_of ~problem:e.problem ~status:e.status ~headers:[]
+      (retryable_of ~problem:e.problem ~status:e.status
+         ~headers:
+           (match e.http with Some http -> http.headers | None -> [])
          ~message:e.message ~code:e.code)
+    ~headers:(match e.http with Some http -> http.headers | None -> [])
+    ?retained_body:e.body
+    ?retained_url:(Option.map (fun http -> http.Provider_error.url) e.http)
     ()
 
 let stream_openai ?metadata_key ?require_finish_reason ?include_raw
@@ -1028,7 +1049,10 @@ let stream_openai ?metadata_key ?require_finish_reason ?include_raw
   let step payload =
     match Provider_openai.step parser payload with
     | Ok events -> List.iter on_event events
-    | Error e -> raise (Provider_error e)
+    | Error e ->
+        raise
+          (Provider_error
+             (if e.body = None then { e with body = Some payload } else e))
   in
   try
     match send_sse ~include_done:true request ~on_payload:step with
@@ -1050,7 +1074,10 @@ let stream_anthropic ?metadata_key ?include_raw request ~on_event =
   let step payload =
     match Provider_anthropic.step parser payload with
     | Ok events -> List.iter on_event events
-    | Error e -> raise (Provider_error e)
+    | Error e ->
+        raise
+          (Provider_error
+             (if e.body = None then { e with body = Some payload } else e))
   in
   try
     (* includeRaw sees frames outside the named event set too. *)

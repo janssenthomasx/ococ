@@ -34,10 +34,14 @@ type provider_error = {
   error : Message.error;
   retryable : bool;
   code : string option;
+  (* Retained AIError reason body/http (error-retention): internal,
+     not part of the session error shape. *)
+  body : string option;
+  http : Provider_error.http_context option;
 }
 
-let provider_error ?code ?(retryable = false) error =
-  { error; retryable; code }
+let provider_error ?code ?(retryable = false) ?body ?http error =
+  { error; retryable; code; body; http }
 
 type request = {
   session_id : string;

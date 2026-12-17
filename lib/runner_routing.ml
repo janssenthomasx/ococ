@@ -28,6 +28,8 @@ type route =
   | Bedrock_mantle_chat
   | Bedrock_mantle_messages
   | Alibaba_responses
+  | Meta_responses
+  | Meta_messages
   | Vertex_gemini
   | Vertex_messages
   | Vertex_mistral
@@ -41,6 +43,8 @@ let route_to_string = function
   | Bedrock_mantle_chat -> "amazon-bedrock-mantle/chat"
   | Bedrock_mantle_messages -> "amazon-bedrock-mantle/messages"
   | Alibaba_responses -> Provider_alibaba.responses_adapter
+  | Meta_responses -> Provider_meta.responses_adapter
+  | Meta_messages -> Provider_meta.messages_adapter
   | Vertex_gemini -> "google-vertex/gemini"
   | Vertex_messages -> "google-vertex/messages"
   | Vertex_mistral -> "google-vertex/mistral"
@@ -98,7 +102,13 @@ let route_of_package package =
   let vertex_mistral =
     [ "@opencode/ai/providers/google-vertex/mistral" ]
   in
-  if package = "@opencode/ai/providers/alibaba/responses" then
+  if
+    package = "@opencode/ai/providers/meta"
+    || package = "@opencode/ai/providers/meta/responses"
+  then Some Meta_responses
+  else if package = "@opencode/ai/providers/meta/messages" then
+    Some Meta_messages
+  else if package = "@opencode/ai/providers/alibaba/responses" then
     Some Alibaba_responses
   else if
     package = "@opencode/ai/providers/amazon-bedrock/mantle"
@@ -143,7 +153,7 @@ let error_of_provider (e : Provider_openai.error) =
       (Provider_transport.retryable_of ~problem:e.problem ~status:e.status
          ~headers:[] ~message:e.message ~code:e.code)
     ~type_:e.problem ~message:e.message ?status:e.status
-    ?retry_after_ms:e.retry_after_ms ()
+    ?retry_after_ms:e.retry_after_ms ?body:e.body ?http:e.http ()
 
 let auth_error message =
   RP.make_provider_error ~type_:"provider.auth" ~message ()
@@ -154,7 +164,7 @@ let incomplete_stream () =
       Provider_openai.message = "The stream ended without a finish event.";
       problem = "incomplete-stream";
       status = None;
-      code = None; retry_after_ms = None;
+      code = None; retry_after_ms = None; body = None; http = None;
     }
 
 (* ---------- resolved ---------- *)
@@ -707,6 +717,30 @@ let resolve config (request : Session_runner.request) =
                                  ~url:
                                    (join_path base_url
                                       Provider_responses.path)))
+                   | Meta_responses | Meta_messages -> (
+                       let base =
+                         Option.value configured_base
+                           ~default:Provider_meta.default_base_url
+                       in
+                       match substitute base with
+                       | Error _ as error -> error
+                       | Ok base_url ->
+                           with_secret
+                             ~env_names:
+                               (if snapshot.environment = [] then
+                                  [ Provider_meta.env_var ]
+                                else snapshot.environment)
+                             ~make_auth:(function
+                               | Some (secret, _) ->
+                                   Provider_transport.openai_auth secret
+                               | None -> Provider_transport.No_auth)
+                             ~base_url
+                             ~url:
+                               (join_path base_url
+                                  (match route with
+                                   | Meta_messages ->
+                                       Provider_meta.messages_path
+                                   | _ -> Provider_meta.responses_path)))
                    | Vertex_gemini | Vertex_messages | Vertex_mistral | Vertex_responses -> (
                        let env =
                          env_assoc config
@@ -805,6 +839,7 @@ let resolve config (request : Session_runner.request) =
                                                (Vertex.messages_path
                                                   model.model_id) )))
                              | Vertex_mistral -> (
+
                                  match oauth_only "Mistral" with
                                  | Error _ as error -> error
                                  | Ok () -> (
@@ -1104,6 +1139,8 @@ let body_of config (request : Session_runner.request) resolved =
          | Vertex_responses | Bedrock_mantle_responses ->
              Provider3_wire.Hosted_open_responses
          | Alibaba_responses -> Provider3_wire.Hosted_alibaba_responses
+         | Meta_responses -> Provider3_wire.Hosted_meta_responses
+         | Meta_messages -> Provider3_wire.Hosted_meta_messages
          | Gemini | Vertex_gemini -> Provider3_wire.Hosted_gemini
          | Bedrock_converse -> Provider3_wire.Hosted_bedrock
          | Bedrock_mantle_messages | Vertex_messages ->
@@ -1131,7 +1168,7 @@ let body_of config (request : Session_runner.request) resolved =
       ~protocol_async_tools:
         (match resolved.route with
          | Openai_responses | Vertex_responses | Bedrock_mantle_responses
-         | Alibaba_responses -> true
+         | Alibaba_responses | Meta_responses -> true
          | _ -> false)
       ~provider:resolved.model.provider_id
       ~model_id:resolved.model.model_id ~settings
@@ -1466,6 +1503,103 @@ let body_of config (request : Session_runner.request) resolved =
          with
          | Ok body -> body
          | Error error -> failwith error.message)
+    | Meta_responses ->
+        let keep_effort_markers, frozen_effort =
+          Provider3_wire.effort_plan ~protocol:Effort_updates.Open_responses
+            ~model_id:resolved.model.model_id
+            ?updates_override:
+              (Provider3_wire.effort_override resolved.model settings)
+            ~current:(effort_of resolved settings overlay) request.history
+            request.model
+        in
+        let base =
+          {
+            (Provider_responses.default_request
+               ~provider:resolved.model.provider_id
+               ~model:resolved.model.model_id
+               (RP.openai_messages ?paths ~exclude_result_ids:hosted_ids
+                  ~keep_effort_markers ~async_enabled request))
+            with
+            Provider_responses.max_output_tokens = max_tokens;
+            temperature;
+            top_p;
+            presence_penalty =
+              RP.generation_float
+                [ "presencePenalty"; "presence_penalty" ]
+                settings overlay;
+            frequency_penalty =
+              RP.generation_float
+                [ "frequencyPenalty"; "frequency_penalty" ]
+                settings overlay;
+            prompt_cache_key = Some (RP.prompt_cache_key request.session_id);
+            hosted_tools;
+            hosted_items;
+            native_tool_key = Some Provider_meta.metadata_key;
+            freeform_formats =
+              Option.value resolved.model.capabilities.tools_freeform
+                ~default:[];
+            options =
+              {
+                Provider_responses.default_options with
+                store =
+                  RP.first_some
+                    [ RP.json_bool_field "store" overlay;
+                      RP.json_bool_field "store" settings ];
+                include_ = RP.string_list_field "include" settings overlay;
+                reasoning_effort = frozen_effort;
+                reasoning_summary =
+                  RP.generation_string [ "reasoningSummary" ] settings overlay;
+                text_verbosity =
+                  RP.generation_string [ "textVerbosity"; "verbosity" ]
+                    settings overlay;
+                service_tier =
+                  RP.generation_string [ "serviceTier" ] settings overlay;
+                truncation =
+                  RP.generation_string [ "truncation" ] settings overlay;
+                parallel_tool_calls =
+                  RP.first_some
+                    [ RP.json_bool_field "parallelToolCalls" overlay;
+                      RP.json_bool_field "parallelToolCalls" settings ];
+              };
+          }
+        in
+        (match
+           Provider_meta.responses_body base
+             (List.map Provider_meta.function_tool tools)
+         with
+         | Ok body -> body
+         | Error error -> failwith error.message)
+    | Meta_messages ->
+        let keep_effort_markers, frozen_effort =
+          Provider3_wire.effort_plan
+            ~protocol:Effort_updates.Wrapped_messages
+            ~model_id:resolved.model.model_id
+            ?updates_override:
+              (Provider3_wire.effort_override resolved.model settings)
+            ~current:(effort_of resolved settings overlay) request.history
+            request.model
+        in
+        (match
+           Provider_meta.messages_body ?effort:frozen_effort
+             {
+               (Provider_anthropic.default_request
+                  ~provider:Provider_meta.provider_id
+                  ~model:resolved.model.model_id
+                  (RP.anthropic_messages ?paths ~keep_effort_markers request))
+               with
+               Provider_anthropic.system = RP.anthropic_system request;
+               cache = RP.cache_policy_of_settings settings;
+               cache_explicit = RP.cache_explicit_of_settings settings;
+               max_tokens;
+               temperature;
+               top_p;
+               top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
+               stop_sequences = RP.generation_stop settings overlay;
+             }
+             (List.map Provider_meta.function_tool tools)
+         with
+         | Ok body -> body
+         | Error error -> failwith error.message)
     | Vertex_mistral -> (
         match
           Vertex.mistral_body
@@ -1526,7 +1660,7 @@ let body_of config (request : Session_runner.request) resolved =
   let body =
     match resolved.route with
     | Openai_responses | Vertex_responses | Bedrock_mantle_responses
-    | Alibaba_responses ->
+    | Alibaba_responses | Meta_responses ->
         body
     | Gemini | Vertex_gemini ->
         Provider3_wire.append_hosted Provider3_wire.Gemini_tools body
@@ -1535,7 +1669,7 @@ let body_of config (request : Session_runner.request) resolved =
         Provider3_wire.append_hosted Provider3_wire.Bedrock_tool_config body
           hosted_tools
     | Bedrock_mantle_chat | Bedrock_mantle_messages | Vertex_mistral
-    | Vertex_messages ->
+    | Vertex_messages | Meta_messages ->
         Provider3_wire.append_hosted Provider3_wire.Tools_array body
           hosted_tools
   in
@@ -1548,7 +1682,8 @@ let body_of config (request : Session_runner.request) resolved =
   in
   match resolved.route with
   | Openai_responses | Vertex_responses | Bedrock_mantle_responses
-  | Bedrock_mantle_chat | Bedrock_mantle_messages | Alibaba_responses ->
+  | Bedrock_mantle_chat | Bedrock_mantle_messages | Alibaba_responses
+  | Meta_responses | Meta_messages ->
       RP.force_stream_and_model body resolved.model.model_id
   | Gemini | Vertex_gemini -> remove_fields [ "model"; "stream" ] body
   | Bedrock_converse ->
@@ -1577,11 +1712,13 @@ let prepare_extended config (request : Session_runner.request) resolved =
         (Some
            (match resolved.route with
             | Openai_responses | Vertex_responses
-            | Bedrock_mantle_responses | Alibaba_responses -> "responses"
+            | Bedrock_mantle_responses | Alibaba_responses | Meta_responses ->
+                "responses"
             | Gemini | Vertex_gemini -> "generate-content"
             | Bedrock_converse -> "converse"
             | Bedrock_mantle_chat | Vertex_mistral -> "chat-completions"
-            | Vertex_messages | Bedrock_mantle_messages -> "messages"))
+            | Vertex_messages | Bedrock_mantle_messages | Meta_messages ->
+                "messages"))
       request.history
   in
   let history, _sent =
@@ -1751,7 +1888,12 @@ let stream_sse_parser transport_request ~step ~finish ~on_event =
       Provider_transport.send_sse transport_request ~on_payload:(fun payload ->
           match step payload with
           | Ok events -> emit events
-          | Error e -> raise (Provider_failure e))
+          | Error e ->
+              raise
+                (Provider_failure
+                   (if e.Provider_openai.body = None then
+                      { e with Provider_openai.body = Some payload }
+                    else e)))
     with
     | Error e -> Error (RP.error_of_transport e)
     | Ok _ -> (
@@ -1779,7 +1921,7 @@ let stream_responses ?(metadata_key = "openresponses") ?include_raw
               "The stream ended without a finish event.";
             problem = "incomplete-stream";
             status = None;
-            code = None; retry_after_ms = None;
+            code = None; retry_after_ms = None; body = None; http = None;
           })
     ~on_event
 
@@ -1874,7 +2016,7 @@ let stream_gemini_with ~send_sse ?(metadata_key = "google") ?route
                        "Gemini continued the response without a token";
                      problem = "invalid-output";
                      status = None;
-                     code = None; retry_after_ms = None;
+                     code = None; retry_after_ms = None; body = None; http = None;
                    })
             else
               let events = Provider_gemini.finish_events parser in
@@ -2020,6 +2162,35 @@ let stream ?on_event ?(include_raw = false) config request =
             with
             | Ok _ -> Ok ()
             | Error error -> Error (RP.error_of_transport error))
+        | Meta_responses ->
+            let parser =
+              Provider_meta.create_parser ~include_raw ~custom_tools ()
+            in
+            stream_sse_parser transport_request
+              ~step:(Provider_meta.step parser)
+              ~finish:(fun () ->
+                if parser.Provider_meta.inner.finished then Ok []
+                else
+                  Error
+                    {
+                      Provider_openai.message =
+                        "The stream ended without a finish event.";
+                      problem = "incomplete-stream";
+                      status = None;
+                      code = None;
+                      retry_after_ms = None;
+                      body = None;
+                      http = None;
+                    })
+              ~on_event:emit
+        | Meta_messages -> (
+            match
+              Provider_transport.stream_anthropic
+                ~metadata_key:Provider_meta.metadata_key ~include_raw
+                transport_request ~on_event:emit
+            with
+            | Ok _ -> Ok ()
+            | Error error -> Error (RP.error_of_transport error))
         | Alibaba_responses ->
             let parser =
               Provider_alibaba.create_responses_parser ~include_raw ~custom_tools ()
@@ -2035,7 +2206,7 @@ let stream ?on_event ?(include_raw = false) config request =
                         "The stream ended without a finish event.";
                       problem = "incomplete-stream";
                       status = None;
-                      code = None; retry_after_ms = None;
+                      code = None; retry_after_ms = None; body = None; http = None;
                     })
               ~on_event:emit
       in

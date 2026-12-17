@@ -124,9 +124,18 @@ type config = {
   (* Persist catalog_state after a delta (instruction-state). *)
   on_catalog_state : ((string * Json.t) list -> unit) option;
   (* Persist the delta state after each request (instruction_entry
-     rows), so a resumed session diffs against the shown catalog. *)
+     rows), so a resumed session diffs against the shown catalog.
+     Arguments: value delta, hash delta (instructionDelta), rendered
+     update text, initial-baseline flag (instruction-state commit:
+     initial sync is not chronological history, later deltas append
+     a system notice carrying metadata.instructionDelta). *)
   catalog_state_on_change :
-    ((string * Json.t option) list -> unit) option;
+    ((string * Json.t option) list ->
+     (string * string option) list ->
+     string ->
+     bool ->
+     unit)
+    option;
 }
 
 (* ---------- tool definitions ---------- *)
@@ -1038,8 +1047,8 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
 (* ---------- errors ---------- *)
 
 let make_provider_error ?code ?(retryable = false) ~type_ ~message ?status
-    ?retry_after_ms () =
-  Session_runner.provider_error ?code ~retryable
+    ?retry_after_ms ?body ?http () =
+  Session_runner.provider_error ?code ~retryable ?body ?http
     { Message.type_; message; status; retryAfterMs = retry_after_ms }
 
 let no_route message =
@@ -1083,14 +1092,21 @@ let error_of_transport (error : Provider_transport.error) =
     | "quota" | "rate-limit" | "internal" -> error.retry_after_ms
     | _ -> None
   in
+  let http =
+    match (error.status, error.retained_url) with
+    | Some status, Some url ->
+        Some { Provider_error.url; status; headers = error.headers }
+    | _ -> None
+  in
   if is_free_usage_limit error then
     make_provider_error ?code:error.code ~retryable:false
       ~type_:"provider.free-limit" ~message:free_usage_limit_message
-      ?status:error.status ?retry_after_ms ()
+      ?status:error.status ?retry_after_ms ?body:error.retained_body ?http
+      ()
   else
     make_provider_error ?code:error.code ~retryable:error.retryable
       ~type_:error.problem ~message:error.message ?status:error.status
-      ?retry_after_ms ()
+      ?retry_after_ms ?body:error.retained_body ?http ()
 
 (* ---------- JSON helpers ---------- *)
 
@@ -1530,6 +1546,8 @@ let default_base_url route package provider_id =
   | Openai_chat ->
       if package = "@opencode/ai/providers/cohere/chat" then
         Some Provider_cohere.compatibility_base_url
+      else if package = "@opencode/ai/providers/meta/chat" then
+        Some Provider_meta.default_base_url
       else if
         package = "@opencode/ai/providers/openai/chat"
         || provider_id = "openai"
@@ -2843,7 +2861,16 @@ let optimize_system config (request : Session_runner.request)
               Instructions.render_update_sources [ source ] !state delta
             in
             (match config.catalog_state_on_change with
-             | Some persist -> persist delta
+             | Some persist ->
+                 persist delta
+                   (List.map
+                      (fun (key, change) ->
+                        ( key,
+                          match change with
+                          | `Removed -> None
+                          | `Hash hash -> Some hash ))
+                      admission.delta)
+                   text (!state = [])
              | None -> ());
             state :=
               List.fold_left

@@ -2542,7 +2542,7 @@ let catalog_state_for ctx session =
             Hashtbl.replace catalog_states session.id state;
             state
       in
-      let persist delta =
+      let persist delta hash_delta text initial =
         match ctx.wired with
         | Some wired ->
             List.iter
@@ -2550,7 +2550,42 @@ let catalog_state_for ctx session =
                 ignore
                   (Store_wiring.instruction_entry_put wired session.id key
                      value))
-              delta
+              delta;
+            (* instruction-state commit + message-updater
+               session.instructions.updated: a non-initial delta with
+               rendered text appends a system notice whose metadata
+               carries instructionDelta, so fork/revert can rebuild
+               the state at any message (InstructionState.at). *)
+            if (not initial) && delta <> [] && text <> "" then begin
+              let sources = List.map fst hash_delta in
+              let delta_json =
+                Message.Object
+                  (List.map
+                     (fun (key, hash) ->
+                       ( key,
+                         match hash with
+                         | Some hash -> Message.String hash
+                         | None -> Message.Null ))
+                     hash_delta)
+              in
+              ignore
+                (Store_wiring.append_message wired session.id
+                   (Message.system
+                      ~metadata:
+                        [
+                          ("notice", Message.String "instructions");
+                          ( "instructionSources",
+                            Message.Array
+                              (List.map
+                                 (fun source -> Message.String source)
+                                 sources) );
+                          ("instructionDelta", delta_json);
+                        ]
+                      ~description:
+                        ("Instructions updated: "
+                        ^ String.concat ", " sources)
+                      text))
+            end
         | None -> ()
       in
       (Some state, Some persist)

@@ -31,7 +31,7 @@ let chat_cache_affinity = true
 type error = Provider_openai.error
 
 let invalid_request message : error =
-  { message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None }
+  { message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None; body = None; http = None }
 
 let obj = Provider_openai.obj
 let str = Provider_openai.str
@@ -222,7 +222,14 @@ let responses_body (request : Provider_responses.request) tools =
   in
   let base =
     Provider_responses.body
-      { request with provider = provider_id; options; tools = [] }
+      {
+        request with
+        provider = provider_id;
+        options;
+        tools = [];
+        (* lowered below against the Meta tool list *)
+        tool_choice = None;
+      }
   in
   if tools = [] then Ok base
   else
@@ -245,7 +252,14 @@ let responses_body (request : Provider_responses.request) tools =
     match lower [] tools with
     | Error e -> Error e
     | Ok lowered ->
-        let body = set_field "tools" (Some (Message.Array lowered)) base in
+        (* Hosted declarations ride in request.hosted_tools and were
+           lowered into base by Provider_responses.body; keep them
+           alongside the function/native tools. *)
+        let body =
+          set_field "tools"
+            (Some (Message.Array (lowered @ request.hosted_tools)))
+            base
+        in
         let body =
           match request.tool_choice with
           | None -> body
@@ -426,7 +440,7 @@ let native_item id : Turn.native =
   Some [ (metadata_key, obj [ ("itemId", str id) ]) ]
 
 let event_error message : error =
-  { message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None }
+  { message; problem = "invalid-output"; status = None; code = None; retry_after_ms = None; body = None; http = None }
 
 let decode_base64 text =
   let value_of = function

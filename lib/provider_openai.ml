@@ -1053,6 +1053,11 @@ type error = {
   (* AIError.retryAfterMs: only QuotaExceeded / RateLimit /
      Provider-internal reasons carry it (provider-error.ts). *)
   retry_after_ms : int option;
+  (* AIError reason retention (error-retention.test.ts): the complete
+     provider event/body and HTTP context ride along, not just the
+     classified message. *)
+  body : string option;
+  http : Provider_error.http_context option;
 }
 
 let contains_ci haystack needle =
@@ -1099,6 +1104,8 @@ let classify ~message ?status ?code ?raw_body ?url ?headers ?retry_after_ms () =
     status;
     code = (match code with Some _ -> code | None -> reason.code);
     retry_after_ms = reason.retry_after_ms;
+    body = (match raw_body with Some _ -> raw_body | None -> reason.body);
+    http = (match http with Some _ -> http | None -> reason.http);
   }
 
 (* --- stream parser --- *)
@@ -1159,7 +1166,7 @@ let map_finish_reason = function
           message = "Provider reported an error (finish_reason: error)";
           problem = "unknown";
           status = None;
-          code = None; retry_after_ms = None;
+          code = None; retry_after_ms = None; body = None; http = None;
         }
   | "network_error" ->
       Error
@@ -1168,7 +1175,7 @@ let map_finish_reason = function
             "Provider reported a network error (finish_reason: network_error)";
           problem = "internal";
           status = None;
-          code = None; retry_after_ms = None;
+          code = None; retry_after_ms = None; body = None; http = None;
         }
   | _ -> Ok Turn.Unknown
 
@@ -1384,7 +1391,7 @@ let finish_events parser =
         message = "OpenAI Chat stream ended without finish_reason";
         problem = "incomplete-stream";
         status = None;
-        code = None; retry_after_ms = None;
+        code = None; retry_after_ms = None; body = None; http = None;
       }
   else begin
     let events = ref [] in
@@ -1438,7 +1445,7 @@ let step_inner parser payload =
             message = "Invalid openai-chat stream event";
             problem = "unknown";
             status = None;
-            code = None; retry_after_ms = None;
+            code = None; retry_after_ms = None; body = None; http = None;
           }
     | Some json -> (
         match field "error" json with

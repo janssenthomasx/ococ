@@ -136,7 +136,7 @@ let opt_field = Provider_openai.opt_field
 type error = Provider_openai.error
 
 let invalid_request message : error =
-  { Provider_openai.message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None }
+  { Provider_openai.message; problem = "invalid-request"; status = None; code = None; retry_after_ms = None; body = None; http = None }
 
 (* --- tool id projection (mistral-tool-id.ts) --- *)
 
@@ -1111,7 +1111,7 @@ let event_error message json : error =
     Provider_openai.message;
     problem = "invalid-output";
     status = None;
-    code = None; retry_after_ms = None;
+    code = None; retry_after_ms = None; body = None; http = None;
   }
   |> fun e -> ignore json; e
 
@@ -1125,7 +1125,7 @@ let step_inner parser payload =
             Provider_openai.message = "Invalid mistral-chat stream event";
             problem = "unknown";
             status = None;
-            code = None; retry_after_ms = None;
+            code = None; retry_after_ms = None; body = None; http = None;
           }
     | Some json -> (
         match field "error" json with
@@ -1191,7 +1191,7 @@ let step_inner parser payload =
                           (if raw = "network_error" then "internal"
                            else "unknown");
                         status = None;
-                        code = None; retry_after_ms = None;
+                        code = None; retry_after_ms = None; body = None; http = None;
                       }
                   else
                     let incomplete =
@@ -1231,7 +1231,7 @@ let finish_events parser =
           Provider_openai.message = "Mistral Chat stream ended without finish_reason";
           problem = "incomplete-stream";
           status = None;
-          code = None; retry_after_ms = None;
+          code = None; retry_after_ms = None; body = None; http = None;
         }
   | Some finish ->
       let events = ref [] in

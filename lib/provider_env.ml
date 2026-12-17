@@ -49,6 +49,7 @@ let known_env_names = function
   | "groq" -> Some [ "GROQ_API_KEY" ]
   | "mistral" -> Some [ "MISTRAL_API_KEY" ]
   | "xai" -> Some [ "XAI_API_KEY" ]
+  | "meta" -> Some [ "META_API_KEY" ]
   | "deepseek" -> Some [ "DEEPSEEK_API_KEY" ]
   | "bifrost" -> Some [ "BIFROST_API_KEY" ]
   | "kong" -> Some [ "KONG_API_KEY" ]

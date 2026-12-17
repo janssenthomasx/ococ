@@ -309,6 +309,8 @@ type hosted_kind =
   | Hosted_responses (* OpenAI Responses native hosted tools *)
   | Hosted_open_responses (* opt-in servers, same vocabulary *)
   | Hosted_alibaba_responses
+  | Hosted_meta_responses
+  | Hosted_meta_messages
   | Hosted_anthropic (* server tools: type <name>_<date>, name *)
   | Hosted_gemini (* sibling tool objects *)
   | Hosted_bedrock (* toolConfig toolSpec/systemTool *)
@@ -451,6 +453,24 @@ let validate_hosted ~kind ~model_id ?sanitizer ?protocol_sanitizer hosted =
                    other)
           | None ->
               failwith "Alibaba Responses hosted tool requires a type")
+      | Hosted_meta_responses -> (
+          match hosted_type tool with
+          | Some ("web_search" | "image_generation") -> tool
+          | Some other ->
+              failwith
+                (Printf.sprintf
+                   "Meta Responses does not support provider-native tool %s"
+                   other)
+          | None -> failwith "Meta Responses hosted tool requires a type")
+      | Hosted_meta_messages -> (
+          match hosted_type tool with
+          | Some "web_search" -> tool
+          | Some other ->
+              failwith
+                (Printf.sprintf
+                   "Meta Messages does not support provider-native tool %s"
+                   other)
+          | None -> failwith "Meta Messages hosted tool requires a type")
       | Hosted_anthropic -> (
           match (hosted_type tool, hosted_name tool) with
           | Some type_, Some _ when anthropic_server_tool type_ -> tool

@@ -32,6 +32,11 @@ type attachment = {
   name : string option;
   description : string option;
   mention_text : string option;
+  (* Provider native metadata stored on the file JSON (ai
+     MediaPart.native, e.g. {openai:{detail:"high"}}); fed through
+     so Responses image detail survives session storage. Chat
+     lowering ignores it, as the original. *)
+  native : Message.json option;
 }
 
 (* AttachmentPaths: stored blob hash -> read-only file path, for
@@ -111,6 +116,7 @@ let attachment_of_json ?paths = function
               name = string_field "name" fields;
               description = string_field "description" fields;
               mention_text;
+              native = List.assoc_opt "native" fields;
             }
       | None, Some mime when stored_hash <> None ->
           let unavailable =
@@ -133,6 +139,7 @@ let attachment_of_json ?paths = function
                  | Some (Message.Object mention) ->
                      string_field "text" mention
                  | _ -> None);
+              native = List.assoc_opt "native" fields;
             }
       | _ -> None)
   | _ -> None
@@ -270,7 +277,7 @@ let media_of_attachment file =
     {
       asset = Ai_core.Media.base64 file.data file.mime;
       filename = file.name;
-      native = None;
+      native = file.native;
     }
 
 let get_filename path =
