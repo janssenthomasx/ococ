@@ -12,10 +12,13 @@
    fork_boundary, revert), reloaded on attach. Forms stay in
    memory, as in the original (core/src/form.ts Cache + Deferred,
    no table). Active flags are process-local execution ownership,
-   as in the original. Snapshot file capture/restore and execution
-   wake/delivery join with those segments (a staged revert
-   therefore carries files = [] and no snapshot id, as when the
-   original snapshot service is unavailable). *)
+   as in the original. With [attach_snapshot], revert stage/clear
+   capture, restore and diff through the snapshot service
+   (session/revert.ts); without it a staged revert carries
+   files = [] and no snapshot id, as when the original snapshot
+   service is unavailable. Assistant-message snapshot start/files
+   (the restore plan source) are not recorded yet, so the plan is
+   empty until that segment lands. *)
 
 type location = {
   directory : string;
@@ -35,7 +38,11 @@ type inbox_item = {
   enqueued_seq : int; (* session_inbox.enqueued_seq *)
 }
 
-type revert = { message_id : string; files : Json.t list }
+type revert = {
+  message_id : string;
+  snapshot : string option;
+  files : Json.t list;
+}
 
 type form_entry = {
   form_id : string;
@@ -56,6 +63,7 @@ type state = {
   forks : (string, string * string * string) Hashtbl.t;
   reverts : (string, revert) Hashtbl.t;
   active : (string, bool) Hashtbl.t;
+  snapshot : Snapshot.t option ref;
 }
 
 let db_of state = !(state.db)
@@ -71,7 +79,10 @@ let make_state () =
     forks = Hashtbl.create 16;
     reverts = Hashtbl.create 16;
     active = Hashtbl.create 16;
+    snapshot = ref None;
   }
+
+let attach_snapshot state snapshot = state.snapshot := Some snapshot
 
 (* Execution ownership seam: the runner marks a session active
    while it drains; revert stage/clear/commit reject busy
@@ -157,6 +168,10 @@ let persist_revert state session_id revert =
                  (Json.Object
                     [
                       ("messageID", Json.String revert.message_id);
+                      ( "snapshot",
+                        match revert.snapshot with
+                        | Some id -> Json.String id
+                        | None -> Json.Null );
                       ("files", Json.Array revert.files);
                     ]))
       in
@@ -268,8 +283,13 @@ let attach_db state db =
                              | Some (Json.Array files) -> files
                              | _ -> []
                            in
+                           let snapshot =
+                             match List.assoc_opt "snapshot" fields with
+                             | Some (Json.String id) -> Some id
+                             | _ -> None
+                           in
                            Hashtbl.replace state.reverts id
-                             { message_id; files }
+                             { message_id; snapshot; files }
                        | _ -> ())
                    | _ -> ())
                | None -> ())
@@ -289,10 +309,14 @@ let revert_of state session_id = Hashtbl.find_opt state.reverts session_id
 
 let revert_json revert =
   Json.Object
-    [
-      ("messageID", Json.String revert.message_id);
-      ("files", Json.Array revert.files);
-    ]
+    ([
+       ("messageID", Json.String revert.message_id);
+       ("files", Json.Array revert.files);
+     ]
+    @
+    match revert.snapshot with
+    | Some id -> [ ("snapshot", Json.String id) ]
+    | None -> [])
 
 (* --- inbox (session/inbox.ts) --- *)
 
@@ -611,7 +635,65 @@ let stage_revert state store ~session_id ~message_id =
             (fun message -> Message.id message = message_id)
             (Session.history session)
         then begin
-          let revert = { message_id; files = [] } in
+          (* revert.ts stage: original = staged snapshot ??
+             capture(); restore any previously staged files back
+             to original (the plan from assistant snapshot
+             start/files is empty until that is recorded);
+             files = diff(original, capture()) over those paths. *)
+          let snapshot_service = !(state.snapshot) in
+          let original =
+            match session.Session.revert with
+            | Some staged -> staged.Session.snapshot
+            | None -> (
+                match snapshot_service with
+                | Some service -> Snapshot.capture service
+                | None -> None)
+          in
+          let files =
+            match (snapshot_service, original) with
+            | Some service, Some original -> (
+                let previous =
+                  match session.Session.revert with
+                  | Some staged ->
+                      Option.value staged.Session.files ~default:[]
+                      |> List.filter_map (fun file ->
+                             match Json.find "file" file with
+                             | Some (Json.String path) -> Some (path, original)
+                             | _ -> None)
+                  | None -> []
+                in
+                if previous <> [] then
+                  ignore (Snapshot.restore service previous);
+                match Snapshot.capture service with
+                | Some current when current <> original && previous <> [] -> (
+                    match
+                      Snapshot.diff service ~from:original ~to_:current
+                        ~paths:(List.map fst previous) ()
+                    with
+                    | Ok diffs ->
+                        List.map
+                          (fun (diff : Tool_edit.file_diff) ->
+                            Json.Object
+                              [
+                                ("file", Json.String diff.file);
+                                ("patch", Json.String diff.patch);
+                                ( "additions",
+                                  Json.Number
+                                    (string_of_int diff.additions) );
+                                ( "deletions",
+                                  Json.Number
+                                    (string_of_int diff.deletions) );
+                                ( "status",
+                                  Json.String
+                                    (Tool_edit.status_to_string diff.status)
+                                );
+                              ])
+                          diffs
+                    | Error _ -> [])
+                | _ -> [])
+            | _ -> []
+          in
+          let revert = { message_id; snapshot = original; files } in
           Hashtbl.replace state.reverts session_id revert;
           persist_revert state session_id (Some revert);
           session.Session.revert <-
@@ -619,8 +701,8 @@ let stage_revert state store ~session_id ~message_id =
               {
                 Session.messageID = message_id;
                 partID = None;
-                snapshot = None;
-                files = Some [];
+                snapshot = original;
+                files = Some files;
               };
           Session.touch session;
           Ok revert
@@ -630,6 +712,25 @@ let stage_revert state store ~session_id ~message_id =
 let clear_revert state store ~session_id =
   if is_active state session_id then Error Revert_busy
   else begin
+    (* revert.ts clear: restore staged files from the original
+       snapshot before publishing Cleared. *)
+    (match (!(state.snapshot), Session_store.get store session_id) with
+     | Some service, Some session -> (
+         match session.Session.revert with
+         | Some staged -> (
+             match staged.Session.snapshot with
+             | Some original ->
+                 let files =
+                   Option.value staged.Session.files ~default:[]
+                   |> List.filter_map (fun file ->
+                          match Json.find "file" file with
+                          | Some (Json.String path) -> Some (path, original)
+                          | _ -> None)
+                 in
+                 if files <> [] then ignore (Snapshot.restore service files)
+             | None -> ())
+         | None -> ())
+     | _ -> ());
     Hashtbl.remove state.reverts session_id;
     persist_revert state session_id None;
     (match Session_store.get store session_id with

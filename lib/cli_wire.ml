@@ -93,16 +93,16 @@ let formatter_of_config ~directory config =
 (* Session runner with the location formatter fed in, so
    edit/write/patch format after writing (FileWrite.commit). *)
 let session_runner ~store ~agents ~cwd ~provider ?title_provider ?sleep_ms
-    ?on_event ?ask ?formatter ?tool_hooks () =
+    ?on_event ?ask ?formatter ?tool_output ?tool_hooks () =
   Session_runner.create ~store ~agents ~cwd ~provider ?title_provider
-    ?sleep_ms ?on_event ?ask ?formatter ?tool_hooks ()
+    ?sleep_ms ?on_event ?ask ?formatter ?tool_output ?tool_hooks ()
 
 let multistep_runner ~surface ~store ~agents ~cwd ~provider ?title_provider
-    ?sleep_ms ?on_event ?compaction ?formatter ?tool_hooks ~permission_mode
-    () =
+    ?sleep_ms ?on_event ?compaction ?formatter ?tool_output ?tool_hooks
+    ~permission_mode () =
   Runner_multistep.create ~surface ~store ~agents ~cwd ~provider
-    ?title_provider ?sleep_ms ?on_event ?compaction ?formatter ?tool_hooks
-    ~permission_mode ()
+    ?title_provider ?sleep_ms ?on_event ?compaction ?formatter ?tool_output
+    ?tool_hooks ~permission_mode ()
 
 (* ---------- goal plugin real ops (plugin/goal.ts ctx) ---------- *)
 
@@ -628,10 +628,32 @@ let merge_transforms ~agents ~catalog ~commands transforms =
 let plugin_generation_cache : (string * Plugin_wiring.t) option ref =
   ref None
 
-let load_plugins ~config_directories ~config_directory ~entries ~agents
-    ~catalog ~commands =
+let load_plugins ~install ~config_directories ~config_directory ~entries
+    ~agents ~catalog ~commands =
   let plan =
     Plugin_wiring.plan ~config_directories ~config_directory entries
+  in
+  (* plugin/module.ts: package specifiers install (Npm.add) and
+     load as installed {directory, name}; local targets resolve
+     in place. An install failure keeps the specifier target so
+     the load reports it failed, never aborting the rest. *)
+  let plan =
+    match install with
+    | None -> plan
+    | Some install ->
+        {
+          plan with
+          items =
+            List.map
+              (fun (item : Plugin_wiring.plan_item) ->
+                if Plugin_wiring.is_local_path item.target then item
+                else
+                  match install item.target with
+                  | Ok (directory, name) ->
+                      Plugin_wiring.installed item ~directory ~name
+                  | Error _ -> item)
+              plan.items;
+        }
   in
   if plan.items = [] then (agents, catalog, commands, None, None)
   else

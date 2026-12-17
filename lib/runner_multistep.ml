@@ -82,8 +82,8 @@ let ask_of_mode on_event = function
         ask request
 
 let create ~surface ~store ~agents ~cwd ~provider ?title_provider
-    ?sleep_ms ?(on_event = fun _ -> ()) ?compaction ?formatter ?tool_hooks
-    ~permission_mode () =
+    ?sleep_ms ?(on_event = fun _ -> ()) ?compaction ?formatter ?tool_output
+    ?tool_hooks ~permission_mode () =
   let stats =
     { steps = 0; retries = 0; titles = 0; compactions = 0; permission_asks = 0 }
   in
@@ -104,7 +104,7 @@ let create ~surface ~store ~agents ~cwd ~provider ?title_provider
       ?sleep_ms
       ~on_event:(fun event -> emit (Runner event))
       ~ask:(ask_of_mode emit permission_mode)
-      ?formatter ?tool_hooks ()
+      ?formatter ?tool_output ?tool_hooks ()
   in
   { runner; store; surface; on_event = emit; compaction; stats; last_compaction = None }
 

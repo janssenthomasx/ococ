@@ -157,6 +157,8 @@ type t = {
   on_event : event -> unit;
   ask : Permission.request -> Permission.reply * string option;
   formatter : Formatter.t option;
+  tool_output : Tool_output.t option;
+  shell_select : Shell_select.t option;
   tool_hooks : (session_id:string -> agent:Agent.info -> tool_hooks) option;
   inbox : inbox_item list ref;
   active : (string, bool ref) Hashtbl.t;
@@ -168,7 +170,7 @@ let create ~store ~agents ~cwd ~provider ?title_provider
     ?(on_event = fun _ -> ())
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
-    ?formatter ?tool_hooks () =
+    ?formatter ?tool_output ?shell_select ?tool_hooks () =
   {
     store;
     agents;
@@ -179,6 +181,8 @@ let create ~store ~agents ~cwd ~provider ?title_provider
     on_event;
     ask;
     formatter;
+    tool_output;
+    shell_select;
     tool_hooks;
     inbox = ref [];
     active = Hashtbl.create 8;
@@ -667,6 +671,8 @@ let drain runner ~session_id ?(reach_queue = true) () =
                               (Permission.from_rules [ agent.permissions ])
                             ~saved ~ask:runner.ask ~last_step
                             ?formatter:runner.formatter
+                            ?tool_output:runner.tool_output
+                            ?shell_select:runner.shell_select
                             ?question_ask:hooks.question_ask
                             ?subagent_handler:hooks.subagent_handler
                             ?websearch_handler:hooks.websearch_handler

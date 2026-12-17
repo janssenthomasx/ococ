@@ -267,6 +267,14 @@ type context = {
      string)
     result)
     option;
+  (* ToolOutput service (tool-output.ts): settled outcomes are
+     bounded to the configured line/byte limits, a failed tool's
+     message likewise (session/runner/step.ts). [None] leaves
+     outcomes unbounded. *)
+  tool_output : Tool_output.t option;
+  (* Shell selection service (shell/select.ts) fed by the config
+     shell observer; [None] keeps the environment default. *)
+  shell_select : Shell_select.t option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
@@ -277,7 +285,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
     ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
-    ?shell_env ?redactor ?media_handler () =
+    ?shell_env ?redactor ?media_handler ?tool_output ?shell_select () =
   {
     cwd;
     session_id;
@@ -303,6 +311,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     shell_env;
     redactor;
     media_handler;
+    tool_output;
+    shell_select;
   }
 
 let format_file context path =
@@ -982,6 +992,12 @@ let execute_shell context call input =
            match
              Tool_bash.execute ~authorize ~cwd:context.cwd
                ~session_id:context.session_id
+               ?shell:
+                 (Option.map
+                    (fun select ->
+                      Shell_select.resolve_service select
+                        Shell_select.Config)
+                    context.shell_select)
                ~extra_env:
                  (match context.shell_env with
                  | Some resolve -> resolve ()
@@ -1708,6 +1724,114 @@ let incomplete_settled turn =
       | Message.Text _ | Message.Reasoning _ | Message.Compaction_part _ -> None)
     turn.content
 
+(* step.ts: executeTool outcome flatMap toolOutput.truncate; a
+   Tool.Error message is truncated as a single text part and the
+   bounded text joins back into the error message. *)
+let rec json_of_message_json = function
+  | Message.Null -> Json.Null
+  | Message.Bool value -> Json.Bool value
+  | Message.Int value -> Json.Number (string_of_int value)
+  | Message.Float value -> Json.Number (Printf.sprintf "%g" value)
+  | Message.String value -> Json.String value
+  | Message.Array items -> Json.Array (List.map json_of_message_json items)
+  | Message.Object fields ->
+      Json.Object
+        (List.map (fun (key, value) -> (key, json_of_message_json value)) fields)
+
+let rec message_json_of_json = function
+  | Json.Null -> Message.Null
+  | Json.Bool value -> Message.Bool value
+  | Json.Number raw -> (
+      match int_of_string_opt raw with
+      | Some value -> Message.Int value
+      | None -> Message.Float (float_of_string raw))
+  | Json.String value -> Message.String value
+  | Json.Array items -> Message.Array (List.map message_json_of_json items)
+  | Json.Object fields ->
+      Message.Object
+        (List.map (fun (key, value) -> (key, message_json_of_json value)) fields)
+
+let bound_outcome context (settled : settled) =
+  match context.tool_output with
+  | None -> settled
+  | Some output -> (
+      match settled.outcome with
+      | Declined -> settled
+      | Completed { content; metadata; output = structured } ->
+          let bounded =
+            Tool_output.truncate output
+              {
+                Tool_output.content =
+                  List.map
+                    (function
+                      | Message.ToolText { text } -> Tool_output.Text text
+                      | Message.ToolFile { uri; mime; name } ->
+                          Tool_output.File
+                            (Json.Object
+                               ([
+                                  ("uri", Json.String uri);
+                                  ("mime", Json.String mime);
+                                ]
+                               @
+                               match name with
+                               | Some name -> [ ("name", Json.String name) ]
+                               | None -> [])))
+                    content;
+                metadata =
+                  List.map
+                    (fun (key, value) -> (key, json_of_message_json value))
+                    (Option.value metadata ~default:[]);
+              }
+          in
+          let content =
+            List.map
+              (function
+                | Tool_output.Text text -> Message.ToolText { text }
+                | Tool_output.File json ->
+                    Message.ToolFile
+                      {
+                        uri =
+                          Option.value
+                            (Option.bind (Json.find "uri" json) Json.as_string)
+                            ~default:"";
+                        mime =
+                          Option.value
+                            (Option.bind (Json.find "mime" json) Json.as_string)
+                            ~default:"";
+                        name =
+                          Option.bind (Json.find "name" json) Json.as_string;
+                      })
+              bounded.content
+          in
+          settle settled.call
+            (Completed
+               {
+                 content;
+                 metadata =
+                   Some
+                     (List.map
+                        (fun (key, value) ->
+                          (key, message_json_of_json value))
+                        bounded.metadata);
+                 output = structured;
+               })
+      | Failed error ->
+          let bounded =
+            Tool_output.truncate output
+              {
+                Tool_output.content = [ Tool_output.Text error.message ];
+                metadata = [];
+              }
+          in
+          let message =
+            bounded.content
+            |> List.filter_map (function
+                 | Tool_output.Text text -> Some text
+                 | Tool_output.File _ -> None)
+            |> String.concat "\n"
+          in
+          settle settled.call (Failed { error with message }))
+
 let settle_turn context turn =
   let local_calls, hosted_calls =
     List.partition
@@ -1721,7 +1845,10 @@ let settle_turn context turn =
   let settled_invalid =
     List.map malformed_settled turn.invalid @ incomplete_settled turn
   in
-  let settled = settled_local @ settled_hosted @ settled_invalid in
+  let settled =
+    List.map (bound_outcome context)
+      (settled_local @ settled_hosted @ settled_invalid)
+  in
   let declined =
     List.exists (fun settled -> settled.outcome = Declined) settled
   in

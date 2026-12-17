@@ -1749,7 +1749,27 @@ type context = {
      the server handlers and the goal plugin's compact admission,
      attached to the database when wired. *)
   deep : Session_deep.state;
+  (* Config observers + the domain services they feed
+     (config/plugin/observers.ts): shell, websearch, tool-output,
+     snapshot, image/compaction settings, watcher, worktree. *)
+  config_wire : Config_wire.t;
 }
+
+(* Package plugin installer (plugin/module.ts Npm.add branch),
+   filled after plugin_install below; load_context passes it to
+   Cli_wire.load_plugins so configured package specifiers install
+   and load as installed {directory, name}. *)
+let plugin_install_hook :
+    (string -> (string * string option, string) result) option ref =
+  ref None
+
+(* Flag.enabled over the resolved experimental flags
+   (core/flag.ts), as the media_blob wiring resolves it. *)
+let flag_enabled ctx name =
+  Server_seed.resolve_flags ~channel:app_channel ctx.config_entries
+  |> List.assoc_opt name
+  |> Option.map (fun (state : Server_seed.flag_state) -> state.enabled)
+  |> Option.value ~default:false
 
 (* App identity for the companion request headers the gateway
    requires (User-Agent opencode/<channel>/<version>/<client> and
@@ -1855,6 +1875,14 @@ let load_context () =
   (match wired with
    | Some wired -> Session_deep.attach_db deep (Store_wiring.db wired)
    | None -> ());
+  (* Built-in config observers registered over the loaded entries
+     (config/plugin/observers.ts); the snapshot service joins
+     revert stage/clear. *)
+  let config_wire =
+    Config_wire.create ~paths ~directory:start
+      ~project_id:(Project_id.resolve start) ~entries:config_entries
+  in
+  Session_deep.attach_snapshot deep config_wire.Config_wire.snapshot;
   let connected_ids =
     List.sort_uniq String.compare
       (List.map
@@ -1896,7 +1924,7 @@ let load_context () =
            | _ -> None)
   in
   let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
-    Cli_wire.load_plugins
+    Cli_wire.load_plugins ~install:!plugin_install_hook
       ~config_directories:
         [ paths.config; Filename.concat start ".opencode" ]
       ~config_directory:paths.config ~entries:plugin_entries ~agents
@@ -1922,6 +1950,7 @@ let load_context () =
     plugin_default_model;
     plugin_wiring;
     deep;
+    config_wire;
   }
 
 let close_context ctx =
@@ -3601,6 +3630,7 @@ let namespace_handler_of ctx ~session ~run_child =
           | None ->
               let registry =
                 Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
+                  ~apps:(flag_enabled ctx "mcp_apps")
                   ~credentials:ctx.credentials
                   ?identity_service:(identity_service_of ctx)
                   ~identities:
@@ -4711,7 +4741,9 @@ and ensure_codemode ctx (session : Session.t) ~agent_id ~model:_model ~emit =
         ?env_secret_handler:hooks.env_secret_handler
         ?shell_env:hooks.shell_env ?redactor:hooks.redactor
         ?namespace_handler:hooks.namespace_handler
-        ?media_handler:hooks.media_handler ()
+        ?media_handler:hooks.media_handler
+        ~tool_output:ctx.config_wire.Config_wire.tool_output
+        ~shell_select:ctx.config_wire.Config_wire.shell ()
     in
     let handler =
       Codemode_exec.registry_handler
@@ -5491,11 +5523,24 @@ let worktree_wiring ctx ~directory =
       ~db:(Option.map Store_wiring.db ctx.wired)
       ~id:project_id ~worktree:checkout
   in
+  let resolve_project id =
+    if id = project_id then Some project else None
+  in
   let wiring =
-    Worktree_wire.make ~data_dir:paths.data
-      ~resolve_project:(fun id ->
-        if id = project_id then Some project else None)
-      ?config:(Worktree_wire.config_of ctx.config) ()
+    match ctx.wired with
+    | Some wired ->
+        (* Stored inventory in the sqlite worktree table; the
+           project row must exist first (worktree.project_id
+           cascades from project). *)
+        let db = Store_wiring.db wired in
+        ignore
+          (Sqlite_store.upsert_project db ~id:project_id
+             ~worktree:checkout ());
+        Worktree_wire.make_sqlite ~db ~data_dir:paths.data ~resolve_project
+          ?config:(Worktree_wire.config_of ctx.config) ()
+    | None ->
+        Worktree_wire.make ~data_dir:paths.data ~resolve_project
+          ?config:(Worktree_wire.config_of ctx.config) ()
   in
   Worktree_wire.seed_root wiring project;
   (wiring, project)
@@ -8091,7 +8136,7 @@ let seed_server_lists ctx paths directory =
   in
   let mcp_registry =
     Mcp_wiring.of_config ~directory ~version
-      ~credentials:ctx.credentials
+      ~apps:(flag_enabled ctx "mcp_apps") ~credentials:ctx.credentials
       ?identity_service:(identity_service_of ctx)
       ~identities:
         (Identity_wire.configured
@@ -8928,7 +8973,7 @@ let clack_log symbol message = Printf.printf "%s  %s\n%!" symbol message
 
 let mcp_registry ctx =
   Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
-    ~credentials:ctx.credentials
+    ~apps:(flag_enabled ctx "mcp_apps") ~credentials:ctx.credentials
     ?identity_service:(identity_service_of ctx)
     ~identities:
       (Identity_wire.configured
@@ -9650,6 +9695,21 @@ let plugin_install paths spec =
                   if detail = "" then "" else ": " ^ detail)))
   end
 
+let () =
+  plugin_install_hook :=
+    Some
+      (fun spec ->
+        let paths = Global_paths.current () in
+        match plugin_install paths spec with
+        | Error _ as error -> error
+        | Ok directory ->
+            let name =
+              match plugin_target_kind spec with
+              | `Registry name -> Some name
+              | _ -> Plugin.package_name directory
+            in
+            Ok (directory, name))
+
 let plugins_of_config_text path =
   match (try Some (read_file path) with Sys_error _ -> None) with
   | None -> Ok (`Missing, [])
@@ -9734,7 +9794,14 @@ let plugin_add_command args =
                     prerr_endline ("Error: " ^ message);
                     1
                 | Ok directory -> (
-                    let entrypoints = Plugin.resolve_entrypoints directory in
+                    let name =
+                      match plugin_target_kind package with
+                      | `Registry name -> Some name
+                      | _ -> Plugin.package_name directory
+                    in
+                    let entrypoints =
+                      Plugin.resolve_entrypoints ?name directory
+                    in
                     match Plugin.configuration_target entrypoints with
                     | None ->
                         prerr_endline

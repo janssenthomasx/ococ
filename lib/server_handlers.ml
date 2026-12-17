@@ -874,7 +874,10 @@ let session_messages ctx request params =
                               (List.map
                                  (fun message ->
                                    Session_cmd.json_of_message_json
-                                     (Message_json.to_json message))
+                                     (Message_json.to_json
+                                        (Live_overlay.Live_tool_metadata.overlay
+                                           (Live_overlay.Live_text.overlay
+                                              message))))
                                  page) );
                           ("cursor", Json.Object cursor_fields);
                         ])))
@@ -892,7 +895,9 @@ let session_message ctx params =
               Ok
                 (data_response
                    (Session_cmd.json_of_message_json
-                      (Message_json.to_json message)))
+                      (Message_json.to_json
+                         (Live_overlay.Live_tool_metadata.overlay
+                            (Live_overlay.Live_text.overlay message)))))
           | None ->
               Error
                 (error "MessageNotFoundError"

@@ -23,9 +23,10 @@
      built-in tools (tool/runtime.ts content normalization:
      string content becomes one text part).
 
-   Package (npm/git) specifiers are not installed here; they are
-   reported failed with the entrypoint wording until the package
-   installer section lands. Nothing is invented for them. *)
+   Package (npm/git) specifiers install through the caller's
+   installer (Cli_wire.load_plugins ~install, Npm.add) and then
+   load as installed {directory, name}; without an installer they
+   are reported failed with the entrypoint wording. *)
 
 type target_kind = Discovered | Configured
 
@@ -33,6 +34,10 @@ type plan_item = {
   target : string;
   options : (string * Json.t) list;
   kind : target_kind;
+  (* Installed package name (plugin/module.ts Host.resolve
+     installed {directory, name, ...}); [None] for local targets,
+     whose manifest name only applies with declared exports. *)
+  name : string option;
 }
 
 type plan = { items : plan_item list; diagnostics : string list }
@@ -73,7 +78,7 @@ let plan ~config_directories ~config_directory (entries : Plugin.entry list) :
     |> List.map normalize_path
     |> List.map (fun target ->
            ( Plugin.Add { target; options = [] },
-             { target; options = []; kind = Discovered } ))
+             { target; options = []; kind = Discovered; name = None } ))
   in
   let diagnostics = ref [] in
   let configured =
@@ -95,7 +100,7 @@ let plan ~config_directories ~config_directory (entries : Plugin.entry list) :
             let item =
               match operation with
               | Plugin.Add { target; options } ->
-                  Some { target; options; kind = Configured }
+                  Some { target; options; kind = Configured; name = None }
               | Plugin.Remove _ -> None
             in
             Some (operation, item))
@@ -130,7 +135,7 @@ let plan ~config_directories ~config_directory (entries : Plugin.entry list) :
                 | None -> (
                     match lookup target Discovered with
                     | Some item -> item
-                    | None -> { target; options; kind = Configured })
+                    | None -> { target; options; kind = Configured; name = None })
               in
               if
                 item.kind = Configured && is_local_path target
@@ -182,7 +187,7 @@ let entrypoint_of (item : plan_item) =
   else if not (Sys.file_exists item.target) then
     Error (Plugin.entrypoint_not_found item.target)
   else if Sys.is_directory item.target then
-    match (Plugin.resolve_entrypoints item.target).server with
+    match (Plugin.resolve_entrypoints ?name:item.name item.target).server with
     | Some path -> Ok path
     | None -> Error (Plugin.entrypoint_not_found item.target)
   else Ok item.target
@@ -191,7 +196,7 @@ let features_of (item : plan_item) =
   if is_local_path item.target && Sys.file_exists item.target
      && Sys.is_directory item.target
   then
-    let entrypoints = Plugin.resolve_entrypoints item.target in
+    let entrypoints = Plugin.resolve_entrypoints ?name:item.name item.target in
     {
       Plugin.server = entrypoints.server <> None;
       tui = entrypoints.tui <> None;
@@ -205,6 +210,12 @@ let source_of (item : plan_item) =
   else
     Plugin.Package
       { target = item.target; version = None; outdated = false; updating = false }
+
+(* plugin/module.ts package branch: Npm.add/resolve yields the
+   installed directory and package name; Host.resolve then reads
+   entrypoints under that name. *)
+let installed item ~directory ~name =
+  { item with target = directory; name }
 
 (* Load every planned plugin into one shared host (spawned lazily,
    only when something is loadable). One plugin's failure is its

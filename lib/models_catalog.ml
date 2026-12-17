@@ -809,7 +809,7 @@ let ends_with suffix value =
    @opencode/ai entrypoints this build does not ship; those count as
    no package. The unknown-name set the original collects for its
    warning is not surfaced here. *)
-let decode_route ~provider_id ~type_ ~recommended model =
+let decode_route ~provider_id ~model_id ~type_ ~recommended model =
   match field "api" model with
   | Some (Json.Object apis) ->
       let entries =
@@ -841,15 +841,38 @@ let decode_route ~provider_id ~type_ ~recommended model =
             then None
             else Some name
       in
-      let package_of entry =
+      (* models-dev.ts route package: opencodeai ?? (aisdk &&
+         (AISDKNative.native(aisdk, {providerID, modelID, shape})
+         ?? aisdk(aisdk))). *)
+      let package_of protocol entry =
         match loadable entry with
         | Some _ as value -> value
         | None ->
             Option.map
               (fun name ->
-                if String.length name >= 7 && String.sub name 0 7 = "aisdk:"
-                then name
-                else "aisdk:" ^ name)
+                let npm =
+                  if String.length name >= 7 && String.sub name 0 7 = "aisdk:"
+                  then String.sub name 7 (String.length name - 7)
+                  else name
+                in
+                let shape =
+                  match protocol with
+                  | "responses" -> Some Aisdk_native.Responses
+                  | "chat-completions" -> Some Aisdk_native.Completions
+                  | _ -> None
+                in
+                match
+                  Aisdk_native.native
+                    {
+                      Aisdk_native.provider_id;
+                      canonical = None;
+                      model_id = Some model_id;
+                      shape;
+                    }
+                    npm
+                with
+                | Some native -> native
+                | None -> "aisdk:" ^ npm)
               (sdk entry "aisdk")
       in
       let base_url entry =
@@ -867,8 +890,8 @@ let decode_route ~provider_id ~type_ ~recommended model =
         | [] -> None
       else
         let suffix = if type_ = "speech" then "/speech" else "/" ^ type_ ^ "s" in
-        let eligible (_, entry) =
-          if type_ = "chat" then package_of entry <> None
+        let eligible (protocol, entry) =
+          if type_ = "chat" then package_of protocol entry <> None
           else
             match loadable entry with
             | Some name -> ends_with suffix name
@@ -890,8 +913,8 @@ let decode_route ~provider_id ~type_ ~recommended model =
           | None -> List.find_opt eligible entries
         in
         Option.map
-          (fun (_, entry) ->
-            { package = package_of entry; base_url = base_url entry })
+          (fun (protocol, entry) ->
+            { package = package_of protocol entry; base_url = base_url entry })
           chosen
   | _ -> None
 
@@ -1016,7 +1039,7 @@ let decode_source_model ~collect ~today ~provider_id value =
                          ~default:0;
                    },
                    date_cost ))
-               (decode_route ~provider_id ~type_ ~recommended value)
+               (decode_route ~provider_id ~model_id:id ~type_ ~recommended value)
          | _ -> None)
   | _ -> None
 
@@ -1533,6 +1556,110 @@ let remove_base_url settings =
       if fields = [] then None else Some (Json.Object fields)
   | value -> value
 
+(* AISDKNative.rewrite call sites (provider.ts provider update +
+   provider.models.update, model.ts model editor update): a legacy
+   AI SDK specifier is replaced by its native package and its
+   settings/headers/body/variants translated; builtins are
+   Provider.builtinPackages. *)
+let rewrite_provider (provider : provider_info) =
+  if provider.package = "" then provider
+  else
+    let target =
+      Aisdk_native.rewrite
+        {
+          Aisdk_native.package = Some provider.package;
+          settings = provider.settings;
+          headers = provider.headers;
+          body = provider.body;
+          variants = None;
+        }
+        {
+          Aisdk_native.context =
+            {
+              provider_id = provider.id;
+              canonical = provider.canonical;
+              model_id = None;
+              shape = None;
+            };
+          specifier = Some provider.package;
+          builtins = Provider_packages.all;
+        }
+    in
+    {
+      provider with
+      package = Option.value target.package ~default:provider.package;
+      settings = target.settings;
+      headers = target.headers;
+      body = target.body;
+    }
+
+let rewrite_model ~provider_package ~provider_canonical
+    (model : model_info) =
+  let specifier =
+    match model.package with
+    | Some _ as value -> value
+    | None -> if provider_package = "" then None else Some provider_package
+  in
+  match specifier with
+  | None -> model
+  | Some specifier ->
+      let target =
+        Aisdk_native.rewrite
+          {
+            Aisdk_native.package = model.package;
+            settings = model.settings;
+            headers = model.headers;
+            body = model.body;
+            variants =
+              Some
+                (List.map
+                   (fun (variant : variant) ->
+                     ({
+                        Aisdk_native.id = variant.id;
+                        settings = variant.settings;
+                        headers = variant.headers;
+                        body = variant.body;
+                      }
+                       : Aisdk_native.variant))
+                   model.variants);
+          }
+          {
+            Aisdk_native.context =
+              {
+                provider_id = model.provider_id;
+                canonical =
+                  (match model.canonical with
+                   | Some _ as value -> value
+                   | None -> provider_canonical);
+                model_id = Some model.model_id;
+                shape = None;
+              };
+            specifier = Some specifier;
+            builtins = Provider_packages.all;
+          }
+      in
+      {
+        model with
+        package = target.package;
+        settings = target.settings;
+        headers = target.headers;
+        body = target.body;
+        variants =
+          (match target.variants with
+           | Some variants ->
+               List.map
+                 (fun (variant : Aisdk_native.variant) ->
+                   ({
+                      id = variant.id;
+                      settings = variant.settings;
+                      headers = variant.headers;
+                      body = variant.body;
+                    }
+                     : variant))
+                 variants
+           | None -> model.variants);
+      }
+
 (* Applies Config providers/models onto the catalog and returns the
    configured default model reference, if any. A configured provider
    is activation enabled; canonical copies the source provider and
@@ -1600,6 +1727,7 @@ let apply_config catalog (config : Config.t) =
                | None -> base_provider.identity);
           }
         in
+        let provider = rewrite_provider provider in
         let environment =
           match item.env with Some env -> env | None -> environment
         in
@@ -1638,6 +1766,8 @@ let apply_config catalog (config : Config.t) =
               let updated =
                 overlay_model ~provider_package:provider.package provider_id
                   model_id base model_config
+                |> rewrite_model ~provider_package:provider.package
+                     ~provider_canonical:provider.canonical
               in
               List.filter (fun (model : model_info) -> model.id <> model_id) acc @ [ updated ])
             models

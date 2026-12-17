@@ -262,7 +262,7 @@ let () =
     ]
   in
   let agents, _catalog, commands, _default_model, wiring =
-    Cli_wire.load_plugins ~config_directories:[ config_dir ]
+    Cli_wire.load_plugins ~install:None ~config_directories:[ config_dir ]
       ~config_directory:config_dir ~entries:[] ~agents:agents0
       ~catalog:catalog0 ~commands:[ ("init", Some "Initialize") ]
   in

@@ -362,7 +362,7 @@ let read_file path =
 let shell_id_of_pid pid =
   Printf.sprintf "sh_%012x" (pid land 0xffffffffffff)
 
-let execute ~authorize ~cwd ?session_id ?(extra_env = []) (input : input) =
+let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input) =
   let workdir = resolve ~cwd (Option.value input.workdir ~default:cwd) in
   let rec authorize_all = function
     | [] -> Ok ()
@@ -389,7 +389,7 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) (input : input) =
                | _ -> default_timeout_ms)
               max_timeout_ms
         in
-        let shell = select_shell () in
+        let shell = Option.value shell ~default:(select_shell ()) in
         let output_path =
           Filename.temp_file "sh_" ".out"
         in
