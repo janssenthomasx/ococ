@@ -1,5 +1,5 @@
 (* System prompt assembly aligned with the original v2.5.1
-   request body: no ember section, no question guidance,
+   request body: no ember section, question guidance gated on tool,
    identity/codemode/skills/worktree parts, exact tool wire
    definitions. *)
 
@@ -19,7 +19,7 @@ let () =
       ~model_id:"muse-ember-1.1-free" ~name:"Muse Ember 1.1 Free" tools
   in
   assert (not (contains optimized "# Behavior - Scope"));
-  assert (not (contains optimized "use the `question` tool"));
+  assert (contains optimized "use the `question` tool instead of asking in plain text");
   assert (contains optimized "# Behavior - Truthfulness");
   assert (contains optimized "# Communication");
   let identity =

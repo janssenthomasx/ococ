@@ -156,7 +156,8 @@ let () =
     (Json.to_string (Machine_iroh.describe []));
 
   (* --- link over Iroh carrier + hibernation persist/resume --- *)
-  let dir = Filename.temp_file "machine2-" "" in
+  (* daemon socket path must fit sun_path; keep temp root short *)
+  let dir = Filename.temp_file ~temp_dir:"/tmp" "machine2-" "" in
   Unix.unlink dir;
   Unix.mkdir dir 0o755;
   let file = Filename.concat dir "hello.txt" in

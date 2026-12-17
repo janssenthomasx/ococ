@@ -278,8 +278,23 @@ let () =
       Unix.putenv "OPENCODE_DISABLE_FREE_MODELS" "";
       Unix.putenv "OPENCODE_API_KEY" "";
       Unix.putenv "OPENCODE_CLIENT" "cli";
-      (* No config at all: models lists free, paid stays disabled. *)
-      let code, out, _ = capture [| "opencode"; "models" |] in
+      (* No config at all: models lists free, paid stays disabled.
+         First call serves the bundled snapshot while the custom
+         source refreshes in the background (models-dev.ts
+         populate/refresh); poll until the refreshed catalog lands
+         in cache, as a second original invocation would see it. *)
+      let code, out, _ =
+        let rec poll attempts =
+          let code, out, err = capture [| "opencode"; "models" |] in
+          if contains out "opencode/claude-free" || attempts <= 0 then
+            (code, out, err)
+          else begin
+            Thread.delay 0.1;
+            poll (attempts - 1)
+          end
+        in
+        poll 50
+      in
       check "models exit 0" (code = 0);
       check "models lists big-pickle" (contains out "opencode/big-pickle");
       check "models lists anthropic free"

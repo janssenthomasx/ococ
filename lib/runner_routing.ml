@@ -50,6 +50,7 @@ let route_of_package package =
   let package = RP.normalize_package package in
   let responses =
     [
+      "@opencode/ai/providers/openai";
       "@opencode/ai/providers/openai/responses";
       "@opencode/ai/providers/openai-compatible/responses";
       "@opencode/ai/providers/openai-compatible-responses";

@@ -4757,12 +4757,13 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       if
         strip_layout.tabs_horizontal && state.panel = None
         && state.dialog = None && state.connect_view = None
+        && (y = 0 || state.tab_dragging <> None)
       then
         let tabs = state.tabs.Tui_sidebar.tabs in
         let count = max 1 (List.length tabs) in
         let cell_width = max 8 (min 32 (max 8 (w - 3) / count)) in
         let index = if y = 0 then x / cell_width else -1 in
-        let hovered_tab = List.nth_opt tabs index in
+        let hovered_tab = if index < 0 then None else List.nth_opt tabs index in
         match kind with
         | `Press `Left when y = 0 -> (
             (* session-tabs.tsx onMouseDown: begin potential drag

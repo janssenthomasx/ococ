@@ -430,6 +430,15 @@ let render prompt tools =
        `oldString` must occur exactly once. If it occurs multiple \
        times, include more surrounding context to make it unique or \
        set `replaceAll` to true to replace every occurrence.";
+  if List.mem "question" tools then
+    push
+      "- When a decision or clarification genuinely needs the \
+       user's input, including at the end of a turn (such as \
+       choosing a direction, picking between plan options, or \
+       confirming an action that needs approval), use the \
+       `question` tool instead of asking in plain text. Do not ask \
+       unnecessary questions that you can resolve from the codebase \
+       or context.";
   let guidance = String.concat "\n" !instructions in
   let placeholder = "${OPENCODE_TOOL_GUIDANCE}" in
   match

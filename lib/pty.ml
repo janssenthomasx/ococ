@@ -1337,9 +1337,17 @@ module Persistent = struct
     go path
 
   let random_token () =
-    let ic = open_in_bin "/dev/urandom" in
-    let bytes = really_input_string ic 32 in
-    close_in ic;
+    (* Unix fd, not a channel: the forked daemon child inherits
+       channel locks other threads may hold and would deadlock. *)
+    let fd = Unix.openfile "/dev/urandom" [ Unix.O_RDONLY ] 0 in
+    let buf = Bytes.create 32 in
+    let rec fill offset =
+      if offset < 32 then
+        fill (offset + Unix.read fd buf offset (32 - offset))
+    in
+    fill 0;
+    Unix.close fd;
+    let bytes = Bytes.to_string buf in
     let hex = "0123456789abcdef" in
     String.init 64 (fun i ->
         let byte = Char.code bytes.[i / 2] in
@@ -1661,6 +1669,11 @@ module Persistent = struct
         Some candidate
       with _ -> None
     in
+    (* Dev/test layout: _build/default/test/<exe> with the daemon
+       binaries in ../bin. Exec, never fork a multithreaded host. *)
+    let dev_bin name =
+      sibling (Filename.concat (Filename.concat ".." "bin") name)
+    in
     let child_pid =
       match Sys.getenv_opt "OPENCODE_PTY_BIN" with
       | Some binary when binary <> "" -> spawn_binary binary
@@ -1671,10 +1684,21 @@ module Persistent = struct
             | None -> (
                 match sibling "opencode-pty" with
                 | Some binary -> Some binary
-                | None -> sibling "pty_daemon_main.exe")
+                | None -> (
+                    match sibling "pty_daemon_main.exe" with
+                    | Some binary -> Some binary
+                    | None -> dev_bin "pty_daemon_main.exe"))
           with
           | Some binary -> spawn_binary binary
-          | None ->
+          | None -> (
+              match dev_bin "main.exe" with
+              | Some binary ->
+                  spawn_binary
+                    ~env:
+                      (Array.append (Unix.environment ())
+                         [| "OPENCODE_PTY_DAEMON_CHILD=1" |])
+                    binary
+              | None ->
               if
                 List.mem
                   (Filename.basename Sys.executable_name)
@@ -1712,7 +1736,7 @@ module Persistent = struct
                        with _ -> ());
                       Unix._exit 0
                   | pid -> pid
-                with exn -> raise (failure "spawn" exn))
+                with exn -> raise (failure "spawn" exn)))
     in
     (* Reap the daemon when it eventually stops. *)
     ignore
@@ -3919,8 +3943,13 @@ module Persistent = struct
     Unix.listen listener 64;
     (* Each daemon owns the runtime directory <root>/<id>; the
        registration is how the next server finds it. *)
-    let oc = open_out_bin (Filename.concat directory "service.json") in
-    output_string oc
+    let oc =
+      Unix.openfile
+        (Filename.concat directory "service.json")
+        [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+        0o600
+    in
+    write_all oc
       (Json.to_string
          (Json.Object
             [
@@ -3931,7 +3960,7 @@ module Persistent = struct
               ("token", Json.String state.token);
               ("features", Json.Array []);
             ]));
-    close_out oc;
+    Unix.close oc;
     (try Unix.chmod (Filename.concat directory "service.json") 0o600
      with _ -> ());
     (* Poll terminals and pipes; wake waiters on exit. *)

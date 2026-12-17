@@ -51,6 +51,7 @@ type t = {
   mutable time_viewed : int64 option;
   mutable time_archived : int64 option;
   mutable messages_rev : Message.t list;
+  mutable history_cache : (Message.t list * Message.t list) option;
 }
 
 (* core/src/agent.ts: defaultID = "build" *)
@@ -88,6 +89,7 @@ let create ?parentID ?fork ?(projectID = global_project_id) ?agent ?model
     time_viewed;
     time_archived;
     messages_rev = [];
+    history_cache = None;
   }
 
 let create_new ?parentID ?fork ?projectID ?agent ?model ?cost ?tokens
@@ -157,7 +159,13 @@ let add_assistant ?agent ?model session text =
   in
   ignore (add_message session (Message.assistant_text ~agent ~model text))
 
-let history session = List.rev session.messages_rev
+let history session =
+  match session.history_cache with
+  | Some (rev, cached) when rev == session.messages_rev -> cached
+  | _ ->
+      let cached = List.rev session.messages_rev in
+      session.history_cache <- Some (session.messages_rev, cached);
+      cached
 
 let count session = List.length session.messages_rev
 

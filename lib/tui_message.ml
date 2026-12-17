@@ -212,7 +212,12 @@ let turn_tokens_per_second messages (message : Message.t) =
 (* One pass over history: id -> (duration, tokensPerSecond) for
    every assistant message, same SessionTurn semantics with
    incremental per-turn aggregates (long-session frame cost). *)
-let turn_metrics_map messages =
+let turn_metrics_cache :
+    (Message.t list * (string, int option * float option) Hashtbl.t) option
+    ref =
+  ref None
+
+let turn_metrics_map_uncached messages =
   let map = Hashtbl.create 64 in
   let legacy = turn_legacy messages in
   let input_time = ref None in
@@ -314,6 +319,14 @@ let turn_metrics_map messages =
       | _ -> ())
     messages;
   map
+
+let turn_metrics_map messages =
+  match !turn_metrics_cache with
+  | Some (cached, map) when cached == messages -> map
+  | _ ->
+      let map = turn_metrics_map_uncached messages in
+      turn_metrics_cache := Some (messages, map);
+      map
 
 let styled ~color theme = Tui_theme.style ~enabled:color ~fg:theme
 
@@ -2224,6 +2237,7 @@ type message_cache_entry = {
   cached_message : Message.t;
   cached_theme : Tui_theme.t;
   cached_params : string;
+  cached_metric : int option * float option;
   cached_lines : string list;
 }
 
@@ -2287,7 +2301,21 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
     | [] -> List.rev acc
   in
   let messages =
-    if thinking_mode = Hide then merge [] messages else messages
+    if thinking_mode <> Hide then messages
+    else
+      let rec needs_merge = function
+        | Message.Assistant a :: (Message.Assistant b :: _ as tail) ->
+            ((match List.rev a.content with
+              | Message.Reasoning _ :: _ -> true
+              | _ -> false)
+            && (match b.content with
+                | Message.Reasoning _ :: _ -> true
+                | _ -> false))
+            || needs_merge tail
+        | _ :: tail -> needs_merge tail
+        | [] -> false
+      in
+      if needs_merge messages then merge [] messages else messages
   in
   let theme_value = Option.value theme ~default:Tui_theme.default in
   let params =
@@ -2321,17 +2349,7 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
   in
   messages
   |> List.map (fun message ->
-         let metric_duration, metric_tps = metric_of message in
-         let params =
-           params
-           ^ Printf.sprintf "|%s|%s"
-               (match metric_duration with
-                | Some d -> string_of_int d
-                | None -> "")
-               (match metric_tps with
-                | Some value -> Printf.sprintf "%.1f" value
-                | None -> "")
-         in
+         let metric = metric_of message in
          let lines =
            if not (message_static message) then render_one message
            else begin
@@ -2340,7 +2358,8 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
              | Some entry
                when entry.cached_message == message
                     && entry.cached_theme == theme_value
-                    && entry.cached_params = params ->
+                    && entry.cached_params = params
+                    && entry.cached_metric = metric ->
                  entry.cached_lines
              | _ ->
                  let lines = render_one message in
@@ -2349,6 +2368,7 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
                      cached_message = message;
                      cached_theme = theme_value;
                      cached_params = params;
+                     cached_metric = metric;
                      cached_lines = lines;
                    };
                  lines

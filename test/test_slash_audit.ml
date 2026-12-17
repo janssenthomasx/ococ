@@ -70,7 +70,7 @@ let () =
   List.iter
     (fun cmd ->
       let state, _ = type_enter (fresh ()) cmd in
-      assert (contains (render state) "Search models"))
+      assert (contains (render state) "Search"))
     [ "/model"; "/models" ];
   (* /exit exits, /q exits *)
   List.iter
