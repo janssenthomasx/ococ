@@ -92,6 +92,7 @@ type state = {
   footer_text : string option; (* muted footer line *)
   hide_list : bool; (* alert/confirm/prompt body, no select list *)
   centered : bool; (* ui/dialog.tsx centered: justifyContent center *)
+  fit : bool; (* ui/dialog.tsx fit: raise top gap, then tight *)
   theme : Tui_theme.t;
   color_enabled : bool;
 }
@@ -100,6 +101,7 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     ?(footer_actions = []) ?description ?(search_in_title = false) ?(render_filter = true)
     ?empty_view ?(empty_error = false) ?(skip_filter = false)
     ?(buttons = []) ?footer_text ?(hide_list = false) ?(centered = false)
+    ?(fit = false)
     ?(theme = Tui_theme.default)
     ?(color_enabled = true) ~kind ~title ~title_placeholder options =
   let selected =
@@ -136,6 +138,7 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     footer_text;
     hide_list;
     centered;
+    fit;
     theme;
     color_enabled;
   }
@@ -697,6 +700,7 @@ type layout = {
   detail_height : int;
   footer_y : int option; (* band content row *)
   box_height : int;
+  tight : bool; (* fit dialog dropped its vertical spacing *)
 }
 
 
@@ -745,11 +749,7 @@ let layout ~width ~height (state : state) =
   let width = max 1 width and height = max 1 height in
   let bw = min (dialog_width state.size) (max 1 (width - 2)) in
   let box_x = max 0 ((width - bw) / 2) in
-  (* dialogTopGap: centered dialogs sit at justifyContent center,
-     resolved once box_height is known below *)
-  let box_y = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
   let header_h = header_height ~width state in
-  let list_y = box_y + 1 + header_h + 1 in
   let listed = entries state in
   let total_rows =
     List.fold_left (fun acc e -> acc + entry_height e) 0 listed
@@ -760,7 +760,41 @@ let layout ~width ~height (state : state) =
     else if listed = [] then 1
     else min total_rows limit
   in
-  (* scroll so the selected row is visible (scrollToSelection) *)
+  let detail_height =
+    if has_detail state then
+      1
+      + (match detail_text state with
+         | Some text ->
+             let inner = max 1 (bw - (2 * dialog_list_inset)) in
+             max 1 (wrap_line_count inner text)
+         | None -> 1)
+    else 0
+  in
+  let has_footer =
+    state.footer_actions <> [] || state.buttons <> []
+    || state.footer_text <> None
+  in
+  (* loose box: pad + header + gap + list + detail + footer
+     gap/band or trailing pad (DialogLayout chrome) *)
+  let loose_height =
+    1 + header_h + 1 + list_height + detail_height
+    + if has_footer then 4 else 1
+  in
+  (* ui/dialog.tsx fit/tight: tight once content exceeds the
+     terminal, dropping pad/gap/trailing rows; top gap raised
+     so nothing is cut *)
+  let tight = state.fit && loose_height > height in
+  let box_height = if tight then loose_height - 3 else loose_height in
+  let base_y = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
+  let box_y =
+    if state.centered then max 0 ((height - box_height) / 2)
+    else if state.fit then
+      let trailing = if tight then 0 else 1 in
+      max 0 (min base_y (height - (box_height - trailing)))
+    else base_y
+  in
+  let head = if tight then header_h else 1 + header_h + 1 in
+  let list_y = box_y + head in
   let selected_row =
     let rec go row = function
       | [] -> 0
@@ -777,42 +811,27 @@ let layout ~width ~height (state : state) =
            (if selected_row >= list_height then selected_row - list_height + 1
             else 0))
   in
-  let detail_height =
-    if has_detail state then
-      1
-      + (match detail_text state with
-         | Some text ->
-             let inner = max 1 (bw - (2 * dialog_list_inset)) in
-             max 1 (wrap_line_count inner text)
-         | None -> 1)
-    else 0
-  in
   let after_list = list_y + list_height + detail_height in
-  let footer_y, box_height =
-    match (state.footer_actions, state.buttons, state.footer_text) with
-    | [], [], None -> (None, after_list - box_y + 1)
-    | _ -> (Some (after_list + 2), after_list + 4 - box_y)
-  in
-  let shift =
-    if state.centered then
-      max 0 ((height - box_height) / 2) - box_y
-    else 0
+  let footer_y =
+    if has_footer then
+      Some (after_list + if tight then 1 else 2)
+    else None
   in
   {
     box_x;
-    box_y = box_y + shift;
+    box_y;
     box_width = bw;
-    header_y = box_y + shift + 1;
+    header_y = box_y + if tight then 0 else 1;
     header_height = header_h;
-    list_y = list_y + shift;
+    list_y;
     list_height;
     scroll_offset;
     detail_y =
-      (if detail_height > 0 then Some (list_y + shift + list_height)
-       else None);
+      (if detail_height > 0 then Some (list_y + list_height) else None);
     detail_height;
-    footer_y = Option.map (fun y -> y + shift) footer_y;
+    footer_y;
     box_height;
+    tight;
   }
 
 (* Entry at a terminal cell, if it is an option row. *)
@@ -910,13 +929,9 @@ let render_lines ?color ~width ~height (state : state) =
   let width, height = Tui_util.clamp_terminal_size width height in
   let box_width = min (dialog_width state.size) (max 1 (width - 2)) in
   let left = max 0 ((width - box_width) / 2) in
-  let top =
-    (* dialogTopGap(height, centered): 0 gap + justifyContent
-       center, i.e. the box centers vertically *)
-    if state.centered then
-      (layout ~width ~height state).box_y
-    else int_of_float (Float.ceil (float_of_int height /. 4.0))
-  in
+  let lay = layout ~width ~height state in
+  let top = lay.box_y in
+  let tight = lay.tight in
   let bg = theme.dialog_background_base in
   let blank_backdrop = String.make width ' ' in
   let dialog_line segments =
@@ -1076,8 +1091,8 @@ let render_lines ?color ~width ~height (state : state) =
             (fun acc label -> acc + text_width label + 2)
             0 state.buttons
         in
-        [
-          dialog_line [];
+        (if tight then [] else [ dialog_line [] ])
+        @ [
           dialog_line
             [
               ( max 0 (box_width - dialog_list_inset - visible),
@@ -1089,7 +1104,8 @@ let render_lines ?color ~width ~height (state : state) =
             ];
         ]
     | [], Some footer, [] ->
-        [ dialog_line []; inset_line footer theme.text_muted false ]
+        (if tight then [] else [ dialog_line [] ])
+        @ [ inset_line footer theme.text_muted false ]
     | _, _, [] -> []
     | _, _, actions ->
         let band_bg = theme.dialog_background_raised_high in
@@ -1106,8 +1122,8 @@ let render_lines ?color ~width ~height (state : state) =
           |> List.map (fun (title, key) -> text_width title + text_width key + 3)
           |> List.fold_left ( + ) 0
         in
-        [
-          dialog_line [];
+        (if tight then [] else [ dialog_line [] ])
+        @ [
           String.make left ' '
           ^ styled ?color state ~bg:band_bg (String.make dialog_inset ' ')
           ^ rendered
@@ -1138,11 +1154,11 @@ let render_lines ?color ~width ~height (state : state) =
         ]
       else []
   in
+  let pad = if tight then [] else [ dialog_line [] ] in
   let dialog =
-    [ dialog_line [] ]
+    pad
     @ (if state.search_in_title then [ header ] else body_lines)
-    @ [ dialog_line [] ] @ list_lines @ footer_lines
-    @ [ dialog_line [] ]
+    @ pad @ list_lines @ footer_lines @ pad
   in
   let dialog =
     if List.length dialog > height - top then

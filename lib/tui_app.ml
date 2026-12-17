@@ -4258,6 +4258,59 @@ let slot_compose state path children =
 let slot_compose_inline state path children =
   Tui_slot.compose_inline (slot_resolved state) path children
 
+(* panel-host.tsx Slot input for the current frame: panel
+   name/presentation from ui.panel.open, width = right-pane
+   width, focused = activePane right. *)
+let plugin_slot_input state : Tui_plugin_js.slot_input =
+  let name, presentation =
+    match state.screens.plugin_panel with
+    | Some (_, name, presentation) -> (name, presentation)
+    | None -> ("", "panel")
+  in
+  {
+    Tui_plugin_js.session_id = (tui state).Tui.session.Session.id;
+    name;
+    width = (layout state).sidebar_width;
+    presentation;
+    focused = state.plugin_panel_focused;
+  }
+
+(* Apply a slot re-render: fresh claim texts plus the render
+   input callbacks (focus/close/toggleFullscreen). *)
+let apply_plugin_slots state texts events =
+  let state =
+    {
+      state with
+      screens = { state.screens with plugin_slot_texts = texts };
+    }
+  in
+  List.fold_left
+    (fun state event ->
+      match event with
+      | Tui_plugin_js.Panel_focus ->
+          if state.screens.plugin_panel <> None then
+            { state with plugin_panel_focused = true }
+          else state
+      | Tui_plugin_js.Panel_close ->
+          {
+            state with
+            screens = { state.screens with plugin_panel = None };
+            plugin_panel_focused = false;
+          }
+      | Tui_plugin_js.Panel_toggle presentation -> (
+          match state.screens.plugin_panel with
+          | Some (plugin, name, _) ->
+              {
+                state with
+                screens =
+                  {
+                    state.screens with
+                    plugin_panel = Some (plugin, name, presentation);
+                  };
+              }
+          | None -> state))
+    state events
+
 (* Autocomplete overlay (autocomplete.tsx position absolute,
    top = prompt y - height): splice its rows over the rows
    immediately above the prompt instead of inserting them into

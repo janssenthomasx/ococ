@@ -2488,7 +2488,10 @@ let tui_plugin_commands_hook :
   ref None
 
 let tui_plugin_slots_hook :
-    (unit -> (string * string * string) list) option ref =
+    (Tui_plugin_js.slot_input ->
+     (string * string * string) list * Tui_plugin_js.panel_event list)
+    option
+    ref =
   ref None
 
 let tui_plugin_panel_hook :
@@ -8380,7 +8383,13 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
          | None -> [])
       ~plugin_slot_texts:
         (match !tui_plugin_slots_hook with
-         | Some slots -> slots ()
+         | Some slots ->
+             fst
+               (slots
+                  {
+                    Tui_plugin_js.default_slot_input with
+                    session_id = session.Session.id;
+                  })
          | None -> [])
       ?plugin_panel:
         (match !tui_plugin_panel_hook with
@@ -8480,6 +8489,11 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               match !tui_plugin_panel_close_hook with
               | Some close -> close ()
               | None -> ());
+          on_plugin_slots =
+            (fun input ->
+              match !tui_plugin_slots_hook with
+              | Some slots -> slots input
+              | None -> ([], []));
           on_plugin_command =
             (fun on_dialog id input ->
               match !tui_plugin_dispatch_hook with
@@ -13711,11 +13725,16 @@ let () =
         !presented);
   tui_plugin_slots_hook :=
     Some
-      (fun () ->
+      (fun input ->
         Hashtbl.fold
-          (fun _ (loaded : Tui_plugin_js.loaded) acc ->
-            if loaded.alive then loaded.slot_texts @ acc else acc)
-          tui_plugin_hosts []);
+          (fun _ (loaded : Tui_plugin_js.loaded) (texts, events) ->
+            if loaded.alive then
+              let fresh, raised =
+                Tui_plugin_js.render_slots loaded input
+              in
+              (fresh @ texts, events @ raised)
+            else (texts, events))
+          tui_plugin_hosts ([], []));
   tui_plugin_panel_hook :=
     Some
       (fun () ->

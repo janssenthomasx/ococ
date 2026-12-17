@@ -846,6 +846,11 @@ type hooks = {
     string option ->
     string list;
   on_plugin_panel_close : unit -> unit;
+  (* slot re-render with the real panel-host input; returns
+     fresh claim texts + focus/close/toggle events *)
+  on_plugin_slots :
+    Tui_plugin_js.slot_input ->
+    (string * string * string) list * Tui_plugin_js.panel_event list;
   (* diff-viewer source switch: files + source detail *)
   on_diff_source :
     Tui_app.state -> string -> Tui_feature.diff_file list * string option;
@@ -902,6 +907,7 @@ let default_hooks =
     on_plugin_action = (fun _ -> Ok None);
     on_plugin_command = (fun _ _ _ -> []);
     on_plugin_panel_close = (fun () -> ());
+    on_plugin_slots = (fun _ -> ([], []));
     on_diff_source = (fun _ _ -> ([], None));
     on_diff_base = (fun _ _ -> ([], None));
     on_refresh_data = (fun () -> None);
@@ -1556,6 +1562,23 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               | Some data -> state := refresh_data !state data
               | None -> ());
              ignore (hooks.on_plugin_pending_dialogs plugin_dialog_answer);
+             (* reactive slot re-render: panel input getters and
+                signal reads stay current on the idle tick *)
+             if
+               !state.Tui_app.screens.plugin_panel <> None
+               || !state.Tui_app.screens.plugin_slot_texts <> []
+             then begin
+               let texts, events =
+                 hooks.on_plugin_slots
+                   (Tui_app.plugin_slot_input !state)
+               in
+               if
+                 texts <> !state.Tui_app.screens.plugin_slot_texts
+                 || events <> []
+               then
+                 state :=
+                   Tui_app.apply_plugin_slots !state texts events
+             end;
              (let session = (Tui_app.tui !state).Tui.session in
               match session.Session.title with
               | Some title

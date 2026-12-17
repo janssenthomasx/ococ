@@ -419,9 +419,27 @@ let legacy_buttons_row ~theme ~width ~gap buttons =
    Centered dialogs center vertically; others sit at topGap
    height/4. Over [base] when given; the caller pre-dims the base
    by the backdrop factor (rgba(0,0,0,150), see dim_color). *)
+(* ui/dialog.tsx fit/tight: a fit dialog raises its top gap so
+   the content is not cut; once no gap is left it drops its own
+   vertical spacing (tight) before any row is cut, staying tight
+   until the terminal resizes (here: derived from the non-tight
+   content height, so it cannot flip back at the same height). *)
+let dialog_tight ~fit ~height ~content_height =
+  fit && content_height > height
+
+let dialog_top ~fit ~centered ~height ~content_height ~tight =
+  if centered then max 0 ((height - content_height) / 2)
+  else
+    let base = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
+    if not fit then base
+    else
+      let trailing = if tight then 0 else 1 in
+      max 0 (min base (height - (content_height - trailing)))
+
 let dialog_image ?base ?(new_designs = true) ?close_label ?description
     ?header_extra ?header_gap ?title_bold ?title_prefix ?(bleed_body = false)
-    ?(footer_gap = 1) ?legacy_footer ?legacy_footer_custom ~theme ~width ~height ~size ~centered
+    ?(footer_gap = 1) ?legacy_footer ?legacy_footer_custom ?(fit = false)
+    ~theme ~width ~height ~size ~centered
     ~title ~body ?footer ?buttons () =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width size in
@@ -439,66 +457,63 @@ let dialog_image ?base ?(new_designs = true) ?close_label ?description
     if bleed_body then exact ~width:bw ~height:(I.height body) body
     else exact ~bg ~width:inner ~height:(I.height body) body
   in
-  let tail =
-    match (buttons, footer, legacy_footer) with
-    | _, _, _ when (not new_designs) && legacy_footer_custom <> None ->
-        [
-          fill ~width:bw ~height:1 bg;
-          inset_row (Option.get legacy_footer_custom);
-          fill ~width:bw ~height:1 bg;
-        ]
-    | Some buttons, _, None ->
-        [
-          fill ~width:bw ~height:1 bg;
-          inset_row buttons;
-          fill ~width:bw ~height:1 bg;
-        ]
-    | Some buttons, _, Some _ when new_designs ->
-        [
-          fill ~width:bw ~height:1 bg;
-          inset_row buttons;
-          fill ~width:bw ~height:1 bg;
-        ]
-    | _, _, Some (secondary, primary) when not new_designs ->
-        (* legacyFooter replaces the band; footerGap is 1 and the
-           layout keeps its bottom padding row *)
-        [
-          fill ~width:bw ~height:1 bg;
-          inset_row
-            (legacy_footer_image ~theme ~width:inner
-               ~terminal_width:width ~secondary ~primary ());
-          fill ~width:bw ~height:1 bg;
-        ]
-    | None, Some band, _ ->
-        (* footerGap blank rows, then the band flush to the bottom *)
-        List.init (max 0 footer_gap) (fun _ -> fill ~width:bw ~height:1 bg)
-        @ [ exact ~bg ~width:bw ~height:(I.height band) band ]
-    | _ -> [ fill ~width:bw ~height:1 bg ]
-  in
-  let box =
+  let build tight =
+    let pad = if tight then [] else [ fill ~width:bw ~height:1 bg ] in
+    let tail =
+      match (buttons, footer, legacy_footer) with
+      | _, _, _ when (not new_designs) && legacy_footer_custom <> None ->
+          pad
+          @ [ inset_row (Option.get legacy_footer_custom) ]
+          @ pad
+      | Some buttons, _, None -> pad @ [ inset_row buttons ] @ pad
+      | Some buttons, _, Some _ when new_designs ->
+          pad @ [ inset_row buttons ] @ pad
+      | _, _, Some (secondary, primary) when not new_designs ->
+          pad
+          @ [
+              inset_row
+                (legacy_footer_image ~theme ~width:inner
+                   ~terminal_width:width ~secondary ~primary ());
+            ]
+          @ pad
+      | None, Some band, _ ->
+          (if tight then []
+           else
+             List.init (max 0 footer_gap) (fun _ ->
+                 fill ~width:bw ~height:1 bg))
+          @ [ exact ~bg ~width:bw ~height:(I.height band) band ]
+      | _ -> pad
+    in
     I.vcat
-      ([
-         fill ~width:bw ~height:1 bg;
-         inset_row
-           (header_image ~new_designs ?close_label ?description
-              ?extra:header_extra ?gap:header_gap ?title_bold ?title_prefix
-              ~theme ~width:inner title);
-         fill ~width:bw ~height:1 bg;
-         (if bleed_body then body_img
-          else
-            I.hcat
-              [
-                fill ~width:inset ~height:(I.height body_img) bg;
-                body_img;
-                fill ~width:inset ~height:(I.height body_img) bg;
-              ]);
-       ]
+      (pad
+      @ [
+          inset_row
+            (header_image ~new_designs ?close_label ?description
+               ?extra:header_extra ?gap:header_gap ?title_bold
+               ?title_prefix ~theme ~width:inner title);
+        ]
+      @ pad
+      @ [
+          (if bleed_body then body_img
+           else
+             I.hcat
+               [
+                 fill ~width:inset ~height:(I.height body_img) bg;
+                 body_img;
+                 fill ~width:inset ~height:(I.height body_img) bg;
+               ]);
+        ]
       @ tail)
   in
+  let loose = build false in
+  let tight =
+    dialog_tight ~fit ~height ~content_height:(I.height loose)
+  in
+  let box = if tight then build true else loose in
   let x = max 0 ((width - bw) / 2) in
   let y =
-    if centered then max 0 ((height - I.height box) / 2)
-    else int_of_float (Float.ceil (float_of_int height /. 4.0))
+    dialog_top ~fit ~centered ~height
+      ~content_height:(I.height box) ~tight
   in
   let base =
     match base with
@@ -2780,7 +2795,7 @@ let prompt_layout ~width ~height ?(busy = false) () =
    spinner line), DialogButtons [Submit] active right-aligned.
    Long values scroll horizontally to keep the cursor visible. *)
 let prompt_image ?base ?(new_designs = true) ?description ?(hints = [])
-    ~theme ~width ~height ?(busy = false)
+    ?(fit = false) ~theme ~width ~height ?(busy = false)
     ?(busy_text = "Working…") ~title ~placeholder ~value ~cursor () =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width Tui_dialog.Medium in
@@ -2843,7 +2858,7 @@ let prompt_image ?base ?(new_designs = true) ?description ?(hints = [])
     if busy then ([ ("processing…", "") ], [])
     else ([ ("submit", "enter") ] @ hints, [])
   in
-  dialog_image ?base ~new_designs ~theme ~width ~height
+  dialog_image ?base ~new_designs ~fit ~theme ~width ~height
     ~size:Tui_dialog.Medium ~centered:false ~title ~body ~buttons
     ~legacy_footer ()
 
@@ -2911,14 +2926,25 @@ let connect_oauth_geometry ~theme ~width ~height
   let bw = box_width ~width Tui_dialog.Medium in
   let inner = max 0 (bw - (2 * inset)) in
   let box_x = max 0 ((width - bw) / 2) in
-  let box_y = int_of_float (Float.ceil (float_of_int height /. 4.0)) in
   let body =
     connect_oauth_body_image ~theme ~width:inner ~url:attempt.url
       ~instructions:attempt.instructions ?notice:attempt.notice ~message
       ()
   in
-  (* pad 1 + header 1 + gap 1, body, footer gap 1, band top 1 *)
-  let footer_y = box_y + 3 + I.height body + 2 in
+  (* dialog.setFit(true): content = pad+header+gap+body+gap+band(2);
+     tight drops pad/gap rows *)
+  let content_height = 3 + I.height body + 1 + 2 in
+  let tight =
+    dialog_tight ~fit:true ~height ~content_height
+  in
+  let shown_height = if tight then content_height - 3 else content_height in
+  let box_y =
+    dialog_top ~fit:true ~centered:false ~height
+      ~content_height:shown_height ~tight
+  in
+  let head = if tight then 1 else 3 in
+  (* head rows, body, footer gap (dropped when tight), band top *)
+  let footer_y = box_y + head + I.height body + (if tight then 1 else 2) in
   let actions =
     [ (Connect.copy_action_title attempt, "c"); ("open link", "enter") ]
   in
@@ -2934,7 +2960,7 @@ let connect_oauth_geometry ~theme ~width ~height
   let link_rows =
     List.length (Connect.link_rows ~terminal_width:width attempt.url)
   in
-  (box_x, box_y, bw, footer_x, footer_y, widths, box_y + 3, link_rows)
+  (box_x, box_y, bw, footer_x, footer_y, widths, box_y + head, link_rows)
 
 let connect_oauth_footer_at ~theme ~width ~height ~attempt ~message ~x ~y =
   let _box_x, _box_y, _bw, footer_x, footer_y, widths, _link_y, _rows =
@@ -3002,9 +3028,9 @@ let connect_oauth_view_image ?base ?(new_designs = true) ~(theme : Tui_theme.t) 
     @ if can_copy then [ ("copy", "c") ] else []
   in
   let legacy_footer = (legacy_secondary, []) in
-  dialog_image ?base ~new_designs ~(theme : Tui_theme.t) ~width ~height
-    ~size:Tui_dialog.Medium ~centered:false ~title ~body ?footer
-    ~legacy_footer ()
+  dialog_image ?base ~new_designs ~fit:true ~(theme : Tui_theme.t)
+    ~width ~height ~size:Tui_dialog.Medium ~centered:false ~title
+    ~body ?footer ~legacy_footer ()
 
 (* CommandView: large, esc close, raised.high bleed output box,
    muted waiting message. *)
@@ -3072,8 +3098,9 @@ let connect_key_image ?base ?(new_designs = true) ~(theme : Tui_theme.t) ~width 
    the authorization-code input. *)
 let connect_oauth_code_image ?base ?(new_designs = true) ~(theme : Tui_theme.t) ~width
     ~height ~title ~(attempt : Connect.attempt) ?error ~value ~cursor () =
-  prompt_image ?base ~new_designs ~(theme : Tui_theme.t) ~width ~height ~title
-    ~placeholder:Connect.code_placeholder ~value ~cursor
+  prompt_image ?base ~new_designs ~fit:true ~(theme : Tui_theme.t)
+    ~width ~height ~title ~placeholder:Connect.code_placeholder
+    ~value ~cursor
     ~description:(fun ~width ->
       connect_description_image ~(theme : Tui_theme.t) ~width
         ~instructions:attempt.instructions ?notice:attempt.notice
@@ -3084,8 +3111,9 @@ let connect_oauth_code_image ?base ?(new_designs = true) ~(theme : Tui_theme.t) 
    text, error. *)
 let connect_oauth_paste_image ?base ?(new_designs = true) ~(theme : Tui_theme.t) ~width
     ~height ~title ~(attempt : Connect.attempt) ?error ~value ~cursor () =
-  prompt_image ?base ~new_designs ~(theme : Tui_theme.t) ~width ~height ~title
-    ~placeholder:Connect.paste_placeholder ~value ~cursor
+  prompt_image ?base ~new_designs ~fit:true ~(theme : Tui_theme.t)
+    ~width ~height ~title ~placeholder:Connect.paste_placeholder
+    ~value ~cursor
     ~hints:[ ("copy link", Connect.copy_key) ]
     ~description:(fun ~width ->
       connect_description_image ~(theme : Tui_theme.t) ~width

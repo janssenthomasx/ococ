@@ -1089,6 +1089,23 @@ let stats_input_of_store store =
   Tui_feature.stats_of_sessions ~from_ms ~to_ms
     (Session_store.list store ~limit:100000 ())
 
+(* config/index.tsx leader.timeout / v1 leader_timeout:
+   Schema.Int > 0, default 2000; invalid values fall back *)
+let leader_timeout_of_config config =
+  let valid = function
+    | Some (Json.Number n) -> (
+        match int_of_string_opt n with
+        | Some value when value > 0 -> Some value
+        | _ -> None)
+    | _ -> None
+  in
+  match
+    ( valid (Tui_effects.get_path config [ "leader"; "timeout" ]),
+      valid (Tui_effects.get_path config [ "leader_timeout" ]) )
+  with
+  | Some value, _ | _, Some value -> value
+  | None, None -> 2000
+
 let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     ?(terminal_lines = []) ?(light = false) env =
   let config = Tui_effects.load_config (tui_config_path env.paths) in
@@ -1156,14 +1173,7 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     stats_input =
       (if light then None else Some (stats_input_of_store env.store));
     keybinds = Tui_keybind.resolve config;
-    leader_timeout_ms =
-      (match
-         ( Tui_effects.get_path config [ "leader"; "timeout" ],
-           Tui_effects.get_path config [ "leader_timeout" ] )
-       with
-       | Some (Json.Number n), _ | _, Some (Json.Number n) ->
-           Option.value (int_of_string_opt n) ~default:2000
-       | _ -> 2000);
+    leader_timeout_ms = leader_timeout_of_config config;
     diff_branches =
       (if light then [] else diff_branches_of env.directory);
     diff_branch_search =

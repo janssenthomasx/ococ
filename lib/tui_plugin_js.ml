@@ -91,6 +91,27 @@ type dialog_request = {
     unit -> [ `None | `Clear | `Set of string * bool ];
 }
 
+(* panel-host.tsx Slot input + focus/close/toggleFullscreen
+   callbacks surfacing as events for the wiring loop. *)
+type slot_input = {
+  session_id : string;
+  name : string;
+  width : int;
+  presentation : string;
+  focused : bool;
+}
+
+type panel_event = Panel_focus | Panel_close | Panel_toggle of string
+
+let default_slot_input =
+  {
+    session_id = "";
+    name = "";
+    width = 80;
+    presentation = "panel";
+    focused = false;
+  }
+
 type loaded = {
   plugin_id : string;
   entry : string;
@@ -103,6 +124,7 @@ type loaded = {
   mutable dialog_size : string;
   mutable dialog_centered : bool;
   mutable panel_state : (string * string) option; (* name, presentation *)
+  mutable panel_events : panel_event list;
   toasts : toast list;
   slots : string list; (* "placement:path" claims *)
   mutable slot_texts : (string * string * string) list;
@@ -227,6 +249,31 @@ const layout = (node, depth = 0) => {
   if (typeof node !== "object") return [];
   const props = node.props || node;
   const type = String(node.type ?? node.tagName ?? node.tag ?? "");
+  // Solid control flow approximated by re-evaluating getters on
+  // every render pass (the host re-renders slots on input change
+  // and on the wiring tick, so signal reads stay current).
+  const evalProp = (v) => (typeof v === "function" ? v() : v);
+  if (type === "Show" || props.when !== undefined && (type === "" || type === "Show")) {
+    const when = evalProp(props.when);
+    if (!when) return layout(evalProp(props.fallback), depth + 1);
+    const kids0 = props.children;
+    return layout(typeof kids0 === "function" ? kids0(() => when) : kids0, depth + 1);
+  }
+  if (type === "For" || props.each !== undefined && (type === "" || type === "For")) {
+    const each = evalProp(props.each) || [];
+    const kids0 = props.children;
+    if (!each.length) return layout(evalProp(props.fallback), depth + 1);
+    return each.flatMap((item, i) => layout(typeof kids0 === "function" ? kids0(item, () => i) : kids0, depth + 1));
+  }
+  if (type === "Switch") {
+    const kids0 = Array.isArray(props.children) ? props.children : [props.children];
+    for (const child of kids0) {
+      const cp = child?.props || child || {};
+      if (evalProp(cp.when)) return layout(cp.children, depth + 1);
+    }
+    return layout(evalProp(props.fallback), depth + 1);
+  }
+  if (type === "Match") return evalProp(props.when) ? layout(props.children, depth + 1) : [];
   if (typeof node.textContent === "string" && node.textContent && props === node && !node.children) return node.textContent.split("\n");
   const kids = props.children ?? node.children;
   const childNodes = kids === undefined ? [] : Array.isArray(kids) ? kids : [kids];
@@ -282,12 +329,30 @@ const layout = (node, depth = 0) => {
   if (padB || marB) lines = lines.concat(Array(padB + marB).fill(""));
   return lines;
 };
-const slotTexts = () => slotClaims.map((claim) => {
+let lastSlotInput = { sessionID: "", name: "", width: 80, presentation: "panel", focused: false };
+const slotTexts = (input) => {
+  if (input) lastSlotInput = { ...lastSlotInput, ...input };
+  const current = lastSlotInput;
+  return slotClaims.map((claim) => {
   let text = "";
   try {
-    const rendered = claim.render({ sessionID: "", name: "", width: 80, presentation: "panel", focused: false, focus: () => {}, close: () => {}, toggleFullscreen: () => {} });
+    // panel-host.tsx Slot input: name/sessionID plain, width/
+    // presentation/focused getters, focus/close/toggleFullscreen
+    // callbacks into the host TUI.
+    const rendered = claim.render({
+      name: current.name ?? "",
+      sessionID: current.sessionID ?? "",
+      get width() { return current.width ?? 80; },
+      get presentation() { return current.presentation ?? "panel"; },
+      get focused() { return current.focused === true; },
+      focus: () => send({ type: "panel_focus" }),
+      close: () => { panelState = undefined; send({ type: "panel_close" }); },
+      toggleFullscreen: () => {
+        if (panelState) panelState = { ...panelState, presentation: panelState.presentation === "fullscreen" ? "panel" : "fullscreen" };
+        send({ type: "panel_toggle", presentation: panelState?.presentation ?? "panel" });
+      },
+    });
     if (typeof rendered === "string" || typeof rendered === "number") {
-      // plugin/api.tsx PluginOutput: bare text crashes the boundary
       if (!claim.crashed) {
         claim.crashed = true;
         toasts.push({ variant: "error", title: "Plugin", message: `${claim.plugin || "plugin"} crashed in slot ${claim.path}: rendered bare text; wrap it in <text>` });
@@ -300,7 +365,8 @@ const slotTexts = () => slotClaims.map((claim) => {
     }
   }
   return { placement: claim.placement, path: claim.path, text: text.trim() === "" ? "" : text };
-});
+  });
+};
 const pages = [];
 const memoryStores = new Map();
 const proxy = () => new Proxy(function () {}, {
@@ -454,7 +520,7 @@ const context = {
     panel: {
       open: (name, options) => { panelState = { name, presentation: options?.presentation ?? "panel" }; send({ type: "panel_open", name, presentation: panelState.presentation }); return true; },
       close: () => { panelState = undefined; send({ type: "panel_close" }); },
-      current: () => panelState ? { name: panelState.name, sessionID: "" } : undefined,
+      current: () => panelState ? { name: panelState.name, sessionID: lastSlotInput.sessionID ?? "" } : undefined,
     },
     tabs: {
       enabled: () => true,
@@ -548,6 +614,9 @@ process.stdin.on("data", async (chunk) => {
         }
       } catch (e) { error = String(e?.message || e); }
       send({ type: "dialog_action_result", seq: msg.seq, error });
+    } else if (msg.type === "slot_render") {
+      send({ type: "slot_texts_result", slotTexts: slotTexts(msg.input || {}), toasts });
+      toasts = [];
     } else if (msg.type === "dispatch") {
       const cmd = commands.get(msg.id)
         || [...commands.values()].find((c) => c.slash?.name === msg.id || c.slash?.aliases?.includes(msg.id));
@@ -1047,6 +1116,7 @@ let load ?(version = "2.5.1") entry =
                        dialog_size = !dialog_size;
                        dialog_centered = !dialog_centered;
                        panel_state = None;
+                       panel_events = [];
                        toasts =
                          toasts_of_json
                            (Option.value
@@ -1134,6 +1204,24 @@ let request ?on_dialog loaded payload =
                     read ()
                 | Some "panel_close" ->
                     loaded.panel_state <- None;
+                    loaded.panel_events <-
+                      loaded.panel_events @ [ Panel_close ];
+                    read ()
+                | Some "panel_focus" ->
+                    loaded.panel_events <-
+                      loaded.panel_events @ [ Panel_focus ];
+                    read ()
+                | Some "panel_toggle" ->
+                    let presentation =
+                      Option.value (string_field fields "presentation")
+                        ~default:"panel"
+                    in
+                    (match loaded.panel_state with
+                     | Some (name, _) ->
+                         loaded.panel_state <- Some (name, presentation)
+                     | None -> ());
+                    loaded.panel_events <-
+                      loaded.panel_events @ [ Panel_toggle presentation ];
                     read ()
                 | Some "dialog_set" ->
                     loaded.dialog_size <-
@@ -1265,6 +1353,38 @@ let request ?on_dialog loaded payload =
       in
       read ()
     with Sys_error message -> Error message
+
+(* Re-render slot claims with the real panel-host input
+   (name/sessionID/width/presentation/focused). The host
+   re-invokes render functions and re-evaluates Solid getters
+   (Show/For/Switch approximated in layout), so signal-driven
+   JSX stays current across wiring ticks. Returns fresh texts
+   plus focus/close/toggle events raised during render. *)
+let render_slots loaded (input : slot_input) =
+  let payload =
+    Json.Object
+      [
+        ("type", Json.String "slot_render");
+        ( "input",
+          Json.Object
+            [
+              ("sessionID", Json.String input.session_id);
+              ("name", Json.String input.name);
+              ("width", Json.Number (string_of_int input.width));
+              ("presentation", Json.String input.presentation);
+              ("focused", Json.Bool input.focused);
+            ] );
+      ]
+  in
+  match request loaded payload with
+  | Error _ -> (loaded.slot_texts, [])
+  | Ok fields ->
+      (match List.assoc_opt "slotTexts" fields with
+       | Some texts -> loaded.slot_texts <- slot_texts_of_json texts
+       | None -> ());
+      let events = loaded.panel_events in
+      loaded.panel_events <- [];
+      (loaded.slot_texts, events)
 
 (* keymap.dispatch: run a registered command in the host,
    returning toasts it showed and any error. *)
