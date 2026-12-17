@@ -1,9 +1,9 @@
-(* codemode snapshot hooks / durable shell phases / hooks once,
-   OCaml programs through the journal. JS-only surfaces (fetch/agent
-   globals, repl LostNative bindings, trim blob store) get the
-   migration error / empty snapshot now that the JS host is deleted.
-   Aligned with packages/codemode suspend.test.ts (per-function
-   snapshot hooks, idempotent hooks) and tool/plugin/shell.ts. *)
+(* codemode LostNative / snapshot hooks / session trim blob store /
+   durable shell + agent phases / hooks once. Aligned with
+   packages/codemode suspend.test.ts (per-function snapshot hooks,
+   lost host function, idempotent hooks), core codemode agents.ts
+   (durable agent), tool/plugin/shell.ts (durable shell) and
+   codemode/repl.ts (unloadCold blob store). *)
 open Ocaml_opencode_lib
 
 module CE = Codemode_exec
@@ -146,8 +146,8 @@ let () =
     }
   in
   let code =
-    "let a = tools.read { value = 20 } in let b = tools.read \
-     { value = 22 } in return (a.value + b.value)"
+    "const a = await tools.read({ value: 20 }); const b = await \
+     tools.read({ value: 22 }); return a.value + b.value"
   in
   let program =
     CE.make_program ~entries ~handler ~run_id:"rr" ~hooks code
@@ -190,28 +190,18 @@ let () =
         Some (fun call _ -> denied_events := ("after " ^ call.name) :: !denied_events);
     }
   in
-  let denied_calls = ref 0 in
-  let deny_handler : CE.handler =
-    {
-      call_tool =
-        (fun _ _ ->
-          incr denied_calls;
-          Ok Message.Null);
-      agents = None;
-    }
+  let host = CE.spawn ~entries ~handler () in
+  CE.set_hooks host deny_hooks;
+  let outcome =
+    CE.execute host ~session_id:"ses_hooks"
+      "try { await tools.read({ value: 1 }); return 'ran' } catch (e) { \
+       return String(e.message || e) }"
   in
-  let program =
-    CE.make_program ~entries ~handler:deny_handler ~run_id:"deny"
-      ~hooks:deny_hooks "let a = tools.read { value = 1 } in return a"
-  in
-  (match CE.run_program program with
-  | Ok (CE.Completed (CE.Failure { error; _ })) ->
-      assert (error.message = "lookup is not allowed")
-  | _ -> assert false);
+  assert (value_of outcome = Message.String "lookup is not allowed");
   assert (!denied_events = [ "read" ]);
-  assert (!denied_calls = 0);
+  CE.shutdown host;
 
-  (* ---------- snapshot hooks ---------- *)
+  (* ---------- snapshot hooks + LostNative bindings ---------- *)
   print_endline "section: snapshot hooks";
   let encode_count = ref 0 in
   let decode_count = ref 0 in
@@ -255,13 +245,11 @@ let () =
       cancel = (fun _ -> ());
     }
   in
-  (* fetch() was a JS guest global: the program migrates and the api
-     is never called. Snapshot-hook plumbing is retained for
-     extension host values, but OCaml journal entries produce none,
-     so encode/decode do not fire for an OCaml program. *)
-  let api_calls = ref 0 in
+  let fetch_code =
+    "const res = await fetch('opencode:///api/health'); await \
+     tools.job({ value: 1 }); return [await res.text(), res.status]"
+  in
   let api (_request : CE.api_request) =
-    incr api_calls;
     Ok
       {
         CE.api_status = 200;
@@ -270,39 +258,20 @@ let () =
         api_response_body = "{\"ok\":true}";
       }
   in
-  let fetch_program =
-    CE.make_program ~entries ~handler:job_handler ~api ~run_id:"fetch-js"
-      ~snapshot_hooks:[ ("fetch", fetch_hook) ]
-      "const res = await fetch('opencode:///api/health'); return res.status"
-  in
-  (match CE.run_program fetch_program with
-  | Ok (CE.Completed (CE.Failure { error; _ })) ->
-      assert (
-        let needle = "JS/TS codemode program is not supported" in
-        let rec find i =
-          i + String.length needle <= String.length error.message
-          && (String.sub error.message i (String.length needle) = needle
-             || find (i + 1))
-        in
-        find 0)
-  | _ -> assert false);
-  assert (!api_calls = 0);
   let program =
     CE.make_program ~entries ~handler:job_handler ~api ~run_id:"h"
-      ~snapshot_hooks:[ ("fetch", fetch_hook) ]
-      "let a = tools.job { value = 1 } in return a.value"
+      ~snapshot_hooks:[ ("fetch", fetch_hook) ] fetch_code
   in
   CE.set_program_tool_kind program "job" (CE.Durable job_phases);
   let running = run_async program in
   wait_until "job started" (fun () -> !job_started);
-  Thread.delay 0.1;
+  Thread.delay 0.2;
   let state = suspended_of (CE.suspend_program program) in
-  ignore (join_result "job suspended" running);
-  assert (!encode_count = 0);
+  ignore (join_result "fetch suspended" running);
+  assert (!encode_count = 1);
   (* A state holding a hooked value refuses a runtime without hooks. *)
   let unhooked =
-    CE.resume_program ~entries ~handler:job_handler ~api
-      { state with hooked_names = [ "fetch" ] }
+    CE.resume_program ~entries ~handler:job_handler ~api state
   in
   CE.set_program_tool_kind unhooked "job" (CE.Durable job_phases);
   (match CE.run_program unhooked with
@@ -321,36 +290,121 @@ let () =
       | Error e -> failwith e.message)
   in
   CE.set_program_tool_kind resumed "job" (CE.Durable job_phases);
-  assert (completed_value (CE.run_program resumed) = Message.Int 1);
-  assert (!decode_count = 0);
+  assert (
+    completed_value (CE.run_program resumed)
+    = Message.Array [ Message.String "{\"ok\":true}"; Message.Int 200 ]);
+  assert (!decode_count = 1);
 
-  (* ---------- repl bindings / trim: JS-host state, now empty ---------- *)
-  print_endline "section: repl bindings empty";
+  (* Encode failure fails the suspend and the run continues. *)
+  let bad_hook : CE.snapshot_hook =
+    {
+      encode = (fun _ -> Error (CE.Encode_non_plain "a function"));
+      decode = (fun data -> Ok data);
+    }
+  in
+  let job_gate2 = latch () in
+  let job_started2 = ref false in
+  let phases2 : CE.durable_phases =
+    {
+      start =
+        (fun ~key:_ _ ->
+          job_started2 := true;
+          Ok (Message.Object []));
+      wait =
+        (fun ~key:_ _ ->
+          wait_latch job_gate2;
+          Ok (Message.Object [ ("value", Message.Int 1) ]));
+      cancel = (fun _ -> ());
+    }
+  in
+  let program =
+    CE.make_program ~entries ~handler:job_handler ~api ~run_id:"h2"
+      ~snapshot_hooks:[ ("fetch", bad_hook) ] fetch_code
+  in
+  CE.set_program_tool_kind program "job" (CE.Durable phases2);
+  let running = run_async program in
+  wait_until "job2 started" (fun () -> !job_started2);
+  Thread.delay 0.2;
+  (match CE.suspend_program program with
+  | Error e ->
+      assert (
+        e.message
+        = "The run's state couldn't be saved: The host function fetch \
+           saved a value it returned as data holding a function; \
+           snapshot.encode must give plain data (JSON values and \
+           Uint8Arrays).");
+      assert (e.running = [])
+  | Ok _ -> failwith "expected encode suspend failure");
+  open_latch job_gate2;
+  assert (
+    completed_value (join_result "encode failure run continues" running)
+    = Message.Array [ Message.String "{\"ok\":true}"; Message.Int 200 ]);
+
+  (* LostNative: a function saved in repl bindings restores as a
+     placeholder whose call fails clearly. *)
   let host = CE.spawn ~entries ~handler () in
   let mode = { Codemode.plain_mode with repl = true } in
-  (match
-     CE.execute host ~session_id:"ses_lost" ~mode
-       "globalThis.inc = function inc(x) { return x + 1 }; return inc(1)"
-   with
-  | CE.Failure { error; _ } ->
-      assert (
-        let needle = "JS/TS codemode program is not supported" in
-        let rec find i =
-          i + String.length needle <= String.length error.message
-          && (String.sub error.message i (String.length needle) = needle
-             || find (i + 1))
-        in
-        find 0)
-  | CE.Success _ -> assert false);
+  ignore
+    (value_of
+       (CE.execute host ~session_id:"ses_lost" ~mode
+          "globalThis.inc = function inc(x) { return x + 1 }; \
+           globalThis.answer = 41; return inc(1)"));
   let snap = CE.snapshot host ~session_id:"ses_lost" in
-  assert (snap.bindings = Message.Object [] && snap.blobs = Message.Object []);
   let host2 = CE.spawn ~entries ~handler () in
   CE.restore host2 ~mode snap;
-  assert (CE.bindings host2 ~session_id:"ses_lost" = []);
-  let trimmed = CE.session_trim host ~session_id:"ses_lost" ~all:true () in
-  assert (trimmed.unloaded = [] && trimmed.skipped = [] && trimmed.reloads = 0);
+  let outcome =
+    CE.execute host2 ~session_id:"ses_lost" ~mode
+      "try { return inc(1) } catch (e) { return [answer + 1, String(e)] }"
+  in
+  assert (
+    value_of outcome
+    = Message.Array
+        [
+          Message.Int 42;
+          Message.String
+            "TypeError: The function inc came from the host and was lost \
+             when the run was suspended; get it again after resuming.";
+        ]);
   CE.shutdown host;
   CE.shutdown host2;
+
+  (* ---------- session trim / blob store ---------- *)
+  print_endline "section: trim blob store";
+  let host = CE.spawn ~entries ~handler () in
+  let exec code = value_of (CE.execute host ~session_id:"ses_trim" ~mode code) in
+  ignore (exec "globalThis.big = 'x'.repeat(20000); return big.length");
+  ignore (exec "globalThis.small = 1; return small");
+  (* big changed two cells ago and is big enough: cold unload. *)
+  let trimmed = CE.session_trim host ~session_id:"ses_trim" () in
+  assert (List.exists (fun (g : CE.trim_group) -> g.trim_name = "big") trimmed.unloaded);
+  assert (
+    not
+      (List.exists (fun (g : CE.trim_group) -> g.trim_name = "small") trimmed.unloaded));
+  (* Reading faults it back in. *)
+  assert (exec "return big.length" = Message.Int 20000);
+  let trimmed2 = CE.session_trim host ~session_id:"ses_trim" ~all:true () in
+  assert (trimmed2.reloads >= 1);
+  (* Snapshot carries blobs; a fresh host restores and faults in. *)
+  let snap = CE.snapshot host ~session_id:"ses_trim" in
+  let host2 = CE.spawn ~entries ~handler () in
+  CE.restore host2 ~mode snap;
+  assert (
+    value_of
+      (CE.execute host2 ~session_id:"ses_trim" ~mode "return big.length")
+    = Message.Int 20000);
+  (* A missing blob fails the read with the lost-blob wording. *)
+  let broken = { snap with CE.blobs = Message.Object [] } in
+  let host3 = CE.spawn ~entries ~handler () in
+  CE.restore host3 ~mode broken;
+  (match CE.execute host3 ~session_id:"ses_trim" ~mode "return big.length" with
+  | CE.Failure { error; _ } ->
+      assert (
+        String.length error.message > 20
+        && String.sub error.message 0 17 = "Missing REPL blob")
+  | CE.Success _ -> failwith "expected missing blob failure");
+  CE.shutdown host;
+  CE.shutdown host2;
+  CE.shutdown host3;
 
   (* ---------- durable shell phases ---------- *)
   print_endline "section: durable shell";
@@ -369,7 +423,7 @@ let () =
   in
   let program =
     CE.make_program ~entries ~handler:shell_handler ~run_id:"sh1"
-      "let a = tools.shell { command = \"sleep 0.3; echo hello\" } in \
+      "const a = await tools.shell({ command: 'sleep 0.3; echo hello' }); \
        return a.output"
   in
   CE.set_program_tool_kind program "shell" (CE.Durable phases);
@@ -412,17 +466,32 @@ let () =
            been lost with the process daemon that ran it.")
   | Ok _ -> failwith "expected missing shell");
 
-  (* ---------- durable agent: JS agent() global migrates ---------- *)
-  print_endline "section: durable agent migration";
+  (* ---------- durable agent ---------- *)
+  print_endline "section: durable agent";
+  let agent_gate = latch () in
   let agent_started = ref 0 in
+  let agent_waited = ref 0 in
+  let agent_cancelled = ref 0 in
   let durable : CE.agent_durable =
     {
       agent_start =
         (fun _args ->
           incr agent_started;
-          Ok (Message.Object [ ("childSessionID", Message.String "ses_child") ]));
-      agent_wait = (fun _data _args -> Ok (Message.String "child result"));
-      agent_cancel = (fun _ -> ());
+          Ok
+            (Message.Object
+               [ ("childSessionID", Message.String "ses_child") ]));
+      agent_wait =
+        (fun data _args ->
+          incr agent_waited;
+          (match data with
+          | Message.Object fields ->
+              assert (
+                List.assoc_opt "childSessionID" fields
+                = Some (Message.String "ses_child"))
+          | _ -> failwith "agent data shape");
+          wait_latch agent_gate;
+          Ok (Message.String "child result"));
+      agent_cancel = (fun _ -> incr agent_cancelled);
     }
   in
   let agent_handler : CE.handler =
@@ -444,17 +513,25 @@ let () =
       ~run_id:"ag1" ~agent_durable:durable
       "return await agent('do the task')"
   in
-  (match CE.run_program program with
-  | Ok (CE.Completed (CE.Failure { error; _ })) ->
-      assert (
-        let needle = "JS/TS codemode program is not supported" in
-        let rec find i =
-          i + String.length needle <= String.length error.message
-          && (String.sub error.message i (String.length needle) = needle
-             || find (i + 1))
-        in
-        find 0)
-  | _ -> assert false);
-  assert (!agent_started = 0);
+  let running = run_async program in
+  wait_until "agent started" (fun () -> !agent_started = 1);
+  Thread.delay 0.1;
+  let state = suspended_of (CE.suspend_program program) in
+  ignore (join_result "agent suspended" running);
+  assert (!agent_cancelled = 0);
+  open_latch agent_gate;
+  let resumed =
+    CE.resume_program ~entries ~handler:agent_handler ~mode:agent_mode
+      ~agent_durable:durable
+      (match CE.state_of_bytes (CE.state_to_bytes state) with
+      | Ok state -> state
+      | Error e -> failwith e.message)
+  in
+  assert (
+    completed_value (CE.run_program resumed)
+    = Message.String "child result");
+  assert (!agent_started = 1);
+  assert (!agent_waited >= 1);
+  assert (!agent_cancelled = 0);
 
   print_endline "test_codemode3 ok"

@@ -195,7 +195,7 @@ let () =
     host;
   let execute_call =
     Tool_loop.call ~id:"call_3" ~name:"execute"
-      (Message.Object [ ("code", Message.String "let x = 20 + 22 in return x") ])
+      (Message.Object [ ("code", Message.String "return 20 + 22") ])
   in
   (match (Tool_loop.execute_call plain_context execute_call).outcome with
    | Tool_loop.Completed { content = [ Message.ToolText { text } ]; _ } ->

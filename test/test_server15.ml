@@ -18,7 +18,37 @@ let write_file path content =
   output_string channel content;
   close_out channel
 
-let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
+(* Compile an OCaml plugin fixture with the SDK (test_sqplugin
+   pattern); the repo root is found by walking up so this works
+   under both dune exec (cwd = repo root) and dune runtest
+   (cwd = _build/default/test). *)
+let repo_root () =
+  let rec go dir depth =
+    if
+      Sys.file_exists (Filename.concat dir "lib/plugin_sdk.ml")
+      && Sys.file_exists (Filename.concat dir "dune-project")
+    then dir
+    else if depth = 0 then failwith "repo root not found"
+    else go (Filename.dirname dir) (depth - 1)
+  in
+  go (Sys.getcwd ()) 8
+
+let compile_plugin ~dir ~name source =
+  let repo = repo_root () in
+  write_file (Filename.concat dir (name ^ ".ml")) source;
+  let output = Filename.concat dir name in
+  let command =
+    Printf.sprintf
+      "cp %s %s %s && cd %s && ocamlopt -thread -o %s unix.cmxa \
+       threads.cmxa json.ml plugin_sdk.ml %s"
+      (Filename.quote (Filename.concat repo "lib/json.ml"))
+      (Filename.quote (Filename.concat repo "lib/plugin_sdk.ml"))
+      (Filename.quote dir) (Filename.quote dir) (Filename.quote output)
+      (Filename.quote (name ^ ".ml"))
+  in
+  if Sys.command command <> 0 then failwith ("compile plugin " ^ name);
+  output
+
 let () =
   (* --- session.retry hook decision normalization (retry.ts) --- *)
   check "hook refuse"
@@ -110,55 +140,139 @@ let () =
     (Credential.connection_credential_id store ~integration_id:"anthropic" ()
      = None);
 
-  (* --- JS plugin: session.retry hook + experimental.artifact --- *)
+  (* --- OCaml plugin: session.retry hook + experimental.artifact --- *)
   let root = Filename.temp_file "server15" "" in
   Sys.remove root;
   Unix.mkdir root 0o755;
   let config_dir = Filename.concat root "config" in
-  let plugin_path = Filename.concat config_dir "plugin/art.js" in
-  write_file plugin_path
-    {|export default {
-  id: "test.art",
-  setup: async (ctx) => {
-    ctx.session.hook("retry", async (event) => {
-      if (event.attempt >= 3) event.decision = { retry: false };
-      else event.decision = { retry: true, delay: 123.4 };
-    });
-    ctx.experimental.artifact.transform((editor) => {
-      editor.add({
-        id: "mine",
-        name: "Mine",
-        capabilities: ["static"],
-        audiences: ["public"],
-        defaultAudience: "public",
-        prompt: "Publish to mine.",
-        destination: async (target) => "mine:" + target.id,
-        create: async (input) => ({
-          url: "https://mine.example/" + input.id + "/" + input.entry,
-          receipt: {
-            title: input.title,
-            asset: new TextDecoder().decode(input.assets["index.html"].bytes),
-            contentType: input.assets["index.html"].contentType,
-            server: new TextDecoder().decode(input.serverFiles["server.js"]),
-            sessionID: input.sessionID,
-          },
-        }),
-        update: async (id, input) => ({
-          url: "https://mine.example/" + id,
-          receipt: { previous: input.receipt, visibility: input.visibility },
-        }),
-        read: async (id, receipt) => ({
-          "index.html": new TextEncoder().encode("read:" + id + ":" + receipt.title),
-        }),
-        delete: async (id, receipt) => {
-          if (!receipt || receipt.title !== "Hello") throw new Error("bad receipt");
-        },
-      });
-      editor.default.set("mine");
-    });
-  },
-};
-|};
+  let plugin_dir = Filename.concat config_dir "plugin/art" in
+  mkdir_p plugin_dir;
+  ignore
+    (compile_plugin ~dir:plugin_dir ~name:"server"
+       {|open Plugin_sdk
+
+let set_field name value = function
+  | Json.Object fields ->
+      Json.Object ((name, value) :: List.remove_assoc name fields)
+  | other -> other
+
+let string_field name json =
+  match Json.find name json with
+  | Some (Json.String value) -> value
+  | _ -> ""
+
+let () =
+  serve_server
+    { (default_server ~id:"test.art") with
+      hooks =
+        [ { domain = "session"; name = "retry"; provider_id = None;
+            run =
+              (fun event ->
+                let attempt =
+                  match Json.find "attempt" event with
+                  | Some (Json.Number text) ->
+                      Option.value (int_of_string_opt text) ~default:0
+                  | _ -> 0
+                in
+                let decision =
+                  if attempt >= 3 then
+                    Json.Object [ ("retry", Json.Bool false) ]
+                  else
+                    Json.Object
+                      [ ("retry", Json.Bool true);
+                        ("delay", Json.Number "123.4") ]
+                in
+                Ok (set_field "decision" decision event)) } ];
+      artifact_providers =
+        [ { id = "mine"; name = "Mine"; capabilities = [ "static" ];
+            audiences = [ "public" ]; default_audience = "public";
+            prompt = "Publish to mine."; has_read = true;
+            run =
+              (fun ~op ~input ->
+                match op with
+                | "destination" ->
+                    Ok
+                      (Json.Object
+                         [ ( "destination",
+                             Json.String ("mine:" ^ string_field "id" input) )
+                         ])
+                | "create" ->
+                    let asset =
+                      match Json.find "assets" input with
+                      | Some assets -> (
+                          match Json.find "index.html" assets with
+                          | Some asset -> asset
+                          | None -> Json.Object [])
+                      | None -> Json.Object []
+                    in
+                    let server =
+                      match Json.find "serverFiles" input with
+                      | Some files -> string_field "server.js" files
+                      | None -> ""
+                    in
+                    Ok
+                      (Json.Object
+                         [ ( "url",
+                             Json.String
+                               ("https://mine.example/"
+                               ^ string_field "id" input ^ "/"
+                               ^ string_field "entry" input) );
+                           ( "receipt",
+                             Json.Object
+                               [ ("title", Json.String (string_field "title" input));
+                                 ( "asset",
+                                   Json.String
+                                     (base64_decode
+                                        (string_field "bytesBase64" asset)) );
+                                 ( "contentType",
+                                   Json.String
+                                     (string_field "contentType" asset) );
+                                 ( "server",
+                                   Json.String (base64_decode server) );
+                                 ( "sessionID",
+                                   Json.String
+                                     (string_field "sessionID" input) ) ] ) ])
+                | "update" ->
+                    Ok
+                      (Json.Object
+                         [ ( "url",
+                             Json.String
+                               ("https://mine.example/"
+                               ^ string_field "id" input) );
+                           ( "receipt",
+                             Json.Object
+                               [ ( "previous",
+                                   match Json.find "receipt" input with
+                                   | Some value -> value
+                                   | None -> Json.Null );
+                                 ( "visibility",
+                                   Json.String
+                                     (string_field "visibility" input) ) ] )
+                         ])
+                | "read" ->
+                    let title =
+                      match Json.find "receipt" input with
+                      | Some receipt -> string_field "title" receipt
+                      | None -> ""
+                    in
+                    Ok
+                      (Json.Object
+                         [ ( "files",
+                             Json.Object
+                               [ ( "index.html",
+                                   Json.String
+                                     (base64_encode
+                                        ("read:" ^ string_field "id" input
+                                        ^ ":" ^ title)) ) ] ) ])
+                | "delete" -> (
+                    match Json.find "receipt" input with
+                    | Some receipt
+                      when string_field "title" receipt = "Hello" ->
+                        Ok Json.Null
+                    | _ -> Error "bad receipt")
+                | _ -> Error ("unknown artifact op: " ^ op)) } ];
+      artifact_default = Some "mine" }
+|});
   let plan =
     Plugin_wiring.plan ~config_directories:[ config_dir ]
       ~config_directory:root []

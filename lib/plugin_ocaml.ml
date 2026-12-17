@@ -1,14 +1,14 @@
 (* OCaml plugin processes (0.1.13: remove Bun/Node).
 
    A plugin is a compiled OCaml executable speaking the same
-   NDJSON RPC the JS host used, so the hook/tool registration
+   NDJSON RPC of the original plugin API, so the hook/tool registration
    surface (Plugin_js.loaded, trigger_hook, call_tool, ...) is
    unchanged: only the process on the other end of the pipe
    differs. Server plugins answer {id, method, params} requests
    (load/hook/tool/command_execute/artifact_call/vcs_call/
    worktree_call/rpc_call/emit_event/dispose/ping) with
    {id, result|error} replies and may issue reverse requests
-   {reverseId, method, params}. TUI plugins emit a
+   {reverse_id, method, params}. TUI plugins emit a
    {type:"ready",...} line, then answer dispatch/slot_render/
    cleanup lines. See docs/PLUGIN-OCAML.md.
 
@@ -17,20 +17,14 @@
    accepted as the server entry. A standalone executable file
    in a plugin/ discovery directory is a server plugin.
 
-   JS/TS entries are never silently skipped and, by default,
-   never spawn Bun/Node: they fail with an explicit migration
-   error. OPENCODE_PLUGIN_RUNTIME=legacy|js re-enables the JS
-   host as a transition escape hatch (tests of the legacy host
-   opt in explicitly); =ocaml (the default) is OCaml-only. *)
+   JS/TS entries are never silently skipped and never spawn
+   Bun/Node: they fail with an explicit migration error. There
+   is no legacy JS runtime and no escape hatch. *)
 
-type mode = Ocaml_only | Legacy_js
-
-let mode () =
-  match Sys.getenv_opt "OPENCODE_PLUGIN_RUNTIME" with
-  | Some ("legacy" | "js" | "bun" | "node") -> Legacy_js
-  | _ -> Ocaml_only
-
-let legacy_allowed () = mode () = Legacy_js
+(* Always false: kept only so the TUI plugin loader (a parallel
+   line removing its own JS host) still compiles against this
+   module; delete once that line lands. *)
+let legacy_allowed () = false
 
 let js_extensions =
   [ ".js"; ".mjs"; ".cjs"; ".jsx"; ".ts"; ".tsx"; ".mts"; ".cts" ]
@@ -64,8 +58,7 @@ let migration_error path =
      the Bun/Node plugin runtime. Migrate the plugin to OCaml: ship \
      a compiled OCaml executable named \"server\" (and/or \"tui\") in \
      the plugin directory speaking the NDJSON plugin protocol (see \
-     docs/PLUGIN-OCAML.md). Set OPENCODE_PLUGIN_RUNTIME=legacy only \
-     as a temporary transition escape hatch."
+     docs/PLUGIN-OCAML.md)."
     path
 
 let source_error path =

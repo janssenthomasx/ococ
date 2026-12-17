@@ -11,10 +11,7 @@ let contains haystack needle =
   find 0
 
 let () =
-  (* --- codemode extension rows were JS-host (Bun/agent/llm) rows:
-     the program now gets the migration error, no rows, no spawn.
-     Bun/agent/llm permission-row plumbing is retained in
-     codemode_exec for when the OCaml evaluator exposes them. --- *)
+  (* --- codemode extension rows/metadata --- *)
   let handler =
     {
       Codemode_exec.call_tool = (fun _ _ -> Ok (Message.String "done"));
@@ -35,8 +32,10 @@ let () =
   let progress = ref [] in
   let code =
     Printf.sprintf
-      "await Bun.write(%S, 'hello'); const a = await agent('do it'); return a"
-      tmp
+      "await Bun.write(%S, 'hello'); const text = await Bun.file(%S).text(); \
+       const found = await new Bun.Glob('*.txt').scan({cwd: %S}); const a = await agent('do it', {label: 'lbl'}); const l \
+       = await llm('summarize'); return text + a + l"
+      tmp tmp (Filename.dirname tmp)
   in
   (match
      Codemode_exec.execute_tool_full host ~session_id:"ses_wire6" ~mode
@@ -44,12 +43,52 @@ let () =
        (Message.Object [ ("code", Message.String code) ])
    with
   | Ok (result : Codemode_exec.execute_result) ->
-      check "js extension program migrates" result.error;
-      check "migration wording"
-        (contains result.text "JS/TS codemode program is not supported");
-      check "no extension rows" (result.tool_calls = []);
-      check "no files" (result.files = [])
+      if result.error then failwith ("execute error: " ^ result.text);
+      let names =
+        List.map
+          (fun (c : Codemode_exec.tool_call_record) -> c.name)
+          (result.tool_calls : Codemode_exec.tool_call_record list)
+      in
+      check "extension rows present"
+        (names = [ "write"; "read"; "glob"; "agent"; "llm" ]);
+      check "extension rows completed"
+        (List.for_all
+           (fun (c : Codemode_exec.tool_call_record) ->
+             c.status = "completed")
+           (result.tool_calls : Codemode_exec.tool_call_record list));
+      let input_of name =
+        List.find_opt
+          (fun (c : Codemode_exec.tool_call_record) -> c.Codemode_exec.name = name)
+          (result.tool_calls : Codemode_exec.tool_call_record list)
+        |> Option.map (fun (c : Codemode_exec.tool_call_record) -> c.Codemode_exec.input)
+      in
+      check "write row input path"
+        (input_of "write"
+        = Some (Some (Message.Object [ ("path", Message.String tmp) ])));
+      check "glob row input pattern"
+        (input_of "glob"
+        = Some
+            (Some (Message.Object [ ("pattern", Message.String "*.txt") ])));
+      check "agent row display"
+        (match input_of "agent" with
+        | Some (Some (Message.Object fields)) ->
+            List.assoc_opt "prompt" fields
+            = Some (Message.String "do it")
+            && List.assoc_opt "label" fields
+               = Some (Message.String "lbl")
+        | _ -> false);
+      let metadata =
+        Codemode_exec.progress_metadata result.files (result.tool_calls : Codemode_exec.tool_call_record list)
+      in
+      let rendered =
+        Json.to_string
+          (Acp.json_of_message (Message.Object metadata))
+      in
+      check "metadata toolCalls carries extension rows"
+        (contains rendered "\"tool\":\"write\""
+        && contains rendered "\"tool\":\"agent\"")
   | Error message -> failwith ("execute: " ^ message));
+  check "progress published for extension rows" (!progress <> []);
   Codemode_exec.shutdown host;
   Sys.remove tmp;
 

@@ -53,7 +53,7 @@ let () =
      Codemode_exec.execute_tool_full host ~session_id:"ses_test"
        ~progress:(fun metadata -> progress := metadata :: !progress)
        (Message.Object
-          [ ("code", Message.String "let a = tools.read { path = \"x.txt\" } in return a") ])
+          [ ("code", Message.String "await tools.read({path:'x.txt'})") ])
    with
   | Ok result -> check "execute ok" (not result.error)
   | Error message -> failwith ("execute: " ^ message));

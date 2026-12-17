@@ -1,6 +1,5 @@
-(* codemode executor: OCaml programs in-process; JS/TS programs get
-   the migration error (JS host deleted). compile/search/tool-runtime/
-   job, aligned with packages/codemode + core codemode semantics *)
+(* codemode executor: compile/search/tool-runtime/repl/job/agents,
+   aligned with packages/codemode + core codemode semantics *)
 open Ocaml_opencode_lib
 
 let entries =
@@ -68,124 +67,118 @@ let value_of = function
   | Codemode_exec.Failure { error; _ } ->
       failwith ("expected success: " ^ error.kind ^ " " ^ error.message)
 
-let contains haystack needle =
-  let rec go i =
-    i + String.length needle <= String.length haystack
-    && (String.sub haystack i (String.length needle) = needle || go (i + 1))
-  in
-  needle = "" || go 0
-
-let migration_failure = function
-  | Codemode_exec.Failure { error; _ } ->
-      assert (contains error.message "JS/TS codemode program is not supported");
-      assert (contains error.message "Migrate the program to OCaml codemode")
-  | Codemode_exec.Success _ -> assert false
-
 let () =
   let host = Codemode_exec.spawn ~entries ~handler () in
-  (* compile: OCaml ok / parse error; JS is the migration error *)
-  assert (Codemode_exec.compile host "let x = 1 in return x" = Ok ());
-  (match Codemode_exec.compile host "let x = (1 in return x" with
+  (* compile *)
+  assert (Codemode_exec.compile host "return 1" = Ok ());
+  (match Codemode_exec.compile host "return (" with
   | Error d -> assert (d.kind = "ParseError")
   | Ok () -> assert false);
-  (match Codemode_exec.compile host "return 1" with
-  | Error d ->
-      assert (contains d.message "JS/TS codemode program is not supported")
-  | Ok () -> assert false);
-  (* plain execute, session_id, logs *)
+  (* plain execute, final expression, sessionID, logs *)
   assert (
     value_of
-      (Codemode_exec.execute host ~session_id:"ses_1" "let x = 1 + 2 in return x")
+      (Codemode_exec.execute host ~session_id:"ses_1" "1 + 2")
     = Message.Int 3);
   assert (
-    value_of (Codemode_exec.execute host ~session_id:"ses_1" "return session_id")
+    value_of (Codemode_exec.execute host ~session_id:"ses_1" "return sessionID")
     = Message.String "ses_1");
   (match
      Codemode_exec.execute host ~session_id:"ses_1"
-       "let _x = log \"hi\" in return 7"
+       "console.log('hi'); return 7"
    with
   | Codemode_exec.Success { logs; _ } -> assert (logs = [ "hi" ])
   | _ -> assert false);
-  (* JS/TS programs never run: migration error *)
-  migration_failure
-    (Codemode_exec.execute host ~session_id:"ses_1" "return 1 + 2");
-  migration_failure
-    (Codemode_exec.execute host ~session_id:"ses_1"
-       "const r = await tools.read({ path: 'x' }); return r");
   (* tool call + search *)
   assert (
     value_of
       (Codemode_exec.execute host ~session_id:"ses_1"
-         "let r = tools.read { path = \"x\" } in return r")
+         "return await tools.read({ path: 'x' })")
     = Message.String "file-content");
   assert (
     value_of
       (Codemode_exec.execute host ~session_id:"ses_1"
-         "let r = search \"github issue\" in return (List.length r.items > 0)")
+         "const r = await search('github issue'); return r.items.length > 0")
     = Message.Bool true);
   assert (
     value_of
       (Codemode_exec.execute host ~session_id:"ses_1"
-         "let r = search {|{\"namespace\":\"github\"}|} in return (List.length r.items)")
+         "const r = await search({ namespace: 'github' }); return r.items.length")
     = Message.Int 2);
-  (* unknown tool diagnostic *)
+  (* unknown tool diagnostic with suggestion *)
   (match
      Codemode_exec.execute host ~session_id:"ses_1"
-       "let r = tools.reed {|{}|} in return r"
+       "return await tools.reed({})"
    with
   | Codemode_exec.Failure { error; _ } ->
-      assert (contains error.message "Unknown tool 'reed'")
+      assert (error.kind = "UnknownTool");
+      assert (error.suggestions = [ "Use search to find available tools." ])
   | _ -> assert false);
   (* namespace not callable *)
   (match
      Codemode_exec.execute host ~session_id:"ses_1"
-       "let r = tools.github {|{}|} in return r"
+       "return await tools.github({})"
    with
-  | Codemode_exec.Failure { error; _ } ->
-      assert (contains error.message "is not callable, it is a namespace")
+  | Codemode_exec.Failure { error; _ } -> assert (error.kind = "UnknownTool")
   | _ -> assert false);
   (* input blocks *)
   assert (
     value_of
       (Codemode_exec.execute host ~session_id:"ses_1"
-         "// @input: readme <<'END'\nhello\nEND\nlet x = inputs.readme in return x")
+         "// @input: readme <<'END'\nhello\nEND\nreturn inputs.readme")
     = Message.String "hello");
-  (* no timers / host globals in the OCaml evaluator *)
-  (match
-     Codemode_exec.execute host ~session_id:"ses_1"
-       "let x = setTimeout in return x"
-   with
-  | Codemode_exec.Failure _ -> ()
-  | Codemode_exec.Success _ -> assert false);
-  (* agents globals were JS-only: migration error, never a spawn *)
+  (* no timers *)
+  assert (
+    value_of
+      (Codemode_exec.execute host ~session_id:"ses_1"
+         "return typeof setTimeout")
+    = Message.String "undefined");
+  (* agents mode *)
   let agents_mode = { Codemode.plain_mode with agents = true } in
-  migration_failure
-    (Codemode_exec.execute host ~session_id:"ses_1" ~mode:agents_mode
-       "return await llm('classify')");
-  migration_failure
-    (Codemode_exec.execute host ~session_id:"ses_1" ~mode:agents_mode
-       "const w = await agent.start({}); return await w.ask('hi')");
-  (* repl bindings were JS-host state: JS repl programs migrate, and
-     snapshots are empty (OCaml programs are fresh each call) *)
+  assert (
+    value_of
+      (Codemode_exec.execute host ~session_id:"ses_1" ~mode:agents_mode
+         "return await llm('classify')")
+    = Message.String "llm-result");
+  assert (
+    value_of
+      (Codemode_exec.execute host ~session_id:"ses_1" ~mode:agents_mode
+         "const w = await agent.start({}); return await w.ask('hi')")
+    = Message.String "worker-ask");
+  (* repl persistence + redeclaration + snapshot/restore *)
   let repl_mode = { Codemode.plain_mode with repl = true } in
-  migration_failure
+  ignore
     (Codemode_exec.execute host ~session_id:"ses_repl" ~mode:repl_mode
        "let count = 41; function inc() { return ++count }");
+  assert (
+    value_of
+      (Codemode_exec.execute host ~session_id:"ses_repl" ~mode:repl_mode
+         "return inc()")
+    = Message.Int 42);
+  ignore
+    (Codemode_exec.execute host ~session_id:"ses_repl" ~mode:repl_mode
+       "let count = 100");
+  assert (
+    value_of
+      (Codemode_exec.execute host ~session_id:"ses_repl" ~mode:repl_mode
+         "return count")
+    = Message.Int 100);
   let snap = Codemode_exec.snapshot host ~session_id:"ses_repl" in
-  let snap =
-    Codemode_exec.snapshot_of_json (Codemode_exec.snapshot_to_json snap)
-  in
-  assert (snap.bindings = Message.Object []);
+  let snap = Codemode_exec.snapshot_of_json (Codemode_exec.snapshot_to_json snap) in
   Codemode_exec.drop_session host ~session_id:"ses_repl";
   Codemode_exec.restore host snap;
-  assert (Codemode_exec.bindings host ~session_id:"ses_repl" = []);
-  (* job background + wait (OCaml program through the journal) *)
+  assert (
+    value_of
+      (Codemode_exec.execute host ~session_id:"ses_repl" ~mode:repl_mode
+         "return count")
+    = Message.Int 100);
+  assert (List.mem "count" (Codemode_exec.bindings host ~session_id:"ses_repl"));
+  (* job background + wait *)
   let full_mode = { Codemode.plain_mode with full = true } in
   (match
      Codemode_exec.execute_tool host ~session_id:"ses_1" ~mode:full_mode
        (Message.Object
           [
-            ("code", Message.String "let x = 9 in return x");
+            ("code", Message.String "return 9");
             ("background", Message.Bool true);
           ])
    with
@@ -203,7 +196,7 @@ let () =
   let settled =
     Tool_loop.execute_call context
       (Tool_loop.call ~id:"c1" ~name:"execute"
-         (Message.Object [ ("code", Message.String "let x = 5 in return x") ]))
+         (Message.Object [ ("code", Message.String "return 5") ]))
   in
   (match settled.outcome with
   | Tool_loop.Completed { output = Some (Message.String "5"); _ } -> ()
@@ -217,10 +210,10 @@ let () =
   in
   (match
      Codemode_exec.execute limited ~session_id:"ses_1"
-       "let a = tools.read {|{}|} in let b = tools.read {|{}|} in return b"
+       "await tools.read({}); return await tools.read({})"
    with
   | Codemode_exec.Failure { error; _ } ->
-      assert (contains error.message "Tool call limit of 1 exceeded")
+      assert (error.kind = "ToolCallLimitExceeded")
   | _ -> assert false);
   Codemode_exec.shutdown limited;
   Codemode_exec.shutdown host;
