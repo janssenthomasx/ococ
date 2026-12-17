@@ -40,10 +40,25 @@ type request = {
   source : source option;
   message : string option;
   required : bool;
+  (* Permission.assert metadata (artifact_publish carries title,
+     provider, destination, visibility for the prompt). *)
+  metadata : (string * string) list;
 }
 
-let make_request ?id ?save ?source ?message ?(required = false) ~session_id
-    ~action ~resources () =
+(* artifact_publish target + authorizer installed by the tool loop
+   for one namespace-tool call (tool/plugin/artifact.ts publish). *)
+type publish_target = {
+  provider : string;
+  destination : string;
+  visibility : string;
+  title : string;
+}
+
+let publish_authorizer : (publish_target -> (unit, string) result) option ref =
+  ref None
+
+let make_request ?id ?save ?source ?message ?(required = false)
+    ?(metadata = []) ~session_id ~action ~resources () =
   {
     id = Option.value id ~default:(create_id ());
     session_id;
@@ -53,6 +68,7 @@ let make_request ?id ?save ?source ?message ?(required = false) ~session_id
     source;
     message;
     required;
+    metadata;
   }
 
 (* ---------- Wildcard.match ---------- *)

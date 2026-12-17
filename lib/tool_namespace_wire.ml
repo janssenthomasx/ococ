@@ -997,12 +997,154 @@ let artifact_provider_for input =
 let artifact_recorded_provider : (string, string) Hashtbl.t =
   Hashtbl.create 16
 
+(* Artifact records (artifact.ts ArtifactTable row, as far as the
+   provider path needs it): provider, title, url, entry, visibility,
+   destination and times, persisted in the wired database's KV so
+   read/update/delete route and report the real info after a
+   restart, not just in this process. *)
+type artifact_record = {
+  provider : string;
+  title : string;
+  url : string;
+  entry : string;
+  visibility : string;
+  destination : string;
+  session_id : string option;
+  time_created : int64;
+  time_updated : int64;
+}
+
+let artifact_record_db : Sqlite_store.t option ref = ref None
+
+let artifact_records : (string, artifact_record) Hashtbl.t =
+  Hashtbl.create 16
+
+let artifact_record_key id = "artifact-record:" ^ id
+
+let artifact_record_json record =
+  Json.Object
+    ([
+       ("provider", Json.String record.provider);
+       ("title", Json.String record.title);
+       ("url", Json.String record.url);
+       ("entry", Json.String record.entry);
+       ("visibility", Json.String record.visibility);
+       ("destination", Json.String record.destination);
+       ("timeCreated", Json.Number (Int64.to_string record.time_created));
+       ("timeUpdated", Json.Number (Int64.to_string record.time_updated));
+     ]
+    @
+    match record.session_id with
+    | Some session_id -> [ ("sessionID", Json.String session_id) ]
+    | None -> [])
+
+let artifact_record_of_json json =
+  let string name =
+    match Json.find name json with Some (Json.String v) -> v | _ -> ""
+  in
+  let time name =
+    match Json.find name json with
+    | Some (Json.Number text) ->
+        Option.value (Int64.of_string_opt text) ~default:0L
+    | _ -> 0L
+  in
+  if string "provider" = "" then None
+  else
+    Some
+      {
+        provider = string "provider";
+        title = string "title";
+        url = string "url";
+        entry = string "entry";
+        visibility = string "visibility";
+        destination = string "destination";
+        session_id =
+          (match Json.find "sessionID" json with
+          | Some (Json.String v) -> Some v
+          | _ -> None);
+        time_created = time "timeCreated";
+        time_updated = time "timeUpdated";
+      }
+
+let artifact_record_save id record =
+  Hashtbl.replace artifact_records id record;
+  Hashtbl.replace artifact_recorded_provider id record.provider;
+  match !artifact_record_db with
+  | Some db -> Kv.set db (artifact_record_key id) (artifact_record_json record)
+  | None -> ()
+
+let artifact_record_load id =
+  match Hashtbl.find_opt artifact_records id with
+  | Some record -> Some record
+  | None -> (
+      match !artifact_record_db with
+      | None -> None
+      | Some db -> (
+          match Kv.get db (artifact_record_key id) with
+          | Some json -> (
+              match artifact_record_of_json json with
+              | Some record ->
+                  Hashtbl.replace artifact_records id record;
+                  Hashtbl.replace artifact_recorded_provider id
+                    record.provider;
+                  Some record
+              | None -> None)
+          | None -> None))
+
+let artifact_record_remove id =
+  Hashtbl.remove artifact_records id;
+  Hashtbl.remove artifact_recorded_provider id;
+  match !artifact_record_db with
+  | Some db -> Kv.remove db (artifact_record_key id)
+  | None -> ()
+
 let artifact_provider_for_id id =
-  match Hashtbl.find_opt artifact_recorded_provider id with
+  let recorded =
+    match artifact_record_load id with
+    | Some record -> Some record.provider
+    | None -> Hashtbl.find_opt artifact_recorded_provider id
+  in
+  match recorded with
   | Some provider_id -> Artifact_provider.get !artifact_providers provider_id
   | None -> Artifact_provider.default_provider !artifact_providers
 
-let artifact_publish_input env input files id title =
+(* artifact_publish authorization (tool/plugin/artifact.ts publish):
+   publishing past this server needs an explicit allow, a blanket
+   permission allow doesn't grant it. The tool loop installs the
+   authorizer for the call (policy + ask); it raises the loop's
+   blocked/corrected/declined settlement. Without one there is no
+   caller to ask, so the publish is refused. *)
+let authorize_publish (provider : Artifact_provider.provider) ~visibility
+    ~title =
+  match provider.destination () with
+  | Error message ->
+      Error
+        (Printf.sprintf "Artifact provider %s failed: %s" provider.id message)
+  | Ok destination ->
+      if String.contains destination '*' || String.contains destination '?'
+      then
+        Error
+          (Printf.sprintf
+             "Artifact provider %s failed: Destination %s must not contain * or ?"
+             provider.id destination)
+      else
+        match !Permission.publish_authorizer with
+        | None ->
+            Error
+              "Publishing an artifact past this server needs approval, and no permission prompt is available"
+        | Some authorize ->
+            Result.map
+              (fun () -> destination)
+              (authorize
+                 {
+                   Permission.provider = provider.id;
+                   destination;
+                   visibility;
+                   title;
+                 })
+
+let artifact_publish_input (env : env) input files id title :
+    Artifact_provider.publish_input =
   {
     Artifact_provider.id;
     title;
@@ -1012,14 +1154,69 @@ let artifact_publish_input env input files id title =
     session_id = Some env.session_id;
   }
 
-let artifact_info_json ~id ~title ~provider ~url =
+(* node:buffer isUtf8, for Content inlining. *)
+let is_utf8 text =
+  let n = String.length text in
+  let cont i = i < n && Char.code text.[i] land 0xc0 = 0x80 in
+  let rec go i =
+    if i >= n then true
+    else
+      let c = Char.code text.[i] in
+      if c < 0x80 then go (i + 1)
+      else if c >= 0xc2 && c <= 0xdf then cont (i + 1) && go (i + 2)
+      else if c = 0xe0 then
+        i + 1 < n
+        && Char.code text.[i + 1] >= 0xa0
+        && Char.code text.[i + 1] <= 0xbf
+        && cont (i + 2) && go (i + 3)
+      else if c >= 0xe1 && c <= 0xec then
+        cont (i + 1) && cont (i + 2) && go (i + 3)
+      else if c = 0xed then
+        i + 1 < n
+        && Char.code text.[i + 1] >= 0x80
+        && Char.code text.[i + 1] <= 0x9f
+        && cont (i + 2) && go (i + 3)
+      else if c >= 0xee && c <= 0xef then
+        cont (i + 1) && cont (i + 2) && go (i + 3)
+      else if c = 0xf0 then
+        i + 1 < n
+        && Char.code text.[i + 1] >= 0x90
+        && Char.code text.[i + 1] <= 0xbf
+        && cont (i + 2) && cont (i + 3) && go (i + 4)
+      else if c >= 0xf1 && c <= 0xf3 then
+        cont (i + 1) && cont (i + 2) && cont (i + 3) && go (i + 4)
+      else if c = 0xf4 then
+        i + 1 < n
+        && Char.code text.[i + 1] >= 0x80
+        && Char.code text.[i + 1] <= 0x8f
+        && cont (i + 2) && cont (i + 3) && go (i + 4)
+      else false
+  in
+  go 0
+
+(* Artifact.Info (schema/artifact.ts): id, provider, sessionID?,
+   title, entry, url, visibility?, time. *)
+let artifact_info_json ~id (record : artifact_record) =
   Json.Object
-    [
-      ("id", Json.String id);
-      ("title", Json.String title);
-      ("provider", Json.String provider);
-      ("url", Json.String url);
-    ]
+    ([
+       ("id", Json.String id);
+       ("provider", Json.String record.provider);
+     ]
+    @ (match record.session_id with
+      | Some session_id -> [ ("sessionID", Json.String session_id) ]
+      | None -> [])
+    @ [
+        ("title", Json.String record.title);
+        ("entry", Json.String record.entry);
+        ("url", Json.String record.url);
+        ("visibility", Json.String record.visibility);
+        ( "time",
+          Json.Object
+            [
+              ("created", Json.Number (Int64.to_string record.time_created));
+              ("updated", Json.Number (Int64.to_string record.time_updated));
+            ] );
+      ])
 
 let artifact_via_provider env path input =
   let non_local = function
@@ -1027,6 +1224,10 @@ let artifact_via_provider env path input =
       when provider.id <> "local" ->
         Some provider
     | _ -> None
+  in
+  let provider_failed (provider : Artifact_provider.provider) message =
+    fail
+      (Printf.sprintf "Artifact provider %s failed: %s" provider.id message)
   in
   match path with
   | "opencode.artifact_create" -> (
@@ -1037,28 +1238,58 @@ let artifact_via_provider env path input =
           | Error message -> Some (fail message)
           | Ok (files, _complete) ->
               let title =
-                Option.value (string_field input "title") ~default:""
+                String.trim
+                  (Option.value (string_field input "title") ~default:"")
               in
-              let id = "art_" ^ Message.Identifier.ascending () in
-              Some
-                (match
-                   provider.create
-                     (artifact_publish_input env input files id title)
-                 with
-                | Error message ->
-                    fail
-                      (Printf.sprintf "Artifact provider %s failed: %s"
-                         provider.id message)
-                | Ok url ->
-                    Hashtbl.replace artifact_recorded_provider id
-                      provider.id;
-                    ok
-                      ~output:
-                        (message_of_json
-                           (artifact_info_json ~id ~title
-                              ~provider:provider.id ~url))
-                      (Tool_namespace.artifact_published_content ~title
-                         ~id ~provider:provider.id ~url))))
+              if title = "" then
+                Some (fail "Artifact title must not be empty")
+              else
+                let visibility =
+                  Option.value (string_field input "visibility")
+                    ~default:provider.default_audience
+                in
+                (* Checked before any prompt or upload (requireSupport). *)
+                if not (List.mem visibility provider.audiences) then
+                  Some
+                    (fail
+                       (Printf.sprintf
+                          "Provider %s can't publish this artifact: it doesn't support %s artifacts."
+                          provider.id visibility))
+                else
+                  Some
+                    (match authorize_publish provider ~visibility ~title with
+                    | Error message -> fail message
+                    | Ok destination -> (
+                        let id = "art_" ^ Message.Identifier.ascending () in
+                        match
+                          provider.create
+                            (artifact_publish_input env input files id title)
+                        with
+                        | Error message -> provider_failed provider message
+                        | Ok url ->
+                            let now = Message.now_ms () in
+                            let record =
+                              {
+                                provider = provider.id;
+                                title;
+                                url;
+                                entry =
+                                  Option.value (string_field input "entry")
+                                    ~default:"index.html";
+                                visibility;
+                                destination;
+                                session_id = Some env.session_id;
+                                time_created = now;
+                                time_updated = now;
+                              }
+                            in
+                            artifact_record_save id record;
+                            ok
+                              ~output:
+                                (message_of_json
+                                   (artifact_info_json ~id record))
+                              (Tool_namespace.artifact_published_content
+                                 ~title ~id ~provider:provider.id ~url)))))
   | "opencode.artifact_update" -> (
       let id = Option.value (string_field input "id") ~default:"" in
       match non_local (artifact_provider_for_id id) with
@@ -1067,26 +1298,75 @@ let artifact_via_provider env path input =
           match artifact_source env input with
           | Error message -> Some (fail message)
           | Ok (files, _complete) ->
+              let existing = artifact_record_load id in
               let title =
-                Option.value (string_field input "title") ~default:id
+                match string_field input "title" with
+                | Some title -> String.trim title
+                | None -> (
+                    match existing with
+                    | Some record -> record.title
+                    | None -> id)
               in
-              Some
-                (match
-                   provider.update id
-                     (artifact_publish_input env input files id title)
-                 with
-                | Error message ->
-                    fail
-                      (Printf.sprintf "Artifact provider %s failed: %s"
-                         provider.id message)
-                | Ok url ->
-                    ok
-                      ~output:
-                        (message_of_json
-                           (artifact_info_json ~id ~title
-                              ~provider:provider.id ~url))
-                      (Tool_namespace.artifact_updated_content ~title ~id
-                         ~url))))
+              if title = "" then
+                Some (fail "Artifact title must not be empty")
+              else
+                (* Only a create picks the audience, so an update never
+                   publishes wider than the artifact was. *)
+                let visibility =
+                  match existing with
+                  | Some record -> record.visibility
+                  | None -> provider.default_audience
+                in
+                Some
+                  (match authorize_publish provider ~visibility ~title with
+                  | Error message -> fail message
+                  | Ok destination -> (
+                      (* An artifact pinned elsewhere is never changed
+                         from here (requireDestination). *)
+                      match existing with
+                      | Some record
+                        when record.destination <> ""
+                             && record.destination <> destination ->
+                          fail
+                            (Printf.sprintf
+                               "Artifact %s was published to %s, but provider %s now publishes to %s. Switch back to change or delete it."
+                               id record.destination provider.id destination)
+                      | _ -> (
+                          match
+                            provider.update id
+                              (artifact_publish_input env input files id title)
+                          with
+                          | Error message -> provider_failed provider message
+                          | Ok url ->
+                              let now = Message.now_ms () in
+                              let record =
+                                {
+                                  provider = provider.id;
+                                  title;
+                                  url;
+                                  entry =
+                                    Option.value (string_field input "entry")
+                                      ~default:
+                                        (match existing with
+                                        | Some record -> record.entry
+                                        | None -> "index.html");
+                                  visibility;
+                                  destination;
+                                  session_id = Some env.session_id;
+                                  time_created =
+                                    (match existing with
+                                    | Some record -> record.time_created
+                                    | None -> now);
+                                  time_updated = now;
+                                }
+                              in
+                              artifact_record_save id record;
+                              ok
+                                ~output:
+                                  (message_of_json
+                                     (artifact_info_json ~id record))
+                                (Tool_namespace.artifact_updated_content
+                                   ~title ~id ~url))))))
   | "opencode.artifact_read" -> (
       let id = Option.value (string_field input "id") ~default:"" in
       match non_local (artifact_provider_for_id id) with
@@ -1094,29 +1374,79 @@ let artifact_via_provider env path input =
       | Some provider ->
           Some
             (match provider.read id with
-            | Error message ->
-                fail
-                  (Printf.sprintf "Artifact provider %s failed: %s"
-                     provider.id message)
+            | Error message -> provider_failed provider message
             | Ok files ->
+                (* Info comes from the record saved at publish, as
+                   Artifact.get reads its row; only an artifact this
+                   process never recorded falls back to the id. *)
+                let record =
+                  match artifact_record_load id with
+                  | Some record -> record
+                  | None ->
+                      {
+                        provider = provider.id;
+                        title = id;
+                        url = "";
+                        entry = "index.html";
+                        visibility = provider.default_audience;
+                        destination = "";
+                        session_id = None;
+                        time_created = 0L;
+                        time_updated = 0L;
+                      }
+                in
+                (* Content inline limits: UTF-8 text up to 64 KiB a
+                   file and 256 KiB in all, entry first; the rest
+                   are omitted with their byte size. *)
+                let sorted =
+                  List.sort
+                    (fun (a, _) (b, _) ->
+                      match
+                        compare (b = record.entry) (a = record.entry)
+                      with
+                      | 0 -> compare a b
+                      | order -> order)
+                    files
+                in
+                let total = ref 0 in
+                let inlined = ref [] in
+                let omitted = ref [] in
+                List.iter
+                  (fun (path, text) ->
+                    let size = String.length text in
+                    if
+                      size > 64 * 1024
+                      || !total + size > 256 * 1024
+                      || not (is_utf8 text)
+                    then omitted := (path, size) :: !omitted
+                    else begin
+                      inlined := (path, text) :: !inlined;
+                      total := !total + size
+                    end)
+                  sorted;
+                let inlined = List.rev !inlined in
+                let omitted = List.rev !omitted in
                 let content =
                   Json.Object
                     [
-                      ( "info",
-                        artifact_info_json ~id ~title:id
-                          ~provider:provider.id ~url:"" );
+                      ("info", artifact_info_json ~id record);
                       ( "files",
                         Json.Object
                           (List.map
-                             (fun (path, text) ->
-                               (path, Json.String text))
-                             files) );
-                      ("omitted", Json.Object []);
+                             (fun (path, text) -> (path, Json.String text))
+                             inlined) );
+                      ( "omitted",
+                        Json.Object
+                          (List.map
+                             (fun (path, size) ->
+                               (path, Json.Number (string_of_int size)))
+                             omitted) );
+                      ("source", Json.String "live");
                     ]
                 in
                 ok ~output:(message_of_json content)
-                  (Tool_namespace.artifact_read_content ~title:id ~id
-                     ~file_count:(List.length files) ~omitted:[])))
+                  (Tool_namespace.artifact_read_content ~title:record.title
+                     ~id ~file_count:(List.length inlined) ~omitted)))
   | "opencode.artifact_delete" -> (
       let id = Option.value (string_field input "id") ~default:"" in
       match non_local (artifact_provider_for_id id) with
@@ -1124,12 +1454,9 @@ let artifact_via_provider env path input =
       | Some provider ->
           Some
             (match provider.delete id with
-            | Error message ->
-                fail
-                  (Printf.sprintf "Artifact provider %s failed: %s"
-                     provider.id message)
+            | Error message -> provider_failed provider message
             | Ok () ->
-                Hashtbl.remove artifact_recorded_provider id;
+                artifact_record_remove id;
                 ok
                   ~output:
                     (Message.Object

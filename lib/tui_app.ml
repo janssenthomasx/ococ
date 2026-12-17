@@ -4979,6 +4979,17 @@ let image_of_state state =
           Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered
             ~theme ~width ~height state.toast_queue base))
 
+(* Kitty/Sixel escape overlay for the image preview dialog, to be
+   written after the cell frame; [None] on the blocks protocol or
+   when no preview is open. *)
+let graphics_overlay state =
+  match state.panel with
+  | Some (Image_preview, _) ->
+      Tui_pixel.image_preview_graphics ~width:(width state)
+        ~height:(height state) ~failed:state.image_failed
+        ~index:state.image_index state.screens.images
+  | _ -> None
+
 (* Cursor cell (0-based): prompt textarea position inside the
    content column. Hidden under a dialog or permission footer. *)
 let cursor_of_state state =

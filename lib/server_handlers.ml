@@ -1328,9 +1328,19 @@ let permission_request_json (request : Permission.request) =
                 ] );
           ]
       | None -> [])
-    @ match request.message with
+    @ (match request.message with
       | Some message -> [ ("message", Json.String message) ]
       | None -> [])
+    @
+    match request.metadata with
+    | [] -> []
+    | metadata ->
+        [
+          ( "metadata",
+            Json.Object
+              (List.map (fun (key, value) -> (key, Json.String value)) metadata)
+          );
+        ])
 
 let permission_not_found request_id =
   error "PermissionNotFoundError"
@@ -1379,9 +1389,20 @@ let session_permission_create ctx request params =
                     | _ -> None)
                 | None -> None
               in
+              let metadata =
+                match Json.find "metadata" payload with
+                | Some (Json.Object fields) ->
+                    List.filter_map
+                      (fun (key, value) ->
+                        match value with
+                        | Json.String text -> Some (key, text)
+                        | _ -> None)
+                      fields
+                | _ -> []
+              in
               let request =
-                Permission.make_request ?id ?save ?source ~session_id
-                  ~action ~resources ()
+                Permission.make_request ?id ?save ?source ~metadata
+                  ~session_id ~action ~resources ()
               in
               (* Saved permissions and session rules resolve to allow;
                  everything else asks and stays pending for reply. *)

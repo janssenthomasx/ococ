@@ -627,7 +627,16 @@ let permission_request_json (request : Permission.request) =
                   ("id", Json.String source.id);
                 ])
             request.source)
-    |> opt_string "message" request.message)
+    |> opt_string "message" request.message
+    |> opt "metadata"
+         (match request.metadata with
+         | [] -> None
+         | metadata ->
+             Some
+               (Json.Object
+                  (List.map
+                     (fun (key, value) -> (key, Json.String value))
+                     metadata))))
 
 let permission_asked producer request =
   publish producer ~type_:"permission.asked"

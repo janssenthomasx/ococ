@@ -276,4 +276,271 @@ let () =
   Mutex.unlock calls_mutex;
   assert_eq "revokes both ends" "4" (string_of_int revokes);
   Machine_link.worker_peer_hook := (fun _ -> None);
+
+  (* --- kitty / sixel graphics (tui/context/media.tsx protocols) --- *)
+  let env_of pairs name = List.assoc_opt name pairs in
+  assert_true "kitty env"
+    (Tui_graphics.protocol_of_env (env_of [ ("TERM", "xterm-kitty") ])
+     = Tui_graphics.Kitty);
+  assert_true "ghostty env"
+    (Tui_graphics.protocol_of_env (env_of [ ("TERM_PROGRAM", "ghostty") ])
+     = Tui_graphics.Kitty);
+  assert_true "foot sixel"
+    (Tui_graphics.protocol_of_env (env_of [ ("TERM", "foot") ])
+     = Tui_graphics.Sixel);
+  assert_true "tmux blocks"
+    (Tui_graphics.protocol_of_env
+       (env_of [ ("TERM", "tmux-256color"); ("KITTY_WINDOW_ID", "1") ])
+     = Tui_graphics.Blocks);
+  assert_true "plain blocks"
+    (Tui_graphics.protocol_of_env (env_of [ ("TERM", "xterm-256color") ])
+     = Tui_graphics.Blocks);
+  assert_eq "thumbnail fps" "15/10/12"
+    (Printf.sprintf "%d/%d/%d"
+       (Tui_graphics.thumbnail_fps Tui_graphics.Kitty)
+       (Tui_graphics.thumbnail_fps Tui_graphics.Sixel)
+       (Tui_graphics.thumbnail_fps Tui_graphics.Blocks));
+  let red_2x2 = String.concat "" (List.init 4 (fun _ -> "\xff\x00\x00\xff")) in
+  let kitty =
+    Tui_graphics.kitty_encode ~id:7 ~width:2 ~height:2 ~cols:2 ~rows:1
+      red_2x2
+  in
+  assert_true "kitty header"
+    (String.length kitty > 10
+     && String.sub kitty 0 3 = "\x1b_G"
+     && (let rec find i =
+           i + 5 <= String.length kitty
+           && (String.sub kitty i 5 = "a=T,f" || find (i + 1))
+         in
+         find 0));
+  assert_true "kitty delete"
+    (Tui_graphics.kitty_delete ~id:7 = "\x1b_Ga=d,d=I,i=7,q=2\x1b\\");
+  let sixel = Tui_graphics.sixel_encode ~width:2 ~height:2 red_2x2 in
+  assert_true "sixel frame"
+    (String.sub sixel 0 3 = "\x1bPq"
+     && String.sub sixel (String.length sixel - 2) 2 = "\x1b\\");
+  assert_true "sixel red register"
+    (let rec find i =
+       i + 9 <= String.length sixel
+       && (String.sub sixel i 9 = "#180;2;10" || find (i + 1))
+     in
+     find 0);
+  (* --- iroh serve_incoming: refuse paths --- *)
+  let registry =
+    Machine_link.make_registry
+      (match Machine_link.identity_of_seed (String.make 32 '\x01') with
+      | Some identity -> identity
+      | None -> failwith "identity")
+  in
+  let refused = ref 0 in
+  let incoming : Machine_iroh.incoming =
+    {
+      refuse = (fun () -> incr refused);
+      accept = (fun () () -> failwith "must not accept");
+    }
+  in
+  assert_true "admit refused"
+    (Machine_iroh.serve_incoming registry ~admit:(fun () -> false)
+       ~connect:(fun _ -> ()) incoming
+     = None
+     && !refused = 1);
+  (* handshake deadline: accept hangs, deadline closes it out *)
+  let slow : Machine_iroh.incoming =
+    {
+      refuse = (fun () -> incr refused);
+      accept =
+        (fun () () ->
+          Thread.delay 5.0;
+          failwith "late");
+    }
+  in
+  assert_true "handshake deadline"
+    (Machine_iroh.serve_incoming ~deadline:0.2 registry
+       ~admit:(fun () -> true) ~connect:(fun _ -> ()) slow
+     = None);
+  (* listen without a binding keeps the original error *)
+  assert_true "no binding"
+    (Machine_iroh.listen registry ~admit:(fun () -> true) ()
+     = Error "no Iroh build for this platform");
+  (* --- artifact_publish assertion + record persistence + read info --- *)
+  let tmp =
+    Filename.concat (Filename.get_temp_dir_name ())
+      ("machine3-" ^ string_of_int (Unix.getpid ()))
+  in
+  (try Unix.mkdir tmp 0o755 with _ -> ());
+  let db =
+    match Sqlite_store.open_store (Filename.concat tmp "kv.db") with
+    | Ok db -> db
+    | Error _ -> failwith "db"
+  in
+  Tool_namespace_wire.artifact_record_db := Some db;
+  let store = Session_store.create_store () in
+  let caller =
+    match
+      Session_store.create store ~projectID:"proj" ~agent:"build"
+        ~title:"Caller"
+        ~location:{ directory = tmp; workspaceID = None } ()
+    with
+    | Ok session -> session
+    | Error _ -> failwith "caller"
+  in
+  let console : Artifact_provider.provider =
+    {
+      id = "console";
+      name = "OpenCode Console";
+      capabilities = [ "static" ];
+      audiences = [ "private" ];
+      default_audience = "private";
+      prompt = "console prompt";
+      destination = (fun () -> Ok "console:org_1");
+      create = (fun input -> Ok ("https://console.example/" ^ input.id));
+      update = (fun id _ -> Ok ("https://console.example/" ^ id));
+      read =
+        (fun _ ->
+          Ok
+            [
+              ("index.html", "<h1>hi</h1>");
+              ("blob.bin", "\xff\xfe\x00\x01");
+            ]);
+      delete = (fun _ -> Ok ());
+    }
+  in
+  let providers = Artifact_provider.create_registry () in
+  Artifact_provider.add providers console;
+  Artifact_provider.set_default providers "console";
+  Tool_namespace_wire.artifact_providers := providers;
+  let env : Tool_namespace_wire.env =
+    {
+      session_id = caller.Session.id;
+      store;
+      deep = Session_deep.make_state ();
+      agents = Agent.registry_of (Agent.builtins ~home:tmp ());
+      catalog = [];
+      project_id = "proj";
+      directory = tmp;
+      home = tmp;
+      gates = Tool_namespace.all_gates;
+      persist = (fun _ -> ());
+      deliver_prompt = (fun ~session_id:_ ~text:_ ~delivery:_ ~origin:_ -> ());
+      interrupt_session = (fun _ -> ());
+      worktree =
+        (fun () ->
+          ( {
+              Worktree.store = Worktree.store_create ();
+              local = true;
+              load_settings =
+                (fun _ ->
+                  Ok
+                    (Worktree.default_settings ~data_dir:tmp
+                       ~project_id:"proj"));
+              on_updated = (fun _ -> ());
+            },
+            { Worktree.id = "proj"; worktree = tmp; start_command = None } ));
+      server_state = Server_gap.make_state ~directory:tmp ~project_id:"proj" ();
+      mcp =
+        (fun () ->
+          Mcp_wiring.of_config ~directory:tmp ~version:"test"
+            ~credentials:(Credential.create_store ()) Config.empty);
+    }
+  in
+  let obj fields = Message.Object fields in
+  let str value = Message.String value in
+  let create_input =
+    obj
+      [
+        ("title", str "Demo Page");
+        ("files", obj [ ("index.html", str "<h1>hi</h1>") ]);
+      ]
+  in
+  (* no authorizer: refused before upload *)
+  Permission.publish_authorizer := None;
+  (match
+     Tool_namespace_wire.handler env "opencode.artifact_create" create_input
+   with
+  | Error message ->
+      assert_true "publish needs approval"
+        (String.length message > 20
+         && String.sub message 0 10 = "Publishing")
+  | Ok _ -> failwith "publish without authorizer must fail");
+  (* authorizer sees destination:visibility target; rejecting stops it *)
+  let seen = ref None in
+  Permission.publish_authorizer :=
+    Some
+      (fun target ->
+        seen := Some target;
+        Error "rejected by test");
+  (match
+     Tool_namespace_wire.handler env "opencode.artifact_create" create_input
+   with
+  | Error "rejected by test" -> ()
+  | _ -> failwith "rejected publish must fail");
+  (match !seen with
+  | Some target ->
+      assert_eq "publish target" "console|console:org_1|private|Demo Page"
+        (target.provider ^ "|" ^ target.destination ^ "|"
+       ^ target.visibility ^ "|" ^ target.title)
+  | None -> failwith "authorizer not called");
+  (* approving: create records, read reports real info + omitted *)
+  Permission.publish_authorizer := Some (fun _ -> Ok ());
+  let created_id =
+    match
+      Tool_namespace_wire.handler env "opencode.artifact_create" create_input
+    with
+    | Ok (_, Some (Message.Object fields), _) -> (
+        match List.assoc_opt "id" fields with
+        | Some (Message.String id) -> id
+        | _ -> failwith "created id")
+    | _ -> failwith "create"
+  in
+  (* record persisted in KV, survives clearing the in-memory maps *)
+  Hashtbl.clear Tool_namespace_wire.artifact_records;
+  Hashtbl.clear Tool_namespace_wire.artifact_recorded_provider;
+  (match Tool_namespace_wire.artifact_record_load created_id with
+  | Some record ->
+      assert_eq "record persisted" "Demo Page|console:org_1|private"
+        (record.title ^ "|" ^ record.destination ^ "|" ^ record.visibility)
+  | None -> failwith "record not persisted");
+  (match
+     Tool_namespace_wire.handler env "opencode.artifact_read"
+       (obj [ ("id", str created_id) ])
+   with
+  | Ok (content, Some output, _) ->
+      let text = Json.to_string (Tool_namespace_wire.json_of_message output) in
+      let contains needle =
+        let rec go i =
+          i + String.length needle <= String.length text
+          && (String.sub text i (String.length needle) = needle || go (i + 1))
+        in
+        go 0
+      in
+      assert_true "read info title" (contains "\"title\":\"Demo Page\"");
+      assert_true "read info url"
+        (contains ("https://console.example/" ^ created_id));
+      assert_true "read source live" (contains "\"source\":\"live\"");
+      assert_true "read omitted binary" (contains "\"blob.bin\":4");
+      assert_true "read content title"
+        (String.length content > 10
+         && String.sub content 0 9 = "Demo Page")
+  | _ -> failwith "read");
+  (* permission request metadata round-trips into JSON *)
+  let request =
+    Permission.make_request ~session_id:"ses_1" ~action:"artifact_publish"
+      ~resources:[ "console:org_1:private" ]
+      ~save:[ "console:org_1:private" ]
+      ~metadata:
+        [
+          ("title", "Demo Page");
+          ("provider", "console");
+          ("destination", "console:org_1");
+          ("visibility", "private");
+        ]
+      ()
+  in
+  let json = Json.to_string (Server_events.permission_request_json request) in
+  assert_true "permission metadata json"
+    (let rec go i =
+       i + 12 <= String.length json
+       && (String.sub json i 12 = "\"metadata\":{" || go (i + 1))
+     in
+     go 0);
   print_endline "test_machine3 ok"

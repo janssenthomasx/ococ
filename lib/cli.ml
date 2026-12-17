@@ -3907,6 +3907,8 @@ let artifact_description_of ctx =
 let namespace_handler_of ctx ~session ~run_child =
   Tool_namespace_wire.search_db :=
     Option.map Store_wiring.db ctx.wired;
+  Tool_namespace_wire.artifact_record_db :=
+    Option.map Store_wiring.db ctx.wired;
   let env : Tool_namespace_wire.env =
     {
       session_id = session.Session.id;

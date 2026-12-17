@@ -160,6 +160,8 @@ let () =
     }
   in
   let call path input = Tool_namespace_wire.handler env path input in
+  (* artifact_publish approval, as the tool loop installs it *)
+  Permission.publish_authorizer := Some (fun _ -> Ok ());
   let created =
     content_of
       (call "opencode.artifact_create"

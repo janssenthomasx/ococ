@@ -404,7 +404,7 @@ exception Declined_call
    Raising here keeps the leaf tools' own "Permission denied"
    strings from replacing the policy settlement, matching
    tool/runtime.ts settleError unwrapping. *)
-let authorize context call ~action ~resources ~save =
+let authorize_with_metadata context call ~action ~resources ~metadata ~save =
   let source =
     Option.map
       (fun message_id -> { Permission.message_id; id = call.id })
@@ -412,7 +412,7 @@ let authorize context call ~action ~resources ~save =
   in
   let request =
     Permission.make_request ~session_id:context.session_id ~action ~resources
-      ?save ?source ()
+      ?save ?source ~metadata ()
   in
   match
     Permission.decide ?unattended:context.unattended ~policy:context.policy
@@ -434,6 +434,9 @@ let authorize context call ~action ~resources ~save =
           true
       | Permission.Reject, Some feedback -> raise (Corrected_call feedback)
       | Permission.Reject, None -> raise Declined_call)
+
+let authorize context call ~action ~resources ~save =
+  authorize_with_metadata context call ~action ~resources ~metadata:[] ~save
 
 (* Permission.allows, for the edit miss hint disclosure gate. *)
 let allows context ~action ~resources =
@@ -1493,11 +1496,52 @@ let execute_call_inner context call =
                       failed call "tool.execution"
                         (Tool_namespace.unavailable definition)
                   | Some handler -> (
-                      match
-                        handler
-                          (Tool_namespace.qualified_path definition)
-                          call.input
-                      with
+                      (* artifact_publish assertion for the namespace
+                         artifact tools (tool/plugin/artifact.ts):
+                         explicit allow only, resource and save are
+                         destination:visibility, metadata carries the
+                         prompt's title/provider/destination/visibility. *)
+                      let previous_authorizer =
+                        !Permission.publish_authorizer
+                      in
+                      Permission.publish_authorizer :=
+                        Some
+                          (fun target ->
+                            ignore
+                              (authorize_with_metadata context call
+                                 ~action:"artifact_publish"
+                                 ~resources:
+                                   [
+                                     target.destination ^ ":"
+                                     ^ target.visibility;
+                                   ]
+                                 ~metadata:
+                                   [
+                                     ("title", target.title);
+                                     ("provider", target.provider);
+                                     ("destination", target.destination);
+                                     ("visibility", target.visibility);
+                                   ]
+                                 ~save:
+                                   (Some
+                                      [
+                                        target.destination ^ ":"
+                                        ^ target.visibility;
+                                      ]));
+                            Ok ());
+                      let outcome =
+                        try
+                          handler
+                            (Tool_namespace.qualified_path definition)
+                            call.input
+                        with exn ->
+                          Permission.publish_authorizer :=
+                            previous_authorizer;
+                          raise exn
+                      in
+                      Permission.publish_authorizer :=
+                        previous_authorizer;
+                      match outcome with
                       | Error message -> failed call "tool.execution" message
                       | Ok (content, output, metadata) ->
                           completed_text call ~content ~metadata ~output)))

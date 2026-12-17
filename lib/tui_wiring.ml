@@ -441,8 +441,23 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        transcript, resize): notty diffing alone can leave ghost
        placeholder text on terminals that mishandle its sequences. *)
     let prev_input_empty = ref true in
+    let graphics_shown = ref false in
     let draw ?(force = false) () =
       Notty_unix.Term.image term (Tui_app.image_of_state !state);
+      (* Kitty/Sixel image preview rides over the cell frame; the
+         Kitty image is deleted when the preview closes. *)
+      (match Tui_app.graphics_overlay !state with
+      | Some escape ->
+          output_string stdout escape;
+          flush stdout;
+          graphics_shown := true
+      | None ->
+          if !graphics_shown then begin
+            output_string stdout
+              (Tui_graphics.kitty_delete ~id:Tui_pixel.kitty_image_id);
+            flush stdout;
+            graphics_shown := false
+          end);
       let empty = !state.Tui_app.input.Tui_input.text = "" in
       if force || empty <> !prev_input_empty then
         Notty_unix.Term.refresh term;

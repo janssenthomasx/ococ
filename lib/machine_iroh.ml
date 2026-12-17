@@ -168,17 +168,46 @@ let carrier ~read ~write ~drop ?paths () : Machine_link.carrier =
     Machine_link.send =
       (fun message ->
         (* A send that fails or stalls past [stall_s] drops the
-           connection; the reader then sees the carrier closing. The
-           stream write itself is the binding's, which enforces the
-           stall deadline. *)
-        try
-          let length = String.length message in
-          let framed = Bytes.create (2 + length) in
-          Bytes.set framed 0 (Char.chr ((length lsr 8) land 0xff));
-          Bytes.set framed 1 (Char.chr (length land 0xff));
-          Bytes.blit_string message 0 framed 2 length;
-          write (Bytes.to_string framed)
-        with _ -> drop ());
+           connection; the reader then sees the carrier closing. *)
+        let length = String.length message in
+        let framed = Bytes.create (2 + length) in
+        Bytes.set framed 0 (Char.chr ((length lsr 8) land 0xff));
+        Bytes.set framed 1 (Char.chr (length land 0xff));
+        Bytes.blit_string message 0 framed 2 length;
+        let bytes = Bytes.to_string framed in
+        let done_ = ref false in
+        let failed = ref false in
+        let mutex = Mutex.create () in
+        let condition = Condition.create () in
+        let _writer =
+          Thread.create
+            (fun () ->
+              (try write bytes with _ -> failed := true);
+              Mutex.lock mutex;
+              done_ := true;
+              Condition.signal condition;
+              Mutex.unlock mutex)
+            ()
+        in
+        let deadline = Unix.gettimeofday () +. stall_s in
+        Mutex.lock mutex;
+        let rec wait () =
+          if !done_ then true
+          else
+            let remaining = deadline -. Unix.gettimeofday () in
+            if remaining <= 0. then false
+            else begin
+              (* Condition has no timed wait; poll in slices. *)
+              Mutex.unlock mutex;
+              Thread.yield ();
+              Thread.delay (min 0.001 remaining);
+              Mutex.lock mutex;
+              wait ()
+            end
+        in
+        let finished = wait () in
+        Mutex.unlock mutex;
+        if (not finished) || !failed then drop ());
     receive =
       (fun () ->
         if not (fill 2) then None
@@ -271,6 +300,188 @@ let serve_stream ?persist ?budgets registry ~admit ~carrier ~flush =
           if !refused then (try flush () with _ -> ());
           None
   end
+
+(* ---------- the binding endpoint (iroh.ts over @number0/iroh) ----------
+
+   The native binding's shapes, as data: an endpoint accepts
+   incomings, an incoming is refused or accepted into a connecting
+   handshake, a connection opens one bidirectional stream, reports
+   its paths, and closes with a code. A platform with a binding
+   supplies these; [load_binding] above is [None] where there is no
+   build, exactly as the original's optional dependency. The
+   original's Testing reference injects [load] the same way. *)
+type stream = {
+  read : int -> string;
+  write_all : string -> unit;
+  finish : unit -> unit;
+  stopped : unit -> unit;
+}
+
+type connection = {
+  accept_bi : unit -> stream;
+  paths : unit -> path list;
+  close : int -> unit;
+}
+
+type incoming = {
+  refuse : unit -> unit;
+  accept : unit -> unit -> connection;
+}
+
+type endpoint = {
+  accept_next : unit -> incoming option;
+  close_endpoint : unit -> unit;
+  endpoint_id : string;
+}
+
+(* builder.bind() with the plan [builder_plan] describes and the
+   home identity's seed as the secret key. *)
+type endpoint_builder = {
+  bind : builder_step list -> string -> (endpoint, string) result;
+}
+
+let with_timeout seconds f =
+  let result = ref None in
+  let mutex = Mutex.create () in
+  let _thread =
+    Thread.create
+      (fun () ->
+        let value = try Ok (f ()) with exn -> Error exn in
+        Mutex.lock mutex;
+        result := Some value;
+        Mutex.unlock mutex)
+      ()
+  in
+  let deadline = Unix.gettimeofday () +. seconds in
+  let rec wait () =
+    Mutex.lock mutex;
+    let value = !result in
+    Mutex.unlock mutex;
+    match value with
+    | Some value -> Some value
+    | None ->
+        if Unix.gettimeofday () >= deadline then None
+        else begin
+          Thread.delay 0.01;
+          wait ()
+        end
+  in
+  wait ()
+
+(* flush: finish the send side and wait for the peer to acknowledge
+   it, bounded by [closing_s], errors ignored. *)
+let flush_stream (stream : stream) =
+  ignore
+    (with_timeout closing_s (fun () ->
+         stream.finish ();
+         stream.stopped ()))
+
+(* One incoming connection, as iroh.ts serve: admit is asked first
+   and a refused or over-budget incoming is refused before any
+   stream is read; the QUIC handshake and stream open share the
+   [deadline_s] budget each; the connection closes with [close_code]
+   when the link ends; a hello-refused stream is flushed before
+   closing. [connect] is Machines.connect for the admitted machine. *)
+let serve_incoming ?persist ?budgets ?(deadline = deadline_s) registry ~admit
+    ~connect (incoming : incoming) =
+  if not (admit ()) then begin
+    (try incoming.refuse () with _ -> ());
+    None
+  end
+  else begin
+    Mutex.lock handshakes_mutex;
+    let admitted = !handshakes_in_progress < max_handshakes in
+    if admitted then incr handshakes_in_progress;
+    Mutex.unlock handshakes_mutex;
+    if not admitted then begin
+      (try incoming.refuse () with _ -> ());
+      None
+    end
+    else
+      let refused_stream = ref None in
+      let result =
+        try
+          let connection =
+            match with_timeout deadline (fun () -> incoming.accept () ()) with
+            | Some (Ok connection) -> connection
+            | Some (Error exn) -> raise exn
+            | None -> failwith "iroh handshake deadline"
+          in
+          let stream =
+            match with_timeout deadline connection.accept_bi with
+            | Some (Ok stream) -> stream
+            | Some (Error exn) ->
+                connection.close close_code;
+                raise exn
+            | None ->
+                connection.close close_code;
+                failwith "iroh stream deadline"
+          in
+          let carrier =
+            carrier ~read:stream.read ~write:stream.write_all
+              ~drop:(fun () -> connection.close close_code)
+              ~paths:connection.paths ()
+          in
+          let served =
+            try
+              Ok
+                (Machine_link.serve ?persist ?budgets
+                   ~hello_refused:(fun () -> refused_stream := Some stream)
+                   registry carrier)
+            with exn -> Error exn
+          in
+          (match served with
+          | Error _ -> (
+              match !refused_stream with
+              | Some stream -> flush_stream stream
+              | None -> ())
+          | Ok _ -> ());
+          connection.close close_code;
+          served
+        with exn -> Error exn
+      in
+      Mutex.lock handshakes_mutex;
+      decr handshakes_in_progress;
+      Mutex.unlock handshakes_mutex;
+      match result with
+      | Ok served ->
+          connect served;
+          Some served
+      | Error _ -> None
+  end
+
+(* listen with a binding: configure the builder (applyN0 before
+   relayMode, secret key, ALPNs), bind, record the relay mode, then
+   serve every incoming on its own thread until the endpoint
+   closes. Returns the endpoint; closing it ends the accept loop. *)
+let listen_with ?persist ?budgets (builder : endpoint_builder) registry
+    ~admit ~connect ?(offline = false) ?(relays : relays = None) ~seed () =
+  match builder.bind (builder_plan ~offline relays) seed with
+  | Error _ as error -> error
+  | Ok endpoint ->
+      Machine_link.configure_relays registry (relay_mode_of ~offline relays);
+      let _accept_loop =
+        Thread.create
+          (fun () ->
+            let rec loop () =
+              match
+                try endpoint.accept_next () with _ -> None
+              with
+              | None -> ()
+              | Some incoming ->
+                  ignore
+                    (Thread.create
+                       (fun () ->
+                         ignore
+                           (serve_incoming ?persist ?budgets registry ~admit
+                              ~connect incoming))
+                       ());
+                  loop ()
+            in
+            loop ())
+          ()
+      in
+      Ok endpoint
 
 (* Binds the home's endpoint with the home key and serves every link
    that arrives on it until the scope closes. Fails when the binding

@@ -1015,6 +1015,102 @@ let image_preview_image ?base ?(new_designs = true) ~theme ~width ~height
     ~title:(Tui_screens.image_title ~index ~count) ~body ~footer
     ~legacy_footer_custom:legacy_footer_image ()
 
+(* Kitty/Sixel overlay for the image preview: notty images are cell
+   grids, so a graphics protocol cannot ride inside one; the caller
+   writes this escape string after the frame, positioned over the
+   dialog body (the halfblock body stays underneath as the blocks
+   fallback). [None] on the blocks protocol, on failure, or when
+   the source cannot be decoded. Geometry mirrors dialog_image:
+   xlarge box centered, inset 3, body after padding/header/gap,
+   footer gap + band below. The image keeps its aspect inside the
+   body box (fit="fit"), centered horizontally. *)
+let kitty_image_id = 4242
+
+let image_preview_graphics ?protocol ~width ~height ~failed ~index images =
+  let protocol =
+    match protocol with Some p -> p | None -> Tui_graphics.protocol ()
+  in
+  if protocol = Tui_graphics.Blocks || failed then None
+  else
+    let count = List.length images in
+    let index = Tui_screens.image_clamp_index ~count index in
+    match List.nth_opt images index with
+    | None -> None
+    | Some item -> (
+        match image_bytes_of_uri item.Tui_screens.uri with
+        | None -> None
+        | Some bytes -> (
+            match
+              (Image_resize.dimensions bytes, Image_resize.decode_rgba bytes)
+            with
+            | Some (src_width, src_height), Some pixels
+              when String.length pixels >= src_width * src_height * 4 ->
+                let bw = box_width ~width Tui_dialog.Xlarge in
+                let inner = max 0 (bw - (2 * inset)) in
+                let img_height =
+                  Tui_screens.image_height ~terminal_height:height
+                in
+                let cols, rows =
+                  image_fit ~width:inner ~height:img_height ~src_width
+                    ~src_height
+                in
+                if cols = 0 || rows = 0 then None
+                else
+                  let box_height = 3 + img_height + 1 + 3 in
+                  let x =
+                    max 0 ((width - bw) / 2) + inset + ((inner - cols) / 2)
+                  in
+                  let y =
+                    max 0 ((height - box_height) / 2)
+                    + 3
+                    + ((img_height - rows) / 2)
+                  in
+                  let escape =
+                    match protocol with
+                    | Tui_graphics.Kitty ->
+                        Tui_graphics.kitty_encode ~id:kitty_image_id
+                          ~width:src_width ~height:src_height ~cols ~rows
+                          pixels
+                    | Tui_graphics.Sixel ->
+                        (* Sixel has no cell scaling: sample down to
+                           the body box at 2 vertical pixels a cell,
+                           the blocks density. *)
+                        let samples =
+                          sample_pixels
+                            ~bg:
+                              {
+                                Tui_theme.r = 0;
+                                g = 0;
+                                b = 0;
+                                a = 255;
+                              }
+                            ~src_width ~src_height ~cols ~rows pixels
+                        in
+                        let sampled =
+                          Bytes.create (cols * rows * 2 * 4)
+                        in
+                        Array.iteri
+                          (fun py row ->
+                            Array.iteri
+                              (fun px (r, g, b) ->
+                                let i = ((py * cols) + px) * 4 in
+                                Bytes.set sampled i (Char.chr r);
+                                Bytes.set sampled (i + 1) (Char.chr g);
+                                Bytes.set sampled (i + 2) (Char.chr b);
+                                Bytes.set sampled (i + 3) '\xff')
+                              row)
+                          samples;
+                        Tui_graphics.sixel_encode ~width:cols
+                          ~height:(rows * 2) (Bytes.to_string sampled)
+                    | Tui_graphics.Blocks -> ""
+                  in
+                  if escape = "" then None
+                  else
+                    Some
+                      (Printf.sprintf "\x1b[s\x1b[%d;%dH%s\x1b[u" (y + 1)
+                         (x + 1) escape)
+            | _ -> None))
+
 (* ---------- remaining info panels ----------
    ui/dialog-help.tsx, component/dialog-status.tsx,
    component/dialog-debug.tsx, component/usage.tsx (flattened
