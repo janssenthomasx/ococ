@@ -1934,7 +1934,15 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                                     { store with last_seen_at = Some now_ms }));
                             close_out oc
                           with _ -> ());
-                         state := Tui_app.open_go_upsell !state
+                         state :=
+                           Tui_app.open_go_upsell
+                             ?reset:
+                               (Option.map
+                                  (fun retry ->
+                                    Tui_screens.format_reset_time
+                                      (now_ms +. float_of_int retry))
+                                  e.retryAfterMs)
+                             !state
                        end)
               | _ -> ());
              draw ~force:true ();

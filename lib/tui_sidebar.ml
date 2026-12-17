@@ -91,6 +91,24 @@ let wrap width s =
              in
              go [] "" words)
 
+(* title_shimmer wraps by character (capture: timestamp title
+   fills the 35-cell row then breaks mid-word) *)
+let wrap_chars width s =
+  if width <= 0 then []
+  else
+    let rec go acc rest =
+      if rest = "" then List.rev acc
+      else if text_width rest <= width then List.rev (rest :: acc)
+      else
+        let head = truncate width rest in
+        let tail =
+          String.sub rest (String.length head)
+            (String.length rest - String.length head)
+        in
+        go (head :: acc) tail
+    in
+    match go [] s with [] -> [ "" ] | lines -> lines
+
 let find_index predicate list =
   let rec go index = function
     | [] -> None
@@ -194,12 +212,12 @@ let styled ?color (s : sidebar) =
    all on background.raised.base. [visible] is the plain text. *)
 let sidebar_line ?color ~width s fg bold visible =
   let bg = s.theme.background_raised_base in
-  let inner = max 0 (width - 2) in
+  let inner = max 0 (width - 4) in
   let visible = truncate inner visible in
   styled ?color s ~bg (String.make (min 2 width) ' ')
   ^ styled ?color s ~fg ~bg ~bold visible
   ^ styled ?color s ~bg
-      (String.make (max 0 (inner - text_width visible)) ' ')
+      (String.make (max 0 (width - 2 - text_width visible)) ' ')
 
 let sidebar_blank ?color ~width s =
   sidebar_line ?color ~width s s.theme.text_base false ""
@@ -338,38 +356,52 @@ let todo_section ?color ~width s =
 let onboarding_lines ?color ~width ~height s =
   if (not s.onboarding) || height < 22 then []
   else
-    let inner = max 0 (width - 2 - 2 - 2) in
-    let card_line fg bold visible =
-      let bg = s.theme.background_raised_high in
+    (* footer.tsx: card padding 1/1/2/2, icon column + gap 1,
+       inner box gap 1 between title/body/body/connect *)
+    let inner = max 0 (width - 10) in
+    let bg = s.theme.background_raised_high in
+    let base_bg = s.theme.background_raised_base in
+    let blank =
+      styled ?color s ~bg:base_bg "  "
+      ^ styled ?color s ~bg (String.make (max 0 (width - 4)) ' ')
+      ^ styled ?color s ~bg:base_bg "  "
+    in
+    let body_line fg bold visible =
       let visible = truncate inner visible in
-      styled ?color s ~bg:s.theme.background_raised_base "  "
-      ^ styled ?color s ~bg "  "
+      styled ?color s ~bg:base_bg "  "
+      ^ styled ?color s ~bg "    "
       ^ styled ?color s ~fg ~bg ~bold visible
       ^ styled ?color s ~bg
           (String.make (max 0 (inner - text_width visible)) ' ')
       ^ styled ?color s ~bg "  "
+      ^ styled ?color s ~bg:base_bg "  "
+    in
+    let title_line =
+      let title = "Getting started" in
+      let gap = max 0 (inner - text_width title - 1) in
+      styled ?color s ~bg:base_bg "  "
+      ^ styled ?color s ~bg "  "
+      ^ styled ?color s ~fg:s.theme.text_base ~bg "\u{2b16} "
+      ^ styled ?color s ~fg:s.theme.text_base ~bg ~bold:true title
+      ^ styled ?color s ~bg (String.make gap ' ')
+      ^ styled ?color s ~fg:s.theme.text_muted ~bg "\u{2715}"
+      ^ styled ?color s ~bg "  "
+      ^ styled ?color s ~bg:base_bg "  "
     in
     let muted = s.theme.text_muted in
-    [ card_line s.theme.text_base false "" ]
-    @ [
-        card_line s.theme.text_base true
-          ("⬖ Getting started"
-          ^ String.make
-              (max 0 (inner - text_width "⬖ Getting started" - 1))
-              ' '
-          ^ "✕");
-      ]
-    @ List.map (card_line muted false)
+    [ blank; title_line; blank ]
+    @ List.map (body_line muted false)
         (wrap inner "OpenCode includes free models so you can start immediately.")
-    @ List.map (card_line muted false)
+    @ [ blank ]
+    @ List.map (body_line muted false)
         (wrap inner
            "Connect from 75+ providers to use other models, including Claude, GPT, Gemini etc")
     @ [
-        card_line s.theme.text_base false
+        blank;
+        body_line s.theme.text_base false
           (pad (max 0 (inner - 8)) "Connect provider" ^ "/connect");
-        card_line s.theme.text_base false "";
+        blank;
       ]
-
 
 (* Content rows of the builtin sections (sidebar.content host
    children), gap 1 between sections. *)
@@ -419,13 +451,17 @@ let sidebar_hit ~width ~height s ~x ~y =
   if (not s.visible) || x < 0 || x >= width || y < 0 || y >= height then
     Hit_none
   else
+    let onboarding = onboarding_lines ~width ~height s in
     let footer_rows =
-      List.length (onboarding_lines ~width ~height s)
-      + (match s.directory with None -> 0 | Some _ -> 1)
+      List.length onboarding
+      + (match s.directory with
+         | None -> 0
+         | Some _ -> if onboarding = [] then 1 else 2)
     in
     let tail = if footer_rows = 0 then 1 else footer_rows + 2 in
-    let body_height = max 0 (height - 3 - tail) in
-    let row = y - 3 in
+    let head = 2 + List.length (wrap_chars (max 1 (width - 8)) s.title) in
+    let body_height = max 0 (height - head - tail) in
+    let row = y - head in
     if row < 0 || row >= body_height then Hit_none
     else
       let offset = clamp_sidebar_scroll ~body_height s in
@@ -517,19 +553,26 @@ let render_sidebar ?color ?(width = sidebar_width) ~height s =
       @ (match s.directory with
          | None -> []
          | Some directory ->
-             [
-               sidebar_line ?color ~width s s.theme.text_muted false
-                 (truncate 38 directory);
-             ])
+             (if onboarding_lines ?color ~width ~height s = [] then []
+              else [ sidebar_blank ?color ~width s ])
+             @ [
+                 sidebar_line ?color ~width s s.theme.text_muted false
+                   (truncate 38 directory);
+               ])
     in
+    (* sidebar.tsx title box paddingRight 2 inside padding 2/2,
+       scrollbox reserves a cell: wrap at width - 7 *)
     let title =
-      sidebar_line ?color ~width s s.theme.text_base
-        (not s.title_pending) s.title
+      wrap_chars (max 1 (width - 8)) s.title
+      |> List.map
+           (sidebar_line ?color ~width s s.theme.text_base
+              (not s.title_pending))
     in
     (* paddingTop 1, title, paddingBottom 1, content, footer pinned
        to the bottom with paddingTop 1 and paddingBottom 1 *)
     let head =
-      [ sidebar_blank ?color ~width s; title; sidebar_blank ?color ~width s ]
+      sidebar_blank ?color ~width s :: title
+      @ [ sidebar_blank ?color ~width s ]
     in
     let tail =
       if footer = [] then [ sidebar_blank ?color ~width s ]

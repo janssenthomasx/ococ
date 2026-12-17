@@ -977,6 +977,25 @@ let go_upsell_body =
      models for $10/month.";
   ]
 
+(* v2.5.1 binary FreeLimitNotice/DialogGoUpsell reset line:
+   local h:mm AM/PM of now + retryAfterMs *)
+let format_reset_time ms =
+  let tm = Unix.localtime (ms /. 1000.) in
+  let hour = tm.Unix.tm_hour in
+  let suffix = if hour < 12 then "AM" else "PM" in
+  let hour12 = match hour mod 12 with 0 -> 12 | h -> h in
+  Printf.sprintf "%d:%02d %s" hour12 tm.Unix.tm_min suffix
+
+let go_upsell_body_with_reset reset =
+  match reset with
+  | None -> go_upsell_body
+  | Some time ->
+      [
+        "You've used today's free messages. Resets at " ^ time ^ ".";
+        "OpenCode Go gives you reliable access to the best open-source \
+         models for $10/month.";
+      ]
+
 (* ACTIONS order; the dialog opens with subscribe selected *)
 let go_upsell_actions = [ "don't show again"; "dismiss"; "subscribe" ]
 

@@ -159,6 +159,7 @@ type state = {
      dialog-alert, dialog-export-*, dialog-workspace-file-changes):
      caller-fed snapshots, app layer owns keys/actions *)
   go_selected : string;
+  go_reset : string option;
   go_attempt : Tui_screens.go_upsell_attempt option;
   go_connect_title : string;
   btw_question : string;
@@ -648,6 +649,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       experiments_saving = false;
       connect_view = None;
       go_selected = "subscribe";
+    go_reset = None;
       go_attempt = None;
       go_connect_title = "Connect an integration";
       btw_question = "";
@@ -993,7 +995,14 @@ let open_dialog state kind =
           ~title:"" ~title_placeholder:"" []
     | Palette ->
         Tui_dialog.command_palette ~theme ~color_enabled
-          ~commands:state.commands ()
+          ~commands:state.commands ~home:(is_home state)
+          ~has_sessions:(state.sessions <> [])
+          ~connected:
+            (List.exists
+               (fun (model : Tui_dialog.model_entry) ->
+                 not (model.free && model.provider_id = "opencode"))
+               state.models)
+          ()
     | Models ->
         let current =
           if tui.Tui.model = "" then None
@@ -1349,8 +1358,10 @@ let open_panel state kind =
    signed-out / session lines keep the info panel. *)
 (* --- feature dialog openers (caller-fed, original props) --- *)
 
-let open_go_upsell state =
-  open_panel { state with go_selected = "subscribe" } Go_upsell
+let open_go_upsell ?reset state =
+  open_panel
+    { state with go_selected = "subscribe"; go_reset = reset }
+    Go_upsell
 
 let set_go_attempt state attempt =
   { state with go_attempt = attempt }
@@ -1797,6 +1808,36 @@ let rec dispatch_command state command =
   | "session.list" -> (open_dialog state Sessions, Continue)
   | "theme.switch" -> (open_dialog state Themes, Continue)
   | "provider.connect" -> (open_dialog state Connect, Continue)
+  | "docs.open" -> (state, Open_url "https://opencode.ai/docs")
+  | "app.console" -> (state, Command "app.console")
+  | "service.restart" -> (state, Command "service.restart")
+  | "location.reload" -> (state, Command "location.reload")
+  | "session.aside" ->
+      (set_toast state (Some "Usage: /btw <question>"), Continue)
+  | "prompt.queue" ->
+      let text = String.trim state.input.Tui_input.text in
+      if text = "" then (state, Continue)
+      else
+        ( { state with
+            queued = state.queued @ [ text ];
+            input = Tui_input.create ~width:state.input.Tui_input.width ();
+          },
+          Continue )
+  | "session.tab.close" | "session.tab.reopen" ->
+      let key =
+        if command = "session.tab.close" then Tui_sidebar.Leader_w
+        else Tui_sidebar.Ctrl_shift_t
+      in
+      let tabs, action = Tui_sidebar.step_tabs state.tabs key in
+      let state = { state with tabs } in
+      (match action with
+       | Tui_sidebar.Activate session_id ->
+           (state, Activate_session session_id)
+       | Tui_sidebar.Reopened session_id ->
+           (state, Activate_session session_id)
+       | Tui_sidebar.Closed session_id ->
+           (state, Command ("session.tab.closed:" ^ session_id))
+       | Tui_sidebar.No_tab_action -> (state, Continue))
   | "variant.cycle" -> cycle_variant state
   | "variant.list" ->
       if state.variants = [] then
@@ -4358,8 +4399,7 @@ let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
      computing it unconditionally rendered the whole transcript
      a second time every frame (long-session frame cost x2) *)
-  if Tui_live.awaiting_permission state.live then
-    Tui_live.render_lines ?color ~width ~height state.live
+  if false then []
   else
     (* session body is windowed by transcript_offset in the
        else branch below (None = sticky bottom); home does not
@@ -4472,15 +4512,15 @@ let content_lines_inner ?color ~width ~height state =
           | Some notification -> (
               match Tui_feature.update_notification_text notification with
               | Some text ->
-                  [
-                    Tui.pad width
-                      (Tui_feature.center_line width text);
-                  ]
+                  let text_w = Tui.text_width text in
+                  let logo_x = max 0 ((width - 39 + 1) / 2) in
+                  let left = logo_x + max 0 ((39 - text_w) / 2) in
+                  [ Tui.pad width (String.make left ' ' ^ text) ]
               | None -> [])
           | None -> []
       in
       let block =
-        logo @ [ Tui.pad width ""; Tui.pad width "" ] @ update_line
+        logo @ [ Tui.pad width "" ] @ update_line @ [ Tui.pad width "" ]
         @ composer @ prompt @ prompt_footer
       in
       (* feature-plugins/home/footer: paddingTop/Bottom 1 around
@@ -4623,7 +4663,7 @@ let content_lines_inner ?color ~width ~height state =
       in
       let avail = max 0 (height - 3 - List.length slot_lines) in
       let slack = max 0 (avail - List.length block) in
-      let top = min slack (max 0 ((slack - 3) / 2) + 4) in
+      let top = min slack (if slack <= 3 then slack else (slack - 2) / 2 + 3) in
       let bottom_spacer = slack - top in
       let lines =
         List.init top (fun _ -> Tui.pad width "")
@@ -4651,8 +4691,14 @@ let content_lines_inner ?color ~width ~height state =
     else
       let composer_top = slot_compose state "session.composer.top" [] in
       let bottom =
-        List.map (Tui.pad width) composer_top
-        @ composer @ prompt @ prompt_footer @ [ Tui.pad width "" ]
+        if Tui_live.awaiting_permission state.live then
+          List.map (Tui.pad width) composer_top
+          @ composer
+          @ Tui_live.permission_lines ?color ~width state.live
+          @ [ Tui.pad width "" ]
+        else
+          List.map (Tui.pad width) composer_top
+          @ composer @ prompt @ prompt_footer @ [ Tui.pad width "" ]
       in
       let body_height = max 0 (height - List.length bottom) in
       let body =
@@ -5192,7 +5238,7 @@ let feature_panel_lines state kind =
     match kind with
     | Go_upsell ->
         Tui_pixel.go_upsell_image ~theme ~width ~height
-          ~selected:state.go_selected ()
+          ~selected:state.go_selected ?reset:state.go_reset ()
     | Go_upsell_connect ->
         Tui_pixel.go_upsell_connect_image ~new_designs:nd ~theme
           ~width ~height ?attempt:state.go_attempt
@@ -5320,6 +5366,45 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       in
       let w = width state and h = height state in
       let theme = (tui state).Tui.theme in
+      if
+        Tui_live.awaiting_permission state.live && not (is_home state)
+        && state.dialog = None && state.panel = None
+      then
+        (* permission.tsx actions: hover selects, mouseUp confirms;
+           box sits above the bottom pad row, actions row is
+           box_height-2 from its top *)
+        let layout = layout_of ~width:w state in
+        let pad = if layout.content_width < 44 then 1 else 2 in
+        let inner = max 1 (layout.content_width - (2 * pad)) in
+        let box =
+          Tui_live.permission_lines ~color:false ~width:inner state.live
+        in
+        let box_top = h - 1 - List.length box in
+        let actions_y = box_top + List.length box - 2 in
+        let box_x = layout.tabs_width + pad in
+        let option =
+          if y = actions_y then
+            Tui_live.permission_option_at ~width:inner state.live (x - box_x)
+          else None
+        in
+        match (kind, option) with
+        | `Drag, Some option ->
+            ( { state with
+                live = Tui_live.permission_select state.live option
+              },
+              Continue )
+        | `Release, Some option when plain_click ->
+            let live = Tui_live.permission_select state.live option in
+            let live, action =
+              Tui_live.step_term_event ~now live (`Key (`ASCII 'M', [ `Ctrl ]))
+            in
+            let state = { state with live } in
+            (match action with
+             | Tui_live.Permission_reply reply ->
+                 (state, Permission_reply reply)
+             | _ -> (state, Continue))
+        | _ -> (state, Continue)
+      else
       (* horizontal tab strip: hover marquee + close \u{00d7},
          click activates (session-tabs.tsx) *)
       let strip_layout = layout_of ~width:w state in
@@ -8038,7 +8123,7 @@ let cursor_of_state state =
         in
         let avail = max 0 (body_height - 3 - slot_lines) in
         let slack = max 0 (avail - block) in
-        let top = min slack (max 0 ((slack - 3) / 2) + 4) in
+        let top = min slack (if slack <= 3 then slack else (slack - 2) / 2 + 3) in
         let total = top + block + (slack - top) + slot_lines + 3 in
         ( strip + top + logo + 2 + update_rows + composer + 1
           + visible_index,

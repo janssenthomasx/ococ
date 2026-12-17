@@ -1659,7 +1659,8 @@ let error_image ?base ?(new_designs = true) ~theme ~width ~height
    left and dismiss/subscribe right with gap 1. The selected
    action is bold on the focused background; subscribe is base,
    the rest muted. Same footer in both designs (no band). *)
-let go_upsell_image ?base ~theme ~width ~height ?(selected = "subscribe") ()
+let go_upsell_image ?base ~theme ~width ~height ?(selected = "subscribe")
+    ?reset ()
     =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width Tui_dialog.Medium in
@@ -1692,19 +1693,50 @@ let go_upsell_image ?base ~theme ~width ~height ?(selected = "subscribe") ()
              right;
            ])
   in
+  let centered fg value =
+    let w = Tui.text_width value in
+    row ~bg ~width:inner
+      (I.hcat
+         [
+           fill ~width:(max 0 ((inner - w) / 2)) ~height:1 bg;
+           text ~fg ~bg ~width:w value;
+         ])
+  in
   let body =
-    gap_rows ~bg ~width:inner
-      [
-        I.vcat
-          (List.map
-             (paragraph ~fg:theme.text_muted ~bg ~width:inner)
-             Tui_screens.go_upsell_body);
-        row ~bg ~width:inner
-          (text ~fg:theme.background_action_primary.focused ~bg
-             ~width:(Tui.text_width Tui_screens.go_url)
-             Tui_screens.go_url);
-        buttons;
-      ]
+    if narrow then
+      gap_rows ~bg ~width:inner
+        [
+          I.vcat
+            (List.map
+               (paragraph ~fg:theme.text_muted ~bg ~width:inner)
+               (Tui_screens.go_upsell_body_with_reset reset));
+          row ~bg ~width:inner
+            (text ~fg:theme.background_action_primary.focused ~bg
+               ~width:(Tui.text_width Tui_screens.go_url)
+               Tui_screens.go_url);
+          buttons;
+        ]
+    else
+      (* dialog-go-upsell.tsx: body, 7-row anchor (art rings +
+         centered link at its bottom), gap 2, actions *)
+      I.vcat
+        (List.map
+           (paragraph ~fg:theme.text_muted ~bg ~width:inner)
+           (Tui_screens.go_upsell_body_with_reset reset)
+        @ [
+            fill ~width:inner ~height:2 bg;
+            centered theme.background_action_primary.focused
+              "\u{2580}\u{2580}\u{2580}\u{2580} \u{2580}\u{2580}\u{2580}\u{2580}";
+            centered theme.background_action_primary.focused
+              "\u{2580} \u{2580}\u{2580} \u{2580} \u{2580}";
+            centered theme.background_action_primary.focused
+              "\u{2580}\u{2580}\u{2580}\u{2580} \u{2580}\u{2580}\u{2580}\u{2580}";
+            fill ~width:inner ~height:1 bg;
+            centered theme.background_action_primary.focused
+              Tui_screens.go_url;
+            fill ~width:inner ~height:2 bg;
+            buttons;
+          ])
   in
   (* custom shell: inset 2 when narrow, no footer band *)
   let box =
@@ -2731,7 +2763,11 @@ let select_image ?base ?(new_designs = true) ~theme ~width ~height
     | _, _, actions when new_designs ->
         [
           fill ~width:bw ~height:1 bg;
-          footer_band_image ~theme ~box_width:bw ~primary:actions
+          footer_band_image ~theme ~box_width:bw
+            ~secondary:
+              (List.filteri (fun i _ -> i < state.footer_secondary) actions)
+            ~primary:
+              (List.filteri (fun i _ -> i >= state.footer_secondary) actions)
             ?hovered:footer_hovered ~band_inset:inset ();
         ]
     | _, _, actions ->
@@ -2745,7 +2781,16 @@ let select_image ?base ?(new_designs = true) ~theme ~width ~height
                  fill ~width:list_inset ~height:1 bg;
                  legacy_footer_image ~theme
                    ~width:(max 0 (bw - (2 * list_inset)))
-                   ~terminal_width:width ~primary:actions ();
+                   ~terminal_width:width
+                   ~secondary:
+                     (List.filteri
+                        (fun i _ -> i < state.footer_secondary)
+                        actions)
+                   ~primary:
+                     (List.filteri
+                        (fun i _ -> i >= state.footer_secondary)
+                        actions)
+                   ();
                  fill ~width:list_inset ~height:1 bg;
                ]);
           fill ~width:bw ~height:1 bg;

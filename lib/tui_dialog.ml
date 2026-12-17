@@ -82,6 +82,8 @@ type state = {
   filter_threshold : float;
   size : size;
   footer_actions : (string * string) list; (* title, key label *)
+  footer_secondary : int; (* leading actions on the left (selection none) *)
+  navigated : bool; (* false until move/filter: initial current centered *)
   description : string option; (* muted line under the title *)
   search_in_title : bool;
   render_filter : bool;
@@ -98,7 +100,7 @@ type state = {
 }
 
 let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
-    ?(footer_actions = []) ?description ?(search_in_title = false) ?(render_filter = true)
+    ?(footer_actions = []) ?(footer_secondary = 0) ?description ?(search_in_title = false) ?(render_filter = true)
     ?empty_view ?(empty_error = false) ?(skip_filter = false)
     ?(buttons = []) ?footer_text ?(hide_list = false) ?(centered = false)
     ?(fit = false)
@@ -128,6 +130,8 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     filter_threshold;
     size;
     footer_actions;
+    footer_secondary;
+    navigated = false;
     description;
     search_in_title;
     render_filter;
@@ -169,9 +173,19 @@ let visible_options (state : state) =
   else if state.filter = "" then
     match state.kind with
     | Commands ->
+        let rank item =
+          match item.value with
+          | "session.list" -> 0
+          | "session.new" -> 1
+          | "model.list" -> 2
+          | "provider.connect" -> 3
+          | "opencode.settings" -> 4
+          | _ -> 5
+        in
         let suggested =
           enabled
           |> List.filter (fun item -> item.suggested)
+          |> List.stable_sort (fun a b -> compare (rank a) (rank b))
           |> List.map (fun item ->
                  {
                    item with
@@ -242,27 +256,50 @@ let default_commands =
       ~group ()
   in
   [
+    (* order observed in the original palette (home): category
+       first-seen order VCS, System, Help, Session, Prompt, Agent,
+       Integration; Suggested duplicates model/connect/settings *)
+    cmd "diff.open" "Open diff viewer" "VCS";
+    cmd "stats.open" "Usage statistics" "System";
+    cmd "plugins.list" "Plugins" "System";
+    cmd "opencode.highlights" "Show release highlights" "System";
+    cmd ~suggested:true "opencode.settings" "Open settings" "System";
+    cmd ~shortcut:"ctrl+x s" "opencode.status" "View status" "System";
+    cmd "opencode.update" "Update OpenCode" "System";
+    cmd "server.pair" "Pair device" "System";
+    cmd "service.restart" "Restart service" "System";
+    cmd "location.reload" "Reload configuration" "System";
+    cmd "opencode.debug" "View debug info" "System";
+    cmd "theme.switch" "Switch theme" "System";
+    cmd "docs.open" "Open docs" "Help";
+    cmd ~shortcut:"ctrl+c,ctrl+d,ctrl+x q" "app.exit" "Exit the app" "Help";
+    cmd "app.console" "Toggle console" "Help";
+    cmd
+      ~description:
+        "One-shot answer from the session's context without adding to \
+         the conversation"
+      "session.aside" "Ask a side question" "Session";
+    cmd ~shortcut:"ctrl+x e" "prompt.editor" "Open editor" "Session";
+    cmd "session.move" "Manage workspaces" "Session";
     cmd ~shortcut:"ctrl+x l" "session.list" "Switch session" "Session";
     cmd ~shortcut:"ctrl+x n" "session.new" "New session" "Session";
     cmd "session.clear" "Clear session" "Session";
-    cmd "open.menu" "Open session or project" "Session";
+    cmd ~shortcut:"ctrl+o" "open.menu" "Open session or project" "Session";
+    cmd ~shortcut:"ctrl+x w" "session.tab.close" "Close tab" "Session";
+    cmd ~shortcut:"ctrl+shift+t" "session.tab.reopen" "Reopen closed tab"
+      "Session";
+    cmd ~shortcut:"ctrl+x enter" "prompt.queue" "Queue prompt" "Prompt";
+    cmd "prompt.skills" "Skills" "Prompt";
     cmd ~shortcut:"ctrl+x m" ~suggested:true "model.list" "Switch model"
       "Agent";
     cmd ~shortcut:"ctrl+x a" "agent.list" "Switch agent" "Agent";
     cmd "usage.show" "View usage" "Agent";
     cmd "mcp.list" "MCP servers" "Agent";
-    cmd "variant.list" "Switch model variant" "Agent";
+    cmd ~shortcut:"ctrl+t" "variant.cycle" "Variant cycle" "Agent";
     cmd ~suggested:true "provider.connect" "Connect an integration"
       "Integration";
-    cmd ~suggested:true "opencode.settings" "Open settings" "System";
-    cmd ~shortcut:"ctrl+x s" "opencode.status" "View status" "System";
-    cmd "server.pair" "Pair device" "System";
-    cmd "location.reload" "Reload configuration" "System";
-    cmd "theme.switch" "Switch theme" "System";
-    cmd "help.show" "Help" "System";
-    cmd "docs.open" "Open docs" "System";
-    cmd ~shortcut:"ctrl+c" "app.exit" "Exit the app" "System";
-    (* routes/session globalCommands (palette: undefined = shown) *)
+    (* routes/session globalCommands: session route only, filtered
+       out of the home palette by command_palette ~home *)
     cmd ~shortcut:"pageup" "session.page.up" "Page up" "Session";
     cmd ~shortcut:"pagedown" "session.page.down" "Page down" "Session";
     cmd ~shortcut:"ctrl+alt+y" "session.line.up" "Line up" "Session";
@@ -274,13 +311,24 @@ let default_commands =
     cmd ~shortcut:"ctrl+g" "session.first" "First message" "Session";
     cmd ~shortcut:"ctrl+alt+g" "session.last" "Last message" "Session";
     cmd "session.toggle.scrollbar" "Toggle session scrollbar" "Session";
+    cmd "session.toggle.thinking" "Toggle thinking" "Session";
   ]
 
-let command_palette ?theme ?color_enabled ?(commands = default_commands) () =
+let session_only_commands =
+  [
+    "session.page.up"; "session.page.down"; "session.line.up";
+    "session.line.down"; "session.half.page.up"; "session.half.page.down";
+    "session.first"; "session.last"; "session.toggle.scrollbar";
+    "session.toggle.thinking";
+  ]
+
+let command_palette ?theme ?color_enabled ?(commands = default_commands)
+    ?(home = false) ?(has_sessions = false) ?(connected = false) () =
   let options =
     commands
     |> List.filter (fun item ->
-           item.palette && item.id <> "command.palette.show")
+           item.palette && item.id <> "command.palette.show"
+           && not (home && List.mem item.id session_only_commands))
     |> List.map (fun item ->
            make_item ~value:item.id ~title:item.title
              ?description:item.description ~category:item.group
@@ -292,7 +340,13 @@ let command_palette ?theme ?color_enabled ?(commands = default_commands) () =
                 else item.group ^ " · " ^ item.shortcut)
              ?footer:
                (if item.shortcut = "" then None else Some item.shortcut)
-             ~suggested:item.suggested ())
+             ~suggested:
+               (match item.id with
+                | "session.list" -> has_sessions
+                | "session.new" -> not home
+                | "provider.connect" -> not connected
+                | _ -> item.suggested)
+             ())
   in
   create ?theme ?color_enabled ~kind:Commands ~title:"Commands"
     ~title_placeholder:"Search commands" ~flat:true ~filter_threshold:0.7
@@ -371,6 +425,7 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
       ~description:"Connect a provider for access to more models"
       ~footer_actions:
         [ ("connect provider", "ctrl+a"); ("favorite", "ctrl+f") ]
+      ~footer_secondary:1
       options
   else
     let options =
@@ -394,6 +449,7 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
       ~search_in_title:true
       ~footer_actions:
         [ ("connect integration", "ctrl+a"); ("favorite", "ctrl+f") ]
+      ~footer_secondary:1
       options
 
 (* dialog-agent.tsx: title Select agent, placeholder Search agents,
@@ -479,7 +535,7 @@ let move (state : state) delta =
   if count = 0 then state
   else
     let next = ((state.selected + delta) mod count + count) mod count in
-    { state with selected = next }
+    { state with selected = next; navigated = true }
 
 let drop_last_char s =
   let len = String.length s in
@@ -508,10 +564,10 @@ let step_bound bindings key_string (state : state) key =
   else if bound "dialog.select.page_up" then (move state (-10), Continue)
   else if bound "dialog.select.page_down" then (move state 10, Continue)
   else if bound "dialog.select.home" then
-    ({ state with selected = 0 }, Continue)
+    ({ state with selected = 0; navigated = true }, Continue)
   else if bound "dialog.select.end" then
     let count = List.length (visible_options state) in
-    ({ state with selected = max 0 (count - 1) }, Continue)
+    ({ state with selected = max 0 (count - 1); navigated = true }, Continue)
   else if bound "dialog.select.submit" then
     match selected_option state with
     | None -> (state, Continue)
@@ -520,10 +576,10 @@ let step_bound bindings key_string (state : state) key =
     match key with
     | Escape | Ctrl_c -> (state, Close)
     | Backspace ->
-        ( { state with filter = drop_last_char state.filter; selected = 0 },
+        ( { state with filter = drop_last_char state.filter; selected = 0; navigated = true },
           Continue )
     | Char text ->
-        ({ state with filter = state.filter ^ text; selected = 0 }, Continue)
+        ({ state with filter = state.filter ^ text; selected = 0; navigated = true }, Continue)
     | _ -> (state, Continue)
 
 let step (state : state) key =
@@ -533,18 +589,18 @@ let step (state : state) key =
   | Down | Ctrl_n -> (move state 1, Continue)
   | Page_up -> (move state (-10), Continue)
   | Page_down -> (move state 10, Continue)
-  | Home -> ({ state with selected = 0 }, Continue)
+  | Home -> ({ state with selected = 0; navigated = true }, Continue)
   | End ->
       let count = List.length (visible_options state) in
-      ({ state with selected = max 0 (count - 1) }, Continue)
+      ({ state with selected = max 0 (count - 1); navigated = true }, Continue)
   | Enter -> (
       match selected_option state with
       | None -> (state, Continue)
       | Some item -> (state, Select (strip_suggested item.value)))
   | Backspace ->
-      ({ state with filter = drop_last_char state.filter; selected = 0 }, Continue)
+      ({ state with filter = drop_last_char state.filter; selected = 0; navigated = true }, Continue)
   | Char text ->
-      ({ state with filter = state.filter ^ text; selected = 0 }, Continue)
+      ({ state with filter = state.filter ^ text; selected = 0; navigated = true }, Continue)
   | Left | Right | Ctrl_r | Ctrl_d | Tab | Other -> (state, Continue)
 
 (* Outside a dialog: ctrl+p opens the palette; leader ctrl+x then a
@@ -806,10 +862,15 @@ let layout ~width ~height (state : state) =
   let scroll_offset =
     if list_height <= 0 then 0
     else
-      max 0
-        (min (max 0 (total_rows - list_height))
-           (if selected_row >= list_height then selected_row - list_height + 1
-            else 0))
+      let desired =
+        if (not state.navigated) && state.current <> None then
+          (* dialog-select.tsx scrollAfterLayout(center=true) on open *)
+          selected_row - (list_height / 2)
+        else if selected_row >= list_height then
+          selected_row - list_height + 1
+        else 0
+      in
+      max 0 (min (max 0 (total_rows - list_height)) desired)
   in
   let after_list = list_y + list_height + detail_height in
   let footer_y =
@@ -873,23 +934,33 @@ let footer_action_at ~width ~height (state : state) ~x ~y =
   | Some fy when y = fy ->
       let widths =
         List.map
-          (fun (title, key) -> text_width title + text_width key + 3)
+          (fun (title, key) ->
+            text_width title + if key = "" then 0 else 1 + text_width key)
           state.footer_actions
       in
-      let total =
-        List.fold_left ( + ) 0 widths
-        + max 0 (List.length widths - 1)
+      let group_width ws =
+        List.fold_left ( + ) 0 ws + (2 * max 0 (List.length ws - 1))
       in
-      let start =
-        lay.box_x + lay.box_width - dialog_inset - total
+      let secondary, primary =
+        let rec split n acc = function
+          | rest when n <= 0 -> (List.rev acc, rest)
+          | [] -> (List.rev acc, [])
+          | w :: rest -> split (n - 1) (w :: acc) rest
+        in
+        split state.footer_secondary [] widths
+      in
+      let primary_start =
+        lay.box_x + lay.box_width - dialog_list_inset - group_width primary
       in
       let rec go index cursor = function
         | [] -> None
         | w :: rest ->
             if x >= cursor && x < cursor + w then Some index
-            else go (index + 1) (cursor + w + 1) rest
+            else go (index + 1) (cursor + w + 2) rest
       in
-      go 0 start widths
+      (match go 0 (lay.box_x + dialog_list_inset) secondary with
+       | Some _ as hit -> hit
+       | None -> go (List.length secondary) primary_start primary)
   | _ -> None
 
 (* --- mouse (dialog-select.tsx onMouseMove/Down/Up, dialog.tsx

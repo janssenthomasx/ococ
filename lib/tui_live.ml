@@ -48,6 +48,7 @@ type phase = Idle | Running
 type permission_footer = {
   request : Permission.request;
   footer : Mini_service.permission_state;
+  expanded : bool;
 }
 
 type state = {
@@ -262,130 +263,567 @@ let request_permission state request =
   {
     state with
     permission =
-      Some { request; footer = Mini_service.permission_create request };
+      Some { request; footer = Mini_service.permission_create request; expanded = false };
   }
 
+(* routes/session/permission.tsx + util/permission.ts:
+   permissionPresentation per action. *)
+let permission_presentation (request : Permission.request) =
+  let action =
+    match request.action with
+    | "bash" -> "shell"
+    | "task" -> "subagent"
+    | "apply_patch" -> "patch"
+    | a -> a
+  in
+  let input = Option.value request.tool_input ~default:Message.Null in
+  let field name =
+    match input with
+    | Message.Object fields -> (
+        match List.assoc_opt name fields with
+        | Some (Message.String v) -> v
+        | _ -> "")
+    | _ -> ""
+  in
+  let meta name = Option.value (List.assoc_opt name request.metadata) ~default:"" in
+  let first_resource =
+    match request.resources with r :: _ -> r | [] -> ""
+  in
+  let path =
+    let p = field "path" in
+    if p <> "" then p
+    else
+      let p = field "filePath" in
+      if p <> "" then p else field "filepath"
+  in
+  match action with
+  | "edit" ->
+      let file = if path <> "" then path else first_resource in
+      ("\u{2192}", "Edit " ^ file, [])
+  | "read" | "list" ->
+      let value = if path <> "" then path else first_resource in
+      let title = if action = "read" then "Read" else "List" in
+      ( "\u{2192}",
+        title ^ " " ^ value,
+        if value = "" then [] else [ "Path: " ^ value ] )
+  | "glob" | "grep" ->
+      let pattern =
+        let p = field "pattern" in
+        if p <> "" then p else first_resource
+      in
+      let title = if action = "glob" then "Glob" else "Grep" in
+      ( "\u{2731}",
+        title ^ " \"" ^ pattern ^ "\"",
+        if pattern = "" then [] else [ "Pattern: " ^ pattern ] )
+  | "shell" ->
+      let command = field "command" in
+      ( "#",
+        "Shell command",
+        if command <> "" then [ "$ " ^ command ]
+        else List.map (fun r -> "- " ^ r) request.resources )
+  | "subagent" ->
+      let agent =
+        let a = field "agent" in
+        let a = if a <> "" then a else field "subagent_type" in
+        if a = "" then "general" else a
+      in
+      let description = field "description" in
+      let title =
+        String.capitalize_ascii agent ^ " Subagent"
+      in
+      ( "#",
+        title,
+        if description = "" then [] else [ "\u{25c9} " ^ description ] )
+  | "webfetch" ->
+      let url =
+        let u = field "url" in
+        if u <> "" then u else meta "url"
+      in
+      ("%", "WebFetch " ^ url, if url = "" then [] else [ "URL: " ^ url ])
+  | "websearch" ->
+      let query =
+        let q = field "query" in
+        if q <> "" then q else meta "query"
+      in
+      let provider = meta "provider" in
+      let title =
+        if provider = "" then "Web Search"
+        else "Web Search via " ^ provider
+      in
+      ( "\u{25c8}",
+        (if query = "" then title else title ^ " \"" ^ query ^ "\""),
+        if query = "" then [] else [ "Query: " ^ query ] )
+  | "lsp" ->
+      let operation =
+        let o = field "operation" in
+        if o = "" then "request" else o
+      in
+      ( "\u{2192}",
+        "LSP " ^ operation ^ (if path = "" then "" else " " ^ path),
+        (if field "operation" = "" then []
+         else [ "Operation: " ^ operation ])
+        @ if path = "" then [] else [ "Path: " ^ path ] )
+  | "external_directory" ->
+      let raw =
+        let r = meta "parentDir" in
+        let r = if r <> "" then r else meta "filepath" in
+        if r <> "" then r else first_resource
+      in
+      let directory =
+        match String.index_opt raw '*' with
+        | None -> raw
+        | Some i ->
+            let prefix = String.sub raw 0 i in
+            let rec strip s =
+              let n = String.length s in
+              if n > 1 && (s.[n - 1] = '/' || s.[n - 1] = '\\') then
+                strip (String.sub s 0 (n - 1))
+              else s
+            in
+            strip prefix
+      in
+      ( "\u{2190}",
+        "Access external directory " ^ directory,
+        List.map (fun r -> "- " ^ r) request.resources )
+  | "artifact_publish" ->
+      ( "\u{2191}",
+        Printf.sprintf "Publish \"%s\" to %s (%s)" (meta "title")
+          (meta "destination") (meta "visibility"),
+        [] )
+  | "doom_loop" ->
+      ( "\u{27f3}",
+        "Continue after repeated failures",
+        [ "This keeps the session running despite repeated failures." ] )
+  | _ ->
+      ("\u{2699}", "Call tool " ^ request.action, [ "Tool: " ^ request.action ])
+
+(* SessionQuestion options: always only when save patterns exist. *)
+let permission_options_of (request : Permission.request) =
+  match request.save with
+  | Some (_ :: _) ->
+      [
+        Mini_service.Once;
+        Mini_service.Always_option;
+        Mini_service.Reject_option;
+      ]
+  | _ -> [ Mini_service.Once; Mini_service.Reject_option ]
+
+let permission_edit_diff (request : Permission.request) =
+  (* metadata.files[0].patch/diff (request.files), else patchText *)
+  let from_files =
+    match request.files with
+    | Some (Message.Array (first :: _)) -> (
+        let get name =
+          match first with
+          | Message.Object fields -> (
+              match List.assoc_opt name fields with
+              | Some (Message.String v) when v <> "" -> Some v
+              | _ -> None)
+          | _ -> None
+        in
+        match get "patch" with Some _ as v -> v | None -> get "diff")
+    | _ -> None
+  in
+  match from_files with
+  | Some _ as v -> v
+  | None -> (
+      match request.tool_input with
+      | Some (Message.Object fields) -> (
+          match List.assoc_opt "patchText" fields with
+          | Some (Message.String v) when v <> "" -> Some v
+          | _ -> None)
+      | _ -> None)
+
+(* SessionQuestion box (permission.tsx): left ┃ border, raised bg,
+   header △ + icon/title, body, actions bar on decreased bg with
+   ctrl+f fullscreen / ⇆ select / enter confirm hints. *)
 let permission_lines ?color ~width state =
   match state.permission with
   | None -> []
-  | Some { request; footer } ->
+  | Some { request; footer; expanded } ->
       let tui = state.app.tui in
       let color = Option.value color ~default:tui.color_enabled in
       let theme = tui.theme in
-      let styled fg = Tui_theme.style ~enabled:color ~fg in
-      let pad_line visible rendered =
-        rendered
-        ^ String.make (max 0 (width - Tui.text_width visible)) ' '
+      let width = max 10 width in
+      let raised = theme.Tui_theme.background_raised_base in
+      let actions_bg = Tui_theme.decrease theme raised 1 in
+      let styled ?fg ?bg text =
+        Tui_theme.style ~enabled:color ?fg ?bg text
       in
-      let title =
-        Printf.sprintf "Permission required: %s" request.Permission.action
+      let row ?(bg = raised) ?(border_fg = theme.Tui_theme.background_action_primary.focused)
+          segments =
+        let visible =
+          List.fold_left (fun acc (t, _) -> acc + Tui.text_width t) 1 segments
+        in
+        styled ~fg:border_fg ~bg "\u{2503}"
+        ^ String.concat ""
+            (List.map
+               (fun (text, fg) -> styled ~fg ~bg text)
+               segments)
+        ^ styled ~bg (String.make (max 0 (width - visible)) ' ')
       in
-      let resources =
-        List.map
-          (fun resource ->
-            let visible = "  " ^ resource in
-            pad_line visible
-              ("  " ^ styled theme.Tui_theme.text_muted resource))
-          request.resources
-      in
-      let message_lines =
-        match request.message with
-        | Some message when String.trim message <> "" ->
-            [ pad_line ("  " ^ message)
-                ("  " ^ styled theme.Tui_theme.text_muted message) ]
-        | _ -> []
+      let blank ?bg ?border_fg () = row ?bg ?border_fg [] in
+      let base = theme.Tui_theme.text_base in
+      let muted = theme.Tui_theme.text_muted in
+      let icon, title, lines = permission_presentation request in
+      let reject = footer.stage = Mini_service.Reject_stage in
+      let header =
+        if reject then
+          [
+            blank ~border_fg:theme.Tui_theme.text_feedback_error.base ();
+            row
+              ~border_fg:theme.Tui_theme.text_feedback_error.base
+              [
+                ("  ", base);
+                ( "\u{25b3} ",
+                  theme.Tui_theme.text_feedback_error.base );
+                ("Reject permission", base);
+              ];
+            blank ~border_fg:theme.Tui_theme.text_feedback_error.base ();
+            row
+              ~border_fg:theme.Tui_theme.text_feedback_error.base
+              [ ("   Tell OpenCode what to do differently", muted) ];
+            blank ~border_fg:theme.Tui_theme.text_feedback_error.base ();
+          ]
+        else
+          let title_row =
+            if request.action = "shell" || request.action = "bash" then []
+            else
+              [
+                row
+                  [
+                    ("   ", muted);
+                    (icon ^ " ", muted);
+                    (Tui.truncate (max 1 (width - 8)) title, base);
+                  ];
+              ]
+          in
+          [
+            blank ();
+            row
+              [
+                ("  ", base);
+                ("\u{25b3} ", theme.Tui_theme.text_feedback_warning.base);
+                ("Permission required", base);
+              ];
+          ]
+          @ title_row @ [ blank () ]
       in
       let body =
-        match footer.stage with
-        | Mini_service.Always ->
+        if reject then []
+        else if footer.selected = Mini_service.Always_option then
+          let always =
             Mini_service.permission_always_lines ~action:request.action
-              ~save:(Option.value request.save ~default:[ "*" ])
-            |> List.map (fun line ->
-                   pad_line ("  " ^ line)
-                     ("  " ^ styled theme.Tui_theme.text_muted line))
-        | Mini_service.Reject_stage ->
-            let visible = "  " ^ footer.message in
-            [ pad_line visible
-                ("  " ^ styled theme.Tui_theme.text_base footer.message) ]
-        | Mini_service.Permission -> []
-      in
-      let options = Mini_service.permission_options footer.stage in
-      let option_visible =
-        options
-        |> List.map (fun option ->
-               let label = Mini_service.permission_label option in
-               if option = footer.selected then "› " ^ label else "  " ^ label)
-        |> String.concat "  "
-      in
-      let options_line =
-        if options = [] then []
+              ~save:(Option.value request.save ~default:[])
+          in
+          List.mapi
+            (fun i line ->
+              row [ ("   " ^ Tui.truncate (max 1 (width - 7)) line,
+                      if i = 0 then muted else base) ])
+            always
+        else if request.action = "edit" then
+          match permission_edit_diff request with
+          | Some diff ->
+              let diff_lines =
+                String.split_on_char '\n' diff
+                |> List.filter (fun l -> String.trim l <> "")
+              in
+              let cap = if expanded then 200 else 6 in
+              List.filteri (fun i _ -> i < cap) diff_lines
+              |> List.map (fun line ->
+                     let fg =
+                       if String.length line > 0 && line.[0] = '+' then
+                         theme.Tui_theme.diff.highlight_added
+                       else if String.length line > 0 && line.[0] = '-' then
+                         theme.Tui_theme.diff.highlight_removed
+                       else muted
+                     in
+                     row [ ("   " ^ Tui.truncate (max 1 (width - 7)) line, fg) ])
+          | None -> [ row [ ("   No diff provided", muted) ] ]
+        else if request.action = "external_directory" then
+          if lines = [] then []
+          else
+            row [ ("   Patterns", muted) ]
+            :: blank ()
+            :: List.map
+                 (fun line ->
+                   row [ ("   " ^ Tui.truncate (max 1 (width - 7)) line, base) ])
+                 lines
         else
-          [
-            pad_line ("  " ^ option_visible)
-              ("  "
-              ^ (options
-                 |> List.map (fun option ->
-                        let label = Mini_service.permission_label option in
-                        if option = footer.selected then
-                          styled theme.Tui_theme.text_base ("› " ^ label)
-                        else
-                          styled theme.Tui_theme.text_muted ("  " ^ label))
-                 |> String.concat "  "));
-          ]
+          let fg =
+            if
+              List.mem request.action
+                [ "shell"; "bash"; "subagent"; "task" ]
+            then base
+            else muted
+          in
+          List.concat_map
+            (fun line ->
+              Tui_message.wrap (max 1 (width - 7)) line
+              |> List.map (fun part -> row [ ("   " ^ part, fg) ]))
+            lines
       in
-      pad_line title (styled theme.Tui_theme.text_base title)
-      :: resources @ message_lines @ body @ options_line
+      let narrow = width < 80 in
+      let actions =
+        if reject then
+          let hints = "enter confirm  esc cancel" in
+          let input = footer.message in
+          let left = "  " ^ input in
+          let gap =
+            max 1 (width - 1 - Tui.text_width left - Tui.text_width hints - 3)
+          in
+          [
+            blank ~bg:actions_bg
+              ~border_fg:theme.Tui_theme.text_feedback_error.base ();
+            row ~bg:actions_bg
+              ~border_fg:theme.Tui_theme.text_feedback_error.base
+              [
+                (left, base);
+                (String.make gap ' ', base);
+                ("enter ", base);
+                ("confirm  ", muted);
+                ("esc ", base);
+                ("cancel", muted);
+              ];
+            blank ~bg:actions_bg
+              ~border_fg:theme.Tui_theme.text_feedback_error.base ();
+          ]
+        else
+          let options = permission_options_of request in
+          let buttons =
+            List.map
+              (fun option ->
+                let label = Mini_service.permission_label option in
+                " " ^ label ^ " ")
+              options
+          in
+          let buttons_w =
+            List.fold_left (fun a b -> a + Tui.text_width b) 0 buttons
+            + max 0 (List.length buttons - 1)
+          in
+          let hint_text =
+            (if expanded then "ctrl+f minimize" else "ctrl+f fullscreen")
+            ^ "  \u{21c6} select  enter confirm"
+          in
+          let gap =
+            if narrow then 1
+            else max 1 (width - 1 - 2 - buttons_w - Tui.text_width hint_text - 3)
+          in
+          let button_segments =
+            List.concat
+              (List.mapi
+                 (fun i option ->
+                   let label = Mini_service.permission_label option in
+                   let selected = option = footer.selected in
+                   let bg =
+                     if selected then
+                       theme.Tui_theme.background_action_primary.focused
+                     else theme.Tui_theme.background_action_primary.base
+                   in
+                   let fg =
+                     if selected then
+                       theme.Tui_theme.text_action_primary.focused
+                     else theme.Tui_theme.text_action_primary.base
+                   in
+                   (if i = 0 then [] else [ (" ", base, actions_bg) ])
+                   @ [ (" " ^ label ^ " ", fg, bg) ])
+                 options)
+          in
+          let actions_row =
+            let visible = 1 + 2 + buttons_w + gap + Tui.text_width hint_text in
+            styled
+              ~fg:theme.Tui_theme.background_action_primary.focused
+              ~bg:actions_bg "\u{2503}"
+            ^ styled ~bg:actions_bg "  "
+            ^ String.concat ""
+                (List.map
+                   (fun (text, fg, bg) -> styled ~fg ~bg text)
+                   button_segments)
+            ^ styled ~bg:actions_bg (String.make gap ' ')
+            ^ styled ~fg:base ~bg:actions_bg
+                (if expanded then "ctrl+f " else "ctrl+f ")
+            ^ styled ~fg:muted ~bg:actions_bg
+                ((if expanded then "minimize" else "fullscreen") ^ "  ")
+            ^ styled ~fg:base ~bg:actions_bg "\u{21c6} "
+            ^ styled ~fg:muted ~bg:actions_bg "select  "
+            ^ styled ~fg:base ~bg:actions_bg "enter "
+            ^ styled ~fg:muted ~bg:actions_bg "confirm"
+            ^ styled ~bg:actions_bg
+                (String.make (max 0 (width - visible)) ' ')
+          in
+          [ blank ~bg:actions_bg (); actions_row; blank ~bg:actions_bg () ]
+      in
+      let all = header @ body @ [ blank () ] @ actions in
+      if expanded || List.length all <= 15 then all
+      else
+        (* maxHeight 15: body scrolls, header/actions stay *)
+        let head = header in
+        let tail = [ blank () ] @ actions in
+        let room = max 0 (15 - List.length head - List.length tail) in
+        head
+        @ List.filteri (fun i _ -> i < room) body
+        @ tail
 
-(* Keys while the permission footer is up. Left/right (and tab)
-   cycle the options, return runs the selected option (always and
-   reject first move to their confirm stages, permission.shared.ts),
-   esc cancels the always stage back / opens the reject stage, and
-   in the reject stage typing edits the feedback message and return
-   sends the rejection. Ctrl+c rejects outright. *)
-let step_permission state event =
+(* Option under a click: [x] relative to the box left edge,
+   actions row geometry matches permission_lines. *)
+let permission_option_at ~width state x =
+  match state.permission with
+  | None -> None
+  | Some { request; footer; _ } ->
+      if footer.stage = Mini_service.Reject_stage then None
+      else
+        let options = permission_options_of request in
+        let rec go pos = function
+          | [] -> None
+          | option :: rest ->
+              let w =
+                Tui.text_width (Mini_service.permission_label option) + 2
+              in
+              if x >= pos && x < pos + w then Some option
+              else go (pos + w + 1) rest
+        in
+        ignore width;
+        go 3 options
+
+let permission_select state option =
+  match state.permission with
+  | None -> state
+  | Some pending ->
+      {
+        state with
+        permission =
+          Some
+            {
+              pending with
+              footer = { pending.footer with selected = option };
+            };
+      }
+
+(* permission.tsx keys: left/h right/l cycle, return selects
+   (always replies immediately; reject opens the feedback stage
+   only for child sessions), esc/ctrl+c reject (expanded first
+   minimizes), ctrl+f fullscreen toggle. Reject stage: typing,
+   return confirm, esc/ctrl+c cancel back. *)
+let rec step_permission state event =
   match state.permission with
   | None -> (state, Continue)
-  | Some ({ footer; _ } as pending) ->
+  | Some ({ footer; expanded; _ } as pending) ->
       let with_footer footer =
         { state with permission = Some { pending with footer } }
       in
-      let reply reply =
-        ({ state with permission = None }, Permission_reply reply)
+      let reply decision message =
+        ( { state with permission = None },
+          Permission_reply
+            (Mini_service.make_reply footer decision message) )
       in
-      if Tui_notty.is_ctrl 'c' event then
-        match Mini_service.permission_reject footer with
-        | Some r -> reply r
-        | None -> (state, Continue)
+      let child =
+        state.app.tui.Tui.session.Session.parentID <> None
+      in
+      let select option =
+        match option with
+        | Mini_service.Once -> reply Permission.Once None
+        | Mini_service.Always_option -> reply Permission.Always None
+        | Mini_service.Reject_option ->
+            if child then
+              ( with_footer
+                  {
+                    footer with
+                    stage = Mini_service.Reject_stage;
+                    selected = Mini_service.Reject_option;
+                  },
+                Continue )
+            else reply Permission.Reject None
+        | _ -> (state, Continue)
+      in
+      if footer.stage = Mini_service.Reject_stage then
+        if Tui_notty.is_ctrl 'c' event then
+          if footer.message <> "" then
+            (with_footer { footer with message = "" }, Continue)
+          else
+            ( with_footer
+                {
+                  footer with
+                  stage = Mini_service.Permission;
+                  selected = Mini_service.Reject_option;
+                },
+              Continue )
+        else
+          match event with
+          | `Key (`Escape, _) ->
+              ( with_footer
+                  {
+                    footer with
+                    stage = Mini_service.Permission;
+                    selected = Mini_service.Reject_option;
+                  },
+                Continue )
+          | `Key (`Backspace, _) ->
+              ( with_footer
+                  { footer with message = Tui.drop_last_char footer.message },
+                Continue )
+          | _ when Tui_notty.is_return event ->
+              reply Permission.Reject
+                (if String.trim footer.message = "" then None
+                 else Some footer.message)
+          | _ -> (
+              match Tui_notty.text_of_event event with
+              | Some text ->
+                  (with_footer { footer with message = footer.message ^ text },
+                   Continue)
+              | None -> (state, Continue))
+      else if Tui_notty.is_ctrl 'f' event then
+        ( { state with permission = Some { pending with expanded = not expanded } },
+          Continue )
+      else if Tui_notty.is_ctrl 'c' event then
+        if expanded then
+          ({ state with permission = Some { pending with expanded = false } },
+           Continue)
+        else select Mini_service.Reject_option
       else
         match event with
         | `Key (`Escape, _) ->
-            (with_footer (Mini_service.permission_escape footer), Continue)
+            if expanded then
+              ( { state with
+                  permission = Some { pending with expanded = false }
+                },
+                Continue )
+            else select Mini_service.Reject_option
         | `Key (`Arrow `Left, _) ->
-            (with_footer (Mini_service.permission_shift footer (-1)), Continue)
-        | `Key (`Arrow `Right, _) | `Key (`Tab, _) ->
-            (with_footer (Mini_service.permission_shift footer 1), Continue)
-        | _ when Tui_notty.is_return event -> (
-            match footer.stage with
-            | Mini_service.Reject_stage -> (
-                match Mini_service.permission_reject footer with
-                | Some r -> reply r
-                | None -> (state, Continue))
-            | _ -> (
-                let footer, decided =
-                  Mini_service.permission_run footer footer.selected
-                in
-                match decided with
-                | Some r -> reply r
-                | None -> (with_footer footer, Continue)))
-        | `Key (`Backspace, _) when footer.stage = Mini_service.Reject_stage ->
             ( with_footer
-                { footer with message = Tui.drop_last_char footer.message },
+                (let options = permission_options_of pending.request in
+                 let rec idx i = function
+                   | [] -> 0
+                   | o :: _ when o = footer.selected -> i
+                   | _ :: rest -> idx (i + 1) rest
+                 in
+                 let n = List.length options in
+                 {
+                   footer with
+                   selected =
+                     List.nth options ((idx 0 options - 1 + n) mod n);
+                 }),
               Continue )
+        | `Key (`Arrow `Right, _) ->
+            ( with_footer
+                (let options = permission_options_of pending.request in
+                 let rec idx i = function
+                   | [] -> 0
+                   | o :: _ when o = footer.selected -> i
+                   | _ :: rest -> idx (i + 1) rest
+                 in
+                 let n = List.length options in
+                 {
+                   footer with
+                   selected = List.nth options ((idx 0 options + 1) mod n);
+                 }),
+              Continue )
+        | _ when Tui_notty.is_return event -> select footer.selected
         | _ -> (
             match Tui_notty.text_of_event event with
-            | Some text when footer.stage = Mini_service.Reject_stage ->
-                (with_footer { footer with message = footer.message ^ text },
-                 Continue)
+            | Some "h" ->
+                step_permission state (`Key (`Arrow `Left, []))
+            | Some "l" ->
+                step_permission state (`Key (`Arrow `Right, []))
             | _ -> (state, Continue))
 
 (* --- key / terminal-event step --- *)

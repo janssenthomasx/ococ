@@ -1953,7 +1953,7 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(agent_index = 0) ?model_name ?duration ?tokens_per_second ~width
     (message : Message.t) =
   match message with
-  | Message.Assistant { agent; model; error; _ } ->
+  | Message.Assistant { base = msg_base; agent; model; error; _ } ->
       let interrupted =
         match error with
         | Some e -> e.message = "Step interrupted"
@@ -1966,7 +1966,18 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
             let muted = styled ~color theme.Tui_theme.text_muted in
             let base = styled ~color theme.Tui_theme.text_base in
             [
-              "   " ^ muted "You've used today's free messages.";
+              "   "
+              ^ muted
+                  ("You've used today's free messages."
+                  ^
+                  match e.retryAfterMs with
+                  | Some retry ->
+                      " They reset at "
+                      ^ Tui_screens.format_reset_time
+                          (Int64.to_float msg_base.Message.time_created
+                          +. float_of_int retry)
+                      ^ "."
+                  | None -> "");
               "   " ^ muted "Upgrade to OpenCode Go \u{2192} "
               ^ base "/connect" ^ muted " \u{00b7} Switch model \u{2192} "
               ^ base "/models";
