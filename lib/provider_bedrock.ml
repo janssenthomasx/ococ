@@ -1425,6 +1425,51 @@ let fit_thinking_budget budget max_tokens =
 let opt_field name value fields =
   match value with None -> fields | Some v -> fields @ [ (name, v) ]
 
+(* bedrock-mistral-ids: Mistral models on Converse require 9-char
+   alphanumeric toolUseIds (mistral-tool-id.ts projection, shared
+   with Mistral Chat); other models keep ids verbatim. Valid ids
+   are reserved first so hashed projections never collide. *)
+let is_mistral_model model =
+  let model = String.lowercase_ascii model in
+  let needle = "mistral" in
+  let rec go i =
+    i + String.length needle <= String.length model
+    && (String.sub model i (String.length needle) = needle || go (i + 1))
+  in
+  go 0
+
+let project_mistral_tool_ids model messages =
+  if not (is_mistral_model model) then messages
+  else
+    let ids =
+      List.concat_map
+        (function
+          | Assistant { tool_calls; _ } ->
+              List.map (fun (call : Provider_openai.tool_call) -> call.id) tool_calls
+          | Tool_result { id; _ } -> [ id ]
+          | Tool_result_content _ | Assistant_content _ | System _ | User _
+          | User_content _ ->
+              [])
+        messages
+    in
+    let normalize = Provider_mistral.tool_id_normalizer ids in
+    List.map
+      (function
+        | Assistant ({ tool_calls; _ } as assistant) ->
+            Assistant
+              {
+                assistant with
+                tool_calls =
+                  List.map
+                    (fun (call : Provider_openai.tool_call) ->
+                      { call with id = normalize call.id })
+                    tool_calls;
+              }
+        | Tool_result ({ id; _ } as result) ->
+            Tool_result { result with id = normalize id }
+        | other -> other)
+      messages
+
 let body (request : request) =
   let options = request.options in
   let max_tokens =
@@ -1517,7 +1562,8 @@ let body (request : request) =
     ([ ("modelId", str request.model);
        ( "messages",
          Message.Array
-           (lower_messages_cached ~model:request.model message_markers request.messages) ) ]
+           (lower_messages_cached ~model:request.model message_markers
+              (project_mistral_tool_ids request.model request.messages)) ) ]
     |> opt_field "system"
          (if system = [] then None else Some (Message.Array system))
     |> opt_field "inferenceConfig" inference

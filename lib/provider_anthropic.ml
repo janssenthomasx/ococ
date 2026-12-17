@@ -71,6 +71,11 @@ type request = {
   top_k : int option;
   stop_sequences : string list option;
   thinking : thinking option;
+  (* native.thinking verbatim (between_tools / block_binding /
+     display); wins over [thinking] when present. *)
+  native_thinking : Message.json option;
+  (* native.contextManagement verbatim -> context_management. *)
+  native_context_management : Message.json option;
   metadata : Message.json option;
   service_tier : string option;
   output_effort : string option;
@@ -97,6 +102,8 @@ let default_request ?(provider = "anthropic") ~model messages =
     top_k = None;
     stop_sequences = None;
     thinking = None;
+    native_thinking = None;
+    native_context_management = None;
     metadata = None;
     service_tier = None;
     output_effort = None;
@@ -612,6 +619,165 @@ let cache_markers request =
   in
   (tool_markers, system_markers, message_markers)
 
+(* claude-model.ts supportsThinkingBlockBinding: capability override
+   is fed by callers via native thinking; the model-id fallback is
+   Claude >= 5.1 (snapshot dates are not minor versions). *)
+let supports_thinking_block_binding model =
+  match Effort_updates.claude_version model with
+  | Some (_, major, minor) -> major > 5 || (major = 5 && minor >= 1)
+  | None -> false
+
+let thinking_binding_beta = "thinking-binding-controls-2026-08-01"
+
+(* applyThinkingBindingDefault + fitThinking (anthropic-messages.ts):
+   explicit native thinking is preserved, gaining the drop_block
+   default binding on supported models unless thinking is off
+   (disabled / between_tools). *)
+let thinking_json request max_tokens =
+  let base =
+    match request.native_thinking with
+    | Some _ as native -> native
+    | None -> (
+        match request.thinking with
+        | None -> None
+        | Some Adaptive -> Some (obj [ ("type", str "adaptive") ])
+        | Some Disabled -> Some (obj [ ("type", str "disabled") ])
+        | Some (Enabled budget) ->
+            Some
+              (obj
+                 [
+                   ("type", str "enabled");
+                   ( "budget_tokens",
+                     Message.Int (fit_thinking_budget budget max_tokens) );
+                 ]))
+  in
+  let base =
+    match base with
+    | Some (Message.Object fields)
+      when string_field "type" (Message.Object fields) = Some "enabled" -> (
+        match int_field "budget_tokens" (Message.Object fields) with
+        | Some budget ->
+            Some
+              (obj
+                 (List.map
+                    (fun (name, value) ->
+                      if name = "budget_tokens" then
+                        (name, Message.Int (fit_thinking_budget budget max_tokens))
+                      else (name, value))
+                    fields))
+        | None -> base)
+    | other -> other
+  in
+  let is_off =
+    match base with
+    | Some json ->
+        List.mem (string_field "type" json) [ Some "disabled"; Some "between_tools" ]
+    | None -> false
+  in
+  if is_off || not (supports_thinking_block_binding request.model) then base
+  else
+    let fields =
+      match base with
+      | Some (Message.Object fields) -> fields
+      | _ -> [ ("type", str "adaptive") ]
+    in
+    let binding =
+      match List.assoc_opt "block_binding" fields with
+      | Some (Message.Object existing) ->
+          obj
+            (List.filter
+               (fun (name, _) -> name <> "prefix_mismatch_behavior")
+               existing
+            @ [
+                ( "prefix_mismatch_behavior",
+                  Option.value
+                    (List.assoc_opt "prefix_mismatch_behavior" existing)
+                    ~default:(str "drop_block") );
+              ])
+      | _ ->
+          obj [ ("prefix_mismatch_behavior", str "drop_block") ]
+    in
+    Some
+      (obj
+         (List.filter (fun (name, _) -> name <> "block_binding") fields
+         @ [ ("block_binding", binding) ]))
+
+(* requiredBetaHeaders (anthropic-messages.ts): interleaved always;
+   compact when context_management edits or a compaction block is
+   replayed; mid-conversation output config; inline tools; speed;
+   thinking binding. Existing caller betas stay first, deduped. *)
+let required_betas ?existing body =
+  let betas = ref [ "interleaved-thinking-2025-05-14" ] in
+  let messages =
+    match field "messages" body with
+    | Some (Message.Array messages) -> messages
+    | _ -> []
+  in
+  let has_block type_ =
+    List.exists
+      (function
+        | Message.Object fields -> (
+            match List.assoc_opt "content" fields with
+            | Some (Message.Array blocks) ->
+                List.exists
+                  (function
+                    | Message.Object block ->
+                        string_field "type" (Message.Object block) = Some type_
+                    | _ -> false)
+                  blocks
+            | _ -> false)
+        | _ -> false)
+      messages
+  in
+  let requests_compaction =
+    match field "context_management" body with
+    | Some management -> (
+        match field "edits" management with
+        | Some (Message.Array (_ :: _)) -> true
+        | _ -> false)
+    | None -> false
+  in
+  if requests_compaction || has_block "compaction" then
+    betas := !betas @ [ "compact-2026-01-12" ];
+  if
+    List.exists
+      (function
+        | Message.Object fields ->
+            List.assoc_opt "role" fields = Some (str "system")
+            && List.mem_assoc "output_config" fields
+        | _ -> false)
+      messages
+  then betas := !betas @ [ "mid-conversation-output-config-2026-07-01" ];
+  if has_block "tool_addition" || has_block "tool_removal" then
+    betas := !betas @ [ "inline-tools-2026-09-15" ];
+  if field "speed" body <> None then
+    betas := !betas @ [ "fast-mode-2026-02-01" ];
+  (match field "thinking" body with
+  | Some thinking
+    when not
+           (List.mem (string_field "type" thinking)
+              [ Some "disabled"; Some "between_tools" ])
+         && field "block_binding" thinking <> None ->
+      betas := !betas @ [ thinking_binding_beta ]
+  | _ -> ());
+  let existing =
+    match existing with
+    | None -> []
+    | Some header ->
+        String.split_on_char ',' header
+        |> List.map String.trim
+        |> List.filter (fun s -> s <> "")
+  in
+  let seen = ref [] in
+  List.filter
+    (fun beta ->
+      if List.mem beta !seen then false
+      else (
+        seen := beta :: !seen;
+        true))
+    (existing @ !betas)
+  |> String.concat ","
+
 let body request =
   let max_tokens = Option.value request.max_tokens ~default:default_max_tokens in
   let tool_markers, system_markers, message_markers = cache_markers request in
@@ -718,23 +884,12 @@ let body request =
       fields
   in
   let fields =
-    match request.thinking with
+    match thinking_json request max_tokens with
     | None -> fields
-    | Some Adaptive ->
-        fields @ [ ("thinking", obj [ ("type", str "adaptive") ]) ]
-    | Some Disabled ->
-        fields @ [ ("thinking", obj [ ("type", str "disabled") ]) ]
-    | Some (Enabled budget) ->
-        fields
-        @ [
-            ( "thinking",
-              obj
-                [
-                  ("type", str "enabled");
-                  ( "budget_tokens",
-                    Message.Int (fit_thinking_budget budget max_tokens) );
-                ] );
-          ]
+    | Some thinking -> fields @ [ ("thinking", thinking) ]
+  in
+  let fields =
+    opt "context_management" request.native_context_management fields
   in
   let fields =
     opt "output_config"

@@ -3109,7 +3109,8 @@ let native_keys_of_route = function
       ]
   | Alibaba_messages ->
       [ "effort"; "thinking"; "region"; "workspaceID" ]
-  | Openai_chat | Anthropic_messages -> []
+  | Anthropic_messages -> [ "thinking"; "contextManagement" ]
+  | Openai_chat -> []
 
 let body_or_fail = function
   | Ok body -> body
@@ -3309,6 +3310,18 @@ let prepare_inner config (request : Session_runner.request) =
                 top_k = generation_int [ "topK"; "top_k" ] settings overlay;
                 stop_sequences = generation_stop settings overlay;
                 thinking;
+                native_thinking =
+                  Option.map message_json_of_json
+                    (first_some
+                       [ json_field "thinking" overlay;
+                         (match json_field "thinking" settings with
+                          | Some (Json.Object _) as value -> value
+                          | _ -> None) ]);
+                native_context_management =
+                  Option.map message_json_of_json
+                    (first_some
+                       [ json_field "contextManagement" overlay;
+                         json_field "contextManagement" settings ]);
                 metadata =
                   Option.map message_json_of_json
                     (first_some
@@ -3508,7 +3521,15 @@ let prepare_inner config (request : Session_runner.request) =
           [
             (match resolved.route with
              | Anthropic_messages | Alibaba_messages ->
-                 Some Provider_anthropic.headers
+                 Some
+                   [
+                     ("anthropic-version", "2023-06-01");
+                     ( "anthropic-beta",
+                       Provider_anthropic.required_betas
+                         ?existing:
+                           (List.assoc_opt "anthropic-beta" resolved.headers)
+                         body );
+                   ]
              | Openai_chat | Mistral_chat | Cohere_chat | Alibaba_chat ->
                  None);
             Some resolved.headers;

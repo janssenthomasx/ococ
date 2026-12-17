@@ -948,6 +948,26 @@ let body request =
   in
   obj fields
 
+
+(* OpenResponses.lowerConversation: conversation only -- generation
+   settings, native options and tool definitions are excluded. *)
+let lower_conversation request =
+  let stripped =
+    {
+      (default_request ~provider:request.provider ~model:request.model
+         request.messages)
+      with
+      system = request.system;
+    }
+  in
+  match body stripped with
+  | Message.Object fields ->
+      obj
+        (List.filter
+           (fun (name, _) -> name = "model" || name = "input")
+           fields)
+  | other -> other
+
 (* --- usage mapping (mapUsage) --- *)
 
 let map_usage usage_json =
@@ -1991,6 +2011,14 @@ let step_inner parser payload =
             provider_failure ~raw_payload:payload json (name ^ " response failed")
         | Some "error" ->
             provider_failure ~raw_payload:payload json (name ^ " stream error")
+        | None -> (
+            (* Untyped error envelopes decode as error events; other
+               untyped frames are ignored (open-responses-errors). *)
+            match field "error" json with
+            | Some Message.Null | None -> Ok ()
+            | Some _ ->
+                provider_failure ~raw_payload:payload json
+                  (name ^ " stream error"))
         | _ -> Ok ()
       in
       match result with
