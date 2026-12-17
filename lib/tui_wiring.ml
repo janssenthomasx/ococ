@@ -124,22 +124,34 @@ let models_of_catalog ?workspace_name (catalog : Models_catalog.catalog) =
     in
     go 0 preference.recent
   in
-  List.concat_map
-    (fun (snapshot : Models_catalog.snapshot) ->
-      snapshot.models
-      |> List.filter (fun (model : Models_catalog.model_info) ->
-             model.enabled && model.type_ = "chat")
-      |> List.map (fun (model : Models_catalog.model_info) ->
+  (* Model.available order: enabled chat models, newest release
+     first (preferred free first when only free models are
+     available); dialog-model drops deprecated models. The catalog
+     here is already restricted to available providers by the
+     caller (build_data), like the server's model.list. *)
+  let provider_name_of provider_id =
+    match
+      List.find_opt
+        (fun (snapshot : Models_catalog.snapshot) ->
+          snapshot.provider.id = provider_id)
+        catalog
+    with
+    | Some snapshot -> (
+        match workspace_name with
+        | Some workspace
+          when snapshot.provider.id = "opencode"
+               && snapshot.provider.name = "OpenCode" && workspace <> "" ->
+            workspace ^ " / OpenCode"
+        | _ -> snapshot.provider.name)
+    | None -> provider_id
+  in
+  Models_catalog.available_models catalog
+  |> List.filter (fun (model : Models_catalog.model_info) ->
+         model.status <> "deprecated")
+  |> List.map (fun (model : Models_catalog.model_info) ->
              {
                Tui_dialog.provider_id = model.provider_id;
-               provider_name =
-                 (match workspace_name with
-                  | Some workspace
-                    when snapshot.provider.id = "opencode"
-                         && snapshot.provider.name = "OpenCode"
-                         && workspace <> "" ->
-                      workspace ^ " / OpenCode"
-                  | _ -> snapshot.provider.name);
+               provider_name = provider_name_of model.provider_id;
                model_id = model.model_id;
                name = model.name;
                favorite = is_favorite model.provider_id model.model_id;
@@ -150,8 +162,7 @@ let models_of_catalog ?workspace_name (catalog : Models_catalog.catalog) =
                  && List.for_all
                       (fun (cost : Models_catalog.cost) -> cost.input = 0.)
                       model.cost;
-             }))
-    catalog
+             })
 
 (* Agent dialog / cycle list: selectable agents only (primary,
    not hidden), selected default first (Agent.list order). *)
@@ -608,11 +619,43 @@ let tabs_scope_of settings_stored =
 let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_panel
     ?default_model
     ?workspace_name
-    ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
-    ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = []) ?usage_view
+    ?(themes = Tui_themes.empty_registry) ?theme_name ?theme_mode ?screens
+    ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
     ?(mcp_servers = []) ?plugin_failed ?(skills = Tui_dialogs.Loaded [])
     ?(debug_entries = []) ~directory ~catalog ~agents ~store () =
+  (* context/theme.tsx: active theme is config.theme.name or
+     "opencode"; mode is config.theme.mode when dark/light. The
+     settings store carries the same tui.json values, so a theme
+     picked in /themes (or set for the original) is the theme
+     rendered here -- default opencode, whose dialog selection is
+     background.action.primary.focused (dark blue), not the
+     classic theme's orange. *)
+  let setting_string path =
+    match
+      List.find_opt
+        (fun (setting : Tui_dialogs.setting) -> setting.path = path)
+        Tui_dialogs.settings
+    with
+    | Some setting -> (
+        match settings_stored setting with
+        | Some (Tui_dialogs.SString value) when value <> "" -> Some value
+        | _ -> None)
+    | None -> None
+  in
+  let theme_name =
+    match theme_name with
+    | Some name -> name
+    | None -> Option.value (setting_string [ "theme"; "name" ]) ~default:"opencode"
+  in
+  let theme_mode =
+    match theme_mode with
+    | Some mode -> mode
+    | None -> (
+        match setting_string [ "theme"; "mode" ] with
+        | Some "light" -> Tui_theme.Light
+        | _ -> Tui_theme.Dark)
+  in
   let t_models = Unix.gettimeofday () in
   let models = models_of_catalog ?workspace_name catalog in
   timing_log "data_of.models" t_models;

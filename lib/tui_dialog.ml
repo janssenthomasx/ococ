@@ -454,21 +454,75 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
       ~footer_secondary:1
       options
   else
-    let options =
+    (* dialog-model.tsx DialogConnectedModels: Favorites and Recent
+       sections first (excluded from the main list), then
+       sortModelOptions grouping (opencode-go, opencode, provider
+       name, free first within a provider, server order otherwise)
+       with the opencode Free group last. The input list is the
+       server's Model.available order (newest release first). *)
+    let free_group model = model.free && model.provider_id = "opencode" in
+    let category_of model =
+      if free_group model then "Free" else model.provider_name
+    in
+    let item_of ~category ?description model =
+      make_item
+        ~value:(model.provider_id ^ "/" ^ model.model_id)
+        ~title:model.name ~category ?description
+        ~search_description:model.provider_name
+        ?detail:model.detail_text
+        ?footer:(if model.favorite then Some "*" else None)
+        ~search_footer:(if model.favorite then "*" else "")
+        ~search_text:(model.provider_name ^ " " ^ model.model_id)
+        ()
+    in
+    let favorites = List.filter (fun model -> model.favorite) models in
+    let recents =
       models
-      |> List.map (fun model ->
-             make_item
-               ~value:(model.provider_id ^ "/" ^ model.model_id)
-               ~title:model.name
-               ~category:
-                 (if model.free && model.provider_id = "opencode" then "Free"
-                  else model.provider_name)
-               ~search_description:model.provider_name
-               ?detail:model.detail_text
-               ?footer:(if model.favorite then Some "*" else None)
-               ~search_footer:(if model.favorite then "*" else "")
-               ~search_text:(model.provider_name ^ " " ^ model.model_id)
-               ())
+      |> List.filter (fun model ->
+             (not model.favorite) && model.recent_rank <> None)
+      |> List.sort (fun a b ->
+             compare
+               (Option.value a.recent_rank ~default:max_int)
+               (Option.value b.recent_rank ~default:max_int))
+    in
+    let listed =
+      models
+      |> List.filter (fun model ->
+             (not model.favorite) && model.recent_rank = None)
+      |> List.mapi (fun index model -> (index, model))
+      |> List.sort (fun (ia, a) (ib, b) ->
+             let provider_rank model =
+               if model.provider_id = "opencode-go" then 0
+               else if model.provider_id = "opencode" then 1
+               else 2
+             in
+             let rank = compare (provider_rank a) (provider_rank b) in
+             if rank <> 0 then rank
+             else
+               let name = String.compare a.provider_name b.provider_name in
+               if name <> 0 then name
+               else
+                 let free = compare (not a.free) (not b.free) in
+                 if free <> 0 then free else compare ia ib)
+      |> List.map snd
+    in
+    let listed =
+      List.filter (fun model -> not (free_group model)) listed
+      @ List.filter free_group listed
+    in
+    let options =
+      List.map
+        (fun model ->
+          item_of ~category:"Favorites" ~description:model.provider_name
+            model)
+        favorites
+      @ List.map
+          (fun model ->
+            item_of ~category:"Recent" ~description:model.provider_name
+              model)
+          recents
+      @ List.map (fun model -> item_of ~category:(category_of model) model)
+          listed
     in
     create ?theme ?color_enabled ?current ~kind:Model
       ~title:"Select model" ~title_placeholder:"Search models" ~flat:true

@@ -2025,8 +2025,13 @@ type context = {
   store : Session_store.t;
   credentials : Credential.store;
   mutable catalog : Models_catalog.catalog;
-  connected : bool;
-  connected_ids : string list;
+  mutable connected : bool;
+  mutable connected_ids : string list;
+  (* Recompute connection state from the credential store and
+     re-finalize the catalog when it changed (a /connect sign-in
+     during the session must surface the paid models, like the
+     original's reactive integration/model stores). *)
+  refresh_connected : unit -> unit;
   mutable agents : Agent.registry;
   (* Wired subsystems (Cli_wire): formatter service for this
      location, identity token service and goal plugin (built
@@ -2467,13 +2472,14 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
       ~project_id:(Project_id.resolve start) ~entries:config_entries
   in
   Session_deep.attach_snapshot deep config_wire.Config_wire.snapshot;
-  let connected_ids =
+  let connected_ids_of () =
     List.sort_uniq String.compare
       (List.map
          (fun (entry : Credential.entry) -> entry.integration_id)
          (Credential.all credentials))
   in
-  let connected = List.mem Free_models.provider_id connected_ids in
+  let connected_ids = ref (connected_ids_of ()) in
+  let connected = ref (List.mem Free_models.provider_id !connected_ids) in
   (* Catalog: models.dev base through Catalog_fetch (populate /
      refresh / KV cache, offline falls back to cache or empty),
      prepared like the models-dev plugin, configured
@@ -2534,7 +2540,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
       List.fold_left
         (fun catalog (rule : Provider_plugins.Attribution.rule) ->
           let configured =
-            if rule.configured_only then Some connected_ids else None
+            if rule.configured_only then Some !connected_ids else None
           in
           let providers =
             Provider_plugins.Attribution.apply ?configured rule
@@ -2548,7 +2554,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
             catalog providers)
         catalog Provider_plugins.Attribution.rules
     in
-    Free_models.prepare ~getenv:Sys.getenv_opt ~connected catalog
+    Free_models.prepare ~getenv:Sys.getenv_opt ~connected:!connected catalog
   in
   let load_server_plugins agents catalog =
     Cli_wire.load_plugins ~install:!plugin_install_hook
@@ -2556,6 +2562,25 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
         [ paths.config; Filename.concat start ".opencode" ]
       ~config_directory:paths.config ~entries:plugin_entries ~agents
       ~catalog ~commands:seed_commands
+  in
+  (* Pre-finalize catalog the free-model transforms run over;
+     plugin transforms merge into it, catalog refresh replaces it.
+     Kept so a connection change can re-finalize (paid opencode
+     models enable on sign-in, disable on sign-out). *)
+  let merged_base = ref !catalog_base in
+  let ctx_ref = ref None in
+  let refresh_connected () =
+    let ids = connected_ids_of () in
+    if ids <> !connected_ids then begin
+      connected_ids := ids;
+      connected := List.mem Free_models.provider_id ids;
+      match !ctx_ref with
+      | Some ctx ->
+          ctx.connected <- !connected;
+          ctx.connected_ids <- ids;
+          ctx.catalog <- finalize_catalog !merged_base
+      | None -> ()
+    end
   in
   let ctx =
     {
@@ -2565,8 +2590,9 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
       store;
       credentials;
       catalog = finalize_catalog !catalog_base;
-      connected;
-      connected_ids;
+      connected = !connected;
+      connected_ids = !connected_ids;
+      refresh_connected;
       agents;
       formatter = Cli_wire.formatter_of_config ~directory:start config;
       identity_service = ref None;
@@ -2588,12 +2614,15 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
           (Models_catalog.apply_config (Models_catalog.prepare raw) config)
       in
       catalog_base := base;
+      merged_base := base;
       ctx.catalog <- finalize_catalog base);
+  ctx_ref := Some ctx;
   let apply_server_plugins () =
     let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
       load_server_plugins agents !catalog_base
     in
     ctx.agents <- agents;
+    merged_base := catalog;
     ctx.catalog <- finalize_catalog catalog;
     ctx.plugin_commands <- plugin_commands;
     ctx.plugin_default_model <- plugin_default_model;
@@ -2606,6 +2635,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
         (fun () ->
           let base = compute_catalog () in
           catalog_base := base;
+          merged_base := base;
           ctx.catalog <- finalize_catalog base);
   if defer_plugins then
     (* Server plugins (npm install + JS host setup) load off the
@@ -8833,7 +8863,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         })
       registry.Mcp_wiring.servers
   in
-  let workspace_name =
+  let workspace_name () =
     match Credential.active_entry ctx.credentials "opencode" with
     | Some entry -> (
         let metadata =
@@ -8861,6 +8891,8 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
      safe for concurrent builds) *)
   let build_data_mutex = Mutex.create () in
   let build_data_inner ?(light = false) () =
+    (* a /connect sign-in since startup surfaces its models here *)
+    ctx.refresh_connected ();
     let started = Unix.gettimeofday () in
     let result =
     let tokens, cost, _ = Tui_wiring.usage_of_session session in
@@ -8888,7 +8920,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         (match !tui_plugin_panel_hook with
          | Some panel -> panel ()
          | None -> None)
-      ?workspace_name
+      ?workspace_name:(workspace_name ())
       ~catalog:
         (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
            ~connected_ids:ctx.connected_ids ctx.catalog)
@@ -9914,6 +9946,7 @@ let build_connect_executor ctx =
       on_connected =
         Some
           (fun _integration_id state ->
+            ctx.refresh_connected ();
             Tui_app.open_dialog state Tui_app.Models);
       now_ms =
         (fun () -> int_of_float (Unix.gettimeofday () *. 1000.));
