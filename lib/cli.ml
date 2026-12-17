@@ -5347,9 +5347,78 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
   }
 
 
+(* SessionExecution.wake registry: one drain per session at a
+   time, process-global. Shared by serve session.prompt and
+   codemode fetch opencode:// session.prompt (fetch.ts), so an
+   admitted prompt actually runs its turn. *)
+let wake_running : (string, unit) Hashtbl.t = Hashtbl.create 16
+let wake_mutex = Mutex.create ()
+
+(* Compaction wake is wired where the executor is built (serve);
+   codemode fetch reads it through this hook. *)
+let compaction_wake_hook : (string -> unit) option ref = ref None
+
 let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
   stream_turn_depth ?ask ctx ~depth:0 ~overflow_recovered:false ~session
     ~agent_id ~model ~emit
+
+(* Wake a session for an admitted prompt: run its turn beside the
+   caller. A prompt admitted to the session whose turn is already
+   running (codemode fetch from inside that turn) coalesces into
+   the active drain, which reloads history each step. *)
+and wake_session ctx ?current_session_id session_id =
+  if current_session_id = Some session_id then ()
+  else (
+    Mutex.lock wake_mutex;
+    let already = Hashtbl.mem wake_running session_id in
+    if not already then Hashtbl.replace wake_running session_id ();
+    Mutex.unlock wake_mutex;
+    if not already then
+      ignore
+        (Thread.create
+           (fun () ->
+             (try
+                match Session_store.get ctx.store session_id with
+                | None -> ()
+                | Some session ->
+                    let agent_id =
+                      Option.value session.Session.agent
+                        ~default:Session.default_agent
+                    in
+                    let model =
+                      Option.value session.Session.model
+                        ~default:
+                          (Option.value (default_model_ref ctx)
+                             ~default:empty_model_ref)
+                    in
+                    let events = ref [] in
+                    (match
+                       stream_turn ~ask:Permission.wait_reply ctx ~session
+                         ~agent_id ~model
+                         ~emit:(fun event -> events := event :: !events)
+                     with
+                     | Ok () -> (
+                         match
+                           Turn.complete (Turn.fold (List.rev !events))
+                         with
+                         | Ok turn ->
+                             ignore
+                               (Session.add_message session
+                                  (Message.assistant ~agent:agent_id ~model
+                                     ~finish:
+                                       (Turn.finish_reason_to_string
+                                          turn.finish.reason)
+                                     ~tokens:turn.tokens turn.content))
+                         | Error _ -> ())
+                     | Error message ->
+                         Session.record_turn_failure ~agent:agent_id ~model
+                           session message);
+                    persist_session ctx session
+              with _ -> ());
+             Mutex.lock wake_mutex;
+             Hashtbl.remove wake_running session_id;
+             Mutex.unlock wake_mutex)
+           ()))
 
 (* Code Mode execute host for this session: real agent()/llm() over
    child sessions (Codemode_agents_wire) and background-job notice
@@ -5604,6 +5673,11 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
           Server_handlers.make_context ~directory
             ~project_id:(project_id_of directory) ~version
             ~deep:ctx.deep
+            ~prompt_wake:(wake_session ctx ~current_session_id:session.id)
+            ~compaction_wake:(fun session_id ->
+              match !compaction_wake_hook with
+              | Some wake -> wake session_id
+              | None -> ())
             ~config_entries:(Server_seed.entries_json ctx.config_entries)
             ctx.store
         in
@@ -10746,80 +10820,12 @@ let serve_command args =
                     turn beside the server; one turn per session at
                     a time, later prompts are picked up from history
                     by the next wake. *)
-                 let running_sessions = Hashtbl.create 16 in
-                 let running_mutex = Mutex.create () in
-                 let prompt_wake session_id =
-                   Mutex.lock running_mutex;
-                   let already = Hashtbl.mem running_sessions session_id in
-                   if not already then
-                     Hashtbl.replace running_sessions session_id ();
-                   Mutex.unlock running_mutex;
-                   if not already then
-                     ignore
-                       (Thread.create
-                          (fun () ->
-                            (try
-                               match Session_store.get ctx.store session_id with
-                               | None -> ()
-                               | Some session ->
-                                   let agent_id =
-                                     Option.value session.Session.agent
-                                       ~default:Session.default_agent
-                                   in
-                                   let model =
-                                     Option.value session.Session.model
-                                       ~default:
-                                         (Option.value
-                                            (default_model_ref ctx)
-                                            ~default:empty_model_ref)
-                                   in
-                                   let events = ref [] in
-                                   (match
-                                      stream_turn
-                                        ~ask:Permission.wait_reply ctx
-                                        ~session ~agent_id ~model
-                                        ~emit:(fun event ->
-                                          events := event :: !events)
-                                    with
-                                    | Ok () -> (
-                                        match
-                                          Turn.complete
-                                            (Turn.fold
-                                               (List.rev !events))
-                                        with
-                                        | Ok turn ->
-                                            ignore
-                                              (Session.add_message
-                                                 session
-                                                 (Message.assistant
-                                                    ~agent:agent_id
-                                                    ~model
-                                                    ~finish:
-                                                      (Turn
-                                                       .finish_reason_to_string
-                                                         turn.finish
-                                                           .reason)
-                                                    ~tokens:turn.tokens
-                                                    turn.content))
-                                        | Error _ -> ())
-                                    | Error message ->
-                                        (* A failed turn must be visible
-                                           in the session, not swallowed:
-                                           bridges read the reply (or
-                                           the error) from /message.
-                                           Assistant error + Idle failed,
-                                           the original turn-failure
-                                           shape, not a system message. *)
-                                        Session.record_turn_failure
-                                          ~agent:agent_id ~model session
-                                          message);
-                                   persist_session ctx session
-                             with _ -> ());
-                            Mutex.lock running_mutex;
-                            Hashtbl.remove running_sessions session_id;
-                            Mutex.unlock running_mutex)
-                          ())
-                 in
+                 let prompt_wake = wake_session ctx in
+                 compaction_wake_hook :=
+                   Some
+                     (fun session_id ->
+                       Compaction_exec.wake (compaction_executor ctx)
+                         ~session_id ());
                  Server_gap.set_automation_wake
                    Server_gap.default_state prompt_wake;
                  let server_ctx =

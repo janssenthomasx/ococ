@@ -104,6 +104,43 @@ let record_diff collector entry =
 
 let diff_files collector = collector.diff_entries
 
+(* diffs.ts State: saved with a suspended run, restored on resume. *)
+let diff_state collector =
+  (collector.diff_entries, collector.diff_budget)
+
+let restore_diff_collector (entries, budget) =
+  { diff_entries = entries; diff_budget = budget; diff_mutex = Mutex.create () }
+
+(* Per-job collector binding: each execute run/job owns its
+   collector; inner tool changes record into the collector of the
+   thread running that job, so concurrent jobs on one host never
+   mix files. *)
+let thread_collectors : (int, diff_collector) Hashtbl.t = Hashtbl.create 16
+let thread_collectors_mutex = Mutex.create ()
+
+let with_collector collector f =
+  let self = Thread.id (Thread.self ()) in
+  Mutex.lock thread_collectors_mutex;
+  let previous = Hashtbl.find_opt thread_collectors self in
+  Hashtbl.replace thread_collectors self collector;
+  Mutex.unlock thread_collectors_mutex;
+  Fun.protect
+    ~finally:(fun () ->
+      Mutex.lock thread_collectors_mutex;
+      (match previous with
+       | Some collector -> Hashtbl.replace thread_collectors self collector
+       | None -> Hashtbl.remove thread_collectors self);
+      Mutex.unlock thread_collectors_mutex)
+    f
+
+let current_collector () =
+  Mutex.lock thread_collectors_mutex;
+  let found =
+    Hashtbl.find_opt thread_collectors (Thread.id (Thread.self ()))
+  in
+  Mutex.unlock thread_collectors_mutex;
+  found
+
 let diff_entry_json entry =
   Message.Object
     ([ ("file", Message.String entry.file);
@@ -118,29 +155,9 @@ let diff_entry_json entry =
       | Some patch -> [ ("patch", Message.String patch) ]
       | None -> [])
 
-(* file-mutation.ts withLock: one keyed mutex per file path, held
-   from reading the file to writing it, shared across hosts so a
-   Bun.write and an inner edit of the same file cannot interleave. *)
-let mutation_locks : (string, Mutex.t) Hashtbl.t = Hashtbl.create 16
-let mutation_locks_mutex = Mutex.create ()
-
-let with_mutation_lock path f =
-  let key =
-    if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
-    else path
-  in
-  Mutex.lock mutation_locks_mutex;
-  let mutex =
-    match Hashtbl.find_opt mutation_locks key with
-    | Some mutex -> mutex
-    | None ->
-        let mutex = Mutex.create () in
-        Hashtbl.replace mutation_locks key mutex;
-        mutex
-  in
-  Mutex.unlock mutation_locks_mutex;
-  Mutex.lock mutex;
-  Fun.protect ~finally:(fun () -> Mutex.unlock mutex) f
+(* file-mutation.ts withLock: the process-global File_mutation
+   lock, shared with the edit/write/patch tools. *)
+let with_mutation_lock path f = File_mutation.with_path path f
 
 type limits = {
   timeout_ms : int option;
@@ -3808,7 +3825,8 @@ let inputs_of_parsed parsed =
   | Some pairs ->
       Message.Object (List.map (fun (k, v) -> (k, Message.String v)) pairs)
 
-let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings code =
+let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings ?diffs code =
+  (match diffs with Some collector -> host.diffs <- collector | None -> ());
   host.calls <- [];
   host.call_count <- 0;
   match Codemode.parse_input_blocks code with
@@ -3829,9 +3847,11 @@ let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings code =
         match host.limits.timeout_ms with Some t -> t + 5_000 | None -> 600_000
       in
       let response =
-        request host ~timeout_ms "eval"
-          (eval_params ~session_id ~mode ~inputs:(inputs_of_parsed parsed)
-             ?bindings ~seed:host.seed parsed.code)
+        with_collector host.diffs (fun () ->
+            request host ~timeout_ms "eval"
+              (eval_params ~session_id ~mode
+                 ~inputs:(inputs_of_parsed parsed) ?bindings ~seed:host.seed
+                 parsed.code))
       in
       (* Unfinished work is interrupted when the program ends; started
          durable work is cancelled. *)
@@ -3867,6 +3887,8 @@ type suspended_state = {
   (* Snapshot-hook encodings of extension results, by journal seq. *)
   host_values : (string * int * Message.json) list;
   hooked_names : string list;
+  (* diffs.ts State carried across suspend/resume. *)
+  diffs : diff_entry list * int;
 }
 
 type program_outcome =
@@ -3894,6 +3916,7 @@ type program = {
   hooks : hooks;
   snapshot_hooks : (string, snapshot_hook) Hashtbl.t;
   agent_durable : agent_durable option;
+  diffs : diff_collector;
   resume_state : suspended_state option;
   mutex : Mutex.t;
   cond : Condition.t;
@@ -3903,7 +3926,8 @@ type program = {
 
 let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
     ?(session_id = "") ?run_id ?(limits = no_limits) ?bindings
-    ?(hooks = no_hooks) ?(snapshot_hooks = []) ?agent_durable code =
+    ?(hooks = no_hooks) ?(snapshot_hooks = []) ?agent_durable
+    ?(diffs = make_diff_collector ()) code =
   validate_limits limits;
   let run_id = Option.value run_id ~default:(new_run_id ()) in
   {
@@ -3925,6 +3949,7 @@ let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
          snapshot_hooks;
        table);
     agent_durable;
+    diffs;
     resume_state = None;
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -3961,6 +3986,7 @@ let resume_program ~entries ~handler ?api ?mode ?(hooks = no_hooks)
          snapshot_hooks;
        table);
     agent_durable;
+    diffs = restore_diff_collector state.diffs;
     resume_state = Some state;
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -4082,6 +4108,7 @@ and run_program_started program state =
       host.hooks <- program.hooks;
       Hashtbl.iter (set_snapshot_hook host) program.snapshot_hooks;
       host.agent_durable <- program.agent_durable;
+      host.diffs <- program.diffs;
       (* Snapshot hooks decode each saved host value once, restoring
          the journaled result the resumed program replays. *)
       (match state with
@@ -4129,10 +4156,11 @@ and run_program_started program state =
           | None -> 600_000
         in
         let response =
-          request host ~timeout_ms:remaining_ms "eval"
-            (eval_params ~session_id:program.session_id ~mode:program.mode
-               ~inputs:(inputs_of_parsed parsed) ?bindings:program.bindings
-               ~seed:program.seed parsed.code)
+          with_collector program.diffs (fun () ->
+              request host ~timeout_ms:remaining_ms "eval"
+                (eval_params ~session_id:program.session_id
+                   ~mode:program.mode ~inputs:(inputs_of_parsed parsed)
+                   ?bindings:program.bindings ~seed:program.seed parsed.code))
         in
         Mutex.lock program.mutex;
         let status = program.status in
@@ -4223,6 +4251,7 @@ let state_of_run (program : program) (host : host) (run : run_state) started
     host_values;
     hooked_names =
       List.sort_uniq compare (List.map (fun (name, _, _) -> name) host_values);
+    diffs = diff_state program.diffs;
   }
 
 let rec suspend_program ?max_bytes program =
@@ -4413,6 +4442,13 @@ and state_to_json state =
             ("repl", Message.Bool state.mode.Codemode.repl);
             ("subagent", Message.Bool state.mode.Codemode.subagent);
           ] );
+      ( "diffs",
+        Message.Object
+          [
+            ( "files",
+              Message.Array (List.map diff_entry_json (fst state.diffs)) );
+            ("budget", Message.Int (snd state.diffs));
+          ] );
       ("admitted", Message.Int state.admitted);
       ("seed", Message.Int state.seed);
       ("journal", Message.Array (List.map entry_json state.journal));
@@ -4550,6 +4586,44 @@ let state_of_json json =
                 Option.value (field_of item "data") ~default:Message.Null ))
             items
       | _ -> []);
+    diffs =
+      (let diffs_json = Option.value (field "diffs") ~default:Message.Null in
+       let entries =
+         match field_of diffs_json "files" with
+         | Some (Message.Array items) ->
+             List.filter_map
+               (fun item ->
+                 match field_of item "file" with
+                 | Some (Message.String file) ->
+                     let int_field name =
+                       match field_of item name with
+                       | Some (Message.Int n) -> Some n
+                       | _ -> None
+                     in
+                     Some
+                       {
+                         file;
+                         status =
+                           (match field_of item "status" with
+                            | Some (Message.String status) -> status
+                            | _ -> "modified");
+                         additions = int_field "additions";
+                         deletions = int_field "deletions";
+                         patch =
+                           (match field_of item "patch" with
+                            | Some (Message.String patch) -> Some patch
+                            | _ -> None);
+                       }
+                 | _ -> None)
+               items
+         | _ -> []
+       in
+       let budget =
+         match field_of diffs_json "budget" with
+         | Some (Message.Int n) -> n
+         | _ -> diff_max_patch_bytes
+       in
+       (entries, budget));
     hooked_names =
       (match hfield "snapshotHooks" with
       | Some (Message.Array items) ->
@@ -4974,6 +5048,8 @@ type job = {
   mutable completed_at : float option;
   (* cancel tool: quiet cancellation, no notice is delivered. *)
   mutable cancelled : bool;
+  (* Per-job diff collector (diffs.ts): this job's files only. *)
+  diffs : diff_collector;
 }
 
 type job_info = { id : string; session_id : string; started_at : float }
@@ -5057,7 +5133,7 @@ let still_running_text ~wait ?timeout_ms id =
        "Script %s is still running after %s and moved to the background." id
        (waited_text timeout_ms))
 
-let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) code =
+let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs code =
   let id = "cm_" ^ Message.Identifier.ascending () in
   let job =
     {
@@ -5069,6 +5145,7 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) code =
       claimed = false;
       completed_at = None;
       cancelled = false;
+      diffs = Option.value diffs ~default:(make_diff_collector ());
     }
   in
   Mutex.lock jobs_mutex;
@@ -5091,7 +5168,7 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) code =
               (match bindings with
               | Some snap -> restore clone ~mode snap
               | None -> ());
-              let outcome = execute clone ~session_id ~mode code in
+              let outcome = execute clone ~session_id ~mode ~diffs:job.diffs code in
               shutdown clone;
               Some outcome)
             else
@@ -5106,7 +5183,7 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) code =
                     (Hashtbl.fold
                        (fun name hook acc -> (name, hook) :: acc)
                        host.snapshot_hooks [])
-                  ?agent_durable:host.agent_durable code
+                  ?agent_durable:host.agent_durable ~diffs:job.diffs code
               in
               Hashtbl.iter (set_program_tool_kind program) host.kinds;
               if mode.full then register_running_program id program;
@@ -5251,6 +5328,16 @@ let job_status id =
   in
   Mutex.unlock jobs_mutex;
   status
+
+let job_files id =
+  Mutex.lock jobs_mutex;
+  let files =
+    match Hashtbl.find_opt jobs id with
+    | Some job -> diff_files job.diffs
+    | None -> []
+  in
+  Mutex.unlock jobs_mutex;
+  files
 
 type job_snapshot = {
   id : string;
@@ -5797,13 +5884,10 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
 let register_shell_durable host phases =
   set_tool_kind host "shell" (Durable phases)
 
-(* diffs.ts around: inner edit/patch/write changes join the run's
-   collector. The current collector is the one execute_tool reset
-   for this run (hosts are per-session, runs serial per host). *)
-let current_diffs : diff_collector option ref = ref None
-
+(* diffs.ts around: inner edit/patch/write changes join the
+   running job's collector (thread-bound, per-job). *)
 let record_inner_changes name input settled =
-  match !current_diffs with
+  match current_collector () with
   | None -> ()
   | Some collector -> (
       match settled.Tool_loop.outcome with
@@ -5970,8 +6054,7 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
   in
   match field "code" with
   | Some (Message.String code) ->
-      host.diffs <- make_diff_collector ();
-      current_diffs := Some host.diffs;
+      let collector = make_diff_collector () in
       if mode.full && handoff_active () then
         Error Handoff_signal.refused
       else if not mode.full then
@@ -5983,17 +6066,17 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
               (Hashtbl.fold
                  (fun name hook acc -> (name, hook) :: acc)
                  host.snapshot_hooks [])
-            ?agent_durable:host.agent_durable code
+            ?agent_durable:host.agent_durable ~diffs:collector code
         in
         (match run_program program with
-        | Ok (Completed outcome) -> Ok (format_outcome outcome, None, diff_files host.diffs)
+        | Ok (Completed outcome) -> Ok (format_outcome outcome, None, diff_files collector)
         | Ok (Suspended state) ->
             ignore (write_snapshot state);
             Error Handoff_signal.refused
         | Ok Interrupted -> Error Handoff_signal.refused
         | Error error -> Error error.message)
       else if field "background" = Some (Message.Bool true) then
-        let job = start_job host ~session_id ~mode code in
+        let job = start_job host ~session_id ~mode ~diffs:collector code in
         Ok (started_text ~wait job.id, Some job.id, [])
       else
         let timeout_ms =
@@ -6002,7 +6085,7 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
           | Some (Message.Float f) -> Some (int_of_float f)
           | _ -> None
         in
-        let job = start_job host ~session_id ~mode code in
+        let job = start_job host ~session_id ~mode ~diffs:collector code in
         (match
            wait_job
              ~timeout_ms:(Option.value timeout_ms ~default:block_timeout_ms)
@@ -6010,8 +6093,8 @@ let execute_tool (host : host) ~session_id ?(mode = Codemode.plain_mode)
          with
         | Some outcome ->
             ignore (claim_job job.id);
-            Ok (format_outcome outcome, None, diff_files host.diffs)
-        | None -> Ok (still_running_text ~wait ?timeout_ms job.id, Some job.id, diff_files host.diffs))
+            Ok (format_outcome outcome, None, diff_files collector)
+        | None -> Ok (still_running_text ~wait ?timeout_ms job.id, Some job.id, diff_files collector))
   | _ -> Error "execute requires a string code input."
 
 (* Hook so Tool_loop.execute_call dispatches "execute" when a host
@@ -6077,6 +6160,7 @@ let resume_job (host : host) ~session_id ~job_id =
           claimed = false;
           completed_at = None;
           cancelled = false;
+          diffs = restore_diff_collector state.diffs;
         }
       in
       Mutex.lock jobs_mutex;
@@ -6094,6 +6178,7 @@ let resume_job (host : host) ~session_id ~job_id =
                      host.snapshot_hooks [])
                 ?agent_durable:host.agent_durable state
             in
+            let program = { program with diffs = job.diffs } in
             Hashtbl.iter (set_program_tool_kind program) host.kinds;
             if state.mode.full then register_running_program job_id program;
             let result = run_program program in

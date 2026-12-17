@@ -3,8 +3,8 @@
    packages/core/src/tool/patch.txt, patch-grammar.txt,
    packages/util/src/patch.ts and bom.ts,
    packages/core/src/file-mutation.ts in the original tree.
-   The original runs under a per-file mutation lock; this port is
-   single-threaded and sequential, so calls cannot interleave.
+   Runs under the process-global per-file mutation lock
+   (File_mutation), like the original.
    Formatter execution is injected by the caller ([format_file],
    wired from Formatter by Tool_loop). *)
 
@@ -879,7 +879,7 @@ let dedup list =
    settle permission outcomes (tool_loop) raise instead.
    [format_file] mirrors Formatter.file: it may rewrite the file and
    returns whether it formatted it. *)
-let execute ~cwd ~authorize ?(format_file = fun _ -> false) (input : input) =
+let execute_locked ~cwd ~authorize ?(format_file = fun _ -> false) (input : input) =
   if input.patch_text = "" then Error "patchText is required"
   else
     match parse input.patch_text with
@@ -1261,3 +1261,25 @@ let execute ~cwd ~authorize ?(format_file = fun _ -> false) (input : input) =
                                    files);
                           files;
                         })))
+
+(* file-mutation.ts withLock over every target (and move
+   destination), sorted inside File_mutation so concurrent
+   multi-file patches cannot deadlock. *)
+let execute ~cwd ~authorize ?format_file (input : input) =
+  match parse input.patch_text with
+  | Error _ -> execute_locked ~cwd ~authorize ?format_file input
+  | Ok hunks ->
+      let paths =
+        List.concat_map
+          (fun hunk ->
+            let target = Tool_edit.resolve_target ~cwd (hunk_path hunk) in
+            target.Tool_edit.absolute
+            ::
+            (match hunk with
+             | Update { move_path = Some move; _ } ->
+                 [ (Tool_edit.resolve_target ~cwd move).Tool_edit.absolute ]
+             | _ -> []))
+          hunks
+      in
+      File_mutation.with_lock paths (fun () ->
+          execute_locked ~cwd ~authorize ?format_file input)

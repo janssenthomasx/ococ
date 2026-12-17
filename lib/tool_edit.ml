@@ -881,7 +881,7 @@ module Edit = struct
      directory, then edit with the diff preview) and returns whether it
      is allowed, mirroring FileWrite.target/authorize. [allows_read]
      gates the miss hint, which discloses file contents. *)
-  let execute ~cwd ~authorize ?(allows_read = false)
+  let execute_locked ~cwd ~authorize ?(allows_read = false)
       ?(format_file = fun _ -> false) (input : input) =
     if input.old_string = input.new_string then
       Error "No changes to apply: oldString and newString are identical."
@@ -1018,6 +1018,12 @@ module Edit = struct
                         replacements;
                         diff;
                       }))
+  (* file-mutation.ts: the whole read-modify-write holds the
+     process-global per-file lock. *)
+  let execute ~cwd ~authorize ?allows_read ?format_file (input : input) =
+    let target = resolve_target ~cwd input.path in
+    File_mutation.with_path target.absolute (fun () ->
+        execute_locked ~cwd ~authorize ?allows_read ?format_file input)
 end
 
 (* ---------- write tool ---------- *)
@@ -1046,7 +1052,7 @@ module Write = struct
   let permission_requests ~cwd (input : input) =
     permission_requests ~cwd input.path None
 
-  let execute ~cwd ~authorize ?(format_file = fun _ -> false)
+  let execute_locked ~cwd ~authorize ?(format_file = fun _ -> false)
       (input : input) =
     let target = resolve_target ~cwd input.path in
     let external_ok =
@@ -1113,6 +1119,10 @@ module Write = struct
                       existed;
                       diff;
                     }))
+  let execute ~cwd ~authorize ?format_file (input : input) =
+    let target = resolve_target ~cwd input.path in
+    File_mutation.with_path target.absolute (fun () ->
+        execute_locked ~cwd ~authorize ?format_file input)
 end
 
 (* ---------- patch tool identity ---------- *)
