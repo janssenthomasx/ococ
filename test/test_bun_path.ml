@@ -54,11 +54,15 @@ let () =
   let getenv3 = function "HOME" -> Some home2 | _ -> None in
   check "not executable"
     (Bun_path.find ~path:"/nonexistent" ~getenv:getenv3 () = None);
-  (* deps: bun off PATH in ~/.bun/bin satisfies the JS host.
-     Deps uses the real HOME, so point it at the fixture. *)
-  Unix.putenv "HOME" home;
-  check "deps js host" (not (Deps.js_host_missing ~path:(Some "/nonexistent") ()));
-  check "deps bun present" (Deps.bun_present ~path:(Some "/nonexistent") ());
+  (* 0.1.13: deps never reports bun missing (sqrequest bundled);
+     empty PATH first-run list must not mention bun. *)
+  check "deps no bun"
+    (let msg = Deps.first_run_message ~path:(Some "/nonexistent") () in
+     let rec has i =
+       i + 3 <= String.length msg
+       && (String.sub msg i 3 = "bun" || has (i + 1))
+     in
+     not (has 0));
   (* free request detection for the fallback warning *)
   let req body url =
     Provider_transport.make_request ~url ~body ()

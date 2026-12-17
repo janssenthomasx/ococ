@@ -12,5 +12,5 @@ jobs:
         with:
           ocaml-compiler: 4.14.1
       - run: opam install . --deps-only --with-test -y
-      - run: opam exec -- dune build bin/main.exe
+      - run: opam exec -- dune build bin/main.exe sqrequest/sqrequest.exe
       - run: opam exec -- dune runtest

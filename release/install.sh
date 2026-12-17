@@ -348,6 +348,16 @@ download_and_install() {
     fi
     mv "$tmp_dir/package/bin/$binary_name" "$INSTALL_DIR/$installed_binary"
     chmod 755 "$INSTALL_DIR/$installed_binary"
+    # sqrequest ships next to the main binary (0.1.13: no Bun/Node
+    # needed; transport auto-discovery looks beside the exe).
+    sq_name="sqrequest"
+    if [ "$os" = "windows" ]; then
+        sq_name="sqrequest.exe"
+    fi
+    if [ -f "$tmp_dir/package/bin/$sq_name" ]; then
+        mv "$tmp_dir/package/bin/$sq_name" "$INSTALL_DIR/$sq_name"
+        chmod 755 "$INSTALL_DIR/$sq_name"
+    fi
     cleanup_download
 }
 
@@ -359,6 +369,17 @@ install_from_binary() {
     esac
     cp "$binary_path" "$INSTALL_DIR/$installed_binary"
     chmod 755 "$INSTALL_DIR/$installed_binary"
+    # Local install: take a sibling sqrequest when present so the
+    # pair stays together (transport discovery is exe-relative).
+    sq_name="sqrequest"
+    if [ "$installed_binary" = "$APP.exe" ]; then
+        sq_name="sqrequest.exe"
+    fi
+    sq_sibling="$(dirname "$binary_path")/$sq_name"
+    if [ -f "$sq_sibling" ]; then
+        cp "$sq_sibling" "$INSTALL_DIR/$sq_name"
+        chmod 755 "$INSTALL_DIR/$sq_name"
+    fi
 }
 
 install_legacy_shim() {

@@ -88,9 +88,9 @@ four:
   SA-compiled hello-world for comparison: 23KB, but SA's
   sa_io_read is broken on pipe stdin (recvfrom syscall) and
   string/JSON handling would all be hand-rolled byte loops.
-- glibc: currently references up to GLIBC_2.38 symbols from the
-  OCaml runtime; needs the same shims as the main binary
-  (lib/pty_stubs.c precedent) to reach the 2.31 floor.
+- glibc: 2.31 floor shims in sq_stubs.c (same precedent as
+  lib/pty_stubs.c); release/build.sh objdump-checks both
+  binaries and fails above GLIBC_2.31.
 
 ## Build
 

@@ -66,5 +66,5 @@ let () =
             || contains (i + 1))
       in
       assert (contains 0))
-    [ "sqlite3"; "curl"; "zstd"; "ffmpeg"; "git"; "bun or node" ];
+    [ "sqlite3"; "curl"; "zstd"; "ffmpeg"; "git" ];
   print_endline "test_tui_fix ok"

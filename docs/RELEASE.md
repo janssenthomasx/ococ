@@ -101,3 +101,16 @@
   （npm/opencode/homebrew/aur）、Homebrew/AUR/WinGet/Docker 渲染与
   publish_update body；install.sh 进度条与原版同形；build.sh
   target 矩阵校验（版本解析随 cli_wire 修正）。
+
+- 0.1.13 sqrequest 打包：`release/build.sh` 同一 release profile
+  构建 `sqrequest/sqrequest.exe`，与主二进制同放
+  `package/bin/`（`opencode` + `sqrequest`，Windows 加 .exe），
+  两者都 strip、debug 分离（`opencode-<target>.debug` +
+  `sqrequest-<target>.debug`）、glibc 2.31 objdump 校验；
+  standalone archive 同含两者，checksums 覆盖全部产物，
+  package.json bin 含 sqrequest。`install.sh` 下载/本地
+  `--binary` 两路都把 sqrequest 装到主二进制同目录
+  （transport auto 同目录发现优先 sqrequest），`latest.txt`
+  仍由 build.sh 写、install.sh 读。系统无需安装 Bun/Node；
+  `lib/deps.ml` 不再报告 bun 缺失。CI（.github/workflows/
+  test.yml）构建 sqrequest 并跑全量 runtest。

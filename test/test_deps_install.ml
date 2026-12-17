@@ -41,8 +41,8 @@ let () =
   assert (Deps.package_name Deps.Apt "sqlite3" = "sqlite3");
   assert (Deps.package_name Deps.Brew "sqlite3" = "sqlite");
   assert (Deps.package_name Deps.Pacman "rg" = "ripgrep");
-  assert (Deps.package_name Deps.Dnf "bun" = "nodejs");
-  assert (Deps.package_name Deps.Brew "bun" = "node");
+  (* 0.1.13: bun/node are not dependencies (sqrequest bundled) *)
+  assert (Deps.package_name Deps.Dnf "curl" = "curl");
 
   (* 1. first run, interactive, answer n: missing list with
      purposes, prompt, no install, required missing exits *)
@@ -58,7 +58,7 @@ let () =
   assert (contains output "sqlite3 (required) - session and credential database");
   assert (contains output "curl (required) - provider requests and model catalog");
   assert (contains output "ffmpeg (optional) - image resizing");
-  assert (contains output "bun (or node) (optional)");
+  assert (not (contains output "bun"));
   assert (contains output "Install them now? (y/n) ");
   (* marker written: not first run anymore *)
   assert (Sys.file_exists (Deps.marker_path state));
@@ -71,7 +71,7 @@ let () =
   let install _argv =
     List.iter (make_tool bin)
       [ "sqlite3"; "curl"; "zstd"; "gzip"; "ffmpeg"; "git"; "openssl";
-        "rg"; "node" ];
+        "rg" ];
     0
   in
   let result, output, ran =
@@ -83,7 +83,7 @@ let () =
   assert (
     ran
     = [ [ "sudo"; "apt-get"; "install"; "-y"; "sqlite3"; "curl"; "zstd";
-          "gzip"; "ffmpeg"; "git"; "openssl"; "ripgrep"; "nodejs" ] ]);
+          "gzip"; "ffmpeg"; "git"; "openssl"; "ripgrep" ] ]);
   assert (contains output "Running: sudo apt-get install -y sqlite3 curl");
 
   (* 3. non-interactive: no prompt, no block, existing behaviour *)
@@ -103,7 +103,6 @@ let () =
   make_tool bin "sudo";
   make_tool bin "sqlite3";
   make_tool bin "curl";
-  make_tool bin "node";
   ignore (Deps.first_run ~path:(Some bin) ~state_dir:state ());
   let result, output, ran =
     run_gate ~bin ~state ~interactive:true ~answer:(Some "y") ~euid:1000 ()
@@ -143,7 +142,7 @@ let () =
    | [ "brew" :: "install" :: pkgs ] ->
        assert (List.mem "sqlite" pkgs);
        assert (List.mem "ripgrep" pkgs);
-       assert (List.mem "node" pkgs)
+       assert (not (List.mem "node" pkgs))
    | _ -> assert false);
 
   (* 7. install failure: message shown, required still gates *)

@@ -7,9 +7,11 @@
    required: sqlite3 (session/credential DB), curl (provider
    transport, catalog, OAuth).
    optional: zstd/gzip (body compression; plain fallback), ffmpeg
-   (image resize), git (project/worktree/snapshot), bun|node
-   (codemode/plugin JS host), openssl (AWS/GCP credential signing),
-   rg (grep tool fast path), bash/sh (shell tool). *)
+   (image resize), git (project/worktree/snapshot), openssl
+   (AWS/GCP credential signing), rg (grep tool fast path),
+   bash/sh (shell tool). Bun/Node are NOT dependencies (0.1.13):
+   provider requests run through the bundled sqrequest program
+   next to the executable, so deps never reports bun missing. *)
 
 type dep = { name : string; purpose : string; required : bool }
 
@@ -47,18 +49,6 @@ let present ?path name = Option.is_some (find_in_path ?path name)
 let missing ?path deps =
   List.filter (fun dep -> not (present ?path dep.name)) deps
 
-(* bun or node: either satisfies the JS host. Bun is also looked
-   up in its well-known install locations (Bun_path), matching
-   the provider transport, so deps does not report bun missing
-   when ~/.bun/bin/bun exists off PATH. *)
-let bun_present ?path () =
-  Bun_path.present
-    ?path:(match path with Some (Some p) -> Some p | _ -> None)
-    ()
-
-let js_host_missing ?path () =
-  not (bun_present ?path () || present ?path "node")
-
 (* Package managers we can drive for the install prompt. Detection
    order matches the manual hint below. *)
 type manager = Apt | Brew | Pacman | Dnf
@@ -70,15 +60,10 @@ let detect_manager ?path () =
   else if present ?path "dnf" then Some Dnf
   else None
 
-(* Tool name -> package name per manager. The JS host installs node
-   (bun is not in the system repositories; the first-run list notes
-   free models need bun). *)
+(* Tool name -> package name per manager. *)
 let package_name manager name =
   match (manager, name) with
   | _, "rg" -> "ripgrep"
-  | Apt, "bun" -> "nodejs"
-  | Brew, "bun" -> "node"
-  | (Pacman | Dnf), "bun" -> "nodejs"
   | Apt, "sqlite3" -> "sqlite3"
   | _, "sqlite3" -> "sqlite"
   | _, name -> name
@@ -117,10 +102,7 @@ let install_argv ?path ~euid manager names =
 let check ?path () =
   let missing_required = missing ?path required_deps in
   let missing_optional = missing ?path optional_deps in
-  let optional_names =
-    List.map (fun d -> d.name) missing_optional
-    @ if js_host_missing ?path () then [ "bun (or node)" ] else []
-  in
+  let optional_names = List.map (fun d -> d.name) missing_optional in
   if missing_required <> [] then
     let lines =
       [ "opencode: missing required system dependencies:" ]
@@ -154,10 +136,8 @@ let first_run_message ?path ?(hint = true) () =
       (if dep.required then "required" else "optional")
       dep.purpose
   in
-  let js_ok = not (js_host_missing ?path ()) in
   let missing_names =
     List.map (fun d -> d.name) (missing ?path (required_deps @ optional_deps))
-    @ if js_ok then [] else [ "bun" ]
   in
   String.concat "\n"
     ([
@@ -165,11 +145,6 @@ let first_run_message ?path ?(hint = true) () =
      ]
     @ List.map line required_deps
     @ List.map line optional_deps
-    @ [
-        Printf.sprintf
-          "  [%s] bun or node (optional) - codemode/plugin JS host; bun also carries provider requests (free models need it)"
-          (if js_ok then "installed" else "missing");
-      ]
     @
     if missing_names = [] then [ "All dependencies are installed." ]
     else if not hint then []
@@ -208,18 +183,7 @@ let first_run ?path ~state_dir () =
    keeps the plain check behaviour above. Dependencies are never
    bundled. IO is injected for tests. *)
 
-let js_dep =
-  {
-    name = "bun";
-    purpose =
-      "codemode/plugin JS host; bun also carries provider requests \
-       (free models need it)";
-    required = false;
-  }
-
-let missing_all ?path () =
-  missing ?path (required_deps @ optional_deps)
-  @ if js_host_missing ?path () then [ js_dep ] else []
+let missing_all ?path () = missing ?path (required_deps @ optional_deps)
 
 let missing_list_message deps =
   String.concat "\n"
@@ -227,7 +191,7 @@ let missing_list_message deps =
      :: List.map
           (fun d ->
             Printf.sprintf "  %s (%s) - %s"
-              (if d.name = "bun" then "bun (or node)" else d.name)
+              d.name
               (if d.required then "required" else "optional")
               d.purpose)
           deps)
