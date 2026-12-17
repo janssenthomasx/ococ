@@ -2791,12 +2791,48 @@ let anthropic_system (request : Session_runner.request) =
 
 (* ---------- request construction ---------- *)
 
-let output_limit resolved =
-  let requested =
-    if resolved.model.limit_output > 0 then resolved.model.limit_output
-    else 32_000
+(* fitOutput cap for a compaction summary call in flight
+   (compaction.ts fitOutput), shared by the legacy and extended
+   routes: a summary on a chat/messages model must honour it too,
+   or the summary request itself overflows. *)
+let output_cap : int option ref = ref None
+
+let apply_output_cap = function
+  | Some value -> (
+      match !output_cap with
+      | Some cap -> Some (min cap value)
+      | None -> Some value)
+  | None -> !output_cap
+
+(* model-request.ts outputLimit: the catalog output limit fitted to
+   the room the prompt leaves in the context window (primary keeps
+   WINDOW_HEADROOM). Without the fit, a model whose output limit
+   equals its context (262144/262144) sends max_tokens=256000 and
+   the provider rejects even a tiny prompt: requested = input +
+   max_new_tokens exceeds the context. *)
+let fitted_output_limit ~kind ~tools (model : Models_catalog.model_info)
+    (request : Session_runner.request) =
+  let limit =
+    {
+      Compaction.context = model.limit_context;
+      input = Option.value model.limit_input ~default:0;
+      output = model.limit_output;
+    }
   in
-  min requested 256_000
+  let estimate =
+    Compaction.estimate_prompt ~system:request.system
+      ~tools:
+        (List.map
+           (fun (tool : Provider_openai.tool) ->
+             tool.name ^ tool.description
+             ^ Provider_openai.json_to_string tool.input_schema)
+           tools)
+      ~model:request.model
+      (Compaction.window_entries request.history)
+  in
+  Compaction.output_limit ~input_tokens:estimate
+    ~headroom:(if kind = "primary" then 0.01 else 0.)
+    limit
 
 let generation_int names settings body =
   List.find_map
@@ -3232,18 +3268,6 @@ let prepare_inner config (request : Session_runner.request) =
       let paths = config.attachment_paths request.history in
       let settings = resolved.settings in
       let overlay = resolved.body_overlay in
-      let max_tokens =
-        match
-          generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]
-            settings overlay
-        with
-        | Some value when value > 0 -> Some value
-        | _ ->
-            if config.request_kind = "title"
-               || config.request_kind = "generate"
-            then None
-            else Some (output_limit resolved)
-      in
       let temperature =
         if resolved.model.capabilities.temperature = Some false then None
         else generation_float [ "temperature" ] settings overlay
@@ -3260,6 +3284,22 @@ let prepare_inner config (request : Session_runner.request) =
                else None)
             ~model_id:resolved.model.model_id config.tools
         else []
+      in
+      let max_tokens =
+        apply_output_cap
+          (match
+             generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]
+               settings overlay
+           with
+           | Some value when value > 0 -> Some value
+           | _ ->
+               if config.request_kind = "title"
+                  || config.request_kind = "generate"
+               then None
+               else
+                 Some
+                   (fitted_output_limit ~kind:config.request_kind ~tools
+                      resolved.model request))
       in
       let body =
         match resolved.route with

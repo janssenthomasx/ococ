@@ -1108,7 +1108,7 @@ let strip_hosted_overlay overlay =
    (compaction.ts fitOutput): the request's output limit lowered to
    the room the summary request leaves. Synchronous callers set it
    around stream and clear it after. *)
-let output_cap : int option ref = ref None
+let output_cap = RP.output_cap
 
 (* plugin/verbosity.ts hook: known OpenAI Responses models default
    textVerbosity low unless options/settings/variant set it. *)
@@ -1127,24 +1127,23 @@ let body_of config (request : Session_runner.request) resolved =
   let settings = resolved.settings in
   let overlay = resolved.body_overlay in
   let max_tokens =
-    match
-      RP.generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]
-        settings overlay
-    with
-    | Some value when value > 0 -> Some value
-    | _ ->
-        Some
-          (min
-             (if resolved.model.limit_output > 0 then
-                resolved.model.limit_output
-              else 32_000)
-             256_000)
-  in
-  let max_tokens =
-    match (!output_cap, max_tokens) with
-    | Some cap, Some value -> Some (min cap value)
-    | Some cap, None -> Some cap
-    | None, value -> value
+    RP.apply_output_cap
+      (match
+         RP.generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]
+           settings overlay
+       with
+       | Some value when value > 0 -> Some value
+       | _ ->
+           if config.RP.request_kind = "title"
+              || config.RP.request_kind = "generate"
+           then None
+           else
+             Some
+               (RP.fitted_output_limit ~kind:config.RP.request_kind
+                  ~tools:
+                    (if resolved.model.capabilities.tools then config.RP.tools
+                     else [])
+                  resolved.model request))
   in
   let temperature =
     if resolved.model.capabilities.temperature = Some false then None
