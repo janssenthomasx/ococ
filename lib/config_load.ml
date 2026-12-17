@@ -1894,6 +1894,285 @@ let normalize_legacy value =
                set "enterprise"
                  (Json.Object (List.remove_assoc "url" fields)))
        | _ -> ());
+      (* --- deep schemas: experimental / agents / providers
+         (schema/config/{experimental,agent,provider}.ts).
+         Invalid leaves drop with a diagnostic, siblings stay;
+         unknown keys are kept (StructWithRest / passthrough). --- *)
+      let nonneg_int = function
+        | Json.Number text -> (
+            match float_of_string_opt text with
+            | Some value -> value >= 0. && Float.is_integer value
+            | None -> false)
+        | _ -> false
+      in
+      let number_leaf = function Json.Number _ -> true | _ -> false in
+      let string_array = function
+        | Json.Array items ->
+            List.for_all (function Json.String _ -> true | _ -> false) items
+        | _ -> false
+      in
+      let string_record = function
+        | Json.Object fields ->
+            List.for_all
+              (fun (_, v) -> match v with Json.String _ -> true | _ -> false)
+              fields
+        | _ -> false
+      in
+      let selection_leaf = function
+        | Json.String text -> String.contains text '/'
+        | Json.Object fields ->
+            (match List.assoc_opt "providerID" fields with
+             | Some (Json.String _) -> true
+             | _ -> false)
+            && (match
+                  ( List.assoc_opt "modelID" fields,
+                    List.assoc_opt "model" fields )
+                with
+                | Some (Json.String _), _ | _, Some (Json.String _) -> true
+                | _ -> false)
+        | _ -> false
+      in
+      (match get "experimental" with
+       | Some (Json.Object experimental) ->
+           let flag_keys =
+             [ "portable_shell_scanner"; "codemode_vm"; "session_tools";
+               "all_flags"; "part_rows"; "todo"; "media_blob";
+               "session_asset"; "artifacts"; "console_watches";
+               "model_promotions"; "model_speeds"; "full_codemode";
+               "codemode_wait"; "subagent_join"; "codemode_repl";
+               "codemode_shell_timeout"; "codemode_agents"; "machines";
+               "home_memory"; "project_overlay"; "opencode_api";
+               "idle_compaction"; "compaction_jobs"; "sqlite_fts";
+               "portkey"; "bifrost"; "gateway_discovery";
+               "identity_status"; "browser_stream_tunnel"; "rich_media";
+               "mcp_apps"; "no_project"; "sidebar_multi_select";
+               "env_secrets" ]
+           in
+           let generate video = function
+             | Json.Bool _ -> true
+             | Json.Object fields ->
+                 (match List.assoc_opt "model" fields with
+                  | None -> true
+                  | Some value -> selection_leaf value)
+                 && ((not video)
+                     || match List.assoc_opt "duration" fields with
+                        | None -> true
+                        | Some value -> positive_int value)
+             | _ -> false
+           in
+           let experimental =
+             leaf_filter [ "experimental" ]
+               (List.map (fun k -> (k, bool_leaf)) flag_keys
+               @ [ ("video_generate", generate true);
+                   ("image_generate", generate false);
+                   ("subagent_depth", nonneg_int);
+                   ( "location_idle_timeout",
+                     fun v -> v = Json.Bool false || string_leaf v );
+                   ( "machine_relays",
+                     fun v ->
+                       v = Json.Bool false
+                       || match v with
+                          | Json.Array items ->
+                              List.for_all
+                                (function
+                                  | Json.String url ->
+                                      String.starts_with ~prefix:"http://" url
+                                      || String.starts_with
+                                           ~prefix:"https://" url
+                                  | _ -> false)
+                                items
+                          | _ -> false ) ])
+               experimental
+           in
+           if experimental = [] then remove "experimental"
+           else set "experimental" (Json.Object experimental)
+       | _ -> ());
+      (match get "agents" with
+       | Some (Json.Object entries) ->
+           let color_leaf = function
+             | Json.String text ->
+                 String.length text = 7 && text.[0] = '#'
+                 && String.for_all
+                      (fun c ->
+                        (c >= '0' && c <= '9')
+                        || (c >= 'a' && c <= 'f')
+                        || (c >= 'A' && c <= 'F'))
+                      (String.sub text 1 6)
+             | _ -> false
+           in
+           let entries =
+             List.filter_map
+               (fun (name, entry) ->
+                 match entry with
+                 | Json.Object fields ->
+                     Some
+                       ( name,
+                         Json.Object
+                           (leaf_filter [ "agents"; name ]
+                              [ ("model", selection_leaf);
+                                ("system", string_leaf);
+                                ("description", string_leaf);
+                                ( "mode",
+                                  fun v ->
+                                    List.mem v
+                                      [ Json.String "subagent";
+                                        Json.String "primary";
+                                        Json.String "all" ] );
+                                ("hidden", bool_leaf);
+                                ("color", color_leaf);
+                                ("steps", positive_int);
+                                ("disabled", bool_leaf);
+                                ( "permissions",
+                                  function
+                                  | Json.Array _ -> true | _ -> false ) ]
+                              fields) )
+                 | _ ->
+                     diagnose Invalid [ "agents"; name ]
+                       "skipped malformed recognized value";
+                     None)
+               entries
+           in
+           set "agents" (Json.Object entries)
+       | _ -> ());
+      (match get "providers" with
+       | Some (Json.Object entries) ->
+           let model_entry provider name entry =
+             match entry with
+             | Json.Object fields ->
+                 let fields =
+                   leaf_filter [ "providers"; provider; "models"; name ]
+                     [ ("name", string_leaf); ("package", string_leaf);
+                       ("family", string_leaf); ("modelID", string_leaf);
+                       ("disabled", bool_leaf);
+                       ( "releaseDate",
+                         function
+                         | Json.String text ->
+                             let n = String.length text in
+                             (n = 7 || n = 10)
+                             && String.for_all
+                                  (fun c ->
+                                    (c >= '0' && c <= '9') || c = '-')
+                                  text
+                         | _ -> false );
+                       ("headers", string_record);
+                       ( "body",
+                         function Json.Object _ -> true | _ -> false ) ]
+                     fields
+                 in
+                 let fields =
+                   match List.assoc_opt "limit" fields with
+                   | Some (Json.Object limit) ->
+                       ( "limit",
+                         Json.Object
+                           (leaf_filter
+                              [ "providers"; provider; "models"; name;
+                                "limit" ]
+                              [ ("context", nonneg_int);
+                                ("input", nonneg_int);
+                                ("output", nonneg_int) ]
+                              limit) )
+                       :: List.remove_assoc "limit" fields
+                   | Some _ ->
+                       diagnose Invalid
+                         [ "providers"; provider; "models"; name; "limit" ]
+                         "skipped malformed recognized value";
+                       List.remove_assoc "limit" fields
+                   | None -> fields
+                 in
+                 let cost_ok = function
+                   | Json.Object cost ->
+                       (match List.assoc_opt "input" cost with
+                        | Some v -> number_leaf v
+                        | None -> false)
+                       && (match List.assoc_opt "output" cost with
+                          | Some v -> number_leaf v
+                          | None -> false)
+                   | _ -> false
+                 in
+                 let fields =
+                   match List.assoc_opt "cost" fields with
+                   | Some (Json.Array costs) ->
+                       if List.for_all cost_ok costs then fields
+                       else begin
+                         diagnose Invalid
+                           [ "providers"; provider; "models"; name; "cost" ]
+                           "skipped malformed recognized value";
+                         List.remove_assoc "cost" fields
+                       end
+                   | Some cost ->
+                       if cost_ok cost then fields
+                       else begin
+                         diagnose Invalid
+                           [ "providers"; provider; "models"; name; "cost" ]
+                           "skipped malformed recognized value";
+                         List.remove_assoc "cost" fields
+                       end
+                   | None -> fields
+                 in
+                 Some (name, Json.Object fields)
+             | _ ->
+                 diagnose Invalid [ "providers"; provider; "models"; name ]
+                   "skipped malformed recognized value";
+                 None
+           in
+           let entries =
+             List.filter_map
+               (fun (name, entry) ->
+                 match entry with
+                 | Json.Object fields ->
+                     let fields =
+                       leaf_filter [ "providers"; name ]
+                         [ ("canonical", string_leaf);
+                           ("name", string_leaf); ("env", string_array);
+                           ("package", string_leaf);
+                           ("identity", string_leaf);
+                           ("headers", string_record);
+                           ( "body",
+                             function Json.Object _ -> true | _ -> false );
+                           ( "discovery",
+                             function
+                             | Json.Object d ->
+                                 (match List.assoc_opt "format" d with
+                                  | Some
+                                      (Json.String
+                                         ("openai" | "openrouter" | "litellm")) ->
+                                      true
+                                  | _ -> false)
+                                 && (match List.assoc_opt "path" d with
+                                     | None -> true
+                                     | Some (Json.String path) ->
+                                         String.length path > 0
+                                         && path.[0] = '/'
+                                         && not (String.contains path ' ')
+                                     | Some _ -> false)
+                             | _ -> false ) ]
+                         fields
+                     in
+                     let fields =
+                       match List.assoc_opt "models" fields with
+                       | Some (Json.Object models) ->
+                           ( "models",
+                             Json.Object
+                               (List.filter_map
+                                  (fun (mname, mentry) ->
+                                    model_entry name mname mentry)
+                                  models) )
+                           :: List.remove_assoc "models" fields
+                       | Some _ ->
+                           diagnose Invalid [ "providers"; name; "models" ]
+                             "skipped malformed recognized value";
+                           List.remove_assoc "models" fields
+                       | None -> fields
+                     in
+                     Some (name, Json.Object fields)
+                 | _ ->
+                     diagnose Invalid [ "providers"; name ]
+                       "skipped malformed recognized value";
+                     None)
+               entries
+           in
+           set "providers" (Json.Object entries)
+       | _ -> ());
       (Json.Object !fields, List.rev !diagnostics)
   | _ ->
       ( Json.Object [],

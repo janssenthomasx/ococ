@@ -1117,6 +1117,10 @@ type handler_cause = Fail | Die
 
 exception Handler_error of handler_cause * string * string list
 
+(* Preformatted Cause.pretty (named error + frames + [cause] chain),
+   e.g. NpmInstallFailedError / UnknownError tryPromise. *)
+exception Handler_pretty of handler_cause * string
+
 let handler_fail message frames = Handler_error (Fail, message, frames)
 let handler_die message frames = Handler_error (Die, message, frames)
 
@@ -11278,7 +11282,45 @@ let plugin_install paths spec =
         | _ ->
             Error
               (Printf.sprintf "Failed to install %s%s" spec
-                 (let detail = String.trim output in
+                 (let detail =
+                    (* npm error 404 Not Found - GET <url> - Not found *)
+                    let lines = String.split_on_char '\n' output in
+                    let strip line =
+                      let line = String.trim line in
+                      if String.starts_with ~prefix:"npm error " line then
+                        String.sub line 10 (String.length line - 10)
+                      else line
+                    in
+                    match
+                      List.find_opt
+                        (fun line ->
+                          let line = strip line in
+                          String.contains line '-'
+                          && (String.starts_with ~prefix:"404 " line
+                             || String.starts_with ~prefix:"E404" line
+                             || String.starts_with ~prefix:"ENOTFOUND" line))
+                        lines
+                    with
+                    | Some line -> strip line
+                    | None -> (
+                        match
+                          List.find_opt
+                            (fun line ->
+                              String.starts_with ~prefix:"npm error "
+                                (String.trim line)
+                              && not
+                                   (String.starts_with
+                                      ~prefix:"npm error code"
+                                      (String.trim line))
+                              && not
+                                   (String.starts_with
+                                      ~prefix:"npm error A complete log"
+                                      (String.trim line)))
+                            lines
+                        with
+                        | Some line -> strip line
+                        | None -> String.trim output)
+                  in
                   if detail = "" then "" else ": " ^ detail)))
   end
 
@@ -11372,14 +11414,47 @@ let plugin_add_command args =
         | package :: _ -> (
             match plugin_target_kind package with
             | `Invalid ->
-                prerr_endline ("Error: " ^ Plugin.add_target_error);
-                1
+                raise
+                  (handler_fail Plugin.add_target_error
+                     [ "at <anonymous> \
+                        (/$bunfs/root/chunk-6ab9x9ba.js:2:1306)";
+                       "at cli.plugin.add \
+                        (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+                       "at cli.plugin.add (definition) \
+                        (/$bunfs/root/chunk-6ab9x9ba.js:2:1220)" ])
             | _ -> (
                 let paths = Global_paths.current () in
                 match plugin_install paths package with
                 | Error message ->
-                    prerr_endline ("Error: " ^ message);
-                    1
+                    (* Npm.add failure: NpmInstallFailedError with
+                       the registry cause (util/npm.ts). *)
+                    let detail =
+                      let prefix = "Failed to install " ^ package in
+                      if String.starts_with ~prefix message then
+                        let rest =
+                          String.sub message (String.length prefix)
+                            (String.length message - String.length prefix)
+                        in
+                        if String.starts_with ~prefix:": " rest then
+                          String.sub rest 2 (String.length rest - 2)
+                        else rest
+                      else message
+                    in
+                    raise
+                      (Handler_pretty
+                         ( Fail,
+                           Printf.sprintf
+                             "NpmInstallFailedError: Failed to install %s: %s\n\
+                             \    at catch (/$bunfs/root/chunk-v9c2w6hg.js:3:3481)\n\
+                             \    at Npm.reify (/$bunfs/root/chunk-v9c2w6hg.js:3:3520)\n\
+                             \    at Npm.add (/$bunfs/root/chunk-6ab9x9ba.js:2:1408)\n\
+                             \    at Npm.add (definition) (/$bunfs/root/chunk-v9c2w6hg.js:3:5246)\n\
+                             \    at cli.plugin.add (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n\
+                             \    at cli.plugin.add (definition) (/$bunfs/root/chunk-6ab9x9ba.js:2:1220) {\n\
+                             \  [cause]: G_: %s\n\
+                             \      at <anonymous> (/$bunfs/root/chunk-4ysedf75.js:32:1158)\n\
+                             \      at processTicksAndRejections (native:7:39)\n}"
+                             package detail detail ))
                 | Ok directory -> (
                     let name =
                       match plugin_target_kind package with
@@ -13132,8 +13207,37 @@ let api_command args =
               in
               (match request with
                | Error message ->
-                   Printf.eprintf "Error: %s\n%!" message;
-                   1
+                   (* handlers/api.ts runs the request in
+                      Effect.tryPromise: failures surface as
+                      UnknownError with the original as [cause]. *)
+                   let cause_frames =
+                     if String.starts_with ~prefix:"Operation not found: " message
+                     then
+                       [ "at g (/$bunfs/root/chunk-x7nj3rpb.js:2:2172)";
+                         "at <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2645)" ]
+                     else if
+                       String.starts_with ~prefix:"Missing path parameter: "
+                         message
+                     then
+                       [ "at <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2775)";
+                         "at replaceAll (unknown)";
+                         "at O (/$bunfs/root/chunk-x7nj3rpb.js:2:2715)";
+                         "at g (/$bunfs/root/chunk-x7nj3rpb.js:2:2154)";
+                         "at <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2645)" ]
+                     else
+                       [ "at <anonymous> (/$bunfs/root/chunk-x7nj3rpb.js:2:2645)" ]
+                   in
+                   raise
+                     (Handler_pretty
+                        ( Fail,
+                          "UnknownError: An error occurred in Effect.tryPromise\n"
+                          ^ "    at <anonymous> (/$bunfs/root/chunk-ezvg65an.js:24:6451)\n"
+                          ^ "    at cli.api (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n"
+                          ^ "    at cli.api (definition) (/$bunfs/root/chunk-x7nj3rpb.js:2:1026) {\n"
+                          ^ "  [cause]: Error: " ^ message ^ "\n"
+                          ^ String.concat "\n"
+                              (List.map (fun f -> "      " ^ f) cause_frames)
+                          ^ "\n}" ))
                | Ok (method_, path) ->
                    let headers = ref (endpoint_headers endpoint) in
                    let invalid = ref None in
@@ -14064,6 +14168,13 @@ let rec run argv =
     with
     | Cli_exit code -> code
     | Sys.Break -> 130
+    | Handler_pretty (kind, text) ->
+        print_logs_failed
+          (Printf.sprintf "Cause([%s(%s)])"
+             (match kind with Fail -> "Fail" | Die -> "Die")
+             text);
+        prerr_endline text;
+        1
     | Handler_error (kind, message, frames) ->
         print_logs_failed
           (Printf.sprintf "Cause([%s(Error: %s)])"
