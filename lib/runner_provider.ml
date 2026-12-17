@@ -2039,7 +2039,7 @@ let user_parts ?paths (message : Message.t) =
   | _ -> None
 
 let openai_messages ?paths ?(exclude_result_ids = [])
-    (request : Session_runner.request) =
+    ?(keep_effort_markers = false) (request : Session_runner.request) =
   let system =
     match List.filter (fun text -> text <> "") request.system with
     | [] -> []
@@ -2092,8 +2092,13 @@ let openai_messages ?paths ?(exclude_result_ids = [])
                         { id; content = parts }
                   | None -> Provider_openai.Tool_result { id; content })
                 results
-        | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
-        | Message.Compaction _ ->
+        | Message.ModelSelected _ as message ->
+            if keep_effort_markers then
+              match Provider3_wire.effort_marker message request.model with
+              | Some (effort, _) -> [ Provider_openai.Effort_update effort ]
+              | None -> []
+            else []
+        | Message.AgentSelected _ | Message.Idle _ | Message.Compaction _ ->
             [])
       (Compaction.window_history request.history)
   in
@@ -3002,6 +3007,8 @@ let prepare_inner config (request : Session_runner.request) =
               Provider3_wire.effort_plan
                 ~protocol:Effort_updates.Anthropic_messages
                 ~model_id:resolved.model.model_id
+                ?updates_override:
+                  (Provider3_wire.effort_override resolved.model settings)
                 ?thinking:
                   (match thinking with
                    | Some Provider_anthropic.Disabled -> Some "disabled"
@@ -3187,7 +3194,17 @@ let prepare_inner config (request : Session_runner.request) =
       in
       let body =
         Provider3_wire.append_hosted Provider3_wire.Tools_array body
-          (Provider3_wire.hosted_declarations settings overlay)
+          (Provider3_wire.validate_hosted
+             ~kind:
+               (match resolved.route with
+                | Anthropic_messages | Alibaba_messages ->
+                    Provider3_wire.Hosted_anthropic
+                | Mistral_chat -> Provider3_wire.Hosted_mistral
+                | Cohere_chat -> Provider3_wire.Hosted_cohere
+                | Openai_chat | Alibaba_chat -> Provider3_wire.Hosted_chat)
+             ~model_id:resolved.model.model_id
+             ?sanitizer:(Provider3_wire.sanitizer_of_settings settings)
+             (Provider3_wire.hosted_declarations settings overlay))
       in
       let overlay = Provider3_wire.strip_hosted_overlay overlay in
       let overlay =

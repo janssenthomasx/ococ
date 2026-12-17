@@ -76,6 +76,7 @@ let () =
             input = [ "text" ];
             output = [ "text" ];
             temperature = None;
+          reasoning_updates = None;
           };
         variants =
           [

@@ -27,6 +27,7 @@ let model ?(package = None) ?(settings = None) ?(body = None)
         input = [ "text"; "audio" ];
         output = [ "text"; "audio" ];
         temperature = None;
+          reasoning_updates = None;
       }) ~provider ~id ~type_ () : Models_catalog.model_info =
   {
     id;

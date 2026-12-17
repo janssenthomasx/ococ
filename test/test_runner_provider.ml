@@ -172,6 +172,7 @@ let make_model ~provider_id ~id ?model_id ?package ?settings ?(variants = [])
         input = [ "text" ];
         output = [ "text" ];
         temperature = None;
+          reasoning_updates = None;
       };
     variants;
     released = 1.;

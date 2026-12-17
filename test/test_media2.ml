@@ -56,6 +56,7 @@ let make_model ~provider_id ~id ?package () : Models_catalog.model_info =
         input = [ "text"; "image" ];
         output = [ "text" ];
         temperature = None;
+          reasoning_updates = None;
       };
     variants = [];
     released = 1.;

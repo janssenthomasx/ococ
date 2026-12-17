@@ -1094,7 +1094,24 @@ let body_of config (request : Session_runner.request) resolved =
   in
   let top_p = RP.generation_float [ "topP"; "top_p" ] settings overlay in
   let paths = config.RP.attachment_paths request.history in
-  let hosted_tools = hosted_declarations settings overlay in
+  let hosted_tools =
+    Provider3_wire.validate_hosted
+      ~kind:
+        (match resolved.route with
+         | Openai_responses -> Provider3_wire.Hosted_responses
+         | Vertex_responses | Bedrock_mantle_responses ->
+             Provider3_wire.Hosted_open_responses
+         | Alibaba_responses -> Provider3_wire.Hosted_alibaba_responses
+         | Gemini | Vertex_gemini -> Provider3_wire.Hosted_gemini
+         | Bedrock_converse -> Provider3_wire.Hosted_bedrock
+         | Bedrock_mantle_messages | Vertex_messages ->
+             Provider3_wire.Hosted_anthropic
+         | Vertex_mistral -> Provider3_wire.Hosted_mistral
+         | Bedrock_mantle_chat -> Provider3_wire.Hosted_chat)
+      ~model_id:resolved.model.model_id
+      ?sanitizer:(Provider3_wire.sanitizer_of_settings settings)
+      (hosted_declarations settings overlay)
+  in
   let hosted_items = RP.hosted_items request in
   let hosted_ids =
     List.filter_map
@@ -1109,6 +1126,18 @@ let body_of config (request : Session_runner.request) resolved =
   let body =
     match resolved.route with
     | Openai_responses | Vertex_responses | Bedrock_mantle_responses ->
+        let keep_effort_markers, frozen_effort =
+          Provider3_wire.effort_plan
+            ~protocol:
+              (match resolved.route with
+               | Openai_responses -> Effort_updates.Openai_responses
+               | _ -> Effort_updates.Open_responses)
+            ~model_id:resolved.model.model_id
+            ?updates_override:
+              (Provider3_wire.effort_override resolved.model settings)
+            ~current:(effort_of resolved settings overlay) request.history
+            request.model
+        in
         let options =
           {
             Provider_responses.default_options with
@@ -1140,7 +1169,7 @@ let body_of config (request : Session_runner.request) resolved =
                 (Option.value
                    (RP.string_list_field "include" settings overlay)
                    ~default:[ "reasoning.encrypted_content" ]);
-            reasoning_effort = effort_of resolved settings overlay;
+            reasoning_effort = frozen_effort;
             reasoning_summary =
               RP.generation_string [ "reasoningSummary" ] settings overlay;
             text_verbosity =
@@ -1163,7 +1192,8 @@ let body_of config (request : Session_runner.request) resolved =
             (Provider_responses.default_request
                ~provider:resolved.model.provider_id
                ~model:resolved.model.model_id
-               (RP.openai_messages ?paths ~exclude_result_ids:hosted_ids request))
+               (RP.openai_messages ?paths ~exclude_result_ids:hosted_ids
+                  ~keep_effort_markers request))
             with
             Provider_responses.tools;
             max_output_tokens = max_tokens;
@@ -1291,6 +1321,8 @@ let body_of config (request : Session_runner.request) resolved =
           Provider3_wire.effort_plan
             ~protocol:Effort_updates.Mantle_messages
             ~model_id:resolved.model.model_id
+            ?updates_override:
+              (Provider3_wire.effort_override resolved.model settings)
             ~current:(effort_of resolved settings overlay) request.history
             request.model
         in
@@ -1312,6 +1344,14 @@ let body_of config (request : Session_runner.request) resolved =
             output_effort = frozen_effort;
           }
     | Alibaba_responses ->
+        let keep_effort_markers, frozen_effort =
+          Provider3_wire.effort_plan ~protocol:Effort_updates.Open_responses
+            ~model_id:resolved.model.model_id
+            ?updates_override:
+              (Provider3_wire.effort_override resolved.model settings)
+            ~current:(effort_of resolved settings overlay) request.history
+            request.model
+        in
         let hosted =
           hosted_tools
           |> List.filter_map (fun tool ->
@@ -1329,7 +1369,7 @@ let body_of config (request : Session_runner.request) resolved =
                ~provider:resolved.model.provider_id
                ~model:resolved.model.model_id
                (RP.openai_messages ?paths ~exclude_result_ids:hosted_ids
-                  request))
+                  ~keep_effort_markers request))
             with
             Provider_responses.tools;
             max_output_tokens = max_tokens;
@@ -1341,7 +1381,7 @@ let body_of config (request : Session_runner.request) resolved =
                 Provider_responses.default_options with
                 store = Some false;
                 include_ = Some [ "reasoning.encrypted_content" ];
-                reasoning_effort = effort_of resolved settings overlay;
+                reasoning_effort = frozen_effort;
               };
           }
         in
@@ -1391,11 +1431,20 @@ let body_of config (request : Session_runner.request) resolved =
         | Ok body -> body
         | Error error -> failwith error.message)
     | Vertex_messages ->
+        let keep_effort_markers, frozen_effort =
+          Provider3_wire.effort_plan
+            ~protocol:Effort_updates.Anthropic_messages
+            ~model_id:resolved.model.model_id
+            ?updates_override:
+              (Provider3_wire.effort_override resolved.model settings)
+            ~current:(effort_of resolved settings overlay) request.history
+            request.model
+        in
         Vertex.messages_body
           {
             (Provider_anthropic.default_request
                ~model:resolved.model.model_id
-               (RP.anthropic_messages ?paths request))
+               (RP.anthropic_messages ?paths ~keep_effort_markers request))
             with
             Provider_anthropic.system = RP.anthropic_system request;
             cache = RP.cache_policy_of_settings settings;
@@ -1406,6 +1455,7 @@ let body_of config (request : Session_runner.request) resolved =
             top_p;
             top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
             stop_sequences = RP.generation_stop settings overlay;
+            output_effort = frozen_effort;
           }
   in
   let body =

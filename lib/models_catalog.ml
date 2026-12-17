@@ -34,6 +34,11 @@ type capabilities = {
   input : string list;
   output : string list;
   temperature : bool option;
+  (* capabilities.reasoning.updates: catalog api.capabilities.
+     effort_updates (only a tested true turns it on) or config
+     compatibility.supportsEffortUpdates, which may also turn it
+     off. None keeps the protocol's model-id detection. *)
+  reasoning_updates : bool option;
 }
 
 type variant = {
@@ -150,7 +155,7 @@ let empty_model provider_id id =
     headers = None;
     body = None;
     capabilities =
-      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None };
+      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None };
     variants = [];
     released = 0.;
     cost = [];
@@ -799,7 +804,11 @@ let mode_cost ~collect ~today ~provider_id ~model_id ~source_cost
               Option.bind now (fun item -> item.case_promotion),
               None ))
 
-type route = { package : string option; base_url : string option }
+type route = {
+  package : string option;
+  base_url : string option;
+  effort_updates : bool option;
+}
 
 let ends_with suffix value =
   let len = String.length value and slen = String.length suffix in
@@ -886,7 +895,7 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
            package so voice offered() can match engines. *)
         match entries with
         | (protocol, entry) :: _ ->
-            Some { package = Some protocol; base_url = base_url entry }
+            Some { package = Some protocol; base_url = base_url entry; effort_updates = None }
         | [] -> None
       else
         let suffix = if type_ = "speech" then "/speech" else "/" ^ type_ ^ "s" in
@@ -914,7 +923,20 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
         in
         Option.map
           (fun (protocol, entry) ->
-            { package = package_of protocol entry; base_url = base_url entry })
+            {
+              package = package_of protocol entry;
+              base_url = base_url entry;
+              (* models-dev.ts: only api.capabilities.effort_updates
+                 === true sets supportsEffortUpdates; unset/false
+                 keeps protocol model-id detection. *)
+              effort_updates =
+                (match
+                   Option.bind (field "capabilities" entry)
+                     (field_bool "effort_updates")
+                 with
+                 | Some true -> Some true
+                 | _ -> None);
+            })
           chosen
   | _ -> None
 
@@ -1006,6 +1028,7 @@ let decode_source_model ~collect ~today ~provider_id value =
                          output = modalities output;
                          temperature =
                            field_bool "temperature" capabilities_json;
+                         reasoning_updates = route.effort_updates;
                        };
                      variants;
                      released = released_ms release_date;
@@ -1418,8 +1441,19 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
             (match field_bool "temperature" caps with
              | Some _ as value -> value
              | None -> model.capabilities.temperature);
+          reasoning_updates = model.capabilities.reasoning_updates;
         }
     | None -> model.capabilities
+  in
+  (* model-resolver.ts capabilities(): config compatibility
+     supportsEffortUpdates becomes capabilities.reasoning.updates. *)
+  let capabilities =
+    match
+      Option.bind (field "compatibility" config)
+        (field_bool "supportsEffortUpdates")
+    with
+    | Some _ as updates -> { capabilities with reasoning_updates = updates }
+    | None -> capabilities
   in
   let limit = field "limit" config in
   (* config/plugin/provider.ts: configured reasoning replaces the
@@ -1734,10 +1768,24 @@ let apply_config catalog (config : Config.t) =
         let provider_base_url =
           Option.bind item.settings (field_string "baseURL")
         in
+        let provider_updates =
+          Option.bind item.compatibility
+            (field_bool "supportsEffortUpdates")
+        in
         let models =
           List.map
             (fun (model : model_info) ->
               let model = { model with provider_id } in
+              let model =
+                match provider_updates with
+                | Some _ as updates ->
+                    {
+                      model with
+                      capabilities =
+                        { model.capabilities with reasoning_updates = updates };
+                    }
+                | None -> model
+              in
               if provider_base_url <> None then
                 { model with settings = remove_base_url model.settings }
               else model)
@@ -2097,6 +2145,12 @@ let model_to_json (model : model_info) =
             @ opt_field "temperature"
                 (fun value -> Json.Bool value)
                 model.capabilities.temperature) );
+     ]
+     @ opt_field "compatibility"
+         (fun updates ->
+           Json.Object [ ("supportsEffortUpdates", Json.Bool updates) ])
+         model.capabilities.reasoning_updates
+     @ [
        ("variants", Json.Array (List.map variant_to_json model.variants));
        ("time", Json.Object [ ("released", json_number model.released) ]);
        ("cost", Json.Array (List.map cost_to_json model.cost));
@@ -2239,6 +2293,9 @@ let model_of_json value =
                   ~default:[ "text" ];
               temperature =
                 Option.bind capabilities (field_bool "temperature");
+              reasoning_updates =
+                Option.bind (field "compatibility" value)
+                  (field_bool "supportsEffortUpdates");
             };
           variants =
             (match field "variants" value with

@@ -361,6 +361,21 @@ let lower_message ~provider = function
                 Message.Array (List.map lower_content_part parts) );
             ];
         ]
+  | Provider_openai.Effort_update effort ->
+      (* open-responses.ts: configuration_update, default effort
+         medium; consecutive updates coalesce in body. *)
+      [
+        obj
+          [
+            ("type", str "configuration_update");
+            ( "reasoning",
+              obj
+                [
+                  ( "effort",
+                    str (Option.value effort ~default:"medium") );
+                ] );
+          ];
+      ]
   | Provider_openai.Tool_result { id; content } ->
       [
         obj
@@ -456,6 +471,22 @@ let body request =
     lower_system request.system
     @ List.concat_map (lower_message ~provider:request.provider) request.messages
     @ request.hosted_items
+  in
+  (* Consecutive configuration_updates coalesce, newest wins. *)
+  let input =
+    List.fold_left
+      (fun acc item ->
+        let is_update = function
+          | Message.Object fields ->
+              List.assoc_opt "type" fields
+              = Some (Message.String "configuration_update")
+          | _ -> false
+        in
+        match (List.rev acc, is_update item) with
+        | last :: rest, true when is_update last ->
+            List.rev rest @ [ item ]
+        | _ -> acc @ [ item ])
+      [] input
   in
   let fields =
     [ ("model", str request.model); ("input", Message.Array input) ]

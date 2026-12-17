@@ -41,6 +41,10 @@ type message =
       encrypted : string option;
       text : string option;
     }
+  (* Effort-update marker (Message.effort): Responses lowers it to
+     configuration_update; other protocols strip it before lowering
+     (effort-updates.ts applyEffortUpdates). *)
+  | Effort_update of string option
 
 type tool_choice = Auto | None_choice | Required | Function of string
 
@@ -350,6 +354,8 @@ let lower_message = function
       failwith
         "OpenAI Chat assistant messages only support text, reasoning, \
          and tool-call content for now"
+  | Effort_update _ ->
+      failwith "OpenAI Chat does not support effort updates"
   | Tool_result { id; content } ->
       obj
         [
@@ -432,6 +438,7 @@ let lower_message_cached marker = function
         [ ("role", str "user"); ("content", lower_user_content marker parts) ]
   | Assistant_content _ as message -> lower_message message
   | Assistant_compaction _ as message -> lower_message message
+  | Effort_update _ as message -> lower_message message
   | Tool_result { id; content } ->
       obj
         [
@@ -600,6 +607,8 @@ let abstract_message = function
       }
   | Assistant_compaction _ ->
       { Cache.role = "assistant"; content = [ abstract_part "compaction" ]; marker = false }
+  | Effort_update _ ->
+      { Cache.role = "system"; content = [ abstract_part "effort" ]; marker = false }
   | Tool_result _ | Tool_result_content _ ->
       { Cache.role = "tool"; content = [ abstract_part "tool-result" ]; marker = false }
 
@@ -674,7 +683,7 @@ let cache_markers request =
                 | System _ | User _ | Tool_result _
                 | Tool_result_content _ ->
                     Some 0
-                | Assistant_compaction _ -> None
+                | Assistant_compaction _ | Effort_update _ -> None
                 | Assistant_content parts | User_content parts ->
                     let rec first_text index = function
                       | [] -> None
