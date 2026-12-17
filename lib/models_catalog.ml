@@ -1377,9 +1377,190 @@ let decode_catalog ?(today = utc_day ()) value =
 let decode_catalog_for_compile ?(today = utc_day ()) value =
   decode_catalog_collect ~collect:true ~today value
 
+(* --- sharded catalog decode (memory red line) ---
+   The bundled catalog is 11MB of JSON; parsing it into one Json
+   tree before decoding peaked at ~96MB RSS (tree + decoded
+   catalog + heap slack), most of it garbage the moment decode
+   finished. Instead scan the top-level object for provider value
+   spans (string/comment aware, no allocation beyond the span
+   list) and parse+decode one provider at a time: the largest
+   provider is ~0.8MB of JSON, so peak tracks the live catalog
+   plus one small tree. Any scan/parse anomaly falls back to the
+   whole-tree parse, preserving errors and JSONC behavior. *)
+
+exception Scan_fail
+
+let scan_spans text ~kind =
+  let len = String.length text in
+  let pos = ref 0 in
+  let peek () = if !pos < len then text.[!pos] else '\000' in
+  let rec skip_ws () =
+    if !pos < len then
+      match text.[!pos] with
+      | ' ' | '\t' | '\n' | '\r' ->
+          incr pos;
+          skip_ws ()
+      | '/' when !pos + 1 < len && text.[!pos + 1] = '/' ->
+          while !pos < len && text.[!pos] <> '\n' do
+            incr pos
+          done;
+          skip_ws ()
+      | '/' when !pos + 1 < len && text.[!pos + 1] = '*' ->
+          pos := !pos + 2;
+          let rec close () =
+            if !pos + 1 >= len then raise Scan_fail
+            else if text.[!pos] = '*' && text.[!pos + 1] = '/' then
+              pos := !pos + 2
+            else begin
+              incr pos;
+              close ()
+            end
+          in
+          close ();
+          skip_ws ()
+      | _ -> ()
+  in
+  let skip_string () =
+    (* pos at opening quote *)
+    incr pos;
+    let rec loop () =
+      if !pos >= len then raise Scan_fail
+      else
+        match text.[!pos] with
+        | '"' -> incr pos
+        | '\\' -> pos := !pos + 2; loop ()
+        | _ -> incr pos; loop ()
+    in
+    loop ()
+  in
+  let rec skip_value () =
+    skip_ws ();
+    match peek () with
+    | '"' -> skip_string ()
+    | '{' | '[' as open_char ->
+        let close_char = if open_char = '{' then '}' else ']' in
+        incr pos;
+        skip_ws ();
+        if peek () = close_char then incr pos
+        else begin
+          let rec elements () =
+            if open_char = '{' then begin
+              skip_ws ();
+              if peek () <> '"' then raise Scan_fail;
+              skip_string ();
+              skip_ws ();
+              if peek () <> ':' then raise Scan_fail;
+              incr pos
+            end;
+            skip_value ();
+            skip_ws ();
+            match peek () with
+            | ',' ->
+                incr pos;
+                skip_ws ();
+                if peek () = close_char then incr pos else elements ()
+            | c when c = close_char -> incr pos
+            | _ -> raise Scan_fail
+          in
+          elements ()
+        end
+    | '\000' -> raise Scan_fail
+    | _ ->
+        (* number / true / false / null: up to a delimiter *)
+        while
+          !pos < len
+          &&
+          match text.[!pos] with
+          | ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r' -> false
+          | _ -> true
+        do
+          incr pos
+        done
+  in
+  try
+    skip_ws ();
+    let open_char, close_char =
+      match kind with `Object -> ('{', '}') | `Array -> ('[', ']')
+    in
+    if peek () <> open_char then raise Scan_fail;
+    incr pos;
+    skip_ws ();
+    let spans = ref [] in
+    if peek () = close_char then incr pos
+    else begin
+      let rec elements () =
+        if kind = `Object then begin
+          skip_ws ();
+          if peek () <> '"' then raise Scan_fail;
+          skip_string ();
+          skip_ws ();
+          if peek () <> ':' then raise Scan_fail;
+          incr pos
+        end;
+        skip_ws ();
+        let start = !pos in
+        skip_value ();
+        spans := (start, !pos) :: !spans;
+        skip_ws ();
+        match peek () with
+        | ',' ->
+            incr pos;
+            skip_ws ();
+            if peek () = close_char then incr pos else elements ()
+        | c when c = close_char -> incr pos
+        | _ -> raise Scan_fail
+      in
+      elements ()
+    end;
+    skip_ws ();
+    if !pos <> len then raise Scan_fail;
+    Some (List.rev !spans)
+  with Scan_fail -> None
+
+let decode_catalog_text_collect ?(today = utc_day ()) ~collect text =
+  let whole () =
+    match Json.parse text with
+    | Ok (Json.Object providers as value) ->
+        let catalog, date_costs =
+          decode_catalog_collect ~collect ~today value
+        in
+        Ok (catalog, date_costs, List.length providers)
+    | Ok _ -> Ok ([], [], -1)
+    | Error error -> Error error
+  in
+  match scan_spans text ~kind:`Object with
+  | None -> whole ()
+  | Some spans ->
+      (* Decode provider by provider so each Json tree is garbage
+         before the next one is parsed. A minor collection after
+         large providers keeps their trees out of the major heap. *)
+      let rec loop catalog date_costs = function
+        | [] -> Some (List.rev catalog, List.concat (List.rev date_costs))
+        | (start, stop) :: rest -> (
+            match Json.parse (String.sub text start (stop - start)) with
+            | Error _ -> None
+            | Ok value ->
+                let value =
+                  if is_v1_provider value then
+                    Option.value (convert_v1_provider value)
+                      ~default:Json.Null
+                  else value
+                in
+                let decoded = decode_source_provider ~collect ~today value in
+                if stop - start > 262144 then Gc.minor ();
+                match decoded with
+                | Some (snapshot, costs) ->
+                    loop (snapshot :: catalog) (costs :: date_costs) rest
+                | None -> loop catalog date_costs rest)
+      in
+      (match loop [] [] spans with
+       | Some (catalog, date_costs) ->
+           Ok (catalog, date_costs, List.length spans)
+       | None -> whole ())
+
 let decode_catalog_text text =
-  match Json.parse text with
-  | Ok value -> Ok (decode_catalog value)
+  match decode_catalog_text_collect ~collect:false text with
+  | Ok (catalog, _, _) -> Ok catalog
   | Error error -> Error error
 
 (* plugin/models-dev.ts snapshots(): deprecated aliases and models,
@@ -2514,6 +2695,41 @@ let snapshot_of_json value =
 let catalog_of_json = function
   | Json.Array snapshots -> List.filter_map snapshot_of_json snapshots
   | _ -> []
+
+(* Sharded form of catalog_of_json over the snapshot-array text
+   (KV cache base): parse+decode one snapshot at a time, and
+   validate exactly like Catalog_fetch.is_snapshot_array did on
+   the whole tree (info.id string + models array per element).
+   [None] when the text is not such an array. *)
+let catalog_of_json_text text =
+  let valid = function
+    | Json.Object _ as item ->
+        (match Json.find "info" item with
+         | Some (Json.Object _ as info) ->
+             Option.is_some
+               (Option.bind (Json.find "id" info) Json.as_string)
+         | _ -> false)
+        && (match Json.find "models" item with
+            | Some (Json.Array _) -> true
+            | _ -> false)
+    | _ -> false
+  in
+  match scan_spans text ~kind:`Array with
+  | None -> None
+  | Some spans ->
+      let rec loop acc = function
+        | [] -> Some (List.rev acc)
+        | (start, stop) :: rest -> (
+            match Json.parse (String.sub text start (stop - start)) with
+            | Ok value when valid value ->
+                let snapshot = snapshot_of_json value in
+                if stop - start > 262144 then Gc.minor ();
+                (match snapshot with
+                 | Some snapshot -> loop (snapshot :: acc) rest
+                 | None -> loop acc rest)
+            | _ -> None)
+      in
+      loop [] spans
 
 (* --- applying date costs / compiled snapshots --- *)
 

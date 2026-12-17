@@ -433,13 +433,12 @@ let decode_fetch_response (response : fetch_response) =
   else if response.status < 200 || response.status >= 300 then
     Error (Printf.sprintf "models.dev fetch failed with status %d" response.status)
   else
-    match Json.parse response.body with
+    match
+      Models_catalog.decode_catalog_text_collect ~collect:true response.body
+    with
     | Error error -> Error (Json.error_to_string error)
-    | Ok (Json.Object []) -> Ok Empty_catalog
-    | Ok value ->
-        let catalog, date_costs =
-          Models_catalog.decode_catalog_for_compile value
-        in
+    | Ok (_, _, 0) -> Ok Empty_catalog
+    | Ok (catalog, date_costs, _) ->
         Ok
           (Updated
              {

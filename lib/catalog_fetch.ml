@@ -208,23 +208,6 @@ let encode_base catalog =
   | Some gz -> base64_encode gz
   | None -> json
 
-let is_snapshot_array = function
-  | Json.Array items ->
-      List.for_all
-        (function
-          | Json.Object _ as item ->
-              (match Json.find "info" item with
-               | Some (Json.Object _ as info) ->
-                   Option.is_some
-                     (Option.bind (Json.find "id" info) Json.as_string)
-               | _ -> false)
-              && (match Json.find "models" item with
-                  | Some (Json.Array _) -> true
-                  | _ -> false)
-          | _ -> false)
-        items
-  | _ -> false
-
 let decode_base base =
   let text =
     match base64_decode base with
@@ -234,11 +217,7 @@ let decode_base base =
   let text = match text with Some _ -> text | None -> Some base in
   match text with
   | None -> None
-  | Some text -> (
-      match Json.parse text with
-      | Ok value when is_snapshot_array value ->
-          Some (Models_catalog.catalog_of_json value)
-      | _ -> None)
+  | Some text -> Models_catalog.catalog_of_json_text text
 
 (* --- file-backed KV --- *)
 
@@ -634,16 +613,14 @@ let decode_bundled = function
   | Raw_gzip_base64 encoded -> (
       match Option.bind (base64_decode encoded) gunzip_text with
       | Some text -> (
-          match Json.parse text with
-          | Ok (Json.Object _ as value) ->
-              Some (Models_catalog.decode_catalog value)
-          | _ -> None)
+          match Models_catalog.decode_catalog_text text with
+          | Ok catalog -> Some catalog
+          | Error _ -> None)
       | None -> None)
   | Raw_text text -> (
-      match Json.parse text with
-      | Ok (Json.Object _ as value) ->
-          Some (Models_catalog.decode_catalog value)
-      | _ -> None)
+      match Models_catalog.decode_catalog_text text with
+      | Ok catalog -> Some catalog
+      | Error _ -> None)
   | Compiled { base; date_costs } ->
       Option.map
         (fun catalog ->
@@ -707,10 +684,9 @@ let read_file_catalog path =
       ~finally:(fun () -> close_in_noerr channel)
       (fun () ->
         let text = really_input_string channel (in_channel_length channel) in
-        match Json.parse text with
-        | Ok (Json.Object _ as value) ->
-            Some (Models_catalog.decode_catalog value)
-        | _ -> None)
+        match Models_catalog.decode_catalog_text text with
+        | Ok catalog -> Some catalog
+        | Error _ -> None)
   with Sys_error _ -> None
 
 (* consumePending: apply the pending date costs for today. *)
@@ -725,11 +701,10 @@ let consume_pending t =
 (* decodeSnapshotForCompile + gzipJson: the production bundled
    payload. [None] when the raw text is not a catalog object. *)
 let compile_snapshot text =
-  match Json.parse text with
-  | Ok (Json.Object _ as value) ->
-      let catalog, date_costs =
-        Models_catalog.decode_catalog_for_compile value
-      in
+  match
+    Models_catalog.decode_catalog_text_collect ~collect:true text
+  with
+  | Ok (catalog, date_costs, providers) when providers >= 0 ->
       Some
         (Compiled
            {
