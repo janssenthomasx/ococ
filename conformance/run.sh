@@ -31,6 +31,10 @@ TIMEOUT=${CONFORMANCE_TIMEOUT:-10}
 if [ ! -x "$OURS" ]; then echo "ours binary not executable: $OURS" >&2; exit 2; fi
 if [ ! -x "$ORIG" ]; then echo "original binary not executable: $ORIG" >&2; exit 2; fi
 
+# Warm-up: consume the first-run dependency list (user-requested
+# startup check) so it does not pollute the first case's stderr.
+timeout "$TIMEOUT" "$OURS" debug paths </dev/null >/dev/null 2>&1 || true
+
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
@@ -64,6 +68,8 @@ run_case() {
 # run_case_env <name> <env-assignments> <args...>
 run_case_env() {
   name=$1; assignments=$2; shift 2
+  # Consume first-run dependency list under this env (see warm-up).
+  env $assignments timeout "$TIMEOUT" "$OURS" debug paths </dev/null >/dev/null 2>&1 || true
   env $assignments timeout "$TIMEOUT" "$ORIG" "$@" </dev/null >"$WORK/orig.out" 2>"$WORK/orig.err"
   orig_code=$?
   env $assignments timeout "$TIMEOUT" "$OURS" "$@" </dev/null >"$WORK/ours.out" 2>"$WORK/ours.err"
@@ -511,6 +517,11 @@ run_case debug-unknown debug nope
 run_case plugin-remove-unknown plugin remove nope
 run_case run-format-bogus-agent run --format bogus --agent nope hi
 run_case models-search-extra models --search x extra
+
+# Gap14 census additions (probed matching 2026-12-17)
+run_case serve-hostname-missing serve --hostname
+run_case auth-login-method-missing auth login --method
+run_case stats-days-negative stats --days -1
 
 echo "----"
 echo "pass=$pass fail=$fail"

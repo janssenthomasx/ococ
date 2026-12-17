@@ -13,11 +13,10 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-17, batches 1–10 + audit/gap 1–11/wiring batches integrated)
+## Status (2026-12-17, batches 1–10 + audit/gap 1–13/wiring batches + user-test fixes integrated)
 
-- 195 library modules (~202k lines), 188 tests; conformance vs
-  the original binary 408 cases (full run under load 406 pass +
-  2 timeout flakes re-verified identical alone), and all 46 help
+- 211 library modules (~219k lines), 208 tests; conformance vs
+  the original binary 421 cases, and all 46 help
   entries diffed identical. CLI
   argument parsing (missing-value suffixes, Did-you-mean,
   unexpected positionals, combined short flags, integer-flag

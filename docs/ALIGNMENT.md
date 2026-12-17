@@ -67,9 +67,9 @@
   自创的 REPL 斜杠命令界面不作为产品界面，后续由原版
   `mini`/TUI 行为替代，`run` 按原版非交互语义实现。
 
-## 当前状态（2026-12-17，批次 1–10 + 审计/差距 1–11/接线批已集成）
+## 当前状态（2026-12-17，批次 1–10 + 审计/差距 1–13/接线批 + 用户实测修复已集成）
 
-195 个 lib 模块（约 202k 行）、188 个测试。工作方式：8 线并发小节、
+211 个 lib 模块（约 219k 行）、208 个测试。工作方式：8 线并发小节、
 串行集成/测试/提交/推送/汇报，自动开下一批。禁止原创、禁止
 误删原版功能（grep 不到不等于原版没有，先核对再动）。
 
@@ -179,8 +179,7 @@
   深度 + AISDKNative、ai/core 单测移植
 
 一致性对照（`conformance/run.sh`，与原版 v2.5.1 二进制逐字
-比较 stdout+stderr+退出码）：408 例（全量负载下 406 PASS +
-2 例超时抖动单独复验一致）；46 个 help 条目
+比较 stdout+stderr+退出码）：421 例；46 个 help 条目
 stdout/stderr/退出码全部一致。已探明未覆盖的差异（handler
 stack trace、整数 flag schema 错误回显规范化数字、auth
 login/export 无 TTY 挂起、session delete schema 错误、
@@ -190,22 +189,17 @@ machine remove 禁用文案）记录在 run.sh 头部。
 
 ## 已知差距（摘要，细节见 docs/GAP-AUDIT.md 与各小节 docs）
 
-- 官方 free 模型：接线、配套请求、系统提示词已审计对齐；
-  真实推理是成功标准，按用户指令待全部完成后再以指定 free
-  模型实测（不用 big-pickle 测试，不行换下一个，并与原版
-  二进制同条件对照）。
+- 官方 free 模型：成功标准已达成（2026-12-17，
+  muse-ember-1.1-free 真实推理答 42）。网关按 Bun fetch
+  传输指纹判限额，provider 请求走 Bun fetch host（无 bun
+  回退 curl 会被拒）；指纹复刻评估见 report.md。
 - CLI handler 错误：原版 stack trace 未复刻（service 未知 key
   已验证；plugin check/update、session import 缺文件为早先
-  记录）；整数 flag schema 错误原版回显规范化数字、本版回显
-  原始 token；auth login --method bogus 与 auth export 未知
-  无 TTY 时原版立即报错、本版挂起；session delete 非 ses id
-  原版 schema 错误；machine remove 未知原版报 machines 禁用。
+  记录）。
 - 工具：direct 内置 + skill/wait/cancel/request_secret + 29
   namespace 工具已进 registry 并接 cli host，wait/cancel 覆盖
   shell/image/video job。剩余：machine forward 数据面需 iroh
-  worker、artifact 插件 provider、session search FTS 排名、
-  stop-tree 级联、websearch hosted provider、form UI 非 TUI
-  dialog；image/video 工具本身未进模型工具表。
+  worker、stop-tree 级联、form UI 非 TUI dialog。
 - compaction：native/precompute/idle resume/compaction_jobs/
   Delta 已实现并接 cli，加密 native item 已回放。剩余：
   retained user media 不往返、shell/image/video job 未喂
