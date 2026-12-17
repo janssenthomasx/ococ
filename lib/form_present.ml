@@ -79,12 +79,15 @@ let has_custom (field : field) =
   && (field.type_ = "multiselect"
      || (field.type_ = "string" && field.options <> []))
 
+(* form.tsx single memo: only a lone boolean or string-with-options
+   field submits directly. A lone multiselect/textual field (e.g. a
+   question with multiple=true) still gets field tabs plus the
+   Submit review tab, so the user confirms once more at the end. *)
 let single view =
   match view.view_fields with
   | [ field ] ->
       field.type_ = "boolean"
       || (field.type_ = "string" && field.options <> [])
-      || field.type_ = "multiselect" || textual field
   | _ -> false
 
 let confirm view = view.tab >= List.length view.view_fields
@@ -216,7 +219,7 @@ let toggle_multi view (field : field) value =
   in
   set_answer view field.key (Json.Array values)
 
-let step_view view key =
+let rec step_view view key =
   match key with
   | Escape_key ->
       if view.editing then ({ view with editing = false }, None)
@@ -265,7 +268,7 @@ let step_view view key =
                  && digit.[0] >= '1' && digit.[0] <= '9' ->
               let index = Char.code digit.[0] - Char.code '1' in
               if index < row_count then
-                ({ view with selected = index }, None)
+                step_view { view with selected = index } Enter_key
               else (view, None)
           | Backspace_key when textual field || view.editing ->
               ({ view with text = drop_last view.text }, None)
@@ -328,15 +331,11 @@ let step_view view key =
                       editing = false;
                     }
               else if field.type_ = "multiselect" then
-                if
-                  field.required
-                  && (match answer_of view field.key with
-                     | Some (Json.Array (_ :: _)) -> false
-                     | _ -> true)
-                then
-                  ( { view with error = "Select at least one option" },
-                    None )
-                else advance view
+                (* form.tsx selectOption toggles; advancing is
+                   tab/right to the next field or Submit review *)
+                (match List.nth_opt (rows field) view.selected with
+                 | Some (value, _, _) -> (toggle_multi view field value, None)
+                 | None -> (view, None))
               else (
                 match List.nth_opt (rows field) view.selected with
                 | Some (value, _, _) ->
@@ -350,10 +349,14 @@ let action_label view =
     match current_field view with
     | None -> "submit"
     | Some field ->
-        if view.editing then "done"
-        else if field.type_ = "multiselect" then "done"
+        if field.type_ = "multiselect" then
+          if view.editing then "done"
+          else if has_custom field
+                  && view.selected = List.length (rows field)
+                  && view.text = "" then "edit"
+          else "toggle"
         else if single view then "submit"
-        else "continue"
+        else "confirm"
 
 let display_value view (field : field) =
   match answer_of view field.key with

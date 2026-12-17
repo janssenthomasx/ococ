@@ -189,7 +189,9 @@ let () =
   let view, outcome = Form_present.step_view view Form_present.Enter_key in
   assert (outcome = None && view.tab = 1);
   let view, _ = Form_present.step_view view Form_present.Space_key in
-  let view, outcome = Form_present.step_view view Form_present.Enter_key in
+  (* form.tsx: enter on a multiselect row toggles, tab advances to
+     the Submit review tab for the final confirmation *)
+  let view, outcome = Form_present.step_view view Form_present.Tab_key in
   assert (outcome = None && Form_present.confirm view);
   assert (Form_present.action_label view = "submit");
   assert (Form_present.display_value view (List.nth view.view_fields 1) = "Alpha");
@@ -207,9 +209,11 @@ let () =
   assert (Form_present.confirm view);
   let view, _ = Form_present.step_view view Form_present.Tab_key in
   assert (view.tab = 0);
-  (* required multiselect blocks advance with footer error *)
+  (* required multiselect unanswered blocks submit at review *)
   let view, _ = Form_present.step_view multi Form_present.Tab_key in
+  let view, _ = Form_present.step_view view Form_present.Tab_key in
+  assert (Form_present.confirm view);
   let view, outcome = Form_present.step_view view Form_present.Enter_key in
-  assert (outcome = None && view.error = "Select at least one option");
+  assert (outcome = None && view.error <> "");
 
   print_endline "test_tui20 ok"

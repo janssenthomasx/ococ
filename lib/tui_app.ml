@@ -4650,26 +4650,40 @@ let form_lines ?color ~width state (view : Form_present.view) =
     Option.value color ~default:(tui state).Tui.color_enabled
   in
   let raised = theme.Tui_theme.background_raised_base in
-  let styled ?fg ?bg text = Tui_theme.style ~enabled:color ?fg ?bg text in
+  let styled ?fg ?bg ?(bold = false) text =
+    Tui_theme.style ~enabled:color ?fg ?bg ~bold text
+  in
   let base = theme.Tui_theme.text_base in
   let muted = theme.Tui_theme.text_muted in
+  let ff = theme.Tui_theme.text_formfield in
+  (* segments are (text, fg, bold) *)
   let row segments =
     let visible =
-      List.fold_left (fun acc (t, _) -> acc + Tui.text_width t) 1 segments
+      List.fold_left (fun acc (t, _, _) -> acc + Tui.text_width t) 1 segments
     in
     styled
       ~fg:theme.Tui_theme.background_action_primary.focused
       ~bg:raised "\u{2503}"
     ^ String.concat ""
-        (List.map (fun (text, fg) -> styled ~fg ~bg:raised text) segments)
+        (List.map
+           (fun (text, fg, bold) -> styled ~fg ~bg:raised ~bold text)
+           segments)
     ^ styled ~bg:raised (String.make (max 0 (width - visible)) ' ')
   in
+  let seg ?(bold = false) text fg = (text, fg, bold) in
   let blank = row [] in
   let fields = view.view_fields in
   let count = List.length fields in
   let title_row =
     if view.view_title = "" then []
-    else [ row [ ("  ", muted); (Tui.truncate (max 1 (width - 4)) view.view_title, muted) ] ]
+    else
+      [
+        row
+          [
+            seg "  " muted;
+            seg (Tui.truncate (max 1 (width - 4)) view.view_title) muted;
+          ];
+      ]
   in
   let tabs_row =
     if Form_present.single view then []
@@ -4687,14 +4701,14 @@ let form_lines ?color ~width state (view : Form_present.view) =
       if total <= width - 8 then
         [
           row
-            (("  ", muted)
+            (seg "  " muted
              :: List.concat
                   (List.mapi
                      (fun i label ->
                        [
-                         ( label,
-                           if i = view.tab then base else muted );
-                         ("  ", muted);
+                         seg ~bold:(i = view.tab) label
+                           (if i = view.tab then base else muted);
+                         seg "  " muted;
                        ])
                      labels));
         ]
@@ -4702,29 +4716,33 @@ let form_lines ?color ~width state (view : Form_present.view) =
         [
           row
             [
-              ("  ", muted);
-              ( (if Form_present.confirm view then "Review"
-                 else
-                   Printf.sprintf "Field %d of %d" (view.tab + 1) count)
-                ^ Printf.sprintf " \u{00b7} %d/%d completed"
-                    (Form_present.answered_count view) count,
-                muted );
+              seg "  " muted;
+              seg
+                ((if Form_present.confirm view then "Review"
+                  else
+                    Printf.sprintf "Field %d of %d" (view.tab + 1) count)
+                 ^ Printf.sprintf " \u{00b7} %d/%d completed"
+                     (Form_present.answered_count view) count)
+                muted;
             ];
         ]
   in
   let body =
     if Form_present.confirm view then
+      (* form.tsx review: label muted + ": " + value *)
       List.map
         (fun (field : Form_present.field) ->
           row
             [
-              ("  ", muted);
-              ( Tui.truncate 40 (Form_present.field_label field) ^ "  ",
-                muted );
-              ( Form_present.display_value view field,
-                if Form_present.answer_of view field.key = None then
-                  muted
-                else base );
+              seg "  " muted;
+              seg (Tui.truncate 40 (Form_present.field_label field) ^ ": ")
+                muted;
+              seg (Form_present.display_value view field)
+                (if Form_present.answer_of view field.key = None then
+                   if field.required then
+                     theme.Tui_theme.text_feedback_error.base
+                   else muted
+                 else base);
             ])
         fields
     else
@@ -4732,29 +4750,30 @@ let form_lines ?color ~width state (view : Form_present.view) =
       | None -> []
       | Some field ->
           let heading =
-            match field.description with
-            | Some description when description <> "" ->
-                [ row [ ("  ", base); (Tui.truncate (max 1 (width - 4)) description, base) ] ]
-            | _ ->
-                if Form_present.single view then []
-                else
-                  [
-                    row
-                      [
-                        ("  ", base);
-                        (Form_present.field_label field, base);
-                      ];
-                  ]
+            [
+              row
+                [
+                  seg "  " base;
+                  seg
+                    (Tui.truncate (max 1 (width - 4))
+                       (match field.description with
+                        | Some description when description <> "" ->
+                            description
+                        | _ -> Form_present.field_label field))
+                    base;
+                ];
+            ]
           in
           if Form_present.textual field then
             heading
             @ [
                 row
                   [
-                    ("  ", base);
-                    ( (if view.text = "" then "Type your answer"
-                       else view.text),
-                      if view.text = "" then muted else base );
+                    seg "   " base;
+                    seg
+                      (if view.text = "" then "Type your answer"
+                       else view.text)
+                      (if view.text = "" then muted else base);
                   ];
               ]
           else
@@ -4766,92 +4785,108 @@ let form_lines ?color ~width state (view : Form_present.view) =
               | Some other -> other = value
               | None -> false
             in
+            let multi = field.type_ = "multiselect" in
+            let option_row i label description is_picked =
+              let active = i = view.selected in
+              let checkbox =
+                if multi then
+                  [
+                    seg
+                      (if is_picked then "[\u{2713}] " else "[ ] ")
+                      (if active then ff.focused
+                       else if is_picked then ff.selected
+                       else muted);
+                  ]
+                else []
+              in
+              row
+                ([
+                   seg "  " base;
+                   seg (Printf.sprintf "%d. " (i + 1))
+                     (if active then ff.focused else muted);
+                 ]
+                 @ checkbox
+                 @ [
+                     seg (Tui.truncate (max 1 (width - 12)) label)
+                       (if active then ff.focused else ff.base);
+                   ]
+                 @
+                 if (not multi) && is_picked then
+                   [ seg " \u{2713}" ff.selected ]
+                 else [])
+              :: (match description with
+                 | Some description when description <> "" ->
+                     [
+                       row
+                         [
+                           seg (if multi then "         " else "     ")
+                             muted;
+                           seg
+                             (Tui.truncate (max 1 (width - 14))
+                                description)
+                             muted;
+                         ];
+                     ]
+                 | _ -> [])
+            in
             let option_rows =
               List.mapi
                 (fun i (value, label, description) ->
-                  let active = i = view.selected in
-                  let marker =
-                    if field.type_ = "multiselect" then
-                      if picked value then "[✓] " else "[ ] "
-                    else Printf.sprintf "%d. " (i + 1)
-                  in
-                  let check =
-                    if field.type_ <> "multiselect" && picked value
-                    then " ✓"
-                    else ""
-                  in
-                  row
-                    [
-                      ("  ", base);
-                      (marker, if active then base else muted);
-                      ( Tui.truncate (max 1 (width - 10)) label ^ check,
-                        if active then base else muted );
-                    ]
-                  :: (match description with
-                     | Some description when description <> "" ->
-                         [
-                           row
-                             [
-                               ( (if field.type_ = "multiselect"
-                                  then "       "
-                                  else "     "),
-                                 muted );
-                               ( Tui.truncate (max 1 (width - 12))
-                                   description,
-                                 muted );
-                             ];
-                         ]
-                     | _ -> []))
+                  option_row i label description (picked value))
                 rows
               |> List.concat
             in
             let custom_rows =
               if Form_present.has_custom field then
-                let active = view.selected = List.length rows in
-                [
-                  row
-                    [
-                      ("  ", base);
-                      ( Printf.sprintf "%d. " (List.length rows + 1),
-                        if active then base else muted );
-                      ( (if view.editing then
-                           if view.text = "" then "Type your own answer"
-                           else view.text
-                         else "Type your own answer"),
-                        if active then base else muted );
-                    ];
-                ]
+                option_row (List.length rows)
+                  (if view.text = "" then "Type your own answer"
+                   else view.text)
+                  None
+                  (match answer with
+                   | Some (Json.String value) ->
+                       value = view.text && view.text <> ""
+                   | Some (Json.Array values) ->
+                       List.mem (Json.String view.text) values
+                   | _ -> false)
               else []
             in
             heading @ option_rows @ custom_rows
   in
   let footer =
+    (* form.tsx footer hints: key in text.base, label muted *)
+    let hint key label = [ seg key base; seg (" " ^ label ^ "  ") muted ] in
     let hints =
-      (if Form_present.single view then [] else [ "⇆ tab" ])
+      (if Form_present.single view then [] else hint "\u{21c6}" "tab")
       @ (if
            (not (Form_present.confirm view))
            && (match Form_present.current_field view with
               | Some field -> not (Form_present.textual field)
               | None -> false)
            && not view.editing
-         then [ "↑↓ select" ]
+         then hint "\u{2191}\u{2193}" "select"
          else [])
-      @ [ "enter " ^ Form_present.action_label view ]
-      @ [ if view.editing then "esc close" else "esc dismiss" ]
+      @ hint "enter" (Form_present.action_label view)
+      @ hint "esc" (if view.editing then "close" else "dismiss")
     in
-    let left = "  " ^ String.concat "  " hints in
+    let left_width =
+      List.fold_left (fun acc (t, _, _) -> acc + Tui.text_width t) 2 hints
+    in
     let error = view.error in
     let gap =
-      max 1 (width - 1 - Tui.text_width left - Tui.text_width error - 3)
+      max 1 (width - 1 - left_width - Tui.text_width error - 3)
     in
     row
-      [
-        (left, muted);
-        (String.make gap ' ', muted);
-        (error, theme.Tui_theme.text_feedback_error.base);
-      ]
+      (seg "  " muted :: hints
+       @ [
+           seg (String.make gap ' ') muted;
+           seg error theme.Tui_theme.text_feedback_error.base;
+         ])
   in
-  [ blank ] @ title_row @ tabs_row @ body @ [ blank; footer; blank ]
+  (* form.tsx box gap=1 paddingTop/Bottom=1: blank between title,
+     tabs and body sections *)
+  let section rows = if rows = [] then [] else rows @ [ blank ] in
+  [ blank ] @ section title_row @ section tabs_row @ body
+  @ [ blank; footer; blank ]
 
 (* form.tsx mouse geometry, mirroring form_lines row order:
    blank, title?, tabs?, body, blank, footer, blank. The form
