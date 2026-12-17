@@ -972,19 +972,19 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
      permission actions are dropped. *)
   let simulated =
     List.filter
-      (fun (_, _, _, _, permission, _) ->
+      (fun (_, _, _, _, permission, _, _) ->
         not (List.mem permission denied_actions))
       simulated
   in
   let simulated_direct, simulated_catalog =
     List.partition
-      (fun (_, _, _, _, _, codemode) -> execute_denied || not codemode)
+      (fun (_, _, _, _, _, codemode, _) -> execute_denied || not codemode)
       simulated
   in
   let direct =
     direct
     @ List.map
-        (fun (name, description, input_schema, _, _, _) ->
+        (fun (name, description, input_schema, _, _, _, _) ->
           {
             Provider_openai.name;
             description;
@@ -998,8 +998,9 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
   let simulated_entries =
     Codemode_exec.entries_of_schemas
       (List.map
-         (fun (name, description, input_schema, output_schema, _, _) ->
-           (name, description, input_schema, output_schema, false))
+         (fun (_, description, input_schema, output_schema, _, _,
+               catalog_path) ->
+           (catalog_path, description, input_schema, output_schema, false))
          simulated_catalog)
   in
   simulated_catalog_entries := simulated_entries;

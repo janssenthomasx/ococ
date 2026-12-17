@@ -2218,8 +2218,31 @@ let simulated_tools_snapshot () =
                     Json.find "codemode" options <> Some (Json.Bool false)
                 | None -> true
               in
-              (name, description, input_schema, output_schema, permission,
-               codemode))
+              (* Registry catalog path (simulated-provider.ts
+                 draft.add keeps name + options.namespace): the
+                 Code Mode catalog lists ns.leaf, while the
+                 provider-facing direct name is the exposed
+                 ns_leaf. *)
+              let catalog_path =
+                match Json.find "options" registration with
+                | Some options -> (
+                    match
+                      ( Option.bind (Json.find "namespace" options)
+                          Json.as_string,
+                        Option.bind (Json.find "name" registration)
+                          Json.as_string )
+                    with
+                    | Some namespace, Some leaf -> namespace ^ "." ^ leaf
+                    | _ -> name)
+                | None -> name
+              in
+              ( name,
+                description,
+                input_schema,
+                output_schema,
+                permission,
+                codemode,
+                catalog_path ))
             registrations
         in
         (Some (provider, generation), tools)
@@ -2309,27 +2332,34 @@ let simulated_dynamic_handler ~session_id ~agent_id ~message_id ~progress =
     Some
       (fun name input ->
         let snapshot, tools = simulated_tools_snapshot () in
-        if
-          not
-            (List.exists
-               (fun (tool_name, _, _, _, _, _) -> tool_name = name)
-               tools)
-        then
+        let exposed =
+          List.find_map
+            (fun (tool_name, _, _, _, _, _, catalog_path) ->
+              if tool_name = name || catalog_path = name then Some tool_name
+              else None)
+            tools
+        in
+        match exposed with
+        | None ->
           Error
             (Printf.sprintf
                "No tool named \"%s\" is currently available. Please use a \
                 tool from the available tool list."
                name)
-        else
-          match
-            simulated_handler_of snapshot ~session_id ~agent_id ~message_id
-              ~progress
-          with
-          | Some handler -> handler name input
-          | None -> Error "Drive tool controller is not attached")
+        | Some exposed -> (
+            match
+              simulated_handler_of snapshot ~session_id ~agent_id ~message_id
+                ~progress
+            with
+            | Some handler -> handler exposed input
+            | None -> Error "Drive tool controller is not attached"))
 
 let simulated_permission_list tools =
-  List.map (fun (name, _, _, _, permission, _) -> (name, permission)) tools
+  List.concat_map
+    (fun (name, _, _, _, permission, _, catalog_path) ->
+      if catalog_path = name then [ (name, permission) ]
+      else [ (name, permission); (catalog_path, permission) ])
+    tools
 
 let catalog_fetch_of (paths : Global_paths.t) =
   let options =
@@ -3344,6 +3374,19 @@ let acp_elicit_hook :
      (string * Json.t) list option)
     option
     ref =
+  ref None
+
+(* Background consumer seams (acp/turn.ts handoff): a turn woken
+   by a background-result notice while the ACP server serves
+   streams to the client and asks through it, instead of the
+   serve publisher / wait_reply registry. *)
+let acp_wake_emit_hook :
+    (session_id:string -> cwd:string -> (Turn.event -> unit) option) option ref
+    =
+  ref None
+
+let acp_ask_hook :
+    (Permission.request -> Permission.reply * string option) option ref =
   ref None
 
 let question_cancelled_feedback =
@@ -6466,8 +6509,16 @@ and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
                       (fun publisher ->
                         Server_events.turn_begin publisher ~inbox_ids ())
                       publisher;
+                    let acp_emit =
+                      match !acp_wake_emit_hook with
+                      | Some hook ->
+                          hook ~session_id
+                            ~cwd:session.Session.location.directory
+                      | None -> None
+                    in
                     let emit event =
                       events := event :: !events;
+                      Option.iter (fun emit -> emit event) acp_emit;
                       match (publisher, event) with
                       | Some publisher, Turn.Step_start { index } ->
                           Server_events.turn_step_start publisher ~index
@@ -6476,7 +6527,11 @@ and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
                       | None, _ -> ()
                     in
                     (match
-                       stream_turn ~ask:Permission.wait_reply
+                       stream_turn
+                         ~ask:
+                           (match !acp_ask_hook with
+                            | Some ask -> ask
+                            | None -> Permission.wait_reply)
                          ?on_retry:
                            (Option.map
                               (fun publisher ~attempt ~delay_ms ~error
@@ -11084,6 +11139,39 @@ let acp_command args =
                 in
                 (events, emit_event)
           in
+          (* acp/permission.ts: ask the client via
+             session/request_permission; no channel or a failed
+             round trip rejects. Shared by the prompt turn and
+             background/woken turns. *)
+          let acp_ask request =
+            match !acp_server with
+            | None ->
+                (Permission.Reject, Some Permission.permission_rejected_feedback)
+            | Some server -> (
+                let cwd =
+                  match
+                    Session_store.get ctx.store request.Permission.session_id
+                  with
+                  | Some session -> session.Session.location.directory
+                  | None -> Sys.getcwd ()
+                in
+                match
+                  Acp.request_permission server
+                    ?child:
+                      (match
+                         Session_store.get ctx.store
+                           request.Permission.session_id
+                       with
+                       | Some child_session ->
+                           Option.map snd (acp_child_of ctx child_session)
+                       | None -> None)
+                    ~cwd request
+                with
+                | Ok reply -> (reply, None)
+                | Error _ ->
+                    ( Permission.Reject,
+                      Some Permission.permission_rejected_feedback ))
+          in
           let turn ~session_id ~prompt:_ ~emit =
             let session =
               Option.bind !acp_store (fun store ->
@@ -11108,37 +11196,7 @@ let acp_command args =
                 in
                 (match
                    stream_turn
-                     ~ask:(fun request ->
-                       (* acp/permission.ts: ask the client via
-                          session/request_permission; no channel
-                          or a failed round trip rejects. *)
-                       match !acp_server with
-                       | None ->
-                           ( Permission.Reject,
-                             Some
-                               Permission
-                               .permission_rejected_feedback )
-                       | Some server -> (
-                           match
-                             Acp.request_permission server
-                               ?child:
-                                 (match
-                                    Session_store.get ctx.store
-                                      request.Permission.session_id
-                                  with
-                                  | Some child_session ->
-                                      Option.map snd
-                                        (acp_child_of ctx child_session)
-                                  | None -> None)
-                               ~cwd:session.Session.location.directory
-                               request
-                           with
-                           | Ok reply -> (reply, None)
-                           | Error _ ->
-                               ( Permission.Reject,
-                                 Some
-                                   Permission
-                                   .permission_rejected_feedback )))
+                     ~ask:acp_ask
                      ctx ~session ~agent_id ~model ~emit:emit_event
                  with
                  | Error message -> (
@@ -11197,6 +11255,16 @@ let acp_command args =
                         (Acp.Child_update update))
                 in
                 Some emit_event);
+          acp_ask_hook := Some acp_ask;
+          acp_wake_emit_hook :=
+            Some
+              (fun ~session_id ~cwd ->
+                let _, emit_event =
+                  make_translator ~cwd
+                    ~sink:(fun update ->
+                      Acp.emit_session_update server ~session_id update)
+                in
+                Some emit_event);
           acp_elicit_hook :=
             Some
               (fun ~session_id ~title ~metadata ~fields ->
@@ -11243,6 +11311,8 @@ let acp_command args =
           Acp.serve_stdio server ();
           acp_child_sink := None;
           acp_child_emit_hook := None;
+          acp_ask_hook := None;
+          acp_wake_emit_hook := None;
           acp_elicit_hook := None;
           List.iter (persist_session ctx)
             (Session_store.list server.Acp.store ~limit:10000 ());

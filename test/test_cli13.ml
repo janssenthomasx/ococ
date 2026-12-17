@@ -138,19 +138,22 @@ let () =
         Message.Object [ ("type", Message.String "object") ],
         None,
         "sim_echo",
-        true );
+        true,
+        "sim_echo" );
       ( "sim_direct",
         "direct tool",
         Message.Object [ ("type", Message.String "object") ],
         None,
         "sim_direct",
-        false );
+        false,
+        "sim_direct" );
       ( "sim_denied",
         "denied tool",
         Message.Object [ ("type", Message.String "object") ],
         None,
         "sim_secret",
-        false );
+        false,
+        "sim_denied" );
     ]
   in
   let tools =

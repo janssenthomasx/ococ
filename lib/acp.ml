@@ -508,11 +508,20 @@ type server = {
      response, queues interleaved client messages. *)
   mutable request_client :
     (string -> Json.t -> (Json.t, rpc_error) result) option;
-  mutable queued : Json.t list;
   (* Notification sink installed by handle while dispatching, so a
      turn can emit ext notifications (child_update) live in order
      with session/update notifications. *)
   mutable current_emit : (Json.t -> unit) option;
+  (* Background consumer (turn.ts handoff/followBackground): work
+     that outlives the root turn -- background children, shells and
+     the turns their notices wake -- still reaches the client.
+     serve_stdio installs the raw notification writer here; emits
+     with no dispatch in flight go straight to the wire instead of
+     being dropped. [emit_mutex] serializes the dispatch buffer
+     against background writers so a notification cannot land in a
+     buffer whose response was already written. *)
+  mutable background_write : (Json.t -> unit) option;
+  emit_mutex : Mutex.t;
   mutable next_request_id : int;
 }
 
@@ -526,8 +535,9 @@ let create_server ?(version = default_version) ?(config_options = fun _ -> [])
     config_options;
     turn;
     request_client = None;
-    queued = [];
     current_emit = None;
+    background_write = None;
+    emit_mutex = Mutex.create ();
     next_request_id = 1;
   }
 
@@ -1890,24 +1900,38 @@ let replay_history ?compaction ~cwd session =
    stream in order; without it a projected update falls back to a
    standard session/update on the root session and status events
    drop (translate.ts route/childStatus). *)
+(* One notification to the client: into the in-flight dispatch
+   buffer when there is one, otherwise straight to the wire via
+   the background writer (turn.ts background consumer). *)
+let emit_notification server notification =
+  Mutex.lock server.emit_mutex;
+  (match server.current_emit with
+   | Some emit -> emit notification
+   | None -> (
+       match server.background_write with
+       | Some write -> write notification
+       | None -> ()));
+  Mutex.unlock server.emit_mutex
+
 let emit_child_live server ~root_session_id child event =
-  match server.current_emit with
-  | None -> ()
-  | Some emit ->
-      if server.capabilities.child_session_updates then
-        emit
-          (child_update_notification ~root_session_id child
-             (match event with
-              | Child_update update ->
-                  Child_update (child_project child update)
-              | Child_status _ as status -> status))
-      else
-        match event with
-        | Child_update update ->
-            emit
-              (update_notification ~session_id:root_session_id
-                 (child_project child update))
-        | Child_status _ -> ()
+  if server.capabilities.child_session_updates then
+    emit_notification server
+      (child_update_notification ~root_session_id child
+         (match event with
+          | Child_update update -> Child_update (child_project child update)
+          | Child_status _ as status -> status))
+  else
+    match event with
+    | Child_update update ->
+        emit_notification server
+          (update_notification ~session_id:root_session_id
+             (child_project child update))
+    | Child_status _ -> ()
+
+(* A woken root turn (background-result notice) streams as plain
+   session/update notifications on the root session. *)
+let emit_session_update server ~session_id update =
+  emit_notification server (update_notification ~session_id update)
 
 let permission_reply_of_response response =
   match field "outcome" response with
@@ -2210,8 +2234,10 @@ let handle server message =
     notifications :=
       update_notification ~session_id update :: !notifications
   in
+  Mutex.lock server.emit_mutex;
   server.current_emit <-
     Some (fun notification -> notifications := notification :: !notifications);
+  Mutex.unlock server.emit_mutex;
   let dispatch () =
     match method_ with
     | Some "initialize" ->
@@ -2248,7 +2274,10 @@ let handle server message =
       let response =
         match
           Fun.protect
-            ~finally:(fun () -> server.current_emit <- None)
+            ~finally:(fun () ->
+              Mutex.lock server.emit_mutex;
+              server.current_emit <- None;
+              Mutex.unlock server.emit_mutex)
             dispatch
         with
         | Ok result -> result_response id result
@@ -2320,9 +2349,91 @@ let serve_stdio server ?(input = stdin) ?(output = stdout) () =
     go 0;
     Mutex.unlock write_mutex
   in
+  (* Connection multiplex (connection.ts): one reader thread owns
+     stdin. Responses route to the waiting server->client request
+     (a background child's ask included); everything else queues
+     for the dispatch loop, so background threads never race the
+     main loop for input lines. *)
+  let inbox_mutex = Mutex.create () in
+  let inbox_ready = Condition.create () in
+  let inbox : Json.t Queue.t = Queue.create () in
+  let waiters : (int, (Json.t, rpc_error) result option ref) Hashtbl.t =
+    Hashtbl.create 8
+  in
+  let closed = ref false in
+  let reader () =
+    let rec go () =
+      match read_line () with
+      | None ->
+          Mutex.lock inbox_mutex;
+          closed := true;
+          Condition.broadcast inbox_ready;
+          Mutex.unlock inbox_mutex
+      | Some line -> (
+          (match Json.parse (String.trim line) with
+           | Ok message -> (
+               Mutex.lock inbox_mutex;
+               let routed =
+                 match (field "id" message, string_field "method" message) with
+                 | Some (Json.Number text), None -> (
+                     match int_of_string_opt text with
+                     | Some id -> (
+                         match Hashtbl.find_opt waiters id with
+                         | Some slot ->
+                             slot :=
+                               Some
+                                 (match field "result" message with
+                                  | Some result -> Ok result
+                                  | None -> (
+                                      match field "error" message with
+                                      | Some error ->
+                                          Error
+                                            {
+                                              code =
+                                                Option.value
+                                                  (Option.bind
+                                                     (field "code" error)
+                                                     Json.as_int)
+                                                  ~default:(-32603);
+                                              message =
+                                                Option.value
+                                                  (string_field "message"
+                                                     error)
+                                                  ~default:
+                                                    "elicitation failed";
+                                              data =
+                                                Option.value
+                                                  (field "data" error)
+                                                  ~default:(obj []);
+                                            }
+                                      | None ->
+                                          Error
+                                            (internal_error
+                                               "elicitation failed")));
+                             true
+                         | None -> false)
+                     | None -> false)
+                 | _ -> false
+               in
+               if not routed then Queue.add message inbox;
+               Condition.broadcast inbox_ready;
+               Mutex.unlock inbox_mutex)
+           | Error _ ->
+               if String.trim line <> "" then
+                 write
+                   (error_response Json.Null
+                      { code = -32700; message = "Parse error"; data = obj [] }));
+          go ())
+    in
+    go ()
+  in
   let request method_ params =
+    Mutex.lock inbox_mutex;
     let id = server.next_request_id in
     server.next_request_id <- id + 1;
+    let slot = ref None in
+    Hashtbl.replace waiters id slot;
+    Mutex.unlock inbox_mutex;
     write
       (obj
          [
@@ -2331,52 +2442,35 @@ let serve_stdio server ?(input = stdin) ?(output = stdout) () =
            ("method", str method_);
            ("params", params);
          ]);
-    let rec await () =
-      match read_line () with
-      | None -> Error (internal_error "ACP client closed the connection")
-      | Some line -> (
-          match Json.parse (String.trim line) with
-          | Ok message
-            when field "id" message = Some (int id)
-                 && string_field "method" message = None -> (
-              match field "result" message with
-              | Some result -> Ok result
-              | None -> (
-                  match field "error" message with
-                  | Some error ->
-                      Error
-                        {
-                          code =
-                            Option.value
-                              (Option.bind (field "code" error) Json.as_int)
-                              ~default:(-32603);
-                          message =
-                            Option.value (string_field "message" error)
-                              ~default:"elicitation failed";
-                          data =
-                            Option.value (field "data" error)
-                              ~default:(obj []);
-                        }
-                  | None -> Error (internal_error "elicitation failed")))
-          | Ok message ->
-              server.queued <- server.queued @ [ message ];
-              await ()
-          | Error _ -> await ())
-    in
-    await ()
+    Mutex.lock inbox_mutex;
+    while !slot = None && not !closed do
+      Condition.wait inbox_ready inbox_mutex
+    done;
+    Hashtbl.remove waiters id;
+    let result = !slot in
+    Mutex.unlock inbox_mutex;
+    match result with
+    | Some result -> result
+    | None -> Error (internal_error "ACP client closed the connection")
   in
   server.request_client <- Some request;
+  server.background_write <- Some write;
+  ignore (Thread.create reader ());
   let rec loop () =
-    match server.queued with
-    | message :: rest ->
-        server.queued <- rest;
+    Mutex.lock inbox_mutex;
+    while Queue.is_empty inbox && not !closed do
+      Condition.wait inbox_ready inbox_mutex
+    done;
+    let message =
+      if Queue.is_empty inbox then None else Some (Queue.take inbox)
+    in
+    Mutex.unlock inbox_mutex;
+    match message with
+    | None -> ()
+    | Some message ->
         List.iter write (handle server message);
         loop ()
-    | [] -> (
-        match read_line () with
-        | Some line ->
-            List.iter write (handle_line server line);
-            loop ()
-        | None -> ())
   in
-  loop ()
+  loop ();
+  server.background_write <- None;
+  server.request_client <- None
