@@ -17,6 +17,7 @@ let tool name : Provider_openai.tool =
     input_schema = Message.Object [ ("type", Message.String "object") ];
     async_ = None;
     native = None;
+    freeform = None;
   }
 
 let cache_control_of json = field "cache_control" json

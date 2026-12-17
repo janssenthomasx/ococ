@@ -1264,6 +1264,9 @@ let body_of config (request : Session_runner.request) resolved =
                    | "alibaba" -> Some "alibaba"
                    | "meta" -> Some "meta"
                    | _ -> Some "openai"));
+            freeform_formats =
+              Option.value resolved.model.capabilities.tools_freeform
+                ~default:[];
             options;
           }
     | Gemini | Vertex_gemini ->
@@ -1430,6 +1433,9 @@ let body_of config (request : Session_runner.request) resolved =
             temperature;
             top_p;
             hosted_items;
+            freeform_formats =
+              Option.value resolved.model.capabilities.tools_freeform
+                ~default:[];
             options =
               {
                 Provider_responses.default_options with
@@ -1752,9 +1758,10 @@ let stream_sse_parser transport_request ~step ~finish ~on_event =
   with Provider_failure e -> Error (error_of_provider e)
 
 let stream_responses ?(metadata_key = "openresponses") ?include_raw
-    transport_request ~on_event =
+    ?(custom_tools = []) transport_request ~on_event =
   let parser =
-    Provider_responses.create_parser ~metadata_key ?include_raw ()
+    Provider_responses.create_parser ~metadata_key ?include_raw ~custom_tools
+      ()
   in
   stream_sse_parser transport_request
     ~step:(Provider_responses.step parser)
@@ -1960,13 +1967,18 @@ let stream ?on_event ?(include_raw = false) config request =
         config.RP.on_event event;
         Option.iter (fun callback -> callback event) on_event
       in
+      let custom_tools =
+        Provider_responses.custom_tools config.RP.tools
+          (Option.value resolved.model.capabilities.tools_freeform ~default:[])
+      in
       let result =
         match resolved.route with
         | Openai_responses ->
-            stream_responses ~include_raw transport_request ~on_event:emit
+            stream_responses ~include_raw ~custom_tools transport_request
+              ~on_event:emit
         | Vertex_responses ->
             stream_responses ~metadata_key:Vertex.metadata_key ~include_raw
-              transport_request ~on_event:emit
+              ~custom_tools transport_request ~on_event:emit
         | Gemini ->
             stream_gemini ~include_raw transport_request ~on_event:emit
         | Vertex_gemini ->
@@ -1986,7 +1998,7 @@ let stream ?on_event ?(include_raw = false) config request =
         | Bedrock_mantle_responses ->
             stream_responses
               ~metadata_key:Provider_bedrock.mantle_metadata_key ~include_raw
-              transport_request ~on_event:emit
+              ~custom_tools transport_request ~on_event:emit
         | Bedrock_mantle_chat -> (
             match
               Provider_transport.stream_openai
@@ -2132,6 +2144,9 @@ let compact_native config (request : Session_runner.request) ~retained =
               hosted_tools =
                 hosted_declarations resolved.settings resolved.body_overlay;
               hosted_items;
+              freeform_formats =
+                Option.value resolved.model.capabilities.tools_freeform
+                ~default:[];
               options =
                 {
                   Provider_responses.default_options with

@@ -147,7 +147,7 @@ let () =
     if not condition then failwith ("provider3-wire: " ^ name)
   in
   let tool name schema : Provider_openai.tool =
-    { name; description = name; input_schema = schema; async_ = None; native = None }
+    { name; description = name; input_schema = schema; async_ = None; native = None; freeform = None }
   in
   let obj fields = Message.Object fields in
   let str s = Message.String s in

@@ -15,6 +15,7 @@ let tool : Provider_openai.tool =
     input_schema = Message.Object [ ("type", Message.String "object") ];
     async_ = None;
     native = None;
+    freeform = None;
   }
 
 let () =

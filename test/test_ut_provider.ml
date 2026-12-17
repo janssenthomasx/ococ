@@ -387,6 +387,7 @@ let () =
                   temperature = None;
           reasoning_updates = None;
           tools_async = None;
+                tools_freeform = None;
                 };
             }
           in
@@ -482,6 +483,7 @@ let () =
           temperature = None;
           reasoning_updates = None;
           tools_async = None;
+        tools_freeform = None;
         };
     }
   in
@@ -496,6 +498,7 @@ let () =
           temperature = None;
           reasoning_updates = None;
           tools_async = None;
+        tools_freeform = None;
         };
     }
   in
@@ -510,6 +513,7 @@ let () =
           temperature = None;
           reasoning_updates = None;
           tools_async = None;
+        tools_freeform = None;
         };
     }
   in
@@ -644,6 +648,7 @@ let () =
           temperature = None;
           reasoning_updates = None;
           tools_async = None;
+        tools_freeform = None;
         };
     }
   in

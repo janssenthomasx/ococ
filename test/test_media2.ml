@@ -58,6 +58,7 @@ let make_model ~provider_id ~id ?package () : Models_catalog.model_info =
         temperature = None;
           reasoning_updates = None;
           tools_async = None;
+      tools_freeform = None;
       };
     variants = [];
     released = 1.;

@@ -148,6 +148,7 @@ let () =
               input_schema = Message.Object [ ("type", Message.String "object") ];
               async_ = None;
               native = None;
+            freeform = None;
             };
             {
               Provider_openai.name = "other";
@@ -155,6 +156,7 @@ let () =
               input_schema = Message.Object [];
               async_ = None;
               native = None;
+            freeform = None;
             };
           ];
         tool_choice = Some (Provider_openai.Function "lookup");

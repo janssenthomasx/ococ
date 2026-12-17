@@ -43,6 +43,11 @@ type capabilities = {
      compatibility.supportsAsyncTools. None keeps model-id
      detection (gpt-6). *)
   tools_async : bool option;
+  (* capabilities.tools.freeform: catalog api.capabilities.tools.
+     freeform formats (models-dev.ts route freeform, known formats
+     only), or config capabilities.freeform. None/empty: freeform
+     tools go out as JSON tools. *)
+  tools_freeform : string list option;
 }
 
 type variant = {
@@ -159,7 +164,7 @@ let empty_model provider_id id =
     headers = None;
     body = None;
     capabilities =
-      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; tools_async = None };
+      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; tools_async = None; tools_freeform = None };
     variants = [];
     released = 0.;
     cost = [];
@@ -812,7 +817,13 @@ type route = {
   package : string option;
   base_url : string option;
   effort_updates : bool option;
+  (* models-dev.ts route freeform: api.capabilities.tools.freeform
+     filtered to known formats. *)
+  freeform : string list option;
 }
+
+let known_freeform_formats formats =
+  List.filter (fun f -> List.mem f [ "text"; "lark"; "regex" ]) formats
 
 let ends_with suffix value =
   let len = String.length value and slen = String.length suffix in
@@ -899,7 +910,7 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
            package so voice offered() can match engines. *)
         match entries with
         | (protocol, entry) :: _ ->
-            Some { package = Some protocol; base_url = base_url entry; effort_updates = None }
+            Some { package = Some protocol; base_url = base_url entry; effort_updates = None; freeform = None }
         | [] -> None
       else
         let suffix = if type_ = "speech" then "/speech" else "/" ^ type_ ^ "s" in
@@ -940,6 +951,12 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
                  with
                  | Some true -> Some true
                  | _ -> None);
+              freeform =
+                Option.map known_freeform_formats
+                  (Option.bind
+                     (Option.bind (field "capabilities" entry)
+                        (field "tools"))
+                     (field_string_list "freeform"));
             })
           chosen
   | _ -> None
@@ -1036,6 +1053,7 @@ let decode_source_model ~collect ~today ~provider_id value =
                          tools_async =
                            Option.bind (field "tools" capabilities_json)
                              (field_bool "async");
+                         tools_freeform = route.freeform;
                        };
                      variants;
                      released = released_ms release_date;
@@ -1450,6 +1468,10 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
              | None -> model.capabilities.temperature);
           reasoning_updates = model.capabilities.reasoning_updates;
           tools_async = model.capabilities.tools_async;
+          tools_freeform =
+            (match field_string_list "freeform" caps with
+             | Some formats -> Some (known_freeform_formats formats)
+             | None -> model.capabilities.tools_freeform);
         }
     | None -> model.capabilities
   in
@@ -2358,6 +2380,10 @@ let model_of_json value =
               tools_async =
                 Option.bind (field "compatibility" value)
                   (field_bool "supportsAsyncTools");
+              tools_freeform =
+                Option.map known_freeform_formats
+                  (Option.bind capabilities
+                     (field_string_list "freeform"));
             };
           variants =
             (match field "variants" value with

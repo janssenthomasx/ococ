@@ -102,6 +102,7 @@ let () =
             input_schema = Message.Object [ ("type", Message.String "object") ];
             async_ = None;
             native = None;
+          freeform = None;
           };
         ];
       tool_choice = Some Provider_bedrock.Required;

@@ -819,6 +819,7 @@ let direct_tool ?description (definition : Tool_loop.definition) :
             ~default:(schema [] []));
     async_ = definition.async_;
     native = definition.native;
+    freeform = definition.freeform;
   }
 
 (* Code Mode execute definition (codemode/tool.ts create): appended
@@ -842,6 +843,7 @@ let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
           input_schema;
           async_ = None;
           native = None;
+          freeform = None;
         }
     | None ->
         {
@@ -850,6 +852,7 @@ let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
           input_schema = Codemode_exec.input_schema ~mode ();
           async_ = None;
           native = None;
+          freeform = None;
         }
   else
     {
@@ -858,6 +861,7 @@ let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
       input_schema = Codemode_exec.input_schema ~mode ();
       async_ = None;
       native = None;
+      freeform = None;
     }
 
 (* structured_output (tool/plugin/codemode-agents.ts): codemode:false
@@ -874,6 +878,7 @@ let structured_output_tool schema : Provider_openai.tool =
     input_schema = schema;
     async_ = None;
     native = None;
+    freeform = None;
   }
 
 (* Tool.snapshot definitions (tool.ts snapshot + tool/model-policy.ts

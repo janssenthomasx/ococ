@@ -189,6 +189,7 @@ let lower_responses_tool tool =
              input_schema = tool.input_schema;
              async_ = None;
              native = None;
+             freeform = None;
            })
   | Some native -> validate_native native
 

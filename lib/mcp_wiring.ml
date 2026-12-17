@@ -1653,6 +1653,7 @@ let definitions registry : Tool_loop.definition list =
               in
               convert json)
             (meta_native tool);
+        freeform = None;
       })
     (model_tools registry)
 
@@ -1693,6 +1694,7 @@ let provider_tools registry : Provider_openai.tool list =
         input_schema = message_json_of_json tool.input_schema;
         async_ = meta_async tool;
         native = Option.map message_json_of_json (meta_native tool);
+        freeform = None;
       })
     (model_tools registry)
 

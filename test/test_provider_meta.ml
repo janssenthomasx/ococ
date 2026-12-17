@@ -111,6 +111,7 @@ let () =
         input_schema = Message.Object [ ("type", Message.String "object") ];
         async_ = None;
         native = None;
+      freeform = None;
       }
   in
   let search =

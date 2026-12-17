@@ -21,6 +21,7 @@ let tool : Provider_openai.tool =
         ];
     async_ = None;
     native = None;
+    freeform = None;
   }
 
 let ok = function

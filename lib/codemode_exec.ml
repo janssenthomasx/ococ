@@ -5533,6 +5533,7 @@ let definition ?(mode = Codemode.plain_mode) ?(wait = false) ?entries:_ () :
     pinned = false;
     async_ = None;
     native = None;
+    freeform = None;
   }
 
 let input_schema ?(mode = Codemode.plain_mode) () =

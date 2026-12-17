@@ -43,10 +43,13 @@ type definition = {
      provider-hosted tool. Built-ins declare neither. *)
   async_ : bool option;
   native : Message.json option;
+  (* ToolDefinition.freeform: patch declares lark grammar
+     (tool/plugin/patch.ts); other built-ins declare none. *)
+  freeform : Ai_freeform.format option;
 }
 
 let definition ~name ~id ~description ~permission_action ~codemode
-    ?(pinned = false) ?async_ ?native () =
+    ?(pinned = false) ?async_ ?native ?freeform () =
   {
     name;
     id;
@@ -59,6 +62,7 @@ let definition ~name ~id ~description ~permission_action ~codemode
     pinned;
     async_;
     native;
+    freeform;
   }
 
 (* Code Mode path: tools.<namespace>.<leaf>, or the bare name. *)
@@ -89,7 +93,9 @@ let registry =
     definition ~name:Tool_patch.name ~id:Tool_patch.id
       ~description:Tool_patch.description
       ~permission_action:Tool_patch.permission_action
-      ~codemode:Full_codemode ();
+      ~codemode:Full_codemode
+      ~freeform:(Ai_freeform.Lark { grammar = Tool_patch.grammar; field = None })
+      ();
     definition ~name:Tool_bash.name ~id:Tool_bash.id
       ~description:(Tool_bash.description ()) ~permission_action:"shell"
       ~codemode:Full_codemode ();
@@ -156,6 +162,7 @@ let registry =
           pinned = d.pinned;
           async_ = d.async_;
           native = d.native;
+          freeform = None;
         })
       Tool_namespace.definitions
 

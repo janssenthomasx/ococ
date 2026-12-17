@@ -87,6 +87,10 @@ type request = {
      hosted declaration; None is the generic Open Responses
      adapter, which rejects provider-native tools. *)
   native_tool_key : string option;
+  (* capabilities.tools.freeform formats the model accepts
+     (openai-freeform.ts tools(request)); empty: freeform tools
+     go out as JSON tools. *)
+  freeform_formats : string list;
   options : options;
 }
 
@@ -115,6 +119,7 @@ let default_request ~provider ~model messages =
        | "alibaba" -> Some "alibaba"
        | "meta" -> Some "meta"
        | _ -> Some "openai");
+    freeform_formats = [];
     options = default_options;
   }
 
@@ -129,6 +134,47 @@ let float_field = Provider_openai.float_field
 let int_field = Provider_openai.int_field
 let json_to_string = Provider_openai.json_to_string
 let classify = Provider_openai.classify
+
+(* Message.json <-> Json.t for Ai_freeform (same shape). *)
+let rec json_of_message = function
+  | Message.Null -> Json.Null
+  | Message.Bool b -> Json.Bool b
+  | Message.Int i -> Json.Number (string_of_int i)
+  | Message.Float f -> Json.Number (Printf.sprintf "%g" f)
+  | Message.String s -> Json.String s
+  | Message.Array items -> Json.Array (List.map json_of_message items)
+  | Message.Object fields ->
+      Json.Object (List.map (fun (k, v) -> (k, json_of_message v)) fields)
+
+let rec message_of_json = function
+  | Json.Null -> Message.Null
+  | Json.Bool b -> Message.Bool b
+  | Json.Number n -> (
+      match int_of_string_opt n with
+      | Some i -> Message.Int i
+      | None -> Message.Float (Option.value (float_of_string_opt n) ~default:0.))
+  | Json.String s -> Message.String s
+  | Json.Array items -> Message.Array (List.map message_of_json items)
+  | Json.Object fields ->
+      Message.Object (List.map (fun (k, v) -> (k, message_of_json v)) fields)
+
+(* OpenAIFreeform.tools(request): custom tools in this request by
+   flattened name. *)
+let custom_tools tools formats =
+  List.filter_map
+    (fun (tool : tool) ->
+      Option.map
+        (fun custom -> (tool.name, custom))
+        (Ai_freeform.resolve
+           {
+             Ai_freeform.name = tool.name;
+             description = tool.description;
+             input_schema = json_of_message tool.input_schema;
+             freeform = tool.freeform;
+             native = tool.native <> None;
+           }
+           formats))
+    tools
 
 let opt_string_field name value fields =
   opt_field name (Option.map str value) fields
@@ -221,7 +267,7 @@ let lower_content_part = function
   | Ai_core.Content_part.Media { asset; filename } ->
       lower_media_part asset filename
 
-let lower_message ~provider = function
+let lower_message ~provider ?(custom = []) ?(call_names = []) = function
   | Provider_openai.System text ->
       [
         obj
@@ -287,14 +333,32 @@ let lower_message ~provider = function
       let call_items =
         List.map
           (fun (call : tool_call) ->
-            obj
-              [
-                ("type", str "function_call");
-                ("call_id", str call.id);
-                ("name", str call.name);
-                ("arguments", str (json_to_string call.input));
-                ("status", str "completed");
-              ])
+            (* lowerToolCall: a call replays as the type its tool
+               is declared with now; custom calls carry raw text
+               (the saved @options header is not in this layer, so
+               toRaw writes a fresh line when needed). *)
+            match List.assoc_opt call.name custom with
+            | Some custom ->
+                obj
+                  [
+                    ("type", str "custom_tool_call");
+                    ("call_id", str call.id);
+                    ("name", str call.name);
+                    ( "input",
+                      str
+                        (Ai_freeform.to_raw custom
+                           (json_of_message call.input) None) );
+                    ("status", str "completed");
+                  ]
+            | None ->
+                obj
+                  [
+                    ("type", str "function_call");
+                    ("call_id", str call.id);
+                    ("name", str call.name);
+                    ("arguments", str (json_to_string call.input));
+                    ("status", str "completed");
+                  ])
           tool_calls
       in
       reasoning_items @ text_items @ call_items
@@ -394,7 +458,12 @@ let lower_message ~provider = function
       [
         obj
           [
-            ("type", str "function_call_output");
+            ( "type",
+              str
+                (match List.assoc_opt id call_names with
+                 | Some name when List.mem_assoc name custom ->
+                     "custom_tool_call_output"
+                 | _ -> "function_call_output") );
             ("call_id", str id);
             ("output", str content);
           ];
@@ -403,7 +472,12 @@ let lower_message ~provider = function
       [
         obj
           [
-            ("type", str "function_call_output");
+            ( "type",
+              str
+                (match List.assoc_opt id call_names with
+                 | Some name when List.mem_assoc name custom ->
+                     "custom_tool_call_output"
+                 | _ -> "function_call_output") );
             ("call_id", str id);
             ( "output",
               Message.Array (List.map lower_content_part content) );
@@ -412,7 +486,35 @@ let lower_message ~provider = function
 
 (* lowerTool: function tools carry strict:false; the common tool
    definition does not express Responses strict-schema policy. *)
-let lower_tool ?(provider = "openai") ?native_tool_key (tool : tool) =
+(* lowerCustomTool: type custom, grammar format or text. *)
+let lower_custom_tool (tool : tool) custom =
+  obj
+    ([
+       ("type", str "custom");
+       ("name", str tool.name);
+       ("description", str (Ai_freeform.description
+                              {
+                                Ai_freeform.name = tool.name;
+                                description = tool.description;
+                                input_schema = json_of_message tool.input_schema;
+                                freeform = tool.freeform;
+                                native = tool.native <> None;
+                              }
+                              custom));
+       ( "format",
+         match Ai_freeform.grammar custom with
+         | Some (syntax, definition) ->
+             obj
+               [
+                 ("type", str "grammar");
+                 ("syntax", str syntax);
+                 ("definition", str definition);
+               ]
+         | None -> obj [ ("type", str "text") ] );
+     ]
+    @ if tool.async_ = Some true then [ ("async", Message.Bool true) ] else [])
+
+let lower_tool ?(provider = "openai") ?native_tool_key ?custom (tool : tool) =
   let key =
     match native_tool_key with
     | Some key -> key
@@ -429,7 +531,10 @@ let lower_tool ?(provider = "openai") ?native_tool_key (tool : tool) =
     | Some _ -> "OpenAI Responses"
     | None -> "Open Responses"
   in
-  match tool.native with
+  match custom with
+  | Some custom -> lower_custom_tool tool custom
+  | None -> (
+      match tool.native with
   | Some (Message.Object fields) -> (
       (* Hosted declaration: native.<adapter key> is the wire tool
          (alibaba-responses/meta-responses nativeTool, openai
@@ -480,14 +585,19 @@ let lower_tool ?(provider = "openai") ?native_tool_key (tool : tool) =
         @
         (* asyncFlag: only async:true is emitted. *)
         if tool.async_ = Some true then [ ("async", Message.Bool true) ]
-        else [])
+        else []))
 
-let lower_tool_choice = function
+let lower_tool_choice ?(custom = []) = function
   | Provider_openai.Auto -> str "auto"
   | Provider_openai.None_choice -> str "none"
   | Provider_openai.Required -> str "required"
   | Provider_openai.Function name ->
-      obj [ ("type", str "function"); ("name", str name) ]
+      (* namedTool: custom when the tool goes out custom. *)
+      obj
+        [
+          ("type", str (if List.mem_assoc name custom then "custom" else "function"));
+          ("name", str name);
+        ]
 
 (* Hosted tool declaration validation (openai-responses.ts):
    image_generation options and video_read execution. *)
@@ -541,9 +651,20 @@ let validate_hosted_tool tool =
 let body request =
   let options = request.options in
   List.iter validate_hosted_tool request.hosted_tools;
+  let custom = custom_tools request.tools request.freeform_formats in
+  let call_names =
+    List.concat_map
+      (function
+        | Provider_openai.Assistant { tool_calls; _ } ->
+            List.map (fun (call : tool_call) -> (call.id, call.name)) tool_calls
+        | _ -> [])
+      request.messages
+  in
   let input =
     lower_system request.system
-    @ List.concat_map (lower_message ~provider:request.provider) request.messages
+    @ List.concat_map
+        (lower_message ~provider:request.provider ~custom ~call_names)
+        request.messages
     @ request.hosted_items
   in
   (* Persistent timing items (reasoning_deadline/current_time_reminder/
@@ -701,9 +822,11 @@ let body request =
           ( "tools",
             Message.Array
               (List.map
-                (lower_tool ~provider:request.provider
-                   ~native_tool_key:request.native_tool_key)
-                request.tools
+                 (fun (tool : tool) ->
+                   lower_tool ~provider:request.provider
+                     ~native_tool_key:request.native_tool_key
+                     ?custom:(List.assoc_opt tool.name custom) tool)
+                 request.tools
               @ request.hosted_tools
               @
               if request.persistent_deadline <> None then
@@ -731,7 +854,10 @@ let body request =
                            (fun name ->
                              obj
                                [
-                                 ("type", str "function");
+                                 ( "type",
+                                   str
+                                     (if List.mem_assoc name custom then "custom"
+                                      else "function") );
                                  ("name", str name);
                                ])
                            names) );
@@ -747,7 +873,8 @@ let body request =
               fields
               @ [ ("tool_choice", obj [ ("type", str name) ]) ]
           | Some choice ->
-              fields @ [ ("tool_choice", lower_tool_choice choice) ])
+              fields
+              @ [ ("tool_choice", lower_tool_choice ~custom choice) ])
   in
   obj fields
 
@@ -809,6 +936,8 @@ type tool_state = {
 
 type parser = {
   metadata_key : string;
+  (* OpenAIFreeform.tools(request) for this stream. *)
+  custom_tools : (string * Ai_freeform.custom) list;
   include_raw : bool;
   hosted : string list;
   mutable message_id : string option;
@@ -847,9 +976,10 @@ let openai_hosted =
     ]
 
 let create_parser ?(metadata_key = "openresponses") ?(include_raw = false)
-    ?hosted () =
+    ?hosted ?(custom_tools = []) () =
   {
     metadata_key;
+    custom_tools;
     include_raw;
     hosted =
       (match hosted with
@@ -963,16 +1093,75 @@ let finish_tool parser events item_id tool override =
   let raw = Option.value override ~default:(Buffer.contents tool.input) in
   let call =
     if tool.custom then
-      (* Custom (freeform) calls carry raw text input. *)
-      Turn.Tool_call
-        {
-          id = tool.call_id;
-          name = tool.name;
-          namespace = tool.namespace;
-          input = str raw;
-          providerExecuted = None;
-          native = tool.native;
-        }
+      (* OpenAIFreeform.close + settle: streamed fragments decode
+         to the raw text; a differing final raw sets the input and
+         the streamed fragment stays unclosed. The @options header
+         lands in native metadata. *)
+      let custom = List.assoc_opt tool.name parser.custom_tools in
+      let field =
+        match custom with Some custom -> custom.Ai_freeform.field | None -> "input"
+      in
+      let streamed =
+        match Json.parse (Buffer.contents tool.input ^ Ai_freeform.stream_end) with
+        | Ok value -> (
+            match Json.find field value with
+            | Some (Json.String text) -> Some text
+            | _ -> None)
+        | Error _ -> None
+      in
+      let final_raw, close_fragment =
+        match override with
+        | Some final when streamed <> Some final -> (final, false)
+        | _ -> (Option.value streamed ~default:"", Buffer.length tool.input > 0)
+      in
+      if close_fragment then
+        events :=
+          Turn.Tool_input_delta
+            {
+              id = tool.call_id;
+              name = tool.name;
+              namespace = tool.namespace;
+              text = Ai_freeform.stream_end;
+            }
+          :: !events;
+      let parsed = Ai_freeform.parse custom final_raw in
+      let native =
+        match (parsed.Ai_freeform.header, tool.native) with
+        | Some header, Some entries ->
+            Some
+              (List.map
+                 (fun (key, value) ->
+                   if key = parser.metadata_key then
+                     match value with
+                     | Message.Object fields ->
+                         ( key,
+                           obj
+                             (List.filter (fun (k, _) -> k <> "header") fields
+                             @ [ ("header", str header) ]) )
+                     | other -> (key, other)
+                   else (key, value))
+                 entries)
+        | _ -> tool.native
+      in
+      (match Json.parse parsed.Ai_freeform.input with
+       | Ok input ->
+           Turn.Tool_call
+             {
+               id = tool.call_id;
+               name = tool.name;
+               namespace = tool.namespace;
+               input = message_of_json input;
+               providerExecuted = None;
+               native;
+             }
+       | Error _ ->
+           Turn.Tool_input_error
+             {
+               id = tool.call_id;
+               name = tool.name;
+               namespace = tool.namespace;
+               raw = parsed.Ai_freeform.input;
+             })
     else
       let parsed =
         if String.trim raw = "" then Some (obj [])
@@ -1074,9 +1263,23 @@ let on_output_item_added parser events item output_index =
                         else []));
               }
             in
-            if not custom then
-              Buffer.add_string tool.input
-                (Option.value (string_field "arguments" item) ~default:"");
+            let opened =
+              if custom then
+                (* streamStart: raw text re-encoded as a JSON
+                   fragment opening. *)
+                let fragment =
+                  Ai_freeform.stream_start
+                    (List.assoc_opt tool.name parser.custom_tools)
+                    (Option.value (string_field "input" item) ~default:"")
+                in
+                Buffer.add_string tool.input fragment;
+                Some fragment
+              else begin
+                Buffer.add_string tool.input
+                  (Option.value (string_field "arguments" item) ~default:"");
+                None
+              end
+            in
             Hashtbl.replace parser.tools id tool;
             parser.tool_order <- parser.tool_order @ [ id ];
             events :=
@@ -1089,6 +1292,18 @@ let on_output_item_added parser events item output_index =
                   native = tool.native;
                 }
               :: !events;
+            (match opened with
+             | Some fragment ->
+                 events :=
+                   Turn.Tool_input_delta
+                     {
+                       id = call_id;
+                       name = tool.name;
+                       namespace = tool.namespace;
+                       text = fragment;
+                     }
+                   :: !events
+             | None -> ());
             Ok ()
           end)
   | _ -> Ok ()
@@ -1444,14 +1659,19 @@ let on_arguments parser events item_id delta final =
             end
       in
       if delta <> "" then begin
-        Buffer.add_string tool.input delta;
+        (* custom_tool_call_input.delta: streamDelta re-encodes raw
+           text as a JSON fragment. *)
+        let text =
+          if tool.custom then Ai_freeform.stream_delta delta else delta
+        in
+        Buffer.add_string tool.input text;
         events :=
           Turn.Tool_input_delta
             {
               id = tool.call_id;
               name = tool.name;
               namespace = tool.namespace;
-              text = delta;
+              text;
             }
           :: !events
       end;

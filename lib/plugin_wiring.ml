@@ -440,6 +440,7 @@ let definitions wiring : Tool_loop.definition list =
                    in
                    convert json)
                  tool.info.native;
+             freeform = None;
            })
   in
   Tool_loop.registry @ extra
