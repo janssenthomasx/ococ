@@ -6,6 +6,7 @@ open Ocaml_opencode_lib
 let check name condition =
   if not condition then failwith ("test_server16: " ^ name)
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* --- compaction retry hook receives session/agent/model --- *)
   let store = Session_store.create_store () in

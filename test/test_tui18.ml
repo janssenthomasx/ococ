@@ -14,6 +14,7 @@ let contains haystack needle =
 
 let mcp name status : Tui_sidebar.mcp_server = { name; status }
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* --- sidebar fold persistence (storage.store view) --- *)
   let dir = Filename.temp_file "tui18" "" in

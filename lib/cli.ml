@@ -13386,8 +13386,11 @@ let configure_server_hooks ctx ~directory ~mcp_registry =
   Server_gap.rpc_handler_hook :=
     Some
       (fun ~rpc_id ~method_ ~input ->
-        match ctx.plugin_wiring with
-        | Some { Plugin_wiring.host = Some host; _ } -> (
+        match
+          Option.bind ctx.plugin_wiring (fun wiring ->
+              Plugin_wiring.host_for_rpc wiring ~rpc_id)
+        with
+        | Some host -> (
             match
               Plugin_js.rpc_call host ~rpc_id ~method_name:method_
                 ~input:(Option.value input ~default:Json.Null)

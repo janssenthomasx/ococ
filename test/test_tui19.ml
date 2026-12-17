@@ -10,6 +10,7 @@ let contains haystack needle =
   in
   n = 0 || go 0
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* --- leader config (config/index.tsx leader.timeout) --- *)
   let cfg json =

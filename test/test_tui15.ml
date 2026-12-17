@@ -16,6 +16,7 @@ let write_file path text =
   output_string oc text;
   close_out oc
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* --- shift+letter: plain "G" matches shift+g (diff.last),
      "?" matches ?, shift+? and shift+/ (diff.help) --- *)

@@ -13,9 +13,9 @@
    drained to a tail buffer for diagnostics and never mixed into
    the protocol stream. *)
 
-type runtime = Bun | Node
+type runtime = Bun | Node | Ocaml
 
-let runtime_name = function Bun -> "bun" | Node -> "node"
+let runtime_name = function Bun -> "bun" | Node -> "node" | Ocaml -> "ocaml"
 
 let find_in_path name =
   match Sys.getenv_opt "PATH" with
@@ -3605,13 +3605,12 @@ let host_script_path () =
     Unix.rename tmp path);
   path
 
-let spawn ?runtime ?on_reverse ?(timeout_ms = 30_000) () =
-  ignore timeout_ms;
-  let chosen =
-    match runtime with
-    | Some (kind, path) -> Some (kind, path)
-    | None -> find_runtime ()
-  in
+(* Spawn one plugin host process. For JS plugins [program] is
+   Bun/Node running the embedded host script; for an OCaml
+   plugin [program] is the plugin executable itself and the
+   NDJSON RPC on stdin/stdout is identical (Plugin_ocaml). *)
+let spawn_program ?on_reverse ~kind ~program ~args () =
+  let chosen = Some (kind, program) in
   match chosen with
   | None -> Error "No Bun or Node runtime found for JS plugins"
   | Some (kind, program) -> (
@@ -3633,7 +3632,7 @@ let spawn ?runtime ?on_reverse ?(timeout_ms = 30_000) () =
                  stderr_read;
                  stderr_write;
                ];
-             Unix.execv program [| program; host_script_path () |]
+             Unix.execv program (Array.of_list (program :: args))
            with _ -> ());
           Unix._exit 127
       | pid ->
@@ -3668,6 +3667,24 @@ let spawn ?runtime ?on_reverse ?(timeout_ms = 30_000) () =
               stderr_write;
             ];
           Error (Unix.error_message error))
+
+let spawn ?runtime ?on_reverse ?(timeout_ms = 30_000) () =
+  ignore timeout_ms;
+  let chosen =
+    match runtime with
+    | Some (kind, path) -> Some (kind, path)
+    | None -> find_runtime ()
+  in
+  match chosen with
+  | None -> Error "No Bun or Node runtime found for JS plugins"
+  | Some (kind, program) ->
+      spawn_program ?on_reverse ~kind ~program
+        ~args:[ host_script_path () ] ()
+
+(* One OCaml plugin = one process; it answers the same load/
+   hook/tool/... NDJSON requests the JS host answered. *)
+let spawn_ocaml ?on_reverse ~program () =
+  spawn_program ?on_reverse ~kind:Ocaml ~program ~args:[] ()
 
 let drain_stderr host =
   let chunk = Bytes.create 4096 in

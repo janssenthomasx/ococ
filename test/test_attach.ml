@@ -29,6 +29,7 @@ let open_db path =
   | Ok db -> db
   | Error error -> failwith (Sqlite_store.error_to_string error)
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   let dir = temp_dir "attach" in
   let db_path = Filename.concat dir "opencode.db" in

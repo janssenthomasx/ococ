@@ -1,5 +1,6 @@
 open Ocaml_opencode_lib
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* knight-rider: 40ms frames, bidirectional with holds *)
   assert (Tui_message.knight_rider_position 0 = (0, true));

@@ -862,6 +862,9 @@ let strings_of_json = function
    is used as-is. *)
 let resolve_entry path =
   if Sys.is_directory path then
+    match Plugin_ocaml.resolve_tui_entry path with
+    | Some _ as found -> found
+    | None -> begin
     let manifest = Filename.concat path "package.json" in
     let from_manifest =
       try
@@ -896,6 +899,7 @@ let resolve_entry path =
             let candidate = Filename.concat path name in
             if Sys.file_exists candidate then Some candidate else None)
           [ "index.ts"; "index.js"; "index.mjs"; "tui.ts"; "tui.js" ]
+    end
   else if Sys.file_exists path then Some path
   else None
 
@@ -996,14 +1000,37 @@ let host_poll_dialog loaded =
   try drain () with Unix.Unix_error _ -> `None
 
 let load ?(version = "2.5.1") entry =
-  match (find_runtime (), resolve_entry entry) with
-  | None, _ -> Error "no bun or node runtime for TUI plugin host"
-  | _, None -> Error ("TUI plugin entry not found: " ^ entry)
-  | Some runtime, Some resolved ->
-      let script = Filename.temp_file "opencode-tui-plugin-host" ".mjs" in
-      let oc_script = open_out script in
-      output_string oc_script host_script;
-      close_out oc_script;
+  match resolve_entry entry with
+  | None -> Error ("TUI plugin entry not found: " ^ entry)
+  | Some resolved -> (
+      (* OCaml TUI plugin: the executable itself speaks the
+         ready/dispatch/slot_render/cleanup NDJSON protocol.
+         JS entries need the legacy opt-in; otherwise an
+         explicit migration error, never a silent skip and
+         never a Bun/Node spawn. *)
+      let program_args =
+        match Plugin_ocaml.classify resolved with
+        | Plugin_ocaml.Ocaml_executable ->
+            Ok (resolved, [| resolved; version |])
+        | Plugin_ocaml.Ocaml_source ->
+            Error (Plugin_ocaml.source_error resolved)
+        | _ when not (Plugin_ocaml.legacy_allowed ()) ->
+            Error (Plugin_ocaml.migration_error resolved)
+        | _ -> (
+            match find_runtime () with
+            | None -> Error "no bun or node runtime for TUI plugin host"
+            | Some runtime ->
+                let script =
+                  Filename.temp_file "opencode-tui-plugin-host" ".mjs"
+                in
+                let oc_script = open_out script in
+                output_string oc_script host_script;
+                close_out oc_script;
+                Ok (runtime, [| runtime; script; resolved; version |]))
+      in
+      match program_args with
+      | Error _ as error -> error
+      | Ok (runtime, argv) ->
       (* Not open_process_args_full: its parent ends are not
          close-on-exec, so the long-lived host (and any concurrent
          spawn) inherits the stdin write end and host stdin never
@@ -1012,8 +1039,7 @@ let load ?(version = "2.5.1") entry =
       let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
       let stderr_read, stderr_write = Unix.pipe ~cloexec:true () in
       let pid =
-        Unix.create_process_env runtime
-          [| runtime; script; resolved; version |]
+        Unix.create_process_env runtime argv
           (Unix.environment ()) stdin_read stdout_write stderr_write
       in
       List.iter Unix.close [ stdin_read; stdout_write; stderr_write ];
@@ -1175,7 +1201,7 @@ let load ?(version = "2.5.1") entry =
                    Error
                      (Option.value (string_field fields "message")
                         ~default:("TUI plugin failed to load: " ^ entry)))
-           | _ -> Error ("TUI plugin host protocol error: " ^ entry)))
+           | _ -> Error ("TUI plugin host protocol error: " ^ entry))))
 
 (* One host round-trip; ui.dialog requests arriving mid-run are
    answered through [on_dialog] (None answers undefined) and the

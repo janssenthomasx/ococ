@@ -153,6 +153,11 @@ let source_directory_names = [ "plugin"; "plugins" ]
 
 let has_source_extension name =
   String.ends_with ~suffix:".ts" name || String.ends_with ~suffix:".js" name
+  (* OCaml plugins: a standalone compiled executable (or .ml
+     source, which fails with an explicit compile-first error
+     instead of being silently skipped). *)
+  || String.ends_with ~suffix:".ml" name
+  || Plugin_ocaml.is_executable_file name
 
 let discover_in (directory : string) : string list =
   let children =

@@ -12,8 +12,8 @@ Bun，系统不用安装 Bun/Node；工具调用用 OCaml；sqrequest 是
 |---|---|---|---|---|---|
 | 1 | provider fetch（free 网关判 Bun 指纹） | `lib/provider_transport.ml` fetch_host_script + `lib/bun_path.ml` | 每请求 spawn bun（bunhost 分支已做常驻池化） | **sqrequest**（本线接口层已接） | 1 |
 | 2 | Responses WebSocket host | `lib/responses_ws.ml` spawn_host（find_bun） | bun WS 子进程，NDJSON | sqrequest 增 WS 模式，或 OCaml WS 客户端（已有 `lib/websocket.ml` 服务端帧层可复用） | 2 |
-| 3 | server plugin JS host | `lib/plugin_js.ml`（4310 行，host_script 内嵌 JS） | bun/node 子进程跑用户 JS/TS 插件 | 插件 API OCaml 化：OCaml 插件以独立进程 + 同一 NDJSON RPC 接入；存量 JS 插件无运行时则报错提示迁移（用户定：工具调用 OCaml 化，AGENTS.md 提示） | 3 |
-| 4 | TUI plugin JS host | `lib/tui_plugin_js.ml` find_runtime | bun/node 子进程 | 同 3，TUI 插件 OCaml 进程 + 现有 dispatch 协议 | 3 |
+| 3 | server plugin JS host | `lib/plugin_js.ml`（4310 行，host_script 内嵌 JS） | bun/node 子进程跑用户 JS/TS 插件 | **已落地（sqplugin）**：OCaml 插件独立进程 + 同一 NDJSON RPC（lib/plugin_ocaml.ml/plugin_sdk.ml，docs/PLUGIN-OCAML.md）；JS 入口默认明确迁移错误、不 spawn bun/node，OPENCODE_PLUGIN_RUNTIME=legacy 为过渡逃生口 | 3 |
+| 4 | TUI plugin JS host | `lib/tui_plugin_js.ml` find_runtime | bun/node 子进程 | **已落地（sqplugin）**：同 3，TUI OCaml 进程 + 现有 ready/dispatch/slot_render/cleanup 协议 | 3 |
 | 5 | codemode JS 执行 | `lib/codemode_exec.ml`（6558 行）spawn bun/node `-e` host_script | 模型生成的 JS 在 JS host 里跑工具 | codemode 改生成 OCaml 工具调用（AGENTS.md 已声明）；执行器换 OCaml 求值/编译路径，工具面不变 | 4 |
 | 6 | deps 检查把 bun 列为依赖 | `lib/deps.ml` js_host_missing、安装提示 | 缺 bun/node 提示安装 | 0.1.13 删 bun 依赖项与提示 | 5（随 1-5 落地） |
 | 7 | upgrade/install method 含 bun/npm 等 | `lib/cli.ml` --method 枚举、stats_debug 包管理命令 | 原版语义面（用户选 bun 装 opencode 本身） | 保留枚举语义（1:1），但默认路径不依赖；不属运行时依赖 | 不动 |

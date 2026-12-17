@@ -19,6 +19,7 @@ let write_file path text =
 
 let claim placement path text = { Tui_slot.placement; path; text }
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* --- slot resolver (plugin/structure.ts) --- *)
   let paths =

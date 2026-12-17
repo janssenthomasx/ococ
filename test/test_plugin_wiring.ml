@@ -34,6 +34,7 @@ let plugin_source id extra =
 |}
     id id id id extra
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   let root = Filename.temp_file "plugin-wiring" "" in
   Sys.remove root;

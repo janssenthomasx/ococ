@@ -18,6 +18,7 @@ let write_file path content =
   output_string channel content;
   close_out channel
 
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* --- session.retry hook decision normalization (retry.ts) --- *)
   check "hook refuse"
