@@ -264,9 +264,15 @@ let idle t ~session_id ~background =
 
 let context t ~session_id messages =
   let goal = read t session_id in
+  (* Kickoff/continuation synthetics carry the objective too:
+     counting only User texts injected a duplicate reminder
+     beside every kickoff. *)
   let user_texts =
     List.filter_map
-      (function Message.User m -> Some m.text | _ -> None)
+      (function
+        | Message.User m -> Some m.text
+        | Message.Synthetic m -> Some m.text
+        | _ -> None)
       messages
   in
   match
@@ -430,6 +436,13 @@ let prompt_input_of_payload ~text payload : prompt_input =
        | Some (Json.String "queue") -> Session_runner.Queue
        | _ -> Session_runner.Steer);
   }
+
+(* Session deletion drops the goal + watchdog timer now, not at
+   the next startup sweep. *)
+let notify_deleted session_id =
+  match !current with
+  | Some t -> on_event t ~session_id `Deleted
+  | None -> ()
 
 let execute_server_command ~session_id ~name ~text ~payload =
   match !current with

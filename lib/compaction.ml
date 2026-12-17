@@ -1196,14 +1196,20 @@ let split_conversation entries keep =
         List.map (fun (_, text) -> estimate_text text + 1) rendered
       in
       let start = oldest_to_drop sizes keep in
+      (* The latest task input is kept verbatim even when it alone
+         exceeds the keep budget: paraphrasing the newest prompt
+         into the summary is how the model ends up answering a
+         summary of the question instead of the question. *)
+      let latest_input =
+        last_index_where (fun (entry, _) -> is_task_input entry) rendered
+      in
       let start =
-        if start > 0 then start
+        if start > 0 then
+          if latest_input > 0 && start > latest_input then latest_input
+          else start
         else
           (* Everything fits: keep only the latest exchange rather
              than duplicating the whole conversation. *)
-          let latest_input =
-            last_index_where (fun (entry, _) -> is_task_input entry) rendered
-          in
           if latest_input > 0 then latest_input
           else
             (* One exchange: summarize it all, unless a previous
@@ -1236,6 +1242,13 @@ let recent_user_messages entries keep =
   let users = entries |> List.filter is_task_input |> List.map strip_skills in
   let sizes = List.map estimate_entry users in
   let start = oldest_to_drop sizes keep in
+  (* Keep the latest user whole even over budget (see
+     split_conversation). *)
+  let start =
+    if users <> [] && start >= List.length users then
+      List.length users - 1
+    else start
+  in
   List.filteri (fun index _ -> index >= start) users
 
 (* One retained entry as a canonical LLM message (toLLMMessages over

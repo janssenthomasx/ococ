@@ -2058,6 +2058,10 @@ type context = {
      the server handlers and the goal plugin's compact admission,
      attached to the database when wired. *)
   deep : Session_deep.state;
+  (* One compaction executor per context (wake coalescing and
+     precomputed summaries are per-context state; a process-wide
+     single-slot cache rebuilt it whenever contexts alternated). *)
+  compaction_executor : Compaction_exec.t option ref;
   (* Config observers + the domain services they feed
      (config/plugin/observers.ts): shell, websearch, tool-output,
      snapshot, image/compaction settings, watcher, worktree. *)
@@ -2634,6 +2638,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
       deferred_catalog_load = ref None;
       catalog_mutex = Mutex.create ();
       deep;
+      compaction_executor = ref None;
       config_wire;
     }
   in
@@ -2706,10 +2711,21 @@ let close_context ctx =
 
 let project_id_of directory = Project_id.resolve directory
 
+(* Persist is a full-history rewrite (delete + reinsert): two
+   concurrent persists (title thread vs turn settle, compaction
+   settle vs notice) could interleave and the older snapshot
+   would erase the newest messages. Serialize, and snapshot
+   inside the lock. *)
+let persist_mutex = Mutex.create ()
+
 let persist_session ctx session =
   match ctx.wired with
   | None -> ()
-  | Some wired -> ignore (Store_wiring.put_session wired session)
+  | Some wired ->
+      Mutex.lock persist_mutex;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock persist_mutex)
+        (fun () -> ignore (Store_wiring.put_session wired session))
 
 let recent_model ctx =
   Session_store.list ctx.store ~parent:Session_store.Root ~limit:50 ()
@@ -2909,7 +2925,19 @@ let catalog_state_for ctx session =
       in
       (Some state, Some persist)
 
-let runner_config ?session ?tools ?kind ctx =
+(* The directory a session's context assembles from: its own
+   location, never the process cwd. A session switched/forked/
+   childed into another project must not inherit the launching
+   directory's instructions, tools cwd, or project identity
+   (that is cross-project context bleed: the model answers about
+   the wrong codebase). Falls back to cwd only when the recorded
+   location no longer exists. *)
+let session_directory (session : Session.t) =
+  let directory = session.Session.location.directory in
+  if directory <> "" && Sys.file_exists directory then directory
+  else Sys.getcwd ()
+
+let runner_config ?session ?tools ?kind ?output_cap ctx =
   let recent =
     Option.map
       (fun (ref : Message.model_ref) ->
@@ -2941,7 +2969,12 @@ let runner_config ?session ?tools ?kind ctx =
        | Some _ as configured -> configured
        | None -> ctx.plugin_default_model)
     ?recent_model:recent ~app_name:(app_name ()) ~app_version:version
-    ~app_channel ~project_id:(project_id_of (Sys.getcwd ()))
+    ~app_channel
+    ~project_id:
+      (project_id_of
+         (match session with
+          | Some session -> session_directory session
+          | None -> Sys.getcwd ()))
     ?catalog_gates:(catalog_field (fun (gates, _, _, _, _) -> gates))
     ?catalog_mode:(catalog_field (fun (_, mode, _, _, _) -> mode))
     ?catalog_image:(catalog_field (fun (_, _, image, _, _) -> image))
@@ -2968,7 +3001,7 @@ let runner_config ?session ?tools ?kind ctx =
                Sqlite_store.instruction_values_save
                  (Store_wiring.db wired) session.id values)
        | _ -> None)
-    ?request_kind:kind ~config_entries:ctx.config_entries ()
+    ?request_kind:kind ?output_cap ~config_entries:ctx.config_entries ()
 
 let agent_info ctx agent_id =
   match Agent.resolve ctx.agents (Some agent_id) with
@@ -3015,7 +3048,8 @@ let gated_tools_of ctx =
    materialize through RepositoryCache.ensure (daily throttle, KV
    attempt record) on a background thread, hourly polling while a
    Git reference exists. Failures log, never block the turn. *)
-let reference_services : (context * Reference.service) list ref = ref []
+let reference_services : (context * string * Reference.service) list ref =
+  ref []
 
 (* reference.updated publish (reference.ts notify -> bus.publish
    Reference.Event.Updated {}): the service is created lazily per
@@ -3026,24 +3060,26 @@ let reference_services : (context * Reference.service) list ref = ref []
    on, matching the original's per-location bus. *)
 let reference_publish_hook : (unit -> unit) option ref = ref None
 
-let reference_registrations : (context * (unit -> unit)) list ref = ref []
+let reference_registrations :
+    (context * string * (unit -> unit)) list ref =
+  ref []
 
 (* (Re)register the config references transform for [ctx]:
    config reload unregisters the previous transform and registers
    the reloaded entries, so a references edit replays through
    State.changes and publishes reference.updated like the
    original config plugin re-registration. *)
-let register_reference_config ctx service =
+let register_reference_config ?directory ctx service =
+  let directory = Option.value directory ~default:(Sys.getcwd ()) in
   (match
      List.find_map
-       (fun (cached, unregister) ->
-         if cached == ctx then Some unregister else None)
+       (fun (cached, dir, unregister) ->
+         if cached == ctx && dir = directory then Some unregister else None)
        !reference_registrations
    with
   | Some unregister -> unregister ()
   | None -> ());
   let paths = Global_paths.current () in
-  let directory = Sys.getcwd () in
   let infos =
     Server_seed.references ~directory ~home:paths.home
       ~repos:paths.repos ctx.config_entries
@@ -3092,14 +3128,17 @@ let register_reference_config ctx service =
         infos)
   in
   reference_registrations :=
-    (ctx, unregister)
-    :: List.filter (fun (cached, _) -> cached != ctx)
+    (ctx, directory, unregister)
+    :: List.filter
+         (fun (cached, dir, _) -> cached != ctx || dir <> directory)
          !reference_registrations
 
-let reference_service_of ctx =
+let reference_service_of ?directory ctx =
+  let directory = Option.value directory ~default:(Sys.getcwd ()) in
   match
     List.find_map
-      (fun (cached, service) -> if cached == ctx then Some service else None)
+      (fun (cached, dir, service) ->
+        if cached == ctx && dir = directory then Some service else None)
       !reference_services
   with
   | Some service -> service
@@ -3149,13 +3188,13 @@ let reference_service_of ctx =
             | None -> ())
           ~schedule
       in
-      reference_services := (ctx, service) :: !reference_services;
-      register_reference_config ctx service;
+      reference_services := (ctx, directory, service) :: !reference_services;
+      register_reference_config ~directory ctx service;
       service
 
-let system_parts_for ctx agent =
+let system_parts_for ?directory ctx agent =
   let paths = Global_paths.current () in
-  let directory = Sys.getcwd () in
+  let directory = Option.value directory ~default:(Sys.getcwd ()) in
   let skills =
     let sources =
       Instructions.resolve_sources
@@ -3171,7 +3210,7 @@ let system_parts_for ctx agent =
   (* reference/instructions.ts: described project references from
      config, ahead of skills (session/context.ts order). *)
   let reference_instructions =
-    let infos = Reference.list (reference_service_of ctx) in
+    let infos = Reference.list (reference_service_of ~directory ctx) in
     match Instructions.reference_summaries infos with
     | [] -> []
     | summaries -> [ Instructions.render_reference_summaries summaries ]
@@ -3695,6 +3734,14 @@ let last_assistant_text (session : Session.t) =
            if texts = [] then None else Some (String.concat "\n" texts)
        | _ -> None)
 
+(* Wake an idle session after a background notice lands in its
+   inbox (filled where wake_session is defined). *)
+let notice_wake_hook : (context -> string -> unit) option ref = ref None
+
+let wake_for_notice ctx session_id =
+  if not (Session_execution.is_active session_id) then
+    Option.iter (fun wake -> wake ctx session_id) !notice_wake_hook
+
 (* background-result notice for a settled subagent, admitted into
    the parent inbox (synthetic, steer) unless claimed/cancelled. *)
 let deliver_subagent_notice ctx job child_id =
@@ -3721,7 +3768,8 @@ let deliver_subagent_notice ctx job child_id =
                     ("state", Json.String state);
                   ] );
             ])
-       ~delivery:"steer" ~admitted_after:0)
+       ~delivery:"steer" ~admitted_after:0);
+  wake_for_notice ctx job.parent_id
 
 let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
   fun input ->
@@ -3765,6 +3813,23 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
               | None -> false)
         in
         let start_job (recovery : Tool_task.Subagent.recovery) =
+          (* Follow-up to a running child: the prompt is already
+             appended to the child and its active drain reloads
+             history each step (and re-runs on a trailing prompt
+             below). Starting a second job/thread would coalesce
+             to an instant Ok and misreport completion with the
+             previous answer. *)
+          let already_running =
+            with_subagent_jobs (fun () ->
+                match
+                  Hashtbl.find_opt subagent_jobs
+                    recovery.child_session_id
+                with
+                | Some job -> job.status = "running"
+                | None -> false)
+          in
+          if already_running then ()
+          else
           let job =
             {
               parent_id = recovery.parent_session_id;
@@ -3786,13 +3851,35 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
           let _thread =
             Thread.create
               (fun () ->
-                let outcome =
+                let rec run_until_settled () =
                   match
                     Session_store.get ctx.store recovery.child_session_id
                   with
                   | None -> Error "Subagent session not found"
-                  | Some child -> run_child child
+                  | Some child -> (
+                      match run_child child with
+                      | Error _ as error -> error
+                      | Ok () ->
+                          (* A follow-up admitted after the final
+                             step leaves a trailing user/synthetic
+                             prompt: run another round instead of
+                             reporting completion without it. *)
+                          let trailing =
+                            match List.rev (Session.history child) with
+                            | (Message.User _ | Message.Synthetic _)
+                              :: _ ->
+                                true
+                            | _ -> false
+                          in
+                          let cancelled =
+                            with_subagent_jobs (fun () ->
+                                job.status = "cancelled")
+                          in
+                          if trailing && not cancelled then
+                            run_until_settled ()
+                          else Ok ())
                 in
+                let outcome = run_until_settled () in
                 let deliver =
                   with_subagent_jobs (fun () ->
                       if job.status = "cancelled" then false
@@ -4409,9 +4496,9 @@ let mcp_skill_registry () =
              Mcp_wiring.get_skill registry ~server ~uri)
            (Mcp_wiring.skills registry))
 
-let skills_of ctx =
+let skills_of ?directory ctx =
   let paths = Global_paths.current () in
-  let directory = Sys.getcwd () in
+  let directory = Option.value directory ~default:(Sys.getcwd ()) in
   let sources =
     Instructions.resolve_sources
       ~config_directories:
@@ -4434,12 +4521,12 @@ let skills_of ctx =
       in
       local @ mcp
 
-let skill_resolve_of ctx =
+let skill_resolve_of ctx ~session =
   fun id ->
     match
       List.find_opt
         (fun (skill : Instructions.skill) -> skill.id = id)
-        (skills_of ctx)
+        (skills_of ~directory:(session_directory session) ctx)
     with
     | Some _ as found -> Ok found
     | None -> (
@@ -4677,6 +4764,7 @@ let cancel_handler_of ctx ~session =
                         job.completed_ms <-
                           Some (int_of_float (Unix.gettimeofday () *. 1000.))
                     | None -> ());
+                ignore (Session_execution.interrupt id);
                 if reported then Tool_hooks.Cancel.Finished
                 else Tool_hooks.Cancel.Cancelled)
           | _ -> Tool_hooks.Cancel.Missing))
@@ -4694,14 +4782,18 @@ type env_secret_row = {
 let env_secret_memory : env_secret_row list ref = ref []
 let env_secret_retired : (string * string) list ref = ref []
 
-let env_secret_project_id _ctx = project_id_of (Sys.getcwd ())
+let env_secret_project_id ?session _ctx =
+  project_id_of
+    (match session with
+     | Some session -> session_directory session
+     | None -> Sys.getcwd ())
 
-let env_secret_rows ctx =
+let env_secret_rows ?session ctx =
   match ctx.wired with
   | None -> !env_secret_memory
   | Some wired -> (
       let db = Store_wiring.db wired in
-      let project_id = env_secret_project_id ctx in
+      let project_id = env_secret_project_id ?session ctx in
       match
         Sqlite_store.query db [ "name"; "scope"; "value" ]
           (Printf.sprintf
@@ -4721,17 +4813,17 @@ let env_secret_rows ctx =
             rows
       | Error _ -> [])
 
-let env_secret_summaries ctx =
+let env_secret_summaries ?session ctx =
   List.map
     (fun row ->
       { Tool_hooks.Env_secret.name = row.name; scope = row.scope })
-    (env_secret_rows ctx)
+    (env_secret_rows ?session ctx)
 
 (* resolve: project overrides global, reserved names excluded. *)
-let env_secret_resolved ctx =
+let env_secret_resolved ?session ctx =
   if not (flag_of ctx "env_secrets") then []
   else
-    let rows = env_secret_rows ctx in
+    let rows = env_secret_rows ?session ctx in
     let names =
       List.sort_uniq String.compare (List.map (fun row -> row.name) rows)
     in
@@ -4770,14 +4862,14 @@ let env_secret_retire name value =
   if value <> "" then
     env_secret_retired := (name, value) :: !env_secret_retired
 
-let env_secret_set ctx ~name ~scope ~value =
+let env_secret_set ?session ctx ~name ~scope ~value =
   match env_secret_validate name value with
   | Error _ as e -> e
   | Ok () ->
       let previous =
         List.find_opt
           (fun row -> row.name = name && row.scope = scope)
-          (env_secret_rows ctx)
+          (env_secret_rows ?session ctx)
       in
       (match previous with
        | Some row when row.value <> value -> env_secret_retire name row.value
@@ -4795,7 +4887,7 @@ let env_secret_set ctx ~name ~scope ~value =
            let project_id =
              match scope with
              | Tool_hooks.Env_secret.Project ->
-                 Some (env_secret_project_id ctx)
+                 Some (env_secret_project_id ?session ctx)
              | Global -> None
            in
            let scope_key =
@@ -4839,11 +4931,11 @@ let env_secret_set ctx ~name ~scope ~value =
             | Ok _ -> Ok { Tool_hooks.Env_secret.name; scope }
             | Error error -> Error (Sqlite_store.error_to_string error)))
 
-let env_secret_remove ctx ~name ~scope =
+let env_secret_remove ?session ctx ~name ~scope =
   let previous =
     List.find_opt
       (fun row -> row.name = name && row.scope = scope)
-      (env_secret_rows ctx)
+      (env_secret_rows ?session ctx)
   in
   (match previous with
    | Some row -> env_secret_retire name row.value
@@ -4859,7 +4951,7 @@ let env_secret_remove ctx ~name ~scope =
       let scope_key =
         match scope with
         | Tool_hooks.Env_secret.Project ->
-            "project:" ^ env_secret_project_id ctx
+            "project:" ^ env_secret_project_id ?session ctx
         | Global -> "global"
       in
       (match
@@ -4919,7 +5011,7 @@ let env_secret_handler_of ctx ~session =
                Json.String
                  (Tool_hooks.Env_secret.scope_to_string
                     request.default_scope) );
-             ("projectID", Json.String (env_secret_project_id ctx));
+             ("projectID", Json.String (env_secret_project_id ~session ctx));
            ]
           @
           match request.reason with
@@ -4947,7 +5039,7 @@ let env_secret_handler_of ctx ~session =
     in
     Tool_hooks.Env_secret.execute
       ~authorize:(fun _ -> true)
-      ~list:(fun () -> env_secret_summaries ctx)
+      ~list:(fun () -> env_secret_summaries ~session ctx)
       ~ask input
 
 
@@ -5088,26 +5180,15 @@ let namespace_handler_of ctx ~session ~run_child =
       agents = ctx.agents;
       catalog = ctx.catalog;
       project_id = session.Session.projectID;
-      directory = Sys.getcwd ();
+      directory = session_directory session;
       home = (Global_paths.current ()).home;
       gates = namespace_gates ctx;
       persist = persist_session ctx;
       deliver_prompt =
         (fun ~session_id ~text ~delivery ~origin ->
-          (match Session_store.get ctx.store session_id with
-          | Some target ->
-              ignore
-                (Session.add_message target
-                   (Message.user
-                      ~metadata:
-                        [
-                          ( "sessionOrigin",
-                            Message.Object
-                              [ ("sessionID", Message.String origin) ] );
-                        ]
-                      text));
-              persist_session ctx target
-          | None -> ());
+          (* Admit only: promote_inbox lands it in history at the
+             target's next step. Appending here too duplicated
+             the prompt. *)
           ignore
             (Session_deep.admit ctx.deep ~session_id
                ~id:("msg_" ^ Message.Identifier.ascending ()) ~kind:"user"
@@ -5149,13 +5230,14 @@ let namespace_handler_of ctx ~session ~run_child =
                   job.completed_ms <-
                     Some (int_of_float (Unix.gettimeofday () *. 1000.))
               | _ -> ());
+          ignore (Session_execution.interrupt session_id);
           Session_deep.mark_active ctx.deep session_id false);
       worktree =
         (fun () ->
           match !worktree_wiring_hook with
           | Some wiring ->
               let wiring, project =
-                wiring ctx ~directory:(Sys.getcwd ())
+                wiring ctx ~directory:(session_directory session)
               in
               (wiring.Worktree_wire.service, project)
           | None ->
@@ -5177,7 +5259,7 @@ let namespace_handler_of ctx ~session ~run_child =
               ( service,
                 {
                   Worktree.id = session.Session.projectID;
-                  worktree = Sys.getcwd ();
+                  worktree = session_directory session;
                   start_command = None;
                 } ));
       server_state = Server_gap.default_state;
@@ -5187,7 +5269,8 @@ let namespace_handler_of ctx ~session ~run_child =
           | Some registry -> registry
           | None ->
               let registry =
-                Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
+                Mcp_wiring.of_config
+                  ~directory:(session_directory session) ~version
                   ~apps:(flag_enabled ctx "mcp_apps")
                   ~form_state:ctx.deep
                   ?kv_db:(Option.map Store_wiring.db ctx.wired)
@@ -5358,10 +5441,11 @@ let deliver_media_notice ctx ~session_id ~kind ~id ~state body =
                         ("state", Json.String state);
                       ] );
                 ])
-           ~delivery:"steer" ~admitted_after:0)
+           ~delivery:"steer" ~admitted_after:0);
+      wake_for_notice ctx session_id
 
 let media_handler_of ctx ~session ~agent =
-  let cwd = Sys.getcwd () in
+  let cwd = session_directory session in
   let policy = Permission.from_rules [ agent.Agent.permissions ] in
   let denied action resource =
     (Permission.evaluate policy action resource).effect = Permission.Deny
@@ -6133,20 +6217,20 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
     subagent_handler =
       Some (subagent_handler_of ctx ~session ~agent ~emit ~run_child);
     websearch_handler = Some (websearch_handler_of ctx ~session ~agent);
-    skill_resolve = Some (skill_resolve_of ctx);
+    skill_resolve = Some (skill_resolve_of ctx ~session);
     wait_handler = Some (wait_handler_of ctx ~session);
     cancel_handler = Some (cancel_handler_of ctx ~session);
     env_secret_handler = Some (env_secret_handler_of ctx ~session);
     shell_env =
       (if flag_of ctx "env_secrets" then
-         Some (fun () -> env_secret_resolved ctx)
+         Some (fun () -> env_secret_resolved ~session ctx)
        else None);
     redactor =
       (if flag_of ctx "env_secrets" then
          Some
            (fun () ->
              Tool_hooks.Env_secret.create_redactor
-               (env_secret_resolved ctx) !env_secret_retired)
+               (env_secret_resolved ~session ctx) !env_secret_retired)
        else None);
     namespace_handler =
       Some (namespace_handler_of ctx ~session ~run_child);
@@ -6289,7 +6373,17 @@ let maybe_generate_title ctx ~session ~model =
                             String.starts_with
                               ~prefix:"New session - " current
                       in
-                      if title <> "" && still_untitled then begin
+                      (* The title thread outlives the turn: only
+                         write back when this exact session object
+                         is still the stored one, so a deleted or
+                         replaced session is not resurrected by
+                         persist. *)
+                      let still_stored =
+                        match Session_store.get ctx.store session.Session.id with
+                        | Some stored -> stored == session
+                        | None -> false
+                      in
+                      if title <> "" && still_untitled && still_stored then begin
                         session.Session.title <- Some title;
                         Session.touch session;
                         persist_session ctx session
@@ -6387,21 +6481,91 @@ let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
           | None -> Some delay_ms))
   | _ -> Some delay_ms
 
-let rec stream_turn ?ask ?on_retry ctx ~session ~agent_id ~model ~emit =
-  maybe_generate_title ctx ~session ~model;
-  let emit =
-    match (!acp_child_emit_hook, acp_child_of ctx session) with
-    | Some hook, Some (root_session_id, child) -> (
-        match
-          hook ~root_session_id child
-            ~cwd:session.Session.location.directory
-        with
-        | Some child_emit -> child_emit
-        | None -> emit)
-    | _ -> emit
-  in
-  stream_turn_depth ?ask ?on_retry ctx ~depth:0 ~overflow_recovered:false
-    ~session ~agent_id ~model ~emit
+let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
+    ~agent_id ~model ~emit =
+  (* One drain per session: a concurrent turn for the same
+     session (background-child notice resume, goal synthetic,
+     second surface) coalesces into the active drain instead of
+     running a second turn over a divergent history snapshot.
+     The admitted message is already in the session and the
+     active drain reloads history each step, so it is seen, not
+     lost. Re-entry on the owning thread (wake drain already
+     registered) runs as before and does not finish the drain. *)
+  let claim = Session_execution.claim_drain session.Session.id in
+  if claim = Session_execution.Busy then Ok ()
+  else
+    Fun.protect
+      ~finally:(fun () ->
+        if claim = Session_execution.Owned then
+          Session_execution.finish_drain session.Session.id)
+      (fun () ->
+        (* Identity: id-keyed lookups during the turn (compaction,
+           goal, subagent) must resolve to this live object, the
+           one carrying the admitted prompt -- not a store copy
+           reloaded from DB. *)
+        (match Session_store.get ctx.store session.Session.id with
+         | Some recorded when recorded == session -> ()
+         | _ -> ignore (Session_store.put ctx.store session));
+        (* Admitted inbox items (background notices, resume:false
+           prompts) land in history before the turn reads it. *)
+        if Session_deep.promote_inbox ctx.deep session > 0 then
+          persist_session ctx session;
+        maybe_generate_title ctx ~session ~model;
+        let emit =
+          match (!acp_child_emit_hook, acp_child_of ctx session) with
+          | Some hook, Some (root_session_id, child) -> (
+              match
+                hook ~root_session_id child
+                  ~cwd:session.Session.location.directory
+              with
+              | Some child_emit -> child_emit
+              | None -> emit)
+          | _ -> emit
+        in
+        (* Goal watchdog: execution events arm/disarm the wait
+           timer and pause on failure; a child turn touches the
+           parent goal's timer. *)
+        let goal_event event =
+          match goal_of ctx with
+          | Some goal ->
+              Goal_wire.on_event goal ~session_id:session.Session.id event
+          | None -> ()
+        in
+        goal_event `Execution_started;
+        goal_event `Step_started;
+        (* Callers that do not fold events themselves (subagent
+           child, notice resume) ask the turn to settle its final
+           assistant into its own session; otherwise the child's
+           answer never lands in child history and its events
+           pollute the parent fold. *)
+        let collected = ref [] in
+        let emit event =
+          if settle_final then collected := event :: !collected;
+          emit event
+        in
+        let result =
+          stream_turn_depth ?ask ?on_retry ctx ~depth:0
+            ~overflow_recovered:false ~session ~agent_id ~model ~emit
+        in
+        (match result with
+         | Ok () when settle_final -> (
+             match Turn.complete (Turn.fold (List.rev !collected)) with
+             | Ok turn when turn.Turn.content <> [] ->
+                 ignore
+                   (Session.add_message session
+                      (Message.assistant ~agent:agent_id ~model
+                         ~finish:
+                           (Turn.finish_reason_to_string
+                              turn.Turn.finish.reason)
+                         ~tokens:turn.Turn.tokens turn.Turn.content));
+                 persist_session ctx session
+             | _ -> ())
+         | _ -> ());
+        goal_event `Step_ended;
+        (match result with
+         | Ok () -> goal_event `Execution_succeeded
+         | Error message -> goal_event (`Execution_failed message));
+        result)
 
 (* Wake a session for an admitted prompt: run its turn beside the
    caller. A prompt admitted to the session whose turn is already
@@ -6632,7 +6796,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
            ~persist:(persist_session ctx)
            ~resume:(fun resumed ->
              ignore
-               (stream_turn ctx ~session:resumed
+               (stream_turn ~settle_final:true ctx ~session:resumed
                   ~agent_id:
                     (Option.value resumed.Session.agent
                        ~default:Session.default_agent)
@@ -6773,16 +6937,17 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
     let hooks =
       tool_hooks_of ctx ~session ~agent:(agent_info ctx agent_id) ~emit
         ~run_child:(fun child ->
-          stream_turn ~ask:(fun request -> !ask_ref request) ctx
-            ~session:child
+          stream_turn ~ask:(fun request -> !ask_ref request)
+            ~settle_final:true ctx ~session:child
             ~agent_id:
               (Option.value child.Session.agent ~default:"general")
             ~model:
               (Option.value child.Session.model ~default:empty_model_ref)
-            ~emit)
+            ~emit:(fun _ -> ()))
     in
     let context =
-      Tool_loop.make_context ~cwd:(Sys.getcwd ()) ~session_id:session.id
+      Tool_loop.make_context ~cwd:(session_directory session)
+        ~session_id:session.id
         ~policy:
           (Permission.from_rules
              [ (agent_info ctx agent_id).Agent.permissions ])
@@ -6830,7 +6995,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
           (Codemode_exec.diagnostic "ExecutionFailure"
              Codemode.api_disabled_message)
       else
-        let directory = Sys.getcwd () in
+        let directory = session_directory session in
         let headers =
           Codemode_fetch.opencode_headers ~directory
             ~path:request.api_path request.api_headers
@@ -6914,9 +7079,9 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
           (Filename.concat
              (Filename.concat (Global_paths.current ()).data
                 Shell_registry.directory_name)
-             (let project = project_id_of (Sys.getcwd ()) in
+             (let project = project_id_of (session_directory session) in
               if project = "" then "global" else project))
-        ~directory:(Sys.getcwd ()) ()
+        ~directory:(session_directory session) ()
     in
     Codemode_exec.register_shell_durable host
       (Codemode_exec.shell_durable_phases ~registry:shell_registry
@@ -6934,7 +7099,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
            | exception Tool_loop.Corrected_call feedback -> Error feedback
            | exception Tool_loop.Declined_call ->
                Error Permission.permission_rejected_feedback)
-         ~cwd:(Sys.getcwd ()) ~session_id:session.id
+         ~cwd:(session_directory session) ~session_id:session.id
          ~codemode_timeout:mode.full ());
     Codemode_exec.set_fetch_permission host
       ~authorize:(fun ~url ~save ->
@@ -6989,7 +7154,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
     (* bun.ts: Bun.file/Bun.write/Glob through FileAccess +
        permission, as the file tools ask. *)
     Codemode_exec.set_file_authorize host (fun ~action ~path ->
-        let cwd = Sys.getcwd () in
+        let cwd = session_directory session in
         let access : File_access.context =
           {
             directory = cwd;
@@ -7145,12 +7310,24 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
       ~image:(media_available ctx "image")
       ~video:(media_available ctx "video") ()
   in
-  let history =
+  (* History is loaded fresh at every step (advanceToStep), not
+     snapshotted at turn start: messages admitted mid-turn (steer
+     prompt, background-child notice, goal synthetic, a landed
+     compaction checkpoint) must reach the next step, and the
+     intermediate assistant settled below is already in the
+     session, so it appears exactly once. A snapshot made the
+     model answer without the newest instruction. *)
+  let load_history () =
+    ignore (Session_deep.promote_inbox ctx.deep session);
+    (* Window first, then the goal reminder: inserting the
+       reminder into the full history put it before the
+       compaction checkpoint, where the downstream window
+       cut it -- after compaction the model forgot the goal. *)
+    let windowed = Compaction.window_history (Session.history session) in
     match goal_of ctx with
     | Some goal ->
-        Goal_wire.context goal ~session_id:session.Session.id
-          (Session.history session)
-    | None -> Session.history session
+        Goal_wire.context goal ~session_id:session.Session.id windowed
+    | None -> windowed
   in
   (* Multi-step tool loop (runner/llm.ts): each provider step's
      tool calls settle through Tool_loop (permission asks go to
@@ -7162,15 +7339,48 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
   let hooks =
     tool_hooks_of ctx ~session ~agent ~emit
       ~run_child:(fun child ->
-        stream_turn ~ask:ask_fn ctx ~session:child
+        stream_turn ~ask:ask_fn ~settle_final:true ctx ~session:child
           ~agent_id:
             (Option.value child.Session.agent ~default:"general")
           ~model:
             (Option.value child.Session.model ~default:empty_model_ref)
-          ~emit)
+          ~emit:(fun _ -> ()))
   in
-  let system = system_parts_for ctx agent in
-  let rec step_loop step history =
+  let system =
+    system_parts_for ~directory:(session_directory session) ctx agent
+  in
+  let rec step_loop step =
+    (* Step boundary after the first: a compaction control
+       admitted during the previous step, and the auto check,
+       own this boundary before the model runs again. *)
+    let boundary_error =
+      if Session_execution.is_interrupted session.Session.id then
+        Some
+          {
+            Message.type_ = "aborted";
+            message = "The session was interrupted";
+            status = None;
+            retryAfterMs = None;
+          }
+      else if step = 1 then None
+      else begin
+        Option.iter
+          (fun boundary -> boundary ctx session.Session.id)
+          !compaction_boundary_hook;
+        match
+          Option.fold !compaction_auto_hook ~none:(Ok ())
+            ~some:(fun auto -> auto ctx session.Session.id)
+        with
+        | Ok () -> None
+        | Error error -> Some error
+      end
+    in
+    match boundary_error with
+    | Some error ->
+        stash_turn_error session.Session.id error;
+        Error (Session_runner.provider_error error)
+    | None ->
+    let history = load_history () in
     let last_step =
       match agent.Agent.steps with
       | Some max -> step >= max
@@ -7291,7 +7501,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                                native = None;
                              });
                         step_started := false;
-                        history @ [ partial ]
+                        load_history ()
                       end
                       else history
                     in
@@ -7320,7 +7530,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                own metadata (publish-stream-event failureSnapshot). *)
             let progress_by_id = Hashtbl.create 8 in
             let context =
-              Tool_loop.make_context ~cwd:(Sys.getcwd ())
+              Tool_loop.make_context ~cwd:(session_directory session)
                 ~session_id:session.Session.id
                 ~policy:
                   (Permission.from_rules [ agent.Agent.permissions ])
@@ -7406,16 +7616,23 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
               result.settled;
             if result.declined then Ok ()
             else if result.needs_continuation then
+              (* Consume settled results in order: duplicate call
+                 ids in one step must not all take the first
+                 result. *)
+              let remaining_settled = ref result.settled in
               let settled_content =
                 List.map
                   (function
                     | Message.Tool tool as content -> (
-                        match
-                          List.find_opt
-                            (fun (s : Tool_loop.settled) ->
-                              s.call.id = tool.id)
-                            result.settled
-                        with
+                        let rec take acc = function
+                          | [] -> None
+                          | (s : Tool_loop.settled) :: rest
+                            when s.call.id = tool.id ->
+                              remaining_settled := List.rev acc @ rest;
+                              Some s
+                          | s :: rest -> take (s :: acc) rest
+                        in
+                        match take [] !remaining_settled with
                         | Some s -> s.content
                         | None -> content)
                     | content -> content)
@@ -7434,10 +7651,10 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                  the final step, which the caller settles. *)
               ignore (Session.add_message session assistant);
               persist_session ctx session;
-              step_loop (step + 1) (history @ [ assistant ])
+              step_loop (step + 1)
             else Ok ())
   in
-  match step_loop 1 history with
+  match step_loop 1 with
   | Error error
     when error.Session_runner.error.type_ = "context-overflow"
          && not overflow_recovered
@@ -7494,16 +7711,12 @@ let goal_event_producer : Server_events.t option ref = ref None
    the selected model's catalog cost. Events publish on the
    server bus when serving. One executor per context so wake
    coalescing sees the active drain. *)
-let compaction_executor_cache :
-    (context * Compaction_exec.t) option ref =
-  ref None
-
 let rec compaction_executor ctx =
-  match !compaction_executor_cache with
-  | Some (cached, executor) when cached == ctx -> executor
-  | _ ->
+  match !(ctx.compaction_executor) with
+  | Some executor -> executor
+  | None ->
       let executor = build_compaction_executor ctx in
-      compaction_executor_cache := Some (ctx, executor);
+      ctx.compaction_executor := Some executor;
       executor
 
 and build_compaction_executor ctx =
@@ -7555,7 +7768,7 @@ and build_compaction_executor ctx =
         }
     | None -> { Compaction.context = 0; input = 0; output = 0 }
   in
-  let output_cap = ref None in
+  let output_cap : (string, int) Hashtbl.t = Hashtbl.create 8 in
   let last_provider_error : Session_runner.provider_error option ref =
     ref None
   in
@@ -7586,7 +7799,10 @@ and build_compaction_executor ctx =
         last_step = false;
         (* Same system prefix as the session's normal turn:
            the unchanged window then reuses the prompt cache. *)
-        system = system_parts_for ctx (agent_info ctx agent_id);
+        system =
+          system_parts_for
+            ?directory:(Option.map session_directory session)
+            ctx (agent_info ctx agent_id);
         history = messages;
       }
     in
@@ -7628,21 +7844,23 @@ and build_compaction_executor ctx =
             costs)
         !usage
     in
-    Runner_routing.output_cap := !output_cap;
+    (* Summary is a one-shot text request: no tools (a tool call
+       reply would fail the template), compaction kind, and this
+       session's fitOutput cap carried on the config only. *)
     let result =
-      Fun.protect
-        ~finally:(fun () -> Runner_routing.output_cap := None)
-        (fun () ->
-          Runner_routing.stream
-            ~on_event:(function
-              | Turn.Text_delta { text = delta; _ } ->
-                  Buffer.add_string text delta;
-                  Option.iter (fun on_delta -> on_delta delta) on_delta
-              | Turn.Step_finish { usage = reported; _ }
-              | Turn.Finish { usage = reported; _ } ->
-                  Option.iter (fun reported -> usage := Some reported) reported
-              | _ -> ())
-            (runner_config ?session ctx) request)
+      Runner_routing.stream
+        ~on_event:(function
+          | Turn.Text_delta { text = delta; _ } ->
+              Buffer.add_string text delta;
+              Option.iter (fun on_delta -> on_delta delta) on_delta
+          | Turn.Step_finish { usage = reported; _ }
+          | Turn.Finish { usage = reported; _ } ->
+              Option.iter (fun reported -> usage := Some reported) reported
+          | _ -> ())
+        (runner_config ?session ~tools:[] ~kind:"compaction"
+           ?output_cap:(Hashtbl.find_opt output_cap session_id)
+           ctx)
+        request
     in
     match result with
     | Ok _ ->
@@ -7729,7 +7947,10 @@ and build_compaction_executor ctx =
         step = 1;
         attempt = 1;
         last_step = false;
-        system = system_parts_for ctx (agent_info ctx agent_id);
+        system =
+          system_parts_for
+            ?directory:(Option.map session_directory session)
+            ctx (agent_info ctx agent_id);
         history = messages }
     in
     (* recentUserMessages over the window: task inputs only,
@@ -7740,7 +7961,8 @@ and build_compaction_executor ctx =
         keep
     in
     match
-      Runner_routing.compact_native (runner_config ?session ctx) request
+      Runner_routing.compact_native
+        (runner_config ?session ~kind:"compaction" ctx) request
         ~retained
     with
     | Ok (native_messages, usage) ->
@@ -7832,14 +8054,17 @@ and build_compaction_executor ctx =
         idle_compaction = flag_of ctx "idle_compaction";
         system_of =
           (fun session_id ->
+            let session = Session_store.get ctx.store session_id in
             let agent_id =
-              match Session_store.get ctx.store session_id with
+              match session with
               | Some session ->
                   Option.value session.Session.agent
                     ~default:Session.default_agent
               | None -> Session.default_agent
             in
-            system_parts_for ctx (agent_info ctx agent_id));
+            system_parts_for
+              ?directory:(Option.map session_directory session)
+              ctx (agent_info ctx agent_id));
         tools_of =
           (fun _session_id ->
             (runner_config ctx).Runner_provider.tools
@@ -7943,6 +8168,8 @@ and build_compaction_executor ctx =
       }
 
 let () =
+  notice_wake_hook :=
+    Some (fun ctx session_id -> wake_session ctx session_id);
   compaction_wake_ctx_hook :=
     Some
       (fun ctx session_id ->
@@ -7975,6 +8202,19 @@ let () =
         | Compaction_exec.Completed _ -> true
         | _ -> false)
 
+(* session.compact admission + wake, shared by the goal plugin,
+   the TUI session.compact command, and mini /compact: one
+   pending compaction inbox item (staged revert commits first),
+   then the drain consumes it and runs the summary now. *)
+let compact_session_now ctx session_id =
+  ignore
+    (Cli_wire.compact_admission ~deep:ctx.deep ~store:ctx.store
+       ~session_id);
+  Compaction_exec.wake (compaction_executor ctx) ~session_id ();
+  match Session_store.get ctx.store session_id with
+  | Some session -> persist_session ctx session
+  | None -> ()
+
 let build_goal ctx =
   let generate ~session_id ~prompt =
     let session = Session_store.get ctx.store session_id in
@@ -8001,7 +8241,16 @@ let build_goal ctx =
         attempt = 1;
         last_step = false;
         system = [];
-        history = [ Message.user prompt ];
+        (* session.generate semantics: the judge prompt rides on
+           the session's own history -- the template judges
+           "evidence in the conversation above", so sending the
+           prompt alone made the reviewer blind (and the
+           overflow->compaction->re-judge path unreachable). *)
+        history =
+          (match session with
+           | Some session -> Session.history session
+           | None -> [])
+          @ [ Message.user prompt ];
       }
     in
     match
@@ -8010,7 +8259,7 @@ let build_goal ctx =
           | Turn.Text_delta { text = delta; _ } ->
               Buffer.add_string text delta
           | _ -> ())
-        (runner_config ?session ctx) request
+        (runner_config ?session ~tools:[] ~kind:"generate" ctx) request
     with
     | Ok _ -> Ok (Buffer.contents text)
     | Error error ->
@@ -8036,19 +8285,7 @@ let build_goal ctx =
                  ])
       | None -> ())
     ~persist:(persist_session ctx)
-    ~compact:(fun ~session_id ->
-      (* ctx.session.compact admission: one pending compaction
-         inbox item (staged revert commits first), shared with
-         the session.compact handler over ctx.deep. *)
-      ignore
-        (Cli_wire.compact_admission ~deep:ctx.deep ~store:ctx.store
-           ~session_id);
-      (* execution.wake: drain consumes the compaction control
-         and runs the summary now. *)
-      Compaction_exec.wake (compaction_executor ctx) ~session_id ();
-      match Session_store.get ctx.store session_id with
-      | Some session -> persist_session ctx session
-      | None -> ())
+    ~compact:(fun ~session_id -> compact_session_now ctx session_id)
 
 let () = goal_hook := Some build_goal
 
@@ -8467,6 +8704,8 @@ let mini_live_terminal ctx ~options session =
                 !state transport text
             in
             state := next;
+            if action = Mini_live.Compact then
+              compact_session_now ctx session.Session.id;
             paint ();
             action
           in
@@ -9258,6 +9497,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               in
               (match result with
                | Ok () ->
+                   Goal_wire.notify_deleted session_id;
                    Tui_wiring.save_pinned
                      (List.filter
                         (fun pinned -> pinned <> session_id)
@@ -9322,14 +9562,14 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
           on_secret_submit =
             (fun name value ->
               match
-                env_secret_set ctx ~name
+                env_secret_set ~session:!current_session ctx ~name
                   ~scope:Tool_hooks.Env_secret.Project ~value
               with
               | Ok _ -> Ok ()
               | Error message -> Error message);
           on_secret_remove =
             (fun name ->
-              env_secret_remove ctx ~name
+              env_secret_remove ~session:!current_session ctx ~name
                 ~scope:Tool_hooks.Env_secret.Project);
           on_plugin_action =
             (fun command ->
@@ -9383,7 +9623,13 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               | None -> Ok ());
           on_command =
             (fun name ->
-              if name = "goal" || String.starts_with ~prefix:"goal:" name
+              if name = "session.compact" then begin
+                (* Manual /compact must reach the session: admit
+                   + wake on the live session, not just a toast. *)
+                compact_session_now ctx !current_session.Session.id;
+                true
+              end
+              else if name = "goal" || String.starts_with ~prefix:"goal:" name
               then
                 let goal_text =
                   if String.length name > 5 then
@@ -11988,14 +12234,11 @@ let reload_config_now ctx ~paths ~directory =
                     ctx.config;
                 Config_wire.reload ctx.config_wire
                   loaded.Config_load.entries;
-                (match
-                   List.find_map
-                     (fun (cached, service) ->
-                       if cached == ctx then Some service else None)
-                     !reference_services
-                 with
-                | Some service -> register_reference_config ctx service
-                | None -> ());
+                List.iter
+                  (fun (cached, directory, service) ->
+                    if cached == ctx then
+                      register_reference_config ~directory ctx service)
+                  !reference_services;
                 (match !goal_event_producer with
                  | Some producer ->
                      Server_events.publish producer
@@ -12169,7 +12412,7 @@ let configure_generate_ops ctx =
                | Turn.Text_delta { text = delta; _ } ->
                    Buffer.add_string text delta
                | _ -> ())
-             (runner_config ctx) request
+             (runner_config ~tools:[] ~kind:"generate" ctx) request
          with
          | Ok _ -> Ok (Buffer.contents text)
          | Error error ->
@@ -12794,8 +13037,12 @@ let generate_for_session ctx ~session_id ~prompt ~payload =
               step = 1;
               attempt = 1;
               last_step = false;
-              system = [];
-              history = Session.history session @ [ Message.user prompt ];
+              system =
+                system_parts_for
+                  ~directory:(session_directory session) ctx agent;
+              history =
+                Compaction.window_history (Session.history session)
+                @ [ Message.user prompt ];
             }
           in
           let text = Buffer.create 256 in
@@ -12809,7 +13056,7 @@ let generate_for_session ctx ~session_id ~prompt ~payload =
                 | Turn.Finish { usage = step_usage; _ } ->
                     if step_usage <> None then usage := step_usage
                 | _ -> ())
-              (runner_config ~session ctx) request
+              (runner_config ~session ~tools:[] ~kind:"generate" ctx) request
           with
           | Error error ->
               Error

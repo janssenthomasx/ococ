@@ -96,6 +96,10 @@ type precomputed = {
   idle : idle_window option ref;
   first_id : string option;
   keep_id : string;
+  (* Fingerprint of the summarized entries (ids + rendered text):
+     a revert/edit that keeps ids but changes content must not
+     reuse a summary of the old conversation. *)
+  fingerprint : string;
   tail_limit : int;
   failures : int;
   usage : Session_usage.recorded list ref;
@@ -118,6 +122,14 @@ let merge_metadata base overlay =
 
 (* heldIndex: where the messages kept beside a held summary start,
    or -1 when it no longer describes this conversation. *)
+let entries_fingerprint entries =
+  entries
+  |> List.map (fun entry ->
+         Compaction.entry_id entry ^ "\x00"
+         ^ Compaction.message_to_text entry)
+  |> String.concat "\x01"
+  |> Digest.string |> Digest.to_hex
+
 let held_index held entries =
   let first_id =
     match entries with [] -> None | entry :: _ -> Some (Compaction.entry_id entry)
@@ -130,7 +142,13 @@ let held_index held entries =
           if Compaction.entry_id entry = held.keep_id then index
           else find (index + 1) rest
     in
-    find 0 entries
+    let index = find 0 entries in
+    if index < 0 then -1
+    else if
+      entries_fingerprint (List.filteri (fun i _ -> i < index) entries)
+      <> held.fingerprint
+    then -1
+    else index
 
 type ops = {
   summarize :
@@ -186,9 +204,10 @@ type ops = {
     error:Message.error ->
     delay_ms:int ->
     int option;
-  (* fitOutput cap for the summary call in flight; the cli's
-     summarize reads it into the transport request. *)
-  output_cap : int option ref;
+  (* fitOutput cap for the summary call in flight, keyed by
+     session: concurrent summaries for other sessions (and the
+     primary turn) must not observe this session's cap. *)
+  output_cap : (string, int) Hashtbl.t;
 }
 
 let default_ops ~summarize =
@@ -243,7 +262,7 @@ let default_ops ~summarize =
     retry_hook =
       (fun ~session_id:_ ~agent:_ ~model:_ ~attempt:_ ~error:_ ~delay_ms ->
         Some delay_ms);
-    output_cap = ref None;
+    output_cap = Hashtbl.create 8;
   }
 
 (* ---------- summary execution (compaction.ts summarize) ---------- *)
@@ -371,10 +390,11 @@ let run_summary ops ~session_id ~agent ~entries ~window ~keep_id ~prompt ~budget
                              + Compaction.estimate_text extra;
                          }
                    in
-                   ops.output_cap :=
-                     Some (Compaction.fit_output ~current limit (Some input));
+                   Hashtbl.replace ops.output_cap session_id
+                     (Compaction.fit_output ~current limit (Some input));
                    Fun.protect
-                     ~finally:(fun () -> ops.output_cap := None)
+                     ~finally:(fun () ->
+                       Hashtbl.remove ops.output_cap session_id)
                      (fun () ->
                        match
                          match (on_delta, ops.summarize_stream) with
@@ -716,7 +736,17 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
                (fun (u : Session_usage.recorded) -> u.tokens)
                !spent
            in
+           (* The summary call is long: if the session was deleted
+              or replaced in the store meanwhile, settling into the
+              captured object would resurrect/overwrite it. *)
+           let still_stored () =
+             match Session_store.get store session_id with
+             | Some stored -> stored == session
+             | None -> false
+           in
            let settle_failed error =
+             if not (still_stored ()) then Skipped
+             else
              let error = Message.normalize_error error in
              (match
                 List.find_opt
@@ -837,6 +867,7 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
                (match acquired with
                 | Error error -> settle_failed error
                 | Ok None -> settle_failed Compaction.nothing_to_compact
+                | Ok (Some _) when not (still_stored ()) -> Skipped
                 | Ok (Some acquired) ->
                     let summary = acquired.text in
                     (* publish(): lists read when the compaction
@@ -1456,6 +1487,7 @@ let start_summary t session entries ?window ?(idle = false) () =
                          | [] -> None
                          | entry :: _ -> Some (Compaction.entry_id entry));
                       keep_id = Compaction.entry_id anchor;
+                      fingerprint = entries_fingerprint background_entries;
                       tail_limit = Compaction.tail_limit cap;
                       failures;
                       usage;

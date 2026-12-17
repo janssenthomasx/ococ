@@ -84,6 +84,10 @@ type config = {
   (* model-request.ts kind: primary/compaction carry an output
      limit; title/generate keep the provider default (no max). *)
   request_kind : string;
+  (* fitOutput cap for this request only (compaction summary):
+     per-config, never a process global, so a summary in flight
+     cannot cap a concurrent primary/title/judge request. *)
+  output_cap : int option;
   timeouts : Provider_transport.timeouts option;
   curl_path : string;
   app_name : string;
@@ -1041,7 +1045,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
       })
     ?(catalog_mode = Codemode.plain_mode) ?(catalog_image = true)
     ?(catalog_video = true) ?catalog_artifact_description ?catalog_state ?on_catalog_state
-    ?catalog_state_on_change ?(request_kind = "primary")
+    ?catalog_state_on_change ?(request_kind = "primary") ?output_cap
     () =
   {
     catalog;
@@ -1050,6 +1054,7 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
     configured_model;
     recent_model;
     tools;
+    output_cap;
     timeouts;
     curl_path;
     app_name;
@@ -2332,9 +2337,25 @@ let anthropic_messages ?paths ?(keep_effort_markers = false)
              | Some text -> [ Provider_anthropic.User text ]
              | None -> [])
       | Message.System _ -> []
-      | Message.Assistant { content; _ } ->
+      | Message.Assistant { content; model; _ } ->
           let text, thinking, signature, calls, results =
             assistant_parts content
+          in
+          (* A thinking block replays only to its originating
+             provider with its signature: reasoning produced by
+             another provider (model switch mid-session) has no
+             valid signature here, and an unsigned/foreign
+             thinking block is rejected or, worse, treated as
+             this model's own chain. Text and tool calls carry
+             over; the foreign reasoning does not. *)
+          let thinking, signature =
+            match signature with
+            | Some signature
+              when signature <> ""
+                   && model.Message.providerID
+                      = request.model.Message.providerID ->
+                (thinking, Some signature)
+            | _ -> (None, None)
           in
           let assistant =
             if text = "" && thinking = None && calls = [] then []
@@ -2791,18 +2812,16 @@ let anthropic_system (request : Session_runner.request) =
 
 (* ---------- request construction ---------- *)
 
-(* fitOutput cap for a compaction summary call in flight
-   (compaction.ts fitOutput), shared by the legacy and extended
-   routes: a summary on a chat/messages model must honour it too,
-   or the summary request itself overflows. *)
-let output_cap : int option ref = ref None
-
-let apply_output_cap = function
+(* fitOutput cap for a compaction summary call (compaction.ts
+   fitOutput), carried on the request config so legacy and
+   extended routes honour it without a process-global ref that
+   concurrent requests could observe. *)
+let apply_output_cap ~cap = function
   | Some value -> (
-      match !output_cap with
+      match cap with
       | Some cap -> Some (min cap value)
       | None -> Some value)
-  | None -> !output_cap
+  | None -> cap
 
 (* model-request.ts outputLimit: the catalog output limit fitted to
    the room the prompt leaves in the context window (primary keeps
@@ -3286,7 +3305,7 @@ let prepare_inner config (request : Session_runner.request) =
         else []
       in
       let max_tokens =
-        apply_output_cap
+        apply_output_cap ~cap:config.output_cap
           (match
              generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]
                settings overlay

@@ -948,10 +948,28 @@ let gemini_messages ?paths (request : Session_runner.request) =
              | Some text -> [ Provider_gemini.User text ]
              | None -> [])
       | Message.System { text; _ } -> [ Provider_gemini.System text ]
-      | Message.Assistant { content; _ } ->
+      | Message.Assistant { content; model; _ } ->
           RP.reject_compaction ~route:"Gemini" content;
           let text, reasoning, signature, calls, results =
             RP.assistant_parts content
+          in
+          (* Foreign/unsigned reasoning does not replay as a
+             thought signature after a model switch. *)
+          let reasoning, signature =
+            match signature with
+            | Some signature
+              when signature <> ""
+                   && model.Message.providerID
+                      = request.model.Message.providerID ->
+                (reasoning, Some signature)
+            | _ -> (None, None)
+          in
+          let local_names =
+            List.filter_map
+              (function
+                | Message.Tool { id; name; _ } -> Some (id, name)
+                | _ -> None)
+              content
           in
           let assistant =
             if text = "" && reasoning = None && calls = [] then []
@@ -980,7 +998,11 @@ let gemini_messages ?paths (request : Session_runner.request) =
           @ List.map
               (fun (id, content, _is_error, parts) ->
                 let name =
-                  Option.value (List.assoc_opt id names) ~default:id
+                  Option.value
+                    (match List.assoc_opt id local_names with
+                     | Some _ as name -> name
+                     | None -> List.assoc_opt id names)
+                    ~default:id
                 in
                 match parts with
                 | Some parts ->
@@ -1009,10 +1031,19 @@ let bedrock_messages ?paths (request : Session_runner.request) =
              | Some text -> [ Provider_bedrock.User text ]
              | None -> [])
       | Message.System _ -> []
-      | Message.Assistant { content; _ } ->
+      | Message.Assistant { content; model; _ } ->
           RP.reject_compaction ~route:"Bedrock Converse" content;
           let text, reasoning, signature, calls, results =
             RP.assistant_parts content
+          in
+          let reasoning, signature =
+            match signature with
+            | Some signature
+              when signature <> ""
+                   && model.Message.providerID
+                      = request.model.Message.providerID ->
+                (reasoning, Some signature)
+            | _ -> (None, None)
           in
           let assistant =
             if text = "" && reasoning = None && calls = [] then []
@@ -1104,12 +1135,6 @@ let strip_hosted_overlay overlay =
                   else (name, value))))
   | other -> other
 
-(* fitOutput cap for a compaction summary call in flight
-   (compaction.ts fitOutput): the request's output limit lowered to
-   the room the summary request leaves. Synchronous callers set it
-   around stream and clear it after. *)
-let output_cap = RP.output_cap
-
 (* plugin/verbosity.ts hook: known OpenAI Responses models default
    textVerbosity low unless options/settings/variant set it. *)
 let text_verbosity_of resolved settings overlay =
@@ -1127,7 +1152,7 @@ let body_of config (request : Session_runner.request) resolved =
   let settings = resolved.settings in
   let overlay = resolved.body_overlay in
   let max_tokens =
-    RP.apply_output_cap
+    RP.apply_output_cap ~cap:config.RP.output_cap
       (match
          RP.generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]
            settings overlay

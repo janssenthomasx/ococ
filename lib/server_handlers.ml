@@ -608,16 +608,22 @@ let session_remove ctx params =
   match param params "sessionID" with
   | None -> Error (invalid_request "sessionID is required")
   | Some session_id -> (
-      match ctx.remove_session with
-      | Some remove -> (
-          match remove session_id with
-          | Ok () -> Ok no_content
-          | Error _ -> Error (session_not_found session_id))
-      | None -> (
-          match Session_store.remove ctx.store session_id with
-          | Ok () -> Ok no_content
-          | Error (Session_store.Not_found id) ->
-              Error (session_not_found id)))
+      let result =
+        match ctx.remove_session with
+        | Some remove -> (
+            match remove session_id with
+            | Ok () -> Ok no_content
+            | Error _ -> Error (session_not_found session_id))
+        | None -> (
+            match Session_store.remove ctx.store session_id with
+            | Ok () -> Ok no_content
+            | Error (Session_store.Not_found id) ->
+                Error (session_not_found id))
+      in
+      (match result with
+       | Ok _ -> Goal_wire.notify_deleted session_id
+       | Error _ -> ());
+      result)
 
 let session_update ctx request params =
   with_session ctx params (fun _ session ->

@@ -82,12 +82,14 @@ let () =
   in
   check "compaction fitted" (fitted_compaction > fitted);
   check "compaction inside context" (fitted_compaction < 262_144);
-  (* fitOutput cap applies (legacy route shares the ref) *)
-  Runner_provider.output_cap := Some 4_096;
-  check "cap lowers" (Runner_provider.apply_output_cap (Some 200_000) = Some 4_096);
-  check "cap fills none" (Runner_provider.apply_output_cap None = Some 4_096);
-  check "routing shares cap" (Runner_routing.output_cap == Runner_provider.output_cap);
-  Runner_provider.output_cap := None;
+  (* fitOutput cap is per-request config, not a process global:
+     a summary's cap cannot leak into a concurrent primary *)
+  check "cap lowers"
+    (Runner_provider.apply_output_cap ~cap:(Some 4_096) (Some 200_000)
+     = Some 4_096);
+  check "cap fills none"
+    (Runner_provider.apply_output_cap ~cap:(Some 4_096) None = Some 4_096);
   check "no cap passthrough"
-    (Runner_provider.apply_output_cap (Some 200_000) = Some 200_000);
+    (Runner_provider.apply_output_cap ~cap:None (Some 200_000)
+     = Some 200_000);
   print_endline "test_token ok"

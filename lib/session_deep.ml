@@ -347,6 +347,99 @@ let remove_inbox state id =
   state.inbox := List.filter (fun item -> item.id <> id) !(state.inbox);
   persist_inbox_delete state id
 
+let rec message_json_of_json = function
+  | Json.Null -> Message.Null
+  | Json.Bool value -> Message.Bool value
+  | Json.Number raw -> (
+      match int_of_string_opt raw with
+      | Some value -> Message.Int value
+      | None -> (
+          match float_of_string_opt raw with
+          | Some value -> Message.Float value
+          | None -> Message.String raw))
+  | Json.String value -> Message.String value
+  | Json.Array values -> Message.Array (List.map message_json_of_json values)
+  | Json.Object fields ->
+      Message.Object
+        (List.map
+           (fun (name, value) -> (name, message_json_of_json value))
+           fields)
+
+(* Promote admitted user/synthetic inbox items into the session
+   history, in enqueue order, idempotent by message id. Admission
+   alone is not delivery: background-result notices, resume:false
+   prompts and command-child prompts sat in the inbox forever
+   while history loads never read it, so the model never saw the
+   result it was promised. Compaction/move controls stay queued
+   for their own boundary consumers. Returns how many landed. *)
+let promote_inbox state (session : Session.t) =
+  let items =
+    inbox_list state session.Session.id
+    |> List.filter (fun item ->
+           item.kind = "user" || item.kind = "synthetic")
+    |> List.sort (fun a b -> compare a.enqueued_seq b.enqueued_seq)
+  in
+  let promoted = ref 0 in
+  List.iter
+    (fun item ->
+      let text =
+        match Json.find "text" item.payload with
+        | Some (Json.String text) -> Some text
+        | _ -> None
+      in
+      (match text with
+       | None -> ()
+       | Some text ->
+           let already =
+             Session.history session
+             |> List.exists (fun message -> Message.id message = item.id)
+           in
+           if not already then begin
+             let metadata =
+               match Json.find "metadata" item.payload with
+               | Some (Json.Object fields) ->
+                   Some
+                     (List.map
+                        (fun (name, value) ->
+                          (name, message_json_of_json value))
+                        fields)
+               | _ -> None
+             in
+             let base =
+               {
+                 Message.id = item.id;
+                 metadata;
+                 time_created = item.time_created;
+               }
+             in
+             let message =
+               if item.kind = "synthetic" then
+                 Message.Synthetic
+                   {
+                     base;
+                     text;
+                     description =
+                       (match Json.find "description" item.payload with
+                        | Some (Json.String description) -> Some description
+                        | _ -> None);
+                   }
+               else
+                 Message.User
+                   {
+                     base;
+                     text;
+                     files = None;
+                     agents = None;
+                     skills = None;
+                   }
+             in
+             ignore (Session.add_message session message);
+             incr promoted
+           end);
+      remove_inbox state item.id)
+    items;
+  !promoted
+
 let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
   let enqueued_seq = !(state.next_seq) in
   state.next_seq := enqueued_seq + 1;

@@ -262,13 +262,13 @@ let () =
   let sleeps = ref [] in
   let hooks = ref [] in
   let caps = ref [] in
-  let cap_ref = ref None in
+  let cap_table = Hashtbl.create 4 in
   let ops =
     {
       (Compaction_exec.default_ops
          ~summarize:(fun ~session_id:_ ~messages:_ ->
            incr calls;
-           caps := !cap_ref :: !caps;
+           caps := Hashtbl.find_opt cap_table (Session.id session) :: !caps;
            if !calls < 3 then Error (error "rate-limit", None)
            else Ok { Compaction_exec.text = summary_text; usage = None }))
       with
@@ -279,7 +279,7 @@ let () =
         (fun ~session_id:_ ~agent:_ ~model:_ ~attempt ~error:_ ~delay_ms ->
           hooks := (attempt, delay_ms) :: !hooks;
           Some delay_ms);
-      output_cap = cap_ref;
+      output_cap = cap_table;
     }
   in
   let exec = Compaction_exec.create ~deep ~store ~ops in
@@ -288,7 +288,7 @@ let () =
   assert (List.rev !sleeps = [ 2000; 4000 ]);
   assert (List.rev !hooks = [ (2, 2000); (3, 4000) ]);
   assert (List.for_all (fun cap -> cap = Some 3000) !caps);
-  assert (!cap_ref = None);
+  assert (Hashtbl.find_opt cap_table (Session.id session) = None);
 
   (* Hook refusal stops the retry; template failure never retries. *)
   let store2 = Session_store.create_store () in

@@ -86,7 +86,9 @@ let () =
   let _, action = Tui_app.submit_prompt (fresh ()) "/model" in
   assert (action = Tui_app.Continue);
   let _, action = Tui_app.submit_prompt (fresh ()) "/goal ship it" in
-  assert (action = Tui_app.Command "goal:ship it");
+  (* /goal submits through the transport so the kickoff drives a
+     turn instead of sitting in history *)
+  assert (action = Tui_app.Submit "/goal ship it");
   (* /new switches to a fresh session with toast *)
   let state = fresh () in
   let before = Session.id (Tui_app.tui state).Tui.session in

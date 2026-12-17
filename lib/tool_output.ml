@@ -13,8 +13,15 @@ let directory_name = "tool-output"
    random base62 chars (schema/identifier.ts). *)
 let last_timestamp = ref 0
 let counter = ref 0
+let identifier_mutex = Mutex.create ()
 
-let identifier_create ?timestamp () =
+let rec identifier_create ?timestamp () =
+  Mutex.lock identifier_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock identifier_mutex)
+    (fun () -> identifier_create_locked ?timestamp ())
+
+and identifier_create_locked ?timestamp () =
   let timestamp =
     match timestamp with
     | Some value -> value
@@ -164,8 +171,18 @@ let write_file path text =
   close_out channel
 
 let truncate t result =
-  if List.mem_assoc "truncated" result.metadata then result
+  (* Only an already-truncated result is exempt: a tool-supplied
+     truncated:false must not bypass the global bound. *)
+  if List.assoc_opt "truncated" result.metadata = Some (Json.Bool true)
+  then result
   else
+    let result =
+      {
+        result with
+        metadata =
+          List.filter (fun (key, _) -> key <> "truncated") result.metadata;
+      }
+    in
     let text =
       List.fold_left
         (fun joined item ->

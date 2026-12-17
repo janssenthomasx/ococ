@@ -7,7 +7,7 @@
 
 let mutex = Mutex.create ()
 let idle = Condition.create ()
-let running : (string, int) Hashtbl.t = Hashtbl.create 16
+let running : (string, int * bool) Hashtbl.t = Hashtbl.create 16
 let interrupted : (string, unit) Hashtbl.t = Hashtbl.create 16
 let deleted_hooks : (string -> unit) list ref = ref []
 
@@ -31,7 +31,7 @@ let begin_drain session_id =
   let already = Hashtbl.mem running session_id in
   if not already then begin
     Hashtbl.remove interrupted session_id;
-    Hashtbl.replace running session_id (Thread.id (Thread.self ()))
+    Hashtbl.replace running session_id (Thread.id (Thread.self ()), false)
   end;
   Mutex.unlock mutex;
   not already
@@ -82,7 +82,39 @@ let is_interrupted session_id =
 let is_owner session_id =
   Mutex.lock mutex;
   let value =
-    Hashtbl.find_opt running session_id = Some (Thread.id (Thread.self ()))
+    match Hashtbl.find_opt running session_id with
+    | Some (owner, _) -> owner = Thread.id (Thread.self ())
+    | None -> false
   in
   Mutex.unlock mutex;
   value
+
+(* Claim the drain for a turn about to run:
+   - [Owned]: no drain was registered; this turn registers and
+     must finish it.
+   - [Adopted]: a wake registered the drain but no turn claimed
+     it yet (the wake thread differs from the registering
+     thread); this turn runs it, the wake finishes it.
+   - [Reentry]: this thread already runs the session's turn.
+   - [Busy]: another thread's turn is running; coalesce into it
+     (the admitted message is in history and the active drain
+     reloads each step) instead of a parallel turn. *)
+type claim = Owned | Adopted | Reentry | Busy
+
+let claim_drain session_id =
+  Mutex.lock mutex;
+  let me = Thread.id (Thread.self ()) in
+  let result =
+    match Hashtbl.find_opt running session_id with
+    | None ->
+        Hashtbl.remove interrupted session_id;
+        Hashtbl.replace running session_id (me, true);
+        Owned
+    | Some (_, false) ->
+        Hashtbl.replace running session_id (me, true);
+        Adopted
+    | Some (owner, true) when owner = me -> Reentry
+    | Some _ -> Busy
+  in
+  Mutex.unlock mutex;
+  result

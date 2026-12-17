@@ -3013,7 +3013,13 @@ let submit_prompt state text =
       if args = "" then
         (set_toast state (Some "Usage: /btw <question>"), Continue)
       else (open_btw state ~question:args ~answer:"", Command ("btw:" ^ args))
-  | Some ("goal", args) -> (state, Command ("goal:" ^ args))
+  | Some ("goal", _args) ->
+      (* /goal drives a turn: submit through the transport, which
+         executes the goal command and runs the kickoff synthetic.
+         Dispatching it as a bare Command only wrote the kickoff
+         into history and never started the turn, so the next
+         ordinary prompt answered kickoff+prompt together. *)
+      submit_prompt_inner state text
   | Some (id, args)
     when String.length id > 15
          && String.sub id 0 15 = "plugin.command:" ->
