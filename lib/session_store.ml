@@ -152,12 +152,22 @@ let rec remove store session_id =
   match get store session_id with
   | None -> Error (Not_found session_id)
   | Some _ ->
-      let child_sessions = children store session_id in
-      (* Parent before children, as in the original remove. The
-         Deleted event settles the session's pending permission
-         asks (reject), children through the recursion below. *)
-      Hashtbl.remove store.table session_id;
+      (* session.ts remove: interrupt + awaitIdle first (blocked
+         permission/form asks settle so the drain can end), cancel
+         owned jobs, clear environment, publish Deleted (permission
+         reject + form cancel + transport close hooks), delete the
+         parent before recursing into children. A drain removing
+         its own session cannot await itself. *)
+      ignore (Session_execution.interrupt session_id);
       Permission.reject_session session_id;
+      Session_execution.settle_asks session_id;
+      if not (Session_execution.is_owner session_id) then
+        Session_execution.await_idle session_id;
+      Background_jobs.cancel_session session_id;
+      let child_sessions = children store session_id in
+      Session_environment.clear Session_environment.global session_id;
+      Hashtbl.remove store.table session_id;
+      Session_execution.notify_deleted session_id;
       List.iter
         (fun child -> ignore (remove store (Session.id child)))
         child_sessions;

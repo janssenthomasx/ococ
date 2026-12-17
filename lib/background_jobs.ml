@@ -139,3 +139,9 @@ let all_running () =
       let all = List.rev !jobs in
       List.iter refresh all;
       List.filter (fun j -> j.status = Running) all)
+
+(* jobs.cancelSession: cancel every running job the session owns. *)
+let cancel_session session_id =
+  List.iter
+    (fun job -> if job.status = Running then ignore (cancel session_id job.id))
+    (list session_id)

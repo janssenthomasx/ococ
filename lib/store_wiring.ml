@@ -391,10 +391,19 @@ let children store session_id =
 let remove_session store session_id =
   let* () = ensure_open store in
   let* () = lift (Sqlite_store.remove_session store.db session_id) in
-  ignore (Session_store.remove store.sessions session_id);
-  (* Deleted settles pending permission asks even when the session
-     lived only in the database, not the in-memory store. *)
-  Permission.reject_session session_id;
+  (match Session_store.remove store.sessions session_id with
+   | Ok () -> ()
+   | Error _ ->
+       (* Deleted settles pending asks/forms even when the session
+          lived only in the database, not the in-memory store. *)
+       ignore (Session_execution.interrupt session_id);
+       Permission.reject_session session_id;
+       Session_execution.settle_asks session_id;
+       if not (Session_execution.is_owner session_id) then
+         Session_execution.await_idle session_id;
+       Background_jobs.cancel_session session_id;
+       Session_environment.clear Session_environment.global session_id;
+       Session_execution.notify_deleted session_id);
   Ok ()
 
 let append_message store session_id message =

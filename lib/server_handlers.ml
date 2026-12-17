@@ -1917,8 +1917,7 @@ let session_wait ctx params =
 let session_background ctx params =
   with_session ctx params (fun _session_id _session -> Ok no_content)
 
-let session_environments : (string, (string * string) list) Hashtbl.t =
-  Hashtbl.create 16
+(* SessionEnvironment global service; cleared on session remove. *)
 
 let session_environment ctx request params =
   with_session ctx params (fun session_id _session ->
@@ -1933,7 +1932,7 @@ let session_environment ctx request params =
                 | _ -> None)
               fields
           in
-          Hashtbl.replace session_environments session_id variables;
+          Session_environment.set Session_environment.global session_id variables;
           Ok no_content
       | _ ->
           Error

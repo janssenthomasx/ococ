@@ -14,3 +14,7 @@ let set t session_id variables =
   Hashtbl.replace t.environments session_id (List.map (fun pair -> pair) variables)
 
 let clear t session_id = Hashtbl.remove t.environments session_id
+
+(* Process-global instance the server routes and session removal
+   share (the original service is a global node). *)
+let global = create ()

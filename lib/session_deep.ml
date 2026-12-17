@@ -68,8 +68,10 @@ type state = {
 
 let db_of state = !(state.db)
 
+let all_states : state list ref = ref []
+
 let make_state () =
-  {
+  let state = {
     db = ref None;
     next_seq = ref 0;
     inbox = ref [];
@@ -80,7 +82,9 @@ let make_state () =
     reverts = Hashtbl.create 16;
     active = Hashtbl.create 16;
     snapshot = ref None;
-  }
+  } in
+  all_states := state :: !all_states;
+  state
 
 let attach_snapshot state snapshot = state.snapshot := Some snapshot
 
@@ -1315,3 +1319,17 @@ let form_cancel state ~id ~message =
             | None -> []);
         Ok ()
       end
+
+(* Deleted settles pending forms the session owned (form.ts
+   InteractionSettlement): cancel across every live form state;
+   polling askers observe the cancelled terminal state. *)
+let cancel_session_forms session_id =
+  List.iter
+    (fun state ->
+      List.iter
+        (fun entry ->
+          ignore (form_cancel state ~id:entry.form_id ~message:None))
+        (form_list state ~session_id ()))
+    !all_states
+
+let () = Session_execution.on_settle_asks cancel_session_forms
