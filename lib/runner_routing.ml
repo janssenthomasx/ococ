@@ -1425,6 +1425,29 @@ let body_of config (request : Session_runner.request) resolved =
               {
                 Provider_bedrock.default_options with
                 thinking;
+                block_binding =
+                  (let nested json =
+                     match RP.json_field "capabilities" json with
+                     | Some capabilities -> (
+                         match RP.json_field "reasoning" (Some capabilities) with
+                         | Some reasoning ->
+                             RP.json_bool_field "blockBinding" (Some reasoning)
+                         | None -> None)
+                     | None -> None
+                   in
+                   match nested overlay with
+                   | Some _ as value -> value
+                   | None -> nested settings);
+                thinking_disabled_body =
+                  (match RP.json_field "additionalModelRequestFields" overlay with
+                   | Some fields -> (
+                       match RP.json_field "thinking" (Some fields) with
+                       | Some thinking ->
+                           List.mem
+                             (RP.json_string_field "type" (Some thinking))
+                             [ Some "disabled"; Some "between_tools" ]
+                       | None -> false)
+                   | None -> false);
                 effort = effort_of resolved settings overlay;
                 service_tier =
                   RP.generation_string [ "serviceTier" ] settings overlay;

@@ -831,6 +831,29 @@ let register_media_job payload kind id =
            ?model:(string_field payload "model") ())
   | None -> ()
 
+let multipart_body fields file =
+  let boundary = "----opencode" ^ string_of_int (Random.int 1_000_000_000) in
+  let buf = Buffer.create 1024 in
+  List.iter
+    (fun (name, value) ->
+      Buffer.add_string buf
+        (Printf.sprintf
+           "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+           boundary name value))
+    fields;
+  (match file with
+   | Some (name, filename, mime, bytes) ->
+       Buffer.add_string buf
+         (Printf.sprintf
+            "--%s\r\nContent-Disposition: form-data; name=\"%s\"; \
+             filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+            boundary name filename mime);
+       Buffer.add_string buf bytes;
+       Buffer.add_string buf "\r\n"
+   | None -> ());
+  Buffer.add_string buf (Printf.sprintf "--%s--\r\n" boundary);
+  (boundary, Buffer.contents buf)
+
 let generate_image_inner env payload =
   let ref = Option.get (SM.model_ref payload) in
   let* resolved = resolve env ref "image" in
@@ -862,15 +885,101 @@ let generate_image_inner env payload =
           ?resolution:(string_field payload "resolution") ~images
           ?native:(Json.find "native" payload) ()
       in
+      (* DeepInfra edits upload the single input image in an image
+         multipart field (image[] fails as missing); several images
+         are unsupported rather than silently dropped. *)
+      if ref.provider = "deepinfra" && List.length images > 1 then
+        Error
+          (SM.Unsupported_model
+             {
+               provider = ref.provider;
+               model = ref.id;
+               capability = "image";
+               message =
+                 "deepinfra image edits take one input image";
+             })
+      else
       (match image_body route request with
        | Error error -> Error (media_error ref.provider error)
        | Ok body ->
+           (* http.headers/body/query overlay (xai-images.test.ts):
+              request-level headers join, body fields win over
+              native, query appends to the path. *)
+           let http = Json.find "http" payload in
+           let extra_headers =
+             match Option.bind http (fun h -> Json.find "headers" h) with
+             | Some (Json.Object fields) ->
+                 List.filter_map
+                   (function
+                     | name, Json.String value -> Some (name, value)
+                     | _ -> None)
+                   fields
+             | _ -> []
+           in
+           let body =
+             match Option.bind http (fun h -> Json.find "body" h) with
+             | Some overlay -> PM.merge body overlay
+             | None -> body
+           in
+           let query =
+             match Option.bind http (fun h -> Json.find "query" h) with
+             | Some (Json.Object fields) ->
+                 List.filter_map
+                   (function
+                     | name, Json.String value ->
+                         Some (url_encode name ^ "=" ^ url_encode value)
+                     | _ -> None)
+                   fields
+             | _ -> []
+           in
            let path =
              PM.path_of route ~model:resolved.model.model_id ~voice:""
                ~edit:(images <> [])
+             ^ if query = [] then "" else "?" ^ String.concat "&" query
            in
            let* info, text =
-             post env resolved route ~path ~body:(Json.to_string body) secret
+             match (ref.provider, images) with
+             | "deepinfra", [ image ] ->
+                 let mime, bytes =
+                   if
+                     String.length image > 5
+                     && String.sub image 0 5 = "data:"
+                   then
+                     match String.index_opt image ',' with
+                     | Some comma ->
+                         let header = String.sub image 5 (comma - 5) in
+                         let mime =
+                           match String.split_on_char ';' header with
+                           | mime :: _ when mime <> "" -> mime
+                           | _ -> "image/png"
+                         in
+                         ( mime,
+                           PM.base64_decode
+                             (String.sub image (comma + 1)
+                                (String.length image - comma - 1)) )
+                     | None -> ("image/png", image)
+                   else ("image/png", image)
+                 in
+                 let fields =
+                   [
+                     ("model", resolved.model.model_id);
+                     ( "prompt",
+                       Option.value (string_field payload "prompt")
+                         ~default:"" );
+                   ]
+                 in
+                 let boundary, multipart =
+                   multipart_body fields
+                     (Some ("image", "image-0", mime, bytes))
+                 in
+                 post env resolved route ~path ~body:multipart
+                   ~headers:extra_headers
+                   ~content_type:
+                     ("multipart/form-data; boundary=" ^ boundary)
+                   secret
+             | _ ->
+                 post env resolved route ~path ~body:(Json.to_string body)
+                   ~headers:extra_headers secret
            in
            (* Streaming image route (native stream): fold the SSE
               events through collectImageResponse; a stream without
@@ -1649,29 +1758,6 @@ let generate_embedding env payload =
            | None -> []))
 
 (* ---------- generate.transcription ---------- *)
-
-let multipart_body fields file =
-  let boundary = "----opencode" ^ string_of_int (Random.int 1_000_000_000) in
-  let buf = Buffer.create 1024 in
-  List.iter
-    (fun (name, value) ->
-      Buffer.add_string buf
-        (Printf.sprintf
-           "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
-           boundary name value))
-    fields;
-  (match file with
-   | Some (name, filename, mime, bytes) ->
-       Buffer.add_string buf
-         (Printf.sprintf
-            "--%s\r\nContent-Disposition: form-data; name=\"%s\"; \
-             filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
-            boundary name filename mime);
-       Buffer.add_string buf bytes;
-       Buffer.add_string buf "\r\n"
-   | None -> ());
-  Buffer.add_string buf (Printf.sprintf "--%s--\r\n" boundary);
-  (boundary, Buffer.contents buf)
 
 let generate_transcription env payload =
   let ref = Option.get (SM.model_ref payload) in

@@ -421,6 +421,12 @@ type thinking =
 
 type options = {
   thinking : thinking option;
+  (* capabilities.reasoning.blockBinding override; None detects
+     from the model id (Claude >= 5.1). *)
+  block_binding : bool option;
+  (* http.body additionalModelRequestFields.thinking disabled /
+     between_tools: suppresses the binding default. *)
+  thinking_disabled_body : bool;
   effort : string option;
   service_tier : string option;
   output_format :
@@ -432,6 +438,8 @@ type options = {
 let default_options =
   {
     thinking = None;
+    block_binding = None;
+    thinking_disabled_body = false;
     effort = None;
     service_tier = None;
     output_format = None;
@@ -1498,14 +1506,51 @@ let body (request : request) =
         then Some (obj [ ("type", str "adaptive") ])
         else None
   in
+  (* applyThinkingBindingDefault (bedrock-converse.ts): Claude 5.1+
+     binds thinking signatures to the prefix; ask Bedrock to drop
+     mismatched blocks, with the beta Converse requires. Disabled
+     thinking (options or http.body) is left untouched. *)
+  let thinking_json, binding_beta =
+    let disabled =
+      options.thinking = Some Thinking_disabled
+      || options.thinking_disabled_body
+    in
+    let supported =
+      match options.block_binding with
+      | Some value -> value
+      | None -> Provider_anthropic.supports_thinking_block_binding request.model
+    in
+    if disabled || not supported then (thinking_json, false)
+    else
+      let fields =
+        match thinking_json with
+        | Some (Message.Object fields) -> fields
+        | _ -> [ ("type", str "adaptive") ]
+      in
+      ( Some
+          (obj
+             (List.filter (fun (name, _) -> name <> "block_binding") fields
+             @ [
+                 ( "block_binding",
+                   obj
+                     [
+                       ("prefix_mismatch_behavior", str "drop_block");
+                     ] );
+               ])),
+        true )
+  in
   let additional =
     []
     |> opt_field "top_k" (Option.map (fun v -> Message.Int v) request.top_k)
     |> opt_field "thinking" thinking_json
     |> fun fields ->
-    match options.effort with
-    | None -> fields
-    | Some effort -> fields @ effort_fields request.model effort
+    (match options.effort with
+     | None -> fields
+     | Some effort -> fields @ effort_fields request.model effort)
+    |> opt_field "anthropic_beta"
+         (if binding_beta then
+            Some (Message.Array [ str Provider_anthropic.thinking_binding_beta ])
+          else None)
   in
   let inference =
     if
