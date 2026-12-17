@@ -201,9 +201,29 @@ let entry_of_string text =
 
 type stored = { entry : entry; seq : int }
 
-type store = { mutable rows : stored list; mutable next_seq : int }
+(* Credential.Event.Switched subscribers (bus, global): a create
+   that activates, an activate that changes the selection, and a
+   remove of the selected credential publish the integration whose
+   account changed, with the new credential id (None when none is
+   left). *)
+type switched_subscriber = integration_id:string -> string option -> unit
 
-let create_store () = { rows = []; next_seq = 0 }
+type store = {
+  mutable rows : stored list;
+  mutable next_seq : int;
+  mutable switched_subscribers : switched_subscriber list;
+}
+
+let create_store () = { rows = []; next_seq = 0; switched_subscribers = [] }
+
+let subscribe_switched store subscriber =
+  store.switched_subscribers <- store.switched_subscribers @ [ subscriber ]
+
+let publish_switched store ~integration_id credential_id =
+  List.iter
+    (fun subscriber ->
+      try subscriber ~integration_id credential_id with _ -> ())
+    store.switched_subscribers
 
 (* rows(): order by active asc, time_created asc, id asc. *)
 let sorted rows =
@@ -277,6 +297,7 @@ let create store ?id ?label ?activate ~integration_id value =
   if activate then set_active store integration_id id;
   store.rows <- store.rows @ [ { entry; seq = store.next_seq } ];
   store.next_seq <- store.next_seq + 1;
+  if activate then publish_switched store ~integration_id (Some id);
   entry
 
 let activate store id =
@@ -285,7 +306,10 @@ let activate store id =
   | Some entry ->
       (match active_entry store entry.integration_id with
        | Some current when current.id = id -> ()
-       | _ -> set_active store entry.integration_id id);
+       | _ ->
+           set_active store entry.integration_id id;
+           publish_switched store ~integration_id:entry.integration_id
+             (Some id));
       true
 
 let update store id ?label ?value () =
@@ -322,15 +346,20 @@ let remove store id =
       in
       store.rows <- List.filter (fun row -> row.entry.id <> id) store.rows;
       (if was_active then
-        match
-          List.filter
-            (fun row -> row.entry.integration_id = entry.integration_id)
-            store.rows
-          |> List.sort (fun a b ->
-                 if a.seq <> b.seq then compare b.seq a.seq
-                 else String.compare b.entry.id a.entry.id)
-        with
-        | replacement :: _ ->
-            set_active store entry.integration_id replacement.entry.id
-        | [] -> ());
+         let replacement =
+           match
+             List.filter
+               (fun row -> row.entry.integration_id = entry.integration_id)
+               store.rows
+             |> List.sort (fun a b ->
+                    if a.seq <> b.seq then compare b.seq a.seq
+                    else String.compare b.entry.id a.entry.id)
+           with
+           | replacement :: _ ->
+               set_active store entry.integration_id replacement.entry.id;
+               Some replacement.entry.id
+           | [] -> None
+         in
+         publish_switched store ~integration_id:entry.integration_id
+           replacement);
       true

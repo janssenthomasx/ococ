@@ -54,7 +54,7 @@ let count_lines path =
    refused at discover when MCP2_NEEDS_ROOT=1. *)
 let modern_server =
   {|
-import json, os, sys, threading
+import json, os, sys, threading, time
 out_lock = threading.Lock()
 def send(obj):
     with out_lock:
@@ -75,6 +75,7 @@ for line in sys.stdin:
     params = msg.get("params") or {}
     meta = params.get("_meta") or {}
     if method == "server/discover":
+        if os.environ.get("MCP2_DELAY"): time.sleep(float(os.environ["MCP2_DELAY"]))
         caps = meta.get("io.modelcontextprotocol/clientCapabilities") or {}
         assert meta.get("io.modelcontextprotocol/protocolVersion") == "2026-07-28", meta
         if os.environ.get("MCP2_NEEDS_ROOT") and "roots" not in caps:
@@ -95,7 +96,7 @@ for line in sys.stdin:
     elif method == "tools/list":
         mark(os.environ.get("MCP2_LISTS"))
         tools = [{"name":n,"inputSchema":{"type":"object"}}
-                 for n in ["echo","ask","confirm","roots","change"] + state["added"]]
+                 for n in ["echo","ask","confirm","roots","change","raceask"] + state["added"]]
         reply(mid, {"tools":tools})
     elif method == "prompts/list":
         reply(mid, {"prompts":[{"name":"greet","arguments":[{"name":"who","required":True}]}]})
@@ -125,6 +126,13 @@ for line in sys.stdin:
                 "inputRequests":{"roots":{"method":"roots/list","params":{}}}})
         elif name == "roots":
             reply(mid, {"content":[],"structuredContent":responses["roots"]})
+        elif name == "raceask":
+            send({"jsonrpc":"2.0","id":"e-race","method":"elicitation/create","params":{
+                "mode":"form","message":"Pick","requestedSchema":{
+                    "type":"object","required":["name"],
+                    "properties":{"name":{"type":"string","title":"Name"}}}}})
+            resp = json.loads(sys.stdin.readline())
+            reply(mid, {"content":[],"structuredContent":resp.get("result")})
         elif name == "change":
             state["added"].append("added_%d" % (len(state["added"]) + 1))
             send({"jsonrpc":"2.0","method":"notifications/tools/list_changed",
@@ -707,5 +715,300 @@ let () =
   Mcp_wiring.close_all ma;
   Mcp_wiring.close_all mb;
   (try Unix.kill pid Sys.sigterm with _ -> ());
+
+  (* ---- resilience: retry backoff, saved key/codec, prune ---- *)
+  let r1 = Mcp_resilience.next_retry None 1000 in
+  check "retry 1s" (r1.failures = 1 && r1.retry_at = 2000);
+  let r2 = Mcp_resilience.next_retry (Some r1) 2000 in
+  check "retry 2s" (r2.failures = 2 && r2.retry_at = 4000);
+  let r_big =
+    Mcp_resilience.next_retry (Some { failures = 9; retry_at = 0 }) 0
+  in
+  check "retry capped 10s" (r_big.retry_at = 10_000);
+  (match Mcp_resilience.next_cold_start_retry None 0 with
+   | Some cold -> check "cold 2s" (cold.retry_at = 2000)
+   | None -> failwith "cold retry missing");
+  check "cold exhausted"
+    (Mcp_resilience.next_cold_start_retry
+       (Some { failures = 6; retry_at = 0 }) 0
+     = None);
+  let saved_config =
+    Mcp.Local (local_config ~cwd:dir [ "python3"; modern_script ])
+  in
+  let saved_key = Mcp_resilience.saved_key ~cwd:dir saved_config in
+  check "saved key prefix"
+    (String.length saved_key > 10
+    && String.sub saved_key 0 10 = "mcp/tools/");
+  check "saved key stable"
+    (saved_key = Mcp_resilience.saved_key ~cwd:dir saved_config);
+  check "saved key cwd matters"
+    (saved_key <> Mcp_resilience.saved_key ~cwd:"/elsewhere" saved_config);
+  let retained : Mcp_resilience.retained =
+    {
+      tools =
+        [
+          {
+            Mcp.server = "modern";
+            name = "echo";
+            title = Some "Echo";
+            description = None;
+            input_schema =
+              Json.Object [ ("type", Json.String "object") ];
+            output_schema = None;
+            annotations = None;
+            meta = None;
+            codemode = true;
+          };
+        ];
+      instructions = Some "Use the modern tools.";
+      skills = [];
+    }
+  in
+  (match
+     Mcp_resilience.decode_saved ~server:"modern"
+       (Some (Mcp_resilience.encode_saved ~updated:123 retained))
+   with
+   | Some decoded ->
+       check "saved roundtrip"
+         (List.length decoded.tools = 1
+         && (List.hd decoded.tools).name = "echo"
+         && decoded.instructions = Some "Use the modern tools.")
+   | None -> failwith "saved decode failed");
+  check "saved off-schema is miss"
+    (Mcp_resilience.decode_saved ~server:"modern"
+       (Some (Json.Object [ ("tools", Json.Array []) ]))
+     = None);
+
+  (* prune + saved seeding through a registry with a kv database *)
+  let db_path = Filename.concat dir "kv.db" in
+  let db =
+    match Sqlite_store.open_store db_path with
+    | Ok db -> db
+    | Error message -> failwith ("open db: " ^ Sqlite_store.error_to_string message)
+  in
+  Kv.set db "mcp/tools/expired"
+    (Mcp_resilience.encode_saved ~updated:1 retained);
+  Kv.set db "mcp/tools/unstamped" (Json.Object []);
+  Kv.set db saved_key
+    (Mcp_resilience.encode_saved ~updated:999 retained);
+  (* Age the expired/unstamped rows past the TTL; the seeded row
+     stays fresh. *)
+  let old_ms =
+    Int64.sub (Sqlite_store.now_ms ())
+      (Int64.of_int (Mcp_resilience.saved_ttl_ms + 1000))
+  in
+  ignore
+    (Sqlite_store.exec db
+       ("UPDATE kv SET time_updated = " ^ Int64.to_string old_ms
+       ^ " WHERE key IN ('mcp/tools/expired', 'mcp/tools/unstamped');"));
+  let saved_registry =
+    Mcp_wiring.create ~directory:dir ~version:"2.5.1"
+      ~credentials:(Credential.create_store ()) ~kv_db:db
+      {
+        timeout = None;
+        servers =
+          [
+            ( "modern",
+              Mcp.Local
+                (local_config ~cwd:dir [ "python3"; modern_script ]) );
+          ];
+      }
+  in
+  check "prune expired" (Kv.get db "mcp/tools/expired" = None);
+  check "prune unstamped" (Kv.get db "mcp/tools/unstamped" = None);
+  check "prune keeps fresh" (Kv.get db saved_key <> None);
+  ignore (Mcp_wiring.connect_all saved_registry);
+  check "saved registry connected"
+    ((List.hd (Mcp_wiring.statuses saved_registry)).status = Mcp.Connected);
+  Mcp_wiring.close_all saved_registry;
+  check "retained after close"
+    (List.exists
+       (fun (tool : Mcp.tool) -> tool.name = "echo")
+       (Mcp_wiring.all_tools saved_registry));
+
+  (* ---- endpointLoads: same URL serializes, other URL parallel ---- *)
+  let in_flight = ref 0 in
+  let max_in_flight = ref 0 in
+  let counter_mutex = Mutex.create () in
+  let endpoint_work url =
+    Mcp_wiring.with_endpoint_load url (fun () ->
+        Mutex.lock counter_mutex;
+        incr in_flight;
+        max_in_flight := max !max_in_flight !in_flight;
+        Mutex.unlock counter_mutex;
+        Thread.delay 0.15;
+        Mutex.lock counter_mutex;
+        decr in_flight;
+        Mutex.unlock counter_mutex)
+  in
+  let t1 = Thread.create endpoint_work "http://127.0.0.1:1/mcp" in
+  let t2 = Thread.create endpoint_work "http://127.0.0.1:1/mcp" in
+  Thread.join t1;
+  Thread.join t2;
+  check "endpoint loads serialize" (!max_in_flight = 1);
+  max_in_flight := 0;
+  let t3 = Thread.create endpoint_work "http://127.0.0.1:2/mcp" in
+  let t4 = Thread.create endpoint_work "http://127.0.0.1:3/mcp" in
+  Thread.join t3;
+  Thread.join t4;
+  check "endpoint loads parallel per url" (!max_in_flight = 2);
+
+  (* ---- pool concurrent open: one spawn, both join ---- *)
+  let race_spawns = Filename.concat dir "race-spawns" in
+  let race_config : Mcp.config =
+    {
+      timeout = None;
+      servers =
+        [
+          ( "modern",
+            Mcp.Local
+              (local_config ~pool:(Some true) ~cwd:dir
+                 ~environment:
+                   [
+                     ("MCP2_SPAWNS", race_spawns);
+                     ("MCP2_DELAY", "0.4");
+                   ]
+                 [ "python3"; modern_script ]) );
+        ];
+    }
+  in
+  let slow_ask _request =
+    Thread.delay 2.0;
+    Mcp.Answered [ ("name", Json.String "Slow") ]
+  in
+  let fast_ask _request = Mcp.Answered [ ("name", Json.String "Fast") ] in
+  let race_a =
+    Mcp_wiring.create ~directory:dir ~version:"2.5.1"
+      ~credentials:(Credential.create_store ()) ~elicitation_ask:slow_ask
+      race_config
+  in
+  let race_b =
+    Mcp_wiring.create ~directory:dir ~version:"2.5.1"
+      ~credentials:(Credential.create_store ()) ~elicitation_ask:fast_ask
+      race_config
+  in
+  let connect_thread registry =
+    Thread.create (fun () -> ignore (Mcp_wiring.connect_all registry)) ()
+  in
+  let ca = connect_thread race_a in
+  Thread.delay 0.05;
+  let cb = connect_thread race_b in
+  Thread.join ca;
+  Thread.join cb;
+  check "concurrent pooled one spawn" (count_lines race_spawns = 1);
+  check "concurrent pooled both connected"
+    (List.for_all
+       (fun registry ->
+         (List.hd (Mcp_wiring.statuses registry)).status = Mcp.Connected
+         && (List.hd registry.servers).shared)
+       [ race_a; race_b ]);
+  (* Untied elicitation races every holder: fast holder wins. *)
+  (match
+     Mcp_wiring.execute race_a context
+       (Tool_loop.call ~id:"call_race" ~name:"modern_raceask"
+          (Message.Object []))
+   with
+   | Some settled ->
+       check "elicitation race fast wins"
+         (match settled.outcome with
+          | Tool_loop.Completed completed -> (
+              match completed.output with
+              | Some output ->
+                  contains
+                    (Json.to_string
+                       (Mcp_wiring.json_of_message_json output))
+                    "Fast"
+              | None -> false)
+          | _ -> false)
+   | None -> failwith "raceask not dispatched");
+  Mcp_wiring.close_all race_a;
+  Mcp_wiring.close_all race_b;
+
+  (* ---- elicitation form through the Form state (TUI surface) ---- *)
+  let form_state = Session_deep.make_state () in
+  let form_registry =
+    Mcp_wiring.create ~directory:dir ~version:"2.5.1"
+      ~credentials:(Credential.create_store ()) ~form_state
+      {
+        timeout = None;
+        servers =
+          [
+            ( "modern",
+              Mcp.Local
+                (local_config ~cwd:dir [ "python3"; modern_script ]) );
+          ];
+      }
+  in
+  ignore (Mcp_wiring.connect_all form_registry);
+  let form_result = ref None in
+  let form_thread =
+    Thread.create
+      (fun () ->
+        form_result :=
+          Mcp_wiring.execute form_registry context
+            (Tool_loop.call ~id:"call_form" ~name:"modern_ask"
+               (Message.Object [])))
+      ()
+  in
+  wait_for "elicitation form pending" (fun () ->
+      Session_deep.form_list form_state ~session_id:"global" () <> []);
+  let pending = List.hd (Session_deep.form_list form_state ()) in
+  check "form title" (pending.title = "modern is requesting input");
+  (match
+     Session_deep.form_reply form_state ~id:pending.form_id
+       ~answer:[ ("name", Json.String "Ada") ]
+   with
+   | Ok () -> ()
+   | Error _ -> failwith "form reply failed");
+  Thread.join form_thread;
+  check "form elicitation completed"
+    (match !form_result with
+     | Some settled -> (
+         match settled.outcome with Tool_loop.Completed _ -> true | _ -> false)
+     | None -> false);
+  Mcp_wiring.close_all form_registry;
+
+  (* ---- credential watcher: a switched account reconnects ---- *)
+  let watcher_credentials = Credential.create_store () in
+  let switched_events = ref [] in
+  Credential.subscribe_switched watcher_credentials
+    (fun ~integration_id credential_id ->
+      switched_events := (integration_id, credential_id) :: !switched_events);
+  let watcher_registry =
+    Mcp_wiring.create ~directory:dir ~version:"2.5.1"
+      ~credentials:watcher_credentials
+      {
+        timeout = None;
+        servers =
+          [
+            ( "remote",
+              Mcp.Remote
+                {
+                  url = "http://127.0.0.1:1/mcp";
+                  headers = None;
+                  oauth = Mcp.Oauth_default;
+                  identity = None;
+                  disabled = None;
+                  codemode = None;
+                  timeout = None;
+                  protocol = None;
+                  pool = Some false;
+                } );
+          ];
+      }
+  in
+  ignore (Mcp_wiring.connect_all watcher_registry);
+  let watcher_server = List.hd watcher_registry.servers in
+  check "watcher no credential yet" (watcher_server.credential_id = None);
+  let integration_id = Option.get watcher_server.integration_id in
+  let entry =
+    Credential.create watcher_credentials ~integration_id
+      (Credential.Key { key = "k"; metadata = None })
+  in
+  check "switched event published"
+    (!switched_events = [ (integration_id, Some entry.id) ]);
+  wait_for "watcher reconnected with new credential" (fun () ->
+      watcher_server.credential_id = Some entry.id);
+  Mcp_wiring.close_all watcher_registry;
 
   print_endline "test_mcp2 ok"

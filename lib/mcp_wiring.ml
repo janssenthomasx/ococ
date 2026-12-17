@@ -29,11 +29,16 @@
    (connection.ts refreshPrompts; the synchronous registry marks the
    list stale and relists on the next prompts read instead of in a
    background fiber), resources are read on demand as a catalog
-   (templates failing list empty), and elicitation/create asks the
-   injected form handler with index.ts field mapping. Identity
-   sign-in registers through identity_wire.ml (oidc identities share
-   their sign-in under the server's mcp_ integration). Pooling and
-   the 2026-07-28 protocol revision are not implemented. *)
+   (templates failing list empty), and elicitation/create asks
+   through the Form state (or an injected handler) with index.ts
+   field mapping. Identity sign-in registers through
+   identity_wire.ml (oidc identities share their sign-in under the
+   server's mcp_ integration). Pooling (pool.ts: shared slots with
+   an outcome joiners wait on, elicitation raceAll across holders,
+   endpointLoads for unshared remote handshakes), saved tool
+   listings with prune (resilience.ts), the credential watcher
+   (Credential.Event.Switched reconnect), and the 2026-07-28
+   protocol revision are implemented. *)
 
 (* ---------- SHA-1 (integration id suffix) ---------- *)
 
@@ -200,6 +205,11 @@ type server_state = {
   mutable pool_key : string option;
   mutable instructions : string option;
   mutable skills : Mcp.skill list;
+  (* Last listed tools/instructions/skills, kept across a drop or
+     restart and seeded from the saved listing (resilience.ts). *)
+  mutable retained : Mcp_resilience.retained option;
+  (* Serializes lifecycle operations per server (index.ts locks). *)
+  lock : Mutex.t;
 }
 
 (* Where a server's credentials live (index.ts credentialsOf): its
@@ -222,64 +232,202 @@ type t = {
   refresh_send :
     Oauth_refresh.token_request -> (int * string, string) result;
   (* forms.ask seam: elicitation is only advertised when a form
-     handler is injected (index.ts always has the Form service). *)
+     handler is injected (index.ts always has the Form service).
+     With a form state instead, the default ask registers the form
+     there, where the TUI/server form routes list and settle it. *)
   elicitation_ask : (Mcp.form_request -> Mcp.form_state) option;
   elicitation_reply : (string -> unit) option;
+  form_state : Session_deep.state option;
+  (* Saved tool listings live in the kv table when a database is
+     wired (resilience.ts); workspace_id keys them per workspace. *)
+  kv_db : Sqlite_store.t option;
+  workspace_id : string option;
   mutable form_counter : int;
   url_elicitations : (string, string) Hashtbl.t;
   mutable changed_events : (string * string) list;
   identity_service : Identity.service option;
   identities : (string * Identity.info) list;
   apps : bool;
+  mutable started : bool;
   servers : server_state list;
 }
 
+(* Form.Field JSON (schema form.ts), as the server form routes
+   render it. *)
+let form_field_json (field : Auth_login.form_field) =
+  let opt name = function
+    | Some value -> [ (name, Json.String value) ]
+    | None -> []
+  in
+  let opt_num name format = function
+    | Some value -> [ (name, Json.Number (format value)) ]
+    | None -> []
+  in
+  Json.Object
+    ([ ("key", Json.String field.key); ("type", Json.String field.field_type) ]
+    @ opt "title" field.title
+    @ opt "description" field.description
+    @ (if field.required then [ ("required", Json.Bool true) ] else [])
+    @ (if field.hidden then [ ("hidden", Json.Bool true) ] else [])
+    @ (match field.when_ with
+       | [] -> []
+       | conditions ->
+           [
+             ( "when",
+               Json.Array
+                 (List.map
+                    (fun (key, op, value) ->
+                      Json.Object
+                        [
+                          ("key", Json.String key);
+                          ("op", Json.String op);
+                          ("value", value);
+                        ])
+                    conditions) );
+           ])
+    @ opt "format" field.format
+    @ opt_num "minLength" string_of_int field.min_length
+    @ opt_num "maxLength" string_of_int field.max_length
+    @ opt "pattern" field.pattern
+    @ opt_num "minimum" string_of_float field.minimum
+    @ opt_num "maximum" string_of_float field.maximum
+    @ opt_num "minItems" string_of_int field.min_items
+    @ opt_num "maxItems" string_of_int field.max_items
+    @ (match field.options with
+       | [] -> []
+       | options ->
+           [
+             ( "options",
+               Json.Array
+                 (List.map
+                    (fun (value, label) ->
+                      Json.Object
+                        [
+                          ("value", Json.String value);
+                          ("label", Json.String label);
+                        ])
+                    options) );
+           ])
+    @ (if field.custom then [ ("custom", Json.Bool true) ] else [])
+    @ (match field.default with
+       | Some default -> [ ("default", default) ]
+       | None -> [])
+    @ opt "url" field.url)
+
+(* Form.ask over the deep form state: register pending, then wait
+   for the TUI/server reply or cancel to settle it. *)
+let form_ask_of_state state (request : Mcp.form_request) : Mcp.form_state =
+  match
+    Session_deep.form_create state ~id:request.id
+      ~session_id:request.session_id ~title:request.title
+      ~metadata:(Some request.metadata)
+      ~fields:(List.map form_field_json request.fields)
+  with
+  | Error _ -> Mcp.Not_answered
+  | Ok entry ->
+      let rec poll () =
+        match Session_deep.form_get state entry.form_id with
+        | Some current -> (
+            match Json.find "status" current.state with
+            | Some (Json.String "answered") -> (
+                match Json.find "answer" current.state with
+                | Some (Json.Object answer) -> Mcp.Answered answer
+                | _ -> Mcp.Answered [])
+            | Some (Json.String "cancelled") -> Mcp.Not_answered
+            | _ ->
+                Thread.delay 0.05;
+                poll ())
+        | None -> Mcp.Not_answered
+      in
+      poll ()
+
+(* Pool maintenance (prune expired saved listings) runs once per
+   database, like the pool's cached maintenance effect. *)
+let maintenance_done : (string, unit) Hashtbl.t = Hashtbl.create 4
+let maintenance_mutex = Mutex.create ()
+
+let run_maintenance (db : Sqlite_store.t) =
+  let path = db.Sqlite_store.path in
+  Mutex.lock maintenance_mutex;
+  let first = not (Hashtbl.mem maintenance_done path) in
+  if first then Hashtbl.replace maintenance_done path ();
+  Mutex.unlock maintenance_mutex;
+  if first then Mcp_resilience.prune db
+
+(* Assigned once connect exists (below): the credential watcher
+   entry point the subscription in create forks into. *)
+let credential_switched_hook : (t -> string -> unit) ref =
+  ref (fun _ _ -> ())
+
 let create ~directory ?(version = "unknown") ~credentials
     ?(refresh_send = fun _ -> Error "no refresh transport")
-    ?elicitation_ask ?elicitation_reply ?identity_service
-    ?(identities = []) ?(apps = true) (config : Mcp.config) =
-  {
-    directory;
-    version;
-    global_timeout = config.timeout;
-    credentials;
-    refresh_send;
-    elicitation_ask;
-    elicitation_reply;
-    form_counter = 0;
-    url_elicitations = Hashtbl.create 8;
-    changed_events = [];
-    identity_service;
-    identities;
-    apps;
-    servers =
-      List.map
-        (fun (name, server) ->
-          {
-            name;
-            config = server;
-            integration_id = server_integration_id ~identities name server;
-            status =
-              (if Mcp.server_disabled server then Mcp.Disabled else Mcp.Pending);
-            title = None;
-            tools = [];
-            prompts = [];
-            prompts_stale = false;
-            connection = None;
-            credential_id = None;
-            shared = false;
-            pool_key = None;
-            instructions = None;
-            skills = [];
-          })
-        config.servers;
-  }
+    ?elicitation_ask ?elicitation_reply ?form_state ?kv_db ?workspace_id
+    ?identity_service ?(identities = []) ?(apps = true)
+    (config : Mcp.config) =
+  Option.iter run_maintenance kv_db;
+  let registry =
+    {
+      directory;
+      version;
+      global_timeout = config.timeout;
+      credentials;
+      refresh_send;
+      elicitation_ask;
+      elicitation_reply;
+      form_state;
+      kv_db;
+      workspace_id;
+      form_counter = 0;
+      url_elicitations = Hashtbl.create 8;
+      changed_events = [];
+      identity_service;
+      identities;
+      apps;
+      started = false;
+      servers =
+        List.map
+          (fun (name, server) ->
+            {
+              name;
+              config = server;
+              integration_id = server_integration_id ~identities name server;
+              status =
+                (if Mcp.server_disabled server then Mcp.Disabled
+                 else Mcp.Pending);
+              title = None;
+              tools = [];
+              prompts = [];
+              prompts_stale = false;
+              connection = None;
+              credential_id = None;
+              shared = false;
+              pool_key = None;
+              instructions = None;
+              skills = [];
+              retained = None;
+              lock = Mutex.create ();
+            })
+          config.servers;
+    }
+  in
+  (* Credential watcher (index.ts): a switched account brings its
+     servers back online without a restart. Forked, since the
+     switch may be published from inside a connect/auth flow. *)
+  Credential.subscribe_switched credentials
+    (fun ~integration_id _credential_id ->
+      if registry.started then
+        ignore
+          (Thread.create
+             (fun () -> !credential_switched_hook registry integration_id)
+             ()));
+  registry
 
 let of_config ~directory ?version ~credentials ?refresh_send ?elicitation_ask
-    ?elicitation_reply ?identity_service ?identities ?apps config =
+    ?elicitation_reply ?form_state ?kv_db ?workspace_id ?identity_service
+    ?identities ?apps config =
   create ~directory ?version ~credentials ?refresh_send ?elicitation_ask
-    ?elicitation_reply ?identity_service ?identities ?apps
-    (Mcp.of_config config)
+    ?elicitation_reply ?form_state ?kv_db ?workspace_id ?identity_service
+    ?identities ?apps (Mcp.of_config config)
 
 let find registry name =
   List.find_opt (fun server -> server.name = name) registry.servers
@@ -427,6 +575,127 @@ let close_connection = function
 (* index.ts elicitation handler over the injected form ask: URL
    forms are remembered by server + elicitationID so the legacy
    completion notification replies {elicitation: true}. *)
+let with_server_lock server f =
+  Mutex.lock server.lock;
+  let result = try Ok (f ()) with exn -> Error exn in
+  Mutex.unlock server.lock;
+  match result with Ok value -> value | Error exn -> raise exn
+
+let record_changed registry kind server =
+  registry.changed_events <- registry.changed_events @ [ (kind, server) ]
+
+let apply_retained server =
+  match server.retained with
+  | Some (retained : Mcp_resilience.retained) ->
+      server.tools <-
+        List.map (fun (tool : Mcp.tool) -> { tool with Mcp.server = server.name })
+          retained.tools;
+      server.instructions <- retained.instructions;
+      server.skills <- retained.skills
+  | None ->
+      server.tools <- [];
+      server.instructions <- None;
+      server.skills <- []
+
+(* Saved listing keys for a server (index.ts savedKeys): local
+   servers save under both the resolved cwd and no cwd. *)
+let saved_keys registry server credential_id =
+  let key cwd =
+    Mcp_resilience.saved_key ?workspace_id:registry.workspace_id
+      ?credential:credential_id ?cwd server.config
+  in
+  match server.config with
+  | Mcp.Remote _ -> [ key None ]
+  | Mcp.Local local ->
+      [ key (Some (Mcp.resolve_cwd registry.directory local.cwd)); key None ]
+
+let server_identity server =
+  match server.config with
+  | Mcp.Remote { identity = Some identity; _ } -> Some identity
+  | _ -> None
+
+(* A server that uses an identity keeps no listing across restarts:
+   another account (or none) could load it. *)
+let read_saved registry server =
+  match registry.kv_db with
+  | None -> None
+  | Some db ->
+      if Mcp.server_disabled server.config || server_identity server <> None
+      then None
+      else
+        let credential_id =
+          match credentials_integration server with
+          | Some integration_id ->
+              Option.map
+                (fun entry -> entry.Credential.id)
+                (latest_credential registry integration_id)
+          | None -> None
+        in
+        List.find_map
+          (fun key ->
+            Mcp_resilience.decode_saved ~server:server.name (Kv.get db key))
+          (saved_keys registry server credential_id)
+
+let save_listing registry server =
+  match (registry.kv_db, server.retained) with
+  | Some db, Some retained when server_identity server = None ->
+      let value =
+        Mcp_resilience.encode_saved
+          ~updated:(Int64.to_int (Sqlite_store.now_ms ()))
+          retained
+      in
+      List.iter
+        (fun key -> Kv.set db key value)
+        (saved_keys registry server server.credential_id)
+  | _ -> ()
+
+let remove_saved registry server =
+  match registry.kv_db with
+  | Some db ->
+      List.iter (Kv.remove db)
+        (saved_keys registry server server.credential_id)
+  | None -> ()
+
+(* Capture the live listing as retained and persist it. *)
+let capture_listing registry server =
+  if server.tools <> [] || server.connection <> None then begin
+    server.retained <-
+      Some
+        {
+          Mcp_resilience.tools = server.tools;
+          instructions = server.instructions;
+          skills = server.skills;
+        };
+    save_listing registry server
+  end
+
+
+(* The ask a registry elicits through: the injected seam, else the
+   Form service state (forms.ask), else none and elicitation is not
+   advertised. *)
+let elicitation_ask_of registry =
+  match registry.elicitation_ask with
+  | Some ask -> Some ask
+  | None -> Option.map form_ask_of_state registry.form_state
+
+let elicitation_reply_of registry form_id =
+  match registry.elicitation_reply with
+  | Some reply -> reply form_id
+  | None ->
+      Option.iter
+        (fun state ->
+          ignore
+            (Session_deep.form_reply state ~id:form_id
+               ~answer:[ (Mcp.url_elicitation_field_key, Json.Bool true) ]))
+        registry.form_state
+
+(* Interrupt a pending elicitation form (pool race losers). *)
+let elicitation_cancel registry form_id =
+  Option.iter
+    (fun state ->
+      ignore (Session_deep.form_cancel state ~id:form_id ~message:None))
+    registry.form_state
+
 let elicitation_handler registry =
   Option.map
     (fun ask ->
@@ -459,19 +728,15 @@ let elicitation_handler registry =
               Hashtbl.find_opt registry.url_elicitations
                 (server ^ "\x00" ^ elicitation_id)
             with
-            | Some form_id ->
-                Option.iter (fun reply -> reply form_id)
-                  registry.elicitation_reply
+            | Some form_id -> elicitation_reply_of registry form_id
             | None -> ());
         new_form_id =
           (fun () ->
             registry.form_counter <- registry.form_counter + 1;
             "frm_mcp" ^ string_of_int registry.form_counter);
       })
-    registry.elicitation_ask
+    (elicitation_ask_of registry)
 
-let record_changed registry kind server =
-  registry.changed_events <- registry.changed_events @ [ (kind, server) ]
 
 let catalog_timeout_of registry server =
   let server_timeout =
@@ -647,6 +912,44 @@ let with_pool_lock f =
   Mutex.unlock pool_mutex;
   match result with Ok value -> value | Error exn -> raise exn
 
+(* A pooled open in flight (pool.ts slot outcome): concurrent
+   joiners wait for the outcome instead of opening a second shared
+   connection for the same key. *)
+type pool_outcome = Pool_connected | Pool_private | Pool_failed of string
+
+type pool_opening = {
+  mutable outcome : pool_outcome option;
+  mutable holders : (t * server_state) list;
+  condition : Condition.t;
+}
+
+let pool_openings : (string, pool_opening) Hashtbl.t = Hashtbl.create 16
+
+(* endpointLoads (pool.ts/connection.ts): unshared remote endpoint
+   handshakes take turns per URL across registries, so the endpoint
+   does not receive a startup burst. Shared connections skip it. *)
+let endpoint_loads : (string, Mutex.t) Hashtbl.t = Hashtbl.create 16
+let endpoint_loads_mutex = Mutex.create ()
+
+let with_endpoint_load url f =
+  let lock =
+    Mutex.lock endpoint_loads_mutex;
+    let lock =
+      match Hashtbl.find_opt endpoint_loads url with
+      | Some lock -> lock
+      | None ->
+          let lock = Mutex.create () in
+          Hashtbl.replace endpoint_loads url lock;
+          lock
+    in
+    Mutex.unlock endpoint_loads_mutex;
+    lock
+  in
+  Mutex.lock lock;
+  let result = try Ok (f ()) with exn -> Error exn in
+  Mutex.unlock lock;
+  match result with Ok value -> value | Error exn -> raise exn
+
 (* Catalog entries carry the opener's server name on a shared
    connection; each holder sees its own. *)
 let rename_tool name (tool : Mcp.tool) = { tool with Mcp.server = name }
@@ -673,11 +976,10 @@ let disconnect server =
   server.connection <- None;
   server.shared <- false;
   server.pool_key <- None;
-  server.tools <- [];
+  (* The retained listing survives a drop (resilience.ts). *)
+  apply_retained server;
   server.prompts <- [];
   server.prompts_stale <- false;
-  server.instructions <- None;
-  server.skills <- [];
   if server.status = Mcp.Connected then server.status <- Mcp.Pending
 
 let close_all registry = List.iter disconnect registry.servers
@@ -701,6 +1003,7 @@ let refresh_tools registry (server : server_state) =
       (match result with
        | Ok tools ->
            server.tools <- List.map (rename_tool server.name) tools;
+           capture_listing registry server;
            (match (server.shared, server.pool_key) with
             | true, Some key ->
                 with_pool_lock (fun () ->
@@ -724,8 +1027,13 @@ let refresh_tools registry (server : server_state) =
    negotiates legacy or refuses the pooled handshake is never
    shared and connects on its own. Tools/list is part of
    becoming connected; its failure fails the server. *)
-let rec connect registry server =
+let rec connect_locked registry server =
   disconnect server;
+  (* Seed the retained listing from the saved one (index.ts load). *)
+  if server.retained = None then begin
+    server.retained <- read_saved registry server;
+    apply_retained server
+  end;
   if Mcp.server_disabled server.config then begin
     server.status <- Mcp.Disabled;
     Ok ()
@@ -769,16 +1077,68 @@ let rec connect registry server =
     | None -> connect_private registry server ()
 
 and connect_pooled registry server key =
-  (* Join an open slot. *)
-  let joined =
+  (* Join an open slot, wait out an open in flight, or claim the
+     open (pool.ts acquire: one slot, one outcome). *)
+  let claim =
     with_pool_lock (fun () ->
         match Hashtbl.find_opt pool_slots key with
         | Some slot ->
-            slot.s_holders <- slot.s_holders @ [ (registry, server) ];
-            Some slot
-        | None -> None)
+            if not (List.exists (fun (_, h) -> h == server) slot.s_holders)
+            then slot.s_holders <- slot.s_holders @ [ (registry, server) ];
+            `Joined slot
+        | None -> (
+            match Hashtbl.find_opt pool_openings key with
+            | Some opening ->
+                opening.holders <- opening.holders @ [ (registry, server) ];
+                `Waiting opening
+            | None ->
+                let opening =
+                  {
+                    outcome = None;
+                    holders = [ (registry, server) ];
+                    condition = Condition.create ();
+                  }
+                in
+                Hashtbl.replace pool_openings key opening;
+                `Opening opening))
   in
-  match joined with
+  match claim with
+  | `Waiting opening ->
+      Mutex.lock pool_mutex;
+      while opening.outcome = None do
+        Condition.wait opening.condition pool_mutex
+      done;
+      let outcome = opening.outcome in
+      Mutex.unlock pool_mutex;
+      (match outcome with
+       | Some Pool_connected -> connect_pooled registry server key
+       | Some Pool_private -> (
+           match Hashtbl.find_opt pool_unpoolable key with
+           | Some `Legacy ->
+               connect_private registry server ~force_protocol:Mcp.Legacy ()
+           | _ -> connect_private registry server ())
+       | Some (Pool_failed message) ->
+           server.status <- Mcp.Failed message;
+           Error message
+       | None -> connect_private registry server ())
+  | `Opening opening ->
+      let result = connect_pooled_open registry server key opening in
+      let outcome =
+        if Hashtbl.mem pool_slots key then Pool_connected
+        else if Hashtbl.mem pool_unpoolable key then Pool_private
+        else
+          match result with
+          | Error message -> Pool_failed message
+          | Ok () -> Pool_private
+      in
+      Mutex.lock pool_mutex;
+      opening.outcome <- Some outcome;
+      Hashtbl.remove pool_openings key;
+      Condition.broadcast opening.condition;
+      Mutex.unlock pool_mutex;
+      result
+  | `Joined slot -> (
+      match Some slot with
   | Some slot ->
       server.connection <- Some slot.s_connection;
       server.shared <- true;
@@ -790,6 +1150,7 @@ and connect_pooled registry server key =
       server.prompts_stale <- slot.s_prompts_stale;
       server.skills <- slot.s_skills;
       server.status <- Mcp.Connected;
+      capture_listing registry server;
       List.iter
         (fun kind -> record_changed registry kind server.name)
         [
@@ -799,35 +1160,107 @@ and connect_pooled registry server key =
           "mcp.skills.changed";
         ];
       Ok ()
-  | None -> (
-      (* Open the shared connection: no roots, elicitation goes
-         to the first holder (per-request binding reaches the
-         calling holder), changes broadcast to every holder. *)
+  | None -> Ok ())
+
+and connect_pooled_open registry server key opening =
+      (* Open the shared connection: no roots, an elicitation the
+         server cannot tie to a request races every holder and the
+         first answer wins, the others' forms cancelled (pool.ts
+         raceAll; per-request binding reaches the calling holder),
+         changes broadcast to every holder. *)
       let holders () =
         with_pool_lock (fun () ->
             match Hashtbl.find_opt pool_slots key with
             | Some slot -> slot.s_holders
-            | None -> [ (registry, server) ])
+            | None -> opening.holders)
       in
       let shared_elicitation =
-        Option.map
-          (fun _ ->
+        if
+          List.exists
+            (fun (holder_registry, _) ->
+              elicitation_ask_of holder_registry <> None)
+            (holders ())
+        then
+          Some
             {
               Mcp.ask =
                 (fun request ->
-                  match holders () with
-                  | (holder_registry, _) :: _ -> (
-                      match elicitation_handler holder_registry with
-                      | Some handler -> handler.ask request
-                      | None -> Mcp.Not_answered)
-                  | [] -> Mcp.Not_answered);
+                  let racers =
+                    List.filter_map
+                      (fun (holder_registry, holder) ->
+                        Option.map
+                          (fun handler -> (holder_registry, holder, handler))
+                          (elicitation_handler holder_registry))
+                      (holders ())
+                  in
+                  match racers with
+                  | [] -> Mcp.Not_answered
+                  | [ (_, _, handler) ] -> handler.Mcp.ask request
+                  | _ ->
+                      registry.form_counter <- registry.form_counter + 1;
+                      let race_id = registry.form_counter in
+                      let mutex = Mutex.create () in
+                      let condition = Condition.create () in
+                      let winner = ref None in
+                      List.iteri
+                        (fun index (holder_registry, holder, handler) ->
+                          (* Each racer's form gets its own id so the
+                             losers can be cancelled; the title shows
+                             this holder's server name. *)
+                          let form_id =
+                            Printf.sprintf "frm_mcp_race_%d_%d" race_id
+                              index
+                          in
+                          let request =
+                            {
+                              request with
+                              Mcp.id =
+                                (match request.Mcp.id with
+                                 | Some _ -> Some form_id
+                                 | None -> Some form_id);
+                              title =
+                                holder.name ^ " is requesting input";
+                            }
+                          in
+                          ignore
+                            (Thread.create
+                               (fun () ->
+                                 let state =
+                                   try handler.Mcp.ask request
+                                   with _ -> Mcp.Not_answered
+                                 in
+                                 Mutex.lock mutex;
+                                 (match !winner with
+                                  | None -> winner := Some (index, state)
+                                  | Some _ -> ());
+                                 Condition.broadcast condition;
+                                 Mutex.unlock mutex;
+                                 ignore holder_registry)
+                               ()))
+                        racers;
+                      Mutex.lock mutex;
+                      while !winner = None do
+                        Condition.wait condition mutex
+                      done;
+                      let winner_index, state =
+                        Option.get !winner
+                      in
+                      Mutex.unlock mutex;
+                      List.iteri
+                        (fun index (holder_registry, _, _) ->
+                          if index <> winner_index then
+                            elicitation_cancel holder_registry
+                              (Printf.sprintf "frm_mcp_race_%d_%d" race_id
+                                 index))
+                        racers;
+                      state);
               complete = (fun ~server:_ ~elicitation_id:_ -> ());
               new_form_id =
                 (fun () ->
                   registry.form_counter <- registry.form_counter + 1;
                   "frm_mcp" ^ string_of_int registry.form_counter);
-            })
-          registry.elicitation_ask
+            }
+        else None
       in
       let broadcast kind =
         List.iter
@@ -910,6 +1343,8 @@ and connect_pooled registry server key =
             connect_private registry server ()
           end
           else begin
+            if failure.Mcp.refusal = Some Mcp.Refusal_missing then
+              remove_saved registry server;
             server.status <- Mcp.Failed failure.Mcp.message;
             Error failure.Mcp.message
           end
@@ -919,6 +1354,8 @@ and connect_pooled registry server key =
             connect_private registry server ()
           end
           else begin
+            if failure.Mcp_remote.refusal = Some Mcp.Refusal_missing then
+              remove_saved registry server;
             server.status <- Mcp_remote.status_of_error failure.Mcp_remote.error;
             Error (Mcp_remote.error_to_string failure.Mcp_remote.error)
           end
@@ -933,7 +1370,7 @@ and connect_pooled registry server key =
                 {
                   s_key = key;
                   s_connection = connection;
-                  s_holders = [ (registry, server) ];
+                  s_holders = opening.holders;
                   s_tools = tools;
                   s_prompts = [];
                   s_prompts_stale = false;
@@ -955,7 +1392,8 @@ and connect_pooled registry server key =
               slot.s_prompts_stale <- server.prompts_stale;
               load_skills registry server connection;
               slot.s_skills <- server.skills;
-              Ok ()))
+              capture_listing registry server;
+              Ok ())
 
 and load_prompts registry server connection =
   let timeout = catalog_timeout_of registry server in
@@ -1007,6 +1445,7 @@ and connect_private registry server ?force_protocol () =
         server.status <- Mcp.Connected;
         load_prompts registry server connection;
         load_skills registry server connection;
+        capture_listing registry server;
         Ok ()
     | Error message ->
         close_connection connection;
@@ -1048,6 +1487,9 @@ and connect_private registry server ?force_protocol () =
                (fun entry -> entry.Credential.id)
                (latest_credential registry integration_id)
          | None -> None);
+      (* Unshared remote handshakes take turns per endpoint
+         (connection.ts endpointLoads). *)
+      with_endpoint_load remote.url (fun () ->
       match
         Mcp_remote.connect_remote ~version:registry.version
           ~provider:(auth_provider registry server) ?elicitation
@@ -1072,8 +1514,58 @@ and connect_private registry server ?force_protocol () =
                 (Error (Mcp_remote.error_to_string error))
               |> Result.map_error (fun message ->
                      server.status <- Mcp_remote.status_of_error error;
-                     message)))
+                     message))))
 
+
+(* Lifecycle operations serialize per server (index.ts locks). *)
+let connect registry server =
+  registry.started <- true;
+  with_server_lock server (fun () -> connect_locked registry server)
+
+(* Another account's tools never carry over: stop, swap directly to
+   a listing saved for the new credential (or none), start again
+   (index.ts switchCredential). *)
+let switch_credential registry server =
+  with_server_lock server (fun () ->
+      disconnect server;
+      server.retained <- read_saved registry server;
+      apply_retained server;
+      record_changed registry "mcp.tools.changed" server.name;
+      ignore (connect_locked registry server))
+
+(* Credential watcher (index.ts reconnect): every server on the
+   switched integration follows its sign-in. *)
+let credential_switched registry integration_id =
+  List.iter
+    (fun server ->
+      if
+        credentials_integration server = Some integration_id
+        && not (Mcp.server_disabled server.config)
+      then switch_credential registry server)
+    registry.servers
+
+let () = credential_switched_hook := credential_switched
+
+(* Credential events reach only this process, so a server waiting
+   for sign-in also checks for an account another process selected
+   (index.ts reauthenticate). *)
+let reauthenticate registry name =
+  match find registry name with
+  | Some server -> (
+      match server.status with
+      | Mcp.Needs_auth _ ->
+          let current =
+            match credentials_integration server with
+            | Some integration_id ->
+                Option.map
+                  (fun entry -> entry.Credential.id)
+                  (latest_credential registry integration_id)
+            | None -> None
+          in
+          if current <> server.credential_id then
+            switch_credential registry server
+      | _ -> ())
+  | None -> ()
 
 (* Every configured server, in config order; one failure is a
    status, not a stop. Returns the statuses for mcp list. *)
