@@ -108,6 +108,7 @@ type state = {
   panel : (panel_kind * Tui_dialogs.panel) option;
   variants : string list;
   variant_current : string option;
+  model_variants : (string * string list) list;
   mcp_servers : Tui_dialogs.mcp_server list;
   skills : Tui_dialogs.skill_load;
   settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
@@ -415,6 +416,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(commands = Tui_dialog.default_commands) ?(models = []) ?(agents = [])
     ?(agent_colors = [])
     ?(sessions = []) ?(integrations = []) ?(variants = []) ?variant_current
+    ?(model_variants = [])
     ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
     ?(settings_stored = fun _ -> None) ?(usage_lines = []) ?usage_view
     ?(debug_entries = []) ?(screens = Tui_screens.default_data)
@@ -462,6 +464,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       panel = None;
       variants;
       variant_current;
+      model_variants;
       mcp_servers;
       skills;
       settings_stored;
@@ -1212,6 +1215,39 @@ let cycle_agent state =
           { state with live = { state.live with app = { app with tui } } },
         Agent_selected agent )
 
+(* variant.cycle (ctrl+t, model-preference.ts cycleModelVariant):
+   named variants in order, wrapping back to default (None). *)
+let cycle_variant_value current variants =
+  let named = List.filter (fun v -> v <> "default") variants in
+  match named with
+  | [] -> None
+  | first :: _ -> (
+      match current with
+      | None -> Some first
+      | Some value ->
+          let rec next = function
+            | [] -> None
+            | [ _ ] -> None
+            | id :: (following :: _ as rest) ->
+                if id = value then Some following else next rest
+          in
+          if List.mem value named then next named else None)
+
+let set_variant state variant =
+  let app = state.live.app in
+  let tui = { app.tui with Tui.variant } in
+  {
+    state with
+    variant_current = variant;
+    live = { state.live with app = { app with tui } };
+  }
+
+let cycle_variant state =
+  if state.variants = [] then (state, Continue)
+  else
+    let variant = cycle_variant_value state.variant_current state.variants in
+    (set_variant state variant, Variant_selected variant)
+
 
 (* --- transcript scroll (routes/session scrollbox) ---
    Sticky-bottom scrollbox: scrolling away from the bottom
@@ -1487,7 +1523,13 @@ let rec dispatch_command state command =
   | "session.list" -> (open_dialog state Sessions, Continue)
   | "theme.switch" -> (open_dialog state Themes, Continue)
   | "provider.connect" -> (open_dialog state Connect, Continue)
-  | "variant.list" -> (open_dialog state Variants, Continue)
+  | "variant.cycle" -> cycle_variant state
+  | "variant.list" ->
+      if state.variants = [] then
+        ( set_toast state
+            (Some "The current model does not support any variants."),
+          Continue )
+      else (open_dialog state Variants, Continue)
   | "mcp.list" -> (open_dialog state Mcps, Continue)
   | "prompt.skills" -> (open_dialog state Skills, Continue)
   | "opencode.settings" -> (open_dialog state Settings, Continue)
@@ -1904,19 +1946,33 @@ let select_dialog state kind value =
             e.provider_id = provider && e.model_id = model)
           state.models
       in
+      let variants =
+        Option.value (List.assoc_opt value state.model_variants) ~default:[]
+      in
+      let variant =
+        match state.variant_current with
+        | Some v when List.mem v variants -> Some v
+        | _ -> None
+      in
       let app = state.live.app in
       let tui =
         {
           app.tui with
           Tui.provider;
           model;
+          variant;
           model_label =
             (match entry with Some e -> e.name | None -> "");
           provider_label =
             (match entry with Some e -> e.provider_name | None -> "");
         }
       in
-      ( { state with live = { state.live with app = { app with tui } } },
+      ( {
+          state with
+          variants;
+          variant_current = variant;
+          live = { state.live with app = { app with tui } };
+        },
         Model_selected value )
   | Agents ->
       let app = state.live.app in
@@ -1986,8 +2042,8 @@ let select_dialog state kind value =
   | Themes -> set_theme state value
   | Connect -> open_connect_integration state value
   | Variants ->
-      ( { state with variant_current = Tui_dialogs.variant_value value },
-        Variant_selected (Tui_dialogs.variant_value value) )
+      let variant = Tui_dialogs.variant_value value in
+      (set_variant state variant, Variant_selected variant)
   | Mcps -> (
       (* Enter: sign-in flow, error details, or nothing; the
          dialog stays open except for sign-in (dialog-mcp select) *)
@@ -6169,6 +6225,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                       Continue )
                   else if bound state "agent.cycle" event then
                     cycle_agent state
+                  else if bound state "variant.cycle" event then
+                    cycle_variant state
                   else if bound state "open.menu" event then
                     dispatch_command state "open.menu"
                   else if

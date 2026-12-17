@@ -32,6 +32,7 @@ type data = {
   mcp_servers : Tui_dialogs.mcp_server list;
   skills : Tui_dialogs.skill_load;
   debug_entries : Tui_dialogs.debug_entry list;
+  model_variants : (string * string list) list;
 }
 
 let empty_data =
@@ -53,6 +54,7 @@ let empty_data =
     mcp_servers = [];
     skills = Tui_dialogs.Loaded [];
     debug_entries = [];
+    model_variants = [];
   }
 
 (* dialog-model.tsx entries from the usable catalog: enabled chat
@@ -243,6 +245,20 @@ let data_of ?(commands = Tui_dialog.default_commands)
     mcp_servers;
     skills;
     debug_entries;
+    model_variants =
+      List.concat_map
+        (fun (snapshot : Models_catalog.snapshot) ->
+          List.filter_map
+            (fun (model : Models_catalog.model_info) ->
+              if model.variants = [] then None
+              else
+                Some
+                  ( model.provider_id ^ "/" ^ model.model_id,
+                    List.map
+                      (fun (v : Models_catalog.variant) -> v.id)
+                      model.variants ))
+            snapshot.models)
+        catalog;
   }
 
 (* --- state construction --- *)
@@ -297,6 +313,15 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
     ~settings_stored:data.settings_stored ~usage_lines:data.usage_lines
     ~usage_view:data.usage_view
     ~debug_entries:data.debug_entries ~screens:data.screens
+    ~variants:
+      (match (provider, model) with
+       | Some provider_id, Some model_id ->
+           Option.value
+             (List.assoc_opt (provider_id ^ "/" ^ model_id)
+                data.model_variants)
+             ~default:[]
+       | _ -> [])
+    ?variant_current:variant ~model_variants:data.model_variants
     ~themes:data.themes
     ~theme_name:data.theme_name ~theme_mode:data.theme_mode tui
 
