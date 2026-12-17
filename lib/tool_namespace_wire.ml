@@ -983,7 +983,167 @@ let artifact_body env input files =
     | Some visibility -> [ ("visibility", Json.String visibility) ]
     | None -> [])
 
+(* Provider dispatch (artifact.ts create/get/update/remove over the
+   provider registry): a named non-local provider, or a non-local
+   default (Console while connected), publishes through the
+   provider; local keeps the server-gap path below. Read/update/
+   delete route by the recorded provider for the id when known,
+   else the default provider. *)
+let artifact_provider_for input =
+  match string_field input "provider" with
+  | Some id -> Artifact_provider.get !artifact_providers id
+  | None -> Artifact_provider.default_provider !artifact_providers
+
+let artifact_recorded_provider : (string, string) Hashtbl.t =
+  Hashtbl.create 16
+
+let artifact_provider_for_id id =
+  match Hashtbl.find_opt artifact_recorded_provider id with
+  | Some provider_id -> Artifact_provider.get !artifact_providers provider_id
+  | None -> Artifact_provider.default_provider !artifact_providers
+
+let artifact_publish_input env input files id title =
+  {
+    Artifact_provider.id;
+    title;
+    entry =
+      Option.value (string_field input "entry") ~default:"index.html";
+    assets = files;
+    session_id = Some env.session_id;
+  }
+
+let artifact_info_json ~id ~title ~provider ~url =
+  Json.Object
+    [
+      ("id", Json.String id);
+      ("title", Json.String title);
+      ("provider", Json.String provider);
+      ("url", Json.String url);
+    ]
+
+let artifact_via_provider env path input =
+  let non_local = function
+    | Some (provider : Artifact_provider.provider)
+      when provider.id <> "local" ->
+        Some provider
+    | _ -> None
+  in
+  match path with
+  | "opencode.artifact_create" -> (
+      match non_local (artifact_provider_for input) with
+      | None -> None
+      | Some provider -> (
+          match artifact_source env input with
+          | Error message -> Some (fail message)
+          | Ok (files, _complete) ->
+              let title =
+                Option.value (string_field input "title") ~default:""
+              in
+              let id = "art_" ^ Message.Identifier.ascending () in
+              Some
+                (match
+                   provider.create
+                     (artifact_publish_input env input files id title)
+                 with
+                | Error message ->
+                    fail
+                      (Printf.sprintf "Artifact provider %s failed: %s"
+                         provider.id message)
+                | Ok url ->
+                    Hashtbl.replace artifact_recorded_provider id
+                      provider.id;
+                    ok
+                      ~output:
+                        (message_of_json
+                           (artifact_info_json ~id ~title
+                              ~provider:provider.id ~url))
+                      (Tool_namespace.artifact_published_content ~title
+                         ~id ~provider:provider.id ~url))))
+  | "opencode.artifact_update" -> (
+      let id = Option.value (string_field input "id") ~default:"" in
+      match non_local (artifact_provider_for_id id) with
+      | None -> None
+      | Some provider -> (
+          match artifact_source env input with
+          | Error message -> Some (fail message)
+          | Ok (files, _complete) ->
+              let title =
+                Option.value (string_field input "title") ~default:id
+              in
+              Some
+                (match
+                   provider.update id
+                     (artifact_publish_input env input files id title)
+                 with
+                | Error message ->
+                    fail
+                      (Printf.sprintf "Artifact provider %s failed: %s"
+                         provider.id message)
+                | Ok url ->
+                    ok
+                      ~output:
+                        (message_of_json
+                           (artifact_info_json ~id ~title
+                              ~provider:provider.id ~url))
+                      (Tool_namespace.artifact_updated_content ~title ~id
+                         ~url))))
+  | "opencode.artifact_read" -> (
+      let id = Option.value (string_field input "id") ~default:"" in
+      match non_local (artifact_provider_for_id id) with
+      | None -> None
+      | Some provider ->
+          Some
+            (match provider.read id with
+            | Error message ->
+                fail
+                  (Printf.sprintf "Artifact provider %s failed: %s"
+                     provider.id message)
+            | Ok files ->
+                let content =
+                  Json.Object
+                    [
+                      ( "info",
+                        artifact_info_json ~id ~title:id
+                          ~provider:provider.id ~url:"" );
+                      ( "files",
+                        Json.Object
+                          (List.map
+                             (fun (path, text) ->
+                               (path, Json.String text))
+                             files) );
+                      ("omitted", Json.Object []);
+                    ]
+                in
+                ok ~output:(message_of_json content)
+                  (Tool_namespace.artifact_read_content ~title:id ~id
+                     ~file_count:(List.length files) ~omitted:[])))
+  | "opencode.artifact_delete" -> (
+      let id = Option.value (string_field input "id") ~default:"" in
+      match non_local (artifact_provider_for_id id) with
+      | None -> None
+      | Some provider ->
+          Some
+            (match provider.delete id with
+            | Error message ->
+                fail
+                  (Printf.sprintf "Artifact provider %s failed: %s"
+                     provider.id message)
+            | Ok () ->
+                Hashtbl.remove artifact_recorded_provider id;
+                ok
+                  ~output:
+                    (Message.Object
+                       [
+                         ("id", Message.String id);
+                         ("deleted", Message.Bool true);
+                       ])
+                  (Tool_namespace.artifact_deleted_content id)))
+  | _ -> None
+
 let artifact env path input =
+  match artifact_via_provider env path input with
+  | Some outcome -> outcome
+  | None -> (
   match path with
   | "opencode.artifact_create" -> (
       match artifact_source env input with
@@ -1073,7 +1233,7 @@ let artifact env path input =
               (Message.Object
                  [ ("id", Message.String id); ("deleted", Message.Bool true) ])
             (Tool_namespace.artifact_deleted_content id))
-  | _ -> fail ("Unknown artifact tool: " ^ path)
+  | _ -> fail ("Unknown artifact tool: " ^ path))
 
 (* ---------- automation ---------- *)
 

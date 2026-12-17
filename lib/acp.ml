@@ -503,6 +503,13 @@ type server = {
   mutable capabilities : capabilities;
   config_options : attached -> Json.t list;
   turn : turn;
+  (* Server->client request channel (elicitation/create), installed
+     by serve_stdio: writes the request, reads until the matching
+     response, queues interleaved client messages. *)
+  mutable request_client :
+    (string -> Json.t -> (Json.t, rpc_error) result) option;
+  mutable queued : Json.t list;
+  mutable next_request_id : int;
 }
 
 let create_server ?(version = default_version) ?(config_options = fun _ -> [])
@@ -514,7 +521,21 @@ let create_server ?(version = default_version) ?(config_options = fun _ -> [])
     capabilities = no_capabilities;
     config_options;
     turn;
+    request_client = None;
+    queued = [];
+    next_request_id = 1;
   }
+
+(* elicitation/create round trip (acp/elicitation.ts ask): only
+   when the client advertised form elicitation and a stdio channel
+   is installed. *)
+let elicit server params =
+  if not server.capabilities.form_elicitation then
+    Error (internal_error "form elicitation not supported by client")
+  else
+    match server.request_client with
+    | None -> Error (internal_error "no ACP client channel")
+    | Some request -> request "elicitation/create" params
 
 let attach server session cwd additional_directories =
   let attached =
@@ -838,18 +859,115 @@ let handle_line server line =
         ]
     | Ok message -> handle server message
 
-(* ndJsonStream stdio loop: one JSON value per line each way. *)
+(* ndJsonStream stdio loop: one JSON value per line each way.
+   Raw fd IO: channel input_line blocks holding the channel lock,
+   which would deadlock the elicitation reader against the main
+   loop. Server->client requests (elicitation/create) write a
+   request with a fresh id and read until its response;
+   interleaved client messages queue for the main loop. *)
 let serve_stdio server ?(input = stdin) ?(output = stdout) () =
+  let in_fd = Unix.descr_of_in_channel input in
+  let out_fd = Unix.descr_of_out_channel output in
+  let buffer = Buffer.create 8192 in
+  let read_line () =
+    let rec find_newline () =
+      let contents = Buffer.contents buffer in
+      match String.index_opt contents '\n' with
+      | Some index ->
+          let line = String.sub contents 0 index in
+          Buffer.clear buffer;
+          Buffer.add_string buffer
+            (String.sub contents (index + 1)
+               (String.length contents - index - 1));
+          Some line
+      | None ->
+          let chunk = Bytes.create 8192 in
+          let count = Unix.read in_fd chunk 0 8192 in
+          if count = 0 then
+            if Buffer.length buffer = 0 then None
+            else
+              let line = Buffer.contents buffer in
+              Buffer.clear buffer;
+              Some line
+          else begin
+            Buffer.add_subbytes buffer chunk 0 count;
+            find_newline ()
+          end
+    in
+    find_newline ()
+  in
+  let write_mutex = Mutex.create () in
+  let write message =
+    let text = Json.to_string message ^ "\n" in
+    Mutex.lock write_mutex;
+    let rec go offset =
+      if offset < String.length text then
+        let written =
+          Unix.write out_fd (Bytes.of_string text) offset
+            (String.length text - offset)
+        in
+        go (offset + written)
+    in
+    go 0;
+    Mutex.unlock write_mutex
+  in
+  let request method_ params =
+    let id = server.next_request_id in
+    server.next_request_id <- id + 1;
+    write
+      (obj
+         [
+           ("jsonrpc", str "2.0");
+           ("id", int id);
+           ("method", str method_);
+           ("params", params);
+         ]);
+    let rec await () =
+      match read_line () with
+      | None -> Error (internal_error "ACP client closed the connection")
+      | Some line -> (
+          match Json.parse (String.trim line) with
+          | Ok message
+            when field "id" message = Some (int id)
+                 && string_field "method" message = None -> (
+              match field "result" message with
+              | Some result -> Ok result
+              | None -> (
+                  match field "error" message with
+                  | Some error ->
+                      Error
+                        {
+                          code =
+                            Option.value
+                              (Option.bind (field "code" error) Json.as_int)
+                              ~default:(-32603);
+                          message =
+                            Option.value (string_field "message" error)
+                              ~default:"elicitation failed";
+                          data =
+                            Option.value (field "data" error)
+                              ~default:(obj []);
+                        }
+                  | None -> Error (internal_error "elicitation failed")))
+          | Ok message ->
+              server.queued <- server.queued @ [ message ];
+              await ()
+          | Error _ -> await ())
+    in
+    await ()
+  in
+  server.request_client <- Some request;
   let rec loop () =
-    match input_line input with
-    | line ->
-        List.iter
-          (fun message ->
-            output_string output (Json.to_string message);
-            output_char output '\n';
-            flush output)
-          (handle_line server line);
+    match server.queued with
+    | message :: rest ->
+        server.queued <- rest;
+        List.iter write (handle server message);
         loop ()
-    | exception End_of_file -> ()
+    | [] -> (
+        match read_line () with
+        | Some line ->
+            List.iter write (handle_line server line);
+            loop ()
+        | None -> ())
   in
   loop ()

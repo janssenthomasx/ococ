@@ -2243,6 +2243,19 @@ let flag_of ctx key =
    instead of prompting/cancelling locally. *)
 let form_client_attached = ref false
 
+(* ACP elicitation hook (acp/elicitation.ts): installed by the acp
+   command; form_ask routes credential-free question/websearch
+   forms through elicitation/create, others cancel unshown. *)
+let acp_elicit_hook :
+    (session_id:string ->
+     title:string ->
+     metadata:Json.t ->
+     fields:Json.t list ->
+     (string * Json.t) list option)
+    option
+    ref =
+  ref None
+
 let question_cancelled_feedback =
   "This non-interactive run cannot ask the user questions, so the question \
    was cancelled. Continue without an answer; make reasonable assumptions \
@@ -2390,6 +2403,21 @@ let form_ask ctx ~session_id ~title ~metadata ~fields ?timeout_ms
               (Session_deep.form_cancel ctx.deep ~id:entry.form_id ~message));
         outcome
       in
+      match !acp_elicit_hook with
+      | Some elicit -> (
+          match
+            elicit ~session_id ~title ~metadata
+              ~fields:(List.map form_field_json fields)
+          with
+          | Some answer -> settle (Form_answered answer)
+          | None ->
+              settle
+                (Form_cancelled
+                   (match Json.find "kind" metadata with
+                   | Some (Json.String "question") ->
+                       Some Form_elicitation.unshown_question_message
+                   | _ -> cancel_message)))
+      | None ->
       if !form_client_attached then
         let deadline =
           Option.map
@@ -3953,6 +3981,9 @@ let namespace_handler_of ctx ~session ~run_child =
               let registry =
                 Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
                   ~apps:(flag_enabled ctx "mcp_apps")
+                  ~form_state:ctx.deep
+                  ?kv_db:(Option.map Store_wiring.db ctx.wired)
+                  ?workspace_id:None (* local location: workspaceID undefined *)
                   ~credentials:ctx.credentials
                   ?identity_service:(identity_service_of ctx)
                   ~identities:
@@ -8185,7 +8216,34 @@ let acp_command args =
           in
           let server = Acp.create_server ~version ~turn () in
           acp_store := Some server.Acp.store;
+          acp_elicit_hook :=
+            Some
+              (fun ~session_id ~title ~metadata ~fields ->
+                match
+                  Form_elicitation.requested_schema
+                    ~form_elicitation:
+                      server.Acp.capabilities.Acp.form_elicitation
+                    ~metadata:(Some metadata) ~fields
+                with
+                | None -> None
+                | Some requested_schema -> (
+                    match
+                      Acp.elicit server
+                        (Form_elicitation.create_params ~session_id
+                           ~message:title ~requested_schema ())
+                    with
+                    | Error _ -> None
+                    | Ok response ->
+                        Form_elicitation.answer ~fields
+                          ~action:
+                            (Option.value
+                               (Option.bind
+                                  (Json.find "action" response)
+                                  Json.as_string)
+                               ~default:"cancel")
+                          ~content:(Json.find "content" response)));
           Acp.serve_stdio server ();
+          acp_elicit_hook := None;
           List.iter (persist_session ctx)
             (Session_store.list server.Acp.store ~limit:10000 ());
           close_context ctx;
@@ -8888,7 +8946,10 @@ let seed_server_lists ctx paths directory =
   in
   let mcp_registry =
     Mcp_wiring.of_config ~directory ~version
-      ~apps:(flag_enabled ctx "mcp_apps") ~credentials:ctx.credentials
+      ~apps:(flag_enabled ctx "mcp_apps") ~form_state:ctx.deep
+      ?kv_db:(Option.map Store_wiring.db ctx.wired)
+      ?workspace_id:None (* local location: workspaceID undefined *)
+      ~credentials:ctx.credentials
       ?identity_service:(identity_service_of ctx)
       ~identities:
         (Identity_wire.configured
@@ -9806,7 +9867,10 @@ let clack_log symbol message = Printf.printf "%s  %s\n%!" symbol message
 
 let mcp_registry ctx =
   Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
-    ~apps:(flag_enabled ctx "mcp_apps") ~credentials:ctx.credentials
+    ~apps:(flag_enabled ctx "mcp_apps") ~form_state:ctx.deep
+    ?kv_db:(Option.map Store_wiring.db ctx.wired)
+    ?workspace_id:None (* local location: workspaceID undefined *)
+    ~credentials:ctx.credentials
     ?identity_service:(identity_service_of ctx)
     ~identities:
       (Identity_wire.configured
