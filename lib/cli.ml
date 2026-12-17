@@ -1427,7 +1427,19 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
        else List.filter (fun name -> name <> "--standalone") global_bool_flags)
   in
   let errors = ref [] in
+  (* (is_global, message): local flag validation beats positional
+     arity, global flag validation (--log-level/--completions)
+     loses to it (verified against the original binary). *)
   let validation = ref [] in
+  let add_validation ?(duplicate = false) canonical message =
+    let is_global =
+      List.mem canonical [ "--log-level"; "--completions"; "--server" ]
+    in
+    (* Duplicate-occurrence validation beats value validation for
+       the same flag (pair --url a --url b reports occurrences). *)
+    if duplicate then validation := (is_global, message) :: !validation
+    else validation := !validation @ [ (is_global, message) ]
+  in
   let counts = ref [] in
   let count canonical =
     let n =
@@ -1437,14 +1449,11 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
     in
     counts := (canonical, n) :: List.remove_assoc canonical !counts;
     if n = 2 && not (List.mem canonical repeatable_flags) then
-      validation :=
-        !validation
-        @ [
-            Printf.sprintf
-              "Invalid value for flag %s: \"2 occurrences\". Expected: at \
-               most 1 value"
-              canonical;
-          ]
+      add_validation ~duplicate:true canonical
+        (Printf.sprintf
+           "Invalid value for flag %s: \"2 occurrences\". Expected: at \
+            most 1 value"
+           canonical)
   in
   (* Short bool aliases share the long flag's canonical name so
      duplicates across spellings count together (-c/--continue). *)
@@ -1483,28 +1492,22 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
               (List.mem value
                  [ "all"; "trace"; "debug"; "info"; "warn"; "warning";
                    "error"; "fatal"; "none" ]) ->
-         validation :=
-           !validation
-           @ [
-               Printf.sprintf
-                 "Invalid value for flag --log-level: %S. Expected: \
-                  \"all\" | \"trace\" | \"debug\" | \"info\" | \"warn\" | \
-                  \"warning\" | \"error\" | \"fatal\" | \"none\""
-                 value;
-             ]
+         add_validation "--log-level"
+           (Printf.sprintf
+              "Invalid value for flag --log-level: %S. Expected: \
+               \"all\" | \"trace\" | \"debug\" | \"info\" | \"warn\" | \
+               \"warning\" | \"error\" | \"fatal\" | \"none\""
+              value)
      | "--completions", value
        when not
               (List.mem value
                  [ "bash"; "zsh"; "fish"; "powershell"; "sh"; "pwsh" ]) ->
-         validation :=
-           !validation
-           @ [
-               Printf.sprintf
-                 "Invalid value for flag --completions: %S. Expected: \
-                  \"bash\" | \"zsh\" | \"fish\" | \"powershell\" | \"sh\" | \
-                  \"pwsh\""
-                 value;
-             ]
+         add_validation "--completions"
+           (Printf.sprintf
+              "Invalid value for flag --completions: %S. Expected: \
+               \"bash\" | \"zsh\" | \"fish\" | \"powershell\" | \"sh\" | \
+               \"pwsh\""
+              value)
      | "--server", "" ->
          errors :=
            !errors
@@ -1516,29 +1519,59 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
        when expected_of_flag ~command canonical = "key=value" -> (
          match String.index_opt value '=' with
          | None ->
-             validation :=
-               !validation
-               @ [
-                   Printf.sprintf
-                     "Invalid value for flag %s: %S. Expected: Invalid \
-                      key=value format. Expected format: key=value, got: %s"
-                     canonical value value;
-                 ]
+             add_validation canonical
+               (Printf.sprintf
+                  "Invalid value for flag %s: %S. Expected: Invalid \
+                   key=value format. Expected format: key=value, got: %s"
+                  canonical value value)
          | Some i when i = 0 || i = String.length value - 1 ->
-             validation :=
-               !validation
-               @ [
-                   Printf.sprintf
-                     "Invalid value for flag %s: %S. Expected: Invalid \
-                      key=value format. Both key and value must be \
-                      non-empty. Got: %s"
-                     canonical value value;
-                 ]
+             add_validation canonical
+               (Printf.sprintf
+                  "Invalid value for flag %s: %S. Expected: Invalid \
+                   key=value format. Both key and value must be \
+                   non-empty. Got: %s"
+                  canonical value value)
          | Some _ -> ())
+     | canonical, value
+       when (match (command, canonical) with
+             | "opencode auth list", "--format" ->
+                 not (List.mem value [ "default"; "json" ])
+             | "opencode session list", "--format" ->
+                 not (List.mem value [ "table"; "json" ])
+             | "opencode upgrade", "--method" ->
+                 not
+                   (List.mem value
+                      [ "curl"; "npm"; "pnpm"; "bun"; "yarn"; "vp"; "brew";
+                        "winget" ])
+             | _ -> false) ->
+         let choices =
+           match (command, canonical) with
+           | "opencode auth list", _ -> [ "default"; "json" ]
+           | "opencode session list", _ -> [ "table"; "json" ]
+           | _ ->
+               [ "curl"; "npm"; "pnpm"; "bun"; "yarn"; "vp"; "brew";
+                 "winget" ]
+         in
+         add_validation canonical
+           (Printf.sprintf "Invalid value for flag %s: %S. Expected: %s"
+              canonical value
+              (String.concat " | "
+                 (List.map (Printf.sprintf "%S") choices)))
+     | "--url", value
+       when command = "opencode pair" && value <> ""
+            && (match Service.parse_server_url value with
+                | Ok _ -> false
+                | Error _ -> true) ->
+         add_validation "--url"
+           (Printf.sprintf
+              "Invalid value for flag --url: %S. Expected an HTTP(S) \
+               server URL without credentials, query parameters, or a \
+               fragment"
+              value)
      | canonical, value when is_int_flag canonical -> (
          match parse_int_flag canonical value with
          | Ok _ -> ()
-         | Error message -> validation := !validation @ [ message ])
+         | Error message -> add_validation canonical message)
      | _ -> ());
     (canonical, value) :: values
   in
@@ -1571,13 +1604,9 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
         match bool_of_string_opt value with
         | Some parsed -> Some parsed
         | None ->
-            validation :=
-              !validation
-              @ [
-                  Printf.sprintf
-                    "Invalid value for flag %s: %S. Expected %s" canonical
-                    value bool_expected;
-                ];
+            add_validation canonical
+              (Printf.sprintf "Invalid value for flag %s: %S. Expected %s"
+                 canonical value bool_expected);
             None)
   in
   (* Resolve a long name: exact, --<short> alias, --no-<bool>. *)
@@ -1824,12 +1853,23 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
                    (List.filteri (fun i _ -> i >= maximum) positionals))
           | _ -> None
   in
-  match (!errors, arity_error, !validation) with
-  | [], None, [] ->
+  let local_validation =
+    List.find_map
+      (fun (is_global, message) -> if is_global then None else Some message)
+      !validation
+  in
+  let global_validation =
+    List.find_map
+      (fun (is_global, message) -> if is_global then Some message else None)
+      !validation
+  in
+  match (!errors, local_validation, arity_error, global_validation) with
+  | [], None, None, None ->
       Ok { values = List.rev values; bools = List.rev bools; positionals }
-  | [], _, validation :: _ -> Error (format_errors [ validation ])
-  | [], Some message, _ -> Error (format_errors [ message ])
-  | errors, _, _ -> Error (format_errors errors)
+  | [], Some message, _, _ -> Error (format_errors [ message ])
+  | [], None, Some message, _ -> Error (format_errors [ message ])
+  | [], None, None, Some message -> Error (format_errors [ message ])
+  | errors, _, _, _ -> Error (format_errors errors)
 
 let value_of parsed name = List.assoc_opt name parsed.values
 let has_bool parsed name = List.mem name parsed.bools

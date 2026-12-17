@@ -42,7 +42,7 @@ let data_of response =
 let tag_of response = string_field "_tag" (json_of response)
 
 let temp_dir () =
-  let dir = Filename.temp_file "server2" "" in
+  let dir = Filename.temp_file ~temp_dir:"/tmp" "server2" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
   dir
