@@ -1520,6 +1520,19 @@ let image_job_check (route : Provider_media.route) operation =
       ("image." ^ operation)
       (Printf.sprintf "%s does not support image.%s" route.name operation)
 
+(* media-client.ts notQueued: start/status/result/cancel on an
+   inline or stream route fail Unsupported before sending. Speech
+   routes are all stream, so every speech job op lands here;
+   transcription only AssemblyAI is queued. *)
+let media_job_check ~modality (route : Provider_media.route) operation =
+  if route.queued then Ok ()
+  else
+    unsupported
+      (modality ^ "." ^ operation)
+      (Printf.sprintf
+         "%s/%s is not a queued route; use generate or stream"
+         route.provider route.id)
+
 let interactions_job_path id = "/interactions/" ^ encode_job_id id
 let interactions_cancel_path id = interactions_job_path id ^ "/cancel"
 

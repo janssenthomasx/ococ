@@ -2384,6 +2384,672 @@ let video_get env id =
                           ("status", Json.String "error");
                           ("error", Json.String message);
                         ])))
+(* ---------- media job ops + Files API ---------- *)
+
+(* generation.ts Route: start/status/result/cancel by job id.
+   Inline image routes fail Unsupported before sending
+   (image-job.test.ts); queued Interactions routes submit and
+   read /interactions/{id} (+ /cancel). *)
+let image_job_route env payload operation =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "image" in
+  let* secret = require_secret resolved in
+  match route_for resolved PM.Image with
+  | None -> Error (unsupported_route resolved PM.Image)
+  | Some route -> (
+      match Ai_media_jobs.image_job_check route operation with
+      | Error e ->
+          Error
+            (SM.Unsupported_model
+               {
+                 provider = ref.provider;
+                 model = ref.id;
+                 capability = "image";
+                 message = e.message;
+               })
+      | Ok () -> Ok (ref, resolved, secret, route))
+
+let image_job_start env payload =
+  let* ref, resolved, secret, route = image_job_route env payload "start" in
+  let images =
+    match Json.find "images" payload with
+    | Some (Json.Array items) ->
+        List.filter_map
+          (fun item ->
+            match
+              ( string_field item "data",
+                string_field item "mime",
+                string_field item "url" )
+            with
+            | Some data, Some mime, _ ->
+                Some (Printf.sprintf "data:%s;base64,%s" mime data)
+            | _, _, Some url -> Some url
+            | _ -> None)
+          items
+    | _ -> []
+  in
+  let request =
+    PM.image_request ~model:resolved.model.model_id
+      ~prompt:(Option.value (string_field payload "prompt") ~default:"")
+      ?n:(int_field payload "n") ?aspect:(string_field payload "aspect")
+      ?resolution:(string_field payload "resolution") ~images
+      ?native:(Json.find "native" payload) ()
+  in
+  match image_body route request with
+  | Error error -> Error (media_error ref.provider error)
+  | Ok body ->
+      let path =
+        PM.path_of route ~model:resolved.model.model_id ~voice:""
+          ~edit:(images <> [])
+      in
+      let* info, text =
+        post env resolved route ~path ~body:(Json.to_string body) secret
+      in
+      let* json = parse_json_body ~status:info.status ref.provider text in
+      (match string_field json "id" with
+       | None ->
+           Error
+             (SM.Provider_request
+                {
+                  provider = ref.provider;
+                  reason = "provider";
+                  message =
+                    Printf.sprintf "%s/%s returned no image job" ref.provider
+                      ref.id;
+                  status = Some info.status;
+                  retry_after_ms = None;
+                })
+       | Some id ->
+           Ok
+             (Json.Object
+                [
+                  ("id", Json.String id);
+                  ("status", Json.String (PM.interactions_status json));
+                ]))
+
+let image_job_read env payload operation =
+  let* ref, resolved, secret, route =
+    image_job_route env payload operation
+  in
+  let id = Option.value (string_field payload "id") ~default:"" in
+  let path =
+    if operation = "cancel" then Ai_media_jobs.interactions_cancel_path id
+    else Ai_media_jobs.interactions_job_path id
+  in
+  if operation = "cancel" then
+    let* _info, _text = post env resolved route ~path ~body:"{}" secret in
+    Ok (Json.Object [ ("id", Json.String id); ("status", Json.String "cancelled") ])
+  else
+    let* info, text = get env resolved route ~path secret in
+    let* json = parse_json_body ~status:info.status ref.provider text in
+    let status = PM.interactions_status json in
+    if operation = "status" then
+      Ok
+        (Json.Object
+           [ ("id", Json.String id); ("status", Json.String status) ])
+    else if status = "running" then
+      Error
+        (SM.Provider_request
+           {
+             provider = ref.provider;
+             reason = "provider";
+             message =
+               Printf.sprintf
+                 "%s generation %s has not finished; await it before \
+                  reading the result"
+                 route.PM.name id;
+             status = Some info.status;
+             retry_after_ms = None;
+           })
+    else if status <> "completed" then
+      Error
+        (SM.Provider_request
+           {
+             provider = ref.provider;
+             reason = "provider";
+             message =
+               Printf.sprintf "%s generation %s was %s" route.PM.name id
+                 status;
+             status = Some info.status;
+             retry_after_ms = None;
+           })
+    else
+      let metadata_key =
+        if ref.provider = "google-vertex" then "vertex" else "google"
+      in
+      (match PM.decode_interactions_images ~metadata_key route json with
+       | Error error -> Error (media_error ~status:info.status ref.provider error)
+       | Ok result ->
+           Ok
+             (Json.Object
+                ([
+                   ( "images",
+                     Json.Array
+                       (List.map
+                          (fun (kind, value, mime) ->
+                            let mime = Option.value mime ~default:"image/png" in
+                            if kind = "b64" then
+                              Json.Object
+                                [
+                                  ("type", Json.String "image");
+                                  ("data", Json.String value);
+                                  ("mime", Json.String mime);
+                                ]
+                            else
+                              Json.Object
+                                [
+                                  ("type", Json.String "image");
+                                  ("url", Json.String value);
+                                  ("mime", Json.String mime);
+                                ])
+                          result.images) );
+                 ]
+                @ [ ("native", result.native) ])))
+
+let image_job_status env payload = image_job_read env payload "status"
+let image_job_result env payload = image_job_read env payload "result"
+let image_job_cancel env payload = image_job_read env payload "cancel"
+
+(* Files API (OpenAI-compatible /files): upload returns the
+   file_id a Media.ref carries; download carries the provider
+   credential only on the provider origin and follows redirects
+   by hand so it never leaks cross-origin (media-io.ts). *)
+let origin_of url =
+  match String.index_opt url ':' with
+  | None -> url
+  | Some colon -> (
+      let rest =
+        String.sub url (colon + 1) (String.length url - colon - 1)
+      in
+      if String.length rest >= 2 && String.sub rest 0 2 = "//" then
+        let host = String.sub rest 2 (String.length rest - 2) in
+        let host =
+          match String.index_opt host '/' with
+          | Some slash -> String.sub host 0 slash
+          | None -> host
+        in
+        String.sub url 0 colon ^ "://" ^ host
+      else url)
+
+let download_asset ?provider_origin env resolved secret url =
+  let provider_origin =
+    match provider_origin with
+    | Some origin -> origin
+    | None -> (
+        match setting_of resolved "baseURL" with
+        | Some base -> origin_of base
+        | None -> origin_of url)
+  in
+  let rec go url redirects =
+    if redirects > 10 then
+      Error
+        (SM.Invalid_request
+           {
+             message =
+               Printf.sprintf
+                 "Media download from %s exceeded 10 redirects" url;
+             field = None;
+           })
+    else
+      let same_origin = origin_of url = provider_origin in
+      let request =
+        Provider_transport.make_request ~url ~body:"" ~method_:"GET"
+          ~headers:
+            (if same_origin then headers_for resolved secret else [])
+          ~auth:(if same_origin then auth_of resolved secret else No_auth)
+          ()
+      in
+      match env.http request with
+      | Error error -> Error (provider_error resolved.model.provider_id error)
+      | Ok (info, bytes) -> (
+          match
+            ( info.status,
+              Provider_transport.header_value "location" info.headers )
+          with
+          | (301 | 302 | 303 | 307 | 308), Some location ->
+              go location (redirects + 1)
+          | _ -> Ok (info, bytes))
+  in
+  go url 0
+
+(* Video cancel per protocol spec: google POST .../cancel,
+   seedance/minimax DELETE the task, openrouter/xai Unsupported
+   (ai_media_jobs.video_cancel_spec). *)
+let video_cancel env id =
+  match Hashtbl.find_opt env.video_jobs id with
+  | None ->
+      Error
+        (SM.Video_not_found
+           { id; message = Printf.sprintf "Video not found: %s" id })
+  | Some (ref, provider_id) -> (
+      let* resolved = resolve env ref "video" in
+      let* secret = require_secret resolved in
+      match
+        ( Ai_media_jobs.video_cancel_spec ~provider:ref.provider
+            ~id:provider_id,
+          video_route ref.provider )
+      with
+      | Error e, _ ->
+          Error
+            (SM.Unsupported_model
+               {
+                 provider = ref.provider;
+                 model = ref.id;
+                 capability = "video";
+                 message = e.message;
+               })
+      | Ok (method_, path), Some (default_base, _start, _status) ->
+          let base =
+            let base =
+              Option.value (setting_of resolved "baseURL")
+                ~default:default_base
+            in
+            if ref.provider = "minimax" then
+              Ai_media_jobs.minimax_video_base base
+            else base
+          in
+          let request =
+            Provider_transport.make_request ~url:(join_url base path)
+              ~body:(if method_ = "POST" then "{}" else "")
+              ~method_
+              ~headers:
+                (("User-Agent", env.user_agent) :: headers_for resolved secret)
+              ~auth:(auth_of resolved secret) ()
+          in
+          (match env.http request with
+           | Error error -> Error (provider_error ref.provider error)
+           | Ok _ ->
+               Background_jobs.settle_by_id id Background_jobs.Cancelled "";
+               Ok
+                 (Json.Object
+                    [
+                      ("id", Json.String id);
+                      ("status", Json.String "cancelled");
+                    ]))
+      | Ok _, None ->
+          Error
+            (SM.Video_not_found
+               { id; message = Printf.sprintf "Video not found: %s" id }))
+
+(* Video download: result URLs on the provider origin (OpenRouter
+   content URLs, Google uri delivery) only download with the API
+   key (route/media.ts headers); cross-origin redirects strip it. *)
+let video_download env id =
+  let* json = video_get env id in
+  match string_field json "status" with
+  | Some "completed" -> (
+      let url =
+        match Json.find "videos" json with
+        | Some (Json.Array (first :: _)) -> string_field first "url"
+        | _ -> None
+      in
+      match (url, Hashtbl.find_opt env.video_jobs id) with
+      | Some url, Some (ref, _provider_id)
+        when not (String.length url >= 5 && String.sub url 0 5 = "data:") ->
+          let* resolved = resolve env ref "video" in
+          let* secret = require_secret resolved in
+          let provider_origin =
+            match video_route ref.provider with
+            | Some (default_base, _, _) ->
+                origin_of
+                  (Option.value (setting_of resolved "baseURL")
+                     ~default:default_base)
+            | None -> origin_of url
+          in
+          download_asset ~provider_origin env resolved secret url
+      | _ ->
+          Error
+            (SM.Invalid_request
+               {
+                 message =
+                   Printf.sprintf "Video %s has no downloadable URL" id;
+                 field = None;
+               }))
+  | _ ->
+      Error
+        (SM.Invalid_request
+           {
+             message = Printf.sprintf "Video %s has not completed" id;
+             field = None;
+           })
+
+let files_base env ref =
+  let* resolved = resolve env ref "chat" in
+  let* secret = require_secret resolved in
+  let base =
+    Option.value (setting_of resolved "baseURL")
+      ~default:
+        (if ref.provider = "google" then
+           "https://generativelanguage.googleapis.com/v1beta"
+         else "https://api.openai.com/v1")
+  in
+  Ok (resolved, secret, base)
+
+let is_google_files (ref : SM.model_ref) base =
+  ref.provider = "google"
+  && Ai_media_jobs.contains base "generativelanguage.googleapis.com"
+
+(* Google Files resumable upload: start session, then upload +
+   finalize the bytes to the session URL (X-Goog-Upload headers). *)
+let google_files_upload env (ref : SM.model_ref) resolved secret base ~filename ~mime bytes =
+  let start_request =
+    Provider_transport.make_request
+      ~url:(origin_of base ^ "/upload/v1beta/files")
+      ~body:
+        (Json.to_string
+           (Json.Object
+              [
+                ( "file",
+                  Json.Object [ ("display_name", Json.String filename) ] );
+              ]))
+      ~headers:
+        (("User-Agent", env.user_agent)
+        :: ("X-Goog-Upload-Protocol", "resumable")
+        :: ("X-Goog-Upload-Command", "start")
+        :: ( "X-Goog-Upload-Header-Content-Length",
+             string_of_int (String.length bytes) )
+        :: ("X-Goog-Upload-Header-Content-Type", mime)
+        :: headers_for resolved secret)
+      ~auth:(auth_of resolved secret) ()
+  in
+  match env.http start_request with
+  | Error error -> Error (provider_error ref.provider error)
+  | Ok (info, text) -> (
+      match
+        Provider_transport.header_value "x-goog-upload-url" info.headers
+      with
+      | None ->
+          Error
+            (SM.Provider_request
+               {
+                 provider = ref.provider;
+                 reason = "provider";
+                 message = "Google Files upload returned no session URL";
+                 status = Some info.status;
+                 retry_after_ms = None;
+               })
+      | Some session_url ->
+          let _ = text in
+          let upload_request =
+            Provider_transport.make_request ~url:session_url ~body:bytes
+              ~headers:
+                [
+                  ("Content-Length", string_of_int (String.length bytes));
+                  ("X-Goog-Upload-Offset", "0");
+                  ("X-Goog-Upload-Command", "upload, finalize");
+                ]
+              ~auth:Provider_transport.No_auth ~content_type:mime ()
+          in
+          (match env.http upload_request with
+           | Error error -> Error (provider_error ref.provider error)
+           | Ok (info, text) ->
+               let* json =
+                 parse_json_body ~status:info.status ref.provider text
+               in
+               (match Json.find "file" json with
+                | Some file -> Ok file
+                | None -> Ok json)))
+
+let files_upload env ref ~filename ~mime ~purpose bytes =
+  let* resolved, secret, base = files_base env ref in
+  if is_google_files ref base then
+    google_files_upload env ref resolved secret base ~filename ~mime bytes
+  else
+  let boundary, body =
+    multipart_body [ ("purpose", purpose) ]
+      (Some ("file", filename, mime, bytes))
+  in
+  let request =
+    Provider_transport.make_request ~url:(join_url base "/files") ~body
+      ~headers:
+        (("User-Agent", env.user_agent) :: headers_for resolved secret)
+      ~auth:(auth_of resolved secret)
+      ~content_type:("multipart/form-data; boundary=" ^ boundary)
+      ()
+  in
+  match env.http request with
+  | Error error -> Error (provider_error ref.provider error)
+  | Ok (info, text) -> parse_json_body ~status:info.status ref.provider text
+
+let files_download env ref file_id =
+  let* resolved, secret, base = files_base env ref in
+  if is_google_files ref base then
+    let name =
+      if Ai_media_jobs.contains file_id "files/" then file_id
+      else "files/" ^ file_id
+    in
+    download_asset ~provider_origin:(origin_of base) env resolved secret
+      (join_url base ("/" ^ name ^ ":download?alt=media"))
+  else
+    download_asset env resolved secret
+      (join_url base ("/files/" ^ url_encode file_id ^ "/content"))
+
+let files_delete env ref file_id =
+  let* resolved, secret, base = files_base env ref in
+  let path =
+    if is_google_files ref base then
+      if Ai_media_jobs.contains file_id "files/" then "/" ^ file_id
+      else "/files/" ^ file_id
+    else "/files/" ^ url_encode file_id
+  in
+  let request =
+    Provider_transport.make_request
+      ~url:(join_url base path)
+      ~body:"" ~method_:"DELETE"
+      ~headers:
+        (("User-Agent", env.user_agent) :: headers_for resolved secret)
+      ~auth:(auth_of resolved secret) ()
+  in
+  match env.http request with
+  | Error error -> Error (provider_error ref.provider error)
+  | Ok (info, text) -> parse_json_body ~status:info.status ref.provider text
+
+
+
+(* ---------- transcription / speech job ops ---------- *)
+
+(* media-client.ts: only queued routes start/status/result/cancel.
+   Transcription: AssemblyAI queued, others inline/stream.
+   Speech: every route streams, so all job ops Unsupported. *)
+let media_job_route env payload ~modality ~type_ kind operation =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref type_ in
+  let* secret = require_secret resolved in
+  match route_for resolved kind with
+  | None -> Error (unsupported_route resolved kind)
+  | Some route -> (
+      match Ai_media_jobs.media_job_check ~modality route operation with
+      | Error e ->
+          Error
+            (SM.Unsupported_model
+               {
+                 provider = ref.provider;
+                 model = ref.id;
+                 capability = modality;
+                 message = e.message;
+               })
+      | Ok () -> Ok (ref, resolved, secret, route))
+
+let transcription_job_start env payload =
+  let* ref, resolved, secret, route =
+    media_job_route env payload ~modality:"transcription"
+      ~type_:"transcription" PM.Transcription "start"
+  in
+  let audio = Json.find "audio" payload in
+  let audio_data =
+    Option.bind audio (fun a -> string_field a "data")
+    |> Option.value ~default:""
+  in
+  let audio_bytes = PM.base64_decode audio_data in
+  let audio_url = Option.bind audio (fun a -> string_field a "url") in
+  let* audio_url =
+    match audio_url with
+    | Some url -> Ok url
+    | None ->
+        let* info, text =
+          post env resolved route ~path:"/v2/upload" ~body:audio_bytes
+            ~content_type:"application/octet-stream" secret
+        in
+        let* json = parse_json_body ~status:info.status ref.provider text in
+        Ok (Option.value (string_field json "upload_url") ~default:"")
+  in
+  let request =
+    PM.transcription_request ~model:resolved.model.model_id
+      ?language:(string_field payload "language")
+      ?prompt:(string_field payload "prompt")
+      ?native:(Json.find "native" payload) ()
+  in
+  let body =
+    PM.assemblyai_transcription_body
+      { request with audio_url = Some audio_url }
+  in
+  let path =
+    PM.path_of route ~model:resolved.model.model_id ~voice:"" ~edit:false
+  in
+  let* info, text =
+    post env resolved route ~path ~body:(Json.to_string body) secret
+  in
+  let* json = parse_json_body ~status:info.status ref.provider text in
+  match string_field json "id" with
+  | None ->
+      Error
+        (SM.Provider_request
+           {
+             provider = ref.provider;
+             reason = "provider";
+             message =
+               Printf.sprintf "%s/%s returned no transcription job"
+                 ref.provider ref.id;
+             status = Some info.status;
+             retry_after_ms = None;
+           })
+  | Some id ->
+      let status =
+        match PM.assemblyai_job_status json with
+        | `Completed -> "completed"
+        | `Failed -> "failed"
+        | _ -> "running"
+      in
+      Ok
+        (Json.Object
+           [ ("id", Json.String id); ("status", Json.String status) ])
+
+let transcription_job_read env payload operation =
+  let* ref, resolved, secret, route =
+    media_job_route env payload ~modality:"transcription"
+      ~type_:"transcription" PM.Transcription operation
+  in
+  if operation = "cancel" then
+    (* AssemblyAI has no cancel endpoint (media-client cancel). *)
+    Error
+      (SM.Unsupported_model
+         {
+           provider = ref.provider;
+           model = ref.id;
+           capability = "transcription";
+           message =
+             Printf.sprintf
+               "%s/%s has no way to cancel a transcription generation"
+               ref.provider route.PM.id;
+         })
+  else
+    let id = Option.value (string_field payload "id") ~default:"" in
+    let path =
+      PM.path_of route ~model:resolved.model.model_id ~voice:"" ~edit:false
+      ^ "/" ^ url_encode id
+    in
+    let* info, text = get env resolved route ~path secret in
+    let* json = parse_json_body ~status:info.status ref.provider text in
+    let status =
+      match PM.assemblyai_job_status json with
+      | `Completed -> "completed"
+      | `Failed -> "failed"
+      | `Pending -> "running"
+      | `Unknown -> "running"
+    in
+    if operation = "status" then
+      Ok
+        (Json.Object
+           [ ("id", Json.String id); ("status", Json.String status) ])
+    else if status = "running" then
+      Error
+        (SM.Provider_request
+           {
+             provider = ref.provider;
+             reason = "provider";
+             message =
+               Printf.sprintf
+                 "%s generation %s has not finished; await it before                   reading the result"
+                 route.PM.name id;
+             status = Some info.status;
+             retry_after_ms = None;
+           })
+    else if status <> "completed" then
+      Error
+        (SM.Provider_request
+           {
+             provider = ref.provider;
+             reason = "provider";
+             message =
+               Printf.sprintf "AssemblyAI transcription failed%s"
+                 (match string_field json "error" with
+                  | Some error -> ": " ^ error
+                  | None -> "");
+             status = Some info.status;
+             retry_after_ms = None;
+           })
+    else
+      match PM.decode_transcription route json with
+      | Error error -> Error (media_error ~status:info.status ref.provider error)
+      | Ok result ->
+          Ok
+            (Json.Object
+               ([ ("text", Json.String result.text) ]
+               @ (match
+                    Option.map String.lowercase_ascii
+                      (string_field json "language_code")
+                  with
+                  | Some language -> [ ("language", Json.String language) ]
+                  | None -> [])
+               @
+               match Json.find "audio_duration" json with
+               | Some duration -> [ ("duration", duration) ]
+               | None -> []))
+
+let transcription_job_status env payload =
+  transcription_job_read env payload "status"
+
+let transcription_job_result env payload =
+  transcription_job_read env payload "result"
+
+let transcription_job_cancel env payload =
+  transcription_job_read env payload "cancel"
+
+let speech_job env payload operation =
+  match
+    media_job_route env payload ~modality:"speech" ~type_:"speech"
+      PM.Speech operation
+  with
+  | Error error -> Error error
+  | Ok (_ref, _resolved, _secret, route) ->
+      (* No queued speech route exists; defensive. *)
+      Error
+        (SM.Unsupported_model
+           {
+             provider = route.PM.provider;
+             model = "";
+             capability = "speech";
+             message =
+               Printf.sprintf
+                 "%s/%s is not a queued route; use generate or stream"
+                 route.PM.provider route.PM.id;
+           })
+
+let speech_job_start env payload = speech_job env payload "start"
+let speech_job_status env payload = speech_job env payload "status"
+let speech_job_result env payload = speech_job env payload "result"
+let speech_job_cancel env payload = speech_job env payload "cancel"
+
 let generate_ops env : SM.generate_ops =
   {
     text =
