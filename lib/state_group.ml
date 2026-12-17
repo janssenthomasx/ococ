@@ -105,3 +105,31 @@ let reload_grouped g domain =
 
 let transform_plain domain f = transform_grouped_opt None domain f
 let transform_grouped g domain f = transform_grouped_opt (Some g) domain f
+
+(* State.batch: notifications coalesce until the outermost batch
+   exits; nested reads during a fold see rebuilt values, and a
+   contributor disabled mid-fold detaches before the outer reload
+   publishes (state-group nested-read case). *)
+let batch_depth = ref 0
+let pending_notifies : (unit -> unit) list ref = ref []
+
+let batch f =
+  incr batch_depth;
+  let result =
+    try f ()
+    with exn ->
+      decr batch_depth;
+      raise exn
+  in
+  decr batch_depth;
+  if !batch_depth = 0 then begin
+    let pending = List.rev !pending_notifies in
+    pending_notifies := [];
+    List.iter (fun notify -> notify ()) pending
+  end;
+  result
+
+let notify_batched domain =
+  if !batch_depth > 0 then
+    pending_notifies := domain.notify :: !pending_notifies
+  else domain.notify ()

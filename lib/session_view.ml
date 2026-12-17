@@ -42,3 +42,36 @@ let unread attention =
   | Some idle, Some viewed -> idle > viewed
   | Some _, None -> true
   | _ -> false
+
+(* Apply to a live Session.t (server session.view + execution
+   terminal transitions share this path). *)
+let apply_view (session : Session.t) ~idle =
+  let attention =
+    view
+      {
+        idle = session.Session.time_idle;
+        viewed = session.Session.time_viewed;
+        outcome = session.Session.outcome;
+        updated = session.Session.time_updated;
+      }
+      ~idle
+  in
+  session.Session.time_viewed <- attention.viewed
+
+let apply_execution (session : Session.t) ~now ~outcome ~reason =
+  let attention =
+    {
+      idle = session.Session.time_idle;
+      viewed = session.Session.time_viewed;
+      outcome = session.Session.outcome;
+      updated = session.Session.time_updated;
+    }
+  in
+  let next =
+    match outcome with
+    | "succeeded" -> execution_succeeded attention ~now
+    | "failed" -> execution_failed attention ~now
+    | _ -> execution_interrupted attention ~now ~reason
+  in
+  session.Session.time_idle <- next.idle;
+  session.Session.outcome <- next.outcome

@@ -1860,7 +1860,8 @@ let session_view ctx request params =
       | Some idle -> (
           match Json.as_int idle with
           | Some millis ->
-              session.Session.time_viewed <- Some (Int64.of_int millis);
+              Session_view.apply_view session
+                ~idle:(Int64.of_int millis);
               Ok no_content
           | None ->
               Error (invalid_request ~field:"idle" "idle must be a number"))
