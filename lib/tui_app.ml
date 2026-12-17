@@ -111,6 +111,7 @@ type state = {
   variant_current : string option;
   model_variants : (string * string list) list;
   mcp_servers : Tui_dialogs.mcp_server list;
+  plugin_failed : int;
   skills : Tui_dialogs.skill_load;
   settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
   usage_lines : string list;
@@ -453,7 +454,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
     ?(agent_colors = [])
     ?(sessions = []) ?(integrations = []) ?(variants = []) ?variant_current
     ?(model_variants = [])
-    ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
+    ?(mcp_servers = []) ?(plugin_failed = 0) ?(skills = Tui_dialogs.Loaded [])
     ?(settings_stored = fun _ -> None) ?(usage_lines = []) ?usage_view
     ?(debug_entries = []) ?(screens = Tui_screens.default_data)
     ?(themes = Tui_themes.empty_registry)
@@ -502,6 +503,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       variant_current;
       model_variants;
       mcp_servers;
+      plugin_failed;
       skills;
       settings_stored;
       usage_lines;
@@ -648,6 +650,7 @@ let set_integrations state integrations = { state with integrations }
 let set_variants state variants variant_current =
   { state with variants; variant_current }
 let set_mcp_servers state mcp_servers = { state with mcp_servers }
+let set_plugin_failed state plugin_failed = { state with plugin_failed }
 let set_skills state skills = { state with skills }
 let set_settings_stored state settings_stored = { state with settings_stored }
 let set_usage_lines state usage_lines =
@@ -4101,14 +4104,44 @@ let content_lines_inner ?color ~width ~height state =
                  else Printf.sprintf "%d MCP" connected)
               ^ if width >= 64 then " /mcps" else ""
           in
+          (* home/footer.tsx Plugins: failed count, /plugins at
+             width >= 80, gap 2 after the MCP segment *)
+          let plugins_visible =
+            if state.plugin_failed = 0 then ""
+            else
+              Printf.sprintf "⊙ %d plugin%s failed" state.plugin_failed
+                (if state.plugin_failed = 1 then "" else "s")
+              ^ if width >= 80 then " /plugins" else ""
+          in
+          let plugins_left =
+            if state.plugin_failed = 0 then ""
+            else
+              (if mcp_visible = "" then "  " else "  ")
+              ^ styled ?color state
+                  ~fg:theme.text_feedback_error.base "⊙ "
+              ^ styled ?color state ~fg:theme.text_base
+                  (Printf.sprintf "%d plugin%s failed"
+                     state.plugin_failed
+                     (if state.plugin_failed = 1 then "" else "s"))
+              ^ if width >= 80 then
+                  " "
+                  ^ styled ?color state ~fg:theme.text_muted "/plugins"
+                else ""
+          in
+          let left_visible =
+            mcp_visible
+            ^ if plugins_visible = "" then ""
+              else if mcp_visible = "" then "  " ^ plugins_visible
+              else "  " ^ plugins_visible
+          in
           let version_visible = if width >= 64 then version else "" in
           let gap =
             max 0
-              (width - 2 - Tui.text_width mcp_visible
+              (width - 2 - Tui.text_width left_visible
              - Tui.text_width version_visible)
           in
           Tui.pad width
-            (mcp_left
+            (mcp_left ^ plugins_left
             ^ String.make gap ' '
             ^ styled ?color state ~fg:theme.text_muted version_visible)
         else Tui.pad width ""

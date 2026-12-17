@@ -167,6 +167,46 @@ let update_state_of_check check =
           | _ -> Tui_screens.Update_check_failed "Invalid update response")
       | Error _ -> Tui_screens.Update_check_failed "Invalid update response")
 
+(* Updater check runs off the first frame (services/updater.ts
+   inspect is async; the home slot appears when it lands). The
+   first screens build spawns the fetch and reports current; a
+   later refresh reads the landed state. *)
+let update_cache : (string, Tui_screens.update_state) Hashtbl.t =
+  Hashtbl.create 4
+
+let update_cache_mutex = Mutex.create ()
+let update_inflight : (string, unit) Hashtbl.t = Hashtbl.create 4
+
+let update_state_async check =
+  let key = check.channel ^ "\000" ^ check.current in
+  Mutex.lock update_cache_mutex;
+  let cached = Hashtbl.find_opt update_cache key in
+  let spawn =
+    cached = None && not (Hashtbl.mem update_inflight key)
+  in
+  if spawn then Hashtbl.replace update_inflight key ();
+  Mutex.unlock update_cache_mutex;
+  if spawn then
+    ignore
+      (Thread.create
+         (fun () ->
+           let state =
+             try update_state_of_check check
+             with _ -> Tui_screens.Update_current
+           in
+           Mutex.lock update_cache_mutex;
+           Hashtbl.replace update_cache key state;
+           Hashtbl.remove update_inflight key;
+           Mutex.unlock update_cache_mutex)
+         ());
+  Option.value cached ~default:Tui_screens.Update_current
+
+let update_pending () =
+  Mutex.lock update_cache_mutex;
+  let pending = Hashtbl.length update_inflight > 0 in
+  Mutex.unlock update_cache_mutex;
+  pending
+
 (* ---------- DialogExperiments / TUI config ---------- *)
 
 let tui_config_path (paths : Global_paths.t) =
@@ -1040,7 +1080,7 @@ let stats_input_of_store store =
     (Session_store.list store ~limit:100000 ())
 
 let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
-    ?(terminal_lines = []) env =
+    ?(terminal_lines = []) ?(light = false) env =
   let config = Tui_effects.load_config (tui_config_path env.paths) in
   let sessions =
     open_sessions_of_store ~directory:env.directory
@@ -1051,8 +1091,11 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
          | None -> [])
       env.store
   in
+  (* light = first frame: diff/stats git+store scans land with
+     the startup refresh, like the original reactive stores *)
   let diff_files, diff_source_detail =
-    diff_files_of_source ~directory:env.directory ~mode:"branch" ()
+    if light then ([], None)
+    else diff_files_of_source ~directory:env.directory ~mode:"branch" ()
   in
   {
     Tui_screens.default_data with
@@ -1064,7 +1107,7 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     highlights_version = env.version;
     pair_load = pair_load_of ~urls:env.server_urls ();
     update_state =
-      update_state_of_check
+      update_state_async
         {
           fetch = env.fetch_update;
           current = env.version;
@@ -1087,9 +1130,10 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
       flag_enabled_of ~config ~channel:env.channel;
     experiments_flag_source_env = flag_source_env;
     stash_entries = load_stash ~path:(stash_path env.paths);
-    diff_lines = diff_lines_of ~directory:env.directory;
+    diff_lines =
+      (if light then [] else diff_lines_of ~directory:env.directory);
     plugin_lines;
-    stats_lines = stats_lines_of env.store;
+    stats_lines = (if light then [] else stats_lines_of env.store);
     terminal_lines;
     diff_files;
     diff_source = "branch";
@@ -1099,9 +1143,11 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
         (Tui_feature.builtin_plugin_entries
            ~active:Tui_feature.builtin_tui_plugins
         @ Tui_feature.plugin_entries_of_infos plugin_infos);
-    stats_input = Some (stats_input_of_store env.store);
+    stats_input =
+      (if light then None else Some (stats_input_of_store env.store));
     keybinds = Tui_keybind.resolve config;
-    diff_branches = diff_branches_of env.directory;
+    diff_branches =
+      (if light then [] else diff_branches_of env.directory);
     diff_branch_search =
       (fun search ->
         diff_branches_search env.directory ~search ~limit:100);

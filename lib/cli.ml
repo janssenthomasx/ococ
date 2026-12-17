@@ -7534,6 +7534,10 @@ let mini_command args =
 (* Installed plugin inventory (plugin list / plugins panel):
    config entries resolved against the config directory plus
    discovered plugin files in config and project .opencode. *)
+(* TUI plugin setup failures by id, recorded by the startup
+   activation / toggle paths; home footer counts them *)
+let tui_plugin_failed : (string, string) Hashtbl.t = Hashtbl.create 16
+
 let plugins_of_ctx ctx =
   let paths = Global_paths.current () in
   let entries, _diagnostics = Plugin.entries_of_config ctx.config in
@@ -7587,7 +7591,41 @@ let plugins_of_ctx ctx =
     Plugin.discover_in paths.config
     @ Plugin.discover_in (Filename.concat (Sys.getcwd ()) ".opencode")
   in
-  List.map info_of_target operations @ List.map info_of_local discovered
+  let infos =
+    List.map info_of_target operations @ List.map info_of_local discovered
+  in
+  (* server plugin load failures from the wiring inventory, and
+     TUI setup failures, mark the row failed (home/footer.tsx
+     counts failed TUI + failed server) *)
+  let server_failed =
+    match ctx.plugin_wiring with
+    | Some wiring ->
+        List.filter_map
+          (fun (info : Plugin.info) ->
+            match info.state with
+            | Plugin.Failed { error; _ } -> Some (info.id, error)
+            | Plugin.Active -> None)
+          (Plugin_wiring.infos wiring)
+    | None -> []
+  in
+  List.map
+    (fun (info : Plugin.info) ->
+      let failure =
+        match info.id with
+        | Some id -> (
+            match Hashtbl.find_opt tui_plugin_failed id with
+            | Some _ as found -> found
+            | None ->
+                List.find_map
+                  (fun (failed_id, error) ->
+                    if failed_id = Some id then Some error else None)
+                  server_failed)
+        | None -> None
+      in
+      match failure with
+      | Some error -> { info with state = Plugin.failed_state error }
+      | None -> info)
+    infos
 
 (* Plugins panel rows (feature-plugins/system/plugins.tsx):
    the same inventory the plugin list command prints. *)
@@ -7616,10 +7654,10 @@ let config_watcher_hook :
 
 let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let ctx = load_context () in
-  (* plugin/context.tsx: external TUI plugins activate at startup *)
-  (match !tui_plugin_startup_hook with
-   | Some start -> start ctx
-   | None -> ());
+  (* plugin/context.tsx: external TUI plugins activate
+     asynchronously after the first frame (plugin loading never
+     blocks startup); the startup refresh below lands their
+     commands and any setup failure in the home footer *)
   (match !config_watcher_hook with
    | Some start ->
        start ctx ~paths:(Global_paths.current ()) ~directory
@@ -7715,6 +7753,8 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   (* MCP sidebar/dialog feed: location load connects configured
      servers once; statuses then read from the registry *)
   let mcp_registry_cache = ref None in
+  let mcp_connect_started = ref false in
+  let mcp_connected = ref false in
   let mcp_servers () =
     let registry =
       match !mcp_registry_cache with
@@ -7731,9 +7771,22 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                    (Cli_wire.entries_configs ctx.config_entries))
               ctx.config
           in
-          if registry.Mcp_wiring.servers <> [] then
-            ignore (Mcp_wiring.connect_all registry);
           mcp_registry_cache := Some registry;
+          (* location MCP connects off the first frame; the home
+             footer/sidebar read configured rows now and connected
+             statuses after the startup refresh *)
+          if registry.Mcp_wiring.servers <> [] && not !mcp_connect_started
+          then begin
+            mcp_connect_started := true;
+            ignore
+              (Thread.create
+                 (fun () ->
+                   (try ignore (Mcp_wiring.connect_all registry)
+                    with _ -> ());
+                   mcp_connected := true)
+                 ())
+          end
+          else mcp_connected := true;
           registry
     in
     List.map
@@ -7772,7 +7825,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         | None -> None)
     | None -> None
   in
-  let build_data () =
+  let build_data ?(light = false) () =
     let tokens, cost = Tui_wiring.usage_of_session session in
     let env = { env with Tui_data.tokens; cost } in
     Tui_wiring.data_of ~directory ~mcp_servers:(mcp_servers ())
@@ -7790,7 +7843,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
            ~connected_ids:ctx.connected_ids ctx.catalog)
       ~agents:ctx.agents ~store:ctx.store
       ~screens:
-        (Tui_data.screens_of_env
+        (Tui_data.screens_of_env ~light
            ~plugin_lines:(plugin_panel_lines ctx)
            ~plugin_infos:(plugins_of_ctx ctx)
            ~terminal_lines:(terminal_panel_lines ()) env)
@@ -7802,13 +7855,40 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
          | None -> [])
       ()
   in
+  let startup_ready = ref false in
+  let startup_delivered = ref false in
+  ignore
+    (Thread.create
+       (fun () ->
+         (match !tui_plugin_startup_hook with
+          | Some start -> (try start ctx with _ -> ())
+          | None -> ());
+         (* wait for the MCP connect + update check started by
+            the light first-frame build, bounded so a hung server
+            still lands plugin state *)
+         let deadline = Unix.gettimeofday () +. 10. in
+         while
+           (not !mcp_connected || Tui_data.update_pending ())
+           && Unix.gettimeofday () < deadline
+         do
+           Thread.delay 0.05
+         done;
+         startup_ready := true)
+       ());
   let code =
     Tui_wiring.run ?model ?provider ?variant ~auto ~directory
-      ~data:(build_data ())
+      ~data:(build_data ~light:true ())
       ~hooks:
         {
           (Tui_wiring.hooks_of_env env) with
           on_refresh_data = (fun () -> Some (build_data ()));
+          on_startup_data =
+            (fun () ->
+              if !startup_ready && not !startup_delivered then begin
+                startup_delivered := true;
+                Some (build_data ())
+              end
+              else None);
           on_connect_action =
             (fun state action ->
               match connect_executor with
@@ -12796,11 +12876,13 @@ let () =
                   | Some entry -> (
                       match Tui_plugin_js.load entry with
                       | Ok loaded ->
+                          Hashtbl.remove tui_plugin_failed id;
                           Hashtbl.replace tui_plugin_hosts id loaded;
                           let reg = Tui_feature.tui_plugin_register id in
                           Hashtbl.replace tui_plugin_registrations id
                             { reg with plugin_active = true }
-                      | Error _ -> ()))
+                      | Error message ->
+                          Hashtbl.replace tui_plugin_failed id message))
             | _ -> ())
           (plugins_of_ctx ctx));
   tui_plugin_commands_hook :=

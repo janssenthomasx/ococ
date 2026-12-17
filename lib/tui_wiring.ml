@@ -30,6 +30,7 @@ type data = {
   settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
   integrations : Connect.integration list;
   mcp_servers : Tui_dialogs.mcp_server list;
+  plugin_failed : int;
   skills : Tui_dialogs.skill_load;
   debug_entries : Tui_dialogs.debug_entry list;
   model_variants : (string * string list) list;
@@ -55,6 +56,7 @@ let empty_data =
     settings_stored = (fun _ -> None);
     integrations = [];
     mcp_servers = [];
+    plugin_failed = 0;
     skills = Tui_dialogs.Loaded [];
     debug_entries = [];
     model_variants = [];
@@ -375,7 +377,7 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = [])
     ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
     ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
-    ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
+    ?(mcp_servers = []) ?plugin_failed ?(skills = Tui_dialogs.Loaded [])
     ?(debug_entries = []) ~directory ~catalog ~agents ~store () =
   let agent_list = agents_of_registry agents in
   let commands =
@@ -405,6 +407,19 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = [])
     settings_stored;
     integrations;
     mcp_servers;
+    plugin_failed =
+      (match plugin_failed with
+       | Some count -> count
+       | None ->
+           (* home/footer.tsx Plugins: failed TUI + failed server *)
+           (match screens with
+            | Some screens ->
+                List.length
+                  (List.filter
+                     (fun (e : Tui_feature.plugin_entry) ->
+                       e.status = "failed")
+                     screens.Tui_screens.plugin_entries)
+            | None -> 0));
     skills;
     debug_entries;
     context_limits =
@@ -535,7 +550,7 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
     ~commands:data.commands ~models:data.models ~agents:data.agents
     ~agent_colors:data.agent_colors
     ~sessions:data.sessions ~integrations:data.integrations
-    ~mcp_servers:data.mcp_servers ~skills:data.skills
+    ~mcp_servers:data.mcp_servers ~plugin_failed:data.plugin_failed ~skills:data.skills
     ~settings_stored:data.settings_stored ~usage_lines:data.usage_lines
     ~usage_view:data.usage_view
     ~debug_entries:data.debug_entries ~screens:data.screens
@@ -596,6 +611,7 @@ let refresh_data state data =
     |> fun s -> Tui_app.set_settings_stored s data.settings_stored
     |> fun s -> Tui_app.set_integrations s data.integrations
     |> fun s -> Tui_app.set_mcp_servers s data.mcp_servers
+    |> fun s -> Tui_app.set_plugin_failed s data.plugin_failed
     |> fun s -> Tui_app.set_skills s data.skills
     |> fun s -> Tui_app.set_debug_entries s data.debug_entries
     |> fun s -> { s with Tui_app.model_variants = data.model_variants }
@@ -711,6 +727,9 @@ type hooks = {
      command, and whenever a panel/dialog opens. None keeps the
      snapshot (tests, static data). *)
   on_refresh_data : unit -> data option;
+  (* startup async loads (MCP connect, TUI plugin activation,
+     update check) land after the first frame; idle tick polls *)
+  on_startup_data : unit -> data option;
 }
 
 let default_hooks =
@@ -752,6 +771,7 @@ let default_hooks =
     on_diff_source = (fun _ _ -> ([], None));
     on_diff_base = (fun _ _ -> ([], None));
     on_refresh_data = (fun () -> None);
+    on_startup_data = (fun () -> None);
   }
 
 (* Real hooks over a Tui_data.env: settings/experiments persist to
@@ -1107,6 +1127,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              end;
              (* title generation lands beside the turn; pick it up
                 when it arrives instead of waiting for a keypress *)
+             (match hooks.on_startup_data () with
+              | Some data -> state := refresh_data !state data
+              | None -> ());
              (let session = (Tui_app.tui !state).Tui.session in
               match session.Session.title with
               | Some title
