@@ -29,7 +29,7 @@ let find_in_path name =
 (* The original ships on Bun and also builds a Node runtime
    (cli/src/node/plugin-runtime.*.ts); prefer Bun when present. *)
 let find_runtime () =
-  match find_in_path "bun" with
+  match Bun_path.find () with
   | Some path -> Some (Bun, path)
   | None -> (
       match find_in_path "node" with

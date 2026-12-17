@@ -2398,12 +2398,16 @@ let spawn ?runtime ~entries ~handler ?(limits = no_limits) ?api () =
     match runtime with
     | Some r -> r
     | None -> (
-        match find_in_path "bun" with
+        match Bun_path.find () with
         | Some _ -> "bun"
         | None -> "node")
   in
   let program =
-    match find_in_path runtime with Some p -> p | None -> runtime
+    match
+      if runtime = "bun" then Bun_path.find () else find_in_path runtime
+    with
+    | Some p -> p
+    | None -> runtime
   in
   let stdin_read, stdin_write = Unix.pipe () in
   let stdout_read, stdout_write = Unix.pipe () in
@@ -2458,7 +2462,12 @@ let kill_host host =
    limits/kinds), so a timed-out execute leaves a usable runtime. *)
 let respawn_host host =
   let program =
-    match find_in_path host.runtime with Some p -> p | None -> host.runtime
+    match
+      if host.runtime = "bun" then Bun_path.find ()
+      else find_in_path host.runtime
+    with
+    | Some p -> p
+    | None -> host.runtime
   in
   let stdin_read, stdin_write = Unix.pipe () in
   let stdout_read, stdout_write = Unix.pipe () in

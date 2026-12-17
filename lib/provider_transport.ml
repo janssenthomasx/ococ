@@ -386,21 +386,40 @@ let find_bun () =
   match !bun_path_cache with
   | Some cached -> cached
   | None ->
-      let found =
-        match Sys.getenv_opt "PATH" with
-        | None -> None
-        | Some path ->
-            String.split_on_char ':' path
-            |> List.find_map (fun dir ->
-                   let dir = if dir = "" then "." else dir in
-                   let candidate = Filename.concat dir "bun" in
-                   try
-                     Unix.access candidate [ Unix.X_OK ];
-                     Some candidate
-                   with Unix.Unix_error _ -> None)
-      in
+      let found = Bun_path.find () in
       bun_path_cache := Some found;
       found
+
+(* Falling back to curl for an opencode free model must not be
+   silent: the gateway keys the free limit on Bun's fingerprint,
+   so a curl request can hang in headers until the 300s timeout
+   with no output (field report: run CLI hung 60s+ while serve,
+   whose PATH had bun, worked). Warn once, visibly. *)
+let free_fallback_warned = ref false
+
+let is_free_request (request : request) =
+  let contains needle =
+    let n = String.length needle and h = String.length request.body in
+    let rec go i =
+      i + n <= h && (String.sub request.body i n = needle || go (i + 1))
+    in
+    n > 0 && go 0
+  in
+  contains "-free\"" || contains "\"big-pickle\""
+  || (let url = request.url in
+      let n = String.length "opencode.ai/inference" in
+      let rec go i =
+        i + n <= String.length url
+        && (String.sub url i n = "opencode.ai/inference" || go (i + 1))
+      in
+      go 0)
+
+let warn_free_fallback request =
+  if (not !free_fallback_warned) && is_free_request request then begin
+    free_fallback_warned := true;
+    Printf.eprintf
+      "opencode: bun not found (searched PATH, ~/.bun/bin, ~/.local/bin,        /usr/local/bin); falling back to curl. Free models need bun and may        hang or hit the free usage limit without it. Install bun:        https://bun.sh\n%!"
+  end
 
 (* Effect's HttpClient tracer headers, present on every original
    provider request: b3 and traceparent sharing one span id. *)
@@ -592,6 +611,9 @@ let send_stream (request : request) ~on_chunk =
           let bun =
             if request.curl_path = "curl" then find_bun () else None
           in
+          (match bun with
+           | Some _ -> ()
+           | None -> warn_free_fallback request);
           let request =
             match bun with
             | Some _ ->

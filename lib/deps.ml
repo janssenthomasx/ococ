@@ -47,9 +47,17 @@ let present ?path name = Option.is_some (find_in_path ?path name)
 let missing ?path deps =
   List.filter (fun dep -> not (present ?path dep.name)) deps
 
-(* bun or node: either satisfies the JS host. *)
+(* bun or node: either satisfies the JS host. Bun is also looked
+   up in its well-known install locations (Bun_path), matching
+   the provider transport, so deps does not report bun missing
+   when ~/.bun/bin/bun exists off PATH. *)
+let bun_present ?path () =
+  Bun_path.present
+    ?path:(match path with Some (Some p) -> Some p | _ -> None)
+    ()
+
 let js_host_missing ?path () =
-  not (present ?path "bun" || present ?path "node")
+  not (bun_present ?path () || present ?path "node")
 
 (* Package managers we can drive for the install prompt. Detection
    order matches the manual hint below. *)
