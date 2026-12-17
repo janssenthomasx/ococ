@@ -3135,6 +3135,9 @@ let prepare_inner config (request : Session_runner.request) =
                     overlay;
                 cache = cache_policy_of_settings settings;
                 cache_explicit = cache_explicit_of_settings settings;
+                freeform_formats =
+                  Option.value resolved.model.capabilities.tools_freeform
+                    ~default:[];
               }
             in
             Provider_openai.body provider_request
@@ -3333,6 +3336,9 @@ let prepare_inner config (request : Session_runner.request) =
                     (native_keys_of_route Alibaba_chat);
                 cache = cache_policy_of_settings settings;
                 cache_explicit = cache_explicit_of_settings settings;
+                freeform_formats =
+                  Option.value resolved.model.capabilities.tools_freeform
+                    ~default:[];
               }
             in
             body_or_fail (Provider_alibaba.chat_body provider_request)
@@ -3459,11 +3465,16 @@ let stream ?on_event ?(include_raw = false) config request =
           with Provider_transport.Provider_error error ->
             Error (Provider_transport.of_provider_error error)
         in
+        let custom_tools =
+          Provider_openai.custom_tools config.tools
+            (Option.value resolved.model.capabilities.tools_freeform
+               ~default:[])
+        in
         let result =
           match resolved.route with
           | Openai_chat ->
-              Provider_transport.stream_openai ~include_raw transport_request
-                ~on_event:emit
+              Provider_transport.stream_openai ~include_raw ~custom_tools
+                transport_request ~on_event:emit
           | Anthropic_messages ->
               Provider_transport.stream_anthropic ~include_raw
                 transport_request ~on_event:emit
@@ -3481,7 +3492,7 @@ let stream ?on_event ?(include_raw = false) config request =
                 ~finish:Provider_cohere.finish_events
           | Alibaba_chat ->
               Provider_transport.stream_openai ~metadata_key:"alibaba"
-                ~include_raw transport_request ~on_event:emit
+                ~include_raw ~custom_tools transport_request ~on_event:emit
           | Alibaba_messages ->
               Provider_transport.stream_anthropic ~metadata_key:"alibaba"
                 ~include_raw transport_request ~on_event:emit

@@ -259,6 +259,7 @@ type chat_request = {
   cache : Ai_core.Cache_policy.policy option;
   cache_explicit : Ai_core.Cache_policy.explicit option;
   cache_manual : Ai_core.Cache_policy.manual;
+  freeform_formats : string list;
 }
 
 let default_chat_request ~model messages =
@@ -276,6 +277,7 @@ let default_chat_request ~model messages =
     cache = None;
     cache_explicit = None;
     cache_manual = Ai_core.Cache_policy.empty_manual;
+    freeform_formats = [];
   }
 
 let audio_format media_type =
@@ -283,7 +285,7 @@ let audio_format media_type =
   | [ _; format ] -> format
   | _ -> media_type
 
-let lower_chat_message = function
+let lower_chat_message ?(custom = []) = function
   | Chat_system text -> Provider_openai.lower_message (System text)
   | Chat_user text -> Provider_openai.lower_message (User text)
   | Chat_user_audio { media_type; data } ->
@@ -310,7 +312,7 @@ let lower_chat_message = function
   | Chat_user_content parts ->
       Provider_openai.lower_message (User_content parts)
   | Chat_assistant { text; reasoning; tool_calls } ->
-      Provider_openai.lower_message (Assistant { text; reasoning; tool_calls })
+      Provider_openai.lower_message ~custom (Assistant { text; reasoning; tool_calls })
   | Chat_assistant_content parts ->
       Provider_openai.lower_message (Assistant_content parts)
   | Chat_assistant_compaction { provider; id; encrypted; text } ->
@@ -321,15 +323,15 @@ let lower_chat_message = function
   | Chat_tool_result_content { id; content } ->
       Provider_openai.lower_message (Tool_result_content { id; content })
 
-let lower_chat_message_cached marker = function
+let lower_chat_message_cached ?(custom = []) marker = function
   | Chat_system text ->
       Provider_openai.lower_message_cached marker (System text)
   | Chat_user text -> Provider_openai.lower_message_cached marker (User text)
-  | Chat_user_audio _ as message -> lower_chat_message message
+  | Chat_user_audio _ as message -> lower_chat_message ~custom message
   | Chat_user_content parts ->
       Provider_openai.lower_message_cached marker (User_content parts)
   | Chat_assistant { text; reasoning; tool_calls } ->
-      Provider_openai.lower_message_cached marker
+      Provider_openai.lower_message_cached ~custom marker
         (Assistant { text; reasoning; tool_calls })
   | Chat_assistant_content parts ->
       Provider_openai.lower_message_cached marker (Assistant_content parts)
@@ -343,11 +345,11 @@ let lower_chat_message_cached marker = function
         (Tool_result_content { id; content })
 
 (* Tool media hoists into a following user message, as OpenAI Chat. *)
-let lower_chat_messages_cached marker = function
+let lower_chat_messages_cached ?(custom = []) marker = function
   | Chat_tool_result_content { id; content } ->
-      Provider_openai.lower_messages_cached marker
+      Provider_openai.lower_messages_cached ~custom marker
         (Tool_result_content { id; content })
-  | message -> [ lower_chat_message_cached marker message ]
+  | message -> [ lower_chat_message_cached ~custom marker message ]
 
 let chat_body request =
   let native = request.native in
@@ -406,6 +408,7 @@ let chat_body request =
       cache_explicit = request.cache_explicit;
       cache_manual = request.cache_manual;
       cache_marker_writer = Some true;
+      freeform_formats = request.freeform_formats;
     }
   in
   let base = Provider_openai.body openai_request in
@@ -421,6 +424,9 @@ let chat_body request =
                (List.mapi
                   (fun index message ->
                     lower_chat_messages_cached
+                      ~custom:
+                        (Provider_openai.custom_tools request.tools
+                           request.freeform_formats)
                       (Option.join (List.assoc_opt index message_markers))
                       message)
                   request.messages))))

@@ -1611,6 +1611,12 @@ let meta_native (tool : Mcp.tool) =
       | _ -> None)
   | None -> None
 
+(* ToolDefinition.freeform declared by an MCP server in the tool
+   _meta (ai schema/tools.ts); read through when present. *)
+let meta_freeform (tool : Mcp.tool) =
+  Option.bind tool.meta (fun meta ->
+      Option.bind (Json.find "freeform" meta) Ai_freeform.format_of_json)
+
 let effective_name (tool : Mcp.tool) = Mcp.tool_name tool.server tool.name
 
 let find_tool registry name =
@@ -1653,7 +1659,7 @@ let definitions registry : Tool_loop.definition list =
               in
               convert json)
             (meta_native tool);
-        freeform = None;
+        freeform = meta_freeform tool;
       })
     (model_tools registry)
 
@@ -1694,7 +1700,7 @@ let provider_tools registry : Provider_openai.tool list =
         input_schema = message_json_of_json tool.input_schema;
         async_ = meta_async tool;
         native = Option.map message_json_of_json (meta_native tool);
-        freeform = None;
+        freeform = meta_freeform tool;
       })
     (model_tools registry)
 

@@ -3220,6 +3220,7 @@ async function load(params) {
       input: t.input && typeof t.input === "object" ? t.input : null,
       async: typeof t.async === "boolean" ? t.async : null,
       native: t.native && typeof t.native === "object" ? t.native : null,
+      freeform: t.freeform && typeof t.freeform === "object" ? t.freeform : null,
     })),
     rpcs: [...new Set(record.rpcs)],
     commands: Object.values(record.state.command).map((c) => ({ name: c.name, description: c.description ?? null })),
@@ -3637,6 +3638,7 @@ type tool_info = {
      (ai schema/tools.ts); read through when present. *)
   async_ : bool option;
   native : Json.t option;
+  freeform : Ai_freeform.format option;
 }
 
 type form = Effect_form | Promise_form
@@ -3721,6 +3723,9 @@ let load ?timeout_ms ?(options = Json.Object []) ?(location = Json.Object [])
                                 (match Json.find "native" item with
                                  | Some (Json.Object _ as value) -> Some value
                                  | _ -> None);
+                              freeform =
+                                Option.bind (Json.find "freeform" item)
+                                  Ai_freeform.format_of_json;
                             }
                       | None -> None)
                     items

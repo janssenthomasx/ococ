@@ -95,6 +95,10 @@ type request = {
   cache_explicit : Ai_core.Cache_policy.explicit option;
   cache_manual : Ai_core.Cache_policy.manual;
   cache_marker_writer : bool option;
+  (* capabilities.tools.freeform formats the model accepts
+     (openai-freeform.ts tools(request)); empty: freeform tools
+     go out as JSON tools. *)
+  freeform_formats : string list;
 }
 
 let default_request ~provider ~model messages =
@@ -125,6 +129,7 @@ let default_request ~provider ~model messages =
     cache_explicit = None;
     cache_manual = Ai_core.Cache_policy.empty_manual;
     cache_marker_writer = None;
+    freeform_formats = [];
   }
 
 (* --- JSON helpers over Message.json --- *)
@@ -170,6 +175,47 @@ let int_field name json =
   | Some (Message.Int i) -> Some i
   | Some (Message.Float f) -> Some (int_of_float f)
   | _ -> None
+
+(* Message.json <-> Json.t for Ai_freeform (same shape). *)
+let rec json_of_message = function
+  | Message.Null -> Json.Null
+  | Message.Bool b -> Json.Bool b
+  | Message.Int i -> Json.Number (string_of_int i)
+  | Message.Float f -> Json.Number (Printf.sprintf "%g" f)
+  | Message.String s -> Json.String s
+  | Message.Array items -> Json.Array (List.map json_of_message items)
+  | Message.Object fields ->
+      Json.Object (List.map (fun (k, v) -> (k, json_of_message v)) fields)
+
+let rec message_of_json = function
+  | Json.Null -> Message.Null
+  | Json.Bool b -> Message.Bool b
+  | Json.Number n -> (
+      match int_of_string_opt n with
+      | Some i -> Message.Int i
+      | None -> Message.Float (Option.value (float_of_string_opt n) ~default:0.))
+  | Json.String s -> Message.String s
+  | Json.Array items -> Message.Array (List.map message_of_json items)
+  | Json.Object fields ->
+      Message.Object (List.map (fun (k, v) -> (k, message_of_json v)) fields)
+
+(* OpenAIFreeform.tools(request): custom tools in this request by
+   name (openai-chat.ts fromRequest / parser initial). *)
+let custom_tools tools formats =
+  List.filter_map
+    (fun (tool : tool) ->
+      Option.map
+        (fun custom -> (tool.name, custom))
+        (Ai_freeform.resolve
+           {
+             Ai_freeform.name = tool.name;
+             description = tool.description;
+             input_schema = json_of_message tool.input_schema;
+             freeform = tool.freeform;
+             native = tool.native <> None;
+           }
+           formats))
+    tools
 
 (* --- request body (fromRequest) --- *)
 
@@ -300,7 +346,7 @@ let lower_user_content marker parts =
                lower_media_part asset filename)
          parts)
 
-let lower_message = function
+let lower_message ?(custom = []) = function
   | System text -> obj [ ("role", str "system"); ("content", str text) ]
   | User text -> obj [ ("role", str "user"); ("content", str text) ]
   | Assistant { text; reasoning; tool_calls } ->
@@ -325,17 +371,41 @@ let lower_message = function
                 Message.Array
                   (List.map
                      (fun call ->
-                       obj
-                         [
-                           ("id", str call.id);
-                           ("type", str "function");
-                           ( "function",
-                             obj
-                               [
-                                 ("name", str call.name);
-                                 ("arguments", str (json_to_string call.input));
-                               ] );
-                         ])
+                       (* lowerToolCall: a call replays as the type
+                          its tool is declared with now; custom
+                          calls carry raw text (the saved @options
+                          header is not in this layer, so toRaw
+                          writes a fresh line when needed). *)
+                       match List.assoc_opt call.name custom with
+                       | Some custom ->
+                           obj
+                             [
+                               ("id", str call.id);
+                               ("type", str "custom");
+                               ( "custom",
+                                 obj
+                                   [
+                                     ("name", str call.name);
+                                     ( "input",
+                                       str
+                                         (Ai_freeform.to_raw custom
+                                            (json_of_message call.input)
+                                            None) );
+                                   ] );
+                             ]
+                       | None ->
+                           obj
+                             [
+                               ("id", str call.id);
+                               ("type", str "function");
+                               ( "function",
+                                 obj
+                                   [
+                                     ("name", str call.name);
+                                     ( "arguments",
+                                       str (json_to_string call.input) );
+                                   ] );
+                             ])
                      tool_calls) );
             ]
       in
@@ -410,7 +480,7 @@ let text_content text marker =
             ];
         ]
 
-let lower_message_cached marker = function
+let lower_message_cached ?(custom = []) marker = function
   | System text -> obj [ ("role", str "system"); ("content", text_content text marker) ]
   | User text -> obj [ ("role", str "user"); ("content", text_content text marker) ]
   | Assistant { text; reasoning; tool_calls } ->
@@ -432,17 +502,41 @@ let lower_message_cached marker = function
                 Message.Array
                   (List.map
                      (fun call ->
-                       obj
-                         [
-                           ("id", str call.id);
-                           ("type", str "function");
-                           ( "function",
-                             obj
-                               [
-                                 ("name", str call.name);
-                                 ("arguments", str (json_to_string call.input));
-                               ] );
-                         ])
+                       (* lowerToolCall: a call replays as the type
+                          its tool is declared with now; custom
+                          calls carry raw text (the saved @options
+                          header is not in this layer, so toRaw
+                          writes a fresh line when needed). *)
+                       match List.assoc_opt call.name custom with
+                       | Some custom ->
+                           obj
+                             [
+                               ("id", str call.id);
+                               ("type", str "custom");
+                               ( "custom",
+                                 obj
+                                   [
+                                     ("name", str call.name);
+                                     ( "input",
+                                       str
+                                         (Ai_freeform.to_raw custom
+                                            (json_of_message call.input)
+                                            None) );
+                                   ] );
+                             ]
+                       | None ->
+                           obj
+                             [
+                               ("id", str call.id);
+                               ("type", str "function");
+                               ( "function",
+                                 obj
+                                   [
+                                     ("name", str call.name);
+                                     ( "arguments",
+                                       str (json_to_string call.input) );
+                                   ] );
+                             ])
                      tool_calls) );
             ]
       in
@@ -450,9 +544,9 @@ let lower_message_cached marker = function
   | User_content parts ->
       obj
         [ ("role", str "user"); ("content", lower_user_content marker parts) ]
-  | Assistant_content _ as message -> lower_message message
-  | Assistant_compaction _ as message -> lower_message message
-  | Effort_update _ as message -> lower_message message
+  | Assistant_content _ as message -> lower_message ~custom message
+  | Assistant_compaction _ as message -> lower_message ~custom message
+  | Effort_update _ as message -> lower_message ~custom message
   | Tool_result { id; content } ->
       obj
         [
@@ -463,7 +557,7 @@ let lower_message_cached marker = function
   | Tool_result_content _ as message ->
       (* The cache marker belongs to the tool-result part; with
          hoisted media it stays on the tool message text. *)
-      let base = lower_message message in
+      let base = lower_message ~custom message in
       (match (marker, base) with
        | Some _, Message.Object fields ->
            obj
@@ -480,14 +574,14 @@ let lower_message_cached marker = function
 
 (* lowerMessages: a tool result with media emits the tool message
    then a user message carrying the media parts. *)
-let lower_messages_cached marker = function
+let lower_messages_cached ?(custom = []) marker = function
   | Tool_result_content { content; _ } as message ->
       let media =
         List.filter
           (function Ai_core.Content_part.Media _ -> true | _ -> false)
           content
       in
-      lower_message_cached marker message
+      lower_message_cached ~custom marker message
       :: (if media = [] then []
           else
             [
@@ -497,7 +591,7 @@ let lower_messages_cached marker = function
                   ("content", lower_user_content None media);
                 ];
             ])
-  | message -> [ lower_message_cached marker message ]
+  | message -> [ lower_message_cached ~custom marker message ]
 
 let has_tool_history messages =
   List.exists
@@ -722,6 +816,7 @@ let cache_markers request =
     (message_markers, tool_markers)
 
 let body request =
+  let custom = custom_tools request.tools request.freeform_formats in
   let message_markers, tool_markers = cache_markers request in
   let fields =
     [
@@ -731,7 +826,7 @@ let body request =
           (List.concat
              (List.mapi
                 (fun index message ->
-                  lower_messages_cached
+                  lower_messages_cached ~custom
                     (Option.join (List.assoc_opt index message_markers))
                     message)
                 request.messages)) );
@@ -749,21 +844,65 @@ let body request =
             Message.Array
               (List.mapi
                  (fun index (tool : tool) ->
+                   (* lowerTool: custom when freeform resolves,
+                      else the JSON function tool. *)
+                   let lowered =
+                     match List.assoc_opt tool.name custom with
+                     | Some custom ->
+                         [
+                           ("type", str "custom");
+                           ( "custom",
+                             obj
+                               [
+                                 ("name", str tool.name);
+                                 ( "description",
+                                   str
+                                     (Ai_freeform.description
+                                        {
+                                          Ai_freeform.name = tool.name;
+                                          description = tool.description;
+                                          input_schema =
+                                            json_of_message tool.input_schema;
+                                          freeform = tool.freeform;
+                                          native = tool.native <> None;
+                                        }
+                                        custom) );
+                                 ( "format",
+                                   match Ai_freeform.grammar custom with
+                                   | Some (syntax, definition) ->
+                                       obj
+                                         [
+                                           ("type", str "grammar");
+                                           ( "grammar",
+                                             obj
+                                               [
+                                                 ("syntax", str syntax);
+                                                 ( "definition",
+                                                   str definition );
+                                               ] );
+                                         ]
+                                   | None ->
+                                       obj [ ("type", str "text") ] );
+                               ] );
+                         ]
+                     | None ->
+                         [
+                           ("type", str "function");
+                           ( "function",
+                             obj
+                               ([
+                                  ("name", str tool.name);
+                                  ("description", str tool.description);
+                                  ("parameters", tool.input_schema);
+                                ]
+                               @
+                               if supports_strict_mode request then
+                                 [ ("strict", Message.Bool false) ]
+                               else []) );
+                         ]
+                   in
                    obj
-                     ([
-                        ("type", str "function");
-                       ( "function",
-                         obj
-                           ([
-                              ("name", str tool.name);
-                              ("description", str tool.description);
-                              ("parameters", tool.input_schema);
-                            ]
-                           @
-                           if supports_strict_mode request then
-                             [ ("strict", Message.Bool false) ]
-                           else []) );
-                      ]
+                     (lowered
                      @
                      match List.nth_opt tool_markers index with
                      | Some (Some marker) -> [ ("cache_control", marker) ]
@@ -781,11 +920,20 @@ let body request =
           | None_choice -> str "none"
           | Required -> str "required"
           | Function name ->
-              obj
-                [
-                  ("type", str "function");
-                  ("function", obj [ ("name", str name) ]);
-                ]
+              (* lowerToolChoice: custom when the tool goes out
+                 custom. *)
+              if List.mem_assoc name custom then
+                obj
+                  [
+                    ("type", str "custom");
+                    ("custom", obj [ ("name", str name) ]);
+                  ]
+              else
+                obj
+                  [
+                    ("type", str "function");
+                    ("function", obj [ ("name", str name) ]);
+                  ]
         in
         fields @ [ ("tool_choice", value) ]
   in
@@ -924,10 +1072,15 @@ type tool_state = {
   mutable name : string option;
   input : Buffer.t;
   mutable started : bool;
+  (* A custom call: input holds the JSON fragment re-encoded
+     from the raw stream; it closes at finish. *)
+  mutable custom : bool;
 }
 
 type parser = {
   metadata_key : string;
+  (* OpenAIFreeform.tools(request) for this stream. *)
+  custom_tools : (string * Ai_freeform.custom) list;
   require_finish_reason : bool;
   include_raw : bool;
   mutable text_open : bool;
@@ -942,9 +1095,10 @@ type parser = {
 }
 
 let create_parser ?(metadata_key = "openai") ?(require_finish_reason = true)
-    ?(include_raw = false) () =
+    ?(include_raw = false) ?(custom_tools = []) () =
   {
     metadata_key;
+    custom_tools;
     require_finish_reason;
     include_raw;
     text_open = false;
@@ -1073,10 +1227,51 @@ let reasoning_delta delta =
       | Some _ as v -> v
       | None -> pick "reasoning_text")
 
-let finish_tool_events tool =
+let finish_tool_events parser tool =
   let id = Option.value tool.id ~default:"" in
   let name = Option.value tool.name ~default:"" in
-  let raw = Buffer.contents tool.input in
+  (* OpenAIFreeform.close: a custom call's JSON fragment closes
+     (stream_end delta), then settle parses the raw text; the
+     @options header lands in native metadata. A line that isn't
+     a JSON object stays raw and fails as malformed input. *)
+  let close_events, raw, native =
+    if not tool.custom then ([], Buffer.contents tool.input, None)
+    else
+      let custom = List.assoc_opt name parser.custom_tools in
+      let field =
+        match custom with
+        | Some custom -> custom.Ai_freeform.field
+        | None -> "input"
+      in
+      let streamed =
+        match Json.parse (Buffer.contents tool.input ^ Ai_freeform.stream_end) with
+        | Ok value -> (
+            match Json.find field value with
+            | Some (Json.String text) -> Some text
+            | _ -> None)
+        | Error _ -> None
+      in
+      let parsed =
+        Ai_freeform.parse custom (Option.value streamed ~default:"")
+      in
+      let native =
+        Option.map
+          (fun header ->
+            [ (parser.metadata_key, obj [ ("header", str header) ]) ])
+          parsed.Ai_freeform.header
+      in
+      ( [
+          Turn.Tool_input_delta
+            {
+              id;
+              name;
+              namespace = None;
+              text = Ai_freeform.stream_end;
+            };
+        ],
+        parsed.Ai_freeform.input,
+        native )
+  in
   (* ToolStream.finish: strict final parse, malformed local input
      is a tool-input-error event. *)
   let state =
@@ -1084,15 +1279,17 @@ let finish_tool_events tool =
   in
   match Ai_tool_stream.finish ~adapter:"openai-chat" state "0" () with
   | Error _ ->
-      [
-        Turn.Tool_input_end { id; name; namespace = None; native = None };
-        Turn.Tool_input_error { id; name; namespace = None; raw };
-      ]
+      close_events
+      @ [
+          Turn.Tool_input_end { id; name; namespace = None; native };
+          Turn.Tool_input_error { id; name; namespace = None; raw };
+        ]
   | Ok (_, events) ->
-      List.map
+      close_events
+      @ List.map
         (function
           | Ai_tool_stream.Input_end { id; name } ->
-              Turn.Tool_input_end { id; name; namespace = None; native = None }
+              Turn.Tool_input_end { id; name; namespace = None; native }
           | Ai_tool_stream.Input_error { id; name; raw } ->
               Turn.Tool_input_error { id; name; namespace = None; raw }
           | Ai_tool_stream.Call { id; name; input; provider_executed } ->
@@ -1124,7 +1321,7 @@ let finish_tool_events tool =
                      convert input);
                   providerExecuted =
                     (if provider_executed then Some true else None);
-                  native = None;
+                  native;
                 }
           | Ai_tool_stream.Input_start { id; name } ->
               Turn.Tool_input_start
@@ -1164,7 +1361,7 @@ let finish_events parser =
            { id = "reasoning-0"; text = None; native = None });
       parser.reasoning_open <- false
     end;
-    List.iter (fun tool -> List.iter push (finish_tool_events tool)) tools;
+    List.iter (fun tool -> List.iter push (finish_tool_events parser tool)) tools;
     Hashtbl.clear parser.tools;
     if parser.text_open then begin
       push (Turn.Text_end { id = "text-0"; text = None; native = None });
@@ -1335,6 +1532,7 @@ let step_inner parser payload =
                               name = None;
                               input = Buffer.create 64;
                               started = false;
+                              custom = false;
                             }
                           in
                           Hashtbl.replace parser.tools index t;
@@ -1348,14 +1546,40 @@ let step_inner parser payload =
                       Option.value (field "function" tool_json)
                         ~default:(Message.Object [])
                     in
-                    (match string_field "name" function_json with
+                    let custom_json = field "custom" tool_json in
+                    (match
+                       (match string_field "name" function_json with
+                        | Some _ as name -> name
+                        | None ->
+                            Option.bind custom_json (string_field "name"))
+                     with
                      | Some name when name <> "" ->
                          if tool.name = None then tool.name <- Some name
                      | _ -> ());
+                    (* Custom calls stream raw text; re-encode it
+                       as JSON arguments for the call's field
+                       (streamStart on opening, streamDelta
+                       after). *)
                     let fragment =
-                      Option.value
-                        (string_field "arguments" function_json)
-                        ~default:""
+                      match custom_json with
+                      | Some custom_json ->
+                          let raw =
+                            Option.value
+                              (string_field "input" custom_json)
+                              ~default:""
+                          in
+                          if tool.custom then Ai_freeform.stream_delta raw
+                          else begin
+                            tool.custom <- true;
+                            Ai_freeform.stream_start
+                              (Option.bind tool.name (fun name ->
+                                   List.assoc_opt name parser.custom_tools))
+                              raw
+                          end
+                      | None ->
+                          Option.value
+                            (string_field "arguments" function_json)
+                            ~default:""
                     in
                     (match (tool.id, tool.name) with
                      | Some id, Some name ->
@@ -1390,9 +1614,11 @@ let step_inner parser payload =
 let step parser payload =
   Turn.with_raw parser.include_raw payload (step_inner parser payload)
 
-let parse_sse ?metadata_key ?require_finish_reason ?include_raw body =
+let parse_sse ?metadata_key ?require_finish_reason ?include_raw
+    ?custom_tools body =
   let parser =
-    create_parser ?metadata_key ?require_finish_reason ?include_raw ()
+    create_parser ?metadata_key ?require_finish_reason ?include_raw
+      ?custom_tools ()
   in
   let payloads = Stream.parse_all ~include_done:true body in
   let rec go acc = function

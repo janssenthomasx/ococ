@@ -1372,6 +1372,9 @@ let body_of config (request : Session_runner.request) resolved =
             seed = RP.generation_int [ "seed" ] settings overlay;
             stop = RP.generation_stop settings overlay;
             reasoning_effort = effort_of resolved settings overlay;
+            freeform_formats =
+              Option.value resolved.model.capabilities.tools_freeform
+                ~default:[];
           }
     | Bedrock_mantle_messages ->
         let keep_effort_markers, frozen_effort =
@@ -2003,7 +2006,7 @@ let stream ?on_event ?(include_raw = false) config request =
             match
               Provider_transport.stream_openai
                 ~metadata_key:Provider_bedrock.mantle_metadata_key
-                ~include_raw transport_request ~on_event:emit
+                ~include_raw ~custom_tools transport_request ~on_event:emit
             with
             | Ok _ -> Ok ()
             | Error error -> Error (RP.error_of_transport error))

@@ -1010,11 +1010,11 @@ let of_provider_error (e : Provider_openai.error) =
          ~message:e.message ~code:e.code)
     ()
 
-let stream_openai ?metadata_key ?require_finish_reason ?include_raw request
-    ~on_event =
+let stream_openai ?metadata_key ?require_finish_reason ?include_raw
+    ?custom_tools request ~on_event =
   let parser =
     Provider_openai.create_parser ?metadata_key ?require_finish_reason
-      ?include_raw ()
+      ?include_raw ?custom_tools ()
   in
   let step payload =
     match Provider_openai.step parser payload with
