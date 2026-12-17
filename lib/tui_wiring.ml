@@ -995,7 +995,29 @@ let refresh_data state data =
   in
   match state.Tui_app.panel with
   | Some (kind, _) -> Tui_app.open_panel state kind
-  | None -> state
+  | None -> (
+      (* reactive DialogModel/DialogIntegration: fresh model and
+         integration snapshots rebuild the open dialog, keeping
+         the filter text and selection position *)
+      match state.Tui_app.dialog with
+      | Some ((Tui_app.Models | Tui_app.Connect) as kind, old) ->
+          let state = Tui_app.open_dialog state kind in
+          (match state.Tui_app.dialog with
+           | Some (kind, dialog) ->
+               let dialog =
+                 {
+                   dialog with
+                   Tui_dialog.filter = old.Tui_dialog.filter;
+                   selected =
+                     min old.Tui_dialog.selected
+                       (max 0
+                          (List.length (Tui_dialog.visible_options dialog)
+                          - 1));
+                 }
+               in
+               { state with Tui_app.dialog = Some (kind, dialog) }
+           | None -> state)
+      | _ -> state)
 
 (* --- terminal run loop --- *)
 
@@ -1016,7 +1038,7 @@ type hooks = {
   on_agent_selected : string -> unit;
   on_theme_selected : string -> unit;
   on_shell : string -> (unit, string) result;
-  on_connect_selected : string -> unit;
+  on_connect_selected : Tui_app.state -> string -> Tui_app.state;
   (* Connect executor: performs the action and returns the next
      state (attempt fed in, toast, dialog closed, model picker);
      on_connect_poll is the 500ms attempt poll tick, returning
@@ -1025,7 +1047,7 @@ type hooks = {
   on_connect_poll : Tui_app.state -> Tui_app.state * bool;
   on_setting_changed : string -> Tui_dialogs.setting_value -> unit;
   on_mcp_toggle : string -> unit;
-  on_mcp_sign_in : string -> unit;
+  on_mcp_sign_in : Tui_app.state -> string -> Tui_app.state;
   on_debug_copy : string -> bool;
   on_rename_submit : string -> string -> (unit, string) result;
   on_session_delete : string -> (unit, string) result;
@@ -1092,12 +1114,12 @@ let default_hooks =
     on_agent_selected = (fun _ -> ());
     on_theme_selected = (fun _ -> ());
     on_shell = (fun _ -> Ok ());
-    on_connect_selected = (fun _ -> ());
+    on_connect_selected = (fun state _ -> state);
     on_connect_action = (fun state _ -> state);
     on_connect_poll = (fun state -> (state, false));
     on_setting_changed = (fun _ _ -> ());
     on_mcp_toggle = (fun _ -> ());
-    on_mcp_sign_in = (fun _ -> ());
+    on_mcp_sign_in = (fun state _ -> state);
     on_debug_copy = (fun text -> Tui_effects.copy_to_clipboard text);
     on_rename_submit = (fun _ _ -> Ok ());
     on_session_delete = (fun _ -> Ok ());
@@ -2760,7 +2782,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              hooks.on_theme_selected value;
              loop ()
          | Connect_selected value ->
-             hooks.on_connect_selected value;
+             state := hooks.on_connect_selected !state value;
              loop ()
          | ( Connect_method_selected _ | Connect_key_submit _
            | Connect_account_activate _ | Connect_account_rename _
@@ -2793,7 +2815,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              state := Tui_app.mcp_settled !state name;
              loop ()
          | Mcp_sign_in integration ->
-             hooks.on_mcp_sign_in integration;
+             state := hooks.on_mcp_sign_in !state integration;
+             let next, active = hooks.on_connect_poll !state in
+             state := next;
+             connect_polling := active;
              loop ()
          | Debug_copy text ->
              if not (hooks.on_debug_copy text) then

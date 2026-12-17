@@ -222,7 +222,7 @@ let dialog ?integration_id ?theme ?color_enabled list =
       (rows ?integration_id list)
   in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
-    ~title:dialog_title ~title_placeholder:dialog_title
+    ~title:dialog_title ~title_placeholder:"Search"
     ~empty_view:empty_text options
 
 (* autoConnect: existing credentials open account management,
@@ -424,7 +424,7 @@ let accounts_dialog ?theme ?color_enabled ~new_designs ?deleting
     else [ (delete_action_title ~new_designs, delete_key) ]
   in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
-    ~title:integration.name ~title_placeholder:integration.name
+    ~title:integration.name ~title_placeholder:"Search"
     ~current:selected ~footer_actions options
 
 (* selectMethod DialogSelect: filter only in the legacy design. *)
@@ -433,12 +433,13 @@ let method_dialog ?theme ?color_enabled ~new_designs integration choices =
   let options =
     List.map
       (fun choice ->
-        Tui_dialog.make_item ~value:(method_value choice.method_)
+        Tui_dialog.make_item
+          ~value:(choice.integration.id ^ "\n" ^ method_value choice.method_)
           ~title:(method_title choice.method_) ())
       choices
   in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands ~title
-    ~title_placeholder:title ~render_filter:(not new_designs) options
+    ~title_placeholder:"Search" ~render_filter:(not new_designs) options
 
 type open_action =
   | Open_key of choice
@@ -1412,7 +1413,7 @@ let oauth_form integration_id method_id =
             ~default:(Json.String "https://gitlab.com")
             ~key:"instanceUrl" "string";
         ]
-  | "snowflake-cortex", "browser" ->
+  | "snowflake-cortex", ("browser" | "key") ->
       Some
         [
           Auth_login.form_field ~required:true ~title:"Snowflake account"
@@ -1475,7 +1476,20 @@ let builtin_integrations ~connections_of =
                   Auth_login.Env_method { names = method_.env_names }
               | Provider_plugins.Key ->
                   Auth_login.Key_method
-                    { label = method_.label; form = None }
+                    {
+                      label = method_.label;
+                      form =
+                        (match method_.form with
+                         | [] -> oauth_form plugin.integration_id "key"
+                         | fields ->
+                             Some
+                               (List.map
+                                  (fun (field : Provider_plugins.form_field) ->
+                                    Auth_login.form_field ~title:field.title
+                                      ~required:field.required ~key:field.key
+                                      "string")
+                                  fields));
+                    }
               | Provider_plugins.Oauth ->
                   Auth_login.OAuth_method
                     {

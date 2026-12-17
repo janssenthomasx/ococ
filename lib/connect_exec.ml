@@ -35,6 +35,8 @@ type pending = {
 
 type t = {
   env : env;
+  mutable on_connected_override :
+    (string -> Tui_app.state -> Tui_app.state) option option;
   mutable pending : pending option;
   mutable answers : (string * string * (string * Json.t) list) option;
   mutable before_ids : string list;
@@ -44,6 +46,7 @@ type t = {
 let create env =
   {
     env;
+    on_connected_override = None;
     pending = None;
     answers = None;
     before_ids = [];
@@ -51,6 +54,12 @@ let create env =
   }
 
 let integrations t = t.env.integrations ()
+
+(* Entry points differ: provider.connect/model dialog return to
+   the model picker, MCP sign-in returns to DialogMcp, the prompt
+   warning just closes. The caller sets the return per entry. *)
+let set_on_connected t on_connected =
+  t.on_connected_override <- Some on_connected
 let polling t = t.pending <> None
 
 let toast state variant message =
@@ -90,7 +99,11 @@ let connected t state integration_id =
   let state =
     toast (Tui_app.close_connect state) Tui_screens.Toast_success message
   in
-  match t.env.on_connected with
+  match
+    match t.on_connected_override with
+    | Some override -> override
+    | None -> t.env.on_connected
+  with
   | Some on_connected -> on_connected integration_id state
   | None -> state
 

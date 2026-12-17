@@ -247,7 +247,8 @@ let () =
     Tui_app.create ~width:120 ~height:30 ~integrations:builtins tui
   in
   let state, action = Tui_app.dispatch_slash state "connect" in
-  assert (action = Tui_app.Continue && Tui_app.dialog_open state);
+  assert (
+    action = Tui_app.Connect_selected "" && Tui_app.dialog_open state);
   let state2, _ = Tui_app.dispatch_slash state "login" in
   assert (Tui_app.dialog_open state2);
   let rendered =

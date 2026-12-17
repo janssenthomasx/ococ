@@ -172,7 +172,7 @@ let is_setting_option item =
 
 let visible_options (state : state) =
   let enabled = List.filter (fun item -> not item.disabled) state.options in
-  if state.skip_filter then enabled
+  if state.skip_filter || not state.render_filter then enabled
   else if state.filter = "" then
     match state.kind with
     | Commands ->
@@ -873,11 +873,12 @@ let step (state : state) key =
       match selected_option state with
       | None -> (state, Continue)
       | Some item -> (state, Select (strip_suggested item.value)))
-  | Backspace ->
+  | Backspace when state.render_filter ->
       ({ state with filter = drop_last_char state.filter; selected = 0; navigated = true }, Continue)
-  | Char text ->
+  | Char text when state.render_filter ->
       ({ state with filter = state.filter ^ text; selected = 0; navigated = true }, Continue)
-  | Left | Right | Ctrl_r | Ctrl_d | Tab | Other -> (state, Continue)
+  | Backspace | Char _ | Left | Right | Ctrl_r | Ctrl_d | Tab | Other ->
+      (state, Continue)
 
 (* Outside a dialog: ctrl+p opens the palette; leader ctrl+x then a
    key runs the bound command (config/keybind.ts). *)

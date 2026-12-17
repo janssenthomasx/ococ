@@ -162,6 +162,7 @@ type state = {
   workspace_removing : string option;
   experiments_saving : bool;
   connect_view : connect_view option;
+  model_integration : string option; (* DialogModel integrationID *)
   (* feature dialogs (dialog-go-upsell, btw, goal, dialog-execute,
      dialog-alert, dialog-export-*, dialog-workspace-file-changes):
      caller-fed snapshots, app layer owns keys/actions *)
@@ -706,6 +707,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       workspace_removing = None;
       experiments_saving = false;
       connect_view = None;
+      model_integration = None;
       go_selected = "subscribe";
     go_reset = None;
       go_attempt = None;
@@ -1114,8 +1116,25 @@ let open_dialog state kind =
               not (model.free && model.provider_id = "opencode"))
             state.models
         in
-        Tui_dialog.model_dialog ~theme ~color_enabled ?current ~connected
-          state.models
+        let models =
+          match state.model_integration with
+          | None -> state.models
+          | Some integration ->
+              let filtered =
+                List.filter
+                  (fun (model : Tui_dialog.model_entry) ->
+                    model.provider_id = integration
+                    || (integration = "opencode"
+                       && model.provider_id = "opencode-go"))
+                  state.models
+              in
+              (* dialog-model.tsx: an integration with no provider
+                 (web search key) falls back to every model *)
+              if filtered = [] then state.models else filtered
+        in
+        Tui_dialog.model_dialog ~theme ~color_enabled ?current
+          ~connected:(connected || state.model_integration <> None)
+          models
     | Agents ->
         Tui_dialog.agent_dialog ~theme ~color_enabled
           ~current:tui.Tui.agent state.agents
@@ -1935,11 +1954,13 @@ let rec dispatch_command state command =
   | "session.find" ->
       (set_toast state (Some "Find in session"), Continue)
   | "command.palette.show" -> (open_dialog state Palette, Continue)
-  | "model.list" -> (open_dialog state Models, Continue)
+  | "model.list" ->
+      (open_dialog { state with model_integration = None } Models, Continue)
   | "agent.list" -> (open_dialog state Agents, Continue)
   | "session.list" -> (open_dialog state Sessions, Continue)
   | "theme.switch" -> (open_dialog state Themes, Continue)
-  | "provider.connect" -> (open_dialog state Connect, Continue)
+  | "provider.connect" ->
+      (open_dialog state Connect, Connect_selected "")
   | "docs.open" -> (state, Open_url "https://opencode.ai/docs")
   | "app.console" ->
       toggle_console ();
@@ -2431,9 +2452,9 @@ let open_connect_accounts state integration =
        (Connect_accounts
           { integration_id = integration.id; dialog; deleting = None }))
 
-let open_connect_methods state integration =
+let open_connect_methods ?choices state integration =
   let members = Connect.members integration state.integrations in
-  let choices = Connect.choices members in
+  let choices = Option.value choices ~default:(Connect.choices members) in
   match choices with
   | [ choice ] -> open_connect_method state choice
   | _ ->
@@ -2460,6 +2481,13 @@ let open_connect_integration state integration_id =
       if credentials <> [] then
         (open_connect_accounts state integration, Continue)
       else open_connect_methods state integration
+
+(* DialogIntegration autoConnect (MCP sign-in): credentials open
+   account management, otherwise straight to method selection. *)
+let open_connect_auto state integration_id =
+  match connect_integration state integration_id with
+  | None -> (state, Connect_selected integration_id)
+  | Some _integration -> open_connect_integration state integration_id
 
 let select_dialog state kind value =
   let state = close_dialog state in
@@ -2697,6 +2725,39 @@ let select_dialog state kind value =
                  dialog 0
            | None -> (state, Continue))
       | _ -> (state, Continue))
+
+(* dialog-model.tsx openAfterSignIn: google-ai-plan preset selects
+   gemini-4-hydrogen/high when available, else the model picker
+   filtered to the integration just connected. *)
+let open_after_sign_in state integration_id =
+  let preset =
+    if integration_id = "google-ai-plan" then
+      List.find_opt
+        (fun (model : Tui_dialog.model_entry) ->
+          model.provider_id = integration_id
+          && model.model_id = "gemini-4-hydrogen")
+        state.models
+    else None
+  in
+  match preset with
+  | Some _ ->
+      let state, _ =
+        select_dialog
+          { state with model_integration = Some integration_id }
+          Models (integration_id ^ "/gemini-4-hydrogen")
+      in
+      let variants =
+        Option.value
+          (List.assoc_opt (integration_id ^ "/gemini-4-hydrogen")
+             state.model_variants)
+          ~default:[]
+      in
+      if List.mem "high" variants then set_variant state (Some "high")
+      else state
+  | None ->
+      open_dialog
+        { state with model_integration = Some integration_id }
+        Models
 
 (* --- submit / turn passthrough --- *)
 
@@ -3602,7 +3663,7 @@ let connect_form_dialog state form (field : Auth_login.form_field) =
     let dialog =
       Tui_dialog.create ~theme:tui.Tui.theme
         ~color_enabled:tui.Tui.color_enabled ~kind:Tui_dialog.Commands
-        ~title ~title_placeholder:title options
+        ~title ~title_placeholder:"Search" options
     in
     { dialog with Tui_dialog.selected = form.cf_selected }
   in
@@ -3773,9 +3834,20 @@ let step_connect_view state view key =
                          | Connect.Open_status_url url ->
                              (state, Connect_oauth_open url)
                          | Connect.Reconnect member_id -> (
-                             match connect_integration state member_id with
+                             match connect_integration state integration_id with
                              | Some integration ->
-                                 open_connect_methods state integration
+                                 let members =
+                                   Connect.members integration
+                                     state.integrations
+                                 in
+                                 let choices =
+                                   Connect.choices members
+                                   |> List.filter (fun choice ->
+                                          choice.Connect.integration.id
+                                          = member_id)
+                                 in
+                                 open_connect_methods ~choices state
+                                   integration
                              | None -> (state, Continue))
                          | Connect.Activate credential_id ->
                              (state, Connect_account_activate credential_id)
@@ -3806,7 +3878,8 @@ let step_connect_view state view key =
                   (match
                      List.find_opt
                        (fun choice ->
-                         Connect.method_value choice.Connect.method_
+                         choice.Connect.integration.id ^ "\n"
+                         ^ Connect.method_value choice.Connect.method_
                          = value)
                        choices
                    with
@@ -7926,6 +7999,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     }
                     Rename,
                   Continue ))
+        | Some (Models, _dialog)
+          when bound state "model.dialog.provider" event ->
+            dispatch_command state "provider.connect"
         | Some (Models, dialog)
           when bound state "model.dialog.favorite" event -> (
             (* dialog-model.tsx footer action ctrl+f toggleFavorite *)

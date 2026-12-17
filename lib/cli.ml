@@ -2023,7 +2023,7 @@ type context = {
   mutable config_entries : Config_load.entry list;
   wired : Store_wiring.t option;
   store : Session_store.t;
-  credentials : Credential.store;
+  mutable credentials : Credential.store;
   mutable catalog : Models_catalog.catalog;
   mutable connected : bool;
   mutable connected_ids : string list;
@@ -8684,6 +8684,42 @@ let config_reload_hook :
     option ref =
   ref None
 
+(* Credential changes during the session (connect/delete) must
+   reach the model catalog immediately: connected() syncs
+   integration/model/provider in the original. *)
+let refresh_connected ctx =
+  (* wired credential writes replace the store object; ctx held
+     the load-time snapshot, so new sign-ins were invisible *)
+  (match ctx.wired with
+   | Some wired -> ctx.credentials <- Store_wiring.credentials wired
+   | None -> ());
+  ctx.connected_ids <-
+    List.sort_uniq String.compare
+      (List.map
+         (fun (entry : Credential.entry) -> entry.integration_id)
+         (Credential.all ctx.credentials));
+  ctx.connected <- List.mem Free_models.provider_id ctx.connected_ids;
+  (* the load-time free transform disabled paid opencode models
+     while signed out; signing in/out mid-session flips them *)
+  ctx.catalog <-
+    if ctx.connected then
+      List.map
+        (fun (snapshot : Models_catalog.snapshot) ->
+          if snapshot.provider.id = Free_models.provider_id then
+            {
+              snapshot with
+              models =
+                List.map
+                  (fun (model : Models_catalog.model_info) ->
+                    { model with enabled = true })
+                  snapshot.models;
+            }
+          else snapshot)
+        ctx.catalog
+    else
+      Free_models.prepare ~getenv:Sys.getenv_opt ~connected:false
+        ctx.catalog
+
 let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let ctx = load_context ~defer_plugins:true ~defer_catalog:true () in
   (* plugin/context.tsx: external TUI plugins activate
@@ -8891,7 +8927,6 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
      safe for concurrent builds) *)
   let build_data_mutex = Mutex.create () in
   let build_data_inner ?(light = false) () =
-    (* a /connect sign-in since startup surfaces its models here *)
     ctx.refresh_connected ();
     let started = Unix.gettimeofday () in
     let result =
@@ -9033,6 +9068,40 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                         (Tui_wiring.load_pinned ()))
                | Error _ -> ());
               result);
+          on_connect_selected =
+            (fun state _value ->
+              (* provider.connect entry: return to the model
+                 picker after sign-in, refresh the integration
+                 snapshot the dialog just opened with *)
+              (match connect_executor with
+               | Some executor ->
+                   Connect_exec.set_on_connected executor
+                     (Some
+                        (fun integration_id state ->
+                          Tui_app.open_after_sign_in state integration_id));
+                   Tui_app.set_integrations state
+                     (Connect_exec.integrations executor)
+                   |> fun state -> Tui_app.open_dialog state Tui_app.Connect
+               | None -> state));
+          on_mcp_sign_in =
+            (fun state integration ->
+              match connect_executor with
+              | Some executor ->
+                  Connect_exec.set_on_connected executor
+                    (Some
+                       (fun _integration_id state ->
+                         Tui_app.open_dialog state Tui_app.Mcps));
+                  let state =
+                    Tui_app.set_integrations state
+                      (Connect_exec.integrations executor)
+                  in
+                  let state, action =
+                    Tui_app.open_connect_auto state integration
+                  in
+                  (match action with
+                   | Tui_app.Continue -> state
+                   | action -> Connect_exec.handle executor state action)
+              | None -> state);
           on_connect_action =
             (fun state action ->
               match connect_executor with
@@ -9275,9 +9344,132 @@ let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
           (Credential.all credentials))
     |> List.filter (fun id -> not (List.mem id known))
   in
+  (* models-dev.ts: every catalog provider with environment
+     variables registers key + env methods; provider plugins then
+     update/remove (github-copilot removes key, bedrock/vertex
+     narrow env and add external, google renames to Gemini API
+     key). Builtin plugin rows must not lose the catalog methods:
+     OpenAI sign-in sat beside no API key entry before this. *)
+  let merge_catalog_methods (item : Auth_login.integration) =
+    let snapshot =
+      List.find_opt
+        (fun (snap : Models_catalog.snapshot) ->
+          snap.provider.id = item.id)
+        catalog
+    in
+    let has_key =
+      List.exists
+        (function Auth_login.Key_method _ -> true | _ -> false)
+        item.methods
+    in
+    let has_env =
+      List.exists
+        (function Auth_login.Env_method _ -> true | _ -> false)
+        item.methods
+    in
+    let methods =
+      if item.id = "google" then
+        List.map
+          (function
+            | Auth_login.Key_method key ->
+                Auth_login.Key_method
+                  { key with label = Some "Gemini API key" }
+            | method_ -> method_)
+          item.methods
+      else item.methods
+    in
+    let methods =
+      match snapshot with
+      | Some snap when snap.environment <> [] && not has_key
+                       && item.id <> "github-copilot" ->
+          methods
+          @ [
+              Auth_login.Key_method
+                {
+                  label =
+                    (match item.id with
+                     | "google" -> Some "Gemini API key"
+                     | "amazon-bedrock" -> Some "Bedrock API key"
+                     | _ -> None);
+                  form = None;
+                };
+            ]
+      | _ -> methods
+    in
+    let methods =
+      match snapshot with
+      | Some snap when snap.environment <> [] && not has_env ->
+          methods
+          @ [
+              Auth_login.Env_method
+                {
+                  names =
+                    (match item.id with
+                     | "amazon-bedrock" -> [ "AWS_BEARER_TOKEN_BEDROCK" ]
+                     | "google-vertex" -> [ "GOOGLE_VERTEX_API_KEY" ]
+                     | _ -> snap.environment);
+                };
+            ]
+      | _ -> methods
+    in
+    let methods =
+      match item.id with
+      | "amazon-bedrock"
+        when not
+               (List.exists
+                  (function
+                    | Auth_login.External_method { id; _ } ->
+                        id = "aws-profile"
+                    | _ -> false)
+                  methods) ->
+          methods
+          @ [
+              Auth_login.External_method
+                {
+                  id = "aws-profile";
+                  label = "AWS profile (SSO or named profile)";
+                  form =
+                    Some
+                      [
+                        Auth_login.form_field ~required:true
+                          ~title:"AWS profile" ~custom:true
+                          ~key:"profile" "string";
+                      ];
+                };
+            ]
+      | "google-vertex"
+        when not
+               (List.exists
+                  (function
+                    | Auth_login.External_method _ -> true | _ -> false)
+                  methods) ->
+          methods
+          @ [
+              Auth_login.External_method
+                {
+                  id = "adc";
+                  label =
+                    "Google Cloud credentials (gcloud auth or environment)";
+                  form =
+                    Some
+                      [
+                        Auth_login.form_field ~required:true
+                          ~title:"Google Cloud project" ~custom:true
+                          ~key:"project" "string";
+                      ];
+                };
+            ]
+      | _ -> methods
+    in
+    let name =
+      if item.id = "google" then "Gemini API key" else item.name
+    in
+    { item with Auth_login.name; methods }
+  in
   Cli_wire.auth_integrations ~entries ~credentials
-    (builtin
-    @ List.map
+    (List.map merge_catalog_methods
+       (builtin
+       @ List.map
         (fun id ->
           {
             Auth_login.id;
@@ -9290,9 +9482,10 @@ let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
               ];
             connections = connections id;
           })
-        extra_ids)
+          extra_ids))
 
 let auth_integrations ctx =
+  refresh_connected ctx;
   auth_integrations_of ~activated:!integrations_activated ~config:ctx.config ~entries:ctx.config_entries
     ~catalog:ctx.catalog ~credentials:ctx.credentials
 
@@ -9418,6 +9611,30 @@ let auth_http_json ~url ~body ~headers =
               (String.length payload))
        with _ -> ());
       Unix.close stdin_write;
+      let text = read_fd_all stdout_read in
+      Unix.close stdout_read;
+      let _, status = Unix.waitpid [] pid in
+      (match status with
+       | Unix.WEXITED 0 -> (
+           match Json.parse text with
+           | Ok json -> Ok json
+           | Error _ -> Error text)
+       | _ -> Error (if text = "" then "request failed" else text))
+
+let auth_http_get_json ~url ~headers =
+  let args =
+    [ "curl"; "-sS"; "--max-time"; "30"; url; "-H"; "accept: application/json" ]
+    @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers
+  in
+  let stdout_read, stdout_write = Unix.pipe () in
+  match Unix.fork () with
+  | 0 ->
+      Unix.dup2 stdout_write Unix.stdout;
+      List.iter Unix.close [ stdout_read; stdout_write ];
+      (try Unix.execvp "curl" (Array.of_list args) with _ -> ());
+      exit 127
+  | pid ->
+      Unix.close stdout_write;
       let text = read_fd_all stdout_read in
       Unix.close stdout_read;
       let _, status = Unix.waitpid [] pid in
@@ -9827,18 +10044,58 @@ let auth_client ctx : Auth_login.client =
                                ~default:0
                             * 1000)
                         in
+                        (* credential(): user + orgs, org choice,
+                           account/email/org metadata + label *)
+                        let headers =
+                          [ ("authorization", "Bearer " ^ access) ]
+                        in
+                        let user =
+                          auth_http_get_json
+                            ~url:(Connect.console_user_url ~server)
+                            ~headers
+                        in
+                        let orgs_json =
+                          auth_http_get_json
+                            ~url:(Connect.console_orgs_url ~server)
+                            ~headers
+                        in
+                        let orgs =
+                          match orgs_json with
+                          | Ok (Json.Array items) ->
+                              List.filter_map
+                                (fun item ->
+                                  match
+                                    ( json_string item "id",
+                                      json_string item "name" )
+                                  with
+                                  | Some id, Some name -> Some (id, name)
+                                  | _ -> None)
+                                items
+                          | _ -> []
+                        in
+                        let account_id, email =
+                          match user with
+                          | Ok json ->
+                              ( Option.value (json_string json "id")
+                                  ~default:"",
+                                Option.value (json_string json "email")
+                                  ~default:"" )
+                          | Error _ -> ("", "")
+                        in
                         let metadata =
-                          [
-                            ("server", Json.String server);
-                          ]
-                          @
-                          match json_string json "org_id" with
-                          | Some org_id ->
-                              [ ("orgID", Json.String org_id) ]
-                          | None -> []
+                          match
+                            Connect.console_choose_org
+                              ~org_id:(json_string json "org_id") orgs
+                          with
+                          | Ok org ->
+                              Connect.console_credential_metadata ~server
+                                ~account_id ~email ~org
+                          | Error _ ->
+                              [ ("server", Json.String server) ]
                         in
                         (match
                            auth_credential_create ctx
+                             ?label:(Connect.console_label metadata)
                              ~integration_id:Connect.console_integration_id
                              (Credential.OAuth
                                 {
@@ -9945,9 +10202,9 @@ let build_connect_executor ctx =
       activate_credential = auth_credential_activate ctx;
       on_connected =
         Some
-          (fun _integration_id state ->
+          (fun integration_id state ->
             ctx.refresh_connected ();
-            Tui_app.open_dialog state Tui_app.Models);
+            Tui_app.open_after_sign_in state integration_id);
       now_ms =
         (fun () -> int_of_float (Unix.gettimeofday () *. 1000.));
     }
