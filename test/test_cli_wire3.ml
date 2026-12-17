@@ -295,6 +295,8 @@ let () =
         };
       finish = { Turn.reason = Turn.Stop; detail = None; raw = None };
       invalid = [];
+      time_first_token = None;
+      time_streamed = None;
     }
   in
   let settled = Tool_loop.settle_turn context turn in

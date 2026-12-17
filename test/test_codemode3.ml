@@ -249,7 +249,15 @@ let () =
     "const res = await fetch('opencode:///api/health'); await \
      tools.job({ value: 1 }); return [await res.text(), res.status]"
   in
-  let api _url = Ok (Message.String "{\"ok\":true}") in
+  let api (_request : CE.api_request) =
+    Ok
+      {
+        CE.api_status = 200;
+        api_status_text = "OK";
+        api_response_headers = [];
+        api_response_body = "{\"ok\":true}";
+      }
+  in
   let program =
     CE.make_program ~entries ~handler:job_handler ~api ~run_id:"h"
       ~snapshot_hooks:[ ("fetch", fetch_hook) ] fetch_code

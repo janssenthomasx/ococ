@@ -488,10 +488,12 @@ let () =
   assert (!cancelled2 = 2);
 
   (* ---------- limits/active time across resume, busy-loop suspend ---------- *)
+  let busy_calls = ref 0 in
   let handler =
     {
       Codemode_exec.call_tool =
         (fun _ input ->
+          incr busy_calls;
           Ok (Message.Object [ ("value", Message.Int (int_field input "value" * 2)) ]));
       agents = None;
     }
@@ -503,7 +505,8 @@ let () =
        (Date.now() - started < 100000) {} return 'done'"
   in
   let running = run_async program in
-  Thread.delay 0.3;
+  wait_until "busy step" (fun () -> !busy_calls = 1);
+  Thread.delay 0.15;
   let state = suspended_state (Codemode_exec.suspend_program program) in
   assert (state.active_ms >= 100);
   ignore (suspended_run_state (join_result "busy suspended" running));
@@ -605,10 +608,16 @@ let () =
   print_endline "section: fetch kind: GET idempotent, POST blocks";
   let api_calls = ref 0 in
   let api_gate = latch () in
-  let api _url =
+  let api (_request : Codemode_exec.api_request) =
     incr api_calls;
     if !api_calls = 1 then wait_latch api_gate;
-    Ok (Message.Object [ ("ok", Message.Bool true) ])
+    Ok
+      {
+        Codemode_exec.api_status = 200;
+        api_status_text = "OK";
+        api_response_headers = [];
+        api_response_body = "{\"ok\":true}";
+      }
   in
   let program =
     Codemode_exec.make_program ~entries ~handler ~api ~run_id:"fetch-get"
@@ -625,10 +634,16 @@ let () =
   ignore (suspended_run_state (join_result "fetch suspended" running));
   let api_calls2 = ref 0 in
   let api_gate2 = latch () in
-  let api2 _url =
+  let api2 (_request : Codemode_exec.api_request) =
     incr api_calls2;
     wait_latch api_gate2;
-    Ok (Message.Object [ ("ok", Message.Bool true) ])
+    Ok
+      {
+        Codemode_exec.api_status = 200;
+        api_status_text = "OK";
+        api_response_headers = [];
+        api_response_body = "{\"ok\":true}";
+      }
   in
   let program =
     Codemode_exec.make_program ~entries ~handler ~api:api2 ~run_id:"fetch-post"
