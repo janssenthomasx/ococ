@@ -1865,7 +1865,7 @@ let load_config_only () =
   let start = Sys.getcwd () in
   try
     let sources = Config_discovery.discover ~paths ~start () in
-    let loaded = Config_load.load ~paths ~sources ~start () in
+    let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
     (paths, loaded.Config_load.config, loaded.Config_load.entries)
   with _ -> (paths, Config.empty, [])
 
@@ -1875,7 +1875,7 @@ let load_context () =
   let config, config_entries =
     try
       let sources = Config_discovery.discover ~paths ~start () in
-      let loaded = Config_load.load ~paths ~sources ~start () in
+      let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
       (loaded.Config_load.config, loaded.Config_load.entries)
     with _ -> (Config.empty, [])
   in

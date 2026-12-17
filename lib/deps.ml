@@ -113,7 +113,7 @@ let first_run_message ?path () =
     @ List.map line optional_deps
     @ [
         Printf.sprintf
-          "  [%s] bun or node (optional) - codemode/plugin JS host"
+          "  [%s] bun or node (optional) - codemode/plugin JS host; bun also carries provider requests (free models need it)"
           (if js_ok then "installed" else "missing");
       ]
     @

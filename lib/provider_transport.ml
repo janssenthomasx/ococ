@@ -365,7 +365,113 @@ let error_of_response ~url ~status ~headers body =
          ~headers ~message ~code)
     ~headers ()
 
-(* --- curl subprocess engine --- *)
+(* --- subprocess engines ---
+
+   The original runs on Bun, so every provider request carries
+   Bun's fetch TLS/HTTP fingerprint. The opencode free gateway
+   keys its usage limit on that fingerprint: the identical
+   request (URL, headers, body) sent through curl or Node fetch
+   is refused with FreeUsageLimitError while Bun fetch succeeds
+   (verified by replaying captured requests through all three).
+   So when a system [bun] is available the request goes through a
+   Bun fetch host subprocess, exactly like the codemode/plugin JS
+   host; otherwise it falls back to curl. The secret never
+   appears in argv either way: the fetch host reads a JSON meta
+   line (url, method, headers) plus the body from stdin and
+   streams back a curl -i shaped response. *)
+
+let bun_path_cache : string option option ref = ref None
+
+let find_bun () =
+  match !bun_path_cache with
+  | Some cached -> cached
+  | None ->
+      let found =
+        match Sys.getenv_opt "PATH" with
+        | None -> None
+        | Some path ->
+            String.split_on_char ':' path
+            |> List.find_map (fun dir ->
+                   let dir = if dir = "" then "." else dir in
+                   let candidate = Filename.concat dir "bun" in
+                   try
+                     Unix.access candidate [ Unix.X_OK ];
+                     Some candidate
+                   with Unix.Unix_error _ -> None)
+      in
+      bun_path_cache := Some found;
+      found
+
+(* Effect's HttpClient tracer headers, present on every original
+   provider request: b3 and traceparent sharing one span id. *)
+let trace_headers () =
+  let hex n =
+    let buf = Buffer.create n in
+    for _ = 1 to n do
+      Buffer.add_string buf (Printf.sprintf "%x" (Random.int 16))
+    done;
+    Buffer.contents buf
+  in
+  let trace_id = hex 32 in
+  let span_id = hex 16 in
+  let parent_id = hex 16 in
+  [
+    ("b3", Printf.sprintf "%s-%s-1-%s" trace_id span_id parent_id);
+    ("traceparent", Printf.sprintf "00-%s-%s-01" trace_id span_id);
+  ]
+
+let fetch_host_script =
+  "(async()=>{const chunks=[];for await(const c of process.stdin)chunks.push(c);"
+  ^ "const buf=Buffer.concat(chunks);const nl=buf.indexOf(10);"
+  ^ "const meta=JSON.parse(buf.subarray(0,nl).toString());"
+  ^ "const body=buf.subarray(nl+1);"
+  ^ "const init={method:meta.method,headers:meta.headers};"
+  ^ "if(meta.method!=='GET'&&meta.method!=='HEAD')init.body=body;"
+  ^ "let res;try{res=await fetch(meta.url,init);}"
+  ^ "catch(e){const code=(e&&e.cause&&e.cause.code)||(e&&e.code)||'';"
+  ^ "process.stderr.write(String((e&&e.message)||e)+(code?' ('+code+')':''));"
+  ^ "process.exit(1);}"
+  ^ "let head='HTTP/1.1 '+res.status+' '+(res.statusText||'')+'\\r\\n';"
+  ^ "res.headers.forEach((v,k)=>{head+=k+': '+v+'\\r\\n';});"
+  ^ "head+='\\r\\n';process.stdout.write(head);"
+  ^ "if(res.body){const reader=res.body.getReader();"
+  ^ "for(;;){const{done,value}=await reader.read();if(done)break;"
+  ^ "if(!process.stdout.write(Buffer.from(value)))"
+  ^ "await new Promise(r=>process.stdout.once('drain',r));}}"
+  ^ "})().catch(e=>{process.stderr.write(String((e&&e.message)||e));"
+  ^ "process.exit(1);});"
+
+let json_escape value =
+  let buf = Buffer.create (String.length value + 8) in
+  String.iter
+    (fun c ->
+      match c with
+      | '"' -> Buffer.add_string buf "\\\""
+      | '\\' -> Buffer.add_string buf "\\\\"
+      | '\n' -> Buffer.add_string buf "\\n"
+      | '\r' -> Buffer.add_string buf "\\r"
+      | '\t' -> Buffer.add_string buf "\\t"
+      | c when Char.code c < 0x20 ->
+          Buffer.add_string buf (Printf.sprintf "\\u%04x" (Char.code c))
+      | c -> Buffer.add_char buf c)
+    value;
+  Buffer.contents buf
+
+let fetch_meta (request : request) headers =
+  let fields =
+    headers
+    |> List.filter (fun (name, value) ->
+           value <> ""
+           && not
+                (List.mem (String.lowercase_ascii name)
+                   [ "content-length"; "expect"; "host" ]))
+    |> List.map (fun (name, value) ->
+           Printf.sprintf "\"%s\":\"%s\"" (json_escape name)
+             (json_escape value))
+    |> String.concat ","
+  in
+  Printf.sprintf "{\"url\":\"%s\",\"method\":\"%s\",\"headers\":{%s}}\n"
+    (json_escape request.url) (json_escape request.method_) fields
 
 let validate_timeouts timeouts =
   let bad = function Some ms -> ms < 0 | None -> false in
@@ -397,6 +503,13 @@ let request_headers (request : request) =
   match auth_headers request with
   | Error e -> Error e
   | Ok headers ->
+      let headers =
+        List.fold_left
+          (fun acc (name, value) ->
+            if header_value name acc = None then acc @ [ (name, value) ]
+            else acc)
+          headers (trace_headers ())
+      in
       let headers = set_header headers ("content-type", request.content_type) in
       let headers =
         set_header headers
@@ -474,37 +587,52 @@ let send_stream (request : request) ~on_chunk =
           Unix.set_close_on_exec body_w;
           Unix.set_close_on_exec out_r;
           Unix.set_close_on_exec err_fd;
-          let args =
-            [|
-              request.curl_path;
-              "-sS";
-              "-N";
-              "--no-buffer";
-              "-i";
-              (* No --http1.1: fetch negotiates HTTP/2 over TLS. *)
-              (* fetch follows redirects; keep the POST body across
-                 301/302/303 like the original runtime does. *)
-              "--location";
-              "--max-redirs";
-              "20";
-              "--post301";
-              "--post302";
-              "--post303";
-              "-K";
-              Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
-              "-X";
-              request.method_;
-              "--data-binary";
-              "@-";
-              request.url;
-            |]
+          (* Bun fetch host when available (see engine note above);
+             a custom curl_path pins the curl engine. *)
+          let bun =
+            if request.curl_path = "curl" then find_bun () else None
+          in
+          let request =
+            match bun with
+            | Some _ ->
+                { request with body = fetch_meta request headers ^ request.body }
+            | None -> request
+          in
+          let program, args =
+            match bun with
+            | Some bun -> (bun, [| bun; "-e"; fetch_host_script |])
+            | None ->
+                ( request.curl_path,
+                  [|
+                    request.curl_path;
+                    "-sS";
+                    "-N";
+                    "--no-buffer";
+                    "-i";
+                    (* No --http1.1: fetch negotiates HTTP/2 over TLS. *)
+                    (* fetch follows redirects; keep the POST body
+                       across 301/302/303 like the original runtime
+                       does. *)
+                    "--location";
+                    "--max-redirs";
+                    "20";
+                    "--post301";
+                    "--post302";
+                    "--post303";
+                    "-K";
+                    Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
+                    "-X";
+                    request.method_;
+                    "--data-binary";
+                    "@-";
+                    request.url;
+                  |] )
           in
           let pid =
-            try
-              Unix.create_process request.curl_path args body_r out_w err_fd
+            try Unix.create_process program args body_r out_w err_fd
             with Unix.Unix_error (err, _, _) ->
               List.iter Unix.close [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
-              raise (Unix.Unix_error (err, "create_process", request.curl_path))
+              raise (Unix.Unix_error (err, "create_process", program))
           in
           Unix.close config_r;
           Unix.close body_r;

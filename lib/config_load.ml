@@ -415,12 +415,67 @@ let normalize_legacy value =
                 else None)
               valid
           in
+          (* v1/config/migrate.ts migrateStandardProvider: options
+             split into settings/headers/body (setCacheKey becomes
+             compatibility, enterpriseUrl drops), api becomes
+             settings.baseURL, npm becomes package. *)
+          let migrate_provider = function
+            | Json.Object fields ->
+                let options =
+                  match List.assoc_opt "options" fields with
+                  | Some (Json.Object options) -> options
+                  | _ -> []
+                in
+                let set_cache_key = List.assoc_opt "setCacheKey" options in
+                let settings =
+                  List.filter
+                    (fun (key, _) ->
+                      not
+                        (List.mem key
+                           [ "headers"; "body"; "setCacheKey"; "enterpriseUrl" ]))
+                    options
+                in
+                let settings =
+                  match List.assoc_opt "api" fields with
+                  | Some (Json.String api)
+                    when not (List.mem_assoc "baseURL" settings) ->
+                      settings @ [ ("baseURL", Json.String api) ]
+                  | _ -> settings
+                in
+                let kept =
+                  List.filter
+                    (fun (key, _) ->
+                      not (List.mem key [ "options"; "api"; "npm" ]))
+                    fields
+                in
+                let add key value fields =
+                  match value with
+                  | None -> fields
+                  | Some value -> fields @ [ (key, value) ]
+                in
+                let fields =
+                  kept
+                  |> add "package" (List.assoc_opt "npm" fields)
+                  |> add "compatibility"
+                       (Option.map
+                          (fun value ->
+                            Json.Object [ ("supportsPromptCacheKey", value) ])
+                          set_cache_key)
+                  |> add "settings"
+                       (if settings = [] then None
+                        else Some (Json.Object settings))
+                  |> add "headers" (List.assoc_opt "headers" options)
+                  |> add "body" (List.assoc_opt "body" options)
+                in
+                Json.Object fields
+            | value -> value
+          in
           List.filter_map
             (fun (name, value) ->
               let destination = provider_id name in
               if destination <> name && List.mem destination current then
                 None
-              else Some (destination, value))
+              else Some (destination, migrate_provider value))
             valid);
       (* agent + mode (mode forces primary) + small_model title agent *)
       let legacy_agents =
