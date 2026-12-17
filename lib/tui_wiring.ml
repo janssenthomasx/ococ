@@ -588,7 +588,25 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        placeholder text on terminals that mishandle its sequences. *)
     let prev_input_empty = ref true in
     let graphics_shown = ref false in
+    (* Spinner animation (spinner.tsx: braille frames, 80ms) runs
+       on a ticker thread while a turn drives synchronously, so
+       the glyph keeps moving between stream events; draw is
+       mutex-guarded against the drive thread's on_render.
+       Streaming renders are throttled to ~30fps (opentui frame
+       coalescing): token bursts otherwise repaint the full
+       transcript per token, which reads as stutter and churns
+       allocations. Forced draws always paint. *)
+    let draw_mutex = Mutex.create () in
+    let last_draw_at = ref 0. in
     let draw ?(force = false) () =
+      let now = Unix.gettimeofday () in
+      if (not force) && now -. !last_draw_at < 0.033 then ()
+      else begin
+      last_draw_at := now;
+      Mutex.lock draw_mutex;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock draw_mutex)
+        (fun () ->
       Notty_unix.Term.image term (Tui_app.image_of_state !state);
       (* Kitty/Sixel image preview rides over the cell frame; the
          Kitty image is deleted when the preview closes. *)
@@ -608,7 +626,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       if force || empty <> !prev_input_empty then
         Notty_unix.Term.refresh term;
       prev_input_empty := empty;
-      Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state)
+      Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state))
+      end
     in
     let reader = Tui_notty.create_input_reader term in
     (* embedded terminal pane: pty registry + output buffer fed
@@ -656,12 +675,30 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         in
         wait ()
       in
+      let animating = ref true in
+      let ticker =
+        Thread.create
+          (fun () ->
+            while !animating do
+              Thread.delay 0.08;
+              if !animating then begin
+                state := Tui_app.tick !state;
+                draw ~force:true ()
+              end
+            done)
+          ()
+      in
       let next, _ =
-        Tui_app.drive
-          ~on_render:(fun s ->
-            state := s;
-            draw ())
-          ~ask ~poll_interrupt ~transport !state prompt
+        Fun.protect
+          ~finally:(fun () ->
+            animating := false;
+            Thread.join ticker)
+          (fun () ->
+            Tui_app.drive
+              ~on_render:(fun s ->
+                state := s;
+                draw ())
+              ~ask ~poll_interrupt ~transport !state prompt)
       in
       state := next
     in

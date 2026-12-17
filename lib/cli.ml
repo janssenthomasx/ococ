@@ -2110,7 +2110,12 @@ let load_catalog (paths : Global_paths.t) =
            cache for the next start. *)
         ignore
           (Thread.create
-             (fun () -> ignore (Catalog_fetch.refresh fetch))
+             (fun () ->
+               ignore (Catalog_fetch.refresh fetch);
+               (* catalog JSON parse churn leaves the major heap
+                  mostly empty; compact so idle RSS returns the
+                  pages instead of holding ~70MB *)
+               Gc.compact ())
              ());
         base
       end
@@ -2202,6 +2207,7 @@ let load_context () =
      key and paid opencode models are disabled. *)
   let catalog =
     let base = Models_catalog.prepare (load_catalog paths) in
+    Gc.compact ();
     let overlaid, _configured = Models_catalog.apply_config base config in
     overlaid
   in

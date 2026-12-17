@@ -36,8 +36,51 @@ let attr_of_sgr current params =
   in
   go current params
 
+(* notty rejects control characters (tab included) with
+   Invalid_argument, and render lines can carry them from tool
+   output, paths (du-style "1.9G\t/path"), shell output or pasted
+   text. Expand tabs to the next multiple-of-8 stop (the VT tab
+   rule tui_feature uses) and drop other C0/C1 controls before
+   any segment reaches Notty.I.string. Column tracking counts
+   code points of the visible text so far in this line. *)
+let sanitize_segment ~col text =
+  let buf = Buffer.create (String.length text + 8) in
+  let col = ref col in
+  let i = ref 0 in
+  let n = String.length text in
+  while !i < n do
+    let c = text.[!i] in
+    if c = '\t' then begin
+      let spaces = 8 - (!col mod 8) in
+      Buffer.add_string buf (String.make spaces ' ');
+      col := !col + spaces;
+      incr i
+    end
+    else if Char.code c < 0x20 || c = '\127' then incr i
+    else if Char.code c >= 0xc2 && Char.code c < 0xe0 && !i + 1 < n
+            && Char.code text.[!i + 1] >= 0x80
+            && Char.code text.[!i + 1] < 0xa0 then
+      (* C1 control encoded as UTF-8 (U+0080..U+009F): drop *)
+      i := !i + 2
+    else begin
+      (* copy one UTF-8 code point *)
+      let len =
+        if Char.code c < 0x80 then 1
+        else if Char.code c < 0xe0 then 2
+        else if Char.code c < 0xf0 then 3
+        else 4
+      in
+      let len = min len (n - !i) in
+      Buffer.add_substring buf text !i len;
+      col := !col + 1;
+      i := !i + len
+    end
+  done;
+  (Buffer.contents buf, !col)
+
 let image_of_line line =
   let len = String.length line in
+  let col = ref 0 in
   let segments = ref [] in
   let attr = ref Notty.A.empty in
   (* Nested Tui_theme.style composition: an outer style wraps
@@ -53,9 +96,13 @@ let image_of_line line =
   let flush upto =
     if upto > !start then begin
       text_since_sgr := true;
-      segments :=
-        Notty.I.string !attr (String.sub line !start (upto - !start))
-        :: !segments
+      let text, next_col =
+        sanitize_segment ~col:!col
+          (String.sub line !start (upto - !start))
+      in
+      col := next_col;
+      if text <> "" then
+        segments := Notty.I.string !attr text :: !segments
     end
   in
   let rec scan i =
