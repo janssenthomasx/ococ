@@ -9,21 +9,28 @@
    (bear's ocaml-sci SA work), not here.
 
    Engine selection, [OPENCODE_TRANSPORT]:
-   - [auto] (default): sqrequest when found, else curl. A
-     sqrequest failure is final; there is no fallback retry.
+   - [auto] (default): sqrequest when found, else Bun fetch
+     host, else curl. A sqrequest failure before any response
+     chunk is delivered falls back to Bun (then curl) in
+     [Provider_transport.send_stream]; 0.1.13 removes the
+     fallback once sqrequest is proven.
    - [sqrequest]: sqrequest only; missing binary is an error
      surfaced through the curl-shaped failure path, never a
-     silent curl request (acceptance testing relies on this).
+     silent Bun/curl request (acceptance testing relies on
+     this: a green run proves no Bun was involved).
+   - [bun]: Bun fetch host only (curl if Bun is absent, as
+     before sqrequest existed).
    - [curl]: system curl only.
-   Unknown values (including the removed [bun]) behave as
-   [auto]. A custom [curl_path] in the request still pins the
-   curl engine, as before.
+   Unknown values behave as [auto]. A custom [curl_path] in
+   the request still pins the curl engine, as before.
 
    sqrequest discovery, in order: [$OPENCODE_SQREQUEST],
    a [sqrequest] binary next to the running executable
    (release layout), then PATH.
 
-   Wire contract: sqrequest runs in two modes.
+   Wire contract (aligned with the resident Bun fetch host
+   frame protocol, gap29-bunhost): sqrequest runs in two
+   modes.
    - Host mode (no arguments): resident, multiplexed.
      OCaml -> sqrequest: one JSON meta line
      [{"id":N,"url":...,"method":...,"headers":{...},
@@ -34,10 +41,11 @@
      "headers":{...}}], [{"id":N,"type":"chunk","len":M}]
      followed by M raw bytes, [{"id":N,"type":"end"}], or
      [{"id":N,"type":"error","message":...,"code":...}].
-     Demux by id, with per-request bounded queues.
+     Demux by id, per-request bounded queues, head-frame
+     fallback semantics: identical to the Bun host.
    - One-shot mode ([--curl-compat]): reads one meta line
-     (url/method/headers, the shape [fetch_meta] emits) plus
-     the raw body on stdin and
+     (url/method/headers, the shape [fetch_meta] already
+     emits for the Bun host) plus the raw body on stdin and
      streams a [curl -i]-shaped response (status line,
      headers, blank line, body) on stdout; fetch-level
      failure writes the message to stderr and exits 1.
@@ -46,14 +54,15 @@
      classification are shared across engines unchanged.
    Secrets never appear in argv in either mode. *)
 
-type mode = Auto | Sqrequest_only | Curl_only
+type mode = Auto | Sqrequest_only | Bun_only | Curl_only
 
-type engine = Sqrequest of string | Curl
+type engine = Sqrequest of string | Bun of string | Curl
 
 let mode_of_string = function
   | Some value -> (
       match String.lowercase_ascii (String.trim value) with
       | "sqrequest" -> Sqrequest_only
+      | "bun" -> Bun_only
       | "curl" -> Curl_only
       | _ -> Auto)
   | None -> Auto
@@ -89,33 +98,50 @@ let find () =
       if executable sibling then Some sibling
       else find_in_path "sqrequest")
 
+(* Test/retry seam: [Provider_transport] forces the fallback
+   engine for one retry after a pre-chunk sqrequest failure in
+   auto mode. Not part of the user-facing contract. *)
+let forced : engine option ref = ref None
+
 let last_engine : engine option ref = ref None
 
-let resolve ~curl_path =
+let resolve ~curl_path ~find_bun =
   let engine =
-    if curl_path <> "curl" then Curl
-    else
-      match mode () with
-      | Curl_only -> Curl
-      | Sqrequest_only -> (
-          match find () with
-          | Some path -> Sqrequest path
-          | None ->
-              (* Named but absent: still select sqrequest so the
-                 spawn failure is loud, never a silent curl
-                 request. *)
-              Sqrequest "sqrequest")
-      | Auto -> (
-          match find () with Some path -> Sqrequest path | None -> Curl)
+    match !forced with
+    | Some engine -> engine
+    | None ->
+        if curl_path <> "curl" then Curl
+        else
+          match mode () with
+          | Curl_only -> Curl
+          | Bun_only -> (
+              match find_bun () with Some bun -> Bun bun | None -> Curl)
+          | Sqrequest_only -> (
+              match find () with
+              | Some path -> Sqrequest path
+              | None ->
+                  (* Named but absent: still select sqrequest so
+                     the spawn failure is loud, never a silent
+                     Bun/curl request. *)
+                  Sqrequest "sqrequest")
+          | Auto -> (
+              match find () with
+              | Some path -> Sqrequest path
+              | None -> (
+                  match find_bun () with
+                  | Some bun -> Bun bun
+                  | None -> Curl))
   in
   last_engine := Some engine;
   engine
 
 let engine_name = function
   | Sqrequest _ -> "sqrequest"
+  | Bun _ -> "bun"
   | Curl -> "curl"
 
-(* --- host-mode frame codec (pure) --- *)
+(* --- host-mode frame codec (pure; shared with the Bun host
+   protocol so demux/fallback code can be reused verbatim) --- *)
 
 let json_escape value =
   let buf = Buffer.create (String.length value + 8) in
@@ -158,8 +184,8 @@ type response_frame =
 
 (* Parse one host->OCaml JSON line. Chunk payload bytes follow
    the line on the wire and are read by the caller using [len];
-   a per-request queue bound keeps RSS well under the 1G red
-   line. *)
+   the per-request queue bound (4MB in the Bun host) applies
+   unchanged, keeping RSS bounded well under the 1G red line. *)
 let parse_response_frame line =
   match Json.parse line with
   | Ok (Json.Object fields) -> (
@@ -178,8 +204,8 @@ let parse_response_frame line =
       match string_field "type" with
       | Some "head" ->
           let headers =
-            (* sqrequest emits [[k,v],..] pairs (a header may
-               repeat); accept the object form too. *)
+            (* Bun host and sqrequest emit [[k,v],..] pairs (a
+               header may repeat); accept the object form too. *)
             match List.assoc_opt "headers" fields with
             | Some (Json.Array pairs) ->
                 List.filter_map

@@ -68,6 +68,15 @@ let migration_error path =
      as a temporary transition escape hatch."
     path
 
+(* TUI variant: there is no legacy JS host for TUI plugins, so
+   no OPENCODE_PLUGIN_RUNTIME escape hatch is offered. *)
+let tui_migration_error path =
+  "JS/TS TUI plugin " ^ path
+  ^ " is not supported: opencode-fast 0.1.13 removed the Bun/Node "
+  ^ "plugin runtime. Migrate the plugin to OCaml: ship a compiled "
+  ^ "OCaml executable named \"tui\" in the plugin directory speaking "
+  ^ "the NDJSON TUI plugin protocol (see docs/PLUGIN-OCAML.md)."
+
 let source_error path =
   Printf.sprintf
     "OCaml plugin source %s must be compiled first: build it with \

@@ -10,7 +10,7 @@ Bun，系统不用安装 Bun/Node；工具调用用 OCaml；sqrequest 是
 
 | # | 依赖点 | 位置 | 现状 | OCaml 替代 | 顺序 |
 |---|---|---|---|---|---|
-| 1 | provider fetch（free 网关判 Bun 指纹） | `lib/provider_transport.ml` + `lib/sqrequest.ml` | **已落地**：Bun 引擎/池化 host/回退已删，auto 为 sqrequest→curl，sqrequest 失败不回退 | **sqrequest** | 1 |
+| 1 | provider fetch（free 网关判 Bun 指纹） | `lib/provider_transport.ml` fetch_host_script + `lib/bun_path.ml` | 每请求 spawn bun（bunhost 分支已做常驻池化） | **sqrequest**（本线接口层已接） | 1 |
 | 2 | Responses WebSocket host | `lib/responses_ws.ml` spawn_host | **已落地**：sqrequest `--ws` OCaml WS 客户端（masked 帧/分片重组/ping-pong，wss 走 Sq_tls），NDJSON 契约不变，无 sqrequest 时 HTTP fallback | — | 2 |
 | 3 | server plugin JS host | `lib/plugin_js.ml`（4310 行，host_script 内嵌 JS） | bun/node 子进程跑用户 JS/TS 插件 | **已落地（sqplugin）**：OCaml 插件独立进程 + 同一 NDJSON RPC（lib/plugin_ocaml.ml/plugin_sdk.ml，docs/PLUGIN-OCAML.md）；JS 入口默认明确迁移错误、不 spawn bun/node，OPENCODE_PLUGIN_RUNTIME=legacy 为过渡逃生口 | 3 |
 | 4 | TUI plugin JS host | `lib/tui_plugin_js.ml` find_runtime | bun/node 子进程 | **已落地（sqplugin）**：同 3，TUI OCaml 进程 + 现有 ready/dispatch/slot_render/cleanup 协议 | 3 |
@@ -26,25 +26,30 @@ cli.ml 里 `/$bunfs/` 等是原版错误文案复刻字符串，不是运行时�
 ## transport 接口层（本线已落地）
 
 - `lib/sqrequest.ml`：引擎解析 + 帧 codec。
-  `OPENCODE_TRANSPORT=auto|sqrequest|curl`，默认 auto：
-  sqrequest（`$OPENCODE_SQREQUEST` → exe 同目录 → PATH），
-  找不到才 curl；已删除的 `bun` 值同 auto。
+  `OPENCODE_TRANSPORT=auto|sqrequest|bun|curl`，默认 auto：
+  sqrequest（`$OPENCODE_SQREQUEST` → exe 同目录 → PATH）→
+  Bun → curl。无 sqrequest 二进制时行为与之前完全一致。
 - `Provider_transport.send_stream`：sqrequest 以
   `--curl-compat` one-shot 模式 spawn（meta 行+body 入、
-  curl -i 形状出），响应状态机/超时/错误分类与 curl
-  引擎共享。sqrequest 失败即最终失败，不回退重试；
-  `OPENCODE_TRANSPORT=sqrequest` 缺失即大声失败。
-- 常驻 host 帧协议（meta 行 id/url/method/headers/body_len
-  + 原始 body；cancel 帧；head/chunk(len 前缀)/end/error
-  JSON 行），codec 已在
-  `Sqrequest.request_frame/cancel_frame/parse_response_frame`；
-  host 模式 demux 需 per-request 有界队列保 RSS。
-- 密钥不进 argv（meta 经 stdin），与 curl 路径一致。
+  curl -i 形状出，与 Bun fetch host 同契约），响应状态机/
+  超时/错误分类三引擎共享。auto 下 sqrequest 在首 chunk
+  前失败（spawn 失败/fetch 错误/预 head 死亡）透明回退
+  Bun→curl 一次；已交付 chunk 后绝不重放。
+  `OPENCODE_TRANSPORT=sqrequest` 禁回退、缺失即大声失败，
+  供验收证明没偷用 Bun。0.1.13 移除回退与 Bun 引擎。
+- 常驻 host 帧协议与 gap29-bunhost 对齐（meta 行
+  id/url/method/headers/body_len + 原始 body；cancel 帧；
+  head/chunk(len 前缀)/end/error JSON 行），codec 已在
+  `Sqrequest.request_frame/cancel_frame/parse_response_frame`，
+  bunhost 的 demux/背压（8 并发、per-request 4MB 队列）/
+  预 head 回退语义可原样复用到 sqrequest host 模式，
+  RSS 有界。
+- 密钥不进 argv（meta 经 stdin），与 Bun/curl 路径一致。
 
 ## 0.1.13 去 Bun 验收标准
 
 环境：PATH 无 bun/node、~/.bun 不存在（或改名隔离）、
-`OPENCODE_TRANSPORT=sqrequest`。
+`OPENCODE_TRANSPORT=sqrequest`（禁回退）。
 
 1. iceman free 模型真实推理成功（never big-pickle），
    流式输出完整；title/compaction 等伴随请求同样走
