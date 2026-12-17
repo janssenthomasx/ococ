@@ -24,16 +24,10 @@ let truncate_locale max_length text =
   else if max_length <= 0 then ""
   else Tui.truncate (max_length - 1) text ^ "…"
 
-(* ui/file-path.tsx truncateFilePath (left truncation) *)
+(* ui/file-path.tsx truncateFilePath (segment-aware compaction,
+   Tui_util.truncate_file_path) *)
 let truncate_file_path max_length text =
-  if Tui.text_width text <= max_length then text
-  else if max_length <= 1 then Tui.truncate max_length text
-  else
-    let keep = max_length - 1 in
-    let rec drop s =
-      if Tui.text_width s <= keep then s else drop (String.sub s 1 (String.length s - 1))
-    in
-    "…" ^ drop text
+  Tui_util.truncate_file_path text max_length
 
 let wrap_words width text =
   if width <= 0 then [ text ]

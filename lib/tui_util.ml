@@ -1172,19 +1172,261 @@ let locale_number num =
   else if Float.is_integer num then string_of_int (int_of_float num)
   else string_of_float num
 
+(* Truncate to [width] visible cells. Render lines carry ANSI
+   SGR sequences (one per styled segment, e.g. each knight-rider
+   spinner cell); those bytes are zero-width and must pass
+   through untouched. The grapheme walk this replaces counted
+   escape parameters as visible cells, so truncating a styled
+   line cut it after a few cells -- at a point that moved with
+   the byte length of the current frame's colors -- and could
+   split an escape sequence in half. Anything composed after
+   the truncated line (prompt footer slot inline, the sidebar
+   path cell) then jumped left/right every animation frame.
+   A cut inside a styled segment appends a reset so following
+   text does not inherit the segment's colors. *)
 let take_width s width =
+  if width <= 0 then ""
+  else if string_width s <= width then s
+  else begin
+    let n = String.length s in
+    let buf = Buffer.create (min n (width * 4 + 32)) in
+    let used = ref 0 in
+    let saw_escape = ref false in
+    let stopped = ref false in
+    let i = ref 0 in
+    while not !stopped && !i < n do
+      if s.[!i] = '\027' && !i + 1 < n && s.[!i + 1] = '[' then begin
+        (* CSI: copy through the final byte *)
+        let j = ref (!i + 2) in
+        while
+          !j < n
+          && not (Char.code s.[!j] >= 0x40 && Char.code s.[!j] <= 0x7E)
+        do
+          incr j
+        done;
+        let stop = min n (!j + 1) in
+        Buffer.add_substring buf s !i (stop - !i);
+        saw_escape := true;
+        i := stop
+      end
+      else if s.[!i] = '\027' && !i + 1 < n && s.[!i + 1] = ']' then begin
+        (* OSC: copy through BEL or ST *)
+        let j = ref (!i + 2) in
+        while
+          !j < n && s.[!j] <> '\007'
+          && not (s.[!j] = '\027' && !j + 1 < n && s.[!j + 1] = '\\')
+        do
+          incr j
+        done;
+        let stop =
+          if !j < n && s.[!j] = '\027' then min n (!j + 2)
+          else min n (!j + 1)
+        in
+        Buffer.add_substring buf s !i (stop - !i);
+        saw_escape := true;
+        i := stop
+      end
+      else begin
+        (* plain run up to the next escape: grapheme by grapheme *)
+        let j = ref !i in
+        while !j < n && s.[!j] <> '\027' do
+          incr j
+        done;
+        let run = String.sub s !i (!j - !i) in
+        let rec go = function
+          | [] -> ()
+          | g :: rest ->
+              let next = string_width g in
+              if !used + next > width then stopped := true
+              else begin
+                Buffer.add_string buf g;
+                used := !used + next;
+                go rest
+              end
+        in
+        go (graphemes run);
+        i := !j
+      end
+    done;
+    if !saw_escape then Buffer.add_string buf "\027[0m";
+    Buffer.contents buf
+  end
+
+(* ui/file-path.tsx truncateFilePath: segment-aware compaction
+   keeping root + ellipsis + as many trailing segments as fit
+   (the sidebar footer path, maxWidth 38); a plain right
+   truncate hid the basename ("/mnt/.../packages/c"). *)
+let take_end_width s width =
   if width <= 0 then ""
   else if string_width s <= width then s
   else
     let rec go gs used acc =
       match gs with
-      | [] -> String.concat "" (List.rev acc)
+      | [] -> String.concat "" acc
       | g :: rest ->
           let next = string_width g in
-          if used + next > width then String.concat "" (List.rev acc)
+          if used + next > width then String.concat "" acc
           else go rest (used + next) (g :: acc)
     in
-    go (graphemes s) 0 []
+    go (List.rev (graphemes s)) 0 []
+
+let truncate_basename value max_width =
+  if string_width value <= max_width then value
+  else if max_width <= 1 then take_width "…" max_width
+  else
+    let dot =
+      match String.rindex_opt value '.' with
+      | Some i when i > 0 -> Some i
+      | _ -> None
+    in
+    let extension =
+      match dot with
+      | Some i -> String.sub value i (String.length value - i)
+      | None -> ""
+    in
+    let extension_width = string_width extension in
+    if extension_width >= max_width then
+      "…" ^ take_end_width extension (max_width - 1)
+    else
+      let stem =
+        match dot with
+        | Some i -> String.sub value 0 i
+        | None -> value
+      in
+      take_width stem (max_width - extension_width - 1)
+      ^ "…" ^ extension
+
+let truncate_file_path value max_width =
+  if max_width <= 0 then ""
+  else if string_width value <= max_width then value
+  else begin
+    let len = String.length value in
+    let is_sep c = c = '/' || c = '\\' in
+    let drive =
+      if
+        len >= 3
+        && ((value.[0] >= 'A' && value.[0] <= 'Z')
+           || (value.[0] >= 'a' && value.[0] <= 'z'))
+        && value.[1] = ':' && is_sep value.[2]
+      then Some (String.sub value 0 2, String.make 1 value.[2])
+      else None
+    in
+    let unc =
+      if len >= 2 && is_sep value.[0] && is_sep value.[1] then begin
+        let rest = String.sub value 2 (len - 2) in
+        match String.index_opt rest '/' , String.index_opt rest '\\' with
+        | None, None -> None
+        | _ ->
+            let sep_at =
+              let a = Option.value (String.index_opt rest '/') ~default:max_int in
+              let b = Option.value (String.index_opt rest '\\') ~default:max_int in
+              min a b
+            in
+            let host = String.sub rest 0 sep_at in
+            let after =
+              String.sub rest (sep_at + 1) (String.length rest - sep_at - 1)
+            in
+            let share_end =
+              let a = Option.value (String.index_opt after '/') ~default:max_int in
+              let b = Option.value (String.index_opt after '\\') ~default:max_int in
+              min a b
+            in
+            if host = "" || share_end = 0 then None
+            else
+              let share =
+                if share_end = max_int then after
+                else String.sub after 0 share_end
+              in
+              if share = "" then None
+              else
+                Some
+                  ( String.sub value 0 2,
+                    host,
+                    String.make 1 rest.[sep_at],
+                    share )
+      end
+      else None
+    in
+    let windows =
+      drive <> None || unc <> None
+      || (not (String.contains value '/') && String.contains value '\\')
+    in
+    let separator =
+      match drive with
+      | Some (_, sep) -> sep
+      | None -> (
+          match unc with
+          | Some (prefix, _, _, _) when prefix = "//" -> "/"
+          | _ -> if windows then "\\" else "/")
+    in
+    let root, source =
+      match drive with
+      | Some (d, sep) ->
+          (d ^ sep, String.sub value 3 (len - 3))
+      | None -> (
+          match unc with
+          | Some (prefix, host, sep, share) ->
+              let root = prefix ^ host ^ sep ^ share ^ sep in
+              let consumed = min len (String.length root) in
+              (root, String.sub value consumed (len - consumed))
+          | None ->
+              if len > 0 && value.[0] = '/' then
+                ("/", String.sub value 1 (len - 1))
+              else ("", value))
+    in
+    let segments =
+      String.split_on_char separator.[0] source
+      |> (if windows then
+            List.concat_map (String.split_on_char
+                               (if separator = "/" then '\\' else '/'))
+          else fun xs -> xs)
+      |> List.filter (fun s -> s <> "")
+    in
+    let basename =
+      match List.rev segments with
+      | last :: _ -> last
+      | [] -> value
+    in
+    if List.length segments < 2 then begin
+      let root_width = string_width root in
+      if root_width >= max_width then take_width root max_width
+      else root ^ truncate_basename basename (max_width - root_width)
+    end
+    else begin
+      let prefix = root ^ "…" ^ separator in
+      let basename_width = max_width - string_width prefix in
+      if basename_width <= 0 then take_width prefix max_width
+      else
+        let compact = truncate_basename basename basename_width in
+        if compact <> basename then prefix ^ compact
+        else begin
+          let separator_width = string_width separator in
+          let selected = ref [ basename ] in
+          let width = ref (string_width (prefix ^ basename)) in
+          let rec go = function
+            | [] -> ()
+            | segment :: rest ->
+                let next = string_width segment + separator_width in
+                if !width + next > max_width then begin
+                  let available = max_width - !width - separator_width in
+                  if available > 1 then
+                    selected :=
+                      (take_width segment (available - 1) ^ "…")
+                      :: !selected
+                end
+                else begin
+                  selected := segment :: !selected;
+                  width := !width + next;
+                  go rest
+                end
+          in
+          go (List.rev (List.filteri
+                          (fun i _ -> i < List.length segments - 1)
+                          segments));
+          prefix ^ String.concat separator !selected
+        end
+    end
+  end
 
 (* Soft-wrap [text] into visual rows of at most [width] cells,
    textarea style: break at the last space that fits, hard-break

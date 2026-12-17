@@ -557,7 +557,7 @@ let render_sidebar ?color ?(width = sidebar_width) ~height s =
               else [ sidebar_blank ?color ~width s ])
              @ [
                  sidebar_line ?color ~width s s.theme.text_muted false
-                   (truncate 38 directory);
+                   (Tui_util.truncate_file_path directory 38);
                ])
     in
     (* sidebar.tsx title box paddingRight 2 inside padding 2/2,
