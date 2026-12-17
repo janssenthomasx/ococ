@@ -4,12 +4,10 @@
 
 (* version.ts: the build embeds OPENCODE_VERSION / OPENCODE_CHANNEL
    (script/index.ts); unset, this is the aligned release build. *)
-let app_channel, version =
-  Cli_wire.release_identity
-    ?env_channel:(Sys.getenv_opt "OPENCODE_CHANNEL")
-    ?env_version:(Sys.getenv_opt "OPENCODE_VERSION")
-    ?run_number:(Sys.getenv_opt "GITHUB_RUN_NUMBER")
-    ?run_attempt:(Sys.getenv_opt "GITHUB_RUN_ATTEMPT") ()
+(* Build-embedded identity: runtime OPENCODE_CHANNEL /
+   OPENCODE_VERSION env vars do not change it (verified against
+   the original binary: --version stays opencode v2.5.1). *)
+let app_channel, version = Cli_wire.release_identity ()
 
 let global_flags =
   String.concat "\n"
@@ -1035,6 +1033,70 @@ let has_version args = fst (scan_help_version `Version args) > 0
    on stderr, exit 1 (verified against the original binary).
    Multiple parse errors print ERRORS with one error per line; the
    message carries the leading S. *)
+(* OPENCODE_PRINT_LOGS=1 (observability/logging.ts): the cli
+   starting line on stderr before anything else, and a cli
+   process failed line on failure. --print-logs alone does not
+   emit these for help/version (verified against the original
+   binary). Timestamp/run id are per-process, as in the
+   original. *)
+let print_logs_state : (string * string list) option ref = ref None
+
+let log_timestamp () =
+  let now = Unix.gettimeofday () in
+  let tm = Unix.gmtime now in
+  let ms = int_of_float ((now -. floor now) *. 1000.) in
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ" (tm.Unix.tm_year + 1900)
+    (tm.Unix.tm_mon + 1) tm.Unix.tm_mday tm.Unix.tm_hour tm.Unix.tm_min
+    tm.Unix.tm_sec ms
+
+let json_escape text =
+  let buffer = Buffer.create (String.length text + 8) in
+  String.iter
+    (fun c ->
+      match c with
+      | '"' -> Buffer.add_string buffer "\\\""
+      | '\\' -> Buffer.add_string buffer "\\\\"
+      | '\n' -> Buffer.add_string buffer "\\n"
+      | '\r' -> Buffer.add_string buffer "\\r"
+      | '\t' -> Buffer.add_string buffer "\\t"
+      | c when Char.code c < 0x20 ->
+          Buffer.add_string buffer (Printf.sprintf "\\u%04x" (Char.code c))
+      | c -> Buffer.add_char buffer c)
+    text;
+  Buffer.contents buffer
+
+let log_args args =
+  "["
+  ^ String.concat ","
+      (List.map (fun arg -> "\\\"" ^ json_escape arg ^ "\\\"") args)
+  ^ "]"
+
+let print_logs_start args =
+  if Sys.getenv_opt "OPENCODE_PRINT_LOGS" = Some "1" then begin
+    let seed =
+      int_of_float (Unix.gettimeofday () *. 1000.) lxor Unix.getpid ()
+    in
+    let run_id = Printf.sprintf "%08x" (seed land 0xffffffff) in
+    print_logs_state := Some (run_id, args);
+    Printf.eprintf
+      "timestamp=%s level=INFO run=%s message=\"cli starting\" \
+       version=%s channel=%s local=false args=\"%s\" role=cli\n"
+      (log_timestamp ()) run_id version app_channel (log_args args)
+  end
+
+let print_logs_failed cause =
+  match !print_logs_state with
+  | None -> ()
+  | Some (run_id, args) ->
+      Printf.eprintf
+        "timestamp=%s level=ERROR run=%s message=\"cli process \
+         failed\" cause=\"%s\" args=\"%s\" role=cli\n"
+        (log_timestamp ()) run_id cause (log_args args)
+
+(* Handler failure with the original's stack frames (Cause.pretty
+   shape); caught in [run]'s guard. *)
+exception Handler_error of string * string list
+
 let error_exit help message =
   print_string help;
   if
@@ -1044,6 +1106,8 @@ let error_exit help message =
           && message.[1] = '\n'))
   then Printf.eprintf "\nERROR%s\n" message
   else Printf.eprintf "\nERROR\n  %s\n" message;
+  print_logs_failed
+    "Cause([Fail(~effect/cli/CliError/ShowHelp: Help requested)])";
   1
 
 let format_errors = function
@@ -1273,7 +1337,49 @@ let flag_like token =
   && (token.[1] = '-' || (token.[1] >= 'a' && token.[1] <= 'z')
      || (token.[1] >= 'A' && token.[1] <= 'Z'))
 
-let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
+(* Effect CLI: a negative numeric token (-1, -1.5, -.5, -1e3) is a
+   positional argument, never a short-flag cluster (verified
+   against the original binary). *)
+let negative_numeric token =
+  let n = String.length token in
+  let digit i = i < n && token.[i] >= '0' && token.[i] <= '9' in
+  let rec digits i = if digit i then digits (i + 1) else i in
+  if n < 2 || token.[0] <> '-' then false
+  else
+    let int_end = digits 1 in
+    let mantissa_end, ok =
+      if int_end > 1 then
+        if int_end < n && token.[int_end] = '.' then
+          let frac_end = digits (int_end + 1) in
+          (frac_end, true)
+        else (int_end, true)
+      else if token.[1] = '.' then
+        let frac_end = digits 2 in
+        (frac_end, frac_end > 2)
+      else (1, false)
+    in
+    if not ok then false
+    else if mantissa_end = n then true
+    else if token.[mantissa_end] = 'e' || token.[mantissa_end] = 'E' then
+      let j =
+        if
+          mantissa_end + 1 < n
+          && (token.[mantissa_end + 1] = '+'
+             || token.[mantissa_end + 1] = '-')
+        then mantissa_end + 2
+        else mantissa_end + 1
+      in
+      let exp_end = digits j in
+      exp_end > j && exp_end = n
+    else false
+
+(* [arity] = (min, max, missing messages by count): positional arity is
+   checked before flag value validation, matching Effect CLI
+   (verified: api --log-level bogus reports the missing required
+   argument, stats extra --log-level bogus the unexpected
+   positional). Unknown-flag / missing-value errors still win. *)
+let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
+    args =
   let local_candidates =
     List.filter
       (fun name ->
@@ -1386,7 +1492,7 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
      | _ -> ());
     (canonical, value) :: values
   in
-  let bool_inline ?(negated = false) canonical inline =
+  let bool_inline ?(negated = false) ?(space_form = false) canonical inline =
     match inline with
     | None -> Some true
     | Some value when negated ->
@@ -1396,10 +1502,11 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
           @ [
               Printf.sprintf
                 "Invalid value for flag %s: %S. Expected: omit the value \
-                 and use --no-%s=%s by itself to set %s to false"
+                 and use --no-%s%s by itself to set %s to false"
                 canonical value
                 (String.sub canonical 2 (String.length canonical - 2))
-                value canonical;
+                (if space_form then "" else "=" ^ value)
+                canonical;
             ];
         None
     | Some "" ->
@@ -1481,7 +1588,19 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
                         !errors @ [ missing_value_message ~command canonical ];
                       loop values bools pos rest))
           | `Bool (canonical, negated) -> (
-              match bool_inline ~negated canonical inline with
+              (* A boolean flag consumes a following boolean literal
+                 token as its value (stats --models false,
+                 run --thinking true); --no-<bool> <literal> is the
+                 omit-the-value error. Verified against the
+                 original binary. *)
+              let inline, rest, space_form =
+                match (inline, rest) with
+                | None, next :: rest'
+                  when bool_of_string_opt next <> None ->
+                    (Some next, rest', true)
+                | _ -> (inline, rest, false)
+              in
+              match bool_inline ~negated ~space_form canonical inline with
               | Some value ->
                   loop values
                     (add_bool bools canonical (value <> negated))
@@ -1497,6 +1616,8 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
                       name;
                   ];
               loop values bools pos rest
+        else if negative_numeric arg then
+          loop values bools (arg :: pos) rest
         else if String.length name > 1 && name.[0] = '-' then
           (* Short cluster: each character is a flag; a value flag
              takes =value or the next argument only when last. *)
@@ -1532,6 +1653,13 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
                             loop values bools pos rest))
                 | None ->
                     if List.mem short bool_flags then
+                      let inline, rest =
+                        match (inline, rest) with
+                        | None, next :: rest'
+                          when bool_of_string_opt next <> None ->
+                            (Some next, rest')
+                        | _ -> (inline, rest)
+                      in
                       match bool_inline short inline with
                       | Some value ->
                           loop values (add_bool bools short value) pos rest
@@ -1576,16 +1704,82 @@ let parse_spec ?(server_flags = true) ~command ~value_flags ~bool_flags args =
         else loop values bools (arg :: pos) rest)
   in
   let values, bools, pos = loop [] [] [] args in
-  match (!errors, !validation) with
-  | [], [] ->
-      Ok
-        {
-          values = List.rev values;
-          bools = List.rev bools;
-          positionals = List.rev pos;
-        }
-  | [], validation :: _ -> Error (format_errors [ validation ])
-  | errors, _ -> Error (format_errors errors)
+  let positionals = List.rev pos in
+  let arity =
+    match arity with
+    | Some _ -> arity
+    | None ->
+        (* Positional arity per command spec (commands.ts). *)
+        let spec minimum maximum missing =
+          Some (minimum, maximum, missing)
+        in
+        (match command with
+         | "opencode api" ->
+             spec 1 (Some 2)
+               [ "Missing required argument: operation | method path" ]
+         | "opencode mcp add" ->
+             spec 1 None [ "Missing required argument: name" ]
+         | "opencode plugin add" ->
+             spec 1 (Some 1) [ "Missing required argument: package" ]
+         | "opencode plugin remove" ->
+             spec 1 (Some 1) [ "Missing required argument: package" ]
+         | "opencode machine add" | "opencode machine remove"
+         | "opencode mcp logout" ->
+             spec 1 (Some 1) [ "Missing required argument: name" ]
+         | "opencode session delete" ->
+             spec 1 (Some 1) [ "Missing required argument: sessionID" ]
+         | "opencode session import" ->
+             spec 1 (Some 1) [ "Missing required argument: file" ]
+         | "opencode service set" ->
+             spec 2 (Some 3)
+               [ "Missing required argument: key";
+                 "Missing required argument: value" ]
+         | "opencode service unset" ->
+             spec 1 (Some 2) [ "Missing required argument: key" ]
+         | "opencode service get" | "opencode auth logout"
+         | "opencode auth switch" ->
+             spec 0 (Some 2) []
+         | "opencode auth login" | "opencode auth export"
+         | "opencode auth import" | "opencode session export"
+         | "opencode mcp auth"
+         | "opencode plugin check" | "opencode plugin update"
+         | "opencode machine update" | "opencode upgrade"
+         | "opencode debug paths" ->
+             spec 0 (Some 1) []
+         | "opencode mini" | "opencode auth list" | "opencode models"
+         | "opencode session list" | "opencode acp" | "opencode stats"
+         | "opencode serve" | "opencode mcp list"
+         | "opencode plugin list" | "opencode debug agents"
+         | "opencode debug config" | "opencode debug heap-dump"
+         | "opencode uninstall" | "opencode reload" | "opencode pair"
+         | "opencode machine list" ->
+             spec 0 (Some 0) []
+         | _ -> None)
+  in
+  let arity_error =
+    match arity with
+    | None -> None
+    | Some (minimum, maximum, missing) ->
+        let count = List.length positionals in
+        if count < minimum then
+          Some
+            (match List.nth_opt missing count with
+             | Some message -> message
+             | None -> "Missing required argument")
+        else
+          match maximum with
+          | Some maximum when count > maximum ->
+              Some
+                (unexpected_positionals
+                   (List.filteri (fun i _ -> i >= maximum) positionals))
+          | _ -> None
+  in
+  match (!errors, arity_error, !validation) with
+  | [], None, [] ->
+      Ok { values = List.rev values; bools = List.rev bools; positionals }
+  | [], Some message, _ -> Error (format_errors [ message ])
+  | [], None, validation :: _ -> Error (format_errors [ validation ])
+  | errors, _, _ -> Error (format_errors errors)
 
 let value_of parsed name = List.assoc_opt name parsed.values
 let has_bool parsed name = List.mem name parsed.bools
@@ -1637,7 +1831,8 @@ let scan_leading_flags ~value_flags ~bool_flags args =
     | [] -> (List.rev leading, List.rev unknowns, [])
     | "--" :: rest -> (List.rev leading, List.rev unknowns, "--" :: rest)
     | arg :: rest
-      when String.length arg > 1 && arg.[0] = '-' && arg <> "-" -> (
+      when String.length arg > 1 && arg.[0] = '-' && arg <> "-"
+           && not (negative_numeric arg) -> (
         let name, inline = split_eq arg in
         if List.mem name value_flags then
           match (inline, rest) with
@@ -8271,15 +8466,28 @@ let session_import_command args =
                          status)
                 | Error message ->
                     Error ("Failed to read session data: " ^ message)
+              else if is_directory file then
+                Error
+                  "Failed to read session data: Directories cannot be \
+                   read like files"
               else
                 try Ok (read_file file)
-                with Sys_error message ->
-                  Error ("Failed to read session data: " ^ message)
+                with Sys_error _ ->
+                  Error
+                    (Printf.sprintf
+                       "Failed to read session data: ENOENT: no such \
+                        file or directory, open '%s'"
+                       file)
             in
             match text with
             | Error message ->
-                prerr_endline message;
-                1
+                raise
+                  (Handler_error
+                     ( message,
+                       [ "at cli.session.import \
+                          (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+                         "at cli.session.import (definition) \
+                          (/$bunfs/root/chunk-zmzz6gph.js:2:1538)" ] ))
             | Ok text ->
                 let ctx = load_context () in
                 let result = Session_cmd.import_into ctx.store text in
@@ -8752,6 +8960,36 @@ let service_simple_command name description action args =
             (unexpected_positionals parsed.positionals)
         else action ()
 
+let service_error_frames operation =
+  match operation with
+  | "get" ->
+      [ "at w (/$bunfs/root/chunk-f5xmjx72.js:2:3621)";
+        "at <anonymous> (/$bunfs/root/chunk-f5xmjx72.js:3:781)";
+        "at cli.service-config.get (/$bunfs/root/chunk-sedvnsaa.js:2:904)";
+        "at cli.service-config.get (definition) \
+         (/$bunfs/root/chunk-f5xmjx72.js:3:618)";
+        "at cli.service.get (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+        "at cli.service.get (definition) \
+         (/$bunfs/root/chunk-sedvnsaa.js:2:840)" ]
+  | "set" ->
+      [ "at w (/$bunfs/root/chunk-f5xmjx72.js:2:3621)";
+        "at <anonymous> (/$bunfs/root/chunk-f5xmjx72.js:3:1342)";
+        "at cli.service-config.set (/$bunfs/root/chunk-et713jd9.js:2:911)";
+        "at cli.service-config.set (definition) \
+         (/$bunfs/root/chunk-f5xmjx72.js:3:1291)";
+        "at cli.service.set (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+        "at cli.service.set (definition) \
+         (/$bunfs/root/chunk-et713jd9.js:2:819)" ]
+  | _ ->
+      [ "at w (/$bunfs/root/chunk-f5xmjx72.js:2:3621)";
+        "at <anonymous> (/$bunfs/root/chunk-f5xmjx72.js:3:2693)";
+        "at cli.service-config.unset (/$bunfs/root/chunk-8r7yc2z4.js:2:861)";
+        "at cli.service-config.unset (definition) \
+         (/$bunfs/root/chunk-f5xmjx72.js:3:2642)";
+        "at cli.service.unset (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+        "at cli.service.unset (definition) \
+         (/$bunfs/root/chunk-8r7yc2z4.js:2:817)" ]
+
 let service_result = function
   | Ok endpoint ->
       print_endline endpoint.Service.url;
@@ -8787,8 +9025,7 @@ let service_get_command args =
             print_endline output;
             0
         | Error message ->
-            prerr_endline message;
-            1)
+            raise (Handler_error (message, service_error_frames "get")))
 
 let service_set_command args =
   if has_help args then begin
@@ -8819,8 +9056,7 @@ let service_set_command args =
             with
             | Ok () -> 0
             | Error message ->
-                prerr_endline message;
-                1))
+                raise (Handler_error (message, service_error_frames "set"))))
 
 let service_unset_command args =
   if has_help args then begin
@@ -8846,8 +9082,8 @@ let service_unset_command args =
             with
             | Ok () -> 0
             | Error message ->
-                prerr_endline message;
-                1))
+                raise
+                  (Handler_error (message, service_error_frames "unset"))))
 
 let service_command args =
   parent_dispatch ~help:service_help ~command:"opencode service"
@@ -10040,8 +10276,19 @@ let mcp_add_command args =
             in
             (match Mcp.add_server input with
              | Error message ->
-                 prerr_endline message;
-                 1
+                 let site =
+                   if String.length message >= 11 && String.sub message 0 11 = "Invalid URL" then "2:733"
+                   else "2:636"
+                 in
+                 raise
+                   (Handler_error
+                      ( message,
+                        [ "at <anonymous> (/$bunfs/root/chunk-8zpbk6kj.js:"
+                          ^ site ^ ")";
+                          "at cli.mcp.add \
+                           (/$bunfs/root/chunk-q3t3fa98.js:7:24446)";
+                          "at cli.mcp.add (definition) \
+                           (/$bunfs/root/chunk-8zpbk6kj.js:2:352)" ] ))
              | Ok server ->
                  let directory =
                    if input.global then (Global_paths.current ()).config
@@ -13456,7 +13703,23 @@ let rec run argv =
     with
     | Cli_exit code -> code
     | Sys.Break -> 130
+    | Handler_error (message, frames) ->
+        print_logs_failed
+          (Printf.sprintf "Cause([Die(Error: %s)])" message);
+        prerr_endline
+          (String.concat "\n"
+             (("Error: " ^ message)
+              :: List.map (fun frame -> "    " ^ frame) frames));
+        1
     | exn ->
+        let message =
+          match exn with
+          | Failure message -> message
+          | Invalid_argument message -> message
+          | _ -> Printexc.to_string exn
+        in
+        print_logs_failed
+          (Printf.sprintf "Cause([Die(Error: %s)])" message);
         prerr_endline
           (Cli_wire.handler_error_pretty exn
              (Printexc.get_backtrace ()));
@@ -13504,6 +13767,9 @@ let rec run argv =
           None
     end
   in
+  (match Array.to_list argv with
+   | _ :: args -> print_logs_start args
+   | [] -> ());
   match Array.to_list argv with
   | [] -> 1
   | [ _ ] -> (

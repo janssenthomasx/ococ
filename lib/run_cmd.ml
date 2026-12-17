@@ -83,6 +83,40 @@ let flag_like token =
   && (token.[1] = '-' || (token.[1] >= 'a' && token.[1] <= 'z')
      || (token.[1] >= 'A' && token.[1] <= 'Z'))
 
+(* Negative numeric tokens are message positionals, never flag
+   clusters (verified against the original binary). *)
+let negative_numeric token =
+  let n = String.length token in
+  let digit i = i < n && token.[i] >= '0' && token.[i] <= '9' in
+  let rec digits i = if digit i then digits (i + 1) else i in
+  if n < 2 || token.[0] <> '-' then false
+  else
+    let int_end = digits 1 in
+    let mantissa_end, ok =
+      if int_end > 1 then
+        if int_end < n && token.[int_end] = '.' then
+          (digits (int_end + 1), true)
+        else (int_end, true)
+      else if token.[1] = '.' then
+        let frac_end = digits 2 in
+        (frac_end, frac_end > 2)
+      else (1, false)
+    in
+    if not ok then false
+    else if mantissa_end = n then true
+    else if token.[mantissa_end] = 'e' || token.[mantissa_end] = 'E' then
+      let j =
+        if
+          mantissa_end + 1 < n
+          && (token.[mantissa_end + 1] = '+'
+             || token.[mantissa_end + 1] = '-')
+        then mantissa_end + 2
+        else mantissa_end + 1
+      in
+      let exp_end = digits j in
+      exp_end > j && exp_end = n
+    else false
+
 (* Did-you-mean candidates in run spec order; global flags and
    help/version excluded (verified against the original binary). *)
 let run_candidates =
@@ -195,6 +229,14 @@ let parse args =
   in
   let bool_flag canonical negated inline rest loop =
     count canonical;
+    (* A boolean flag consumes a following boolean literal token
+       as its value (run --thinking true = no message). *)
+    let inline, rest, space_form =
+      match (inline, rest) with
+      | None, next :: rest' when bool_of_string_opt next <> None ->
+          (Some next, rest', true)
+      | _ -> (inline, rest, false)
+    in
     (match inline with
      | None -> apply_bool canonical (not negated)
      | Some value when negated ->
@@ -203,10 +245,11 @@ let parse args =
            @ [
                Printf.sprintf
                  "Invalid value for flag %s: %S. Expected: omit the value \
-                  and use --no-%s=%s by itself to set %s to false"
+                  and use --no-%s%s by itself to set %s to false"
                  canonical value
                  (String.sub canonical 2 (String.length canonical - 2))
-                 value canonical;
+                 (if space_form then "" else "=" ^ value)
+                 canonical;
              ]
      | Some "" ->
          errors :=
@@ -389,6 +432,10 @@ let parse args =
                 errors := !errors @ [ unrecognized name ];
                 loop rest
               end
+        else if negative_numeric arg then begin
+          message := !message @ [ arg ];
+          loop rest
+        end
         else if String.length name > 1 && name.[0] = '-' then
           let chars =
             List.init (String.length name - 1) (fun i -> name.[i + 1])

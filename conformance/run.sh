@@ -5,9 +5,11 @@
 # errors that exit before any action. Never starts TUI or logs in.
 #
 # Known remaining diffs (probed 2026-12-17, not covered by cases
-# here): handler errors lack the original's stack traces (service
-# get+set+unset unknown key verified; plugin
-# check+update/session import missing file recorded earlier).
+# here): handler errors outside service get+set+unset / mcp add /
+# session import lack the original's stack traces (plugin
+# check+update recorded earlier). OPENCODE_PRINT_LOGS=1 log lines
+# carry per-process timestamps/run ids, so they are unit-tested
+# (test_audit3) rather than byte-compared here.
 # Integer-flag schema ranges/safe-integer wording and normalized
 # schema-error echo (+0, 0e3, +70000), mini and auth
 # switch/logout/login/export non-TTY immediate errors, session
@@ -522,6 +524,45 @@ run_case models-search-extra models --search x extra
 run_case serve-hostname-missing serve --hostname
 run_case auth-login-method-missing auth login --method
 run_case stats-days-negative stats --days -1
+
+# Gap15 audit additions (probed matching 2026-12-17): positional
+# arity before flag validation, negative numeric positionals,
+# boolean flags consuming a following boolean literal, handler
+# Error:+stack shape, embedded version/channel identity.
+run_case api-log-level-missing-required api --log-level bogus
+run_case mcp-add-log-level-missing-required mcp add --log-level bogus
+run_case plugin-add-log-level-missing-required plugin add --log-level bogus
+run_case machine-add-log-level-missing-required machine add --log-level bogus
+run_case session-delete-log-level-missing session delete --log-level bogus
+run_case service-set-log-level-missing service set --log-level bogus
+run_case service-unset-log-level-missing service unset --log-level bogus
+run_case machine-remove-log-level-missing machine remove --log-level bogus
+run_case plugin-remove-log-level-missing plugin remove --log-level bogus
+run_case mcp-logout-log-level-missing mcp logout --log-level bogus
+run_case session-import-log-level-missing session import --log-level bogus
+run_case api-unexpected-before-validation api --log-level bogus a b c
+run_case auth-list-unexpected-before-validation auth list extra --log-level bogus
+run_case stats-unexpected-before-validation stats extra --log-level bogus
+run_case root-negative-numeric -1
+run_case stats-negative-numeric stats -1
+run_case stats-negative-fraction stats -1.5
+run_case auth-negative-numeric auth -1
+run_case session-list-negative-numeric session list -1
+run_case stats-models-bool-space stats --models false extra
+run_case stats-no-models-bool-space stats --no-models true
+run_case stats-no-models-bool-inline stats --no-models=true
+run_case mini-continue-bool-space mini -c true
+run_case run-thinking-bool-space run --thinking true
+run_case run-continue-bool-space run -c true
+run_case service-get-unknown-key-stack service get bogus.key
+run_case service-set-unknown-key-stack service set bogus.key x
+run_case service-unset-unknown-key-stack service unset bogus.key
+run_case mcp-add-no-url-stack mcp add x
+run_case mcp-add-invalid-url-stack mcp add x --url notaurl
+run_case session-import-missing-file-stack session import /nonexistent-xyz.json
+run_case session-import-directory-stack session import /tmp
+run_case_env root-version-env-ignored "OPENCODE_VERSION=9.9.9" --version
+run_case_env root-channel-env-ignored "OPENCODE_CHANNEL=beta" --version
 
 echo "----"
 echo "pass=$pass fail=$fail"
