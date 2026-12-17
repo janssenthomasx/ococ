@@ -1,12 +1,12 @@
-# Gap audit (2026-12-17, updated through gap batch 24 + user-test fixes)
+# Gap audit (2026-12-17, updated through gap batch 25 + user-test fixes)
 
-Full-surface census of `lib/*.ml` (243 modules, ~259k lines, 302
-test files, ~95k test lines, all 302 registered in test/dune)
+Full-surface census of `lib/*.ml` (244 modules, ~262k lines, 311
+test files, ~97k test lines, all 311 registered in test/dune)
 for stub/TODO/FIXME/not-implemented/
 not-wired/approximation/subset markers (excluding the bundled
 catalog snapshot and generated completions), cross-checked against
 the original source read as plain text and the section reports of
-gap batches 5-24 plus the user-test fix lines. Marker search finds
+gap batches 5-25 plus the user-test fix lines. Marker search finds
 no TODO/FIXME (only hit is the home placeholder suggestion
 "Fix a TODO in the codebase") and no command stub.
 Conformance vs the original v2.5.1 binary: 461/461 cases verified
@@ -26,9 +26,9 @@ recheck shows the original timing out (exit 124, service
 connection) where the replica errors immediately with the
 expected wording; run-agent-unknown rechecked identical.
 No new byte diff found; rerun idle for a clean 461 figure. Releases v2.5.1-0.1.0 through
-v2.5.1-0.1.7 published (batch 23 + wrap/resize user fixes,
-293 registered tests); batch 24 (302 registered tests, internal
-0.1.8 in --help) integrated at census7, release pending push
+v2.5.1-0.1.8 published (batch 24, 302 registered tests);
+batch 25 (311 registered tests, internal 0.1.9 in --help)
+integrated at census8, release pending push
 (opencode-fast-linux-x64, no binaries in
 chat); each completed binary is also copied to InstaBox main for
 testing (free quota on that egress IP exhausted for
@@ -374,6 +374,47 @@ dune build bin/main.exe passes (--help shows opencode-fast
   runtime, release/build.sh objdump gate, no downgrade build,
   no embedded dependencies).
 
+- Gap batch 25 + user-test fixes: absurd terminal size stack
+  overflow fixed (Colab web terminal reporting tens of thousands
+  of rows/cols: clamp 2000x1000 only, 20x5..500x200 and 4K/8K
+  character grids render as-is, 0/negative clamp to 1;
+  tail-recursive frame map, balanced vcat/hcat, frame height
+  window); rgb channel out-of-range crash fixed (tool output
+  ANSI with non-numeric/colon/256-color/over-255 channels
+  clamped 0-255 end to end: SGR parse, theme rgb/tint, pixel,
+  palette OSC, plugin colorCode) + autocomplete overlay
+  rendering (absolute over prompt, prompt bottom border and
+  cursor no longer jump while typing); core unit-test ports
+  (session-remove interrupt/form-cancel/awaitIdle order,
+  bus-unpersisted, plugin identity/session-list, session-log,
+  permission-assert) + Session_execution interrupt/settle/
+  Deleted hooks, Background_jobs.cancel_session, global
+  session environment; ai unit-test ports (google/seedance/
+  minimax/openrouter video bodies/status/result decode,
+  sanitize lone-surrogate, package-paths video slice); cli
+  session create variant:"default", DRIVE manifest resolve/
+  validation, FFF loose LCS scoring, integration activation
+  timing (catalog integrations only after server plugins);
+  provider Meta messages hosted replay (server_tool_use +
+  typed result blocks, metadata_key meta), media job ops
+  (image start/status/result/cancel, video cancel), Files API
+  upload/download/delete + credential-stripping redirects;
+  wire codemode extension rows/metadata (fetch/agent/llm/
+  Bun.write/file/glob/delete) + progress, ACP child live emit
+  + replay files/compaction/200-page pagination, artifact
+  bundle assets/server_files split; server fresh-assistant
+  (post-output) retry in cli, plugin session.retry hook
+  consulted (refuse/delay), precise credentialID via route
+  resolve + compaction credentialID, JS artifact providers
+  registered; TUI sidebar fold persistence (storage view
+  files), MCP row click to DialogMcp/failed detail, sidebar
+  scrollbox + thumb, session.panel composition (split/
+  fullscreen, claims in panel surface), dialog centered +
+  live clear/set during open, leader timeout/cancel/suffix
+  keys. Census7 full-runtest 5 stale failures (server_gap,
+  session_deep, cohere_embed, server2, audit5) still open for
+  the next fix line; batch 25 did not rerun full runtest.
+
 ## Remaining: A. Basic functionality still missing (priority)
 
 User directive 2026-12-17: finish basic functionality first,
@@ -388,11 +429,13 @@ validation, free dialog/upsell/autocomplete). What remains:
    dialog confirm/prompt/select + bind layer done batch 24,
    but JSX is not true Solid/OpenTUI (no reactive/mouse/focus/
    animation, width approximate), slot render input
-   sessionID/width/focused not real, session.panel claim not
-   composed into an open panel, dialog show custom JSX is
-   text+ok, centered does not relayout, select action
-   side/group + search debounce missing, bind target focus
-   identity / reactive enabled / leader pending incomplete;
+   sessionID/width/focused not real, panel slot render input
+   not injected and panel claims are static text (no in-panel
+   key/mouse focus), dialog show custom JSX is text+ok,
+   dialog fit/tight missing, select action side/group +
+   search debounce missing, bind target focus identity /
+   reactive enabled incomplete (leader timeout/cancel/suffix
+   done batch 25);
    data/client/renderer are proxy stubs; storage is host
    memory, not persisted.
 2. Pure layers not yet wired: session archive durable-event
@@ -402,18 +445,22 @@ validation, free dialog/upsell/autocomplete). What remains:
    not back all sessions; original web frontend JS bundle not
    embedded (shell snapshot + OPENCODE_WEB_DIR disk bundle,
    recapture on original upgrade); automation demote in-flight
-   races; turn publisher fresh-assistant (post-output) retry
-   not wired in cli, plugin session.retry hook not consulted,
-   retry wait uninterruptible, credentialID is active-entry
-   approximation, wake assistant message lacks
+   races; turn publisher fresh retry + session.retry hook +
+   precise credentialID done batch 25, remaining: retry wait
+   uninterruptible, compaction retry hook not consulted,
+   artifact reload registry not auto-refreshed, shared
+   sign-in credential not in auth resolution, wake assistant
+   message lacks
    credentialID/cost/snapshot/files fields; asset candidate
    scan serial per draft (original concurrent), home/placement
    timeout approximate.
 4. Codemode/MCP/ACP/artifact depth: plugin check git/pinned
-   outdated semantics approximate; codemode extension rows/
-   metadata, background/resumed progress; ACP child live emit,
-   replay files/compaction/pagination; artifact JS plugin
-   provider not registered, Console receipt always None,
+   outdated semantics approximate; codemode background/
+   resumed progress (extension rows/metadata done batch 25,
+   Bun.file row counted per read vs original open row); ACP
+   child live internal text/tool projection + depth/title
+   (status emit + replay files/compaction/pagination done
+   batch 25); artifact Console receipt always None,
    local read unavailable (original local has no read).
 5. TUI depth: snapshot-exact turn diff, split gutter/word
    highlight; terminal checkpoint/replay, entry title
@@ -421,9 +468,9 @@ validation, free dialog/upsell/autocomplete). What remains:
    subscribe resubmit; thinking activity/exploration outer
    grouping; opened-dialog content not rebuilt on panel
    refresh; diff-base search still synchronous git (loading
-   two-stage tick drawn); sidebar MCP/Todo collapsed state
-   not persisted, MCP row click dialog, sidebar scrollbox
-   scrollbar, onboarding connected-provider approximation,
+   two-stage tick drawn); sidebar fold persistence/MCP click/
+   scrollbox done batch 25, remaining onboarding
+   connected-provider approximation,
    revert boundary not fed to context/todo; catalog cold
    parse once
    per day/upgrade, async server-plugin window may miss tools
@@ -433,18 +480,16 @@ validation, free dialog/upsell/autocomplete). What remains:
    transforms; config watcher is 500ms polling;
    UnsupportedContentType judged by non-JSON body (no
    content-type header); pair stack frames generic, not
-   per-error-point line-exact; SIMULATE DRIVE manifest/
-   scripted provider not done (sim generate immediate 503 vs
-   original retry hang); FFF native loose scoring (typo
-   tolerance) and empty-query order approximate; session
-   create with model does not add variant:"default" to info
-   (original does, found batch 24).
+   per-error-point line-exact; DRIVE manifest done batch 25,
+   SimulatedProvider WebSocket drive not done (sim generate
+   immediate 503 vs original retry hang); FFF loose scoring
+   is LCS approximation, empty-query order approximate;
+   session variant:"default" done batch 25.
 7. Provider depth: instruction epoch seq approximated by
    event max seq, reference delta persistence approximate;
    hosted native non-Responses declaration assembly limits;
    native header metadataKey approximation; Meta messages
-   streaming via anthropic parser (hosted web_search result
-   events not Meta-specific); instruction notice + system
+   hosted replay done batch 25; instruction notice + system
    catalog text dual channel on delta turns; stream-mid
    error retention has body without http in some paths;
    Mantle/Gemini/Bedrock/media
