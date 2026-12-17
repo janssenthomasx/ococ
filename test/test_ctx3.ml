@@ -278,7 +278,7 @@ let () =
           session = Some parent.Session.id;
           fork = true;
         }
-        ~explicit_model:None
+        ~directory:"/tmp/proj-a" ~explicit_model:None
     with
     | Ok target -> target.Run_cmd.session
     | Error _ -> assert false

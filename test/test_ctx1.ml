@@ -420,20 +420,28 @@ let () =
     = [ "one"; "r1"; "two edited"; "reply:two edited"; "three" ]);
   ignore state;
 
-  (* --- goal command never becomes a prompt; clear/switch safe --- *)
+  (* --- /goal submits through transport on current session;
+     clear/switch safe (ctx3: bare Command never drove a turn) --- *)
   let a = session_with ~projectID:"p" [ ("a1", "ra1") ] in
   let state = make_state a in
   let state, action = Tui_app.submit_prompt state "/goal ship it" in
-  assert (action = Tui_app.Command "goal:ship it");
-  assert (texts a = [ "a1"; "ra1" ]);
+  assert (action = Tui_app.Submit "/goal ship it");
+  assert (texts a = [ "a1"; "ra1"; "/goal ship it" ]);
   let state, _ = Tui_app.submit_prompt state "/clear" in
   let fresh = (Tui_app.tui state).Tui.session in
   let state, action = Tui_app.submit_prompt state "/goal new goal" in
-  assert (action = Tui_app.Command "goal:new goal");
-  assert (texts fresh = []);
+  assert (action = Tui_app.Submit "/goal new goal");
+  assert (texts fresh = [ "/goal new goal" ]);
   let captured = ref [] in
+  let state, result =
+    Tui_app.drive ~transport:(transport captured) state "/goal new goal"
+  in
+  assert (result = Ok ());
+  assert ((last captured).history = [ "/goal new goal" ]);
   let state = ask captured state "after goal" in
-  assert ((last captured).history = [ "after goal" ]);
+  assert (
+    (last captured).history
+    = [ "/goal new goal"; "reply:/goal new goal"; "after goal" ]);
   ignore state;
 
   (* --- mid-turn typing queues and runs on the same session --- *)

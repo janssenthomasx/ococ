@@ -5214,10 +5214,12 @@ let form_mouse_step state kind ~x ~y =
       if row < 0 || row >= form_len || col < 0 || col >= inner then
         (state, None)
       else
-        let title_rows = if view.view_title = "" then 0 else 1 in
+        (* form_lines: blank, (title, blank)?, (tabs, blank)?,
+           body, blank, footer, blank *)
+        let title_rows = if view.view_title = "" then 0 else 2 in
         let tabs_row = 1 + title_rows in
         let has_tabs = not (Form_present.single view) in
-        let body_top = tabs_row + if has_tabs then 1 else 0 in
+        let body_top = tabs_row + if has_tabs then 2 else 0 in
         (* tab labels: row prefix is border + two spaces, each
            label truncated to 24 plus two trailing spaces; the
            compact Field x of N row is not clickable in the
@@ -5259,11 +5261,9 @@ let form_mouse_step state kind ~x ~y =
             | Some field ->
                 if Form_present.textual field then None
                 else
-                  let heading =
-                    match field.description with
-                    | Some description when description <> "" -> 1
-                    | _ -> if Form_present.single view then 0 else 1
-                  in
+                  (* heading row always renders
+                     (description ?? label) *)
+                  let heading = 1 in
                   let rows = Form_present.rows field in
                   let rec go index at = function
                     | [] ->

@@ -22,6 +22,7 @@ let entry id name : Tui_dialog.model_entry =
     free = true;
     detail_text = None;
     recent_rank = None;
+    favorite_rank = None;
   }
 
 let () =
