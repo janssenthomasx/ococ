@@ -78,7 +78,8 @@ let () =
             temperature = None;
           reasoning_updates = None;
           tools_async = None;
-          tools_freeform = None;
+          reasoning_block_binding = None;
+        tools_freeform = None;
           };
         variants =
           [

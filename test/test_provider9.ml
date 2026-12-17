@@ -287,6 +287,7 @@ let model ~provider ~id ~type_ () : Models_catalog.model_info =
         temperature = None;
         reasoning_updates = None;
         tools_async = None;
+        reasoning_block_binding = None;
         tools_freeform = None;
       };
     variants = [];

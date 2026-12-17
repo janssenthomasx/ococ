@@ -22,7 +22,8 @@ let () =
       temperature = None;
       reasoning_updates = None;
       tools_async = Some true;
-      tools_freeform = None;
+      reasoning_block_binding = None;
+        tools_freeform = None;
     }
   in
   assert (caps.tools_async = Some true);

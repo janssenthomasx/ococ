@@ -39,6 +39,10 @@ type capabilities = {
      compatibility.supportsEffortUpdates, which may also turn it
      off. None keeps the protocol's model-id detection. *)
   reasoning_updates : bool option;
+  (* capabilities.reasoning.blockBinding: config compatibility
+     supportsThinkingBlockBinding. None keeps Claude >= 5.1
+     model-id detection (claude-model.ts). *)
+  reasoning_block_binding : bool option;
   (* capabilities.tools.async: catalog tools.async or config
      compatibility.supportsAsyncTools. None keeps model-id
      detection (gpt-6). *)
@@ -164,7 +168,7 @@ let empty_model provider_id id =
     headers = None;
     body = None;
     capabilities =
-      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; tools_async = None; tools_freeform = None };
+      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; reasoning_block_binding = None; tools_async = None; tools_freeform = None };
     variants = [];
     released = 0.;
     cost = [];
@@ -1050,6 +1054,7 @@ let decode_source_model ~collect ~today ~provider_id value =
                          temperature =
                            field_bool "temperature" capabilities_json;
                          reasoning_updates = route.effort_updates;
+                         reasoning_block_binding = None;
                          tools_async =
                            Option.bind (field "tools" capabilities_json)
                              (field_bool "async");
@@ -1467,6 +1472,7 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
              | Some _ as value -> value
              | None -> model.capabilities.temperature);
           reasoning_updates = model.capabilities.reasoning_updates;
+          reasoning_block_binding = model.capabilities.reasoning_block_binding;
           tools_async = model.capabilities.tools_async;
           tools_freeform =
             (match field_string_list "freeform" caps with
@@ -1491,6 +1497,15 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
         (field_bool "supportsAsyncTools")
     with
     | Some _ as async_ -> { capabilities with tools_async = async_ }
+    | None -> capabilities
+  in
+  let capabilities =
+    match
+      Option.bind (field "compatibility" config)
+        (field_bool "supportsThinkingBlockBinding")
+    with
+    | Some _ as binding ->
+        { capabilities with reasoning_block_binding = binding }
     | None -> capabilities
   in
   let limit = field "limit" config in
@@ -1853,6 +1868,10 @@ let apply_config catalog (config : Config.t) =
           Option.bind item.compatibility
             (field_bool "supportsEffortUpdates")
         in
+        let provider_binding =
+          Option.bind item.compatibility
+            (field_bool "supportsThinkingBlockBinding")
+        in
         let models =
           List.map
             (fun (model : model_info) ->
@@ -1864,6 +1883,19 @@ let apply_config catalog (config : Config.t) =
                       model with
                       capabilities =
                         { model.capabilities with reasoning_updates = updates };
+                    }
+                | None -> model
+              in
+              let model =
+                match provider_binding with
+                | Some _ as binding ->
+                    {
+                      model with
+                      capabilities =
+                        {
+                          model.capabilities with
+                          reasoning_block_binding = binding;
+                        };
                     }
                 | None -> model
               in
@@ -2227,10 +2259,20 @@ let model_to_json (model : model_info) =
                 (fun value -> Json.Bool value)
                 model.capabilities.temperature) );
      ]
-     @ opt_field "compatibility"
-         (fun updates ->
-           Json.Object [ ("supportsEffortUpdates", Json.Bool updates) ])
-         model.capabilities.reasoning_updates
+     @ (let compatibility =
+          (match model.capabilities.reasoning_updates with
+           | Some updates -> [ ("supportsEffortUpdates", Json.Bool updates) ]
+           | None -> [])
+          @ (match model.capabilities.reasoning_block_binding with
+             | Some binding ->
+                 [ ("supportsThinkingBlockBinding", Json.Bool binding) ]
+             | None -> [])
+          @ (match model.capabilities.tools_async with
+             | Some async_ -> [ ("supportsAsyncTools", Json.Bool async_) ]
+             | None -> [])
+        in
+        if compatibility = [] then []
+        else [ ("compatibility", Json.Object compatibility) ])
      @ [
        ("variants", Json.Array (List.map variant_to_json model.variants));
        ("time", Json.Object [ ("released", json_number model.released) ]);
@@ -2377,6 +2419,9 @@ let model_of_json value =
               reasoning_updates =
                 Option.bind (field "compatibility" value)
                   (field_bool "supportsEffortUpdates");
+              reasoning_block_binding =
+                Option.bind (field "compatibility" value)
+                  (field_bool "supportsThinkingBlockBinding");
               tools_async =
                 Option.bind (field "compatibility" value)
                   (field_bool "supportsAsyncTools");

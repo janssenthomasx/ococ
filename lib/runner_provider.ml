@@ -3319,6 +3319,8 @@ let prepare_inner config (request : Session_runner.request) =
                 top_k = generation_int [ "topK"; "top_k" ] settings overlay;
                 stop_sequences = generation_stop settings overlay;
                 thinking;
+                block_binding_capability =
+                  resolved.model.capabilities.reasoning_block_binding;
                 native_thinking =
                   Option.map message_json_of_json
                     (first_some

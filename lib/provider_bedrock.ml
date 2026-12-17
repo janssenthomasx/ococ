@@ -421,12 +421,11 @@ type thinking =
 
 type options = {
   thinking : thinking option;
-  (* capabilities.reasoning.blockBinding override; None detects
-     from the model id (Claude >= 5.1). *)
-  block_binding : bool option;
-  (* http.body additionalModelRequestFields.thinking disabled /
-     between_tools: suppresses the binding default. *)
-  thinking_disabled_body : bool;
+  (* capabilities.reasoning.blockBinding override *)
+  block_binding_capability : bool option;
+  (* http.body additionalModelRequestFields.thinking type, for the
+     isThinkingDisabled overlay check *)
+  body_thinking_type : string option;
   effort : string option;
   service_tier : string option;
   output_format :
@@ -438,8 +437,8 @@ type options = {
 let default_options =
   {
     thinking = None;
-    block_binding = None;
-    thinking_disabled_body = false;
+    block_binding_capability = None;
+    body_thinking_type = None;
     effort = None;
     service_tier = None;
     output_format = None;
@@ -1507,50 +1506,56 @@ let body (request : request) =
         else None
   in
   (* applyThinkingBindingDefault (bedrock-converse.ts): Claude 5.1+
-     binds thinking signatures to the prefix; ask Bedrock to drop
-     mismatched blocks, with the beta Converse requires. Disabled
-     thinking (options or http.body) is left untouched. *)
-  let thinking_json, binding_beta =
+     (or capability override) gains drop_block binding unless
+     thinking is disabled in options or the http body overlay;
+     the beta rides in the body. *)
+  let thinking_json =
     let disabled =
-      options.thinking = Some Thinking_disabled
-      || options.thinking_disabled_body
+      (match options.thinking with
+       | Some Thinking_disabled -> true
+       | _ -> false)
+      || List.mem options.body_thinking_type
+           [ Some "disabled"; Some "between_tools" ]
     in
-    let supported =
-      match options.block_binding with
-      | Some value -> value
-      | None -> Provider_anthropic.supports_thinking_block_binding request.model
-    in
-    if disabled || not supported then (thinking_json, false)
+    if
+      disabled
+      || not
+           (Provider_anthropic.supports_thinking_block_binding
+              ?capability:options.block_binding_capability request.model)
+    then thinking_json
     else
       let fields =
         match thinking_json with
         | Some (Message.Object fields) -> fields
         | _ -> [ ("type", str "adaptive") ]
       in
-      ( Some
-          (obj
-             (List.filter (fun (name, _) -> name <> "block_binding") fields
-             @ [
-                 ( "block_binding",
-                   obj
-                     [
-                       ("prefix_mismatch_behavior", str "drop_block");
-                     ] );
-               ])),
-        true )
+      Some
+        (obj
+           (List.filter (fun (name, _) -> name <> "block_binding") fields
+           @ [
+               ( "block_binding",
+                 obj [ ("prefix_mismatch_behavior", str "drop_block") ] );
+             ]))
+  in
+  let has_binding =
+    match thinking_json with
+    | Some json -> Provider_openai.field "block_binding" json <> None
+    | None -> false
   in
   let additional =
     []
     |> opt_field "top_k" (Option.map (fun v -> Message.Int v) request.top_k)
     |> opt_field "thinking" thinking_json
-    |> fun fields ->
-    (match options.effort with
-     | None -> fields
-     | Some effort -> fields @ effort_fields request.model effort)
     |> opt_field "anthropic_beta"
-         (if binding_beta then
-            Some (Message.Array [ str Provider_anthropic.thinking_binding_beta ])
+         (if has_binding then
+            Some
+              (Message.Array
+                 [ str Provider_anthropic.thinking_binding_beta ])
           else None)
+    |> fun fields ->
+    match options.effort with
+    | None -> fields
+    | Some effort -> fields @ effort_fields request.model effort
   in
   let inference =
     if

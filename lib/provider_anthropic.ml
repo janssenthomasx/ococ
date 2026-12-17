@@ -74,6 +74,9 @@ type request = {
   (* native.thinking verbatim (between_tools / block_binding /
      display); wins over [thinking] when present. *)
   native_thinking : Message.json option;
+  (* capabilities.reasoning.blockBinding override; None detects
+     from the model id (Claude >= 5.1). *)
+  block_binding_capability : bool option;
   (* native.contextManagement verbatim -> context_management. *)
   native_context_management : Message.json option;
   metadata : Message.json option;
@@ -103,6 +106,7 @@ let default_request ?(provider = "anthropic") ~model messages =
     stop_sequences = None;
     thinking = None;
     native_thinking = None;
+    block_binding_capability = None;
     native_context_management = None;
     metadata = None;
     service_tier = None;
@@ -619,13 +623,16 @@ let cache_markers request =
   in
   (tool_markers, system_markers, message_markers)
 
-(* claude-model.ts supportsThinkingBlockBinding: capability override
-   is fed by callers via native thinking; the model-id fallback is
-   Claude >= 5.1 (snapshot dates are not minor versions). *)
-let supports_thinking_block_binding model =
-  match Effort_updates.claude_version model with
-  | Some (_, major, minor) -> major > 5 || (major = 5 && minor >= 1)
-  | None -> false
+(* claude-model.ts supportsThinkingBlockBinding:
+   capabilities.reasoning.blockBinding ?? claudeAtLeast(id, 5, 1)
+   (snapshot dates are not minor versions). *)
+let supports_thinking_block_binding ?capability model =
+  match capability with
+  | Some value -> value
+  | None -> (
+      match Effort_updates.claude_version model with
+      | Some (_, major, minor) -> major > 5 || (major = 5 && minor >= 1)
+      | None -> false)
 
 let thinking_binding_beta = "thinking-binding-controls-2026-08-01"
 
@@ -674,7 +681,12 @@ let thinking_json request max_tokens =
         List.mem (string_field "type" json) [ Some "disabled"; Some "between_tools" ]
     | None -> false
   in
-  if is_off || not (supports_thinking_block_binding request.model) then base
+  if
+    is_off
+    || not
+         (supports_thinking_block_binding
+            ?capability:request.block_binding_capability request.model)
+  then base
   else
     let fields =
       match base with

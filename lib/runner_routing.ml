@@ -1425,29 +1425,20 @@ let body_of config (request : Session_runner.request) resolved =
               {
                 Provider_bedrock.default_options with
                 thinking;
-                block_binding =
-                  (let nested json =
-                     match RP.json_field "capabilities" json with
-                     | Some capabilities -> (
-                         match RP.json_field "reasoning" (Some capabilities) with
-                         | Some reasoning ->
-                             RP.json_bool_field "blockBinding" (Some reasoning)
-                         | None -> None)
-                     | None -> None
-                   in
-                   match nested overlay with
-                   | Some _ as value -> value
-                   | None -> nested settings);
-                thinking_disabled_body =
-                  (match RP.json_field "additionalModelRequestFields" overlay with
-                   | Some fields -> (
-                       match RP.json_field "thinking" (Some fields) with
-                       | Some thinking ->
-                           List.mem
-                             (RP.json_string_field "type" (Some thinking))
-                             [ Some "disabled"; Some "between_tools" ]
-                       | None -> false)
-                   | None -> false);
+                block_binding_capability =
+                  resolved.model.capabilities.reasoning_block_binding;
+                body_thinking_type =
+                  (match overlay with
+                   | Some (Json.Object fields) -> (
+                       match Json.find "additionalModelRequestFields"
+                               (Json.Object fields) with
+                       | Some fields -> (
+                           match Json.find "thinking" fields with
+                           | Some thinking ->
+                               RP.json_string_field "type" (Some thinking)
+                           | None -> None)
+                       | None -> None)
+                   | _ -> None);
                 effort = effort_of resolved settings overlay;
                 service_tier =
                   RP.generation_string [ "serviceTier" ] settings overlay;
@@ -1499,6 +1490,8 @@ let body_of config (request : Session_runner.request) resolved =
             top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
             stop_sequences = RP.generation_stop settings overlay;
             output_effort = frozen_effort;
+            block_binding_capability =
+              resolved.model.capabilities.reasoning_block_binding;
           }
     | Alibaba_responses ->
         let keep_effort_markers, frozen_effort =
@@ -1713,6 +1706,8 @@ let body_of config (request : Session_runner.request) resolved =
             top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
             stop_sequences = RP.generation_stop settings overlay;
             output_effort = frozen_effort;
+            block_binding_capability =
+              resolved.model.capabilities.reasoning_block_binding;
           }
   in
   let body =
@@ -1994,6 +1989,49 @@ let stream_responses ?(metadata_key = "openresponses") ?include_raw
           })
     ~on_event
 
+(* Responses over the session WebSocket (model.transport =
+   "websocket": openai/xai plugin defaults, azure responses when
+   capable, or settings.transport). Connect failure falls back to
+   HTTP sticky for the session (websocket-pool.ts). *)
+let websocket_transport resolved =
+  match RP.json_string_field "transport" resolved.settings with
+  | Some "websocket" -> true
+  | Some _ -> false
+  | None ->
+      List.mem resolved.model.provider_id [ "openai"; "xai" ]
+      || (resolved.model.provider_id = "azure"
+          && Provider_openai.contains_ci resolved.package "azure/responses"
+          && (match RP.json_string_field "apiVersion" resolved.settings with
+              | None | Some "v1" -> true
+              | Some _ -> false))
+
+let stream_responses_ws ~session_id ~name ?include_raw
+    ?(custom_tools = []) transport_request ~on_event =
+  let parser =
+    Provider_responses.create_parser ~metadata_key:"openresponses"
+      ?include_raw ~custom_tools ()
+  in
+  let failure = ref None in
+  let idle_timeout_ms =
+    Option.value transport_request.Provider_transport.timeouts.chunk_ms
+      ~default:(30 * 60 * 1000)
+  in
+  match
+    Responses_ws.execute ~session:session_id ~name ~idle_timeout_ms
+      transport_request ~on_payload:(fun payload ->
+        match Provider_responses.step parser payload with
+        | Ok events -> List.iter on_event events
+        | Error e -> failure := Some e)
+  with
+  | Responses_ws.Fallback -> None
+  | Responses_ws.Failed error -> Some (Error (RP.error_of_transport error))
+  | Responses_ws.Done -> (
+      match !failure with
+      | Some e -> Some (Error (error_of_provider e))
+      | None ->
+          if parser.finished then Some (Ok ())
+          else Some (Error (incomplete_stream ())))
+
 (* Gemini continuation (protocols/gemini.ts transport): a chunk may
    carry candidates[0].continuationToken; reaching the output cap
    finishes CONTINUATION and the transport resends the original body
@@ -2197,9 +2235,18 @@ let stream ?on_event ?(include_raw = false) config request =
       in
       let result =
         match resolved.route with
-        | Openai_responses ->
-            stream_responses ~include_raw ~custom_tools transport_request
-              ~on_event:emit
+        | Openai_responses -> (
+            match
+              if websocket_transport resolved then
+                stream_responses_ws ~session_id:request.session_id
+                  ~name:"OpenAI Responses" ~include_raw ~custom_tools
+                  transport_request ~on_event:emit
+              else None
+            with
+            | Some result -> result
+            | None ->
+                stream_responses ~include_raw ~custom_tools transport_request
+                  ~on_event:emit)
         | Vertex_responses ->
             stream_responses ~metadata_key:Vertex.metadata_key ~include_raw
               ~custom_tools transport_request ~on_event:emit
