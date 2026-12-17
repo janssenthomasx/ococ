@@ -243,10 +243,18 @@ let decode_verbose_transcription json =
 
 (* ---- xAI video (video.test.ts) ---- *)
 
-type frame_ref = { url : string option; file_id : string option; media_type : string option }
+type frame_ref = {
+  url : string option;
+  file_id : string option;
+  media_type : string option;
+  provider : string option;
+}
 
-let frame_url ?media_type url = { url = Some url; file_id = None; media_type }
-let frame_ref file_id = { url = None; file_id = Some file_id; media_type = None }
+let frame_url ?media_type ?provider url =
+  { url = Some url; file_id = None; media_type; provider }
+
+let frame_ref ?media_type ?provider file_id =
+  { url = None; file_id = Some file_id; media_type; provider }
 
 let frame_json frame =
   match (frame.file_id, frame.url) with
@@ -263,6 +271,7 @@ let validate_frame frame =
   | _ -> Ok ()
 
 type video_options = {
+  provider : string;
   model : string;
   prompt : string;
   start_frame : frame_ref option;
@@ -275,9 +284,11 @@ type video_options = {
   native : Json.t option;
 }
 
-let video_options ?start_frame ?end_frame ?(references = []) ?duration
-    ?aspect ?resolution ?sound ?native ~model ~prompt () =
+let video_options ?(provider = "") ?start_frame ?end_frame
+    ?(references = []) ?duration ?aspect ?resolution ?sound ?native ~model
+    ~prompt () =
   {
+    provider;
     model;
     prompt;
     start_frame;
@@ -546,6 +557,957 @@ let encode_job_id id =
       else Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
     id;
   Buffer.contents buf
+
+
+(* ---- Video protocols: google-interactions-video / seedance-video /
+   minimax-video / openrouter-video (their .test.ts files) ---- *)
+
+let vstr json key =
+  match Json.find key json with Some (Json.String s) -> Some s | _ -> None
+
+let vnum json key = Option.bind (Json.find key json) Json.as_float
+
+let vfields = function Json.Object fields -> fields | _ -> []
+
+let native_fields native = vfields (Option.value native ~default:Json.Null)
+
+let merge_native_fields fields native =
+  let overlay = native_fields native in
+  List.filter (fun (k, _) -> not (List.mem_assoc k overlay)) fields @ overlay
+
+let num_json value = Json.Number (Printf.sprintf "%g" value)
+
+let frame_kind (frame : frame_ref) =
+  let of_type t =
+    let t = String.lowercase_ascii t in
+    if String.length t >= 6 && String.sub t 0 6 = "video/" then "video"
+    else if String.length t >= 6 && String.sub t 0 6 = "audio/" then "audio"
+    else "image"
+  in
+  match frame.media_type with
+  | Some t -> of_type t
+  | None -> (
+      match frame.url with
+      | Some url
+        when String.length url > 5 && String.sub url 0 5 = "data:" -> (
+          match String.index_opt url ';' with
+          | Some i -> of_type (String.sub url 5 (i - 5))
+          | None -> "image")
+      | Some url ->
+          let lower = String.lowercase_ascii url in
+          let has suffix =
+            let n = String.length lower and m = String.length suffix in
+            n >= m && String.sub lower (n - m) m = suffix
+          in
+          if has ".mp4" || has ".mov" || has ".webm" then "video"
+          else if has ".mp3" || has ".wav" || has ".m4a" then "audio"
+          else "image"
+      | None -> "image")
+
+let frame_media_type (frame : frame_ref) =
+  match frame.media_type with
+  | Some _ as t -> t
+  | None -> (
+      match frame.url with
+      | Some url
+        when String.length url > 5 && String.sub url 0 5 = "data:" -> (
+          match String.index_opt url ';' with
+          | Some i -> Some (String.sub url 5 (i - 5))
+          | None -> None)
+      | _ -> None)
+
+let is_data_url url =
+  String.length url > 5 && String.sub url 0 5 = "data:"
+
+let data_url_parts url =
+  match String.index_opt url ',' with
+  | Some i ->
+      let meta = String.sub url 5 (i - 5) in
+      let mime =
+        match String.index_opt meta ';' with
+        | Some j -> String.sub meta 0 j
+        | None -> meta
+      in
+      Some (mime, String.sub url (i + 1) (String.length url - i - 1))
+  | None -> None
+
+let is_http_url url =
+  (String.length url > 7 && String.sub url 0 7 = "http://")
+  || (String.length url > 8 && String.sub url 0 8 = "https://")
+
+(* Google Interactions: background interaction, frames/references as
+   input parts before the text, response_format video sizing. *)
+let google_video_body (o : video_options) : (Json.t, ai_error) result =
+  if o.start_frame = None && o.end_frame <> None then
+    unsupported "video.end"
+      "Google Interactions Video has no way to send an end frame without a start frame"
+  else
+    let part (frame : frame_ref) =
+      let kind = frame_kind frame in
+      let mime =
+        Option.value (frame_media_type frame)
+          ~default:(if kind = "video" then "video/mp4" else "image/png")
+      in
+      match frame.url with
+      | Some url when is_data_url url -> (
+          match data_url_parts url with
+          | Some (_, data) ->
+              Json.Object
+                [
+                  ("type", Json.String kind);
+                  ("data", Json.String data);
+                  ("mime_type", Json.String mime);
+                ]
+          | None ->
+              Json.Object
+                [
+                  ("type", Json.String kind);
+                  ("uri", Json.String url);
+                  ("mime_type", Json.String mime);
+                ])
+      | Some url ->
+          Json.Object
+            [
+              ("type", Json.String kind);
+              ("uri", Json.String url);
+              ("mime_type", Json.String mime);
+            ]
+      | None ->
+          Json.Object
+            [
+              ("type", Json.String kind);
+              ( "uri",
+                Json.String (Option.value frame.file_id ~default:"") );
+              ("mime_type", Json.String mime);
+            ]
+    in
+    let frames =
+      List.filter_map (fun f -> f) [ o.start_frame; o.end_frame ]
+    in
+    let input =
+      List.map part (frames @ o.references)
+      @ [ Json.Object [ ("type", Json.String "text"); ("text", Json.String o.prompt) ] ]
+    in
+    let native = native_fields o.native in
+    let native_format = List.assoc_opt "response_format" native in
+    let format_fields =
+      (match o.aspect with
+       | Some "auto" | None -> []
+       | Some aspect -> [ ("aspect_ratio", Json.String aspect) ])
+      @ (match o.resolution with
+         | Some resolution ->
+             [ ("resolution", Json.String (String.lowercase_ascii resolution)) ]
+         | None -> [])
+      @ (match o.duration with
+         | Some duration ->
+             [ ("duration", Json.String (Printf.sprintf "%gs" duration)) ]
+         | None -> [])
+    in
+    let response_format =
+      match (format_fields, native_format) with
+      | [], None -> []
+      | _, Some overlay ->
+          [
+            ( "response_format",
+              Json.Object
+                (merge_native_fields
+                   (("type", Json.String "video") :: format_fields)
+                   (Some overlay)) );
+          ]
+      | _, None ->
+          [
+            ( "response_format",
+              Json.Object (("type", Json.String "video") :: format_fields) );
+          ]
+    in
+    let task =
+      if frames <> [] && o.references = [] then Some "image_to_video"
+      else if frames = [] && o.references <> [] then
+        Some "reference_to_video"
+      else None
+    in
+    let generation_config =
+      match List.assoc_opt "generation_config" native with
+      | Some _ -> []
+      | None -> (
+          match task with
+          | Some task ->
+              [
+                ( "generation_config",
+                  Json.Object
+                    [
+                      ( "video_config",
+                        Json.Object [ ("task", Json.String task) ] );
+                    ] );
+              ]
+          | None -> [])
+    in
+    let rest =
+      List.filter
+        (fun (k, _) -> k <> "response_format")
+        native
+    in
+    Ok
+      (Json.Object
+         (merge_native_fields
+            ([
+               ("model", Json.String o.model);
+               ("input", Json.Array input);
+               ("background", Json.Bool true);
+             ]
+            @ response_format @ generation_config)
+            (Some (Json.Object rest))))
+
+(* Ark content[] shared by Seedance and MiniMax H3. *)
+let ark_content ~provider (o : video_options) =
+  let url_of (frame : frame_ref) =
+    match (frame.file_id, frame.url) with
+    | Some id, _ when provider = "minimax" -> "mm_file://" ^ id
+    | Some id, _ -> "asset://" ^ id
+    | None, Some url -> url
+    | None, None -> ""
+  in
+  let item role (frame : frame_ref) =
+    let kind = frame_kind frame in
+    Json.Object
+      [
+        ("type", Json.String (kind ^ "_url"));
+        (kind ^ "_url", Json.Object [ ("url", Json.String (url_of frame)) ]);
+        ("role", Json.String role);
+      ]
+  in
+  (if o.prompt = "" then []
+   else
+     [
+       Json.Object
+         [ ("type", Json.String "text"); ("text", Json.String o.prompt) ];
+     ])
+  @ (match o.start_frame with
+     | Some frame -> [ item "first_frame" frame ]
+     | None -> [])
+  @ (match o.end_frame with
+     | Some frame -> [ item "last_frame" frame ]
+     | None -> [])
+  @ List.map
+      (fun frame -> item ("reference_" ^ frame_kind frame) frame)
+      o.references
+
+let seedance_video_body (o : video_options) : (Json.t, ai_error) result =
+  let foreign =
+    List.find_opt
+      (fun (frame : frame_ref) ->
+        match frame.provider with
+        | Some owner -> owner <> o.provider
+        | None -> false)
+      (List.filter_map (fun f -> f) [ o.start_frame; o.end_frame ]
+      @ o.references)
+  in
+  match foreign with
+  | Some frame ->
+      invalid
+        (Printf.sprintf
+           "Seedance Video only takes %s references; got a %s reference"
+           o.provider
+           (Option.value frame.provider ~default:"foreign"))
+  | None ->
+      let native = native_fields o.native in
+      let draft =
+        match List.assoc_opt "draft_task" native with
+        | Some draft ->
+            [
+              Json.Object
+                [ ("type", Json.String "draft_task"); ("draft_task", draft) ];
+            ]
+        | None -> []
+      in
+      let content = ark_content ~provider:o.provider o @ draft in
+      let fields =
+        [
+          ("model", Json.String o.model);
+          ("content", Json.Array content);
+        ]
+        @ (match o.duration with
+           | Some duration -> [ ("duration", num_json duration) ]
+           | None -> [])
+        @ (match o.aspect with
+           | Some "auto" -> [ ("ratio", Json.String "adaptive") ]
+           | Some aspect -> [ ("ratio", Json.String aspect) ]
+           | None -> [])
+        @ (match o.resolution with
+           | Some resolution -> [ ("resolution", Json.String resolution) ]
+           | None -> [])
+        @ (match o.sound with
+           | Some sound -> [ ("generate_audio", Json.Bool sound) ]
+           | None -> [])
+      in
+      let rest =
+        List.filter (fun (k, _) -> k <> "draft_task") native
+      in
+      Ok
+        (Json.Object
+           (merge_native_fields fields (Some (Json.Object rest))))
+
+let minimax_video_body (o : video_options) : (Json.t, ai_error) result =
+  let text_only =
+    o.start_frame = None && o.end_frame = None && o.references = []
+  in
+  let ratio =
+    match o.aspect with
+    | Some "auto" when text_only -> Some "16:9"
+    | Some "auto" -> Some "adaptive"
+    | Some aspect -> Some aspect
+    | None when text_only -> Some "16:9"
+    | None -> None
+  in
+  let fields =
+    [
+      ("model", Json.String o.model);
+      ("content", Json.Array (ark_content ~provider:"minimax" o));
+    ]
+    @ (match o.duration with
+       | Some duration -> [ ("duration", num_json duration) ]
+       | None -> [])
+    @ (match ratio with
+       | Some ratio -> [ ("ratio", Json.String ratio) ]
+       | None -> [])
+    @ (match o.resolution with
+       | Some resolution ->
+           [ ("resolution", Json.String (String.uppercase_ascii resolution)) ]
+       | None -> [])
+  in
+  Ok (Json.Object (merge_native_fields fields o.native))
+
+(* A baseURL shared with the other MiniMax APIs carries /v1; the
+   video API is /v2 on the host root. *)
+let minimax_video_base base =
+  let trimmed =
+    let rec strip s =
+      if s <> "" && s.[String.length s - 1] = '/' then
+        strip (String.sub s 0 (String.length s - 1))
+      else s
+    in
+    strip base
+  in
+  if
+    String.length trimmed >= 3
+    && String.sub trimmed (String.length trimmed - 3) 3 = "/v1"
+  then String.sub trimmed 0 (String.length trimmed - 3)
+  else trimmed
+
+let openrouter_video_body (o : video_options) : (Json.t, ai_error) result =
+  let bad_reference =
+    List.find_opt
+      (fun (frame : frame_ref) ->
+        let kind = frame_kind frame in
+        (kind = "video" || kind = "audio")
+        &&
+        match frame.url with
+        | Some url -> not (is_http_url url)
+        | None -> true)
+      o.references
+  in
+  match bad_reference with
+  | Some frame ->
+      unsupported "video.references"
+        (Printf.sprintf
+           "OpenRouter Video only takes reference %s as http(s) URLs"
+           (frame_kind frame))
+  | None ->
+      let item ?frame_type (frame : frame_ref) =
+        let kind = frame_kind frame in
+        Json.Object
+          ([
+             ("type", Json.String (kind ^ "_url"));
+             ( kind ^ "_url",
+               Json.Object
+                 [
+                   ( "url",
+                     Json.String (Option.value frame.url ~default:"") );
+                 ] );
+           ]
+          @ (match frame_type with
+             | Some frame_type -> [ ("frame_type", Json.String frame_type) ]
+             | None -> []))
+      in
+      let frame_images =
+        (match o.start_frame with
+         | Some frame -> [ item ~frame_type:"first_frame" frame ]
+         | None -> [])
+        @ (match o.end_frame with
+           | Some frame -> [ item ~frame_type:"last_frame" frame ]
+           | None -> [])
+      in
+      let fields =
+        [
+          ("model", Json.String o.model);
+          ("prompt", Json.String o.prompt);
+        ]
+        @ (if frame_images = [] then []
+           else [ ("frame_images", Json.Array frame_images) ])
+        @ (if o.references = [] then []
+           else
+             [
+               ( "input_references",
+                 Json.Array (List.map (fun f -> item f) o.references) );
+             ])
+        @ (match o.duration with
+           | Some duration -> [ ("duration", num_json duration) ]
+           | None -> [])
+        @ (match o.aspect with
+           | Some "auto" | None -> []
+           | Some aspect -> [ ("aspect_ratio", Json.String aspect) ])
+        @ (match o.resolution with
+           | Some resolution ->
+               [
+                 ( "resolution",
+                   Json.String (String.uppercase_ascii resolution) );
+               ]
+           | None -> [])
+        @ (match o.sound with
+           | Some sound -> [ ("generate_audio", Json.Bool sound) ]
+           | None -> [])
+      in
+      Ok (Json.Object (merge_native_fields fields o.native))
+
+let video_body (o : video_options) : (Json.t, ai_error) result =
+  match o.provider with
+  | "google" -> google_video_body o
+  | "byteplus" | "volcengine" -> seedance_video_body o
+  | "minimax" -> minimax_video_body o
+  | "openrouter" -> openrouter_video_body o
+  | "xai" -> xai_video_body o
+  | _ -> xai_video_body o
+
+(* Status tables: raw provider status -> running/completed/failed/
+   cancelled/expired. Unknown start statuses keep the job. *)
+let video_status_of ~provider raw =
+  let table =
+    match provider with
+    | "google" ->
+        [
+          ("in_progress", "running");
+          ("queued", "running");
+          ("completed", "completed");
+          ("incomplete", "completed");
+          ("requires_action", "completed");
+          ("idle", "completed");
+          ("budget_exceeded", "completed");
+          ("failed", "failed");
+          ("cancelled", "cancelled");
+          ("canceled", "cancelled");
+        ]
+    | "byteplus" | "volcengine" | "minimax" ->
+        [
+          ("queued", "running");
+          ("running", "running");
+          ("succeeded", "completed");
+          ("failed", "failed");
+          ("cancelled", "cancelled");
+          ("canceled", "cancelled");
+          ("expired", "expired");
+        ]
+    | "openrouter" ->
+        [
+          ("pending", "running");
+          ("in_progress", "running");
+          ("queued", "running");
+          ("completed", "completed");
+          ("failed", "failed");
+          ("cancelled", "cancelled");
+          ("canceled", "cancelled");
+          ("expired", "expired");
+        ]
+    | _ ->
+        [
+          ("pending", "running");
+          ("queued", "running");
+          ("running", "running");
+          ("processing", "running");
+          ("in_progress", "running");
+          ("done", "completed");
+          ("completed", "completed");
+          ("succeeded", "completed");
+          ("failed", "failed");
+          ("cancelled", "cancelled");
+          ("canceled", "cancelled");
+          ("expired", "expired");
+        ]
+  in
+  List.assoc_opt (String.lowercase_ascii raw) table
+
+type video_result = {
+  url : string option;
+  data : string option;
+  mime : string;
+  expires_at_ms : float option;
+  duration_seconds : float option;
+  usage : Json.t option;
+  native : Json.t option;
+}
+
+let video_name provider =
+  match provider with
+  | "google" -> "Google Interactions Video"
+  | "byteplus" | "volcengine" -> "Seedance Video"
+  | "minimax" -> "MiniMax Video"
+  | "openrouter" -> "OpenRouter Video"
+  | "xai" -> "xAI Video"
+  | other -> other ^ " Video"
+
+let job_error tag message = Error { tag; operation = None; message }
+
+let normalize_code code =
+  let code =
+    match String.rindex_opt code '/' with
+    | Some i -> String.sub code (i + 1) (String.length code - i - 1)
+    | None -> code
+  in
+  String.uppercase_ascii
+    (String.map (fun c -> if c = '-' then '_' else c) code)
+
+let google_failure_tag code =
+  match normalize_code code with
+  | "INVALID_ARGUMENT" -> "InvalidRequest"
+  | "RESOURCE_EXHAUSTED" -> "RateLimit"
+  | "SAFETY" | "PROHIBITED_CONTENT" -> "ContentFilter"
+  | "PERMISSION_DENIED" | "UNAUTHENTICATED" -> "Authentication"
+  | _ -> "Provider"
+
+let seedance_failure_tag code =
+  if contains code "SensitiveContentDetected" then "ContentFilter"
+  else if contains code "Authentication" then "Authentication"
+  else if contains code "Quota" then "RateLimit"
+  else if contains code "InvalidParameter" then "InvalidRequest"
+  else "Provider"
+
+let minimax_failure_tag code =
+  match code with
+  | "1026" | "1027" -> "ContentFilter"
+  | "2013" -> "InvalidRequest"
+  | "1008" -> "QuotaExceeded"
+  | "1002" | "1039" -> "RateLimit"
+  | "1004" | "2049" -> "Authentication"
+  | _ -> "Provider"
+
+let opt_field name value =
+  match value with Some v -> [ (name, v) ] | None -> []
+
+let str_field name value =
+  opt_field name (Option.map (fun s -> Json.String s) value)
+
+let num_field name value =
+  opt_field name (Option.map num_json value)
+
+(* Decode a finished/failed job document. [id] is the provider job
+   id, used in incomplete/cancelled wording. *)
+let video_result_of ~provider ~id (json : Json.t) :
+    (video_result, ai_error) result =
+  let name = video_name provider in
+  let doc =
+    if provider = "minimax" then
+      Option.value (Json.find "task" json) ~default:json
+    else json
+  in
+  let raw_status = Option.value (vstr doc "status") ~default:"" in
+  let status = video_status_of ~provider raw_status in
+  let incomplete () =
+    job_error "JobIncomplete"
+      (Printf.sprintf
+         "%s generation %s has not finished; await it before reading the result"
+         name id)
+  in
+  match status with
+  | Some "running" | None -> incomplete ()
+  | Some "cancelled" ->
+      let detail =
+        if provider = "openrouter" then
+          match vstr doc "error" with
+          | Some error -> ": " ^ error
+          | None -> ""
+        else ""
+      in
+      job_error "JobIncomplete"
+        (Printf.sprintf "%s generation %s was cancelled%s" name id detail)
+  | Some "expired" ->
+      let detail =
+        if provider = "openrouter" then
+          match vstr doc "error" with
+          | Some error -> ": " ^ error
+          | None -> ""
+        else ""
+      in
+      job_error "JobIncomplete"
+        (Printf.sprintf "%s generation %s expired%s" name id detail)
+  | Some "failed" -> (
+      match provider with
+      | "google" -> (
+          match Json.find "errors" doc with
+          | Some (Json.Array (first :: _)) ->
+              let code = Option.value (vstr first "code") ~default:"" in
+              let message =
+                Option.value (vstr first "message") ~default:""
+              in
+              job_error (google_failure_tag code)
+                (Printf.sprintf "%s generation failed (%s): %s" name
+                   (normalize_code code) message)
+          | _ -> job_error "Provider" (name ^ " generation failed"))
+      | "byteplus" | "volcengine" -> (
+          match Json.find "error" doc with
+          | Some error ->
+              let code = Option.value (vstr error "code") ~default:"" in
+              let message =
+                Option.value (vstr error "message") ~default:""
+              in
+              job_error (seedance_failure_tag code)
+                (Printf.sprintf "%s generation failed (%s): %s" name code
+                   message)
+          | None -> job_error "Provider" (name ^ " generation failed"))
+      | "minimax" -> (
+          match Json.find "error" doc with
+          | Some error ->
+              let code =
+                match Json.find "code" error with
+                | Some (Json.String s) -> s
+                | Some (Json.Number n) -> n
+                | _ -> ""
+              in
+              let message =
+                Option.value (vstr error "message") ~default:""
+              in
+              job_error (minimax_failure_tag code)
+                (Printf.sprintf "%s generation failed (%s): %s" name code
+                   message)
+          | None -> job_error "Provider" (name ^ " generation failed"))
+      | "openrouter" ->
+          let message = Option.value (vstr doc "error") ~default:"" in
+          let tag =
+            if contains (String.lowercase_ascii message) "content policy"
+            then "ContentFilter"
+            else "Provider"
+          in
+          job_error tag
+            (Printf.sprintf "%s generation failed: %s" name message)
+      | _ -> job_error "Provider" (name ^ " generation failed"))
+  | Some _ -> (
+      (* completed *)
+      match provider with
+      | "google" -> (
+          let parts =
+            match Json.find "steps" doc with
+            | Some (Json.Array steps) ->
+                List.concat_map
+                  (fun step ->
+                    if vstr step "type" = Some "model_output" then
+                      match Json.find "content" step with
+                      | Some (Json.Array parts) -> parts
+                      | _ -> []
+                    else [])
+                  steps
+            | _ -> []
+          in
+          let video =
+            List.find_opt (fun part -> vstr part "type" = Some "video") parts
+          in
+          match video with
+          | None -> (
+              match Json.find "errors" doc with
+              | Some (Json.Array (first :: _)) ->
+                  let code =
+                    Option.value (vstr first "code") ~default:""
+                  in
+                  let message =
+                    Option.value (vstr first "message") ~default:""
+                  in
+                  job_error (google_failure_tag code)
+                    (Printf.sprintf "%s withheld the video: %s" name message)
+              | _ ->
+                  job_error "InvalidOutput"
+                    (Printf.sprintf "%s %s without a video" name
+                       (String.lowercase_ascii raw_status)))
+          | Some part ->
+              let usage =
+                match Json.find "usage" doc with
+                | Some usage ->
+                    let input = vnum usage "total_input_tokens" in
+                    let output = vnum usage "total_output_tokens" in
+                    let thought = vnum usage "total_thought_tokens" in
+                    let total = vnum usage "total_tokens" in
+                    let video_tokens =
+                      match Json.find "output_tokens_by_modality" usage with
+                      | Some (Json.Array items) ->
+                          List.find_map
+                            (fun item ->
+                              if vstr item "modality" = Some "video" then
+                                vnum item "tokens"
+                              else None)
+                            items
+                      | _ -> None
+                    in
+                    Some
+                      (Json.Object
+                         (num_field "inputTokens" input
+                         @ num_field "outputTokens"
+                             (match (output, thought) with
+                              | Some o, Some t -> Some (o +. t)
+                              | other, None -> other
+                              | None, other -> other)
+                         @ num_field "reasoningTokens" thought
+                         @ num_field "totalTokens" total
+                         @ (match video_tokens with
+                            | Some tokens ->
+                                [
+                                  ( "video",
+                                    Json.Object
+                                      [
+                                        ( "output",
+                                          Json.Object
+                                            [ ("tokens", num_json tokens) ]
+                                        );
+                                      ] );
+                                ]
+                            | None -> [])))
+                | None -> None
+              in
+              Ok
+                {
+                  url = vstr part "uri";
+                  data = vstr part "data";
+                  mime =
+                    Option.value (vstr part "mime_type")
+                      ~default:"video/mp4";
+                  expires_at_ms = None;
+                  duration_seconds = None;
+                  usage;
+                  native =
+                    Some
+                      (Json.Object
+                         [
+                           ( "google",
+                             Json.Object
+                               (str_field "interactionId" (vstr doc "id")
+                               @ str_field "model" (vstr doc "model")
+                               @ [ ("status", Json.String raw_status) ]) );
+                         ]);
+                })
+      | "byteplus" | "volcengine" -> (
+          let content = Option.value (Json.find "content" doc) ~default:Json.Null in
+          match vstr content "video_url" with
+          | None ->
+              job_error "InvalidOutput"
+                (name ^ " completed without a video URL")
+          | Some url ->
+              let format = vstr doc "output_format" in
+              let mime =
+                match format with
+                | Some "mov" -> "video/quicktime"
+                | _ -> "video/mp4"
+              in
+              let duration =
+                match vnum doc "duration" with
+                | Some _ as d -> d
+                | None -> (
+                    match (vnum doc "frames", vnum doc "framespersecond") with
+                    | Some frames, Some fps when fps <> 0. ->
+                        Some (frames /. fps)
+                    | _ -> None)
+              in
+              let expires =
+                match vnum doc "updated_at" with
+                | Some updated -> Some ((updated +. 86400.) *. 1000.)
+                | None ->
+                    Some
+                      ((Unix.gettimeofday () +. 86400.) *. 1000.)
+              in
+              let usage =
+                match Json.find "usage" doc with
+                | Some usage ->
+                    let completion = vnum usage "completion_tokens" in
+                    Some
+                      (Json.Object
+                         (num_field "outputTokens" completion
+                         @ num_field "totalTokens" (vnum usage "total_tokens")
+                         @ (match completion with
+                            | Some tokens ->
+                                [
+                                  ( "video",
+                                    Json.Object
+                                      [
+                                        ( "output",
+                                          Json.Object
+                                            [ ("tokens", num_json tokens) ]
+                                        );
+                                      ] );
+                                ]
+                            | None -> [])))
+                | None -> None
+              in
+              Ok
+                {
+                  url = Some url;
+                  data = None;
+                  mime;
+                  expires_at_ms = expires;
+                  duration_seconds = duration;
+                  usage;
+                  native =
+                    Some
+                      (Json.Object
+                         [
+                           ( provider,
+                             Json.Object
+                               (str_field "taskId" (vstr doc "id")
+                               @ str_field "model" (vstr doc "model")
+                               @ num_field "seed" (vnum doc "seed")
+                               @ str_field "ratio" (vstr doc "ratio")
+                               @ str_field "resolution"
+                                   (vstr doc "resolution")
+                               @ num_field "duration" (vnum doc "duration")
+                               @ num_field "framesPerSecond"
+                                   (vnum doc "framespersecond")
+                               @ opt_field "generateAudio"
+                                   (Json.find "generate_audio" doc)
+                               @ opt_field "draft" (Json.find "draft" doc)
+                               @ str_field "serviceTier"
+                                   (vstr doc "service_tier")
+                               @ num_field "frames" (vnum doc "frames")
+                               @ str_field "outputFormat" format
+                               @ str_field "lastFrameUrl"
+                                   (vstr content "last_frame_url")) );
+                         ]);
+                })
+      | "minimax" -> (
+          let content = Option.value (Json.find "content" doc) ~default:Json.Null in
+          match vstr content "url" with
+          | None ->
+              job_error "InvalidOutput"
+                (name ^ " completed without a video URL")
+          | Some url ->
+              let usage_doc = Json.find "usage" doc in
+              let seconds =
+                Option.bind usage_doc (fun u -> vnum u "output_seconds")
+              in
+              Ok
+                {
+                  url = Some url;
+                  data = None;
+                  mime = "video/mp4";
+                  expires_at_ms = None;
+                  duration_seconds = vnum doc "duration";
+                  usage =
+                    (match seconds with
+                     | Some seconds ->
+                         Some
+                           (Json.Object
+                              [
+                                ( "video",
+                                  Json.Object
+                                    [
+                                      ( "output",
+                                        Json.Object
+                                          [ ("seconds", num_json seconds) ]
+                                      );
+                                    ] );
+                              ])
+                     | None -> None);
+                  native =
+                    Some
+                      (Json.Object
+                         [
+                           ( "minimax",
+                             Json.Object
+                               (str_field "taskId" (vstr doc "id")
+                               @ str_field "model" (vstr doc "model")
+                               @ str_field "resolution"
+                                   (vstr doc "resolution")
+                               @ str_field "ratio" (vstr doc "ratio")
+                               @ opt_field "usage" usage_doc) );
+                         ]);
+                })
+      | "openrouter" -> (
+          let url =
+            match Json.find "unsigned_urls" doc with
+            | Some (Json.Array (Json.String url :: _)) -> Some url
+            | _ -> None
+          in
+          match url with
+          | None ->
+              job_error "InvalidOutput"
+                (name ^ " completed without a video URL")
+          | Some url ->
+              let usage_doc = Json.find "usage" doc in
+              let cost =
+                Option.bind usage_doc (fun u -> vnum u "cost")
+              in
+              Ok
+                {
+                  url = Some url;
+                  data = None;
+                  mime = "video/mp4";
+                  expires_at_ms =
+                    Option.map (fun s -> s *. 1000.) (vnum doc "expires_at");
+                  duration_seconds = None;
+                  usage =
+                    (match cost with
+                     | Some cost ->
+                         Some
+                           (Json.Object
+                              [
+                                ( "cost",
+                                  Json.Object
+                                    [
+                                      ("usd", num_json cost);
+                                      ("source", Json.String "provider");
+                                    ] );
+                              ])
+                     | None -> None);
+                  native =
+                    Some
+                      (Json.Object
+                         [
+                           ( "openrouter",
+                             Json.Object
+                               (str_field "id" (vstr doc "id")
+                               @ str_field "generationId"
+                                   (vstr doc "generation_id")
+                               @ num_field "cost" cost
+                               @ opt_field "isByok"
+                                   (Option.bind usage_doc
+                                      (fun u -> Json.find "is_byok" u))) );
+                         ]);
+                })
+      | _ ->
+          let url =
+            match Json.find "video" doc with
+            | Some video -> vstr video "url"
+            | None -> vstr doc "url"
+          in
+          (match url with
+           | None ->
+               job_error "InvalidOutput"
+                 (name ^ " completed without a video URL")
+           | Some url ->
+               Ok
+                 {
+                   url = Some url;
+                   data = None;
+                   mime = "video/mp4";
+                   expires_at_ms = None;
+                   duration_seconds = vnum doc "duration";
+                   usage = None;
+                   native = None;
+                 }))
+
+(* Cancel: (method, path suffix) or Unsupported. *)
+let video_cancel_spec ~provider ~id : (string * string, ai_error) result =
+  match provider with
+  | "google" -> Ok ("POST", "/interactions/" ^ encode_job_id id ^ "/cancel")
+  | "byteplus" | "volcengine" ->
+      Ok ("DELETE", "/contents/generations/tasks/" ^ encode_job_id id)
+  | "minimax" -> Ok ("DELETE", "/v2/video_generation/" ^ encode_job_id id)
+  | "openrouter" ->
+      unsupported "video.cancel"
+        "OpenRouter Video has no cancel endpoint"
+  | _ -> unsupported "video.cancel" (video_name provider ^ " has no cancel endpoint")
 
 (* ---- Image jobs (image-job.test.ts) ---- *)
 

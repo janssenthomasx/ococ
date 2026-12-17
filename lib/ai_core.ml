@@ -134,14 +134,29 @@ let sanitize_surrogates s =
   go 0;
   Buffer.contents buf
 
-let rec sanitize_json = function
-  | Json.String s -> Json.String (sanitize_surrogates s)
-  | Json.Array items -> Json.Array (List.map sanitize_json items)
+(* Unchanged nested values are shared, as in sanitize.ts: a clean
+   subtree comes back physically identical. *)
+let rec sanitize_json json =
+  match json with
+  | Json.String s ->
+      let sanitized = sanitize_surrogates s in
+      if sanitized = s then json else Json.String sanitized
+  | Json.Array items ->
+      let sanitized = List.map sanitize_json items in
+      if List.for_all2 ( == ) sanitized items then json
+      else Json.Array sanitized
   | Json.Object fields ->
-      Json.Object
-        (List.map
-           (fun (key, value) -> (sanitize_surrogates key, sanitize_json value))
-           fields)
+      let sanitized =
+        List.map
+          (fun (key, value) -> (sanitize_surrogates key, sanitize_json value))
+          fields
+      in
+      if
+        List.for_all2
+          (fun (k1, v1) (k2, v2) -> k1 = k2 && v1 == v2)
+          sanitized fields
+      then json
+      else Json.Object sanitized
   | scalar -> scalar
 
 (* --- partial JSON (protocols/utils/partial-json.ts) --- *)

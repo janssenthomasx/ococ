@@ -2091,7 +2091,11 @@ let video_create env payload =
   | None -> Error (unsupported_route resolved PM.Image)
   | Some (default_base, start_path, _status_path) ->
       let base =
-        Option.value (setting_of resolved "baseURL") ~default:default_base
+        let base =
+          Option.value (setting_of resolved "baseURL") ~default:default_base
+        in
+        if ref.provider = "minimax" then Ai_media_jobs.minimax_video_base base
+        else base
       in
       let frame_of name =
         match Json.find name payload with
@@ -2105,6 +2109,7 @@ let video_create env payload =
                   (match string_field obj "mediaType" with
                    | Some _ as t -> t
                    | None -> string_field obj "mime");
+                provider = string_field obj "provider";
               }
         | _ -> None
       in
@@ -2123,56 +2128,29 @@ let video_create env payload =
                           (match string_field obj "mediaType" with
                            | Some _ as t -> t
                            | None -> string_field obj "mime");
+                        provider = string_field obj "provider";
                       }
                 | _ -> None)
               items
         | _ -> []
       in
       let body_result =
-        if ref.provider = "xai" then
-          Ai_media_jobs.xai_video_body
-            (Ai_media_jobs.video_options ~model:resolved.model.model_id
-               ~prompt:
-                 (Option.value (string_field payload "prompt") ~default:"")
-               ?start_frame:(frame_of "start")
-               ?end_frame:(frame_of "end") ~references
-               ?duration:(float_field payload "duration")
-               ?aspect:(string_field payload "aspect")
-               ?resolution:(string_field payload "resolution")
-               ?sound:
-                 (match Json.find "sound" payload with
-                  | Some (Json.Bool sound) -> Some sound
-                  | _ -> None)
-               ?native:(Json.find "native" payload)
-               ())
-        else
-          Ok
-            (Json.Object
-               ([
-                  ("model", Json.String resolved.model.model_id);
-                  ( "prompt",
-                    Json.String
-                      (Option.value (string_field payload "prompt")
-                         ~default:"") );
-                ]
-               @ (match float_field payload "duration" with
-                  | Some duration ->
-                      [
-                        ( "duration",
-                          Json.Number (Printf.sprintf "%g" duration) );
-                      ]
-                  | None -> [])
-               @ (match string_field payload "aspect" with
-                  | Some aspect -> [ ("aspect_ratio", Json.String aspect) ]
-                  | None -> [])
-               @ (match string_field payload "resolution" with
-                  | Some resolution ->
-                      [ ("resolution", Json.String resolution) ]
-                  | None -> [])
-               @
-               match Json.find "sound" payload with
-               | Some (Json.Bool sound) -> [ ("sound", Json.Bool sound) ]
-               | _ -> []))
+        Ai_media_jobs.video_body
+          (Ai_media_jobs.video_options ~provider:ref.provider
+             ~model:resolved.model.model_id
+             ~prompt:
+               (Option.value (string_field payload "prompt") ~default:"")
+             ?start_frame:(frame_of "start")
+             ?end_frame:(frame_of "end") ~references
+             ?duration:(float_field payload "duration")
+             ?aspect:(string_field payload "aspect")
+             ?resolution:(string_field payload "resolution")
+             ?sound:
+               (match Json.find "sound" payload with
+                | Some (Json.Bool sound) -> Some sound
+                | _ -> None)
+             ?native:(Json.find "native" payload)
+             ())
       in
       match body_result with
       | Error e ->
@@ -2189,11 +2167,36 @@ let video_create env payload =
         | Some overlay -> PM.merge body overlay
         | None -> body
       in
+      let http = Json.find "http" payload in
+      let extra_headers =
+        match Option.bind http (fun h -> Json.find "headers" h) with
+        | Some (Json.Object fields) ->
+            List.filter_map
+              (function
+                | name, Json.String value -> Some (name, value) | _ -> None)
+              fields
+        | _ -> []
+      in
+      let query =
+        match Option.bind http (fun h -> Json.find "query" h) with
+        | Some (Json.Object fields) ->
+            List.filter_map
+              (function
+                | name, Json.String value ->
+                    Some (url_encode name ^ "=" ^ url_encode value)
+                | _ -> None)
+              fields
+        | _ -> []
+      in
+      let url =
+        join_url base start_path
+        ^ if query = [] then "" else "?" ^ String.concat "&" query
+      in
       let request =
-        Provider_transport.make_request ~url:(join_url base start_path)
-          ~body:(Json.to_string body)
+        Provider_transport.make_request ~url ~body:(Json.to_string body)
           ~headers:
-            (("User-Agent", env.user_agent) :: headers_for resolved secret)
+            (("User-Agent", env.user_agent)
+            :: headers_for resolved secret @ extra_headers)
           ~auth:(auth_of resolved secret) ()
       in
       (match env.http request with
@@ -2247,13 +2250,16 @@ let video_get env id =
                { id; message = Printf.sprintf "Video not found: %s" id })
       | Some (default_base, _start_path, status_path) ->
           let base =
-            Option.value (setting_of resolved "baseURL")
-              ~default:default_base
+            let base =
+              Option.value (setting_of resolved "baseURL")
+                ~default:default_base
+            in
+            if ref.provider = "minimax" then
+              Ai_media_jobs.minimax_video_base base
+            else base
           in
           let url =
-            if ref.provider = "minimax" then
-              join_url base status_path ^ "?task_id=" ^ url_encode provider_id
-            else join_url base (status_path ^ "/" ^ url_encode provider_id)
+            join_url base (status_path ^ "/" ^ url_encode provider_id)
           in
           let request =
             Provider_transport.make_request ~url ~body:""
@@ -2278,435 +2284,106 @@ let video_get env id =
                let* json =
                  parse_json_body ~status:info.status ref.provider text
                in
-               (* job-outcomes: xAI/MiniMax status tables classify;
-                 an unknown state is invalid output, not running
-                 forever. Other providers keep the generic words. *)
-              let outcome =
-                match ref.provider with
-                | "xai" -> Some (Ai_job_outcomes.xai_video_status json)
-                | "minimax" ->
-                    Some (Ai_job_outcomes.minimax_video_status json)
-                | _ -> None
-              in
-              let status =
-                match outcome with
-                | Some Ai_job_outcomes.Completed -> "completed"
-                | Some (Ai_job_outcomes.Failed _) -> "failed"
-                | Some Ai_job_outcomes.Running -> "running"
-                | Some
-                    (Ai_job_outcomes.Cancelled | Ai_job_outcomes.Expired) ->
-                    "cancelled"
-                | Some (Ai_job_outcomes.Invalid_output _) -> "invalid"
-                | None ->
-                    Option.value (string_field json "status")
-                      ~default:"running"
-                    |> String.lowercase_ascii
-              in
-               let url =
-                 match Json.find "video" json with
-                 | Some video -> string_field video "url"
-                 | None -> (
-                     match
-                       Option.bind (Json.find "content" json)
-                         (fun content -> string_field content "video_url")
-                     with
-                     | Some _ as url -> url
-                     | None -> (
-                         match Json.find "unsigned_urls" json with
-                         | Some (Json.Array (Json.String url :: _)) ->
-                             Some url
-                         | _ -> string_field json "url"))
+               let doc =
+                 if ref.provider = "minimax" then
+                   Option.value (Json.find "task" json) ~default:json
+                 else json
                in
-               if
-                 List.mem status
-                   [ "completed"; "succeeded"; "success"; "done" ]
-               then
-                 match url with
-                 | Some url ->
-                     Background_jobs.settle_by_id id
-                       Background_jobs.Completed url;
-                     Ok
-                       (Json.Object
-                          [
-                            ("id", Json.String id);
-                            ("status", Json.String "completed");
-                            ( "videos",
-                              Json.Array
-                                [
-                                  Json.Object
-                                    [
-                                      ("url", Json.String url);
-                                      ("mime", Json.String "video/mp4");
-                                    ];
-                                ] );
-                          ])
-                 | None ->
-                     Ok
-                       (Json.Object
-                          [
-                            ("id", Json.String id);
-                            ("status", Json.String "error");
-                            ( "error",
-                              Json.String
-                                (Printf.sprintf
-                                   "%s/%s returned no video" ref.provider
-                                   ref.id) );
-                          ])
-               else if
-                 List.mem status [ "failed"; "error"; "cancelled"; "canceled" ]
-               then
-                 Ok
-                   (Json.Object
-                      [
-                        ("id", Json.String id);
-                        ("status", Json.String "error");
-                        ( "error",
-                          Json.String
-                            (Option.value (string_field json "error")
-                               ~default:"Video generation failed") );
-                      ])
-               else if status = "invalid" then
-                 Ok
-                   (Json.Object
-                      [
-                        ("id", Json.String id);
-                        ("status", Json.String "error");
-                        ( "error",
-                          Json.String
-                            (match outcome with
-                             | Some (Ai_job_outcomes.Invalid_output msg) ->
-                                 msg
-                             | _ -> "Invalid job status") );
-                      ])
-               else
-                 Ok
-                   (Json.Object
-                      [
-                        ("id", Json.String id);
-                        ("status", Json.String "running");
-                      ])))
-
-(* ---------- media job ops + Files API ---------- *)
-
-(* generation.ts Route: start/status/result/cancel by job id.
-   Inline image routes fail Unsupported before sending
-   (image-job.test.ts); queued Interactions routes submit and
-   read /interactions/{id} (+ /cancel). *)
-let image_job_route env payload operation =
-  let ref = Option.get (SM.model_ref payload) in
-  let* resolved = resolve env ref "image" in
-  let* secret = require_secret resolved in
-  match route_for resolved PM.Image with
-  | None -> Error (unsupported_route resolved PM.Image)
-  | Some route -> (
-      match Ai_media_jobs.image_job_check route operation with
-      | Error e ->
-          Error
-            (SM.Unsupported_model
-               {
-                 provider = ref.provider;
-                 model = ref.id;
-                 capability = "image";
-                 message = e.message;
-               })
-      | Ok () -> Ok (ref, resolved, secret, route))
-
-let image_job_start env payload =
-  let* ref, resolved, secret, route = image_job_route env payload "start" in
-  let images =
-    match Json.find "images" payload with
-    | Some (Json.Array items) ->
-        List.filter_map
-          (fun item ->
-            match
-              ( string_field item "data",
-                string_field item "mime",
-                string_field item "url" )
-            with
-            | Some data, Some mime, _ ->
-                Some (Printf.sprintf "data:%s;base64,%s" mime data)
-            | _, _, Some url -> Some url
-            | _ -> None)
-          items
-    | _ -> []
-  in
-  let request =
-    PM.image_request ~model:resolved.model.model_id
-      ~prompt:(Option.value (string_field payload "prompt") ~default:"")
-      ?n:(int_field payload "n") ?aspect:(string_field payload "aspect")
-      ?resolution:(string_field payload "resolution") ~images
-      ?native:(Json.find "native" payload) ()
-  in
-  match image_body route request with
-  | Error error -> Error (media_error ref.provider error)
-  | Ok body ->
-      let path =
-        PM.path_of route ~model:resolved.model.model_id ~voice:""
-          ~edit:(images <> [])
-      in
-      let* info, text =
-        post env resolved route ~path ~body:(Json.to_string body) secret
-      in
-      let* json = parse_json_body ~status:info.status ref.provider text in
-      (match string_field json "id" with
-       | None ->
-           Error
-             (SM.Provider_request
-                {
-                  provider = ref.provider;
-                  reason = "provider";
-                  message =
-                    Printf.sprintf "%s/%s returned no image job" ref.provider
-                      ref.id;
-                  status = Some info.status;
-                  retry_after_ms = None;
-                })
-       | Some id ->
-           Ok
-             (Json.Object
-                [
-                  ("id", Json.String id);
-                  ("status", Json.String (PM.interactions_status json));
-                ]))
-
-let image_job_read env payload operation =
-  let* ref, resolved, secret, route =
-    image_job_route env payload operation
-  in
-  let id = Option.value (string_field payload "id") ~default:"" in
-  let path =
-    if operation = "cancel" then Ai_media_jobs.interactions_cancel_path id
-    else Ai_media_jobs.interactions_job_path id
-  in
-  if operation = "cancel" then
-    let* _info, _text = post env resolved route ~path ~body:"{}" secret in
-    Ok (Json.Object [ ("id", Json.String id); ("status", Json.String "cancelled") ])
-  else
-    let* info, text = get env resolved route ~path secret in
-    let* json = parse_json_body ~status:info.status ref.provider text in
-    let status = PM.interactions_status json in
-    if operation = "status" then
-      Ok
-        (Json.Object
-           [ ("id", Json.String id); ("status", Json.String status) ])
-    else if status = "running" then
-      Error
-        (SM.Provider_request
-           {
-             provider = ref.provider;
-             reason = "provider";
-             message =
-               Printf.sprintf
-                 "%s generation %s has not finished; await it before \
-                  reading the result"
-                 route.PM.name id;
-             status = Some info.status;
-             retry_after_ms = None;
-           })
-    else if status <> "completed" then
-      Error
-        (SM.Provider_request
-           {
-             provider = ref.provider;
-             reason = "provider";
-             message =
-               Printf.sprintf "%s generation %s was %s" route.PM.name id
-                 status;
-             status = Some info.status;
-             retry_after_ms = None;
-           })
-    else
-      let metadata_key =
-        if ref.provider = "google-vertex" then "vertex" else "google"
-      in
-      (match PM.decode_interactions_images ~metadata_key route json with
-       | Error error -> Error (media_error ~status:info.status ref.provider error)
-       | Ok result ->
-           Ok
-             (Json.Object
-                ([
-                   ( "images",
-                     Json.Array
-                       (List.map
-                          (fun (kind, value, mime) ->
-                            let mime = Option.value mime ~default:"image/png" in
-                            if kind = "b64" then
-                              Json.Object
-                                [
-                                  ("type", Json.String "image");
-                                  ("data", Json.String value);
-                                  ("mime", Json.String mime);
-                                ]
-                            else
-                              Json.Object
-                                [
-                                  ("type", Json.String "image");
-                                  ("url", Json.String value);
-                                  ("mime", Json.String mime);
-                                ])
-                          result.images) );
-                 ]
-                @ [ ("native", result.native) ])))
-
-let image_job_status env payload = image_job_read env payload "status"
-let image_job_result env payload = image_job_read env payload "result"
-let image_job_cancel env payload = image_job_read env payload "cancel"
-
-(* Video cancel: Interactions/OpenRouter expose POST .../cancel;
-   other video routes have no cancel call (Unsupported). *)
-let video_cancel env id =
-  match Hashtbl.find_opt env.video_jobs id with
-  | None ->
-      Error
-        (SM.Video_not_found
-           { id; message = Printf.sprintf "Video not found: %s" id })
-  | Some (ref, provider_id) -> (
-      let* resolved = resolve env ref "video" in
-      let* secret = require_secret resolved in
-      match (ref.provider, video_route ref.provider) with
-      | ("google" | "openrouter"), Some (default_base, _start, status_path) ->
-          let base =
-            Option.value (setting_of resolved "baseURL") ~default:default_base
-          in
-          let request =
-            Provider_transport.make_request
-              ~url:
-                (join_url base
-                   (status_path ^ "/" ^ url_encode provider_id ^ "/cancel"))
-              ~body:"{}"
-              ~headers:
-                ((("User-Agent", env.user_agent)
-                 :: headers_for resolved secret))
-              ~auth:(auth_of resolved secret) ()
-          in
-          (match env.http request with
-           | Error error -> Error (provider_error ref.provider error)
-           | Ok _ ->
-               Background_jobs.settle_by_id id Background_jobs.Cancelled "";
-               Ok
-                 (Json.Object
-                    [
-                      ("id", Json.String id);
-                      ("status", Json.String "cancelled");
-                    ]))
-      | _ ->
-          Error
-            (SM.Unsupported_model
-               {
-                 provider = ref.provider;
-                 model = ref.id;
-                 capability = "video";
-                 message =
-                   Printf.sprintf "%s does not support video.cancel"
-                     ref.provider;
-               }))
-
-(* Files API (OpenAI-compatible /files): upload returns the
-   file_id a Media.ref carries; download carries the provider
-   credential only on the provider origin and follows redirects
-   by hand so it never leaks cross-origin (media-io.ts). *)
-let origin_of url =
-  match String.index_opt url ':' with
-  | None -> url
-  | Some colon -> (
-      let rest =
-        String.sub url (colon + 1) (String.length url - colon - 1)
-      in
-      if String.length rest >= 2 && String.sub rest 0 2 = "//" then
-        let host = String.sub rest 2 (String.length rest - 2) in
-        let host =
-          match String.index_opt host '/' with
-          | Some slash -> String.sub host 0 slash
-          | None -> host
-        in
-        String.sub url 0 colon ^ "://" ^ host
-      else url)
-
-let download_asset env resolved secret url =
-  let provider_origin =
-    match setting_of resolved "baseURL" with
-    | Some base -> origin_of base
-    | None -> origin_of url
-  in
-  let rec go url redirects =
-    if redirects > 10 then
-      Error
-        (SM.Invalid_request
-           {
-             message =
-               Printf.sprintf
-                 "Media download from %s exceeded 10 redirects" url;
-             field = None;
-           })
-    else
-      let same_origin = origin_of url = provider_origin in
-      let request =
-        Provider_transport.make_request ~url ~body:"" ~method_:"GET"
-          ~headers:
-            (if same_origin then headers_for resolved secret else [])
-          ~auth:(if same_origin then auth_of resolved secret else No_auth)
-          ()
-      in
-      match env.http request with
-      | Error error -> Error (provider_error resolved.model.provider_id error)
-      | Ok (info, bytes) -> (
-          match
-            ( info.status,
-              Provider_transport.header_value "location" info.headers )
-          with
-          | (301 | 302 | 303 | 307 | 308), Some location ->
-              go location (redirects + 1)
-          | _ -> Ok (info, bytes))
-  in
-  go url 0
-
-let files_base env ref =
-  let* resolved = resolve env ref "chat" in
-  let* secret = require_secret resolved in
-  let base =
-    Option.value (setting_of resolved "baseURL")
-      ~default:"https://api.openai.com/v1"
-  in
-  Ok (resolved, secret, base)
-
-let files_upload env ref ~filename ~mime ~purpose bytes =
-  let* resolved, secret, base = files_base env ref in
-  let boundary, body =
-    multipart_body [ ("purpose", purpose) ]
-      (Some ("file", filename, mime, bytes))
-  in
-  let request =
-    Provider_transport.make_request ~url:(join_url base "/files") ~body
-      ~headers:
-        (("User-Agent", env.user_agent) :: headers_for resolved secret)
-      ~auth:(auth_of resolved secret)
-      ~content_type:("multipart/form-data; boundary=" ^ boundary)
-      ()
-  in
-  match env.http request with
-  | Error error -> Error (provider_error ref.provider error)
-  | Ok (info, text) -> parse_json_body ~status:info.status ref.provider text
-
-let files_download env ref file_id =
-  let* resolved, secret, base = files_base env ref in
-  download_asset env resolved secret
-    (join_url base ("/files/" ^ url_encode file_id ^ "/content"))
-
-let files_delete env ref file_id =
-  let* resolved, secret, base = files_base env ref in
-  let request =
-    Provider_transport.make_request
-      ~url:(join_url base ("/files/" ^ url_encode file_id))
-      ~body:"" ~method_:"DELETE"
-      ~headers:
-        (("User-Agent", env.user_agent) :: headers_for resolved secret)
-      ~auth:(auth_of resolved secret) ()
-  in
-  match env.http request with
-  | Error error -> Error (provider_error ref.provider error)
-  | Ok (info, text) -> parse_json_body ~status:info.status ref.provider text
-
-
+               let raw_status =
+                 Option.value (string_field doc "status") ~default:""
+               in
+               let status =
+                 Ai_media_jobs.video_status_of ~provider:ref.provider
+                   raw_status
+               in
+               match status with
+               | Some "completed" -> (
+                   match
+                     Ai_media_jobs.video_result_of ~provider:ref.provider
+                       ~id:provider_id json
+                   with
+                   | Error e ->
+                       Ok
+                         (Json.Object
+                            [
+                              ("id", Json.String id);
+                              ("status", Json.String "error");
+                              ("error", Json.String e.message);
+                            ])
+                   | Ok result ->
+                       let url =
+                         match (result.url, result.data) with
+                         | Some url, _ -> url
+                         | None, Some data ->
+                             "data:" ^ result.mime ^ ";base64," ^ data
+                         | None, None -> ""
+                       in
+                       Background_jobs.settle_by_id id
+                         Background_jobs.Completed url;
+                       Ok
+                         (Json.Object
+                            ([
+                               ("id", Json.String id);
+                               ("status", Json.String "completed");
+                               ( "videos",
+                                 Json.Array
+                                   [
+                                     Json.Object
+                                       ([
+                                          ("url", Json.String url);
+                                          ("mime", Json.String result.mime);
+                                        ]
+                                       @ (match result.expires_at_ms with
+                                          | Some expires ->
+                                              [
+                                                ( "expiresAt",
+                                                  Json.Number
+                                                    (Printf.sprintf "%g"
+                                                       expires) );
+                                              ]
+                                          | None -> [])
+                                       @
+                                       match result.duration_seconds with
+                                       | Some duration ->
+                                           [
+                                             ( "durationSeconds",
+                                               Json.Number
+                                                 (Printf.sprintf "%g"
+                                                    duration) );
+                                           ]
+                                       | None -> []);
+                                   ] );
+                             ]
+                            @ (match result.usage with
+                               | Some usage -> [ ("usage", usage) ]
+                               | None -> [])
+                            @
+                            match result.native with
+                            | Some native -> [ ("native", native) ]
+                            | None -> [])))
+               | Some "running" ->
+                   Ok
+                     (Json.Object
+                        [
+                          ("id", Json.String id);
+                          ("status", Json.String "running");
+                        ])
+               | _ ->
+                   let message =
+                     match
+                       Ai_media_jobs.video_result_of
+                         ~provider:ref.provider ~id:provider_id json
+                     with
+                     | Error e -> e.message
+                     | Ok _ -> "Video generation failed"
+                   in
+                   Ok
+                     (Json.Object
+                        [
+                          ("id", Json.String id);
+                          ("status", Json.String "error");
+                          ("error", Json.String message);
+                        ])))
 let generate_ops env : SM.generate_ops =
   {
     text =

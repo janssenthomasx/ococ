@@ -76,6 +76,16 @@ type request = {
 let make_request ~url ~body ?(headers = []) ?(auth = No_auth)
     ?(timeouts = default_timeouts) ?(curl_path = "curl")
     ?(method_ = "POST") ?(content_type = "application/json") ?encoding () =
+  (* Request preparation sanitizes lone surrogates everywhere but
+     the model (sanitize.test.ts); the JSON body is where message
+     text, tool input/output and native land. Clean bodies pass
+     through byte-identical. *)
+  let body =
+    if content_type = "application/json" then
+      let sanitized = Ai_core.sanitize_surrogates body in
+      if sanitized = body then body else sanitized
+    else body
+  in
   {
     url;
     body;
