@@ -100,23 +100,44 @@ if [ -z "$REQUESTED_TARGET" ] && [ "$os" = "linux" ]; then
 fi
 
 cd "$ROOT"
-dune build --profile release bin/main.exe
+if [ "$os" = "linux" ]; then
+    # ocamlopt links -Wl,-E (export-dynamic, for Dynlink) into a PIE
+    # by default: ~39k dynamic symbols plus 193k R_X86_64_RELATIVE
+    # relocations cost ~7.7MB and startup time. The app never uses
+    # Dynlink (plugins are JS), so link non-PIE without exported
+    # symbols for the release profile only. GNU-ld specific, hence
+    # linux-only and via a generated workspace file.
+    workspace_file=$(mktemp "${TMPDIR:-/tmp}/opencode_dune_workspace_XXXXXX")
+    trap 'rm -f "$workspace_file"' EXIT
+    cat > "$workspace_file" <<'WORKSPACE'
+(lang dune 3.0)
+(env
+ (release
+  (link_flags -ccopt -no-pie -ccopt -Wl,--no-export-dynamic
+  -ccopt -Wl,--no-as-needed -cclib -l:libdl.so.2 -cclib -l:libpthread.so.0
+  -cclib -l:libutil.so.1)))
+WORKSPACE
+    dune build --profile release --workspace "$workspace_file" bin/main.exe
+else
+    dune build --profile release bin/main.exe
+fi
 binary="$ROOT/_build/default/bin/main.exe"
 if [ ! -f "$binary" ]; then
     echo "Error: built binary not found at $binary" >&2
     exit 1
 fi
 
-# Ubuntu 22.04 (glibc 2.35) is the floor: fail the release if the
+# glibc 2.31 (Ubuntu 20.04 / Debian 11, the original's floor):
+# fail the release if the
 # binary picked up a newer GLIBC symbol version (lib/pty_stubs.c
 # pins the known ones; this catches future drift).
 if [ "$os" = "linux" ] && command -v objdump >/dev/null 2>&1; then
     max_glibc=$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)
     if [ -n "$max_glibc" ]; then
         echo "Max GLIBC symbol version: $max_glibc"
-        if [ "$(printf '%s\nGLIBC_2.35\n' "$max_glibc" | sort -V | tail -n 1)" != "GLIBC_2.35" ]; then
-            echo "Error: binary requires $max_glibc, above the glibc 2.35 (Ubuntu 22.04) floor" >&2
-            objdump -T "$binary" | grep -E 'GLIBC_2\.(3[6-9]|[4-9][0-9])' >&2 || true
+        if [ "$(printf '%s\nGLIBC_2.31\n' "$max_glibc" | sort -V | tail -n 1)" != "GLIBC_2.31" ]; then
+            echo "Error: binary requires $max_glibc, above the glibc 2.31 (Ubuntu 20.04) floor" >&2
+            objdump -T "$binary" | grep -E 'GLIBC_2\.(3[2-9]|[4-9][0-9])' >&2 || true
             exit 1
         fi
     fi
@@ -124,7 +145,7 @@ fi
 
 mkdir -p "$OUT_DIR"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/opencode_release_XXXXXX")
-trap 'rm -rf "$stage"' EXIT
+trap 'rm -rf "$stage" ${workspace_file:+"$workspace_file"}' EXIT
 mkdir -p "$stage/package/bin"
 installed_binary="$APP"
 if [ "$os" = "windows" ]; then
@@ -132,6 +153,19 @@ if [ "$os" = "windows" ]; then
 fi
 cp "$binary" "$stage/package/bin/$installed_binary"
 chmod 755 "$stage/package/bin/$installed_binary"
+# Dune's release profile still compiles with -g and ocamlopt emits a
+# full symtab: debug_info + symtab/strtab are ~12MB of the 36.8MB
+# binary and compress poorly. Ship stripped; keep the debug info as
+# a separate dist artifact for backtrace symbolication.
+debug_file=""
+if [ "$os" = "linux" ] && command -v strip >/dev/null 2>&1; then
+    if command -v objcopy >/dev/null 2>&1; then
+        debug_file="opencode-$target.debug"
+        objcopy --only-keep-debug "$stage/package/bin/$installed_binary" \
+            "$OUT_DIR/$debug_file"
+    fi
+    strip --strip-all "$stage/package/bin/$installed_binary"
+fi
 cat > "$stage/package/package.json" <<EOF
 {
   "name": "@opencode/cli-$target",
@@ -175,9 +209,9 @@ chmod 755 "$OUT_DIR/install.sh"
 
 # Checksums in sha256sum format so installers can verify downloads.
 if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && sha256sum "$filename" install.sh latest.txt ${archive:+"$archive"} > checksums.txt)
+    (cd "$OUT_DIR" && sha256sum "$filename" install.sh latest.txt ${archive:+"$archive"} ${debug_file:+"$debug_file"} > checksums.txt)
 elif command -v shasum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && shasum -a 256 "$filename" install.sh latest.txt ${archive:+"$archive"} > checksums.txt)
+    (cd "$OUT_DIR" && shasum -a 256 "$filename" install.sh latest.txt ${archive:+"$archive"} ${debug_file:+"$debug_file"} > checksums.txt)
 else
     echo "Warning: no sha256sum/shasum found, skipping checksums.txt" >&2
 fi

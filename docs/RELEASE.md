@@ -28,12 +28,23 @@
   version，可用 `-v/--version` 或 `VERSION` 覆盖，`--out` 改输出目录。
   同时复制 `install.sh` 到 dist，并生成 `checksums.txt`
   （sha256sum 格式，含 tarball 与 install.sh）。
-- glibc 下限 2.35（Ubuntu 22.04）：构建机 24.04/glibc 2.39 产物原本最高
-  GLIBC_2.38，仅 `fmod` 与 `__isoc23_strtol` 两符号，均来自预编译 OCaml
-  runtime。`lib/pty_stubs.c` 本地定义两者（fmod 经 dlsym 转发宿主 libm，
-  __isoc23_strtol 转发普通 strtol），最高降至 hypot@GLIBC_2.35；
-  `release/build.sh` 构建后 objdump 校验，超过 2.35 直接失败。无需
-  docker/musl/zig/交叉工具链，不内嵌依赖，仍只动态链接 libc/libm。
+- glibc 下限 2.31（Ubuntu 20.04 / Debian 11，与原版一致）：构建机
+  24.04/glibc 2.39 产物原本最高 GLIBC_2.38。超过 2.31 的符号全部来自
+  预编译 OCaml runtime/crt：fmod/hypot（libm 新默认）、__isoc23_strtol、
+  pthread_*/dl*/forkpty/__libc_start_main（2.34 libpthread/libdl/libutil
+  并入 libc）、pthread_sigmask（2.32）、stat64 家族（2.33）。
+  `lib/pty_stubs.c` 本地定义这些符号，经 dlvsym（本对象内 .symver 钉
+  GLIBC_2.2.5）转发宿主实现；release 链接加 DT_NEEDED
+  libdl/libpthread/libutil 供 ≤2.31 宿主查找。实测产物最高
+  GLIBC_2.29；`release/build.sh` 构建后 objdump 校验，超过 2.31 直接
+  失败。无需 docker/musl/zig/交叉工具链，不内嵌依赖。
+- release 体积：dune release profile 仍带 -g（ocamlopt 4.14 无 flambda
+  -O2，C stub 走 gcc -O2，inline 默认 1.25），产物 36.8MB 中 debug_info+
+  symtab/strtab 约 12MB、export-dynamic 的 dynsym/dynstr 与 PIE 的
+  193k 条 RELATIVE 重定位约 7.7MB。build.sh linux release 改
+  -no-pie + --no-export-dynamic（应用不用 Dynlink）并 strip 暂存产物
+  （debug 分离为 dist/opencode-<target>.debug）：17.1MB，tgz 6.2MB，
+  --help 启动约快 25%。catalog 快照已 gzip+base64 嵌入（589KB）。
 - `release/install.sh`：选项、安装目录、shim、PATH 处理、banner
   与原版一致；`--binary` 本地安装与原版一致。下载路径从
   `OPENCODE_RELEASE_BASE_URL` 取 `cli-<target>-<version>.tgz`，

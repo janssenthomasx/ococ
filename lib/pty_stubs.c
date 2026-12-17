@@ -89,64 +89,130 @@ CAMLprim value ocaml_pty_resize(value fd, value cols, value rows) {
   CAMLreturn(Val_unit);
 }
 
-/* glibc 2.35 (Ubuntu 22.04) compatibility for binaries built on
-   newer glibc (the build host is Ubuntu 24.04, glibc 2.39).
+/* glibc 2.31 (Ubuntu 20.04 / Debian 11, the original's floor)
+   compatibility for binaries built on newer glibc (build host
+   Ubuntu 24.04, glibc 2.39).
 
-   Only two dynamic symbols in the whole binary required more than
-   GLIBC_2.35, both pulled in by the OCaml runtime (libasmrun.a,
-   compiled on the build host), not by our code:
+   Dynamic symbols that would otherwise require > GLIBC_2.31, all
+   pulled in by the prebuilt OCaml runtime / crt objects, not by
+   our code:
 
-   - fmod@GLIBC_2.38: glibc 2.38 made a new fmod the default
-     version. Define fmod locally and forward via dlsym to the
-     host libm (fmod is exact, every version bit-identical).
-   - __isoc23_strtol@GLIBC_2.38: glibc 2.38 headers redirect
-     strtol to the C23 variant (0b-prefixed input in base 0).
-     Provide it locally on top of the plain strtol that every
-     glibc has, which is exactly what a native 22.04 build does.
+   - fmod@GLIBC_2.38, hypot@GLIBC_2.35 (libm new defaults)
+   - __isoc23_strtol@GLIBC_2.38 (C23 header redirect)
+   - pthread_*, dlopen/dlclose/dlerror/dlsym, forkpty,
+     __libc_start_main@GLIBC_2.34 (libpthread/libdl/libutil merged
+     into libc in 2.34; on <=2.31 they live in those libraries at
+     GLIBC_2.2.5)
+   - pthread_sigmask@GLIBC_2.32, stat64/fstat64/lstat64@GLIBC_2.33
 
-   The next-highest requirement is hypot@GLIBC_2.35, so with these
-   two handled the binary runs on Ubuntu 22.04. No docker, musl,
-   zig or cross toolchain needed, and nothing is bundled: the
-   binary still dynamically links only libc/libm.
+   A .symver pin only versions references from the same object, and
+   the referencing objects are the prebuilt runtime, so each symbol
+   is defined locally here and forwards to the host's real one,
+   resolved with dlvsym pinned at GLIBC_2.2.5 from this object
+   (the one reference we can pin; release/build.sh adds
+   DT_NEEDED libdl/libpthread/libutil so <=2.31 hosts find them).
+   stat64 has no 2.2.5 compat symbol left on new glibc, so the
+   resolver tries a short version list. Nothing is bundled: the
+   binary still dynamically links only system libraries.
 
    Kept in pty_stubs.c because that object is always linked; a
    separate stub archive member defining only these symbols is
    not pulled by the linker (shared libc/libm satisfy the
    references first). On a build host whose runtime references
-   neither, the definitions are harmless. */
+   none of these, the definitions are harmless forwarders. */
 
 #if defined(__linux__) && defined(__GLIBC__)
 
-#include <stdlib.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sys/stat.h>
+
+extern void *ocaml_opencode_dlvsym(void *, const char *, const char *)
+    __asm__("dlvsym");
+__asm__(".symver dlvsym,dlvsym@GLIBC_2.2.5");
+
+static void *ocaml_opencode_resolve(const char *name) {
+  static const char *versions[] = {"GLIBC_2.2.5", "GLIBC_2.33",
+                                   "GLIBC_2.34", "GLIBC_2.35",
+                                   "GLIBC_2.32", NULL};
+  for (int i = 0; versions[i]; i++) {
+    void *p = ocaml_opencode_dlvsym(RTLD_NEXT, name, versions[i]);
+    if (p) return p;
+  }
+  return NULL;
+}
+
+#define OCAML_OPENCODE_SHIM(ret, name, params, args)                       \
+  static ret (*ocaml_opencode_real_##name) params;                         \
+  ret name params {                                                        \
+    if (!ocaml_opencode_real_##name)                                       \
+      ocaml_opencode_real_##name =                                         \
+          (ret(*) params)ocaml_opencode_resolve(#name);                    \
+    return ocaml_opencode_real_##name args;                                \
+  }
+
+OCAML_OPENCODE_SHIM(double, hypot, (double x, double y), (x, y))
+OCAML_OPENCODE_SHIM(double, fmod, (double x, double y), (x, y))
+OCAML_OPENCODE_SHIM(pid_t, forkpty,
+                    (int *amaster, char *name, const struct termios *termp,
+                     const struct winsize *winp),
+                    (amaster, name, termp, winp))
+OCAML_OPENCODE_SHIM(int, pthread_create,
+                    (pthread_t *thread, const pthread_attr_t *attr,
+                     void *(*start)(void *), void *arg),
+                    (thread, attr, start, arg))
+OCAML_OPENCODE_SHIM(int, pthread_join, (pthread_t thread, void **retval),
+                    (thread, retval))
+OCAML_OPENCODE_SHIM(int, pthread_once,
+                    (pthread_once_t *once, void (*init)(void)),
+                    (once, init))
+OCAML_OPENCODE_SHIM(int, pthread_key_create,
+                    (pthread_key_t *key, void (*destructor)(void *)),
+                    (key, destructor))
+OCAML_OPENCODE_SHIM(int, pthread_setspecific,
+                    (pthread_key_t key, const void *value), (key, value))
+OCAML_OPENCODE_SHIM(void *, pthread_getspecific, (pthread_key_t key), (key))
+OCAML_OPENCODE_SHIM(int, pthread_mutexattr_init, (pthread_mutexattr_t *attr),
+                    (attr))
+OCAML_OPENCODE_SHIM(int, pthread_mutexattr_destroy,
+                    (pthread_mutexattr_t *attr), (attr))
+OCAML_OPENCODE_SHIM(int, pthread_mutexattr_settype,
+                    (pthread_mutexattr_t *attr, int type), (attr, type))
+OCAML_OPENCODE_SHIM(int, pthread_mutex_trylock, (pthread_mutex_t *mutex),
+                    (mutex))
+OCAML_OPENCODE_SHIM(int, pthread_sigmask,
+                    (int how, const sigset_t *set, sigset_t *oldset),
+                    (how, set, oldset))
+OCAML_OPENCODE_SHIM(void *, dlopen, (const char *file, int mode), (file, mode))
+OCAML_OPENCODE_SHIM(int, dlclose, (void *handle), (handle))
+OCAML_OPENCODE_SHIM(char *, dlerror, (void), ())
+OCAML_OPENCODE_SHIM(void *, dlsym, (void *handle, const char *name),
+                    (handle, name))
+OCAML_OPENCODE_SHIM(int, stat64, (const char *path, struct stat64 *buf),
+                    (path, buf))
+OCAML_OPENCODE_SHIM(int, fstat64, (int fd, struct stat64 *buf), (fd, buf))
+OCAML_OPENCODE_SHIM(int, lstat64, (const char *path, struct stat64 *buf),
+                    (path, buf))
+
+/* crt1.o references __libc_start_main@GLIBC_2.34 on new glibc;
+   define it locally and forward. Runs before constructors, so it
+   resolves on first (only) call via the pinned dlvsym. */
+int __libc_start_main(int (*main)(int, char **, char **), int argc,
+                      char **argv, void (*init)(void), void (*fini)(void),
+                      void (*rtld_fini)(void), void *stack_end) {
+  typedef int (*start_main_fn)(int (*)(int, char **, char **), int, char **,
+                               void (*)(void), void (*)(void),
+                               void (*)(void), void *);
+  start_main_fn real =
+      (start_main_fn)ocaml_opencode_resolve("__libc_start_main");
+  return real(main, argc, argv, init, fini, rtld_fini, stack_end);
+}
 
 extern long ocaml_opencode_strtol(const char *, char **, int)
     __asm__("strtol");
 
-long __isoc23_strtol(const char *nptr, char **endptr, int base)
-{
-    return ocaml_opencode_strtol(nptr, endptr, base);
-}
-
-/* Defining fmod here satisfies the runtime reference locally, so
-   no fmod@GLIBC_2.38 dynamic reference remains; forward to libm's
-   fmod (whatever version the host has) via dlsym. A .symver pin
-   does not work: it only versions references from the same object,
-   and the referencing object is the prebuilt OCaml runtime. */
-#include <dlfcn.h>
-#include <pthread.h>
-
-static double (*ocaml_opencode_real_fmod)(double, double);
-static pthread_once_t ocaml_opencode_fmod_once = PTHREAD_ONCE_INIT;
-
-static void ocaml_opencode_resolve_fmod(void)
-{
-    *(void **)(&ocaml_opencode_real_fmod) = dlsym(RTLD_NEXT, "fmod");
-}
-
-double fmod(double x, double y)
-{
-    pthread_once(&ocaml_opencode_fmod_once, ocaml_opencode_resolve_fmod);
-    return ocaml_opencode_real_fmod(x, y);
+long __isoc23_strtol(const char *nptr, char **endptr, int base) {
+  return ocaml_opencode_strtol(nptr, endptr, base);
 }
 
 #endif
