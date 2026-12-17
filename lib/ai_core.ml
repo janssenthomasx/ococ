@@ -1925,7 +1925,13 @@ end
 module Content_part = struct
   type t =
     | Text of string
-    | Media of { asset : Media.asset; filename : string option }
+    | Media of {
+        asset : Media.asset;
+        filename : string option;
+        (* MediaPart.native: per-provider metadata records
+           (schema/messages.ts), e.g. {openai:{detail:"low"}}. *)
+        native : Message.json option;
+      }
 end
 
 (* --- Cache policy (cache-policy.ts) ---

@@ -16,7 +16,7 @@ open Ai_core.Content_part
 
 let text_part text = Text text
 
-let media_part ?filename asset = Media { asset; filename }
+let media_part ?filename ?native asset = Media { asset; filename; native }
 
 (* ---------- FileAttachment decoding ---------- *)
 
@@ -270,6 +270,7 @@ let media_of_attachment file =
     {
       asset = Ai_core.Media.base64 file.data file.mime;
       filename = file.name;
+      native = None;
     }
 
 let get_filename path =
@@ -501,6 +502,7 @@ let tool_content_parts content =
             {
               asset = Ai_core.Media.from_tool_file ~uri ~mime;
               filename = name;
+              native = None;
             })
     content
 
@@ -1258,16 +1260,16 @@ let unsupported_parts_parts ~capabilities_input ~provider ~api parts =
   List.map
     (function
       | Text _ as part -> part
-      | Media { asset; filename } -> (
+      | Media { asset; filename; native } -> (
           match
             unsupported_media ~mime:asset.media_type ~name:filename
               ~inline:(inline_base64 asset) ~capabilities_input ~provider
               ~api
           with
-          | Keep -> Media { asset; filename }
+          | Keep -> Media { asset; filename; native }
           | Replace_text text -> Text text
           | Repair_mime mime ->
-              Media { asset = repair_asset asset mime; filename }))
+              Media { asset = repair_asset asset mime; filename; native }))
     parts
 
 (** unsupportedParts over tool result content. *)

@@ -164,7 +164,7 @@ let lower_media_part (asset : Ai_core.Media.asset) filename =
 
 let lower_content_block = function
   | Ai_core.Content_part.Text text -> text_block text
-  | Ai_core.Content_part.Media { asset; filename } ->
+  | Ai_core.Content_part.Media { asset; filename; _ } ->
       lower_media_part asset filename
 
 let with_marker marker block =
@@ -823,6 +823,20 @@ let error_of_event json =
   let error_json =
     Option.value (field "error" json) ~default:(Message.Object [])
   in
+  (* error-retention.test.ts: a malformed error frame (message not
+     a string) is InvalidOutput, raw body retained. *)
+  if
+    match field "message" error_json with
+    | Some (Message.String _) | None -> false
+    | Some _ -> true
+  then
+    {
+      Provider_openai.message = "Invalid anthropic/messages stream event";
+      problem = "invalid-output";
+      status = None;
+      code = None;
+    }
+  else
   let type_ = string_field "type" error_json in
   let message = string_field "message" error_json in
   let text =

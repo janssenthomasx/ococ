@@ -27,7 +27,7 @@ let png_b64 =
 
 let image_part =
   Ai_core.Content_part.Media
-    { asset = Ai_core.Media.base64 png_b64 "image/png"; filename = None }
+    { asset = Ai_core.Media.base64 png_b64 "image/png"; filename = None; native = None }
 
 let text_part text = Ai_core.Content_part.Text text
 
@@ -104,6 +104,7 @@ let () =
       {
         asset = Ai_core.Media.base64 "JVBERi0=" "application/pdf";
         filename = Some "doc.pdf";
+        native = None;
       }
   in
   let request =

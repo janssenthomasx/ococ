@@ -813,7 +813,21 @@ let step_inner parser payload =
           code = None;
         }
   | Some json -> (
-      if field "error" json <> None then Error (error_of_event ~raw:payload json)
+      if field "error" json <> None then
+        (* error-retention.test.ts: a non-record error (string or
+           explicit null) is a malformed frame, InvalidOutput with
+           the raw body retained, not a provider error. *)
+        match field "error" json with
+        | Some (Message.Object _) -> Error (error_of_event ~raw:payload json)
+        | _ ->
+            Error
+              {
+                Provider_openai.message =
+                  Printf.sprintf "Invalid %s stream event" parser.route;
+                problem = "invalid-output";
+                status = None;
+                code = None;
+              }
       else
         let candidate =
           match field "candidates" json with

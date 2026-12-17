@@ -766,7 +766,7 @@ let lower_content_blocks state parts =
     (function
       | Ai_core.Content_part.Text text ->
           if String.trim text = "" then [] else [ text_block text ]
-      | Ai_core.Content_part.Media { asset; filename } ->
+      | Ai_core.Content_part.Media { asset; filename; _ } ->
           lower_media_part state asset filename)
     parts
 
@@ -899,7 +899,7 @@ let lower_message_with state = function
         List.concat_map
           (function
             | Ai_core.Content_part.Text text -> [ text_block text ]
-            | Ai_core.Content_part.Media { asset; filename } ->
+            | Ai_core.Content_part.Media { asset; filename; _ } ->
                 lower_media_part state asset filename)
           content
       in
@@ -1151,7 +1151,7 @@ let lower_message_cached state marker_of = function
                  | Ai_core.Content_part.Text text ->
                      if String.trim text = "" then []
                      else [ text_block text ]
-                 | Ai_core.Content_part.Media { asset; filename } ->
+                 | Ai_core.Content_part.Media { asset; filename; _ } ->
                      lower_media_part state asset filename
                in
                with_cache_point (marker_of index) blocks)

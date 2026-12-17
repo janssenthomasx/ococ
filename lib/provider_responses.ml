@@ -206,8 +206,27 @@ let lower_system system =
     ]
 
 
-(* lowerMedia (open-responses.ts). *)
-let lower_media_part (asset : Ai_core.Media.asset) filename =
+(* lowerMedia (open-responses.ts): detail reads
+   part.native[metadataKey].detail (metadataKey defaults to the
+   provider id); a malformed detail is an InvalidRequest, never
+   silently discarded. Images default detail "auto"; files carry
+   detail only when set. *)
+let lower_media_part ?(provider = "openai") ?native
+    (asset : Ai_core.Media.asset) filename =
+  let detail =
+    match native with
+    | Some (Message.Object records) -> (
+        match List.assoc_opt provider records with
+        | Some (Message.Object fields) -> (
+            match List.assoc_opt "detail" fields with
+            | None -> None
+            | Some (Message.String detail) -> Some detail
+            | Some _ ->
+                failwith
+                  "InvalidRequest: image detail must be a string")
+        | _ -> None)
+    | _ -> None
+  in
   let media_type = Mime.essence asset.media_type in
   let starts prefix =
     String.length media_type >= String.length prefix
@@ -228,7 +247,7 @@ let lower_media_part (asset : Ai_core.Media.asset) filename =
       [
         ("type", str "input_image");
         ("image_url", str (url_or_data ()));
-        ("detail", str "auto");
+        ("detail", str (Option.value detail ~default:"auto"));
       ]
   else if starts "video/" then
     obj [ ("type", str "input_video"); ("video_url", str (url_or_data ())) ]
@@ -236,36 +255,31 @@ let lower_media_part (asset : Ai_core.Media.asset) filename =
     match asset.source with
     | Ai_core.Media.Url { url; _ } ->
         obj
-          [
-            ("type", str "input_file");
-            ("file_url", str url);
-            ("detail", str "auto");
-          ]
+          ([ ("type", str "input_file"); ("file_url", str url) ]
+           @ opt_field "detail" (Option.map str detail) [])
     | _ -> (
         match Ai_core.Media.inline asset with
         | Some (_, _, data_url) ->
             obj
-              [
-                ("type", str "input_file");
-                ( "filename",
-                  str
-                    (Option.value filename
-                       ~default:
-                         (if media_type = "application/pdf" then
-                            "document.pdf"
-                          else "file")) );
-                ("detail", str "auto");
-                ("file_data", str data_url);
-              ]
+              ([ ("type", str "input_file");
+                 ( "filename",
+                   str
+                     (Option.value filename
+                        ~default:
+                          (if media_type = "application/pdf" then
+                             "document.pdf"
+                           else "file")) ) ]
+               @ opt_field "detail" (Option.map str detail) []
+               @ [ ("file_data", str data_url) ])
         | None ->
             failwith
               "OpenAI Responses requires inline media (bytes or base64);                ref sources must be materialized first")
 
-let lower_content_part = function
+let lower_content_part ?(provider = "openai") = function
   | Ai_core.Content_part.Text text ->
       obj [ ("type", str "input_text"); ("text", str text) ]
-  | Ai_core.Content_part.Media { asset; filename } ->
-      lower_media_part asset filename
+  | Ai_core.Content_part.Media { asset; filename; native } ->
+      lower_media_part ~provider ?native asset filename
 
 let lower_message ~provider ?(custom = []) ?(call_names = []) = function
   | Provider_openai.System text ->
@@ -462,7 +476,7 @@ let lower_message ~provider ?(custom = []) ?(call_names = []) = function
                       ("type", str "message");
                       ("role", str "user");
                       ( "content",
-                        Message.Array [ lower_content_part part ] );
+                        Message.Array [ lower_content_part ~provider part ] );
                     ];
                 ])
               rest
@@ -477,7 +491,7 @@ let lower_message ~provider ?(custom = []) ?(call_names = []) = function
               ("type", str "message");
               ("role", str "user");
               ( "content",
-                Message.Array (List.map lower_content_part parts) );
+                Message.Array (List.map (lower_content_part ~provider) parts) );
             ];
         ]
   | Provider_openai.Effort_update effort ->
@@ -521,7 +535,7 @@ let lower_message ~provider ?(custom = []) ?(call_names = []) = function
                  | _ -> "function_call_output") );
             ("call_id", str id);
             ( "output",
-              Message.Array (List.map lower_content_part content) );
+              Message.Array (List.map (lower_content_part ~provider) content) );
           ];
       ]
 
@@ -875,6 +889,21 @@ let body request =
               else []) );
         ]
   in
+  (* A forced name must be one of the request's tools (hosted
+     declarations count); auto/none/required without active tools
+     are omitted below (empty-tool-choice.test.ts). *)
+  (match request.tool_choice with
+   | Some (Provider_openai.Function name)
+     when not
+            (List.exists (fun (tool : tool) -> tool.name = name) request.tools
+             || List.exists
+                  (fun tool -> string_field "type" tool = Some name)
+                  request.hosted_tools) ->
+       failwith
+         (Printf.sprintf
+            "Tool choice names %S, which is not one of the request's tools"
+            name)
+   | _ -> ());
   (* lowerChoice: no tools means no tool_choice; allowed_tools wins
      over the request choice. *)
   let fields =

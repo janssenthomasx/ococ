@@ -121,7 +121,7 @@ let () =
   (* chat audio/pdf/video shapes *)
   let media mime data =
     Ai_core.Content_part.Media
-      { asset = Ai_core.Media.base64 data mime; filename = Some "f" }
+      { asset = Ai_core.Media.base64 data mime; filename = Some "f"; native = None }
   in
   let chat2 =
     Provider_openai.body
@@ -266,6 +266,7 @@ let () =
                     asset =
                       Ai_core.Media.base64 "JVBERi0=" "application/pdf";
                     filename = Some "my report.pdf";
+                    native = None;
                   };
               ];
             Provider_bedrock.Tool_result_content

@@ -181,7 +181,7 @@ let user_of_canonical parts =
     (List.map
        (function
          | Ai_core.Content_part.Text text -> Text_content text
-         | Ai_core.Content_part.Media { asset; filename } ->
+         | Ai_core.Content_part.Media { asset; filename; _ } ->
              Media_content (media_of_asset ?filename asset))
        parts)
 
@@ -190,7 +190,7 @@ let assistant_of_canonical parts =
     (List.map
        (function
          | Ai_core.Content_part.Text text -> Text_part text
-         | Ai_core.Content_part.Media { asset; filename } ->
+         | Ai_core.Content_part.Media { asset; filename; _ } ->
              Media_part (media_of_asset ?filename asset))
        parts)
 

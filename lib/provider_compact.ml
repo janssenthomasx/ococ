@@ -225,7 +225,7 @@ let replacement_part ~role part =
       | Some url ->
           Ok
             (Ai_core.Content_part.Media
-               { asset = replay_media url "image/*"; filename = None })
+               { asset = replay_media url "image/*"; filename = None; native = None })
       | None -> Error "Invalid compaction response")
   | Some "input_file" when role = "user" -> (
       let value =
@@ -240,6 +240,7 @@ let replacement_part ~role part =
                {
                  asset = replay_media value "application/octet-stream";
                  filename = string_field "filename" part;
+                 native = None;
                })
       | None -> Error "Invalid compaction response")
   | _ -> Error "Invalid compaction response"
@@ -661,7 +662,7 @@ let content_part_json = function
   | Ai_core.Content_part.Text text ->
       Message.Object
         [ ("type", Message.String "text"); ("text", Message.String text) ]
-  | Ai_core.Content_part.Media { asset; filename } ->
+  | Ai_core.Content_part.Media { asset; filename; _ } ->
       media_part_json asset filename
 
 let checkpoint_json (part : Ai_core.Compaction.part) =

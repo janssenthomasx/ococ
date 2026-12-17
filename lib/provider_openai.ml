@@ -361,7 +361,7 @@ let lower_user_content marker parts =
                  | _ -> fields
                in
                obj fields
-           | Ai_core.Content_part.Media { asset; filename } ->
+           | Ai_core.Content_part.Media { asset; filename; _ } ->
                lower_media_part asset filename)
          parts)
 
@@ -929,6 +929,19 @@ let body request =
                  request.tools) );
         ]
   in
+  (* A forced name must be one of the request's tools
+     (empty-tool-choice.test.ts); auto/none/required without
+     active tools are omitted below. *)
+  (match request.tool_choice with
+   | Some (Function name)
+     when not
+            (List.exists (fun (tool : tool) -> tool.name = name) request.tools)
+     ->
+       failwith
+         (Printf.sprintf
+            "Tool choice names %S, which is not one of the request's tools"
+            name)
+   | _ -> ());
   let fields =
     match (request.tools, request.tool_choice) with
     | [], _ | _, None -> fields
