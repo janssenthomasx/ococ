@@ -303,3 +303,7 @@ reported; then the next batch opens automatically.
   async startup, 429 List.nth crash fix, shift+letter
   keybinds, plugin dialog round-trip, chat freeform, payload
   schema wording, env gates, serve SSE tool progress
+
+## System requirements
+
+Linux x64 with glibc >= 2.38 (Ubuntu 24.04+). On older systems the binary fails to start with GLIBC_2.38 not found: upgrade the system/distro (for WSL, install Ubuntu 24.04) rather than downgrading. Other system dependencies are checked on first run and the app prompts to install them.
