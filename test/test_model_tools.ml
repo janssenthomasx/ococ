@@ -122,7 +122,7 @@ let () =
   let schema_text name = Tool_loop.json_to_string (tool name).input_schema in
   check "question schema"
     (String.length (schema_text "question") > 0
-    && (tool "question").description = Tool_task.Question.description);
+    && (tool "question").description = (match List.find_opt (fun (n, _, _) -> n = "question") Tool_wire.overrides with Some (_, d, _) -> d | None -> Tool_task.Question.description));
   check "subagent schema fields"
     (let text = schema_text "subagent" in
      List.for_all

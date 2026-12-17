@@ -316,8 +316,11 @@ let () =
   ignore (call "mock_srv_notify");
   check "prompts changed recorded"
     (List.mem ("mcp.prompts.changed", "mock srv") registry.changed_events);
-  check "resources changed recorded"
-    (List.mem ("mcp.resources.changed", "mock srv") registry.changed_events);
+  let rec wait_resources n =
+    List.mem ("mcp.resources.changed", "mock srv") registry.changed_events
+    || (n > 0 && (Unix.sleepf 0.05; wait_resources (n - 1)))
+  in
+  check "resources changed recorded" (wait_resources 40);
   let prompts = Mcp_wiring.prompts registry in
   check "prompts relisted"
     (List.map (fun (p : Mcp.prompt) -> p.name) prompts = [ "extra"; "greet" ]);
@@ -384,7 +387,7 @@ let () =
   check "command.list merge"
     (names
      = [
-         "init"; "review"; "mock_srv:extra"; "mock_srv:greet"; "ship";
+         "init"; "review"; "goal"; "mock_srv:extra"; "mock_srv:greet"; "ship";
          "deploy"; "nested/review";
        ]);
   let init_info = List.hd commands in

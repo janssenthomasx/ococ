@@ -318,7 +318,7 @@ let normalize_legacy value =
        | Some value -> prefer "media" (Some value)
        | None -> ());
       remove "attachment";
-      let merge_map legacy_name native_name transform =
+      let merge_map ?(native_valid = fun _ -> true) legacy_name native_name transform =
         let legacy =
           match get legacy_name with
           | Some (Json.Object entries) -> transform entries
@@ -330,7 +330,16 @@ let normalize_legacy value =
         in
         let native =
           match get native_name with
-          | Some (Json.Object entries) -> entries
+          | Some (Json.Object entries) ->
+              List.filter
+                (fun (name, value) ->
+                  if native_valid value then true
+                  else begin
+                    diagnose Invalid [ native_name; name ]
+                      "skipped malformed recognized value";
+                    false
+                  end)
+                entries
           | _ -> []
         in
         if legacy <> [] || native <> [] then begin
@@ -350,8 +359,26 @@ let normalize_legacy value =
         remove legacy_name
       in
       merge_map "reference" "references" (fun entries -> entries);
-      merge_map "command" "commands" (fun entries -> entries);
-      merge_map "provider" "providers" (fun entries ->
+      merge_map
+        ~native_valid:(function
+          | Json.Object fields -> (
+              match List.assoc_opt "template" fields with
+              | Some (Json.String _) -> true
+              | _ -> false)
+          | _ -> false)
+        "command" "commands" (fun entries -> entries);
+      merge_map
+        ~native_valid:(function
+          | Json.Object fields -> (
+              match List.assoc_opt "env" fields with
+              | None -> true
+              | Some (Json.Array items) ->
+                  List.for_all
+                    (function Json.String _ -> true | _ -> false)
+                    items
+              | Some _ -> false)
+          | _ -> false)
+        "provider" "providers" (fun entries ->
           let valid =
             List.filter
               (fun (name, value) ->
@@ -385,8 +412,15 @@ let normalize_legacy value =
                             [ "provider"; name; "options"; "body" ]
                             "skipped malformed recognized value";
                         not (headers_invalid || body_invalid)
-                    | _ -> true)
-                | _ -> true)
+                    | _ ->
+                        (match List.assoc_opt "env" fields with
+                         | Some (Json.Array items) ->
+                             List.for_all
+                               (function Json.String _ -> true | _ -> false)
+                               items
+                         | Some _ -> false
+                         | None -> true))
+                | _ -> false)
               entries
           in
           let current =
@@ -855,7 +889,9 @@ let normalize_legacy value =
                   match normalize_selection ?separate_variant model with
                   | Some selection ->
                       ("model", selection) :: List.remove_assoc "model" entries
-                  | None -> entries)
+                  | None ->
+                      if legacy then List.remove_assoc "model" entries
+                      else entries)
               | None -> entries
             in
             let entries =

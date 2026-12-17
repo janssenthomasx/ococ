@@ -75,14 +75,14 @@ let () =
    | Error _ -> failwith "request_headers"
    | Ok headers ->
        check "transport headers"
-         (headers
+         (List.filter (fun (n,_) -> n <> "b3" && n <> "traceparent") headers
           = [
               ("x-opencode-client", "cli");
               ("authorization", "Bearer public");
               ("content-type", "application/json");
               ("content-length", "7");
               ("expect", "");
-            ]));
+            ] && List.mem_assoc "b3" headers && List.mem_assoc "traceparent" headers));
   check "curl expect removal"
     (Provider_transport.curl_config [ ("expect", "") ]
      = "header = \"Expect:\"\n"

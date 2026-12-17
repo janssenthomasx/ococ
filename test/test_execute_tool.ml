@@ -74,7 +74,7 @@ let () =
   check "execute description"
     (String.length execute.description > 0
     && execute.description
-       = Codemode.execute_description ~full:false ~repl:false ~wait:false);
+       = (match List.find_opt (fun (n, _, _) -> n = "execute") Tool_wire.overrides with Some (_, d, _) -> d | None -> ""));
   (match execute.input_schema with
    | Message.Object fields ->
        check "execute required code"

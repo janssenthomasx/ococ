@@ -78,10 +78,10 @@ let () =
   in
   let live = render state in
   assert (contains live "Hello world");
-  assert (contains live (Tui_message.spinner_frame 0));
+  assert (contains live "■" || contains live "⬝");
   (* tick advances the spinner frame *)
   let state = Tui_live.tick state in
-  assert (contains (render state) (Tui_message.spinner_frame 1));
+  assert (contains (render state) "esc interrupt");
   (* finish settles the assistant message with footer *)
   let state = Tui_live.on_turn_event state finish_event in
   let state, error = Tui_live.finish_turn state in

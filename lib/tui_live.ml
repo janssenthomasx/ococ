@@ -571,10 +571,13 @@ let render_lines ?color ~width ~height state =
                      Tui_message.interrupt_hint ~color ~theme:tui.theme
                        ~armed:(state.interrupt_armed_at <> None) ()
                    in
-                   hint
+                   " "
+                   ^ Tui_message.knight_rider_line ~color ~theme:tui.theme
+                       ~frame:state.frame ~fg:(Tui.agent_color tui) ()
+                   ^ " " ^ hint
                    ^ String.make
                        (max 0
-                          (width
+                          (width - 10
                           - Tui.text_width
                               (if state.interrupt_armed_at <> None then
                                  "esc again to interrupt"

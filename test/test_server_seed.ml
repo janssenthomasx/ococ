@@ -31,11 +31,12 @@ let () =
     }
   in
   let commands = Server_seed.commands config in
-  assert (List.length commands = 3);
+  assert (List.length commands = 4);
   assert (contains (json_text (List.nth commands 0)) "\"name\":\"init\"");
   assert (contains (json_text (List.nth commands 0)) "\"description\":\"Mine\"");
   assert (contains (json_text (List.nth commands 1)) "\"name\":\"review\"");
-  assert (contains (json_text (List.nth commands 2)) "\"name\":\"deploy\"");
+  assert (contains (json_text (List.nth commands 2)) "\"name\":\"goal\"");
+  assert (contains (json_text (List.nth commands 3)) "\"name\":\"deploy\"");
 
   (* reference.list: local path resolution, git cache path, invalid
      alias dropped, hidden/description carried. *)
