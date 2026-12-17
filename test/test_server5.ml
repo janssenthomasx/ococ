@@ -43,7 +43,7 @@ let () =
     Http_server.handle ~handler (request_of "GET" "/provider" ())
   in
   assert_true "web fallback 200" (response.status = 200);
-  assert_true "web fallback html" (contains response.body "<!DOCTYPE html>");
+  assert_true "web fallback html" (contains response.body "<html");
   assert_true "web fallback content-type"
     (List.assoc_opt "content-type" response.headers
      = Some "text/html; charset=utf-8");
@@ -54,7 +54,7 @@ let () =
   let response =
     Http_server.handle ~handler (request_of "POST" "/provider" ())
   in
-  assert_true "non-get no fallback" (response.status = 404);
+  assert_true "non-get web 405" (response.status = 405);
 
   (* command/synthetic wake *)
   let store = Session_store.create_store () in

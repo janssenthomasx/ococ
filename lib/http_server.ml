@@ -440,65 +440,140 @@ and openapi_generated_response () =
          ("paths", Json.Object paths);
        ])
 
-let handle ?password ~(handler : handler) request =
-  if not (authorized ?password request) then unauthorized request
+(* cli services/web-ui.ts serveUI: the shell and static assets
+   are served before API authentication (a signed-out browser
+   gets the sign-in screen); /api, /api/*, /auth/* and
+   /openapi.json go to the API. Missing static assets 404
+   no-store; other paths fall back to index.html with ETag
+   revalidation, CSP and nosniff. The embedded bundle bytes
+   beyond the shell snapshot are not carried, so static files
+   always miss here. *)
+let web_ui_response request =
+  let path = request.path in
+  let starts prefix =
+    String.length path >= String.length prefix
+    && String.sub path 0 (String.length prefix) = prefix
+  in
+  if
+    starts "//" || path = "/api" || starts "/api/" || starts "/auth/"
+    || path = "/openapi.json"
+  then None
   else
-    match Protocol.match_route ~method_:request.method_ ~path:request.path with
-    | Some (route, params) -> (
-        let params =
-          List.map (fun (k, v) -> (k, percent_decode v)) params
-        in
+    let key =
+      if String.length path > 0 && path.[0] = '/' then
+        String.sub path 1 (String.length path - 1)
+      else path
+    in
+    if Server9.is_static_asset_path key then
+      Some
+        {
+          status = 404;
+          headers = [ ("cache-control", "no-store") ];
+          body = "";
+        }
+    else if request.method_ <> "GET" && request.method_ <> "HEAD" then
+      Some { status = 405; headers = []; body = "" }
+    else
+      let body =
+        Option.value (Openapi.web_shell_text ())
+          ~default:
+            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta \
+             charset=\"utf-8\">\n<meta name=\"viewport\" \
+             content=\"width=device-width, initial-scale=1\">\n<title>OpenCode</title>\n</head>\n<body>\n<div \
+             id=\"root\"></div>\n<script>window.__OPENCODE_API__ \
+             = \"/api\";</script>\n</body>\n</html>\n"
+      in
+      let etag =
+        Server9.web_etag
+          ~digest_hex:(Provider_bedrock.sha256_hex body)
+          ~brotli:false
+      in
+      let csp =
+        match Server9.theme_preload_script body with
+        | Some script ->
+            Server9.web_csp
+              ~hash:
+                (Provider_bedrock.base64_encode
+                   (Provider_bedrock.sha256_raw script))
+              ()
+        | None -> Server9.web_csp ()
+      in
+      let headers =
+        [
+          ("content-type", "text/html; charset=utf-8");
+          ("cache-control", "no-cache");
+          ("etag", etag);
+          ("content-security-policy", csp);
+          ("x-content-type-options", "nosniff");
+        ]
+      in
+      if
+        Server9.if_none_match_matches (header request "if-none-match")
+          etag
+      then Some { status = 304; headers; body = "" }
+      else
+        Some
+          {
+            status = 200;
+            headers;
+            body = (if request.method_ = "HEAD" then "" else body);
+          }
+
+let handle ?password ~(handler : handler) request =
+  (* Web UI before authentication, but API routes win: a path
+     the protocol knows is never the shell. *)
+  match
+    ( Protocol.match_route ~method_:request.method_ ~path:request.path,
+      allowed_methods request.path )
+  with
+  | None, [] -> (
+      match web_ui_response request with
+      | Some response -> response
+      | None ->
+          if not (authorized ?password request) then
+            unauthorized request
+          else if
+            request.method_ = "GET" && request.path = "/openapi.json"
+          then openapi_response ()
+          else { status = 404; headers = []; body = "" })
+  | _ ->
+      if not (authorized ?password request) then unauthorized request
+      else
         match
-          (try handler request route params
-           with exn -> Some (defect_response request exn))
+          Protocol.match_route ~method_:request.method_ ~path:request.path
         with
-        | Some response -> response
-        | None ->
-            if route.Protocol.operation = "event.subscribe" then
-              event_response request
-            else
-              defect_response request
-                (Failure ("No handler for " ^ route.Protocol.operation)))
-    | None when request.method_ = "GET" && request.path = "/openapi.json" ->
-        openapi_response ()
-    | None -> (
-        match allowed_methods request.path with
-        | []
+        | Some (route, params) -> (
+            let params =
+              List.map (fun (k, v) -> (k, percent_decode v)) params
+            in
+            match
+              (try handler request route params
+               with exn -> Some (defect_response request exn))
+            with
+            | Some response -> response
+            | None ->
+                if route.Protocol.operation = "event.subscribe" then
+                  event_response request
+                else
+                  defect_response request
+                    (Failure ("No handler for " ^ route.Protocol.operation)))
+        | None
           when request.method_ = "GET"
-               && Server9.is_web_asset request.path ->
-            { status = 404;
-              headers =
-                [ ("content-type", Server9.asset_content_type request.path) ];
-              body = "" }
-        | []
-          when request.method_ = "GET"
-               && not
-                    (String.length request.path >= 5
-                    && String.sub request.path 0 5 = "/api/") ->
-            (* Web UI fallback: unknown non-API GETs serve the app
-               shell (original returns the web UI HTML for legacy
-               paths such as /provider and /session). *)
-            {
-              status = 200;
-              headers = [ ("content-type", "text/html; charset=utf-8") ];
-              body =
-                Option.value (Openapi.web_shell_text ())
-                  ~default:
-                    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta \
-                     charset=\"utf-8\">\n<meta name=\"viewport\" \
-                     content=\"width=device-width, initial-scale=1\">\n<title>OpenCode</title>\n</head>\n<body>\n<div \
-                     id=\"root\"></div>\n<script>window.__OPENCODE_API__ \
-                     = \"/api\";</script>\n</body>\n</html>\n";
-            }
-        | [] -> { status = 404; headers = []; body = "" }
-        | methods ->
-            let base = error_response "UnknownError" "Method Not Allowed" in
-            {
-              base with
-              status = 405;
-              headers =
-                ("allow", String.concat ", " methods) :: base.headers;
-            })
+               && request.path = "/openapi.json" ->
+            openapi_response ()
+        | None -> (
+            match allowed_methods request.path with
+            | [] -> { status = 404; headers = []; body = "" }
+            | methods ->
+                let base =
+                  error_response "UnknownError" "Method Not Allowed"
+                in
+                {
+                  base with
+                  status = 405;
+                  headers =
+                    ("allow", String.concat ", " methods) :: base.headers;
+                })
 
 let reason = function
   | 200 -> "OK"

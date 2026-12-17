@@ -65,6 +65,7 @@ let () =
   (* No list call: the durable event alone indexes + publishes. *)
   Server_gap.record_durable state ~type_:"session.synthetic"
     ~data:(Json.Object [ ("sessionID", Json.String session_id) ]);
+  Server_gap.asset_follow_wait_idle state session_id;
   assert_true "event published added"
     (List.exists
        (fun (type_, sid, _) ->
@@ -75,10 +76,19 @@ let () =
   insert_synthetic 1;
   Server_gap.record_durable state ~type_:"session.execution.succeeded"
     ~data:(Json.Object [ ("sessionID", Json.String session_id) ]);
+  Server_gap.asset_follow_wait_idle state session_id;
   let rows = get_ok (Sqlite_store.list_session_assets store session_id) in
   assert_true "settling indexed row" (List.length rows = 2);
   Server_gap.record_durable state ~type_:"session.deleted"
     ~data:(Json.Object [ ("sessionID", Json.String session_id) ]);
+  (* deleted is queued like every event; poll for the worker. *)
+  let rec wait_unfollowed tries =
+    if Server_gap.asset_following state session_id && tries > 0 then begin
+      Thread.delay 0.01;
+      wait_unfollowed (tries - 1)
+    end
+  in
+  wait_unfollowed 200;
   assert_true "deleted unfollows"
     (not (Server_gap.asset_following state session_id));
 

@@ -3092,3 +3092,201 @@ let stats_main_usage store ~session_ids ~from_ms ~to_ms =
               }
         | _ -> None)
     | _ -> None
+
+(* Stats activity/models/tools in SQL (session/stats.ts): the
+   same joins and fork rule as stats_main_usage. Activity groups
+   assistant steps by local day in [timezone] (SQLite localtime
+   modifiers cannot name a zone, so the caller passes the day
+   expression it validated; UTC is the original default).
+   Models group by provider/id/variant with per-row token clamp.
+   Tools union session_part tool rows with inline content tools,
+   exactly as the original summary/detail queries. Each returns
+   None unless every requested session is in session_v2. *)
+let stats_sessions_present store session_ids =
+  if session_ids = [] then false
+  else
+    let ids = String.concat ", " (List.map sql_text session_ids) in
+    match
+      query store [ "COUNT(DISTINCT id)" ]
+        ("FROM session_v2 WHERE id IN (" ^ ids ^ ")")
+    with
+    | Ok [ [ Some count ] ] ->
+        int_of_string_opt count = Some (List.length session_ids)
+    | _ -> false
+
+let stats_scope session_ids from_ms to_ms =
+  let ids = String.concat ", " (List.map sql_text session_ids) in
+  "s.id IN (" ^ ids ^ ")"
+  ^ " AND m.time_created >= " ^ string_of_int from_ms
+  ^ " AND m.time_created < " ^ string_of_int to_ms
+  ^ " AND (s.fork_session_id IS NULL OR m.time_created >= s.time_created)"
+
+let stats_number row index =
+  match List.nth_opt row index with
+  | Some (Some raw) -> Option.value (float_of_string_opt raw) ~default:0.
+  | _ -> 0.
+
+let stats_activity store ~session_ids ~from_ms ~to_ms ~day_expr =
+  if not (stats_sessions_present store session_ids) then None
+  else
+    match
+      query store [ day_expr; "COUNT(*)" ]
+        ("FROM session_v2 s JOIN session_message m ON m.session_id = s.id \
+          WHERE " ^ stats_scope session_ids from_ms to_ms
+         ^ " AND m.type = 'assistant' GROUP BY " ^ day_expr
+         ^ " ORDER BY " ^ day_expr ^ " ASC")
+    with
+    | Ok rows ->
+        Some
+          (List.filter_map
+             (function
+               | [ Some day; Some steps ] ->
+                   Option.map (fun steps -> (day, steps))
+                     (int_of_string_opt steps)
+               | _ -> None)
+             rows)
+    | Error _ -> None
+
+type stats_model = {
+  model_provider : string;
+  model_id : string;
+  model_variant : string option;
+  model_steps : int;
+  model_input : float;
+  model_output : float;
+  model_reasoning : float;
+  model_cache_read : float;
+  model_cache_write : float;
+  model_cost : float;
+}
+
+let stats_models store ~session_ids ~from_ms ~to_ms =
+  if not (stats_sessions_present store session_ids) then None
+  else
+    let clamped path =
+      "COALESCE(SUM(MAX(0, COALESCE(json_extract(m.data, '" ^ path
+      ^ "'), 0))), 0)"
+    in
+    match
+      query store
+        [
+          "json_extract(m.data, '$.model.providerID')";
+          "json_extract(m.data, '$.model.id')";
+          "NULLIF(json_extract(m.data, '$.model.variant'), '')";
+          "COUNT(*)";
+          clamped "$.tokens.input";
+          clamped "$.tokens.output";
+          clamped "$.tokens.reasoning";
+          clamped "$.tokens.cache.read";
+          clamped "$.tokens.cache.write";
+          "COALESCE(SUM(COALESCE(json_extract(m.data, '$.cost'), 0)), 0)";
+        ]
+        ("FROM session_v2 s JOIN session_message m ON m.session_id = s.id \
+          WHERE " ^ stats_scope session_ids from_ms to_ms
+         ^ " AND m.type = 'assistant'"
+         ^ " AND COALESCE(json_extract(m.data, '$.model.providerID'), '') <> ''"
+         ^ " AND COALESCE(json_extract(m.data, '$.model.id'), '') <> ''"
+         ^ " GROUP BY json_extract(m.data, '$.model.providerID'),             json_extract(m.data, '$.model.id'),             NULLIF(json_extract(m.data, '$.model.variant'), '')")
+    with
+    | Ok rows ->
+        Some
+          (List.filter_map
+             (function
+               | [ Some provider; Some id; variant; _; _; _; _; _; _; _ ]
+                   as row ->
+                   Some
+                     {
+                       model_provider = provider;
+                       model_id = id;
+                       model_variant = variant;
+                       model_steps = int_of_float (stats_number row 3);
+                       model_input = stats_number row 4;
+                       model_output = stats_number row 5;
+                       model_reasoning = stats_number row 6;
+                       model_cache_read = stats_number row 7;
+                       model_cache_write = stats_number row 8;
+                       model_cost = stats_number row 9;
+                     }
+               | _ -> None)
+             rows)
+    | Error _ -> None
+
+type stats_tool = {
+  tool_name : string option;
+  tool_calls : int;
+  tool_succeeded : int;
+  tool_failed : int;
+  tool_unfinished : int;
+  tool_durations : float list;
+}
+
+(* Detail rows grouped by name in SQL; durations come back as a
+   comma list per name for the median (original collects every
+   duration in memory too). Summary mode only needs the totals,
+   which the caller sums from these groups. *)
+let stats_tools store ~session_ids ~from_ms ~to_ms =
+  if not (stats_sessions_present store session_ids) then None
+  else
+    let scope = stats_scope session_ids from_ms to_ms in
+    let calls =
+      "SELECT json_extract(p.data, '$.name') AS name, \
+       json_extract(p.data, '$.state.status') AS status, \
+       CASE WHEN json_extract(p.data, '$.time.completed') IS NULL \
+       THEN NULL ELSE json_extract(p.data, '$.time.completed') \
+       - coalesce(json_extract(p.data, '$.time.ran'), \
+       json_extract(p.data, '$.time.created')) END AS duration \
+       FROM session_part p \
+       JOIN session_message m ON m.id = p.message_id \
+       JOIN session_v2 s ON s.id = m.session_id \
+       WHERE " ^ scope ^ " AND m.type = 'assistant' AND p.type = 'tool' \
+       UNION ALL \
+       SELECT json_extract(c.value, '$.name'), \
+       json_extract(c.value, '$.state.status'), \
+       CASE WHEN json_extract(c.value, '$.time.completed') IS NULL \
+       THEN NULL ELSE json_extract(c.value, '$.time.completed') \
+       - coalesce(json_extract(c.value, '$.time.ran'), \
+       json_extract(c.value, '$.time.created')) END \
+       FROM session_message m \
+       JOIN session_v2 s ON s.id = m.session_id, \
+       json_each(m.data, '$.content') AS c \
+       WHERE " ^ scope ^ " AND m.type = 'assistant' \
+       AND json_array_length(m.data, '$.content') > 0 \
+       AND json_extract(c.value, '$.type') = 'tool'"
+    in
+    match
+      query store
+        [
+          "name";
+          "COUNT(*)";
+          "COUNT(*) FILTER (WHERE status = 'completed')";
+          "COUNT(*) FILTER (WHERE status = 'error')";
+          "COUNT(*) FILTER (WHERE status IS NULL OR status NOT IN \
+           ('completed', 'error'))";
+          "group_concat(duration)";
+        ]
+        ("FROM (" ^ calls ^ ") GROUP BY name")
+    with
+    | Ok rows ->
+        Some
+          (List.map
+             (fun row ->
+               let durations =
+                 match List.nth_opt row 5 with
+                 | Some (Some raw) ->
+                     String.split_on_char ',' raw
+                     |> List.filter_map float_of_string_opt
+                 | _ -> []
+               in
+               {
+                 tool_name =
+                   (match List.nth_opt row 0 with
+                    | Some (Some "") | Some None | None -> None
+                    | Some (Some name) -> Some name);
+                 tool_calls = int_of_float (stats_number row 1);
+                 tool_succeeded = int_of_float (stats_number row 2);
+                 tool_failed = int_of_float (stats_number row 3);
+                 tool_unfinished = int_of_float (stats_number row 4);
+                 tool_durations = durations;
+               })
+             rows)
+    | Error _ -> None

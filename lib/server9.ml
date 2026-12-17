@@ -4,13 +4,94 @@
 
 let retry_after_ms = 30_000
 
+(* asset.ts Follow: per-session pending queue + draining flag;
+   events are handled in order by one worker per session, so a
+   slow check holds up only its own session. *)
+type follow_event = { ev_type : string; ev_data : Json.t; ev_seq : int }
+
 type follow = {
   mutable unchecked : string list;
   mutable retry_at : int;
   mutable seq : int option;
+  pending : follow_event Queue.t;
+  mutable draining : bool;
+  queue_mutex : Mutex.t;
+  queue_cond : Condition.t;
 }
 
-let make_follow () = { unchecked = []; retry_at = 0; seq = None }
+let make_follow () =
+  {
+    unchecked = [];
+    retry_at = 0;
+    seq = None;
+    pending = Queue.create ();
+    draining = false;
+    queue_mutex = Mutex.create ();
+    queue_cond = Condition.create ();
+  }
+
+(* Enqueue; returns true when the caller must start the drain
+   worker (original: push, fork drain unless already draining). *)
+let follow_enqueue follow event =
+  Mutex.lock follow.queue_mutex;
+  Queue.add event follow.pending;
+  let start = not follow.draining in
+  if start then follow.draining <- true;
+  Mutex.unlock follow.queue_mutex;
+  start
+
+(* Worker step: next event, or None with draining cleared. *)
+let follow_dequeue follow =
+  Mutex.lock follow.queue_mutex;
+  let event =
+    if Queue.is_empty follow.pending then begin
+      follow.draining <- false;
+      Condition.broadcast follow.queue_cond;
+      None
+    end
+    else Some (Queue.take follow.pending)
+  in
+  Mutex.unlock follow.queue_mutex;
+  event
+
+let follow_pending_length follow =
+  Mutex.lock follow.queue_mutex;
+  let n = Queue.length follow.pending in
+  Mutex.unlock follow.queue_mutex;
+  n
+
+let follow_peek follow =
+  Mutex.lock follow.queue_mutex;
+  let event =
+    if Queue.is_empty follow.pending then None
+    else Some (Queue.peek follow.pending)
+  in
+  Mutex.unlock follow.queue_mutex;
+  event
+
+(* Drop the head only if it is still [event] (sync reader). *)
+let follow_drop_head follow event =
+  Mutex.lock follow.queue_mutex;
+  (if
+     (not (Queue.is_empty follow.pending))
+     && Queue.peek follow.pending == event
+   then ignore (Queue.take follow.pending));
+  Condition.broadcast follow.queue_cond;
+  Mutex.unlock follow.queue_mutex
+
+let follow_clear follow =
+  Mutex.lock follow.queue_mutex;
+  Queue.clear follow.pending;
+  Condition.broadcast follow.queue_cond;
+  Mutex.unlock follow.queue_mutex
+
+(* Wait until the queue is empty and no worker is draining. *)
+let follow_wait_idle follow =
+  Mutex.lock follow.queue_mutex;
+  while follow.draining || not (Queue.is_empty follow.pending) do
+    Condition.wait follow.queue_cond follow.queue_mutex
+  done;
+  Mutex.unlock follow.queue_mutex
 
 (* backOff: environment answering + unchecked remain -> retry
    after RETRY_AFTER; cold environment -> retry right away. *)
@@ -63,30 +144,195 @@ let stats_main_sql ~from_ms ~to_ms =
      WHERE s.time_created >= %Ld AND s.time_created < %Ld"
     from_ms to_ms
 
-(* web assets: /assets/* and static extensions get asset route
-   (404 when missing, correct content-type), not SPA shell. *)
-let is_web_asset path =
-  let starts prefix =
-    String.length path >= String.length prefix
-    && String.sub path 0 (String.length prefix) = prefix
-  in
-  starts "/assets/"
-  || List.exists
-       (fun ext ->
-         let n = String.length path and m = String.length ext in
-         n >= m && String.sub path (n - m) m = ext)
-       [ ".js"; ".css"; ".svg"; ".png"; ".ico"; ".woff2"; ".map" ]
+(* web assets (cli services/web-ui.ts serveUI): static prefixes
+   and files 404 no-store when missing instead of the SPA shell;
+   everything else falls back to index.html. *)
+let static_asset_prefixes =
+  [
+    "_assets/"; "assets/"; "fonts/"; "i18n/"; "icons/"; "math/";
+    "snippets/"; "sounds/"; "spell/";
+  ]
 
+let static_asset_files =
+  [
+    "LICENSE"; "THIRD_PARTY_NOTICES.md"; "app.js"; "app_bg.wasm";
+    "boot.js"; "highlights.wasm"; "manifest.webmanifest";
+    "mermaid.wasm"; "spell.wasm"; "sw.js"; "themes.json"; "warm.js";
+  ]
+
+let is_static_asset_path key =
+  List.mem key static_asset_files
+  || List.exists
+       (fun prefix ->
+         String.length key >= String.length prefix
+         && String.sub key 0 (String.length prefix) = prefix)
+       static_asset_prefixes
+
+let is_web_asset path =
+  let key =
+    if String.length path > 0 && path.[0] = '/' then
+      String.sub path 1 (String.length path - 1)
+    else path
+  in
+  is_static_asset_path key
+
+(* FSUtil.mimeType subset + web-ui contentType overrides. *)
 let asset_content_type path =
   let ends ext =
     let n = String.length path and m = String.length ext in
     n >= m && String.sub path (n - m) m = ext
   in
-  if ends ".js" then "text/javascript; charset=utf-8"
+  if ends ".svg.body" then "image/svg+xml; charset=utf-8"
+  else if ends ".dic" || ends ".aff" then "text/plain; charset=utf-8"
+  else if ends ".html" then "text/html; charset=utf-8"
+  else if ends ".js" || ends ".mjs" then "text/javascript; charset=utf-8"
   else if ends ".css" then "text/css; charset=utf-8"
+  else if ends ".json" || ends ".map" then "application/json; charset=utf-8"
+  else if ends ".webmanifest" then "application/manifest+json"
+  else if ends ".wasm" then "application/wasm"
   else if ends ".svg" then "image/svg+xml"
   else if ends ".png" then "image/png"
+  else if ends ".jpg" || ends ".jpeg" then "image/jpeg"
+  else if ends ".gif" then "image/gif"
+  else if ends ".webp" then "image/webp"
   else if ends ".ico" then "image/x-icon"
   else if ends ".woff2" then "font/woff2"
-  else if ends ".map" then "application/json"
+  else if ends ".woff" then "font/woff"
+  else if ends ".ttf" then "font/ttf"
+  else if ends ".md" || ends ".txt" || ends "LICENSE" then
+    "text/plain; charset=utf-8"
+  else if ends ".mp3" then "audio/mpeg"
+  else if ends ".wav" then "audio/wav"
   else "application/octet-stream"
+
+(* web-ui csp()/cspForHtml: hash is the base64 sha256 of the
+   oc-theme-preload-script inline script, when present. *)
+let web_csp ?(hash = "") () =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'"
+  ^ (if hash = "" then "" else " 'sha256-" ^ hash ^ "'")
+  ^ "; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:      blob:; font-src 'self' data:; media-src 'self' data: blob:;      connect-src * data: blob:; worker-src 'self' blob:; frame-src      'self' blob:; object-src 'self' blob:"
+
+let theme_preload_script html =
+  let lower = String.lowercase_ascii html in
+  let needle = "oc-theme-preload-script" in
+  let rec find i =
+    if i + String.length needle > String.length lower then None
+    else if String.sub lower i (String.length needle) = needle then Some i
+    else find (i + 1)
+  in
+  match find 0 with
+  | None -> None
+  | Some at -> (
+      (* inline script: no src= before the id, body after '>'. *)
+      let tag_start =
+        let rec back i =
+          if i <= 0 then 0
+          else if lower.[i] = '<' then i
+          else back (i - 1)
+        in
+        back at
+      in
+      let tag = String.sub lower tag_start (at - tag_start) in
+      let has_src =
+        let rec scan i =
+          i + 4 <= String.length tag
+          && (String.sub tag i 4 = "src=" || scan (i + 1))
+        in
+        scan 0
+      in
+      if has_src then None
+      else
+        match String.index_from_opt html at '>' with
+        | None -> None
+        | Some gt -> (
+            let close = "</script" in
+            let rec find_close i =
+              if i + String.length close > String.length lower then None
+              else if String.sub lower i (String.length close) = close
+              then Some i
+              else find_close (i + 1)
+            in
+            match find_close (gt + 1) with
+            | None -> None
+            | Some stop -> Some (String.sub html (gt + 1) (stop - gt - 1))))
+
+(* etagFor: quoted first 16 chars of base64url(sha256(file)),
+   "-br" suffix for the brotli variant. [digest_hex] is the
+   sha256 hex of the served bytes. *)
+let web_etag ~digest_hex ~brotli =
+  let byte i =
+    int_of_string ("0x" ^ String.sub digest_hex (i * 2) 2)
+  in
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  in
+  let buf = Buffer.create 44 in
+  let groups = String.length digest_hex / 6 in
+  for g = 0 to groups - 1 do
+    let a = byte (g * 3) and b = byte ((g * 3) + 1) and c = byte ((g * 3) + 2) in
+    Buffer.add_char buf alphabet.[a lsr 2];
+    Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+    Buffer.add_char buf alphabet.[((b land 15) lsl 2) lor (c lsr 6)];
+    Buffer.add_char buf alphabet.[c land 63]
+  done;
+  let digest = Buffer.contents buf in
+  "\""
+  ^ String.sub digest 0 (min 16 (String.length digest))
+  ^ (if brotli then "-br" else "")
+  ^ "\""
+
+(* matchesIfNoneMatch: * or any quoted tag, weak prefix ignored. *)
+let if_none_match_matches header etag =
+  match header with
+  | None -> false
+  | Some header ->
+      let trimmed = String.trim header in
+      if trimmed = "*" then true
+      else
+        let strip_weak tag =
+          if String.length tag >= 2 && String.sub tag 0 2 = "W/" then
+            String.sub tag 2 (String.length tag - 2)
+          else tag
+        in
+        let target = strip_weak etag in
+        let rec scan i =
+          if i >= String.length trimmed then false
+          else if trimmed.[i] = '"' then
+            match String.index_from_opt trimmed (i + 1) '"' with
+            | None -> false
+            | Some stop ->
+                let tag = String.sub trimmed i (stop - i + 1) in
+                strip_weak tag = target || scan (stop + 1)
+          else scan (i + 1)
+        in
+        scan 0
+
+(* acceptsBrotli: a br entry whose q is not zero. *)
+let accepts_brotli header =
+  match header with
+  | None -> false
+  | Some header ->
+      List.exists
+        (fun entry ->
+          match
+            List.map
+              (fun part -> String.lowercase_ascii (String.trim part))
+              (String.split_on_char ';' entry)
+          with
+          | "br" :: params ->
+              not
+                (List.exists
+                   (fun param ->
+                     String.length param >= 3
+                     && String.sub param 0 2 = "q="
+                     && (let q =
+                           String.sub param 2 (String.length param - 2)
+                         in
+                         q = "0"
+                         || (String.length q > 2
+                            && String.sub q 0 2 = "0."
+                            && String.for_all (fun c -> c = '0')
+                                 (String.sub q 2 (String.length q - 2)))))
+                   params)
+          | _ -> false)
+        (String.split_on_char ',' header)

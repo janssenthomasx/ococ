@@ -2061,7 +2061,7 @@ let session_asset ctx request params =
                            ("asset", session_asset_info row);
                          ]));
               ignore (Server_gap.asset_follow Server_gap.default_state session_id);
-              Server_gap.asset_follow_catch_up Server_gap.default_state
+              Server_gap.asset_follow_sync Server_gap.default_state
                 session_id;
               (match Sqlite_store.list_session_assets db session_id with
                | Ok rows -> rows
@@ -2418,6 +2418,34 @@ let session_stats ctx request =
                   (List.map (fun session -> session.Session.id) sessions)
                 ~from_ms:from ~to_ms:to_
         in
+        (* Activity/models/tools from SQL too (stats.ts queries);
+           activity day grouping is SQL only for UTC, other zones
+           keep the localtime day key in the memory loop. *)
+        let sql_detail =
+          match (sql_main, Server_gap.db_of Server_gap.default_state) with
+          | Some _, Some db ->
+              let ids =
+                List.map (fun session -> session.Session.id) sessions
+              in
+              (match
+                 ( Sqlite_store.stats_models db ~session_ids:ids
+                     ~from_ms:from ~to_ms:to_,
+                   Sqlite_store.stats_tools db ~session_ids:ids
+                     ~from_ms:from ~to_ms:to_ )
+               with
+               | Some models_sql, Some tools_sql ->
+                   let activity_sql =
+                     if timezone = "UTC" then
+                       Sqlite_store.stats_activity db ~session_ids:ids
+                         ~from_ms:from ~to_ms:to_
+                         ~day_expr:
+                           "date(m.time_created / 1000, 'unixepoch')"
+                     else None
+                   in
+                   Some (activity_sql, models_sql, tools_sql)
+               | _ -> None)
+          | _ -> None
+        in
         (match sql_main with
          | Some main ->
              prompts := main.Sqlite_store.main_prompts;
@@ -2446,14 +2474,17 @@ let session_stats ctx request =
                   Hashtbl.replace session_ids session.Session.id ()
                 else Hashtbl.replace subagent_ids session.Session.id ();
                 if sql_main = None then incr steps;
-                let day =
-                  stats_local_date timezone
-                    (Int64.to_int (Message.time_created message))
-                in
-                Hashtbl.replace activity day
-                  (Option.value (Hashtbl.find_opt activity day)
-                     ~default:0
-                  + 1);
+                (match sql_detail with
+                 | Some (Some _, _, _) -> ()
+                 | _ ->
+                     let day =
+                       stats_local_date timezone
+                         (Int64.to_int (Message.time_created message))
+                     in
+                     Hashtbl.replace activity day
+                       (Option.value (Hashtbl.find_opt activity day)
+                          ~default:0
+                       + 1));
                 let message_tokens =
                   Option.value assistant.tokens
                     ~default:
@@ -2471,7 +2502,8 @@ let session_stats ctx request =
                 (* Rows without provider/model count as steps only;
                    an empty variant is no variant. *)
                 if
-                  assistant.model.providerID <> ""
+                  sql_detail = None
+                  && assistant.model.providerID <> ""
                   && assistant.model.id <> ""
                 then begin
                 let variant =
@@ -2513,6 +2545,7 @@ let session_stats ctx request =
                     },
                     model_cost +. message_cost )
                 end;
+                if sql_detail = None then
                 List.iter
                   (function
                     | Message.Tool tool when tool.name <> "" ->
@@ -2561,6 +2594,62 @@ let session_stats ctx request =
                   assistant.content
             | _ -> ())
           ranged;
+        (match sql_detail with
+         | None -> ()
+         | Some (activity_sql, models_sql, tools_sql) ->
+             (match activity_sql with
+              | Some days ->
+                  List.iter
+                    (fun (day, steps) -> Hashtbl.replace activity day steps)
+                    days
+              | None -> ());
+             List.iter
+               (fun (model : Sqlite_store.stats_model) ->
+                 let model_ref : Message.model_ref =
+                   {
+                     providerID = model.model_provider;
+                     id = model.model_id;
+                     variant = model.model_variant;
+                   }
+                 in
+                 let key =
+                   model.model_provider ^ "/" ^ model.model_id ^ "#"
+                   ^ Option.value model.model_variant ~default:""
+                 in
+                 if not (Hashtbl.mem models key) then
+                   model_order := key :: !model_order;
+                 Hashtbl.replace models key
+                   ( model_ref,
+                     model.model_steps,
+                     {
+                       Session.input = int_of_float model.model_input;
+                       output = int_of_float model.model_output;
+                       reasoning = int_of_float model.model_reasoning;
+                       cache_read = int_of_float model.model_cache_read;
+                       cache_write =
+                         int_of_float model.model_cache_write;
+                     },
+                     model.model_cost ))
+               models_sql;
+             List.iter
+               (fun (tool : Sqlite_store.stats_tool) ->
+                 match tool.tool_name with
+                 | Some name ->
+                     if not (Hashtbl.mem tools name) then
+                       tool_order := name :: !tool_order;
+                     Hashtbl.replace tools name
+                       ( tool.tool_calls,
+                         tool.tool_succeeded,
+                         tool.tool_failed,
+                         tool.tool_unfinished,
+                         tool.tool_durations )
+                 | None ->
+                     unnamed_tool_totals :=
+                       ( tool.tool_calls,
+                         tool.tool_succeeded,
+                         tool.tool_failed,
+                         tool.tool_unfinished ))
+               tools_sql);
         (* Compaction usage: durable session.usage.recorded with
            source=compaction adds tokens/cost only. *)
         (match Server_gap.db_of Server_gap.default_state with

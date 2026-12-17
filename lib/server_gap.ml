@@ -4542,16 +4542,12 @@ let asset_publish_diff state session_id shown_before shown_after
 
 (* catchUp under the session writer lock: reindex, publish the
    diff, remember unchecked messages and back off their retry. *)
-let asset_follow_catch_up state session_id =
+let asset_follow_catch_up_unlocked state session_id =
   match state.db with
   | None -> ()
   | Some db ->
       let follow = asset_follow state session_id in
-      let lock = asset_follow_lock state session_id in
-      Mutex.lock lock;
-      Fun.protect
-        ~finally:(fun () -> Mutex.unlock lock)
-        (fun () ->
+      (fun () ->
           let shown db =
             match Sqlite_store.list_session_assets db session_id with
             | Ok rows ->
@@ -4574,56 +4570,149 @@ let asset_follow_catch_up state session_id =
             ~unchecked;
           Server9.back_off follow ~environment_ready:true
             ~unchecked_count:(List.length unchecked) ~now_ms:(now_ms ()))
+        ()
 
+let asset_follow_catch_up state session_id =
+  let lock = asset_follow_lock state session_id in
+  Mutex.lock lock;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock lock)
+    (fun () -> asset_follow_catch_up_unlocked state session_id)
+
+(* asset.ts handle, under the session writer lock. *)
+let asset_follow_handle_locked state session_id
+    (event : Server9.follow_event) =
+  let type_ = event.ev_type and seq = event.ev_seq in
+  if type_ = "session.deleted" then begin
+    (match Hashtbl.find_opt state.asset_follows session_id with
+     | Some follow -> Server9.follow_clear follow
+     | None -> ());
+    Hashtbl.remove state.asset_follows session_id;
+    Hashtbl.remove state.asset_follow_locks session_id
+  end
+  else
+    let follow = asset_follow state session_id in
+    let cursor = Server9.follow_seq follow in
+    let stale =
+      match cursor with Some cursor -> seq <= cursor | None -> false
+    in
+    if not stale then begin
+      let gap =
+        match cursor with
+        | None -> true
+        | Some cursor -> seq <> cursor + 1
+      in
+      let changed =
+        List.mem type_
+          [
+            "session.synthetic";
+            "session.inbox.delivered";
+            "session.message.content.updated";
+            "session.tool.success";
+            "session.tool.failed";
+            "session.step.ended";
+            "session.step.failed";
+            (* settling: a run that ends settles its reply *)
+            "session.execution.succeeded";
+            "session.execution.failed";
+            "session.execution.interrupted";
+            "session.revert.committed";
+          ]
+      in
+      if
+        gap || type_ = "session.moved" || changed
+        || Server9.retry_due follow ~now_ms:(now_ms ())
+      then asset_follow_catch_up_unlocked state session_id;
+      Server9.set_follow_seq follow seq
+    end
+
+(* asset.ts drain: one worker per session, events in order under
+   the writer lock; a failed event is dropped (the next event or
+   list recovers from the gap) and logged. *)
+let asset_follow_drain state session_id follow =
+  let rec loop () =
+    match Server9.follow_dequeue follow with
+    | None -> ()
+    | Some event ->
+        let lock = asset_follow_lock state session_id in
+        Mutex.lock lock;
+        (try asset_follow_handle_locked state session_id event
+         with exn ->
+           prerr_endline
+             ("could not index session assets: " ^ Printexc.to_string exn));
+        Mutex.unlock lock;
+        loop ()
+  in
+  loop ()
+
+(* asset.ts subscribe: a session no client listed changes
+   nothing; otherwise enqueue and fork the drain worker unless
+   one is already draining. *)
 let asset_follow_event state ~type_ ~data ~seq =
   match Json.find "sessionID" data with
-  | Some (Json.String session_id)
-    when Hashtbl.mem state.asset_follows session_id ->
-      if type_ = "session.deleted" then begin
-        Hashtbl.remove state.asset_follows session_id;
-        Hashtbl.remove state.asset_follow_locks session_id
-      end
-      else
-        let follow = asset_follow state session_id in
-        let cursor = Server9.follow_seq follow in
-        let stale =
-          match cursor with Some cursor -> seq <= cursor | None -> false
-        in
-        if not stale then begin
-          let gap =
-            match cursor with
-            | None -> true
-            | Some cursor -> seq <> cursor + 1
-          in
-          let changed =
-            List.mem type_
-              [
-                "session.synthetic";
-                "session.inbox.delivered";
-                "session.message.content.updated";
-                "session.tool.success";
-                "session.tool.failed";
-                "session.step.ended";
-                "session.step.failed";
-                (* settling: a run that ends settles its reply *)
-                "session.execution.succeeded";
-                "session.execution.failed";
-                "session.execution.interrupted";
-                "session.revert.committed";
-              ]
-          in
+  | Some (Json.String session_id) -> (
+      match Hashtbl.find_opt state.asset_follows session_id with
+      | None -> ()
+      | Some follow ->
           if
-            gap || type_ = "session.moved" || changed
-            || Server9.retry_due follow ~now_ms:(now_ms ())
+            Server9.follow_enqueue follow
+              { Server9.ev_type = type_; ev_data = data; ev_seq = seq }
           then
-            (try asset_follow_catch_up state session_id
-             with exn ->
-               prerr_endline
-                 ("could not index session assets: "
-                  ^ Printexc.to_string exn));
-          Server9.set_follow_seq follow seq
-        end
+            ignore
+              (Thread.create
+                 (fun () -> asset_follow_drain state session_id follow)
+                 ()))
   | _ -> ()
+
+(* asset.ts sync (list/get): under the writer lock, handle the
+   pending events up to the sequence this read observed, then
+   catchUp. A worker holding an earlier event finishes first;
+   its event then reads as stale. *)
+let asset_follow_sync state session_id =
+  let follow = asset_follow state session_id in
+  let latest =
+    match state.db with
+    | Some db -> Sqlite_store.event_latest_seq db session_id
+    | None -> None
+  in
+  let lock = asset_follow_lock state session_id in
+  Mutex.lock lock;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock lock)
+    (fun () ->
+      (match latest with
+       | Some latest ->
+           let rec go () =
+             match Server9.follow_peek follow with
+             | Some event when event.ev_seq <= latest ->
+                 (try asset_follow_handle_locked state session_id event
+                  with exn ->
+                    prerr_endline
+                      ("could not index session assets: "
+                      ^ Printexc.to_string exn));
+                 Server9.follow_drop_head follow event;
+                 let caught =
+                   match Server9.follow_seq follow with
+                   | Some seq -> seq >= latest
+                   | None -> false
+                 in
+                 if not caught then go ()
+             | _ -> ()
+           in
+           go ()
+       | None -> ());
+      asset_follow_catch_up_unlocked state session_id)
+
+(* Wait for a session's follow queue to drain (tests/shutdown). *)
+let asset_follow_wait_idle state session_id =
+  match Hashtbl.find_opt state.asset_follows session_id with
+  | Some follow -> Server9.follow_wait_idle follow
+  | None -> ()
+
+let asset_follow_pending state session_id =
+  match Hashtbl.find_opt state.asset_follows session_id with
+  | Some follow -> Server9.follow_pending_length follow
+  | None -> 0
 
 (* Durable bus append for session events (bus.ts publish with a
    durable definition): aggregate is the session. Followed
@@ -7838,16 +7927,66 @@ let automation_watch_open ?generation state id =
    Selection is not admission: each run re-reads eligibility and
    claims the lease before running. Joins every started run and
    returns their settled items in due order. *)
+(* lifecycle.expire sweep: an active watch ends at its expiry
+   (now >= expiresAt); an active timer ends only once past
+   expiry and its slot is late (now - nextDue >= LATE_AFTER),
+   until then the slot still runs and ends it. Runs at tick and
+   reconcile so expired watches are not reopened and late timers
+   do not wait for a run that will never be claimed. Returns the
+   expired ids. *)
+let automation_expire_sweep state ~now =
+  let expired = ref [] in
+  !(collection state "automation")
+  |> List.iter (fun item ->
+         if string_field item "status" = Some "active" then
+           match automation_expires_at item with
+           | None -> ()
+           | Some expires ->
+               let is_watch =
+                 match Json.find "trigger" item with
+                 | Some trigger -> string_field trigger "type" = Some "event"
+                 | None -> false
+               in
+               let due =
+                 Option.bind (Json.find "nextDueAt" item) Json.as_int
+               in
+               let ends =
+                 if is_watch then now >= expires
+                 else
+                   now > expires
+                   &&
+                   match due with
+                   | Some due -> now - due >= automation_late_after_ms
+                   | None -> false
+               in
+               if ends then
+                 match string_field item "id" with
+                 | None -> ()
+                 | Some id ->
+                     automation_close_watch state id;
+                     automation_replace state
+                       (merge
+                          (Json.Object
+                             [
+                               ("status", Json.String "done");
+                               ("lastOutcome", Json.String "expired");
+                               ("updated", Json.Number (string_of_int now));
+                             ])
+                          (automation_set_next_due item None));
+                     expired := id :: !expired);
+  List.rev !expired
+
 let automation_tick state ~now =
   if
     state.automation_directory_config = None
     && not (flag_enabled state "automations")
   then []
-  else
+  else begin
     (* Race guard: capture the leadership generation this tick
        belongs to. A demote mid-tick (generation moves) stops its
        remaining runs from starting, even if the lease is
        reclaimed before they claim. *)
+    ignore (automation_expire_sweep state ~now);
     let tick_generation = Server9.guard_generation state.automation_guard in
     let tick_leading = Server9.guard_leading state.automation_guard in
     let automations = collection state "automation" in
@@ -7929,6 +8068,7 @@ let automation_tick state ~now =
     in
     List.iter Thread.join threads;
     Array.to_list results |> List.filter_map Fun.id
+  end
 
 (* Event watch delivery entry (automation/event.ts): every active
    watch matching server/event receives the update through the
@@ -8083,6 +8223,7 @@ let automation_disable_watch state item now =
    not, and closes+defers an open watch whose directory turned
    automations off. Returns the active watch count. *)
 let automation_reconcile_watches state ~now =
+  ignore (automation_expire_sweep state ~now);
   let active =
     List.filter
       (fun item ->
