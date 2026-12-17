@@ -22,6 +22,8 @@ type state = {
   color_enabled : bool;
   (* config session.thinking: true = "show", default "hide" *)
   thinking_show : bool;
+  (* config session.tps: default true (AssistantFooter tok/s) *)
+  tps_show : bool;
   (* context/local.tsx agent color: config color override (hex)
      wins over categorical[400] by visible-agent index *)
   agent_color_override : string option;
@@ -126,7 +128,8 @@ let metadata_line state =
 let create ?(agent = "build") ?(model = "") ?(provider = "")
     ?(model_label = "") ?(provider_label = "") ?variant
     ?(directory = "") ?(theme = Tui_theme.default) ?(color_enabled = true)
-    ?(thinking_show = false) ?agent_color_override ?agent_index
+    ?(thinking_show = false) ?(tps_show = true) ?agent_color_override
+    ?agent_index
     ?(auto = false) ?context_limit session =
   {
     session;
@@ -143,6 +146,7 @@ let create ?(agent = "build") ?(model = "") ?(provider = "")
     theme;
     color_enabled;
     thinking_show;
+    tps_show;
     agent_color_override;
     agent_index =
       Option.value agent_index

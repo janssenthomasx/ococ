@@ -12,12 +12,17 @@
    so setup/run/cleanup side effects are real. *)
 
 type command = {
+  key : string;
   id : string option;
   title : string option;
+  description : string option;
+  group : string option;
   slash_name : string option;
   slash_aliases : string list;
+  slash_arguments : bool;
   bind : string option;
   palette : bool;
+  suggested : bool;
 }
 
 type toast = { title : string option; message : string; variant : string option }
@@ -148,10 +153,14 @@ try {
       key,
       id: c.id ?? null,
       title: c.title ?? null,
+      description: c.description ?? null,
+      group: c.group ?? null,
       slash: c.slash?.name ?? null,
       aliases: c.slash?.aliases ?? [],
+      arguments: c.slash?.arguments === true,
       bind: typeof c.bind === "string" ? c.bind : null,
       palette: c.palette === true,
+      suggested: c.suggested === true,
     })),
     toasts, dialogs, slots, pages,
   });
@@ -234,8 +243,15 @@ let commands_of_json = function
           | Json.Object fields ->
               Some
                 {
+                  key =
+                    Option.value (string_field fields "key")
+                      ~default:
+                        (Option.value (string_field fields "id")
+                           ~default:"");
                   id = string_field fields "id";
                   title = string_field fields "title";
+                  description = string_field fields "description";
+                  group = string_field fields "group";
                   slash_name = string_field fields "slash";
                   slash_aliases =
                     (match List.assoc_opt "aliases" fields with
@@ -244,9 +260,17 @@ let commands_of_json = function
                            (function Json.String a -> Some a | _ -> None)
                            aliases
                      | _ -> []);
+                  slash_arguments =
+                    (match List.assoc_opt "arguments" fields with
+                     | Some (Json.Bool b) -> b
+                     | _ -> false);
                   bind = string_field fields "bind";
                   palette =
                     (match List.assoc_opt "palette" fields with
+                     | Some (Json.Bool b) -> b
+                     | _ -> false);
+                  suggested =
+                    (match List.assoc_opt "suggested" fields with
                      | Some (Json.Bool b) -> b
                      | _ -> false);
                 }

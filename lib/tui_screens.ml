@@ -1370,6 +1370,7 @@ type data = {
   experiments_config : (string * bool) list;
   session_scrollbar : bool; (* config session.scrollbar, default false *)
   session_thinking_show : bool; (* config session.thinking, default hide *)
+  session_tps : bool; (* config session.tps, default true *)
   experiments_flag_enabled : string -> bool;
   experiments_flag_source_env : string -> bool;
   stash_entries : stash_entry list;
@@ -1416,6 +1417,7 @@ let default_data =
     experiments_config = [];
     session_scrollbar = false;
     session_thinking_show = false;
+    session_tps = true;
     experiments_flag_enabled = (fun _ -> false);
     experiments_flag_source_env = (fun _ -> false);
     stash_entries = [];

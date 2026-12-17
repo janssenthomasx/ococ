@@ -280,6 +280,7 @@ type action =
   | Workspace_changes_choice of string
   | Workspace_changes_cancel
   | Terminal_input of string
+  | Onboarding_dismiss
 
 let tui state = state.live.app.tui
 
@@ -1693,14 +1694,33 @@ let rec dispatch_command state command =
   | "session.line.down" -> (move_transcript state 1, Continue)
   | "session.first" -> (transcript_first state, Continue)
   | "session.last" -> (transcript_last state, Continue)
-  | _ -> (state, Command command)
+  | _ ->
+      (* external TUI plugin keymap command (palette/bind): the
+         caller dispatches into the plugin host *)
+      if
+        List.exists
+          (fun (o : Tui_input.completion_option) ->
+            o.command_id = Some command)
+          state.candidates.commands
+        || List.exists
+             (fun (c : Tui_dialog.command) -> c.id = command)
+             state.commands
+      then (state, Command ("plugin.command:" ^ command))
+      else (state, Command command)
 
 and dispatch_slash state name =
   (* Tui_slash registry: name/alias -> command id, 1:1. Unknown
      names pass through as server (custom) commands. *)
   match Tui_slash.resolve name with
   | Some command -> dispatch_command state command.Tui_slash.id
-  | None -> (state, Command name)
+  | None ->
+      if
+        List.exists
+          (fun (o : Tui_input.completion_option) ->
+            o.command_id = Some name)
+          state.candidates.commands
+      then (state, Command ("plugin.command:" ^ name))
+      else (state, Command name)
 
 
 (* Settings change(direction): cycle/step the focused setting in
@@ -1740,6 +1760,50 @@ let change_setting state dialog direction =
                    else previous candidate
                  in
                  let state = { state with settings_stored } in
+                 let state =
+                   match (Tui_dialogs.setting_id setting, next) with
+                   | "session.tps", Tui_dialogs.SBool value ->
+                       let app = state.live.app in
+                       let tui = { app.tui with Tui.tps_show = value } in
+                       {
+                         state with
+                         screens =
+                           { state.screens with session_tps = value };
+                         live =
+                           { state.live with app = { app with tui } };
+                       }
+                   | "tabs.scope", Tui_dialogs.SString scope ->
+                       let directory = (tui state).Tui.directory in
+                       let stored =
+                         Tui_sidebar.load_stored_tabs ~scope ~directory ()
+                       in
+                       let session = (tui state).Tui.session in
+                       let session_id = Session.id session in
+                       let tabs =
+                         if
+                           List.exists
+                             (fun (tab : Tui_sidebar.tab) ->
+                               tab.session_id = session_id)
+                             stored
+                         then stored
+                         else
+                           stored
+                           @ [
+                               Tui_sidebar.make_tab
+                                 ?title:session.Session.title session_id;
+                             ]
+                       in
+                       {
+                         state with
+                         tabs =
+                           {
+                             state.tabs with
+                             Tui_sidebar.tabs;
+                             active = session_id;
+                           };
+                       }
+                   | _ -> state
+                 in
                  let tui = tui state in
                  let fresh =
                    Tui_dialogs.config_dialog ~theme:tui.Tui.theme
@@ -2305,7 +2369,29 @@ let submit_prompt state text =
         match Tui_slash.resolve name with
         | Some command -> Some (command.Tui_slash.id, args)
         | None when name = "goal" -> Some ("goal", args)
-        | None -> None
+        | None -> (
+            (* plugin slash (arguments or not): typed form runs
+               the keymap command, never the model *)
+            match
+              List.find_opt
+                (fun (o : Tui_input.completion_option) ->
+                  o.command_id <> None
+                  && (o.value = name || List.mem name o.aliases))
+                state.candidates.commands
+            with
+            | Some option ->
+                let raw_args =
+                  match String.index_opt body ' ' with
+                  | Some i ->
+                      String.sub body (i + 1)
+                        (String.length body - i - 1)
+                  | None -> ""
+                in
+                Some
+                  ( "plugin.command:"
+                    ^ Option.value option.command_id ~default:name,
+                    raw_args )
+            | None -> None)
     else None
   in
   match slash with
@@ -2322,6 +2408,10 @@ let submit_prompt state text =
         (set_toast state (Some "Usage: /btw <question>"), Continue)
       else (open_btw state ~question:args ~answer:"", Command ("btw:" ^ args))
   | Some ("goal", args) -> (state, Command ("goal:" ^ args))
+  | Some (id, args)
+    when String.length id > 15
+         && String.sub id 0 15 = "plugin.command:" ->
+      (state, Command (id ^ "\n" ^ args))
   | Some (id, _) -> dispatch_command state id
   | None -> submit_prompt_inner state text
 
@@ -4989,6 +5079,68 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                in
                (move_transcript state delta, Continue)
            | _ when plain_click -> (
+               (* sidebar/footer.tsx getting-started card: ✕
+                  dismisses (persisted), Connect provider row
+                  dispatches provider.connect *)
+               let onboarding_click =
+                 let layout = layout_of ~width:w state in
+                 if
+                   layout.sidebar_width = 0
+                   || not state.sidebar.Tui_sidebar.onboarding
+                 then None
+                 else
+                   let strip = if layout.tabs_horizontal then 1 else 0 in
+                   let body_height = max 1 (h - strip) in
+                   let lines =
+                     Tui_sidebar.render_sidebar ~color:false
+                       ~width:layout.sidebar_width ~height:body_height
+                       state.sidebar
+                   in
+                   let find_row needle =
+                     let rec go i = function
+                       | [] -> None
+                       | line :: rest ->
+                           let rec contains j =
+                             j + String.length needle
+                             <= String.length line
+                             && (String.sub line j (String.length needle)
+                                 = needle
+                                 || contains (j + 1))
+                           in
+                           if contains 0 then Some (strip + i)
+                           else go (i + 1) rest
+                     in
+                     go 0 lines
+                   in
+                   let sidebar_x =
+                     layout.tabs_width + layout.content_width
+                   in
+                   match find_row "Getting started" with
+                   | Some row
+                     when y = row
+                          && x = sidebar_x + layout.sidebar_width - 3 ->
+                       Some `Dismiss
+                   | _ -> (
+                       match find_row "Connect provider" with
+                       | Some row
+                         when y = row && x >= sidebar_x
+                              && x < sidebar_x + layout.sidebar_width ->
+                           Some `Connect
+                       | _ -> None)
+               in
+               match onboarding_click with
+               | Some `Dismiss ->
+                   ( {
+                       state with
+                       sidebar =
+                         {
+                           state.sidebar with
+                           Tui_sidebar.onboarding = false;
+                         };
+                     },
+                     Onboarding_dismiss )
+               | Some `Connect -> dispatch_command state "provider.connect"
+               | None -> (
                (* home UpdateNotification onMouseUp: remote
                   dismisses, installed exits, available opens
                   the update dialog *)
@@ -5126,7 +5278,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                        (match action with
                         | Some label -> (state, Toast_action label)
                         | None -> (state, Continue))
-                   | _ -> (state, Continue)))))
+                   | _ -> (state, Continue))))))
            | _ -> (
            (* toast hover pauses, click activates (ui/toast.tsx) *)
            match Tui_pixel.toast_box ~theme ~width:w state.toast_queue with
@@ -6528,10 +6680,20 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                | Some "w" -> step_tabs_key state Tui_sidebar.Leader_w
                | Some key -> (
                    match
-                     Tui_keybind.leader_command state.screens.keybinds key
+                     List.find_opt
+                       (fun (c : Tui_dialog.command) ->
+                         c.shortcut = "<leader>" ^ key
+                         || c.shortcut = "ctrl+x " ^ key)
+                       state.commands
                    with
-                   | Some command -> dispatch_command state command
-                   | None -> (state, Continue))
+                   | Some command -> dispatch_command state command.id
+                   | None -> (
+                       match
+                         Tui_keybind.leader_command
+                           state.screens.keybinds key
+                       with
+                       | Some command -> dispatch_command state command
+                       | None -> (state, Continue)))
                | None -> (state, Continue))
             else
               match tab_key_of_event event with
@@ -6559,6 +6721,31 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     dispatch_command state "session.first"
                   else if bound state "session.last" event then
                     dispatch_command state "session.last"
+                  else if
+                    (match event_key_string event with
+                     | Some key ->
+                         List.exists
+                           (fun (c : Tui_dialog.command) ->
+                             c.shortcut = key
+                             && not
+                                  (List.exists
+                                     (fun (d : Tui_dialog.command) ->
+                                       d.id = c.id)
+                                     Tui_dialog.default_commands))
+                           state.commands
+                     | None -> false)
+                  then
+                    let key =
+                      Option.value (event_key_string event) ~default:""
+                    in
+                    (match
+                       List.find_opt
+                         (fun (c : Tui_dialog.command) ->
+                           c.shortcut = key)
+                         state.commands
+                     with
+                     | Some command -> dispatch_command state command.id
+                     | None -> (state, Continue))
                   else if
                     bound state "command.palette.show" event
                     && state.input.autocomplete = None

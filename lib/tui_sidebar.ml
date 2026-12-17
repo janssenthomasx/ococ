@@ -349,7 +349,14 @@ let onboarding_lines ?color ~width ~height s =
     in
     let muted = s.theme.text_muted in
     [ card_line s.theme.text_base false "" ]
-    @ [ card_line s.theme.text_base true "⬖ Getting started" ]
+    @ [
+        card_line s.theme.text_base true
+          ("⬖ Getting started"
+          ^ String.make
+              (max 0 (inner - text_width "⬖ Getting started" - 1))
+              ' '
+          ^ "✕");
+      ]
     @ List.map (card_line muted false)
         (wrap inner "OpenCode includes free models so you can start immediately.")
     @ List.map (card_line muted false)
@@ -470,19 +477,24 @@ let tabs_of_json json =
         items
   | _ -> []
 
-let load_stored_tabs ?path ~directory () =
+let load_stored_tabs ?path ?(scope = "cwd") ~directory () =
   let path = Option.value path ~default:(tabs_file_path ()) in
   match read_tabs_file path with
   | None -> []
   | Some json -> (
-      match Json.find "cwd" json with
-      | Some cwd -> (
-          match Json.find directory cwd with
-          | Some entry -> tabs_of_json (Json.find "tabs" entry)
-          | None -> [])
-      | None -> [])
+      if scope = "global" then
+        match Json.find "global" json with
+        | Some entry -> tabs_of_json (Json.find "tabs" entry)
+        | None -> []
+      else
+        match Json.find "cwd" json with
+        | Some cwd -> (
+            match Json.find directory cwd with
+            | Some entry -> tabs_of_json (Json.find "tabs" entry)
+            | None -> [])
+        | None -> [])
 
-let save_stored_tabs ?path ~directory tabs =
+let save_stored_tabs ?path ?(scope = "cwd") ~directory tabs =
   let path = Option.value path ~default:(tabs_file_path ()) in
   let stored = List.filter (fun tab -> not tab.draft) tabs in
   let encode_tabs tabs =
@@ -502,23 +514,27 @@ let save_stored_tabs ?path ~directory tabs =
     | Some (Json.Object fields) -> fields
     | _ -> []
   in
+  let entry =
+    Json.Object
+      [ ("tabs", encode_tabs stored); ("unread", Json.Object []) ]
+  in
   let global =
-    Option.value (List.assoc_opt "global" existing)
-      ~default:
-        (Json.Object [ ("tabs", Json.Array []); ("unread", Json.Object []) ])
+    if scope = "global" then entry
+    else
+      Option.value (List.assoc_opt "global" existing)
+        ~default:
+          (Json.Object [ ("tabs", Json.Array []); ("unread", Json.Object []) ])
   in
   let cwd_fields =
     match List.assoc_opt "cwd" existing with
     | Some (Json.Object fields) -> fields
     | _ -> []
   in
-  let entry =
-    Json.Object
-      [ ("tabs", encode_tabs stored); ("unread", Json.Object []) ]
-  in
   let cwd_fields =
-    (directory, entry)
-    :: List.filter (fun (name, _) -> name <> directory) cwd_fields
+    if scope = "global" then cwd_fields
+    else
+      (directory, entry)
+      :: List.filter (fun (name, _) -> name <> directory) cwd_fields
   in
   let json =
     Json.Object
@@ -535,6 +551,36 @@ let save_stored_tabs ?path ~directory tabs =
     mkdir_p dir;
     let channel = open_out_bin path in
     output_string channel (Json.to_string json);
+    close_out channel
+  with _ -> ()
+
+(* sidebar/footer.tsx storage.store("getting-started",
+   {initial:{dismissed:false}}): state/<channel>/tui/
+   getting-started.json (context/storage.tsx). *)
+let onboarding_file_path () =
+  let state = (Global_paths.of_env Sys.getenv_opt).Global_paths.state in
+  Filename.concat state "latest/tui/getting-started.json"
+
+let onboarding_dismissed ?path () =
+  let path = Option.value path ~default:(onboarding_file_path ()) in
+  match read_tabs_file path with
+  | Some json -> Json.find "dismissed" json = Some (Json.Bool true)
+  | None -> false
+
+let dismiss_onboarding ?path () =
+  let path = Option.value path ~default:(onboarding_file_path ()) in
+  try
+    let dir = Filename.dirname path in
+    let rec mkdir_p dir =
+      if dir <> "" && dir <> "." && not (Sys.file_exists dir) then begin
+        mkdir_p (Filename.dirname dir);
+        try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ()
+      end
+    in
+    mkdir_p dir;
+    let channel = open_out_bin path in
+    output_string channel
+      (Json.to_string (Json.Object [ ("dismissed", Json.Bool true) ]));
     close_out channel
   with _ -> ()
 

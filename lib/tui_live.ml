@@ -459,6 +459,7 @@ let transcript_lines ?color ~width ~height state =
       ?model_name:
         (if tui.model_label <> "" then Some tui.model_label else None)
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+      ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups
       ~frame:(state.frame / 2) ~width history
     @ (match live_message state with
@@ -510,6 +511,7 @@ let transcript_body_window ?color ~width ~height ~offset state =
       ?model_name:
         (if tui.model_label <> "" then Some tui.model_label else None)
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+      ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups ~frame:state.frame
       ~width ~height:(height + List.length live)
       ~offset:

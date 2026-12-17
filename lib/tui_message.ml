@@ -1850,7 +1850,7 @@ let reasoning_group_key message_id index =
   message_id ^ ":" ^ string_of_int index
 
 let message_lines ?(color = true) ?(theme = Tui_theme.default)
-    ?(thinking = Hide) ?(expanded_reasoning = false)
+    ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
     ?(expanded_groups = []) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
     ?duration ?tokens_per_second ~width (message : Message.t) =
@@ -1919,7 +1919,9 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
       parts
       @ (if parts = [] then [] else [ "" ])
       @ assistant_footer_lines ~color ~theme ~agent_index ?model_name
-          ?duration ?tokens_per_second ~width message
+          ?tokens_per_second:
+            (if tps then tokens_per_second else None)
+          ?duration ~width message
   | Message.AgentSelected { agent; previous; _ } ->
       let text =
         match previous with
@@ -2106,7 +2108,8 @@ let message_cache_id = Message.id
 (* Per-message rendered chunks (separator blank line not
    included); windowed rendering slices these so a frame only
    concatenates visible lines, not the whole history. *)
-let message_chunks ?color ?theme ?thinking ?expanded_reasoning
+let message_chunks ?color ?theme ?thinking ?(tps = true)
+    ?expanded_reasoning
     ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ~width messages =
   let thinking_mode = Option.value thinking ~default:Hide in
@@ -2142,9 +2145,10 @@ let message_chunks ?color ?theme ?thinking ?expanded_reasoning
   in
   let theme_value = Option.value theme ~default:Tui_theme.default in
   let params =
-    Printf.sprintf "%d|%b|%s|%b|%s|%s|%b|%d|%s|%s" width
+    Printf.sprintf "%d|%b|%s|%b|%b|%s|%s|%b|%d|%s|%s" width
       (Option.value color ~default:true)
       (match thinking_mode with Show -> "show" | Hide -> "hide")
+      tps
       (Option.value expanded_reasoning ~default:false)
       (String.concat "," expanded_groups)
       (match markdown with Some Source -> "source" | _ -> "rendered")
@@ -2165,7 +2169,7 @@ let message_chunks ?color ?theme ?thinking ?expanded_reasoning
       | Some _ as duration -> duration
       | None -> metric_duration
     in
-    message_lines ?color ?theme ?thinking ?expanded_reasoning
+    message_lines ?color ?theme ?thinking ~tps ?expanded_reasoning
       ~expanded_groups ?markdown ?animations ?frame ?agent_index
       ?model_name ?duration ?tokens_per_second ~width message
   in
@@ -2206,10 +2210,10 @@ let message_chunks ?color ?theme ?thinking ?expanded_reasoning
          in
          lines)
 
-let render_messages ?color ?theme ?thinking ?expanded_reasoning
+let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ~width messages =
-  message_chunks ?color ?theme ?thinking ?expanded_reasoning
+  message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ~width messages
   |> List.concat_map (fun lines -> lines @ [ "" ])
@@ -2219,11 +2223,12 @@ let render_messages ?color ?theme ?thinking ?expanded_reasoning
    visible_lines). [offset] None sticks to the bottom. Only
    visible lines are concatenated; off-screen chunks cost one
    cache lookup + length each. *)
-let render_messages_window ?color ?theme ?thinking ?expanded_reasoning
+let render_messages_window ?color ?theme ?thinking ?tps
+    ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ~width ~height ~offset messages =
   let chunks =
-    message_chunks ?color ?theme ?thinking ?expanded_reasoning
+    message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
       ?model_name ?duration ~width messages
   in

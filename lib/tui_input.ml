@@ -50,10 +50,12 @@ type completion_option = {
   aliases : string list;
   queueable : bool; (* server commands *)
   takes_arguments : bool; (* slash commands with arguments *)
+  command_id : string option; (* keymap command id (plugin slash) *)
 }
 
 let completion_option ?description ?(is_directory = false) ?(aliases = [])
-    ?(queueable = false) ?(takes_arguments = false) ~kind ~display value =
+    ?(queueable = false) ?(takes_arguments = false) ?command_id ~kind
+    ~display value =
   {
     display;
     value;
@@ -63,6 +65,7 @@ let completion_option ?description ?(is_directory = false) ?(aliases = [])
     aliases;
     queueable;
     takes_arguments;
+    command_id;
   }
 
 type autocomplete_mode = Reference | Command
@@ -834,7 +837,9 @@ let autocomplete_select state =
                 (* keymap slash command without arguments runs at once;
                    the typed /token is removed first (hide(true)) *)
                 let state = delete_range state ac.index state.cursor in
-                ({ state with autocomplete = None }, Run_command opt.value)))
+                ({ state with autocomplete = None },
+                 Run_command
+                   (Option.value opt.command_id ~default:opt.value))))
 
 (* prompt.autocomplete.complete (tab): directories expand in place. *)
 let autocomplete_complete state =

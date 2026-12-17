@@ -2392,6 +2392,18 @@ let plugin_action_hook :
     ref =
   ref None
 
+(* External TUI plugin host lifecycle (startup auto-load, command
+   table feed, keymap dispatch) lives with the plugin section. *)
+let tui_plugin_startup_hook : (context -> unit) option ref = ref None
+
+let tui_plugin_commands_hook :
+    (unit -> Tui_plugin_js.command list) option ref =
+  ref None
+
+let tui_plugin_dispatch_hook :
+    (string -> string option -> string list) option ref =
+  ref None
+
 let identity_service_of ctx =
   match !(ctx.identity_service) with
   | Some service -> Some service
@@ -7482,6 +7494,10 @@ let config_watcher_hook :
 
 let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
   let ctx = load_context () in
+  (* plugin/context.tsx: external TUI plugins activate at startup *)
+  (match !tui_plugin_startup_hook with
+   | Some start -> start ctx
+   | None -> ());
   (match !config_watcher_hook with
    | Some start ->
        start ctx ~paths:(Global_paths.current ()) ~directory
@@ -7611,10 +7627,38 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         })
       registry.Mcp_wiring.servers
   in
+  let workspace_name =
+    match Credential.active_entry ctx.credentials "opencode" with
+    | Some entry -> (
+        let metadata =
+          match entry.Credential.value with
+          | Credential.Key { metadata; _ } -> metadata
+          | Credential.OAuth { metadata; _ } -> metadata
+          | Credential.External { metadata; _ } -> metadata
+        in
+        match metadata with
+        | Some metadata -> (
+            match
+              ( List.assoc_opt "orgID" metadata,
+                List.assoc_opt "orgName" metadata )
+            with
+            | Some (Json.String org_id), Some (Json.String name)
+              when name <> "" && name <> org_id ->
+                Some name
+            | _, Some (Json.String name) when name <> "" -> Some name
+            | _ -> None)
+        | None -> None)
+    | None -> None
+  in
   let build_data () =
     let tokens, cost = Tui_wiring.usage_of_session session in
     let env = { env with Tui_data.tokens; cost } in
     Tui_wiring.data_of ~directory ~mcp_servers:(mcp_servers ())
+      ~plugin_commands:
+        (match !tui_plugin_commands_hook with
+         | Some commands -> commands ()
+         | None -> [])
+      ?workspace_name
       ~catalog:
         (Models_catalog.available_catalog ~getenv:Sys.getenv_opt
            ~connected_ids:ctx.connected_ids ctx.catalog)
@@ -7666,6 +7710,11 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               match !plugin_action_hook with
               | Some action -> action ctx command
               | None -> Ok None);
+          on_plugin_command =
+            (fun id input ->
+              match !tui_plugin_dispatch_hook with
+              | Some dispatch -> dispatch id input
+              | None -> []);
           on_command =
             (fun name ->
               if name = "goal" || String.starts_with ~prefix:"goal:" name
@@ -12470,6 +12519,69 @@ let tui_plugin_entry_of_id ctx id =
     (plugins_of_ctx ctx)
 
 let () =
+  tui_plugin_startup_hook :=
+    Some
+      (fun ctx ->
+        List.iter
+          (fun (info : Plugin.info) ->
+            match (info.id, info.state) with
+            | Some id, Plugin.Active
+              when info.features.tui
+                   && not (Hashtbl.mem tui_plugin_hosts id) -> (
+                let already_inactive =
+                  match Hashtbl.find_opt tui_plugin_registrations id with
+                  | Some reg -> not reg.Tui_feature.plugin_active
+                  | None -> false
+                in
+                if not already_inactive then
+                  match tui_plugin_entry_of_id ctx id with
+                  | None -> ()
+                  | Some entry -> (
+                      match Tui_plugin_js.load entry with
+                      | Ok loaded ->
+                          Hashtbl.replace tui_plugin_hosts id loaded;
+                          let reg = Tui_feature.tui_plugin_register id in
+                          Hashtbl.replace tui_plugin_registrations id
+                            { reg with plugin_active = true }
+                      | Error _ -> ()))
+            | _ -> ())
+          (plugins_of_ctx ctx));
+  tui_plugin_commands_hook :=
+    Some
+      (fun () ->
+        Hashtbl.fold
+          (fun _ (loaded : Tui_plugin_js.loaded) acc ->
+            if loaded.alive then loaded.commands @ acc else acc)
+          tui_plugin_hosts []);
+  tui_plugin_dispatch_hook :=
+    Some
+      (fun id input ->
+        let host =
+          Hashtbl.fold
+            (fun _ (loaded : Tui_plugin_js.loaded) acc ->
+              match acc with
+              | Some _ -> acc
+              | None ->
+                  if
+                    loaded.alive
+                    && List.exists
+                         (fun (c : Tui_plugin_js.command) ->
+                           c.id = Some id || c.slash_name = Some id
+                           || List.mem id c.slash_aliases)
+                         loaded.commands
+                  then Some loaded
+                  else None)
+            tui_plugin_hosts None
+        in
+        match host with
+        | None -> []
+        | Some loaded -> (
+            match Tui_plugin_js.dispatch loaded ~id ?input () with
+            | Ok toasts ->
+                List.map
+                  (fun (toast : Tui_plugin_js.toast) -> toast.message)
+                  toasts
+            | Error message -> [ message ]));
   plugin_action_hook :=
     Some
       (fun ctx command ->
@@ -12519,8 +12631,10 @@ let () =
                 let reg = Tui_feature.tui_plugin_register id in
                 (* builtins start active *)
                 let reg =
-                  if List.mem id Tui_feature.builtin_tui_plugins then
-                    { reg with plugin_active = true }
+                  if
+                    List.mem id Tui_feature.builtin_tui_plugins
+                    || Hashtbl.mem tui_plugin_hosts id
+                  then { reg with plugin_active = true }
                   else reg
                 in
                 Hashtbl.replace tui_plugin_registrations id reg;

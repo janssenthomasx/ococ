@@ -34,6 +34,8 @@ type data = {
   debug_entries : Tui_dialogs.debug_entry list;
   model_variants : (string * string list) list;
   context_limits : (string * int) list;
+  plugin_commands : Tui_plugin_js.command list;
+  workspace_name : string option;
 }
 
 let empty_data =
@@ -57,6 +59,8 @@ let empty_data =
     debug_entries = [];
     model_variants = [];
     context_limits = [];
+    plugin_commands = [];
+    workspace_name = None;
   }
 
 (* dialog-model.tsx entries from the usable catalog: enabled chat
@@ -88,7 +92,7 @@ let model_detail (model : Models_catalog.model_info) =
   in
   match facts with [] -> None | _ -> Some (String.concat " · " facts)
 
-let models_of_catalog (catalog : Models_catalog.catalog) =
+let models_of_catalog ?workspace_name (catalog : Models_catalog.catalog) =
   let preference = Model_preference.load () in
   let is_favorite provider_id model_id =
     List.exists
@@ -114,7 +118,14 @@ let models_of_catalog (catalog : Models_catalog.catalog) =
       |> List.map (fun (model : Models_catalog.model_info) ->
              {
                Tui_dialog.provider_id = model.provider_id;
-               provider_name = snapshot.provider.name;
+               provider_name =
+                 (match workspace_name with
+                  | Some workspace
+                    when snapshot.provider.id = "opencode"
+                         && snapshot.provider.name = "OpenCode"
+                         && workspace <> "" ->
+                      workspace ^ " / OpenCode"
+                  | _ -> snapshot.provider.name);
                model_id = model.model_id;
                name = model.name;
                favorite = is_favorite model.provider_id model.model_id;
@@ -206,6 +217,7 @@ let file_candidates ?(cap = 2000) directory =
                       aliases = [];
                       queueable = false;
                       takes_arguments = false;
+                      command_id = None;
                     }
                     :: !found
               end)
@@ -215,7 +227,7 @@ let file_candidates ?(cap = 2000) directory =
   walk 0 "";
   List.rev !found
 
-let candidates_of ~directory ~agents ~commands =
+let candidates_of ~plugin_commands ~directory ~agents ~commands =
   ignore commands;
   {
     Tui_input.files = file_candidates directory;
@@ -231,6 +243,7 @@ let candidates_of ~directory ~agents ~commands =
             aliases = [];
             queueable = false;
             takes_arguments = false;
+                      command_id = None;
           })
         agents;
     skills = [];
@@ -240,7 +253,26 @@ let candidates_of ~directory ~agents ~commands =
          (display "/name", padded, aliases, argument commands
          insert); palette-only commands have no slash entry.
          [commands] still drives the command palette. *)
-      Tui_slash.completion_options ();
+      Tui_slash.completion_options
+        ~plugin:
+          (List.filter_map
+             (fun (c : Tui_plugin_js.command) ->
+               match (c.id, c.slash_name) with
+               | Some id, Some name ->
+                   Some
+                     {
+                       Tui_slash.plugin_id = id;
+                       plugin_name = name;
+                       plugin_aliases = c.slash_aliases;
+                       plugin_description =
+                         (match c.description with
+                          | Some _ as d -> d
+                          | None -> c.title);
+                       plugin_arguments = c.slash_arguments;
+                     }
+               | _ -> None)
+             plugin_commands)
+        ();
   }
 
 (* Sidebar usage from the session history: last assistant tokens
@@ -303,19 +335,59 @@ let sidebar_of ?context_limit ?(mcp_servers = []) ?(onboarding = false)
        | None -> shown)
     ~theme ~color_enabled ()
 
-let data_of ?(commands = Tui_dialog.default_commands)
+(* command-palette.tsx: named palette commands from every
+   keymap layer, plugin commands included; title falls back to
+   id, category is the command group. *)
+let palette_commands plugin_commands =
+  Tui_dialog.default_commands
+  @ List.filter_map
+      (fun (c : Tui_plugin_js.command) ->
+        match c.id with
+        | Some id ->
+            Some
+              {
+                Tui_dialog.id;
+                title = Option.value c.title ~default:id;
+                group = Option.value c.group ~default:"";
+                description = c.description;
+                shortcut = Option.value c.bind ~default:"";
+                suggested = c.suggested;
+                palette = c.palette;
+              }
+        | _ -> None)
+      plugin_commands
+
+let tabs_scope_of settings_stored =
+  match
+    List.find_opt
+      (fun (setting : Tui_dialogs.setting) ->
+        setting.path = [ "tabs"; "scope" ])
+      Tui_dialogs.settings
+  with
+  | Some setting -> (
+      match settings_stored setting with
+      | Some (Tui_dialogs.SString "global") -> "global"
+      | _ -> "cwd")
+  | None -> "cwd"
+
+let data_of ?commands ?(plugin_commands = []) ?workspace_name
     ?(themes = Tui_themes.empty_registry) ?(theme_name = "opencode")
     ?(theme_mode = Tui_theme.Dark) ?screens ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
     ?(mcp_servers = []) ?(skills = Tui_dialogs.Loaded [])
     ?(debug_entries = []) ~directory ~catalog ~agents ~store () =
   let agent_list = agents_of_registry agents in
+  let commands =
+    Option.value commands ~default:(palette_commands plugin_commands)
+  in
   {
-    models = models_of_catalog catalog;
+    models = models_of_catalog ?workspace_name catalog;
     agents = agent_list;
     agent_colors = agent_colors_of_registry agents;
     sessions = sessions_of_store store;
-    candidates = candidates_of ~directory ~agents:agent_list ~commands;
+    candidates =
+      candidates_of ~plugin_commands ~directory ~agents:agent_list
+        ~commands;
     commands;
     themes;
     theme_name;
@@ -353,12 +425,15 @@ let data_of ?(commands = Tui_dialog.default_commands)
                       model.variants ))
             snapshot.models)
         catalog;
+    plugin_commands;
+    workspace_name;
   }
 
 (* sidebar/footer.tsx: getting-started card while no provider is
    connected (free models alone do not count) *)
 let onboarding_of data =
-  not
+  (not (Tui_sidebar.onboarding_dismissed ()))
+  && not
     (List.exists
        (fun (model : Tui_dialog.model_entry) ->
          not (model.free && model.provider_id = "opencode"))
@@ -417,7 +492,8 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
              List.assoc_opt (provider_id ^ "/" ^ model_id)
                data.context_limits
          | _ -> None)
-      ~thinking_show:data.screens.session_thinking_show session
+      ~thinking_show:data.screens.session_thinking_show
+      ~tps_show:data.screens.session_tps session
   in
   let sidebar =
     sidebar_of
@@ -426,7 +502,10 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
       ~color_enabled:tui.color_enabled session
   in
   let tabs =
-    let stored = Tui_sidebar.load_stored_tabs ~directory () in
+    let stored =
+      Tui_sidebar.load_stored_tabs
+        ~scope:(tabs_scope_of data.settings_stored) ~directory ()
+    in
     let session_id = Session.id session in
     let tabs =
       if
@@ -551,7 +630,9 @@ let refresh_data state data =
         @ [ Tui_sidebar.make_tab ?title:session.Session.title session_id ]
       else tabs
     in
-    Tui_sidebar.save_stored_tabs ~directory:tui.Tui.directory tabs;
+    Tui_sidebar.save_stored_tabs
+      ~scope:(tabs_scope_of data.settings_stored)
+      ~directory:tui.Tui.directory tabs;
     {
       s with
       Tui_app.tabs = { s.Tui_app.tabs with Tui_sidebar.tabs };
@@ -607,6 +688,9 @@ type hooks = {
   (* plugins.tsx toggle/update/check *)
   on_plugin_action :
     string -> (Tui_feature.plugin_entry list option, string) result;
+  (* external TUI plugin keymap command dispatch: id -> input ->
+     toast messages shown by the host run *)
+  on_plugin_command : string -> string option -> string list;
   (* diff-viewer source switch: files + source detail *)
   on_diff_source :
     Tui_app.state -> string -> Tui_feature.diff_file list * string option;
@@ -655,6 +739,7 @@ let default_hooks =
               (Tui_feature.message_copy_text message)
         | None -> false);
     on_plugin_action = (fun _ -> Ok None);
+    on_plugin_command = (fun _ _ -> []);
     on_diff_source = (fun _ _ -> ([], None));
     on_diff_base = (fun _ _ -> ([], None));
     on_refresh_data = (fun () -> None);
@@ -1316,6 +1401,27 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                draw ~force:true ();
                loop ()
              end
+             else if starts "plugin.command:" then begin
+               let rest = arg "plugin.command:" in
+               let id, input =
+                 match String.index_opt rest '\n' with
+                 | Some i ->
+                     ( String.sub rest 0 i,
+                       Some
+                         (String.sub rest (i + 1)
+                            (String.length rest - i - 1)) )
+                 | None -> (rest, None)
+               in
+               let toasts = hooks.on_plugin_command id input in
+               (match toasts with
+                | [] -> ()
+                | messages ->
+                    state :=
+                      Tui_app.set_toast !state
+                        (Some (List.hd (List.rev messages))));
+               draw ~force:true ();
+               loop ()
+             end
              else begin
                (* visible feedback for commands handled by the caller
                   (compact/undo/redo/reload/restart/custom): toast
@@ -1450,6 +1556,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              loop ()
          | Workspace_refresh ->
              hooks.on_workspace_refresh ();
+             loop ()
+         | Onboarding_dismiss ->
+             Tui_sidebar.dismiss_onboarding ();
              loop ()
          | Workspace_selected _ | Workspace_new | Workspace_move _
          | Error_back | Toast_action _ -> loop ()

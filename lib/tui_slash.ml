@@ -140,7 +140,18 @@ let goal_server_command =
       Some "keep working until an objective is met [pause|resume|clear]";
   }
 
-let completion_options ?(server = []) ?(in_session = true)
+(* External TUI plugin keymap commands with a slash entry
+   (plugin api keymap.layer): named commands only, description
+   falls back to title, arguments commands insert "/name ". *)
+type plugin_command = {
+  plugin_id : string;
+  plugin_name : string;
+  plugin_aliases : string list;
+  plugin_description : string option;
+  plugin_arguments : bool;
+}
+
+let completion_options ?(server = []) ?(plugin = []) ?(in_session = true)
     ?(highlights = false) ?(update = false) ?(restart = false) () :
     Tui_input.completion_option list =
   let enabled c =
@@ -174,11 +185,21 @@ let completion_options ?(server = []) ?(in_session = true)
           ?description:s.server_description s.server_name)
       server
   in
+  let plugin_options =
+    List.map
+      (fun c ->
+        Tui_input.completion_option ~kind:Tui_input.OCommand
+          ~display:("/" ^ c.plugin_name) ~aliases:c.plugin_aliases
+          ~takes_arguments:c.plugin_arguments
+          ~command_id:c.plugin_id ?description:c.plugin_description
+          c.plugin_name)
+      plugin
+  in
   let all =
     List.sort
       (fun (a : Tui_input.completion_option) b ->
         String.compare a.display b.display)
-      (builtin @ server_options)
+      (builtin @ plugin_options @ server_options)
   in
   let max_len =
     List.fold_left
