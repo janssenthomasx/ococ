@@ -2112,3 +2112,109 @@ let guidance_source policy skills =
       Some (render_guidance_update previous current))
     ~removed:(fun _ -> Some guidance_removed_text)
     ()
+
+(* --- reference guidance source (reference/instructions.ts) --- *)
+
+type reference_summary = {
+  reference_name : string;
+  reference_path : string;
+  reference_description : string option;
+}
+
+let reference_summaries (references : Reference.info list) =
+  references
+  |> List.filter_map (fun (reference : Reference.info) ->
+         match reference.description with
+         | None -> None
+         | Some _ ->
+             Some
+               {
+                 reference_name = reference.name;
+                 reference_path = reference.path;
+                 reference_description = reference.description;
+               })
+  |> List.sort (fun a b -> String.compare a.reference_name b.reference_name)
+
+let reference_entries summaries =
+  List.concat_map
+    (fun summary ->
+      [ "  <reference>";
+        "    <name>" ^ summary.reference_name ^ "</name>";
+        "    <path>" ^ summary.reference_path ^ "</path>" ]
+      @ (match summary.reference_description with
+         | None -> []
+         | Some description ->
+             [ "    <description>" ^ description ^ "</description>" ])
+      @ [ "  </reference>" ])
+    summaries
+
+let render_reference_summaries summaries =
+  String.concat "\n"
+    ([ "Project references provide additional directories that can be accessed when relevant.";
+       "<available_references>" ]
+    @ reference_entries summaries
+    @ [ "</available_references>" ])
+
+let render_reference_update previous current =
+  list_update
+    ~key:(fun summary -> summary.reference_name)
+    ~changed:(fun before after ->
+      before.reference_path <> after.reference_path
+      || before.reference_description <> after.reference_description)
+    ~entries:reference_entries ~render:render_reference_summaries
+    ~replaced:
+      "The available project references have changed. This list supersedes the previous reference list."
+    ~added_text:
+      "New project references are available in addition to those previously listed:"
+    ~changed_text:
+      "The following project references have changed. Each entry replaces the previously listed reference with the same name:"
+    ~removed_text:(fun names ->
+      "The following project references are no longer available and must not be used: "
+      ^ names ^ ".")
+    previous current
+
+let reference_summary_to_json summary =
+  Json.Object
+    ([ ("name", Json.String summary.reference_name);
+       ("path", Json.String summary.reference_path) ]
+    @
+    match summary.reference_description with
+    | None -> []
+    | Some description -> [ ("description", Json.String description) ])
+
+let reference_summary_of_json value =
+  match
+    ( Option.bind (Json.find "name" value) Json.as_string,
+      Option.bind (Json.find "path" value) Json.as_string )
+  with
+  | Some reference_name, Some reference_path ->
+      Some
+        {
+          reference_name;
+          reference_path;
+          reference_description =
+            Option.bind (Json.find "description" value) Json.as_string;
+        }
+  | _ -> None
+
+let reference_guidance_source references =
+  let summaries = reference_summaries references in
+  make_source ~key:"core/reference-guidance"
+    ~encode:(fun summaries ->
+      Json.Array (List.map reference_summary_to_json summaries))
+    ~decode:(function
+      | Json.Array items ->
+          let decoded = List.map reference_summary_of_json items in
+          if List.for_all Option.is_some decoded then
+            Some (List.filter_map Fun.id decoded)
+          else None
+      | _ -> None)
+    ~read:(fun () ->
+      if summaries = [] then Input_removed else Input_value summaries)
+    ~initial:render_reference_summaries
+    ~changed:(fun previous current ->
+      Some (render_reference_update previous current))
+    ~removed:(fun _ ->
+      Some
+        "Project reference guidance is no longer available. Do not use previously listed references.")
+    ()
