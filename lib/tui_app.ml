@@ -3473,7 +3473,7 @@ let prompt_lines ?color ~width ~height state =
   let border_color =
     match state.input.mode with
     | Tui_input.Shell -> Tui_theme.hue_get theme.hue.purple 400
-    | Tui_input.Normal -> theme.border_base
+    | Tui_input.Normal -> Tui.agent_color tui
   in
   let line visible rendered =
     styled ?color state ~fg:border_color ~bg "┃"

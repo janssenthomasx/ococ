@@ -8,34 +8,55 @@
 
 (* --- render lines -> notty image --- *)
 
-(* Tui_theme.style emits only reset/bold/dim and truecolor fg/bg SGR
-   sequences; parse exactly those back into notty attributes so the
-   theme colors survive the trip through render lines. Dim has no
-   notty style and is dropped. Unknown sequences are dropped too. *)
-let attr_of_sgr params =
+(* Tui_theme.style emits reset/bold/dim and truecolor fg/bg as
+   separate SGR sequences (e.g. ESC[1m ESC[38;2;..m ESC[48;2;..m
+   text ESC[0m); parse them back into notty attributes so the
+   theme colors survive the trip through render lines. Sequences
+   accumulate onto the current attribute until reset: replacing
+   it per sequence dropped the fg whenever a bg followed (and
+   bold whenever a fg followed), rendering most themed text in
+   the terminal default white. Dim/strikethrough have no notty
+   style and are dropped. Unknown sequences are dropped too. *)
+let attr_of_sgr current params =
   let rec go attr = function
     | [] -> attr
     | 0 :: rest -> go Notty.A.empty rest
     | 1 :: rest -> go Notty.A.(attr ++ st bold) rest
     | 2 :: rest -> go attr rest (* dim: no notty equivalent *)
+    | 3 :: rest -> go Notty.A.(attr ++ st italic) rest
+    | 4 :: rest -> go Notty.A.(attr ++ st underline) rest
+    | 5 :: rest -> go Notty.A.(attr ++ st blink) rest
+    | 7 :: rest -> go Notty.A.(attr ++ st reverse) rest
+    | 9 :: rest -> go attr rest (* strikethrough: no notty style *)
     | 38 :: 2 :: r :: g :: b :: rest ->
         go Notty.A.(attr ++ fg (rgb_888 ~r ~g ~b)) rest
     | 48 :: 2 :: r :: g :: b :: rest ->
         go Notty.A.(attr ++ bg (rgb_888 ~r ~g ~b)) rest
     | _ :: rest -> go attr rest
   in
-  go Notty.A.empty params
+  go current params
 
 let image_of_line line =
   let len = String.length line in
   let segments = ref [] in
   let attr = ref Notty.A.empty in
+  (* Nested Tui_theme.style composition: an outer style wraps
+     inner styled segments, each ending in reset, and the outer
+     style is meant to continue after them (e.g. prompt bg around
+     metadata segments, then bg padding). A reset therefore pops
+     back to the attribute that was active before the inner style
+     started (recorded when a style sequence follows text), and
+     only clears when no outer style is open. *)
+  let attr_stack = ref [] in
+  let text_since_sgr = ref false in
   let start = ref 0 in
   let flush upto =
-    if upto > !start then
+    if upto > !start then begin
+      text_since_sgr := true;
       segments :=
         Notty.I.string !attr (String.sub line !start (upto - !start))
         :: !segments
+    end
   in
   let rec scan i =
     if i < len then
@@ -54,7 +75,18 @@ let image_of_line line =
               |> List.map (fun p ->
                      if p = "" then 0 else int_of_string_opt p |> Option.value ~default:(-1))
             in
-            attr := attr_of_sgr params;
+            (if params = [ 0 ] then
+               match !attr_stack with
+               | outer :: rest ->
+                   attr := outer;
+                   attr_stack := rest
+               | [] -> attr := Notty.A.empty
+             else begin
+               if !text_since_sgr && !attr <> Notty.A.empty then
+                 attr_stack := !attr :: !attr_stack;
+               attr := attr_of_sgr !attr params
+             end);
+            text_since_sgr := false;
             start := j + 1;
             scan (j + 1)
         | None -> scan (i + 1)

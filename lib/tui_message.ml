@@ -171,8 +171,8 @@ let interrupt_hint ?(color = true) ?(theme = Tui_theme.default) ~armed () =
    original <markdown conceal> does; source mode keeps them. *)
 let inline_markdown ~color ~theme ~mode ~base_fg text =
   let md = theme.Tui_theme.markdown in
-  let render_span fg bold s =
-    Tui_theme.style ~enabled:color ~fg ~bold s
+  let render_span ?(italic = false) fg bold s =
+    Tui_theme.style ~enabled:color ~fg ~bold ~italic s
   in
   let buf = Buffer.create (String.length text * 2) in
   let n = String.length text in
@@ -209,7 +209,7 @@ let inline_markdown ~color ~theme ~mode ~base_fg text =
       | Some j when j > i + 1 ->
           let inner = String.sub text (i + 1) (j - i - 1) in
           Buffer.add_string buf
-            (render_span md.emphasis false
+            (render_span ~italic:true md.emphasis false
                (match mode with
                 | Rendered -> inner
                 | Source -> marker ^ inner ^ marker));
@@ -260,6 +260,106 @@ let inline_markdown ~color ~theme ~mode ~base_fg text =
       plain i j;
       go j
     end
+  in
+  go 0;
+  Buffer.contents buf
+
+(* Syntax highlight for fenced code (theme.syntax tokens; the
+   original renders tree-sitter captures through the same token
+   colors). Single-line tokenizer: comments, strings, numbers,
+   keywords, function calls, capitalized types, operators and
+   punctuation; plain identifiers keep markdown.code_block. *)
+let syntax_keywords =
+  [
+    "let"; "in"; "fun"; "function"; "return"; "if"; "then"; "else";
+    "match"; "with"; "module"; "type"; "const"; "var"; "class";
+    "import"; "from"; "export"; "new"; "for"; "while"; "do"; "done";
+    "begin"; "end"; "try"; "exception"; "raise"; "async"; "await";
+    "yield"; "switch"; "case"; "break"; "continue"; "def"; "elif";
+    "pass"; "lambda"; "fn"; "pub"; "struct"; "impl"; "enum"; "trait";
+    "package"; "go"; "defer"; "select"; "interface"; "extends";
+    "public"; "private"; "static"; "void"; "int"; "string"; "bool";
+    "true"; "false"; "null"; "nil"; "None"; "Some"; "of"; "and"; "or";
+    "not"; "when"; "val"; "rec"; "mutable"; "ref"; "open"; "include";
+  ]
+
+let syntax_line ~color ~theme line =
+  let syn = theme.Tui_theme.syntax in
+  let md = theme.Tui_theme.markdown in
+  let buf = Buffer.create (String.length line * 2) in
+  let emit fg text =
+    if text <> "" then
+      Buffer.add_string buf (Tui_theme.style ~enabled:color ~fg text)
+  in
+  let n = String.length line in
+  let is_ident_start c =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
+  in
+  let is_ident c = is_ident_start c || (c >= '0' && c <= '9') || c = '\''
+  in
+  let rec go i =
+    if i < n then
+      let c = line.[i] in
+      if
+        (c = '/' && i + 1 < n && line.[i + 1] = '/')
+        || (c = '#' && (i = 0 || line.[i - 1] = ' '))
+        || (c = '(' && i + 1 < n && line.[i + 1] = '*')
+      then emit syn.comment (String.sub line i (n - i))
+      else if c = '"' || c = '\'' || c = '`' then begin
+        let rec stop j =
+          if j >= n then n
+          else if line.[j] = '\\' then stop (j + 2)
+          else if line.[j] = c then j + 1
+          else stop (j + 1)
+        in
+        let j = stop (i + 1) in
+        emit syn.string_ (String.sub line i (j - i));
+        go j
+      end
+      else if c >= '0' && c <= '9' then begin
+        let rec stop j =
+          if
+            j < n
+            && ((line.[j] >= '0' && line.[j] <= '9')
+               || line.[j] = '.' || line.[j] = 'x' || line.[j] = 'X'
+               || (line.[j] >= 'a' && line.[j] <= 'f')
+               || (line.[j] >= 'A' && line.[j] <= 'F')
+               || line.[j] = '_')
+          then stop (j + 1)
+          else j
+        in
+        let j = stop i in
+        emit syn.number (String.sub line i (j - i));
+        go j
+      end
+      else if is_ident_start c then begin
+        let rec stop j =
+          if j < n && is_ident line.[j] then stop (j + 1) else j
+        in
+        let j = stop i in
+        let word = String.sub line i (j - i) in
+        let fg =
+          if List.mem word syntax_keywords then syn.keyword
+          else if c >= 'A' && c <= 'Z' then syn.type_
+          else if j < n && line.[j] = '(' then syn.function_
+          else if j < n && line.[j] = ':' then syn.variable
+          else md.code_block
+        in
+        emit fg word;
+        go j
+      end
+      else if String.contains "+-*/%=<>!&|?:~^" c then begin
+        emit syn.operator (String.make 1 c);
+        go (i + 1)
+      end
+      else if String.contains "()[]{};,. " c then begin
+        emit syn.punctuation (String.make 1 c);
+        go (i + 1)
+      end
+      else begin
+        emit md.code_block (String.make 1 c);
+        go (i + 1)
+      end
   in
   go 0;
   Buffer.contents buf
@@ -330,7 +430,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
           go (not in_fence) acc rest
         else if in_fence then
           go in_fence
-            (styled ~color md.code_block (Tui.truncate width line) :: acc)
+            (syntax_line ~color ~theme (Tui.truncate width line) :: acc)
             rest
         else if t = "" then go false ("" :: acc) rest
         else

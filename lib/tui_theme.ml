@@ -466,12 +466,15 @@ let bg_code c =
 
 (* Truecolor SGR styling; disabled or empty text passes through plain,
    so pure rendering stays testable with color off. *)
-let style ?(enabled = true) ?fg ?bg ?(bold = false) ?(dim = false) text =
+let style ?(enabled = true) ?fg ?bg ?(bold = false) ?(dim = false)
+    ?(italic = false) ?(underline = false) text =
   if (not enabled) || text = "" then text
   else
     let codes =
       (if bold then "\027[1m" else "")
       ^ (if dim then "\027[2m" else "")
+      ^ (if italic then "\027[3m" else "")
+      ^ (if underline then "\027[4m" else "")
       ^ (match fg with Some c -> fg_code c | None -> "")
       ^ (match bg with Some c -> bg_code c | None -> "")
     in

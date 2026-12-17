@@ -68,6 +68,18 @@ let titlecase s =
 
 let agent_label state = titlecase state.agent
 
+(* context/local.tsx agent color: categorical[400] (new designs)
+   by visible-agent index (build first, plan second); an agent
+   color override in config is not carried in this state. *)
+let agent_color state =
+  let index =
+    match state.agent with "build" -> 0 | "plan" -> 1 | _ -> 0
+  in
+  let scales = state.theme.categorical in
+  Tui_theme.hue_get
+    (List.nth scales (index mod List.length scales))
+    400
+
 let model_label state =
   if state.model_label <> "" then state.model_label else state.model
 
@@ -190,10 +202,13 @@ let logo_line ?color ~width state index =
 let metadata_segments ?color state =
   let theme = state.theme in
   match state.mode with
-  | Shell -> styled ?color state ~fg:theme.text_base "Shell"
+  | Shell ->
+      styled ?color state
+        ~fg:(Tui_theme.hue_get theme.hue.purple 400)
+        "Shell"
   | Normal ->
       let agent =
-        styled ?color state ~fg:theme.text_base (agent_label state)
+        styled ?color state ~fg:(agent_color state) (agent_label state)
       in
       let model_part =
         if state.model = "" then ""
@@ -226,7 +241,7 @@ let prompt_lines ?color ~width state =
   let border_color =
     match state.mode with
     | Shell -> Tui_theme.hue_get theme.hue.purple 400
-    | Normal -> theme.border_base
+    | Normal -> agent_color state
   in
   let line visible rendered =
     styled ?color state ~fg:border_color ~bg "┃"
