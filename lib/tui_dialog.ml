@@ -167,6 +167,9 @@ let visible_scored needle threshold items =
 
 (* command-palette.tsx: no filter shows Suggested first (duplicated),
    then all commands grouped; filtering flattens. *)
+let is_setting_option item =
+  String.length item.value > 8 && String.sub item.value 0 8 = "setting:"
+
 let visible_options (state : state) =
   let enabled = List.filter (fun item -> not item.disabled) state.options in
   if state.skip_filter then enabled
@@ -193,7 +196,8 @@ let visible_options (state : state) =
                    category = Some "Suggested";
                  })
         in
-        suggested @ enabled
+        suggested
+        @ List.filter (fun item -> not (is_setting_option item)) enabled
     | Model | Agent | Sessions -> enabled
   else
     visible_scored state.filter state.filter_threshold enabled
@@ -322,9 +326,20 @@ let session_only_commands =
     "session.toggle.thinking";
   ]
 
+(* command-palette.tsx settingOptions: every DialogConfig setting
+   joins the palette search (value setting:<path>), shown only
+   while filtering; selecting opens DialogConfig at that setting. *)
+type palette_setting = {
+  setting_id : string;
+  setting_title : string;
+  setting_category : string;
+  setting_keywords : string list;
+}
+
 let command_palette ?theme ?color_enabled ?(commands = default_commands)
-    ?(home = false) ?(has_sessions = false) ?(connected = false) () =
-  let options =
+    ?(home = false) ?(has_sessions = false) ?(connected = false)
+    ?(settings = []) () =
+  let command_options =
     commands
     |> List.filter (fun item ->
            item.palette && item.id <> "command.palette.show"
@@ -348,10 +363,21 @@ let command_palette ?theme ?color_enabled ?(commands = default_commands)
                 | _ -> item.suggested)
              ())
   in
+  let setting_options =
+    List.map
+      (fun setting ->
+        make_item
+          ~value:("setting:" ^ setting.setting_id)
+          ~title:setting.setting_title ~category:setting.setting_category
+          ~search_text:(String.concat " " setting.setting_keywords)
+          ~search_footer:("Settings \u{00b7} " ^ setting.setting_category)
+          ())
+      settings
+  in
   create ?theme ?color_enabled ~kind:Commands ~title:"Commands"
     ~title_placeholder:"Search commands" ~flat:true ~filter_threshold:0.7
     ~search_in_title:true
-    options
+    (command_options @ setting_options)
 
 type model_entry = {
   provider_id : string;

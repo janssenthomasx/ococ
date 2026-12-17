@@ -437,7 +437,7 @@ let permission_edit_diff (request : Permission.request) =
 (* SessionQuestion box (permission.tsx): left ┃ border, raised bg,
    header △ + icon/title, body, actions bar on decreased bg with
    ctrl+f fullscreen / ⇆ select / enter confirm hints. *)
-let permission_lines ?color ~width state =
+let permission_lines ?color ?(diff_view = "auto") ~width state =
   match state.permission with
   | None -> []
   | Some { request; footer; expanded } ->
@@ -524,21 +524,234 @@ let permission_lines ?color ~width state =
         else if request.action = "edit" then
           match permission_edit_diff request with
           | Some diff ->
-              let diff_lines =
-                String.split_on_char '\n' diff
-                |> List.filter (fun l -> String.trim l <> "")
+              (* permission.tsx EditBody + patch-diff.tsx: view from
+                 config diffs.view (auto: split when width > 120),
+                 line-number gutters, added/removed/context
+                 backgrounds, subsequent hunk headers on the
+                 line-number background *)
+              let split =
+                match diff_view with
+                | "split" -> true
+                | "unified" -> false
+                | _ -> width > 120
+              in
+              let dt = theme.Tui_theme.diff in
+              let lines = String.split_on_char '\n' diff in
+              let parse_hunk line =
+                try
+                  Scanf.sscanf line "@@ -%d,%d +%d,%d @@"
+                    (fun o _ n _ -> Some (o, n))
+                with _ -> (
+                  try
+                    Scanf.sscanf line "@@ -%d +%d @@"
+                      (fun o n -> Some (o, n))
+                  with _ -> None)
+              in
+              let starts prefix line =
+                String.length line >= String.length prefix
+                && String.sub line 0 (String.length prefix) = prefix
+              in
+              (* entries: (old_no, new_no, sign, text) with sign
+                 ' ' context, '-' removed, '+' added, '@' hunk
+                 header (text = header), '!' meta line *)
+              let entries =
+                let rec go old_no new_no acc = function
+                  | [] -> List.rev acc
+                  | line :: rest when starts "@@" line -> (
+                      match parse_hunk line with
+                      | Some (o, n) ->
+                          go o n ((o, n, '@', line) :: acc) rest
+                      | None -> go old_no new_no acc rest)
+                  | line :: rest
+                    when starts "diff --git" line || starts "index " line
+                         || starts "---" line || starts "+++" line
+                         || starts "new file" line
+                         || starts "deleted file" line ->
+                      go old_no new_no acc rest
+                  | "" :: rest -> go old_no new_no acc rest
+                  | line :: rest when starts "-" line ->
+                      go (old_no + 1) new_no
+                        ((old_no, 0, '-', String.sub line 1 (String.length line - 1))
+                         :: acc)
+                        rest
+                  | line :: rest when starts "+" line ->
+                      go old_no (new_no + 1)
+                        ((0, new_no, '+', String.sub line 1 (String.length line - 1))
+                         :: acc)
+                        rest
+                  | line :: rest ->
+                      let text =
+                        if starts " " line then
+                          String.sub line 1 (String.length line - 1)
+                        else line
+                      in
+                      go (old_no + 1) (new_no + 1)
+                        ((old_no, new_no, ' ', text) :: acc)
+                        rest
+                in
+                go 1 1 [] lines
+              in
+              let digits =
+                List.fold_left
+                  (fun acc (o, n, _, _) ->
+                    max acc
+                      (String.length (string_of_int (max o n))))
+                  1 entries
+              in
+              let num n =
+                if n = 0 then String.make digits ' '
+                else
+                  let s = string_of_int n in
+                  String.make (digits - String.length s) ' ' ^ s
+              in
+              let row3 segments =
+                let visible =
+                  List.fold_left
+                    (fun acc (t, _, _) -> acc + Tui.text_width t)
+                    1 segments
+                in
+                styled
+                  ~fg:theme.Tui_theme.background_action_primary.focused
+                  ~bg:raised "\u{2503}"
+                ^ String.concat ""
+                    (List.map
+                       (fun (text, fg, bg) -> styled ~fg ~bg text)
+                       segments)
+                ^ styled ~bg:raised
+                    (String.make (max 0 (width - visible)) ' ')
+              in
+              let pad_to w text =
+                let text = Tui.truncate (max 0 w) text in
+                text
+                ^ String.make (max 0 (w - Tui.text_width text)) ' '
+              in
+              let cell_bg = function
+                | '+' -> dt.background_added
+                | '-' -> dt.background_removed
+                | _ -> dt.background_context
+              in
+              let cell_fg = function
+                | '+' -> dt.text_added
+                | '-' -> dt.text_removed
+                | _ -> dt.text_context
+              in
+              let gutter_bg = function
+                | '+' -> dt.line_number_background_added
+                | '-' -> dt.line_number_background_removed
+                | _ -> raised
+              in
+              let inner = max 10 (width - 4) in
+              let unified_row (o, n, sign, text) =
+                if sign = '@' then
+                  row3
+                    [
+                      ("   ", muted, raised);
+                      ( pad_to inner (" " ^ text),
+                        dt.text_hunk_header,
+                        raised );
+                    ]
+                else
+                  let gutter =
+                    " " ^ num o ^ " " ^ num n ^ " "
+                  in
+                  let body_w = max 1 (inner - Tui.text_width gutter - 2) in
+                  row3
+                    [
+                      ("   ", muted, raised);
+                      (gutter, dt.line_number_text, gutter_bg sign);
+                      ( String.make 1 sign ^ " ",
+                        (if sign = '+' then dt.highlight_added
+                         else if sign = '-' then dt.highlight_removed
+                         else muted),
+                        cell_bg sign );
+                      (pad_to body_w text, cell_fg sign, cell_bg sign);
+                    ]
+              in
+              let split_rows entries =
+                let half = max 10 ((inner - 3) / 2) in
+                let side (no, sign, text) =
+                  if sign = '!' then
+                    [ (pad_to half "", muted, raised) ]
+                  else
+                    let gutter = " " ^ num no ^ " " in
+                    let body_w =
+                      max 1 (half - Tui.text_width gutter - 2)
+                    in
+                    [
+                      (gutter, dt.line_number_text, gutter_bg sign);
+                      ( String.make 1 sign ^ " ",
+                        (if sign = '+' then dt.highlight_added
+                         else if sign = '-' then dt.highlight_removed
+                         else muted),
+                        cell_bg sign );
+                      (pad_to body_w text, cell_fg sign, cell_bg sign);
+                    ]
+                in
+                let blank_side = (0, '!', "") in
+                let rec go acc = function
+                  | [] -> List.rev acc
+                  | (_, _, '@', text) :: rest ->
+                      go
+                        (row3
+                           [
+                             ("   ", muted, raised);
+                             ( pad_to inner (" " ^ text),
+                               dt.text_hunk_header,
+                               raised );
+                           ]
+                         :: acc)
+                        rest
+                  | (o, n, ' ', text) :: rest ->
+                      go
+                        (row3
+                           (("   ", muted, raised)
+                            :: side (o, ' ', text)
+                            @ [ (" \u{2502} ", muted, raised) ]
+                            @ side (n, ' ', text))
+                         :: acc)
+                        rest
+                  | entries ->
+                      let rec take sign taken = function
+                        | (o, n, s, text) :: rest when s = sign ->
+                            take sign ((o, n, s, text) :: taken) rest
+                        | rest -> (List.rev taken, rest)
+                      in
+                      let dels, rest = take '-' [] entries in
+                      let adds, rest = take '+' [] rest in
+                      if dels = [] && adds = [] then
+                        match entries with
+                        | _ :: rest -> go acc rest
+                        | [] -> List.rev acc
+                      else
+                        let rows =
+                          List.init
+                            (max (List.length dels) (List.length adds))
+                            (fun i ->
+                              let left =
+                                match List.nth_opt dels i with
+                                | Some (o, _, _, text) -> (o, '-', text)
+                                | None -> blank_side
+                              in
+                              let right =
+                                match List.nth_opt adds i with
+                                | Some (_, n, _, text) -> (n, '+', text)
+                                | None -> blank_side
+                              in
+                              row3
+                                (("   ", muted, raised) :: side left
+                                 @ [ (" \u{2502} ", muted, raised) ]
+                                 @ side right))
+                        in
+                        go (List.rev_append rows acc) rest
+                in
+                go [] entries
+              in
+              let rows =
+                if split then split_rows entries
+                else List.map unified_row entries
               in
               let cap = if expanded then 200 else 6 in
-              List.filteri (fun i _ -> i < cap) diff_lines
-              |> List.map (fun line ->
-                     let fg =
-                       if String.length line > 0 && line.[0] = '+' then
-                         theme.Tui_theme.diff.highlight_added
-                       else if String.length line > 0 && line.[0] = '-' then
-                         theme.Tui_theme.diff.highlight_removed
-                       else muted
-                     in
-                     row [ ("   " ^ Tui.truncate (max 1 (width - 7)) line, fg) ])
+              List.filteri (fun i _ -> i < cap) rows
           | None -> [ row [ ("   No diff provided", muted) ] ]
         else if request.action = "external_directory" then
           if lines = [] then []

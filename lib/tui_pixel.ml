@@ -1659,9 +1659,153 @@ let error_image ?base ?(new_designs = true) ~theme ~width ~height
    left and dismiss/subscribe right with gap 1. The selected
    action is bold on the focused background; subscribe is base,
    the rest muted. Same footer in both designs (no band). *)
+(* component/go-upsell-art.ts: animated ring field + logo pulse
+   behind the Go upsell dialog (dialog-go-upsell.tsx). PERIOD
+   4600ms, 3 rings, still frame at PERIOD/2 when animations are
+   off or the dialog is compact. *)
+let go_logo_lines = [ "     "; "█▀▀▀ █▀▀█"; "█_^█ █__█"; "▀▀▀▀ ▀▀▀▀" ]
+
+let go_mix (a : Tui_theme.color) (b : Tui_theme.color) t =
+  let t = max 0. (min 1. t) in
+  let ch x y =
+    int_of_float
+      (Float.round
+         (float_of_int x +. ((float_of_int y -. float_of_int x) *. t)))
+  in
+  Tui_theme.rgb (ch a.r b.r) (ch a.g b.g) (ch a.b b.b)
+
+let go_ease phase =
+  let s = sin (Float.pi *. phase) in
+  let s2 = s *. s in
+  s2 *. (3. -. (2. *. s2))
+
+let go_art_pulse ~theme ~width ~height ~time x y =
+  let background = theme.Tui_theme.background_base in
+  let primary = theme.Tui_theme.background_action_primary.focused in
+  let center_x = float_of_int width /. 2. in
+  let center_y = float_of_int height /. 2. in
+  let reach =
+    Float.hypot
+      (max center_x (float_of_int width -. center_x))
+      (max center_y (float_of_int height -. center_y) *. 2.)
+    +. 9.5
+  in
+  let dist =
+    Float.hypot
+      (float_of_int x +. 0.5 -. center_x)
+      ((float_of_int y +. 0.5 -. center_y) *. 2.)
+  in
+  let ratio = dist /. (reach *. 0.85) in
+  let falloff = max 0. (1. -. (ratio *. ratio)) in
+  let breath = (0.5 +. (0.5 *. sin (time *. 0.0008))) *. 0.05 in
+  let level = ref 0. in
+  for ring = 0 to 2 do
+    let phase =
+      let raw = (time /. 4600.) +. (float_of_int ring /. 3.) -. 0.29 +. 1. in
+      raw -. floor raw
+    in
+    let head = phase *. reach in
+    let delta = dist -. head in
+    let crest =
+      if abs_float delta < 3.8 then
+        (0.5 +. (0.5 *. cos (Float.pi *. delta /. 3.8))) *. 0.55
+      else 0.
+    in
+    let tail =
+      if delta < 0. && delta > -9.5 then
+        Float.pow (1. +. (delta /. 9.5)) 2.3 *. 0.16
+      else 0.
+    in
+    level := !level +. ((crest +. tail) *. go_ease phase)
+  done;
+  go_mix background primary (min 1. ((!level /. 3. +. breath) *. falloff) *. 0.7)
+
+let go_logo_tint ~theme ~time lx ly half =
+  let background = theme.Tui_theme.background_base in
+  let primary = theme.Tui_theme.background_action_primary.focused in
+  let logo_base = Tui_theme.tint background theme.Tui_theme.text_base 0.62 in
+  let dist =
+    Float.hypot
+      (float_of_int lx +. 0.5 -. 4.5)
+      ((float_of_int ly *. 2.) +. float_of_int half -. 4.)
+  in
+  let reach = Float.hypot 9. 8. +. 3. in
+  let peak = ref 0.04 and glow = ref 0. in
+  List.iter
+    (fun offset ->
+      let raw = (time /. 4600.) +. offset in
+      let phase = raw -. floor raw in
+      let delta = dist -. (phase *. reach) in
+      let eased = go_ease phase in
+      peak :=
+        !peak
+        +. (exp (-.Float.pow (abs_float (delta /. 1.2)) 1.8) *. 0.65 *. eased);
+      let soft = exp (-.Float.pow (abs_float (delta /. 7.)) 1.6) *. 0.16 in
+      let tail =
+        if delta < 0. && delta > -7. then
+          Float.pow (1. +. (delta /. 7.)) 2.6 *. 0.22
+        else 0.
+      in
+      glow := !glow +. ((soft +. tail) *. eased))
+    [ 0.; 0.5 ];
+  let peak = min 1. !peak and glow = min 1. !glow in
+  ( go_mix (go_mix logo_base primary glow) (Tui_theme.rgb 255 255 255) peak,
+    peak,
+    logo_base )
+
+let go_art_cell ~theme ~width ~height ~time ~logo_x ~logo_y x y =
+  let pulse = go_art_pulse ~theme ~width ~height ~time x y in
+  let lx = x - logo_x and ly = y - logo_y in
+  let glyph =
+    if ly >= 0 && ly < 4 && lx >= 0 && lx < 9 then
+      let glyphs = Tui_util.graphemes (List.nth go_logo_lines ly) in
+      if lx < List.length glyphs then List.nth glyphs lx else " "
+    else " "
+  in
+  let cell fg bg text = I.string (attr ~fg ~bg ()) text in
+  let shadow peak logo_base =
+    go_mix
+      (go_mix theme.Tui_theme.background_base logo_base 0.25)
+      (Tui_theme.rgb 255 255 255) (peak *. 0.18)
+  in
+  match glyph with
+  | " " -> cell pulse pulse " "
+  | "█" ->
+      let top, _, _ = go_logo_tint ~theme ~time lx ly 0 in
+      let bottom, _, _ = go_logo_tint ~theme ~time lx ly 1 in
+      cell top bottom "▀"
+  | "_" ->
+      let _, peak, logo_base = go_logo_tint ~theme ~time lx ly 0 in
+      cell (shadow peak logo_base) pulse "▀"
+  | "^" ->
+      let top, peak, logo_base = go_logo_tint ~theme ~time lx ly 0 in
+      cell top (shadow peak logo_base) "▀"
+  | "~" ->
+      let bottom, peak, logo_base = go_logo_tint ~theme ~time lx ly 1 in
+      cell (shadow peak logo_base) bottom "▄"
+  | other ->
+      let top, _, _ = go_logo_tint ~theme ~time lx ly 0 in
+      let bottom, _, _ = go_logo_tint ~theme ~time lx ly 1 in
+      cell (go_mix top bottom 0.5) pulse other
+
+let go_art_row ~theme ~width ~height ~time ~logo_x ~logo_y ?text ?fg y =
+  let text = Option.value text ~default:"" in
+  let text_w = Tui.text_width text in
+  let text_x = max 0 ((width - text_w) / 2) in
+  let fg = Option.value fg ~default:theme.Tui_theme.text_base in
+  let glyphs = Tui_util.graphemes text in
+  I.hcat
+    (List.init width (fun x ->
+         if text <> "" && x >= text_x && x < text_x + text_w then
+           let pulse = go_art_pulse ~theme ~width ~height ~time x y in
+           let bg =
+             go_mix pulse theme.Tui_theme.background_base (186. /. 255.)
+           in
+           I.string (attr ~fg ~bg ()) (List.nth glyphs (x - text_x))
+         else go_art_cell ~theme ~width ~height ~time ~logo_x ~logo_y x y))
+
 let go_upsell_image ?base ~theme ~width ~height ?(selected = "subscribe")
-    ?reset ()
-    =
+    ?reset ?(elapsed_ms = 2300.) ?(animate = true) () =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width Tui_dialog.Medium in
   let narrow = width < 52 in
@@ -1693,7 +1837,7 @@ let go_upsell_image ?base ~theme ~width ~height ?(selected = "subscribe")
              right;
            ])
   in
-  let centered fg value =
+  let _centered fg value =
     let w = Tui.text_width value in
     row ~bg ~width:inner
       (I.hcat
@@ -1724,17 +1868,32 @@ let go_upsell_image ?base ~theme ~width ~height ?(selected = "subscribe")
            (paragraph ~fg:theme.text_muted ~bg ~width:inner)
            (Tui_screens.go_upsell_body_with_reset reset)
         @ [
-            fill ~width:inner ~height:2 bg;
-            centered theme.background_action_primary.focused
-              "\u{2580}\u{2580}\u{2580}\u{2580} \u{2580}\u{2580}\u{2580}\u{2580}";
-            centered theme.background_action_primary.focused
-              "\u{2580} \u{2580}\u{2580} \u{2580} \u{2580}";
-            centered theme.background_action_primary.focused
-              "\u{2580}\u{2580}\u{2580}\u{2580} \u{2580}\u{2580}\u{2580}\u{2580}";
-            fill ~width:inner ~height:1 bg;
-            centered theme.background_action_primary.focused
-              Tui_screens.go_url;
-            fill ~width:inner ~height:2 bg;
+            (* go-upsell-art.ts rings + logo pulse behind the
+               anchor/link/gap rows; compact (height<22) or
+               animations off renders the still frame *)
+            (let compact = height < 22 in
+             let time =
+               if animate && not compact then mod_float elapsed_ms 4600.
+               else 2300.
+             in
+             let logo_x = max 0 ((inner - 9) / 2) in
+             let row ?text ?fg y =
+               go_art_row ~theme ~width:inner ~height:9 ~time ~logo_x
+                 ~logo_y:1 ?text ?fg y
+             in
+             I.vcat
+               [
+                 row 0;
+                 row 1;
+                 row 2;
+                 row 3;
+                 row 4;
+                 row 5;
+                 row ~text:Tui_screens.go_url
+                   ~fg:theme.background_action_primary.focused 6;
+                 row 7;
+                 row 8;
+               ]);
             buttons;
           ])
   in

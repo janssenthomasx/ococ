@@ -114,6 +114,8 @@ type state = {
   plugin_failed : int;
   skills : Tui_dialogs.skill_load;
   settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
+  settings_current : string option; (* DialogConfig current *)
+  form_prompt : Form_present.view option;
   usage_lines : string list;
   usage_view : Tui_dialogs.usage_view;
   usage_model : Tui_dialogs.usage_model_detail option;
@@ -631,6 +633,8 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       plugin_failed;
       skills;
       settings_stored;
+      settings_current = None;
+      form_prompt = None;
       usage_lines;
       usage_view =
         Option.value usage_view
@@ -811,6 +815,7 @@ let set_mcp_servers state mcp_servers = { state with mcp_servers }
 let set_plugin_failed state plugin_failed = { state with plugin_failed }
 let set_skills state skills = { state with skills }
 let set_settings_stored state settings_stored = { state with settings_stored }
+let set_form_prompt state form_prompt = { state with form_prompt }
 let set_usage_lines state usage_lines =
   { state with usage_lines; usage_view = Tui_dialogs.Usage_lines_view usage_lines }
 
@@ -1020,6 +1025,16 @@ let open_dialog state kind =
     | Palette ->
         Tui_dialog.command_palette ~theme ~color_enabled
           ~commands:state.commands ~home:(is_home state)
+          ~settings:
+            (List.map
+               (fun (setting : Tui_dialogs.setting) ->
+                 {
+                   Tui_dialog.setting_id = Tui_dialogs.setting_id setting;
+                   setting_title = setting.title;
+                   setting_category = setting.category;
+                   setting_keywords = setting.keywords;
+                 })
+               Tui_dialogs.settings)
           ~has_sessions:(state.sessions <> [])
           ~connected:
             (List.exists
@@ -1071,7 +1086,7 @@ let open_dialog state kind =
     | Skills -> Tui_dialogs.skill_dialog ~theme ~color_enabled state.skills
     | Settings ->
         Tui_dialogs.config_dialog ~theme ~color_enabled
-          ~stored:state.settings_stored ()
+          ?current:state.settings_current ~stored:state.settings_stored ()
     | Open ->
         Tui_screens.open_dialog ~theme ~color_enabled
           ~now_ms:(Unix.gettimeofday () *. 1000.0) ~home:state.screens.home
@@ -1787,6 +1802,20 @@ let plugin_toggle_revert state id =
    (dialogs, sidebar, composer, theme, exit, editor) are done;
    everything else is returned for the caller, as Tui_live does. *)
 let rec dispatch_command state command =
+  if
+    String.length command > 8 && String.sub command 0 8 = "setting:"
+  then
+    (* command-palette.tsx setting onSelect: replace with
+       DialogConfig current=<setting id> *)
+    ( open_dialog
+        {
+          state with
+          settings_current =
+            Some (String.sub command 8 (String.length command - 8));
+        }
+        Settings,
+      Continue )
+  else
   match command with
   | "app.exit" -> (state, Exit)
   | "app.debug" ->
@@ -4421,6 +4450,229 @@ let overlay_autocomplete ~prompt_start autocomplete lines =
         else line)
       lines
 
+(* routes/session/form.tsx FormPrompt: replaces the prompt,
+   raised background, left primary border, tabs or Field x of N,
+   numbered rows, review tab, footer hints row. *)
+let form_lines ?color ~width state (view : Form_present.view) =
+  let theme = (tui state).Tui.theme in
+  let color =
+    Option.value color ~default:(tui state).Tui.color_enabled
+  in
+  let raised = theme.Tui_theme.background_raised_base in
+  let styled ?fg ?bg text = Tui_theme.style ~enabled:color ?fg ?bg text in
+  let base = theme.Tui_theme.text_base in
+  let muted = theme.Tui_theme.text_muted in
+  let row segments =
+    let visible =
+      List.fold_left (fun acc (t, _) -> acc + Tui.text_width t) 1 segments
+    in
+    styled
+      ~fg:theme.Tui_theme.background_action_primary.focused
+      ~bg:raised "\u{2503}"
+    ^ String.concat ""
+        (List.map (fun (text, fg) -> styled ~fg ~bg:raised text) segments)
+    ^ styled ~bg:raised (String.make (max 0 (width - visible)) ' ')
+  in
+  let blank = row [] in
+  let fields = view.view_fields in
+  let count = List.length fields in
+  let title_row =
+    if view.view_title = "" then []
+    else [ row [ ("  ", muted); (Tui.truncate (max 1 (width - 4)) view.view_title, muted) ] ]
+  in
+  let tabs_row =
+    if Form_present.single view then []
+    else
+      let labels =
+        List.map
+          (fun field ->
+            Tui.truncate 24 (Form_present.field_label field))
+          fields
+        @ [ "Submit" ]
+      in
+      let total =
+        List.fold_left (fun acc l -> acc + Tui.text_width l + 2) 0 labels
+      in
+      if total <= width - 8 then
+        [
+          row
+            (("  ", muted)
+             :: List.concat
+                  (List.mapi
+                     (fun i label ->
+                       [
+                         ( label,
+                           if i = view.tab then base else muted );
+                         ("  ", muted);
+                       ])
+                     labels));
+        ]
+      else
+        [
+          row
+            [
+              ("  ", muted);
+              ( (if Form_present.confirm view then "Review"
+                 else
+                   Printf.sprintf "Field %d of %d" (view.tab + 1) count)
+                ^ Printf.sprintf " \u{00b7} %d/%d completed"
+                    (Form_present.answered_count view) count,
+                muted );
+            ];
+        ]
+  in
+  let body =
+    if Form_present.confirm view then
+      List.map
+        (fun (field : Form_present.field) ->
+          row
+            [
+              ("  ", muted);
+              ( Tui.truncate 40 (Form_present.field_label field) ^ "  ",
+                muted );
+              ( Form_present.display_value view field,
+                if Form_present.answer_of view field.key = None then
+                  muted
+                else base );
+            ])
+        fields
+    else
+      match Form_present.current_field view with
+      | None -> []
+      | Some field ->
+          let heading =
+            match field.description with
+            | Some description when description <> "" ->
+                [ row [ ("  ", base); (Tui.truncate (max 1 (width - 4)) description, base) ] ]
+            | _ ->
+                if Form_present.single view then []
+                else
+                  [
+                    row
+                      [
+                        ("  ", base);
+                        (Form_present.field_label field, base);
+                      ];
+                  ]
+          in
+          if Form_present.textual field then
+            heading
+            @ [
+                row
+                  [
+                    ("  ", base);
+                    ( (if view.text = "" then "Type your answer"
+                       else view.text),
+                      if view.text = "" then muted else base );
+                  ];
+              ]
+          else
+            let rows = Form_present.rows field in
+            let answer = Form_present.answer_of view field.key in
+            let picked value =
+              match answer with
+              | Some (Json.Array values) -> List.mem value values
+              | Some other -> other = value
+              | None -> false
+            in
+            let option_rows =
+              List.mapi
+                (fun i (value, label, description) ->
+                  let active = i = view.selected in
+                  let marker =
+                    if field.type_ = "multiselect" then
+                      if picked value then "[✓] " else "[ ] "
+                    else Printf.sprintf "%d. " (i + 1)
+                  in
+                  let check =
+                    if field.type_ <> "multiselect" && picked value
+                    then " ✓"
+                    else ""
+                  in
+                  row
+                    [
+                      ("  ", base);
+                      (marker, if active then base else muted);
+                      ( Tui.truncate (max 1 (width - 10)) label ^ check,
+                        if active then base else muted );
+                    ]
+                  :: (match description with
+                     | Some description when description <> "" ->
+                         [
+                           row
+                             [
+                               ( (if field.type_ = "multiselect"
+                                  then "       "
+                                  else "     "),
+                                 muted );
+                               ( Tui.truncate (max 1 (width - 12))
+                                   description,
+                                 muted );
+                             ];
+                         ]
+                     | _ -> []))
+                rows
+              |> List.concat
+            in
+            let custom_rows =
+              if Form_present.has_custom field then
+                let active = view.selected = List.length rows in
+                [
+                  row
+                    [
+                      ("  ", base);
+                      ( Printf.sprintf "%d. " (List.length rows + 1),
+                        if active then base else muted );
+                      ( (if view.editing then
+                           if view.text = "" then "Type your own answer"
+                           else view.text
+                         else "Type your own answer"),
+                        if active then base else muted );
+                    ];
+                ]
+              else []
+            in
+            heading @ option_rows @ custom_rows
+  in
+  let footer =
+    let hints =
+      (if Form_present.single view then [] else [ "⇆ tab" ])
+      @ (if
+           (not (Form_present.confirm view))
+           && (match Form_present.current_field view with
+              | Some field -> not (Form_present.textual field)
+              | None -> false)
+           && not view.editing
+         then [ "↑↓ select" ]
+         else [])
+      @ [ "enter " ^ Form_present.action_label view ]
+      @ [ if view.editing then "esc close" else "esc dismiss" ]
+    in
+    let left = "  " ^ String.concat "  " hints in
+    let error = view.error in
+    let gap =
+      max 1 (width - 1 - Tui.text_width left - Tui.text_width error - 3)
+    in
+    row
+      [
+        (left, muted);
+        (String.make gap ' ', muted);
+        (error, theme.Tui_theme.text_feedback_error.base);
+      ]
+  in
+  [ blank ] @ title_row @ tabs_row @ body @ [ blank; footer; blank ]
+
+let diff_view_setting state =
+  match
+    state.settings_stored
+      (List.find
+         (fun (setting : Tui_dialogs.setting) ->
+           setting.path = [ "diffs"; "view" ])
+         Tui_dialogs.settings)
+  with
+  | Some (Tui_dialogs.SString value) -> value
+  | _ -> "auto"
+
 let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
      computing it unconditionally rendered the whole transcript
@@ -4717,10 +4969,16 @@ let content_lines_inner ?color ~width ~height state =
     else
       let composer_top = slot_compose state "session.composer.top" [] in
       let bottom =
-        if Tui_live.awaiting_permission state.live then
+        if state.form_prompt <> None then
           List.map (Tui.pad width) composer_top
           @ composer
-          @ Tui_live.permission_lines ?color ~width state.live
+          @ form_lines ?color ~width state
+              (Option.get state.form_prompt)
+          @ [ Tui.pad width "" ]
+        else if Tui_live.awaiting_permission state.live then
+          List.map (Tui.pad width) composer_top
+          @ composer
+          @ Tui_live.permission_lines ?color ~diff_view:(diff_view_setting state) ~width state.live
           @ [ Tui.pad width "" ]
         else
           List.map (Tui.pad width) composer_top
@@ -5302,7 +5560,17 @@ let feature_panel_lines state kind =
     match kind with
     | Go_upsell ->
         Tui_pixel.go_upsell_image ~theme ~width ~height
-          ~selected:state.go_selected ?reset:state.go_reset ()
+          ~selected:state.go_selected ?reset:state.go_reset ~elapsed_ms:(float_of_int state.live.frame *. 40.)
+              ~animate:
+                (match
+                   state.settings_stored
+                     (List.find
+                        (fun (setting : Tui_dialogs.setting) ->
+                          setting.path = [ "animations" ])
+                        Tui_dialogs.settings)
+                 with
+                | Some (Tui_dialogs.SBool value) -> value
+                | _ -> true) ()
     | Go_upsell_connect ->
         Tui_pixel.go_upsell_connect_image ~new_designs:nd ~theme
           ~width ~height ?attempt:state.go_attempt
@@ -5441,7 +5709,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         let pad = if layout.content_width < 44 then 1 else 2 in
         let inner = max 1 (layout.content_width - (2 * pad)) in
         let box =
-          Tui_live.permission_lines ~color:false ~width:inner state.live
+          Tui_live.permission_lines ~color:false ~diff_view:(diff_view_setting state) ~width:inner state.live
         in
         let box_top = h - 1 - List.length box in
         let actions_y = box_top + List.length box - 2 in
@@ -7929,7 +8197,17 @@ let image_of_state state =
       Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height panel
   | Some (Go_upsell, _) ->
       Tui_pixel.go_upsell_image ~base:(base ()) ~theme ~width ~height
-        ~selected:state.go_selected ()
+        ~selected:state.go_selected ~elapsed_ms:(float_of_int state.live.frame *. 40.)
+              ~animate:
+                (match
+                   state.settings_stored
+                     (List.find
+                        (fun (setting : Tui_dialogs.setting) ->
+                          setting.path = [ "animations" ])
+                        Tui_dialogs.settings)
+                 with
+                | Some (Tui_dialogs.SBool value) -> value
+                | _ -> true) ()
   | Some (Go_upsell_connect, _) ->
       Tui_pixel.go_upsell_connect_image ~base:(base ())
         ~new_designs:(new_designs state) ~theme ~width ~height
