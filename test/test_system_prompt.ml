@@ -26,8 +26,9 @@ let () =
   assert (contains baseline "Prefer dedicated tools over shell commands");
   assert (contains baseline "Use the write tool to create files");
   assert (contains baseline "Use the edit tool for targeted changes");
-  (* v2.5.1 request body carries no question guidance line. *)
-  assert (not (contains baseline "use the `question` tool"));
+  (* question guidance present when question tool advertised
+     (system-prompt.ts / optimize.test). *)
+  assert (contains baseline "use the `question` tool");
   (* Guidance follows the advertised tool set. *)
   let bare = System_prompt.make [] in
   assert (not (contains bare "Prefer dedicated tools"));

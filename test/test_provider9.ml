@@ -189,6 +189,7 @@ let tool_with_native native : Provider_openai.tool =
     input_schema = Message.Object [];
     async_ = None;
     native = Some native;
+    freeform = None;
   }
 
 let native_obj pairs = Message.Object pairs
@@ -286,6 +287,7 @@ let model ~provider ~id ~type_ () : Models_catalog.model_info =
         temperature = None;
         reasoning_updates = None;
         tools_async = None;
+        tools_freeform = None;
       };
     variants = [];
     released = 1_700_000_000_000.;

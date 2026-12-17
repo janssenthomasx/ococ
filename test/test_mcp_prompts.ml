@@ -314,13 +314,16 @@ let () =
 
   (* list-changed marks stale, next prompts read relists *)
   ignore (call "mock_srv_notify");
-  check "prompts changed recorded"
-    (List.mem ("mcp.prompts.changed", "mock srv") registry.changed_events);
-  let rec wait_resources n =
-    List.mem ("mcp.resources.changed", "mock srv") registry.changed_events
-    || (n > 0 && (Unix.sleepf 0.05; wait_resources (n - 1)))
+  (* notifications are async: wait for both, generously, so a
+     loaded machine does not flake the 2s budget *)
+  let rec wait_changed event n =
+    List.mem (event, "mock srv") registry.changed_events
+    || (n > 0 && (Unix.sleepf 0.05; wait_changed event (n - 1)))
   in
-  check "resources changed recorded" (wait_resources 40);
+  check "prompts changed recorded"
+    (wait_changed "mcp.prompts.changed" 400);
+  check "resources changed recorded"
+    (wait_changed "mcp.resources.changed" 400);
   let prompts = Mcp_wiring.prompts registry in
   check "prompts relisted"
     (List.map (fun (p : Mcp.prompt) -> p.name) prompts = [ "extra"; "greet" ]);

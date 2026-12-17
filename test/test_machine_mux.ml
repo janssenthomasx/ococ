@@ -181,8 +181,10 @@ let () =
          (Json.find "code" exit = Some (Json.Number "0"))
    | None -> failwith "no exit");
   let output = Machine_link.driver_output driver id in
-  assert_true "output has hello"
-    (String.length output >= 5 && String.sub output 0 5 = "hello");
+  (* merged stdout+stderr (wire.ts offset): pump order between
+     the two pipes is not guaranteed, so hello/err may swap *)
+  assert_true "output has hello and err"
+    (output = "helloerr" || output = "errhello");
 
   (* driver stdin + kill *)
   let id2, _pid2 =

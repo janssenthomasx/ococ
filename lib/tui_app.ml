@@ -6897,15 +6897,22 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             | Some item -> select_dialog state Experiments item.Tui_dialog.value
             | None -> (state, Continue))
         | Some (kind, dialog) -> (
+            let dialog_filter_before = dialog.Tui_dialog.filter in
             let dialog, action =
               Tui_dialog.step_bound state.screens.keybinds
                 (event_key_string event) dialog
                 (Tui_notty.dialog_key_of_event event)
             in
             (* DiffBaseDialog onFilter: skipFilter, the branch list
-               re-searches (vcs.branch.list) on every filter change *)
+               re-searches (vcs.branch.list) on every filter change.
+               Navigation keys leave the filter untouched and must
+               not re-search: replacing the options would drop the
+               selection the key just moved. *)
             let dialog =
-              if kind = Diff_base && action = Tui_dialog.Continue then
+              if
+                kind = Diff_base && action = Tui_dialog.Continue
+                && dialog.Tui_dialog.filter <> dialog_filter_before
+              then
                 {
                   dialog with
                   Tui_dialog.options =

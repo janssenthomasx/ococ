@@ -13,6 +13,7 @@ let tool ?async_ ?native name : Provider_openai.tool =
     input_schema = obj [ ("type", str "object") ];
     async_;
     native;
+    freeform = None;
   }
 
 let () =

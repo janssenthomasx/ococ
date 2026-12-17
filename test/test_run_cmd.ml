@@ -269,6 +269,7 @@ let () =
             result = Message.String "file body";
             providerExecuted = None;
             native = None;
+            metadata = None;
           };
       ]
   in
