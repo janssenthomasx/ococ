@@ -317,7 +317,7 @@ let () =
                ~input:(Json.Object [ ("text", Json.String "hi") ])
                ~session_id:"ses_1" ~agent:"build" ~message_id:"msg_1"
                ~call_id:"call_9"
-               ~progress:(fun update -> progress := update :: !progress)))
+               ~progress:(fun update -> progress := update :: !progress) ()))
       ()
   in
   let invocation = recv_text conn in

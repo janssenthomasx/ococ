@@ -64,6 +64,7 @@ type t = {
   mutable controller : client option;
   mutable tool_controller : client option;
   mutable registrations : Json.t list;
+  mutable generation : int;
   tool_pending : (string, tool_invocation) Hashtbl.t;
   mutable tool_order : string list;
   completed : (string, string) Hashtbl.t;
@@ -226,6 +227,13 @@ let pending_list t =
 
 let registrations t = with_lock t (fun () -> t.registrations)
 
+(* Registration snapshot with its generation: a tool definition
+   captured for a step must fail if tool.attach replaced the
+   registrations before the call runs (invoke generation check in
+   simulated-provider.ts). *)
+let registrations_snapshot t =
+  with_lock t (fun () -> (t.generation, t.registrations))
+
 let require_tool_controller t client =
   if t.tool_controller <> Some client then
     failwith "Drive tool controller is not attached"
@@ -316,9 +324,14 @@ let settle_tool t client id completion =
    cancellation. The notification is replayed to a reconnecting
    controller by tool.attach. *)
 let invoke_tool t ~name ~input ~session_id ~agent ~message_id ~call_id
-    ~progress =
+    ~progress ?(generation = None) () =
   let inv =
     with_lock t (fun () ->
+        (match generation with
+         | Some expected when expected <> t.generation ->
+             failwith
+               ("Simulated tool registration is no longer active: " ^ name)
+         | _ -> ());
         t.tool_counter <- t.tool_counter + 1;
         let id = Printf.sprintf "tool_%d" t.tool_counter in
         let notification =
@@ -662,6 +675,7 @@ let handle t client method_ params =
                  invocations before replacing tools";
             t.tool_controller <- Some client;
             t.registrations <- tools;
+            t.generation <- t.generation + 1;
             if replay then
               List.filter_map
                 (fun id -> Hashtbl.find_opt t.tool_pending id)
@@ -895,6 +909,7 @@ let start ~endpoint ~version =
       controller = None;
       tool_controller = None;
       registrations = [];
+      generation = 0;
       tool_pending = Hashtbl.create 16;
       tool_order = [];
       completed = Hashtbl.create 16;
@@ -926,6 +941,12 @@ let stop t =
 (* Process-global instance started from the DRIVE manifest. *)
 let current : t option ref = ref None
 let current_mutex = Mutex.create ()
+
+let current_opt () =
+  Mutex.lock current_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock current_mutex)
+    (fun () -> !current)
 
 let ensure_started ?(version = "2.5.1") () =
   Mutex.lock current_mutex;

@@ -1194,6 +1194,335 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         (fun () -> draw_locked ?force ())
     in
     let reader = ref (Tui_notty.create_input_reader !term) in
+
+    (* Drive ui endpoint (simulation/frontend): when OPENCODE_DRIVE
+       is set the TUI also serves the ui websocket; actions inject
+       terminal events into this loop, capture/state/snapshot read
+       the live frame. *)
+    let drive_queue : Tui_notty.term_event list ref = ref [] in
+    let drive_mutex = Mutex.create () in
+    let drive_consumed = ref false in
+    let drive_active = ref false in
+    let drive_enqueue events =
+      Mutex.lock drive_mutex;
+      drive_queue := !drive_queue @ events;
+      Mutex.unlock drive_mutex;
+      let deadline = Unix.gettimeofday () +. 10. in
+      let rec wait () =
+        Mutex.lock drive_mutex;
+        let done_ = !drive_queue = [] && !drive_consumed in
+        Mutex.unlock drive_mutex;
+        if done_ || Unix.gettimeofday () > deadline then ()
+        else begin
+          Thread.delay 0.01;
+          wait ()
+        end
+      in
+      wait ();
+      Mutex.lock drive_mutex;
+      drive_consumed := false;
+      Mutex.unlock drive_mutex
+    in
+    let drive_frame_lines () =
+      Tui_app.render_lines ~color:true
+        ~width:(Tui_app.width !state) ~height:(Tui_app.height !state)
+        !state
+    in
+    let drive_spans line =
+      (* ANSI SGR -> CapturedSpan {text, fg, bg, attributes, width} *)
+      let fg = ref None and bg = ref None and attrs = ref [] in
+      let spans = ref [] in
+      let text = Buffer.create 64 in
+      let flush () =
+        if Buffer.length text > 0 then begin
+          let value = Buffer.contents text in
+          Buffer.clear text;
+          spans :=
+            Json.Object
+              ([
+                 ("text", Json.String value);
+                 ( "attributes",
+                   Json.Number (string_of_int (List.length !attrs)) );
+                 ( "width",
+                   Json.Number
+                     (string_of_int (Tui_util.string_width value)) );
+               ]
+              @ (match !fg with
+                 | Some value -> [ ("fg", Json.String value) ]
+                 | None -> [])
+              @
+              match !bg with
+              | Some value -> [ ("bg", Json.String value) ]
+              | None -> [])
+            :: !spans
+        end
+      in
+      let i = ref 0 in
+      let n = String.length line in
+      while !i < n do
+        if line.[!i] = '\027' && !i + 1 < n && line.[!i + 1] = '[' then begin
+          flush ();
+          let j = ref (!i + 2) in
+          while !j < n && not (line.[!j] >= '@' && line.[!j] <= '~') do
+            incr j
+          done;
+          if !j < n && line.[!j] = 'm' then begin
+            let params =
+              String.sub line (!i + 2) (!j - !i - 2)
+              |> String.split_on_char ';'
+              |> List.map (fun part ->
+                     Option.value (int_of_string_opt part) ~default:0)
+            in
+            let rec apply = function
+              | [] -> ()
+              | 0 :: rest ->
+                  fg := None;
+                  bg := None;
+                  attrs := [];
+                  apply rest
+              | 38 :: 2 :: r :: g :: b :: rest ->
+                  fg :=
+                    Some (Printf.sprintf "#%02x%02x%02x" r g b);
+                  apply rest
+              | 48 :: 2 :: r :: g :: b :: rest ->
+                  bg :=
+                    Some (Printf.sprintf "#%02x%02x%02x" r g b);
+                  apply rest
+              | code :: rest ->
+                  attrs := code :: !attrs;
+                  apply rest
+            in
+            apply params
+          end;
+          i := !j + 1
+        end
+        else begin
+          Buffer.add_char text line.[!i];
+          incr i
+        end
+      done;
+      flush ();
+      Json.Array (List.rev !spans)
+    in
+    let drive_state () =
+      let width = Tui_app.width !state and height = Tui_app.height !state in
+      let cursor = Tui_app.cursor_of_state !state in
+      let editor =
+        Json.Object
+          [
+            ("num", Json.Number "1");
+            ("x", Json.Number "0");
+            ( "y",
+              Json.Number
+                (string_of_int
+                   (match cursor with Some (_, y) -> y | None -> height - 1))
+            );
+            ("width", Json.Number (string_of_int width));
+            ("height", Json.Number "1");
+            ("focusable", Json.Bool true);
+            ("focused", Json.Bool true);
+            ("clickable", Json.Bool true);
+            ("editor", Json.Bool true);
+          ]
+      in
+      Json.Object
+        [
+          ( "focused",
+            Json.Object
+              [
+                ("renderable", Json.Number "1");
+                ("editor", Json.Bool true);
+              ] );
+          ("elements", Json.Array [ editor ]);
+        ]
+    in
+    let drive_harness : Drive_ui.harness =
+      {
+        capture =
+          (fun () ->
+            Json.Object
+              [
+                ("cols", Json.Number (string_of_int (Tui_app.width !state)));
+                ( "rows",
+                  Json.Number (string_of_int (Tui_app.height !state)) );
+                ( "cursor",
+                  Json.Array
+                    (match Tui_app.cursor_of_state !state with
+                    | Some (x, y) ->
+                        [
+                          Json.Number (string_of_int x);
+                          Json.Number (string_of_int y);
+                        ]
+                    | None -> [ Json.Number "0"; Json.Number "0" ]) );
+                ( "lines",
+                  Json.Array (List.map drive_spans (drive_frame_lines ())) );
+              ]);
+        state = drive_state;
+        snapshot =
+          (fun () ->
+            Json.Object
+              [
+                ("format", Json.String "opencode-ui-snapshot-v1");
+                ( "nodes",
+                  Json.Array
+                    (if Tui_live.awaiting_permission !state.Tui_app.live
+                     then
+                       [
+                         Json.Object
+                           [
+                             ("id", Json.String "session.permission");
+                             ("element", Json.Number "2");
+                             ("role", Json.String "dialog");
+                             ( "label",
+                               Json.String "Permission required" );
+                             ("actions", Json.Array [ Json.String "click" ]);
+                           ];
+                       ]
+                     else []) );
+              ]);
+        matches =
+          (fun text ->
+            List.exists
+              (fun line ->
+                let plain = Tui_util.strip_ansi line in
+                let rec contains i =
+                  i + String.length text <= String.length plain
+                  && (String.sub plain i (String.length text) = text
+                      || contains (i + 1))
+                in
+                text = "" || contains 0)
+              (drive_frame_lines ()));
+        execute =
+          (fun method_ params ->
+            let field name =
+              match Json.find name params with
+              | Some (Json.String value) -> value
+              | _ -> ""
+            in
+            let int_field name =
+              match Json.find name params with
+              | Some (Json.Number raw) ->
+                  Option.value (int_of_string_opt raw) ~default:0
+              | _ -> 0
+            in
+            let key_events text =
+              let events = ref [] in
+              let i = ref 0 in
+              while !i < String.length text do
+                let codepoint, len = Tui_util.decode text !i in
+                events :=
+                  `Key (`Uchar (Uchar.of_int codepoint), []) :: !events;
+                i := !i + len
+              done;
+              List.rev !events
+            in
+            let width = Tui_app.width !state
+            and height = Tui_app.height !state in
+            match method_ with
+            | "ui.type" ->
+                drive_enqueue (key_events (field "text"));
+                Ok (drive_state ())
+            | "ui.enter" ->
+                drive_enqueue [ `Key (`Enter, []) ];
+                Ok (drive_state ())
+            | "ui.press" -> (
+                let key = String.lowercase_ascii (field "key") in
+                let event =
+                  match key with
+                  | "enter" | "return" -> Some (`Key (`Enter, []))
+                  | "escape" | "esc" -> Some (`Key (`Escape, []))
+                  | "tab" -> Some (`Key (`Tab, []))
+                  | "backspace" -> Some (`Key (`Backspace, []))
+                  | "up" -> Some (`Key (`Arrow `Up, []))
+                  | "down" -> Some (`Key (`Arrow `Down, []))
+                  | "left" -> Some (`Key (`Arrow `Left, []))
+                  | "right" -> Some (`Key (`Arrow `Right, []))
+                  | _ -> None
+                in
+                match event with
+                | Some event ->
+                    drive_enqueue [ event ];
+                    Ok (drive_state ())
+                | None ->
+                    drive_enqueue (key_events (field "key"));
+                    Ok (drive_state ()))
+            | "ui.arrow" ->
+                let direction =
+                  match String.lowercase_ascii (field "direction") with
+                  | "up" -> `Up
+                  | "down" -> `Down
+                  | "left" -> `Left
+                  | _ -> `Right
+                in
+                drive_enqueue [ `Key (`Arrow direction, []) ];
+                Ok (drive_state ())
+            | "ui.resize" ->
+                let cols = int_field "cols" and rows = int_field "rows" in
+                if cols <= 0 || rows <= 0 then
+                  Error "resize cols and rows must be positive integers"
+                else begin
+                  drive_enqueue [ `Resize (cols, rows) ];
+                  Ok (drive_state ())
+                end
+            | "ui.mouse" ->
+                let x = int_field "x" and y = int_field "y" in
+                if x < 0 || y < 0 || x >= width || y >= height then
+                  Error "mouse position must be within the terminal viewport"
+                else begin
+                  drive_enqueue
+                    [
+                      `Mouse (`Press `Left, (x, y), []);
+                      `Mouse (`Release, (x, y), []);
+                    ];
+                  Ok (drive_state ())
+                end
+            | "ui.click" -> (
+                match Json.find "target" params with
+                | Some (Json.Number raw) when int_of_string_opt raw = Some 1 ->
+                    let x = int_field "x" and y = int_field "y" in
+                    if x < 0 || y < 0 || x >= width || y >= height then
+                      Error "click position must be within the target element"
+                    else begin
+                      drive_enqueue
+                        [
+                          `Mouse (`Press `Left, (x, y), []);
+                          `Mouse (`Release, (x, y), []);
+                        ];
+                      Ok (drive_state ())
+                    end
+                | Some (Json.String id) ->
+                    Error
+                      ("semantic click target is stale or unavailable: " ^ id)
+                | Some (Json.Number raw) ->
+                    Error ("click target is stale or unavailable: " ^ raw)
+                | _ -> Error "click target is stale or unavailable: ")
+            | "ui.focus" -> (
+                match Json.find "target" params with
+                | Some (Json.Number raw) when int_of_string_opt raw = Some 1 ->
+                    Ok (drive_state ())
+                | Some (Json.Number raw) ->
+                    Error ("click target is stale or unavailable: " ^ raw)
+                | _ -> Ok (drive_state ()))
+            | other -> Error ("Unknown simulation method: " ^ other));
+      }
+    in
+    (match Sys.getenv_opt "OPENCODE_DRIVE" with
+    | Some value when value <> "" && value <> "0" -> (
+        try
+          let manifest =
+            match Drive_manifest.resolve () with
+            | Ok manifest -> manifest
+            | Error _ -> failwith "drive manifest"
+          in
+          let server =
+            Drive_ui.start ~endpoint:manifest.Drive_manifest.ui
+              ~version:"2.5.1" drive_harness
+          in
+          drive_active := true;
+          Printf.eprintf "opencode drive ui websocket: %s\n%!"
+            (Drive_ui.url server)
+        with _ -> ())
+    | _ -> ());
     (* embedded terminal pane: pty registry + output buffer fed
        into the app VT screen on the loop tick *)
     let pty_registry = Pty.make_registry ~directory () in
@@ -1760,7 +2089,26 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                then Some 0.05
                else Some 0.5
          in
-         let event = Tui_notty.reader_event ?timeout !reader !term in
+         Mutex.lock drive_mutex;
+         if !drive_queue = [] then drive_consumed := true;
+         Mutex.unlock drive_mutex;
+         let timeout =
+           if !drive_active then Some 0.05 else timeout
+         in
+         let event =
+           Mutex.lock drive_mutex;
+           let queued =
+             match !drive_queue with
+             | event :: rest ->
+                 drive_queue := rest;
+                 Some event
+             | [] -> None
+           in
+           Mutex.unlock drive_mutex;
+           match queued with
+           | Some event -> Some event
+           | None -> Tui_notty.reader_event ?timeout !reader !term
+         in
          match event with
          | None ->
              state := Tui_app.tick !state;

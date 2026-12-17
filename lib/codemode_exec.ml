@@ -5773,8 +5773,9 @@ let input_schema ?(mode = Codemode.plain_mode) () =
    parameter names. Patch is freeform, as in the original. *)
 let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
     ?(output_schemas = []) ?(gates = Tool_namespace.all_gates)
-    ?artifact_description ?(image = false) ?(video = false) () =
-  List.filter
+    ?artifact_description ?(image = false) ?(video = false)
+    ?(extra_entries = []) () =
+  (List.filter
     (fun (d : Tool_loop.definition) ->
       (match d.codemode with
       | Tool_loop.Direct -> false
@@ -5809,7 +5810,7 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
         ~freeform:(d.name = "patch")
         ?input_schema:(List.assoc_opt d.name input_schemas)
         ?output_schema:(List.assoc_opt d.name output_schemas)
-        ~pinned:d.pinned ())
+        ~pinned:d.pinned ())) @ extra_entries
 
 (* Entries from arbitrary tool schemas (MCP/plugin tools):
    (path, description, input schema, output schema, freeform) *)

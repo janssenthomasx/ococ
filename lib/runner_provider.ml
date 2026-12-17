@@ -835,10 +835,11 @@ let direct_tool ?description (definition : Tool_loop.definition) :
    after the direct tools in Tool.snapshot definitions. *)
 let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
     ?(gates = Tool_namespace.all_gates) ?artifact_description
-    ?(image = false) ?(video = false) () : Provider_openai.tool =
+    ?(image = false) ?(video = false) ?(extra_entries = []) ()
+    : Provider_openai.tool =
   let entries =
     Codemode_exec.registry_entries ~mode ~input_schemas:tool_schemas ~gates
-      ?artifact_description ~image ~video ()
+      ?artifact_description ~image ~video ~extra_entries ()
   in
   let definition = Codemode_exec.definition ~mode ~wait ~entries () in
   if mode = Codemode.plain_mode && not wait then
@@ -900,12 +901,18 @@ let structured_output_tool schema : Provider_openai.tool =
    subagent is hidden when delegation is unavailable ([delegate]
    false: policy-denied or depth reached). structured_output joins
    the direct tools only when [structured_schema] is present. *)
+(* Simulated codemode entries from the latest model_tools call:
+   the system-prompt catalog renders from the same inventory, so
+   a Drive-registered tool is discoverable inside execute. *)
+let simulated_catalog_entries : Codemode_exec.tool_entry list ref = ref []
+
 let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?structured_schema ?(execute_denied = false) ?(todo_enabled = false)
     ?(websearch = false) ?(env_secrets = false) ?(subagent_join = false)
     ?subagent_description ?model ?(delegate = true) ?(hidden = [])
     ?(denied_actions = []) ?(gates = Tool_namespace.all_gates)
-    ?artifact_description ?(image = false) ?(video = false) () =
+    ?artifact_description ?(image = false) ?(video = false)
+    ?(simulated = []) () =
   let policy_hidden =
     Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
   in
@@ -956,6 +963,43 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
            in
            direct_tool ?description definition)
   in
+  (* Simulated tools (tool.snapshot): codemode tools join the
+     execute catalog unless execute is denied (then direct);
+     codemode:false registrations are direct. Policy-denied
+     permission actions are dropped. *)
+  let simulated =
+    List.filter
+      (fun (_, _, _, _, permission, _) ->
+        not (List.mem permission denied_actions))
+      simulated
+  in
+  let simulated_direct, simulated_catalog =
+    List.partition
+      (fun (_, _, _, _, _, codemode) -> execute_denied || not codemode)
+      simulated
+  in
+  let direct =
+    direct
+    @ List.map
+        (fun (name, description, input_schema, _, _, _) ->
+          {
+            Provider_openai.name;
+            description;
+            input_schema;
+            async_ = None;
+            native = None;
+            freeform = None;
+          })
+        simulated_direct
+  in
+  let simulated_entries =
+    Codemode_exec.entries_of_schemas
+      (List.map
+         (fun (name, description, input_schema, output_schema, _, _) ->
+           (name, description, input_schema, output_schema, false))
+         simulated_catalog)
+  in
+  simulated_catalog_entries := simulated_entries;
   let direct =
     match structured_schema with
     | Some schema -> structured_output_tool schema :: direct
@@ -967,7 +1011,13 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
         String.compare a.name b.name)
       direct
   in
-  if execute_denied then direct else direct @ [ execute_tool ~mode ~wait ~gates ?artifact_description ~image ~video () ]
+  if execute_denied then direct
+  else
+    direct
+    @ [
+        execute_tool ~mode ~wait ~gates ?artifact_description ~image ~video
+          ~extra_entries:simulated_entries ();
+      ]
 
 let default_tools = model_tools ()
 
@@ -2916,7 +2966,7 @@ let optimize_system config (request : Session_runner.request)
                 ?artifact_description:
                   config.catalog_artifact_description
                 ~image:config.catalog_image ~video:config.catalog_video
-                ()
+                ~extra_entries:!simulated_catalog_entries ()
             in
             let inventory = Codemode_exec.catalog_inventory entries in
             let source = Codemode.instructions_source (Some inventory) in
@@ -3017,7 +3067,7 @@ let optimize_system config (request : Session_runner.request)
                 ?artifact_description:
                   config.catalog_artifact_description
                 ~image:config.catalog_image ~video:config.catalog_video
-                ()
+                ~extra_entries:!simulated_catalog_entries ()
             in
             [
               System_prompt.codemode_catalog

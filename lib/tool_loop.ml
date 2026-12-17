@@ -307,6 +307,20 @@ type context = {
      directory. [agent_id] is the turn agent, [home] Global.home. *)
   agent_id : string option;
   home : string option;
+  (* Simulated tools (simulation/backend simulated-provider.ts
+     plugin opencode.simulation.tools): exposed name -> permission
+     action, plus the invoke host. A call whose name is registered
+     here asserts permission then invokes over the Drive socket;
+     [None] handler settles unknown-tool as before. *)
+  simulated_tools : (string * string) list;
+  simulated_handler :
+    (string ->
+    Message.json ->
+    (Message.tool_content list * Message.json option
+     * (string * Message.json) list option,
+     string)
+    result)
+    option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
@@ -318,7 +332,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
     ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
     ?shell_env ?redactor ?media_handler ?tool_output ?shell_select ?progress
-    ?agent_id ?home () =
+    ?agent_id ?home ?(simulated_tools = []) ?simulated_handler () =
   {
     cwd;
     session_id;
@@ -349,6 +363,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     progress;
     agent_id;
     home;
+    simulated_tools;
+    simulated_handler;
   }
 
 let format_file context path =
@@ -1548,6 +1564,23 @@ let execute_call_inner context call =
           | None ->
               failed call "tool.execution"
                 "No tool named \"execute\" is currently available. Please use a tool from the available tool list.")
+      | name when List.mem_assoc name context.simulated_tools -> (
+          let action = List.assoc name context.simulated_tools in
+          ignore
+            (authorize context call ~action ~resources:[ "*" ]
+               ~save:(Some [ "*" ]));
+          match context.simulated_handler with
+          | None ->
+              failed call "tool.execution"
+                (Printf.sprintf
+                   "No tool named \"%s\" is currently available. Please use a \
+                    tool from the available tool list."
+                   name)
+          | Some handler -> (
+              match handler name call.input with
+              | Error message -> failed call "tool.execution" message
+              | Ok (content, output, metadata) ->
+                  settle call (Completed { content; metadata; output })))
       | name -> (
           match Tool_namespace.find_effective name with
           | Some definition -> (

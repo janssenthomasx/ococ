@@ -2167,6 +2167,165 @@ let discover_sources paths start =
    providers still apply, instead of failing the command. The
    original refreshes in the background on the TTL; this shell is
    synchronous, so a stale cache refreshes inline. *)
+
+(* Simulated tool registry (simulation/backend simulated-provider.ts
+   plugin opencode.simulation.tools): tool.attach registrations
+   become model tools for the step; calls invoke over the Drive
+   socket with the registration generation captured here, so a
+   replaced registration fails the call instead of running stale. *)
+let simulated_tools_snapshot () =
+  if not (simulation_enabled ()) then (None, [])
+  else
+    match Simulated_provider.current_opt () with
+    | None -> (None, [])
+    | Some provider ->
+        let generation, registrations =
+          Simulated_provider.registrations_snapshot provider
+        in
+        let tools =
+          List.map
+            (fun registration ->
+              let name = Simulated_provider.exposed_tool_name registration in
+              let description =
+                Option.value
+                  (Option.bind (Json.find "description" registration)
+                     Json.as_string)
+                  ~default:""
+              in
+              let input_schema =
+                Tool_loop.message_json_of_json
+                  (Option.value (Json.find "inputSchema" registration)
+                     ~default:(Json.Object []))
+              in
+              let output_schema =
+                Option.map Tool_loop.message_json_of_json
+                  (Json.find "outputSchema" registration)
+              in
+              let permission =
+                Option.value
+                  (Option.bind (Json.find "permission" registration)
+                     Json.as_string)
+                  ~default:name
+              in
+              let codemode =
+                match Json.find "options" registration with
+                | Some options ->
+                    Json.find "codemode" options <> Some (Json.Bool false)
+                | None -> true
+              in
+              (name, description, input_schema, output_schema, permission,
+               codemode))
+            registrations
+        in
+        (Some (provider, generation), tools)
+
+let simulated_handler_of snapshot ~session_id ~agent_id ~message_id
+    ~progress =
+  match snapshot with
+  | None -> None
+  | Some (provider, generation) ->
+      Some
+        (fun name input ->
+          try
+            match
+              Simulated_provider.invoke_tool provider ~name
+                ~input:(Tool_loop.json_of_message_json input) ~session_id
+                ~agent:agent_id ~message_id ~call_id:name
+                ~progress:(fun update ->
+                  match update with
+                  | Json.Object fields ->
+                      progress
+                        (List.map
+                           (fun (key, value) ->
+                             (key, Tool_loop.message_json_of_json value))
+                           fields)
+                  | _ -> ())
+                ~generation:(Some generation) ()
+            with
+            | Error message -> Error message
+            | Ok (structured, content) ->
+                let content =
+                  List.filter_map
+                    (fun part ->
+                      match
+                        Option.bind (Json.find "type" part) Json.as_string
+                      with
+                      | Some "text" ->
+                          Some
+                            (Message.ToolText
+                               {
+                                 text =
+                                   Option.value
+                                     (Option.bind (Json.find "text" part)
+                                        Json.as_string)
+                                     ~default:"";
+                               })
+                      | Some "file" ->
+                          Some
+                            (Message.ToolFile
+                               {
+                                 uri =
+                                   Option.value
+                                     (Option.bind (Json.find "uri" part)
+                                        Json.as_string)
+                                     ~default:"";
+                                 mime =
+                                   Option.value
+                                     (Option.bind (Json.find "mime" part)
+                                        Json.as_string)
+                                     ~default:"";
+                                 name =
+                                   Option.bind (Json.find "name" part)
+                                     Json.as_string;
+                               })
+                      | _ -> None)
+                    content
+                in
+                let content =
+                  if content = [] then
+                    [
+                      Message.ToolText
+                        { text = Json.to_string structured };
+                    ]
+                  else content
+                in
+                Ok
+                  ( content,
+                    Some (Tool_loop.message_json_of_json structured),
+                    None )
+          with Failure message -> Error message)
+
+
+(* Code Mode inner calls resolve registrations at call time: the
+   cached host context outlives a single step's snapshot. *)
+let simulated_dynamic_handler ~session_id ~agent_id ~message_id ~progress =
+  if not (simulation_enabled ()) then None
+  else
+    Some
+      (fun name input ->
+        let snapshot, tools = simulated_tools_snapshot () in
+        if
+          not
+            (List.exists
+               (fun (tool_name, _, _, _, _, _) -> tool_name = name)
+               tools)
+        then
+          Error
+            (Printf.sprintf
+               "No tool named \"%s\" is currently available. Please use a \
+                tool from the available tool list."
+               name)
+        else
+          match
+            simulated_handler_of snapshot ~session_id ~agent_id ~message_id
+              ~progress
+          with
+          | Some handler -> handler name input
+          | None -> Error "Drive tool controller is not attached")
+
+let simulated_permission_list tools =
+  List.map (fun (name, _, _, _, permission, _) -> (name, permission)) tools
+
 let catalog_fetch_of (paths : Global_paths.t) =
   let options =
     {
@@ -2181,7 +2340,7 @@ let catalog_fetch_of (paths : Global_paths.t) =
   in
   (options, Catalog_fetch.create options)
 
-let load_catalog (paths : Global_paths.t) =
+let load_catalog ?on_refresh (paths : Global_paths.t) =
   (* Simulation backend (simulation/src/backend): the models route
      answers an empty catalog; providers come from seeded config. *)
   if simulation_enabled () then begin
@@ -2208,11 +2367,28 @@ let load_catalog (paths : Global_paths.t) =
         ignore
           (Thread.create
              (fun () ->
-               ignore (Catalog_fetch.refresh fetch);
-               (* catalog JSON parse churn leaves the major heap
-                  mostly empty; compact so idle RSS returns the
-                  pages instead of holding ~70MB *)
-               Gc.compact ())
+               (* models-dev.ts: background refresh repeats on the
+                  TTL and publishes Refreshed; the plugin reloads
+                  providers from the new catalog in-process, so a
+                  model added upstream appears without a restart
+                  (previously the refreshed catalog only landed in
+                  the cache for the next start). *)
+               let rec loop () =
+                 (match Catalog_fetch.refresh fetch with
+                  | Catalog_fetch.Refreshed_catalog raw ->
+                      (match on_refresh with
+                       | Some apply -> (try apply raw with _ -> ())
+                       | None -> ())
+                  | _ -> ());
+                 (* catalog JSON parse churn leaves the major heap
+                    mostly empty; compact so idle RSS returns the
+                    pages instead of holding ~70MB *)
+                 Gc.compact ();
+                 Thread.delay
+                   (float_of_int Models_catalog.cache_ttl_ms /. 1000.);
+                 loop ()
+               in
+               loop ())
              ());
         base
       end
@@ -2304,9 +2480,14 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
      providers/models overlaid, then the free-model transforms so
      signed-out opencode free models are enabled with the public
      key and paid opencode models are disabled. *)
+  let catalog_refresh_apply = ref (fun _raw -> ()) in
   let compute_catalog () =
     let started = Unix.gettimeofday () in
-    let raw = load_catalog paths in
+    let raw =
+      load_catalog
+        ~on_refresh:(fun raw -> !catalog_refresh_apply raw)
+        paths
+    in
     Tui_wiring.timing_log "catalog.fetch_decode" started;
     let started = Unix.gettimeofday () in
     let base = Models_catalog.prepare raw in
@@ -2400,6 +2581,14 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
       config_wire;
     }
   in
+  catalog_refresh_apply :=
+    (fun raw ->
+      let base =
+        fst
+          (Models_catalog.apply_config (Models_catalog.prepare raw) config)
+      in
+      catalog_base := base;
+      ctx.catalog <- finalize_catalog base);
   let apply_server_plugins () =
     let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
       load_server_plugins agents !catalog_base
@@ -6485,7 +6674,13 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         ?media_handler:hooks.media_handler
         ~tool_output:ctx.config_wire.Config_wire.tool_output
         ~shell_select:ctx.config_wire.Config_wire.shell ~agent_id
-        ~home:(Global_paths.current ()).home ()
+        ~home:(Global_paths.current ()).home
+        ~simulated_tools:
+          (simulated_permission_list (snd (simulated_tools_snapshot ())))
+        ?simulated_handler:
+          (simulated_dynamic_handler ~session_id:session.id ~agent_id
+             ~message_id:"" ~progress:(fun _ -> ()))
+        ()
     in
     let handler =
       Codemode_exec.registry_handler
@@ -6775,8 +6970,9 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
     | None -> false
   in
   let policy = Permission.from_rules [ agent.Agent.permissions ] in
+  let simulated_snapshot, simulated_tools = simulated_tools_snapshot () in
   let tools =
-    Runner_provider.model_tools ~mode ~wait
+    Runner_provider.model_tools ~mode ~wait ~simulated:simulated_tools
       ?model:
         (if model.Message.id = "" then None
          else
@@ -7020,6 +7216,16 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ~shell_select:ctx.config_wire.Config_wire.shell
                 ~agent_id:agent.Agent.id
                 ~home:(Global_paths.current ()).home
+                ~simulated_tools:
+                  (simulated_permission_list simulated_tools)
+                ?simulated_handler:
+                  (simulated_handler_of simulated_snapshot
+                     ~session_id:session.Session.id ~agent_id
+                     ~message_id:""
+                     ~progress:(fun metadata ->
+                       emit
+                         (Turn.Tool_progress
+                            { id = "simulated"; metadata })))
                 ?ends_turn_tool:
                   (Option.map (fun _ -> "structured_output") structured)
                 ?structured_output:
