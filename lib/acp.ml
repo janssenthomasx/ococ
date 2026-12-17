@@ -2046,16 +2046,49 @@ let resume_session server params =
   | Ok attached ->
       Ok (obj [ ("configOptions", arr (server.config_options attached)) ])
 
+(* session/fork: a new root session carrying a copy of the source
+   history (fresh message ids, fork boundary recorded), inheriting
+   project/location/agent/model. An empty child session made the
+   model answer the follow-up with no context at all. *)
 let fork_session server params =
   match get_existing server params with
   | Error e -> Error e
   | Ok source -> (
+      let parent = source.session in
       match
-        Session_store.create server.store
-          ~parentID:source.session.Session.id ()
+        Session_store.create server.store ?agent:parent.Session.agent
+          ?model:parent.Session.model
+          ?title:(Session_deep.fork_title parent.Session.title)
+          ~projectID:parent.Session.projectID
+          ~location:parent.Session.location ?subpath:parent.Session.subpath
+          ?metadata:parent.Session.metadata
+          ?permissions:parent.Session.permissions ()
       with
       | Error _ -> Error (from_unknown ())
       | Ok forked ->
+          let history =
+            Session.history parent |> List.filter Session_deep.is_settled
+          in
+          let event_id = Message.create_id () in
+          List.iteri
+            (fun seq message ->
+              ignore
+                (Session.add_message forked
+                   (Session_deep.copy_message
+                      (Printf.sprintf "%s_%d" event_id seq)
+                      message)))
+            history;
+          (match List.rev history with
+           | last :: _ ->
+               forked.Session.fork <-
+                 Some
+                   {
+                     Session.sessionID = parent.Session.id;
+                     boundary_type = "through";
+                     boundary_messageID = Message.id last;
+                   }
+           | [] -> ());
+          Session.touch forked;
           let attached =
             attach server forked source.cwd source.additional_directories
           in

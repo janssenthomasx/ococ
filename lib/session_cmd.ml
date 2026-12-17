@@ -424,7 +424,17 @@ let import_into store text =
           | [] -> false
           | id :: rest -> List.mem id seen || has_dup (id :: seen) rest
         in
-        if has_dup [] ids then
+        (* Message ids are global: importing ids already owned by
+           another session would make id-keyed prompt/message
+           lookups resolve across conversations. *)
+        let owned_elsewhere =
+          Session_store.list store ~limit:max_int ()
+          |> List.exists (fun session ->
+                 Session.history session
+                 |> List.exists (fun message ->
+                        List.mem (Message.id message) ids))
+        in
+        if has_dup [] ids || owned_elsewhere then
           Error
             (Printf.sprintf "Session messages already exist: %s" session_id)
         else

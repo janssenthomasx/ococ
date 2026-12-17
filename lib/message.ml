@@ -405,10 +405,10 @@ let assistant ?id ?metadata ?credentialID ?finish ?rawFinish ?cost ?tokens
       time_completed;
     }
 
-let assistant_text ?metadata ?credentialID ?finish ?cost ?tokens ~agent
-    ~model text =
-  assistant ?metadata ?credentialID ?finish ?cost ?tokens ~agent ~model
-    [ Text { text; native = None } ]
+let assistant_text ?metadata ?credentialID ?finish ?cost ?tokens
+    ?time_completed ~agent ~model text =
+  assistant ?metadata ?credentialID ?finish ?cost ?tokens ?time_completed
+    ~agent ~model [ Text { text; native = None } ]
 
 let idle ?metadata ?error outcome =
   Idle { base = base ?metadata (); outcome; error }

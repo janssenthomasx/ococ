@@ -135,7 +135,8 @@ let record_turn_failure ?agent ?model ?error session message =
   in
   ignore
     (add_message session
-       (Message.assistant ~agent ~model ~finish:"error" ~error []));
+       (Message.assistant ~agent ~model ~finish:"error" ~error
+          ~time_completed:(Message.now_ms ()) []));
   ignore (add_message session (Message.idle ~error "failed"));
   (* session-view execution terminal: idle advances strictly. *)
   let now = Message.now_ms () in
@@ -159,7 +160,10 @@ let add_assistant ?agent ?model session text =
         Option.value session.model
           ~default:{ Message.id = ""; providerID = ""; variant = None }
   in
-  ignore (add_message session (Message.assistant_text ~agent ~model text))
+  ignore
+    (add_message session
+       (Message.assistant_text ~agent ~model
+          ~time_completed:(Message.now_ms ()) text))
 
 let history session =
   match session.history_cache with

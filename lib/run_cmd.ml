@@ -651,17 +651,49 @@ type target = {
   model : Message.model_ref option;
 }
 
+(* Fork (session-target.ts + Session.fork projector): a new root
+   session inheriting project/location/agent/model, title with the
+   fork suffix, and a copy of the settled history whose messages
+   get fresh ids. Sharing the source message objects/ids made
+   id-keyed lookups (prompt idempotency, message owner) resolve to
+   the wrong conversation, and dropping project/location ran the
+   fork with another project's context. *)
 let fork_session store (source : Session.t) =
   match
     Session_store.create store ?agent:source.agent ?model:source.model
-      ?title:source.title ()
+      ?title:(Session_deep.fork_title source.title)
+      ~projectID:source.projectID ~location:source.location
+      ?subpath:source.subpath ?metadata:source.metadata
+      ?permissions:source.permissions ()
   with
   | Ok session ->
-      session.Session.messages_rev <- source.Session.messages_rev;
+      let history =
+        Session.history source |> List.filter Session_deep.is_settled
+      in
+      let event_id = Message.create_id () in
+      List.iteri
+        (fun seq message ->
+          ignore
+            (Session.add_message session
+               (Session_deep.copy_message
+                  (Printf.sprintf "%s_%d" event_id seq)
+                  message)))
+        history;
+      (match List.rev history with
+       | last :: _ ->
+           session.Session.fork <-
+             Some
+               {
+                 Session.sessionID = source.Session.id;
+                 boundary_type = "through";
+                 boundary_messageID = Message.id last;
+               }
+       | [] -> ());
+      Session.touch session;
       session
   | Error _ -> source
 
-let resolve_target store (options : options) ~explicit_model =
+let resolve_target store (options : options) ~directory ~explicit_model =
   let selected, forked_from =
     match options.session with
     | Some session_id -> (
@@ -673,10 +705,13 @@ let resolve_target store (options : options) ~explicit_model =
         | None -> (None, None))
     | None ->
         if options.continue_ then
-          (* latestSession: newest root, non-archived session in the
-             directory; the store carries no location/archived yet,
-             so this is the newest root session overall. *)
-          match Session_store.list store ~parent:Session_store.Root ~limit:50 () with
+          (* latestSession: newest root, non-archived session in
+             this directory. Continuing another project's newest
+             session fed its history to this project's prompt. *)
+          match
+            Session_store.list store ~parent:Session_store.Root
+              ~directory ~archived:false ~limit:50 ()
+          with
           | session :: _ ->
               if options.fork then
                 (Some (fork_session store session), Some session.Session.id)
@@ -708,7 +743,9 @@ let resolve_target store (options : options) ~explicit_model =
              | None -> (
                  match
                    Session_store.create store ?id:options.session ?agent
-                     ?model:selected_model ()
+                     ?model:selected_model
+                     ~location:{ Session.directory; workspaceID = None }
+                     ()
                  with
                  | Ok session -> (session, false)
                  | Error (Session_store.Not_found id) ->
@@ -916,7 +953,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                   with
                   | Error message -> fail message
                   | Ok () -> (
-                  match resolve_target store options ~explicit_model with
+                  match resolve_target store options ~directory ~explicit_model with
                   | Error message -> fail message
                   | Ok target ->
                       let session = target.session in
@@ -1347,6 +1384,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                               ignore
                                 (Session.add_message session
                                    (Message.assistant
+                                      ~time_completed:(Message.now_ms ())
                                       ~finish:
                                         (Turn.finish_reason_to_string
                                            result.Turn.finish.Turn.reason)

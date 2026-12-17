@@ -356,10 +356,18 @@ let () =
   assert (not (contains "\"type\":\"reasoning\"" (Buffer.contents out)));
   (* --- continue / session / fork resolution --- *)
   let store = Session_store.create_store () in
-  let older = Session.create ~title:"older" "ses_old" in
+  let older =
+    Session.create ~title:"older"
+      ~location:{ Session.directory = dir; workspaceID = None }
+      "ses_old"
+  in
   older.Session.time_updated <- 1000L;
   ignore (Session_store.put store older);
-  let newer = Session.create ~title:"newer" "ses_new" in
+  let newer =
+    Session.create ~title:"newer"
+      ~location:{ Session.directory = dir; workspaceID = None }
+      "ses_new"
+  in
   newer.Session.time_updated <- 2000L;
   Session.add_user newer "earlier";
   ignore (Session_store.put store newer);

@@ -583,9 +583,20 @@ let submit state =
   else if state.mode <> Shell && is_settings_command text then
     ({ state with input = ""; cursor = 0 }, Settings)
   else if state.mode <> Shell && is_new_command text then begin
-    Session.clear state.session;
+    (* /new creates a fresh session (new id, empty history); the
+       old session keeps its history in the store. Clearing the
+       same object reused the id and destroyed the old transcript,
+       so later turns/persistence conflated the two conversations.
+       Project/location and the agent/model selection carry over. *)
+    let old = state.session in
+    let fresh =
+      Session.create_new ~projectID:old.Session.projectID
+        ~location:old.Session.location ?agent:old.Session.agent
+        ?model:old.Session.model ()
+    in
     ( {
         state with
+        session = fresh;
         input = "";
         cursor = 0;
         first = true;

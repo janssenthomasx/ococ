@@ -16,6 +16,10 @@
 
 type request = {
   session_id : string;
+  (* The live session the prompt was admitted to. Transports must
+     run against this object, never a startup-captured session:
+     after /new the captured object is the old conversation. *)
+  session : Session.t;
   prompt : string;
   shell : bool;
   agent : string;
@@ -124,6 +128,7 @@ let model_ref state =
 let request_of_prompt state (prompt : Mini_service.prompt) =
   {
     session_id = Session.id state.mini.Mini.session;
+    session = state.mini.Mini.session;
     prompt = prompt.text;
     shell = prompt.shell;
     agent = state.mini.Mini.agent;
@@ -183,7 +188,8 @@ let live_message state =
   | Some turn ->
       Some
         (Message.assistant ~agent:state.mini.Mini.agent
-           ~model:(model_ref state) (Turn.content turn))
+           ~model:(model_ref state)
+           ~time_completed:(Message.now_ms ()) (Turn.content turn))
 
 (* --- turn lifecycle --- *)
 
@@ -768,8 +774,7 @@ let run ?(ask = default_ask) ?(on_frame = fun _ -> ()) state transport text =
    History is read from the session at call time, so the
    just-submitted user message and all
    settled turns are included, as the runner expects. *)
-let transport_of_runner ~config ~agent ?(system = []) session :
-    transport =
+let transport_of_runner ~config ~agent ?(system = []) () : transport =
  fun request emit _ask ->
   let runner_request : Session_runner.request =
     {
@@ -780,7 +785,7 @@ let transport_of_runner ~config ~agent ?(system = []) session :
       attempt = 1;
       last_step = false;
       system;
-      history = Session.history session;
+      history = Session.history request.session;
     }
   in
   match Runner_routing.stream ~on_event:emit config runner_request with

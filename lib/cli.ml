@@ -6563,6 +6563,7 @@ and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
                                               publisher
                                         | None -> assistant_message_id)
                                      ~agent:agent_id ~model
+                                     ~time_completed:(Message.now_ms ())
                                      ~finish:
                                        (Turn.finish_reason_to_string
                                           turn.finish.reason)
@@ -7267,6 +7268,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                            Step_finish/Step_start pair below. *)
                         let partial =
                           Message.assistant ~agent:agent_id ~model
+                            ~time_completed:(Message.now_ms ())
                             ~finish:"error"
                             ~error:(session_error error.error)
                             (Turn.content
@@ -7421,6 +7423,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
               in
               let assistant =
                 Message.assistant ~agent:agent.id ~model
+                  ~time_completed:(Message.now_ms ())
                   ~finish:
                     (Turn.finish_reason_to_string turn.finish.reason)
                   ~tokens:turn.tokens settled_content
@@ -8346,12 +8349,26 @@ let mini_live_terminal ctx ~options session =
                     }
                 | None -> options)
           in
+          (* The turn runs against the session the prompt was
+             admitted to (request.session), never the startup
+             session: after /new the startup object is the old
+             conversation, and running it fed the old history
+             (without the new prompt) to the model. Register the
+             live object so id-keyed lookups find a /new session,
+             and persist it once the turn settles. *)
           let transport (request : Mini_live.request) emit ask =
             Mini_live.set_structured_error None;
-            match
+            let session = request.Mini_live.session in
+            ignore (Session_store.put ctx.store session);
+            session.Session.agent <- Some request.agent;
+            (if request.Mini_live.model.Message.id <> "" then
+               session.Session.model <- Some request.Mini_live.model);
+            let result =
               stream_turn ~ask ctx ~session ~agent_id:request.agent
                 ~model:request.Mini_live.model ~emit
-            with
+            in
+            persist_session ctx session;
+            match result with
             | Ok () -> Ok ()
             | Error message ->
                 Mini_live.set_structured_error
@@ -8594,23 +8611,75 @@ let mini_command args =
                  Mini.fail "opencode mini requires a TTY stdout"
                else
                let ctx = load_context () in
-               let session =
+               (* Session target (mini.ts/session-target.ts):
+                  --session resumes or creates that id, --continue
+                  resumes the newest root non-archived session in
+                  this directory, --fork copies the target history
+                  into a new session before continuing (a missing
+                  fork target is an error, not a fresh session). *)
+               let fork = has_bool parsed "--fork" in
+               let session_result =
                  match value_of parsed "--session" with
                  | Some id -> (
                      match Session_store.get ctx.store id with
-                     | Some session -> session
-                     | None -> Session.create id)
+                     | Some session ->
+                         Ok
+                           (if fork then Run_cmd.fork_session ctx.store session
+                            else session)
+                     | None ->
+                         if fork then Error "Session not found"
+                         else
+                           Ok
+                             (Session_store.put ctx.store
+                                (Session.create
+                                   ~location:
+                                     {
+                                       Session.directory = Sys.getcwd ();
+                                       workspaceID = None;
+                                     }
+                                   id)))
                  | None ->
                      if has_bool parsed "--continue" || has_bool parsed "-c"
                      then
                        match
                          Session_store.list ctx.store
-                           ~parent:Session_store.Root ~limit:1 ()
+                           ~parent:Session_store.Root
+                           ~directory:(Sys.getcwd ()) ~archived:false
+                           ~limit:1 ()
                        with
-                       | session :: _ -> session
-                       | [] -> Session.create_new ()
-                     else Session.create_new ()
+                       | session :: _ ->
+                           Ok
+                             (if fork then
+                                Run_cmd.fork_session ctx.store session
+                              else session)
+                       | [] ->
+                           if fork then Error "Session not found"
+                           else
+                             Ok
+                               (Session_store.put ctx.store
+                                  (Session.create_new
+                                     ~location:
+                                       {
+                                         Session.directory = Sys.getcwd ();
+                                         workspaceID = None;
+                                       }
+                                     ()))
+                     else
+                       Ok
+                         (Session_store.put ctx.store
+                            (Session.create_new
+                               ~location:
+                                 {
+                                   Session.directory = Sys.getcwd ();
+                                   workspaceID = None;
+                                 }
+                               ()))
                in
+               match session_result with
+               | Error message ->
+                   close_context ctx;
+                   Mini.fail message
+               | Ok session ->
                let options =
                  {
                    Mini.default_options with
