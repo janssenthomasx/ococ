@@ -2,8 +2,10 @@
    (load / loadFile / loadDirectory / parseInfo), config/variable.ts
    ({env:VAR} and {file:path} substitution) and the legacy half of
    config/normalize.ts. Linux only: no macOS MDM preferences, no
-   Windows registry, no wellknown/integration documents, no project
-   overlay, no watching.
+   Windows registry, no wellknown/integration documents, no
+   watching. The project overlay (config/discovery.ts overlay)
+   loads after the repo project directories when the
+   project_overlay flag resolves on from everything but itself.
 
    Entry order, lowest to highest priority, as in the original:
    managed policies (system directory, reversed), global directory,
@@ -2737,6 +2739,66 @@ let load_directory ?getenv ~home directory =
   in
   (entries @ [ Directory directory ], diagnostics, references)
 
+(* FlagResolve for project_overlay only (flag/resolve.ts): env
+   OPENCODE_FLAGS override, then the last experimental document,
+   then all/all_flags, then the channel default (on in local/dev,
+   off in releases). Channel is the embedded latest here. *)
+let project_overlay_enabled ?getenv entries =
+  let getenv = Option.value getenv ~default:Sys.getenv_opt in
+  let overrides = Option.value (getenv "OPENCODE_FLAGS") ~default:"" in
+  let env =
+    String.split_on_char ',' overrides
+    |> List.map String.trim
+    |> List.filter (fun item -> item <> "")
+    |> List.map (fun item ->
+           if item.[0] = '-' then
+             (String.sub item 1 (String.length item - 1), false)
+           else (item, true))
+    |> List.rev
+  in
+  let experimental_of = function
+    | Document { info; _ } -> List.assoc_opt "experimental" info.Config.extra
+    | Directory _ -> None
+  in
+  let last_experimental =
+    List.fold_left
+      (fun acc entry ->
+        match experimental_of entry with
+        | Some _ as value -> value
+        | None -> acc)
+      None entries
+  in
+  let all_flags =
+    List.fold_left
+      (fun acc entry ->
+        match experimental_of entry with
+        | Some experimental -> (
+            match Json.find "all_flags" experimental with
+            | Some (Json.Bool flag) -> flag
+            | _ -> acc)
+        | None -> acc)
+      false entries
+  in
+  let override =
+    match List.assoc_opt "project_overlay" env with
+    | Some _ as value -> value
+    | None -> if List.assoc_opt "all" env = Some true then Some true else None
+  in
+  match override with
+  | Some enabled -> enabled
+  | None -> (
+      let configured =
+        match last_experimental with
+        | Some experimental -> (
+            match Json.find "project_overlay" experimental with
+            | Some (Json.Bool flag) -> Some flag
+            | _ -> None)
+        | None -> None
+      in
+      match configured with
+      | Some enabled -> enabled
+      | None -> all_flags)
+
 let load ?getenv ?content ~(paths : Global_paths.t)
     ~(sources : Config_discovery.sources) ~start () =
   let home = paths.home in
@@ -2818,9 +2880,29 @@ let load ?getenv ?content ~(paths : Global_paths.t)
         Option.to_list
           (Option.map (fun info -> Document { path = None; info }) info)
   in
+  (* Project overlay: <global config>/project/<project-id>, read
+     like an extra .opencode directory ranking above the repo's
+     own, below inline content and managed settings. Resolved
+     from everything but the overlay itself; a missing overlay
+     directory still contributes its Directory entry so later
+     creation is picked up on reload. *)
+  let overlay_entries =
+    let below =
+      managed_policies @ global_entries @ explicit @ direct @ project
+    in
+    if
+      project_overlay_enabled ?getenv
+        (below @ content_entries @ managed_settings)
+    then
+      let directory =
+        join (join paths.config "project") (Project_id.resolve start)
+      in
+      collect (load_directory ?getenv ~home directory)
+    else []
+  in
   let entries =
     managed_policies @ global_entries @ explicit @ direct @ project
-    @ content_entries @ managed_settings
+    @ overlay_entries @ content_entries @ managed_settings
   in
   let config =
     Config.merge

@@ -76,3 +76,67 @@ let start_session_search ~flags ~start =
   on_changes flags (fun keys ->
       if List.mem "sqlite_fts" keys then apply ());
   apply ()
+
+(* --- plugin/internal.ts flag-gated built-in tools ---
+   Dev/local channels turn flagged tools on with no config, todo
+   stays opt-in only. Direct (model-visible) tools hide shell
+   under full Code Mode and websearch likewise; cancel stays
+   top-level. A config edit rebuilds the gated set once per
+   changed flag snapshot; unrelated edits rebuild nothing. *)
+
+type gated_tools = {
+  registered : string list;
+  direct : string list;
+}
+
+let gated_tools_of_flags flags =
+  let enabled key =
+    match List.assoc_opt key flags with
+    | Some state -> state.Server_seed.enabled
+    | None -> false
+  in
+  let full_codemode = enabled "full_codemode" in
+  let registered =
+    [ "shell"; "opencode_session_interrupt" ]
+    @ (if enabled "artifacts" then [ "opencode_artifact_create" ] else [])
+    @ (if enabled "todo" then [ "todowrite" ] else [])
+    @ (if full_codemode then [ "cancel" ] else [])
+    @ [ "websearch"; "generate_image"; "generate_video"; "automation" ]
+  in
+  let direct =
+    List.filter
+      (fun name ->
+        name <> "opencode_session_interrupt"
+        && name <> "generate_image" && name <> "generate_video"
+        && name <> "automation"
+        && not (full_codemode && (name = "shell" || name = "websearch")))
+      registered
+  in
+  { registered; direct }
+
+(* One rebuild per changed snapshot: returns the new snapshot and
+   whether the gated tools must rebuild. *)
+let gated_snapshot_changed previous next =
+  let keys =
+    [
+      "todo";
+      "artifacts";
+      "full_codemode";
+      "codemode_wait";
+      "env_secrets";
+      "sqlite_fts";
+      "machines";
+      "home_memory";
+      "project_overlay";
+      "opencode_api";
+    ]
+  in
+  List.exists
+    (fun key ->
+      let value flags =
+        match List.assoc_opt key flags with
+        | Some state -> state.Server_seed.enabled
+        | None -> false
+      in
+      value previous <> value next)
+    keys

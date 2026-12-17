@@ -1110,6 +1110,19 @@ let strip_hosted_overlay overlay =
    around stream and clear it after. *)
 let output_cap : int option ref = ref None
 
+(* plugin/verbosity.ts hook: known OpenAI Responses models default
+   textVerbosity low unless options/settings/variant set it. *)
+let text_verbosity_of resolved settings overlay =
+  match
+    RP.generation_string [ "textVerbosity"; "verbosity" ] settings overlay
+  with
+  | Some _ as value -> value
+  | None ->
+      Verbosity.default ~package:resolved.package
+        ~model_id:resolved.model.model_id ~options:overlay ~settings
+        ~variant_settings:
+          (Option.bind resolved.variant (fun v -> v.settings))
+
 let body_of config (request : Session_runner.request) resolved =
   let settings = resolved.settings in
   let overlay = resolved.body_overlay in
@@ -1274,9 +1287,7 @@ let body_of config (request : Session_runner.request) resolved =
             reasoning_effort = frozen_effort;
             reasoning_summary =
               RP.generation_string [ "reasoningSummary" ] settings overlay;
-            text_verbosity =
-              RP.generation_string [ "textVerbosity"; "verbosity" ] settings
-                overlay;
+            text_verbosity = text_verbosity_of resolved settings overlay;
             service_tier =
               RP.generation_string [ "serviceTier" ] settings overlay;
             truncation =
@@ -1574,8 +1585,7 @@ let body_of config (request : Session_runner.request) resolved =
                 reasoning_summary =
                   RP.generation_string [ "reasoningSummary" ] settings overlay;
                 text_verbosity =
-                  RP.generation_string [ "textVerbosity"; "verbosity" ]
-                    settings overlay;
+                  text_verbosity_of resolved settings overlay;
                 service_tier =
                   RP.generation_string [ "serviceTier" ] settings overlay;
                 truncation =

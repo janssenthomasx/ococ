@@ -302,6 +302,11 @@ type context = {
      cached codemode host adopts the current turn's surface. *)
   mutable progress :
     (id:string -> (string * Message.json) list -> unit) option;
+  (* plugin/plan.ts execute.after: the plan agent's blocked
+     edit/write/patch failures are rewritten with the Plan
+     directory. [agent_id] is the turn agent, [home] Global.home. *)
+  agent_id : string option;
+  home : string option;
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
@@ -313,7 +318,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
     ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
     ?shell_env ?redactor ?media_handler ?tool_output ?shell_select ?progress
-    () =
+    ?agent_id ?home () =
   {
     cwd;
     session_id;
@@ -342,6 +347,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     tool_output;
     shell_select;
     progress;
+    agent_id;
+    home;
   }
 
 let format_file context path =
@@ -1598,7 +1605,19 @@ let execute_call_inner context call =
                  name))
   with
   | Blocked_call blocked ->
-      failed call "permission.rejected" (Permission.blocked_message blocked)
+      (* plugin/plan.ts: only the plan agent's edit/write/patch
+         permission blocks are rewritten; other failures keep
+         their message. *)
+      let message =
+        match (context.agent_id, context.home) with
+        | Some "plan", Some home
+          when List.mem call.name [ "edit"; "write"; "patch" ] ->
+            Printf.sprintf
+              "Cannot use %s to modify files outside the Plan directory: %s"
+              call.name (Agent.plan_directory ~home)
+        | _ -> Permission.blocked_message blocked
+      in
+      failed call "permission.rejected" message
   | Corrected_call feedback -> failed call "permission.rejected" feedback
   | Declined_call -> settle call Declined
   | exn -> failed call "tool.execution" (Printexc.to_string exn)

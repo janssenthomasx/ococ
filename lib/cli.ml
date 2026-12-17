@@ -6262,7 +6262,8 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         ?namespace_handler:hooks.namespace_handler
         ?media_handler:hooks.media_handler
         ~tool_output:ctx.config_wire.Config_wire.tool_output
-        ~shell_select:ctx.config_wire.Config_wire.shell ()
+        ~shell_select:ctx.config_wire.Config_wire.shell ~agent_id
+        ~home:(Global_paths.current ()).home ()
     in
     let handler =
       Codemode_exec.registry_handler
@@ -6795,6 +6796,8 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ?media_handler:hooks.media_handler
                 ~tool_output:ctx.config_wire.Config_wire.tool_output
                 ~shell_select:ctx.config_wire.Config_wire.shell
+                ~agent_id:agent.Agent.id
+                ~home:(Global_paths.current ()).home
                 ?ends_turn_tool:
                   (Option.map (fun _ -> "structured_output") structured)
                 ?structured_output:
