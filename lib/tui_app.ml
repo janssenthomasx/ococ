@@ -134,6 +134,9 @@ type state = {
   screens : Tui_screens.data;
   toast_queue : Tui_screens.toast_queue;
   screen_scroll : int;
+  transcript_offset : int option;
+  (* routes/session scrollbox: None = sticky bottom, Some n =
+     n lines from the transcript top (independent scroll state) *)
   update_active : int;
   image_index : int;
   image_failed : bool;
@@ -392,6 +395,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       screens;
       toast_queue = Tui_screens.toast_empty;
       screen_scroll = 0;
+      transcript_offset = None;
       update_active = 0;
       image_index = 0;
       image_failed = false;
@@ -688,6 +692,68 @@ let cycle_agent state =
       ( { state with live = { state.live with app = { app with tui } } },
         Agent_selected agent )
 
+
+(* --- transcript scroll (routes/session scrollbox) ---
+   Sticky-bottom scrollbox: scrolling away from the bottom
+   unsticks (Some offset from the top), returning to the bottom
+   re-sticks (None). Command steps (config/keybind.ts):
+   session.page.up/down move viewport height/2,
+   session.half.page.up/down height/4, session.line.up/down 1,
+   session.first top, session.last bottom (toBottom). *)
+let transcript_bottom_height ~width ~height state =
+  let autocomplete =
+    match state.input.autocomplete with
+    | None -> 0
+    | Some ac ->
+        if ac.options = [] then 1 else min 10 (List.length ac.options)
+  in
+  let composer =
+    List.length (Tui_sidebar.render_composer ~width state.composer)
+  in
+  let max_lines = max 6 (height / 3) in
+  let prompt_text =
+    if state.input.text = "" then 1
+    else
+      min max_lines
+        (List.length (String.split_on_char '\n' state.input.text))
+  in
+  autocomplete + composer + prompt_text + 2 + 1
+
+let transcript_metrics state =
+  let width = (layout state).content_width in
+  let height = height state in
+  let total =
+    List.length
+      (Tui_live.transcript_lines ~width ~height state.live)
+  in
+  let view =
+    max 1 (height - transcript_bottom_height ~width ~height state)
+  in
+  let max_offset = max 0 (total - view) in
+  let offset =
+    match state.transcript_offset with
+    | None -> max_offset
+    | Some offset -> max 0 (min offset max_offset)
+  in
+  (total, view, max_offset, offset)
+
+let set_transcript_offset state offset =
+  let _, _, max_offset, _ = transcript_metrics state in
+  let offset = max 0 (min offset max_offset) in
+  {
+    state with
+    transcript_offset =
+      (if offset >= max_offset then None else Some offset);
+  }
+
+let move_transcript state delta =
+  let _, _, _, offset = transcript_metrics state in
+  set_transcript_offset state (offset + delta)
+
+let transcript_first state = set_transcript_offset state 0
+
+let transcript_last state = { state with transcript_offset = None }
+
 (* Command dispatch: commands this layer can perform itself
    (dialogs, sidebar, composer, theme, exit, editor) are done;
    everything else is returned for the caller, as Tui_live does. *)
@@ -747,6 +813,34 @@ let rec dispatch_command state command =
   | "agent.cycle" -> cycle_agent state
   | "prompt.editor" ->
       (state, Open_editor (Tui_input.expanded_text state.input))
+  | "session.toggle.scrollbar" ->
+      (* session.toggle.scrollbar: flip config session.scrollbar
+         (default false), persist via Setting_changed, clear the
+         dialog (routes/session command run) *)
+      let next = not state.screens.session_scrollbar in
+      ( close_dialog
+          {
+            state with
+            screens =
+              { state.screens with session_scrollbar = next };
+          },
+        Setting_changed ("session.scrollbar", Tui_dialogs.SBool next) )
+  | "session.page.up" ->
+      let _, view, _, _ = transcript_metrics state in
+      (move_transcript state (-(max 1 (view / 2))), Continue)
+  | "session.page.down" ->
+      let _, view, _, _ = transcript_metrics state in
+      (move_transcript state (max 1 (view / 2)), Continue)
+  | "session.half.page.up" ->
+      let _, view, _, _ = transcript_metrics state in
+      (move_transcript state (-(max 1 (view / 4))), Continue)
+  | "session.half.page.down" ->
+      let _, view, _, _ = transcript_metrics state in
+      (move_transcript state (max 1 (view / 4)), Continue)
+  | "session.line.up" -> (move_transcript state (-1), Continue)
+  | "session.line.down" -> (move_transcript state 1, Continue)
+  | "session.first" -> (transcript_first state, Continue)
+  | "session.last" -> (transcript_last state, Continue)
   | _ -> (state, Command command)
 
 and dispatch_slash state name =
@@ -2584,6 +2678,15 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                         | None -> (state, Continue))
                    | None -> (state, Continue))))
        | None, None -> (
+           match kind with
+           | `Press (`Scroll direction) ->
+               (* transcript scrollbox wheel: independent scroll
+                  state, unsticks from the bottom *)
+               let delta =
+                 match direction with `Down -> 3 | `Up -> -3
+               in
+               (move_transcript state delta, Continue)
+           | _ -> (
            (* toast hover pauses, click activates (ui/toast.tsx) *)
            match Tui_pixel.toast_box ~theme ~width:w state.toast_queue with
            | Some (tx, ty, tw, th)
@@ -2618,7 +2721,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                      Tui_screens.toast_resume
                        ~now_ms:(now *. 1000.0) state.toast_queue;
                  },
-                 Continue ))))
+                 Continue )))))
   | `Paste `Start ->
       let app = state.live.app in
       ( { state with
@@ -3139,7 +3242,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
               match tab_key_of_event event with
               | Some key -> step_tabs_key state key
               | None ->
-                  if
+                  if event = `Key (`Page `Up, []) then
+                    dispatch_command state "session.page.up"
+                  else if event = `Key (`Page `Down, []) then
+                    dispatch_command state "session.page.down"
+                  else if
                     Tui_notty.is_ctrl 'p' event
                     && state.input.autocomplete = None
                   then (open_dialog state Palette, Continue)
@@ -3292,8 +3399,10 @@ let content_lines ?color ~width ~height state =
   else
     let len = List.length live_lines in
     let footer = if len = 0 then Tui.pad width "" else List.nth live_lines (len - 1) in
+    (* independent transcript scroll state: full unsliced body,
+       windowed by transcript_offset (None = sticky bottom) *)
     let body =
-      List.filteri (fun i _ -> i < len - 4) live_lines
+      Tui_live.transcript_lines ?color ~width ~height state.live
     in
     let bottom =
       autocomplete_lines ?color ~width state
@@ -3305,7 +3414,15 @@ let content_lines ?color ~width ~height state =
     let body =
       let len = List.length body in
       if len > body_height then
-        List.filteri (fun i _ -> i >= len - body_height) body
+        let max_offset = len - body_height in
+        let offset =
+          match state.transcript_offset with
+          | None -> max_offset
+          | Some offset -> max 0 (min offset max_offset)
+        in
+        List.filteri
+          (fun i _ -> i >= offset && i < offset + body_height)
+          body
       else
         body
         @ List.init (body_height - len) (fun _ -> Tui.pad width "")
@@ -3501,7 +3618,8 @@ let image_of_state state =
   | Some (Shell_output, _) -> (
       match state.screens.shell_view with
       | Some view ->
-          Tui_pixel.shell_image ~base:(base ()) ~theme ~width ~height
+          Tui_pixel.shell_image ~base:(base ())
+            ~new_designs:(new_designs state) ~theme ~width ~height
             ~offset:state.screen_scroll ~copied:state.shell_copied view
       | None ->
           Tui_pixel.panel_image ~base:(base ()) ~theme ~width ~height
@@ -3556,28 +3674,16 @@ let image_of_state state =
                  viewport paddingRight 1), thumb bottom-anchored
                  like the sticky scrollbox *)
               let layout = layout_of ~width state in
-              let live_lines =
-                Tui_live.render_lines ~width:layout.content_width ~height
-                  state.live
+              let total, view, _max_offset, offset =
+                transcript_metrics state
               in
-              let total = max 0 (List.length live_lines - 4) in
-              let bottom =
-                List.length (autocomplete_lines ~width:layout.content_width state)
-                + List.length
-                    (Tui_sidebar.render_composer
-                       ~width:layout.content_width state.composer)
-                + List.length
-                    (prompt_lines ~width:layout.content_width ~height state)
-                + 1
-              in
-              let view = max 1 (height - bottom) in
               if total <= view then base
               else
                 Tui_pixel.overlay
                   ~x:(layout.tabs_width + layout.content_width - 1)
                   ~y:0
                   (Tui_pixel.scrollbar_image ~theme ~height:view ~total
-                     ~view ~offset:(total - view))
+                     ~view ~offset)
                   base
           in
           Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered

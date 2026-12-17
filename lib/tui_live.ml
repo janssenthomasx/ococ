@@ -418,6 +418,38 @@ let tick ?(now = Unix.gettimeofday ()) state =
 
 (* --- rendering --- *)
 
+(* Full transcript body lines (routes/session scrollbox content):
+   every history message plus the live turn, unsliced. The app
+   layer windows these by its independent transcript scroll
+   offset; [render_lines] below keeps the sticky-bottom slice. *)
+let transcript_lines ?color ~width ~height state =
+  let width = max 1 width and height = max 1 height in
+  let tui = state.app.tui in
+  let color = Option.value color ~default:tui.color_enabled in
+  let history = Session.history tui.session in
+  if history = [] && state.phase = Idle then
+    (* home: logo + prompt, exactly the shell rendering *)
+    Tui.render_lines ~color ~width ~height tui
+    |> List.filteri (fun i _ -> i < max 0 (height - 4))
+  else
+    Tui_message.render_messages ~color ~theme:tui.theme
+      ~frame:state.frame ~width history
+    @ (match live_message state with
+       | None -> []
+       | Some message ->
+           (* live parts only; the agent/model footer settles
+              with the completed message *)
+           let lines =
+             Tui_message.message_lines ~color ~theme:tui.theme
+               ~frame:state.frame ~width message
+           in
+           List.filteri (fun i _ -> i < List.length lines - 1) lines
+           @ [
+               "   "
+               ^ Tui_message.spinner_line ~color ~theme:tui.theme
+                   ~frame:state.frame "";
+             ])
+
 let render_lines ?color ~width ~height state =
   let width = max 1 width and height = max 1 height in
   let tui = state.app.tui in
@@ -425,31 +457,7 @@ let render_lines ?color ~width ~height state =
   match state.app.dialog with
   | Some dialog -> Tui_dialog.render_lines ~width ~height dialog
   | None ->
-      let history = Session.history tui.session in
-      let body =
-        if history = [] && state.phase = Idle then
-          (* home: logo + prompt, exactly the shell rendering *)
-          Tui.render_lines ~color ~width ~height tui
-          |> List.filteri (fun i _ -> i < max 0 (height - 4))
-        else
-          Tui_message.render_messages ~color ~theme:tui.theme
-            ~frame:state.frame ~width history
-          @ (match live_message state with
-             | None -> []
-             | Some message ->
-                 (* live parts only; the agent/model footer settles
-                    with the completed message *)
-                 let lines =
-                   Tui_message.message_lines ~color ~theme:tui.theme
-                     ~frame:state.frame ~width message
-                 in
-                 List.filteri (fun i _ -> i < List.length lines - 1) lines
-                 @ [
-                     "   "
-                     ^ Tui_message.spinner_line ~color ~theme:tui.theme
-                         ~frame:state.frame "";
-                   ])
-      in
+      let body = transcript_lines ~color ~width ~height state in
       let bottom =
         match state.permission with
         | Some _ -> permission_lines ~color ~width state

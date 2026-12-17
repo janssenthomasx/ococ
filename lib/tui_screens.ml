@@ -951,6 +951,147 @@ let error_panel ?theme ?color_enabled ~copied ~width ~offset details =
       ]
     lines
 
+(* ---------- DialogGoUpsell (component/dialog-go-upsell.tsx) ---------- *)
+
+let go_url = "https://opencode.ai/go"
+let go_upsell_title = "Free limit reached"
+let go_upsell_body =
+  [
+    "You've used today's free messages.";
+    "OpenCode Go gives you reliable access to the best open-source \
+     models for $10/month.";
+  ]
+
+(* ACTIONS order; the dialog opens with subscribe selected *)
+let go_upsell_actions = [ "don't show again"; "dismiss"; "subscribe" ]
+
+type go_upsell_attempt = {
+  go_url : string;
+  go_instructions : string option;
+}
+
+(* OAUTH_CODE /[A-Z0-9]{4}-[A-Z0-9]{4,5}/ in the instructions
+   switches the copy action from copy link to copy code *)
+let go_upsell_has_code instructions =
+  let is_code_char c =
+    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+  in
+  let n = String.length instructions in
+  let run i =
+    let rec go j = if j < n && is_code_char instructions.[j] then go (j + 1) else j in
+    go i - i
+  in
+  let rec search i =
+    if i >= n then false
+    else if is_code_char instructions.[i] then
+      let first = run i in
+      if
+        first >= 4 && i + first < n && instructions.[i + first] = '-'
+        && (let second = run (i + first + 1) in second >= 4 && second <= 5)
+      then true
+      else search (i + first)
+    else search (i + 1)
+  in
+  search 0
+
+(* ---------- DialogWorkspaceFileChanges ---------- *)
+
+type workspace_file_change = {
+  change_file : string;
+  change_status : string; (* added / deleted / modified *)
+  change_additions : int;
+  change_deletions : int;
+}
+
+let workspace_file_changes_title = "File Changes Found"
+let workspace_file_changes_message =
+  "Do you want to move these changes with the session?"
+
+let workspace_change_status_label = function
+  | "added" -> "A"
+  | "deleted" -> "D"
+  | _ -> "M"
+
+(* ---------- /btw Answer (feature-plugins/prompt/btw.tsx) ---------- *)
+
+let btw_title = "/btw"
+let btw_max_height ~terminal_height =
+  max 8 (terminal_height * 60 / 100)
+
+(* ---------- GoalDialog (feature-plugins/prompt/goal.tsx) ---------- *)
+
+type goal_status = Goal_active | Goal_paused | Goal_complete
+
+type goal_view = {
+  goal_objective : string;
+  goal_status : goal_status;
+  goal_reason : string option;
+}
+
+let goal_title = "Goal"
+
+let goal_status_label = function
+  | Goal_active -> "Active"
+  | Goal_paused -> "Paused"
+  | Goal_complete -> "Met"
+
+(* actions(): pause/resume by status, clear always *)
+let goal_actions = function
+  | Goal_active -> [ ("pause", "p"); ("clear", "x") ]
+  | Goal_paused -> [ ("resume", "r"); ("clear", "x") ]
+  | Goal_complete -> [ ("clear", "x") ]
+
+let goal_max_height ~terminal_height =
+  max 3
+    (min (terminal_height * 60 / 100)
+       (terminal_height
+        - int_of_float (Float.ceil (float_of_int terminal_height /. 4.0))
+        - 8))
+
+(* ---------- DialogExecute (routes/session/dialog-execute.tsx) ---------- *)
+
+type execute_copy = Execute_copy_code | Execute_copy_output
+
+type execute_view = {
+  execute_code : string option;
+  execute_output : string option;
+  execute_status : string;
+  execute_failed : bool;
+  execute_completed : bool;
+}
+
+let execute_title = "execute"
+let execute_max_height ~terminal_height =
+  max 3 (terminal_height * 70 / 100 - 6)
+
+let execute_copy_action ~copied kind =
+  let name =
+    match kind with Execute_copy_code -> "code" | Execute_copy_output -> "output"
+  in
+  if copied = Some kind then ("✓ copied", "")
+  else
+    ( "copy " ^ name,
+      match kind with Execute_copy_code -> "c" | Execute_copy_output -> "o" )
+
+(* ---------- DialogAlert / export (ui/dialog-alert.tsx,
+   ui/dialog-export-options.tsx, ui/dialog-export-result.tsx) ---------- *)
+
+type export_format = Export_markdown | Export_json
+type export_location = Export_project | Export_temp
+
+type export_options = {
+  export_format : export_format;
+  export_location : export_location;
+  export_thinking : bool;
+  export_tools : bool;
+  export_sanitize : bool;
+  (* legacy focus: markdown/json/thinking/tools/sanitize/copy/export *)
+  export_active : string;
+}
+
+let export_title = "Export session"
+let export_result_title = "Session exported"
+
 (* ---------- Toast (ui/toast.tsx) ---------- *)
 
 type toast_variant = Toast_info | Toast_success | Toast_warning | Toast_error

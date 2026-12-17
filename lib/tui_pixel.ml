@@ -324,16 +324,23 @@ let footer_band_image ~theme ~box_width ?children ?(secondary = [])
    gap 2 between items and groups, title base / key muted;
    secondary stacks in a column when the terminal is narrow
    (width < 60). [width] is the row width inside the inset. *)
-let legacy_footer_image ~theme ~width ?(terminal_width = width)
+let legacy_footer_actions_image ~theme ~width ?(terminal_width = width)
     ?(secondary = []) ?(primary = []) () =
   let bg = theme.Tui_theme.dialog_background_base in
-  let item (title, key) =
+  let item action =
+    let title = action.action_title and key = action.action_key in
+    let title_fg =
+      Option.value action.action_color ~default:theme.text_base
+    in
+    let key_fg =
+      Option.value action.action_color ~default:theme.text_muted
+    in
     I.hcat
       [
-        text ~fg:theme.text_base ~bg ~width:(Tui.text_width title) title;
+        text ~fg:title_fg ~bg ~width:(Tui.text_width title) title;
         (if key = "" then blank ~width:0 ~height:1
          else
-           text ~fg:theme.text_muted ~bg
+           text ~fg:key_fg ~bg
              ~width:(1 + Tui.text_width key) (" " ^ key));
       ]
   in
@@ -356,6 +363,52 @@ let legacy_footer_image ~theme ~width ?(terminal_width = width)
     let gap = max 2 (width - I.width left - I.width right) in
     row ~bg ~width
       (I.hcat [ left; fill ~width:gap ~height:1 bg; right ])
+
+let legacy_footer_image ~theme ~width ?terminal_width ?(secondary = [])
+    ?(primary = []) () =
+  legacy_footer_actions_image ~theme ~width ?terminal_width
+    ~secondary:(List.map (fun (t, k) -> footer_action t k) secondary)
+    ~primary:(List.map (fun (t, k) -> footer_action t k) primary)
+    ()
+
+(* Legacy padded button (dialog-alert ok / export Copy-Export /
+   workspace no-yes / go-upsell actions): paddingLeft/Right,
+   focused background+text when active, otherwise the given
+   inactive colors on the dialog background. *)
+let legacy_button ~theme ~padding ~active ?inactive_bg ?inactive_fg
+    ?(bold = false) label =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let button_bg =
+    if active then theme.background_action_primary.focused
+    else Option.value inactive_bg ~default:bg
+  in
+  let fg =
+    if active then theme.text_action_primary.focused
+    else Option.value inactive_fg ~default:theme.text_muted
+  in
+  let w = Tui.text_width label + (2 * padding) in
+  row ~bg:button_bg ~width:w
+    (I.hcat
+       [
+         fill ~width:padding ~height:1 button_bg;
+         text ~fg ~bg:button_bg ~bold ~width:(Tui.text_width label) label;
+         fill ~width:padding ~height:1 button_bg;
+       ])
+
+(* Right-aligned legacy button row (justifyContent flex-end,
+   gap between buttons). *)
+let legacy_buttons_row ~theme ~width ~gap buttons =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let group =
+    buttons
+    |> List.mapi (fun i button ->
+           if i = 0 then button
+           else I.hcat [ fill ~width:gap ~height:1 bg; button ])
+    |> I.hcat
+  in
+  row ~bg ~width
+    (I.hcat
+       [ fill ~width:(max 0 (width - I.width group)) ~height:1 bg; group ])
 
 (* DialogLayout + Dialog shell: width dialogWidth(size) capped at
    terminal-2, paddingTop 1, header, gap 1, body, gap 1,
@@ -1342,7 +1395,8 @@ let highlights_image ?base ?(new_designs = true) ~theme ~width ~height
    height max(3, floor(h*0.6)-6) with base output, error in
    feedback error. Primary follow/end, copy command/c, copy
    output/o (success-colored ✓ copied, no key, once copied). *)
-let shell_image ?base ~theme ~width ~height ?(offset = 0) ~copied view =
+let shell_image ?base ?(new_designs = true) ~theme ~width ~height
+    ?(offset = 0) ~copied view =
   let bg = theme.Tui_theme.dialog_background_base in
   let bw = box_width ~width Tui_dialog.Xlarge in
   let inner = max 0 (bw - (2 * inset)) in
@@ -1407,12 +1461,19 @@ let shell_image ?base ~theme ~width ~height ?(offset = 0) ~copied view =
         ]
       ()
   in
-  dialog_image ?base ~theme ~width ~height ~size:Tui_dialog.Xlarge
-    ~centered:true ~title:Tui_screens.shell_title ~title_bold:true
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Xlarge ~centered:true ~title:Tui_screens.shell_title
+    ~title_bold:true
     ~header_extra:
       (Tui_screens.shell_status_label view.shell_status, theme.text_muted)
     ~header_gap:(if width < 60 then 1 else 2)
-    ~body ~footer ()
+    ~body ~footer
+    (* legacyFooter: secondary scroll/follow/back, no copy
+       actions (copy keys are new-designs only) *)
+    ~legacy_footer:
+      ( [ ("scroll", "\xe2\x86\x91/\xe2\x86\x93"); ("follow", "end"); ("back", "esc") ],
+        [] )
+    ()
 
 (* DialogErrorDetails: medium, bold truncated title (gap 2),
    source FilePath muted under the header, scrollbox maxHeight
@@ -1470,6 +1531,754 @@ let error_image ?base ?(new_designs = true) ~theme ~width ~height
       ( [ ("investigate", "i"); ("copy details", "c") ],
         [ ("scroll", "\xe2\x86\x91/\xe2\x86\x93") ] )
     ()
+
+(* DialogGoUpsell (component/dialog-go-upsell.tsx): free-limit
+   upsell over the rings art (the art itself is a canvas
+   renderable; the cell model keeps the text panel). Bold title,
+   muted body lines, link, action buttons padding 2 — narrow
+   (<52) stacks them in a column, otherwise don't-show-again
+   left and dismiss/subscribe right with gap 1. The selected
+   action is bold on the focused background; subscribe is base,
+   the rest muted. Same footer in both designs (no band). *)
+let go_upsell_image ?base ~theme ~width ~height ?(selected = "subscribe") ()
+    =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let narrow = width < 52 in
+  let inset = if narrow then 2 else inset in
+  let inner = max 0 (bw - (2 * inset)) in
+  let button action =
+    legacy_button ~theme ~padding:2 ~active:(selected = action)
+      ~bold:(selected = action)
+      ~inactive_fg:
+        (if action = "subscribe" then theme.text_base else theme.text_muted)
+      action
+  in
+  let buttons =
+    if narrow then
+      Tui_screens.go_upsell_actions
+      |> List.map (fun action -> row ~bg ~width:inner (button action))
+      |> I.vcat
+    else
+      let right =
+        I.hcat [ button "dismiss"; fill ~width:1 ~height:1 bg; button "subscribe" ]
+      in
+      let left = button "don't show again" in
+      row ~bg ~width:inner
+        (I.hcat
+           [
+             left;
+             fill ~width:(max 0 (inner - I.width left - I.width right))
+               ~height:1 bg;
+             right;
+           ])
+  in
+  let body =
+    gap_rows ~bg ~width:inner
+      [
+        I.vcat
+          (List.map
+             (paragraph ~fg:theme.text_muted ~bg ~width:inner)
+             Tui_screens.go_upsell_body);
+        row ~bg ~width:inner
+          (text ~fg:theme.background_action_primary.focused ~bg
+             ~width:(Tui.text_width Tui_screens.go_url)
+             Tui_screens.go_url);
+        buttons;
+      ]
+  in
+  (* custom shell: inset 2 when narrow, no footer band *)
+  let box =
+    I.vcat
+      [
+        fill ~width:bw ~height:1 bg;
+        I.hcat
+          [
+            fill ~width:inset ~height:1 bg;
+            exact ~bg ~width:inner ~height:1
+              (header_image ~new_designs:true ~theme ~width:inner
+                 Tui_screens.go_upsell_title);
+            fill ~width:inset ~height:1 bg;
+          ];
+        fill ~width:bw ~height:1 bg;
+        I.hcat
+          [
+            fill ~width:inset ~height:(I.height body) bg;
+            exact ~bg ~width:inner ~height:(I.height body) body;
+            fill ~width:inset ~height:(I.height body) bg;
+          ];
+        fill ~width:bw ~height:1 bg;
+      ]
+  in
+  let x = max 0 ((width - bw) / 2) in
+  let y =
+    if height < 22 then max 0 ((height - I.height box) / 2)
+    else int_of_float (Float.ceil (float_of_int height /. 4.0))
+  in
+  let base =
+    match base with
+    | Some base -> exact ~width ~height base
+    | None -> blank ~width ~height
+  in
+  overlay ~x ~y box base
+
+(* DialogGoUpsellConnect: link + instructions + waiting line;
+   new-designs primary copy code/link c + open link enter,
+   legacy secondary open o / copy c (no actions before the
+   attempt exists). *)
+let go_upsell_connect_image ?base ?(new_designs = true) ~theme ~width
+    ~height ?attempt ?(title = "Connect an integration") () =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let body =
+    match attempt with
+    | None ->
+        paragraph ~fg:theme.text_muted ~bg ~width:inner
+          "Starting authorization…"
+    | Some attempt ->
+        gap_rows ~bg ~width:inner
+          ([
+             hard_paragraph ~fg:theme.markdown.link ~bg ~width:inner
+               attempt.Tui_screens.go_url;
+           ]
+          @ (match attempt.go_instructions with
+             | Some instructions ->
+                 [ paragraph ~fg:theme.text_muted ~bg ~width:inner instructions ]
+             | None -> [])
+          @ [
+              paragraph ~fg:theme.text_muted ~bg ~width:inner
+                "Waiting for authorization…";
+            ])
+  in
+  let copy_title =
+    match attempt with
+    | Some { go_instructions = Some instructions; _ }
+      when Tui_screens.go_upsell_has_code instructions ->
+        "copy code"
+    | _ -> "copy link"
+  in
+  let footer =
+    footer_band_image ~theme ~box_width:bw
+      ~primary:
+        (match attempt with
+         | None -> []
+         | Some _ -> [ (copy_title, "c"); ("open link", "enter") ])
+      ()
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Medium ~centered:false ~title ~body ~footer
+    ~legacy_footer:
+      ( (match attempt with
+         | None -> []
+         | Some _ -> [ ("open", "o"); ("copy", "c") ]),
+        [] )
+    ()
+
+(* DialogWorkspaceFileChanges: muted message, DialogBleed
+   raised.high scrollbox (height min(files,8)) of status letter
+   + file path left, +additions/-deletions right; new-designs
+   primary cancel esc / confirm enter (confirm overridable),
+   legacy right-aligned no/yes buttons padding 2, active
+   focused (opens on yes). *)
+let workspace_file_changes_image ?base ?(new_designs = true) ~theme ~width
+    ~height ?title ?message ?(confirm = ("confirm", "enter"))
+    ?(active = "yes") ?(offset = 0) files =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let band = theme.Tui_theme.background_raised_high in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let count_width file =
+    let additions =
+      if file.Tui_screens.change_additions <> 0 then
+        "+" ^ string_of_int file.change_additions
+      else ""
+    in
+    let deletions =
+      if file.change_deletions <> 0 then
+        " -" ^ string_of_int file.change_deletions
+      else ""
+    in
+    String.length (additions ^ deletions) + 2
+  in
+  let max_count =
+    List.fold_left (fun acc file -> max acc (count_width file)) 7 files
+  in
+  let name_width = max 2 (bw - (2 * inset) - 2 - max_count) in
+  let file_row file =
+    let counts =
+      I.hcat
+        [
+          text ~fg:theme.text_muted ~bg:band ~width:1 " ";
+          (if file.Tui_screens.change_additions <> 0 then
+             let label = "+" ^ string_of_int file.change_additions in
+             text ~fg:theme.diff.text_added ~bg:band
+               ~width:(Tui.text_width label) label
+           else blank ~width:0 ~height:1);
+          (if file.change_deletions <> 0 then
+             let label = " -" ^ string_of_int file.change_deletions in
+             text ~fg:theme.diff.text_removed ~bg:band
+               ~width:(Tui.text_width label) label
+           else blank ~width:0 ~height:1);
+        ]
+    in
+    let left =
+      I.hcat
+        [
+          text ~fg:theme.text_muted ~bg:band ~width:2
+            (Tui_screens.workspace_change_status_label file.change_status);
+          text ~fg:theme.text_muted ~bg:band ~width:name_width
+            (Tui_screens.truncate_file_path name_width file.change_file);
+        ]
+    in
+    row ~bg:band ~width:bw
+      (I.hcat
+         [
+           fill ~width:inset ~height:1 band;
+           exact ~bg:band ~width:(2 + name_width) ~height:1 left;
+           fill
+             ~width:
+               (max 0 (bw - (2 * inset) - 2 - name_width - I.width counts))
+             ~height:1 band;
+           counts;
+           fill ~width:inset ~height:1 band;
+         ])
+  in
+  let list =
+    match files with
+    | [] -> blank ~width:bw ~height:0
+    | _ -> I.vcat (List.map file_row files)
+  in
+  let body =
+    gap_rows ~bg ~width:bw
+      [
+        exact ~bg ~width:bw
+          ~height:
+            (I.height
+               (paragraph ~fg:theme.text_muted ~bg ~width:inner
+                  (Option.value message
+                     ~default:Tui_screens.workspace_file_changes_message)))
+          (I.hcat
+             [
+               fill ~width:inset ~height:1 bg;
+               paragraph ~fg:theme.text_muted ~bg ~width:inner
+                 (Option.value message
+                    ~default:Tui_screens.workspace_file_changes_message);
+               fill ~width:inset ~height:1 bg;
+             ]);
+        scroll_image ~bg:band ~width:bw
+          ~view_height:(min (List.length files) 8) ~offset list;
+      ]
+  in
+  let footer =
+    footer_band_image ~theme ~box_width:bw
+      ~primary:[ ("cancel", "esc"); confirm ] ()
+  in
+  let legacy_footer_image =
+    legacy_buttons_row ~theme ~width:inner ~gap:0
+      [
+        legacy_button ~theme ~padding:2 ~active:(active = "no") "no";
+        legacy_button ~theme ~padding:2 ~active:(active = "yes") "yes";
+      ]
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Medium ~centered:false
+    ~title:
+      (Option.value title ~default:Tui_screens.workspace_file_changes_title)
+    ~bleed_body:true ~body ~footer
+    ~legacy_footer_custom:legacy_footer_image ()
+
+(* /btw Answer: large centered, bold /btw + muted question in
+   the header (gap 2), DialogBleed raised.high scrollbox
+   maxHeight max(8, floor(h*0.6)) with inset padding 1 top/
+   bottom; new-designs primary copy response c (✓ copied
+   success, no key), legacy secondary copy c / scroll j/k ↑/↓
+   (copied keeps the success color, drops the key). The answer
+   markdown renders as plain paragraphs in the cell model. *)
+let btw_image ?base ?(new_designs = true) ~theme ~width ~height
+    ?(offset = 0) ~copied ~question ~answer () =
+  let band = theme.Tui_theme.background_raised_high in
+  let bw = box_width ~width Tui_dialog.Large in
+  let inner = max 0 (bw - (2 * inset)) in
+  let content =
+    match String.split_on_char '\n' answer with
+    | [] -> blank ~width:inner ~height:0
+    | lines ->
+        lines
+        |> List.map (fun line ->
+               if line = "" then row ~bg:band ~width:inner (blank ~width:inner ~height:1)
+               else paragraph ~fg:theme.markdown.text ~bg:band ~width:inner line)
+        |> I.vcat
+  in
+  let padded =
+    I.vcat
+      [
+        fill ~width:bw ~height:1 band;
+        I.hcat
+          [
+            fill ~width:inset ~height:(I.height content) band;
+            exact ~bg:band ~width:inner ~height:(I.height content) content;
+            fill ~width:inset ~height:(I.height content) band;
+          ];
+        fill ~width:bw ~height:1 band;
+      ]
+  in
+  let body =
+    scroll_image ~bg:band ~width:bw
+      ~view_height:
+        (min
+           (Tui_screens.btw_max_height ~terminal_height:height)
+           (I.height padded))
+      ~offset padded
+  in
+  let copy_action title =
+    if copied then
+      footer_action ~color:theme.text_feedback_success.base "✓ copied" ""
+    else footer_action title "c"
+  in
+  let footer =
+    footer_band_actions_image ~theme ~box_width:bw
+      ~primary:[ copy_action "copy response" ] ()
+  in
+  let legacy_footer_image =
+    legacy_footer_actions_image ~theme ~width:inner ~terminal_width:width
+      ~secondary:
+        [ copy_action "copy"; footer_action "scroll" "j/k ↑/↓" ]
+      ()
+  in
+  let question =
+    question |> String.split_on_char '\n' |> String.concat " "
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Large ~centered:true ~title:Tui_screens.btw_title
+    ~title_bold:true ~header_gap:2
+    ~header_extra:(question, theme.text_muted)
+    ~bleed_body:true ~body ~footer
+    ~legacy_footer_custom:legacy_footer_image ()
+
+(* GoalDialog: objective base, ◎ status colored (paused
+   warning, complete success, active muted), reason muted,
+   scrollbox maxHeight per goal.tsx; actions pause p / resume
+   r / clear x as new-designs primary band or legacy primary
+   DialogFooter. *)
+let goal_image ?base ?(new_designs = true) ~theme ~width ~height
+    ?(offset = 0) (goal : Tui_screens.goal_view) =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let status_color =
+    match goal.goal_status with
+    | Tui_screens.Goal_paused -> theme.text_feedback_warning.base
+    | Goal_complete -> theme.text_feedback_success.base
+    | Goal_active -> theme.text_muted
+  in
+  let content =
+    gap_rows ~bg ~width:inner
+      [
+        paragraph ~fg:theme.text_base ~bg ~width:inner goal.goal_objective;
+        I.vcat
+          (row ~bg ~width:inner
+             (text ~fg:status_color ~bg ~width:inner
+                ("◎ " ^ Tui_screens.goal_status_label goal.goal_status))
+          :: (match goal.goal_reason with
+              | Some reason ->
+                  [ paragraph ~fg:theme.text_muted ~bg ~width:inner reason ]
+              | None -> []));
+      ]
+  in
+  let body =
+    scroll_image ~bg ~width:inner
+      ~view_height:
+        (min
+           (Tui_screens.goal_max_height ~terminal_height:height)
+           (I.height content))
+      ~offset content
+  in
+  let actions = Tui_screens.goal_actions goal.goal_status in
+  let footer =
+    footer_band_image ~theme ~box_width:bw ~primary:actions ()
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Medium ~centered:false ~title:Tui_screens.goal_title
+    ~body ~footer ~legacy_footer:([], actions) ()
+
+(* DialogExecute: xlarge centered, bold execute + status
+   (error feedback when failed) header gap 2, DialogBleed
+   raised.high scrollbox height min(max(3, floor(h*0.7)-6),
+   content+5) with Code/Output sections (bold muted headings,
+   guttered line numbers), footerGap 0; new-designs primary
+   copy code c / copy output o, legacy secondary scroll ↑/↓ +
+   copy actions + back esc. Syntax highlighting is the
+   markdown/syntax token layer; the cell model keeps base text
+   with the gutter. *)
+let execute_image ?base ?(new_designs = true) ~theme ~width ~height
+    ?(offset = 0) ~copied (view : Tui_screens.execute_view) =
+  let band = theme.Tui_theme.background_raised_high in
+  let bw = box_width ~width Tui_dialog.Xlarge in
+  let inner = max 0 (bw - (2 * inset)) in
+  let line_count text =
+    match text with
+    | None -> 0
+    | Some text -> List.length (String.split_on_char '\n' text)
+  in
+  let digits =
+    String.length
+      (string_of_int
+         (max 1
+            (max (line_count view.execute_code)
+               (line_count view.execute_output))))
+  in
+  let guttered body =
+    let code_width = max 1 (inner - digits - 1) in
+    body |> String.split_on_char '\n'
+    |> List.concat_map (fun line ->
+           let wrapped = hard_wrap ~width:code_width line in
+           List.mapi
+             (fun i chunk -> (if i = 0 then line else ""), chunk)
+             wrapped
+           |> List.mapi (fun i (_, chunk) -> (i, chunk)))
+    |> List.mapi (fun _ (i, chunk) -> (i, chunk))
+    |> fun rows ->
+    let numbered =
+      let counter = ref 0 in
+      List.map
+        (fun (i, chunk) ->
+          if i = 0 then incr counter;
+          ( (if i = 0 then string_of_int !counter else ""),
+            chunk ))
+        rows
+    in
+    numbered
+    |> List.map (fun (number, chunk) ->
+           I.hcat
+             [
+               text ~fg:theme.text_muted ~bg:band ~width:digits
+                 (number
+                 ^ String.make (max 0 (digits - String.length number)) ' ');
+               fill ~width:1 ~height:1 band;
+               text ~fg:theme.text_base ~bg:band
+                 ~width:(Tui.text_width chunk) chunk;
+             ]
+           |> row ~bg:band ~width:inner)
+    |> I.vcat
+  in
+  let section heading content =
+    I.vcat
+      [
+        row ~bg:band ~width:inner
+          (text ~fg:theme.text_muted ~bg:band ~bold:true ~width:inner
+             heading);
+        content;
+      ]
+  in
+  let code_section =
+    section "Code"
+      (match view.execute_code with
+       | Some code when code <> "" -> guttered code
+       | _ ->
+           row ~bg:band ~width:inner
+             (text ~fg:theme.text_muted ~bg:band ~width:inner
+                "Waiting for code…"))
+  in
+  let output_section =
+    section "Output"
+      (match view.execute_output with
+       | Some output when output <> "" ->
+           if view.execute_failed then
+             output |> String.split_on_char '\n'
+             |> List.map
+                  (paragraph ~fg:theme.text_feedback_error.base ~bg:band
+                     ~width:inner)
+             |> I.vcat
+           else guttered output
+       | _ ->
+           row ~bg:band ~width:inner
+             (text ~fg:theme.text_muted ~bg:band ~width:inner
+                (if view.execute_completed then "No output"
+                 else "Waiting for output…")))
+  in
+  let content =
+    I.vcat
+      [
+        fill ~width:bw ~height:1 band;
+        I.hcat
+          [
+            fill ~width:inset
+              ~height:(I.height code_section + 1 + I.height output_section)
+              band;
+            exact ~bg:band ~width:inner
+              ~height:(I.height code_section + 1 + I.height output_section)
+              (gap_rows ~bg:band ~width:inner
+                 [ code_section; output_section ]);
+            fill ~width:inset
+              ~height:(I.height code_section + 1 + I.height output_section)
+              band;
+          ];
+        fill ~width:bw ~height:1 band;
+      ]
+  in
+  let body =
+    scroll_image ~bg:band ~width:bw
+      ~view_height:
+        (min
+           (Tui_screens.execute_max_height ~terminal_height:height)
+           (I.height content))
+      ~offset content
+  in
+  let copy_action kind =
+    let title, key = Tui_screens.execute_copy_action ~copied kind in
+    footer_action
+      ?color:
+        (if copied = Some kind then Some theme.text_feedback_success.base
+         else None)
+      title key
+  in
+  let copies =
+    [
+      copy_action Tui_screens.Execute_copy_code;
+      copy_action Tui_screens.Execute_copy_output;
+    ]
+  in
+  let footer =
+    footer_band_actions_image ~theme ~box_width:bw ~primary:copies ()
+  in
+  let legacy_footer_image =
+    legacy_footer_actions_image ~theme ~width:inner ~terminal_width:width
+      ~secondary:
+        (footer_action "scroll" "↑/↓" :: copies
+        @ [ footer_action "back" "esc" ])
+      ()
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Xlarge ~centered:true
+    ~title:Tui_screens.execute_title ~title_bold:true ~header_gap:2
+    ~header_extra:
+      ( view.execute_status,
+        if view.execute_failed then theme.text_feedback_error.base
+        else theme.text_muted )
+    ~bleed_body:true ~footer_gap:0 ~body ~footer
+    ~legacy_footer_custom:legacy_footer_image ()
+
+(* DialogAlert: muted message; new-designs primary ok enter,
+   legacy right-aligned ok button padding 3. *)
+let alert_image ?base ?(new_designs = true) ~theme ~width ~height ~title
+    ~message () =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let body = paragraph ~fg:theme.text_muted ~bg ~width:inner message in
+  let footer =
+    footer_band_image ~theme ~box_width:bw ~primary:[ ("ok", "enter") ] ()
+  in
+  let legacy_footer_image =
+    legacy_buttons_row ~theme ~width:inner ~gap:0
+      [ legacy_button ~theme ~padding:3 ~active:true "ok" ]
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Medium ~centered:false ~title ~body ~footer
+    ~legacy_footer_custom:legacy_footer_image ()
+
+(* DialogExportOptions: new-designs is the value list (Format /
+   Location / Options rows, copy c + save to file enter);
+   legacy is the radio/checkbox form with right-aligned
+   Copy/Export buttons padding 4 gap 1, the focused one on the
+   focused background, the other on action.primary.base. *)
+let export_options_image ?base ?(new_designs = true) ~theme ~width ~height
+    (options : Tui_screens.export_options) =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  if new_designs then begin
+    let include_label value = if value then "include" else "exclude" in
+    let rows =
+      [
+        ("Format", None,
+         match options.export_format with
+         | Export_markdown -> "markdown"
+         | Export_json -> "json");
+        ("Location", None,
+         match options.export_location with
+         | Export_project -> "project"
+         | Export_temp -> "temp");
+      ]
+      @ (match options.export_format with
+         | Export_markdown ->
+             [
+               ("Thinking", Some "Options", include_label options.export_thinking);
+               ("Tools", Some "Options", include_label options.export_tools);
+             ]
+         | Export_json ->
+             [
+               ( "Sanitize",
+                 Some "Options",
+                 if options.export_sanitize then "on" else "off" );
+             ])
+    in
+    let body =
+      rows
+      |> List.mapi (fun i (title, category, value) ->
+             let category_row =
+               match category with
+               | Some category
+                 when i = 0
+                      || (match List.nth_opt rows (i - 1) with
+                          | Some (_, previous, _) -> previous <> Some category
+                          | None -> true) ->
+                   [
+                     row ~bg ~width:inner
+                       (text ~fg:theme.text_muted ~bg ~bold:true ~width:inner
+                          category);
+                   ]
+               | _ -> []
+             in
+             let value_img =
+               I.hcat
+                 [
+                   text ~fg:theme.text_muted ~bg ~width:2 "‹ ";
+                   text ~fg:theme.text_base ~bg
+                     ~width:(Tui.text_width value) value;
+                   text ~fg:theme.text_muted ~bg ~width:2 " ›";
+                 ]
+             in
+             category_row
+             @ [
+                 row ~bg ~width:inner
+                   (I.hcat
+                      [
+                        text ~fg:theme.text_base ~bg
+                          ~width:(Tui.text_width title) title;
+                        fill
+                          ~width:
+                            (max 0
+                               (inner - Tui.text_width title
+                               - I.width value_img))
+                          ~height:1 bg;
+                        value_img;
+                      ]);
+               ])
+      |> List.concat |> I.vcat
+    in
+    let footer =
+      footer_band_image ~theme ~box_width:bw
+        ~primary:[ ("copy", "c"); ("save to file", "enter") ] ()
+    in
+    dialog_image ?base ~new_designs ~theme ~width ~height
+      ~size:Tui_dialog.Medium ~centered:false
+      ~title:Tui_screens.export_title ~body ~footer ()
+  end
+  else begin
+    let mark_color active checked =
+      if active then theme.text_formfield.focused
+      else if checked then theme.text_formfield.selected
+      else theme.text_muted
+    in
+    let label_color active =
+      if active then theme.text_formfield.focused
+      else theme.text_formfield.base
+    in
+    let radio format label =
+      let active =
+        options.export_active
+        = (match format with
+           | Tui_screens.Export_markdown -> "markdown"
+           | Export_json -> "json")
+      in
+      let checked = options.export_format = format in
+      I.hcat
+        [
+          fill ~width:1 ~height:1 bg;
+          text ~fg:(mark_color active checked) ~bg ~width:1
+            (if checked then "◉" else "○");
+          fill ~width:1 ~height:1 bg;
+          text ~fg:(label_color active) ~bg
+            ~width:(Tui.text_width label) label;
+          fill ~width:1 ~height:1 bg;
+        ]
+    in
+    let check name label checked =
+      let active = options.export_active = name in
+      row ~bg ~width:inner
+        (I.hcat
+           [
+             text ~fg:(mark_color active checked) ~bg ~width:3
+               (if checked then "[x]" else "[ ]");
+             fill ~width:1 ~height:1 bg;
+             text ~fg:(label_color active) ~bg
+               ~width:(Tui.text_width label) label;
+           ])
+    in
+    let body =
+      gap_rows ~bg ~width:inner
+        ([
+           row ~bg ~width:inner
+             (I.hcat
+                [
+                  text ~fg:theme.text_base ~bg ~width:10 "Export as:";
+                  fill ~width:1 ~height:1 bg;
+                  radio Export_markdown "Markdown";
+                  fill ~width:1 ~height:1 bg;
+                  radio Export_json "JSON";
+                ]);
+         ]
+        @ (match options.export_format with
+           | Export_markdown ->
+               [
+                 check "thinking" "Include thinking" options.export_thinking;
+                 check "tools" "Include tools" options.export_tools;
+               ]
+           | Export_json ->
+               [ check "sanitize" "Sanitize sensitive data" options.export_sanitize ]))
+    in
+    let button name label =
+      legacy_button ~theme ~padding:4
+        ~active:(options.export_active = name)
+        ~inactive_bg:theme.background_action_primary.base
+        ~inactive_fg:theme.text_action_primary.base label
+    in
+    let legacy_footer_image =
+      legacy_buttons_row ~theme ~width:inner ~gap:1
+        [ button "copy" "Copy"; button "export" "Export" ]
+    in
+    dialog_image ?base ~new_designs ~theme ~width ~height
+      ~size:Tui_dialog.Medium ~centered:false
+      ~title:Tui_screens.export_title ~body
+      ~legacy_footer_custom:legacy_footer_image ()
+  end
+
+(* DialogExportResult: new-designs Saved to <path> (muted,
+   underlined in the original) + primary copy path c (copied ✓
+   success); legacy plain path + right-aligned Close button
+   padding 3. *)
+let export_result_image ?base ?(new_designs = true) ~theme ~width ~height
+    ~copied ~path () =
+  let bg = theme.Tui_theme.dialog_background_base in
+  let bw = box_width ~width Tui_dialog.Medium in
+  let inner = max 0 (bw - (2 * inset)) in
+  let body =
+    if new_designs then
+      styled_paragraph ~bg ~width:inner
+        [ span theme.text_base "Saved to "; span theme.text_muted path ]
+    else paragraph ~fg:theme.text_base ~bg ~width:inner path
+  in
+  let footer =
+    footer_band_actions_image ~theme ~box_width:bw
+      ~primary:
+        [
+          (if copied then
+             footer_action ~color:theme.text_feedback_success.base "copied"
+               "✓"
+           else footer_action "copy path" "c");
+        ]
+      ()
+  in
+  let legacy_footer_image =
+    legacy_buttons_row ~theme ~width:inner ~gap:1
+      [ legacy_button ~theme ~padding:3 ~active:true "Close" ]
+  in
+  dialog_image ?base ~new_designs ~theme ~width ~height
+    ~size:Tui_dialog.Medium ~centered:false
+    ~title:Tui_screens.export_result_title ~body ~footer
+    ~legacy_footer_custom:legacy_footer_image ()
 
 (* Generic info panel (rename / mcp-detail placeholders) through
    the same shell: lines base, footer actions primary. *)
