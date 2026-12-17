@@ -102,4 +102,39 @@ let () =
   let down = Tui_input.history_next up in
   assert (down.cursor = 15);
 
+  (* shift/ctrl/alt+enter insert newline, plain enter submits *)
+  let decoder = Tui_notty.create_input_decoder () in
+  let feed bytes =
+    Tui_notty.decoder_feed decoder bytes;
+    Tui_notty.decoder_next decoder
+  in
+  (match feed "\027[13;2u" with
+  | Some event ->
+      assert (Tui_notty.is_newline event);
+      assert (not (Tui_notty.is_return event))
+  | None -> assert false);
+  (match feed "\027[13;5u" with
+  | Some event -> assert (Tui_notty.is_newline event)
+  | None -> assert false);
+  (match feed "\027[13;3u" with
+  | Some event -> assert (Tui_notty.is_newline event)
+  | None -> assert false);
+  (match feed "\027[13u" with
+  | Some event -> assert (Tui_notty.is_return event)
+  | None -> assert false);
+  (* app level: shift+enter inserts, does not submit *)
+  let state = Tui_app.create ~width:80 ~height:40 tui in
+  let state =
+    {
+      state with
+      input = { state.input with text = "hi"; cursor = 2 };
+    }
+  in
+  let state, action =
+    Tui_app.step_term_event state (`Key (`Enter, [ `Shift ]))
+  in
+  assert (action = Tui_app.Continue);
+  assert (state.input.text = "hi\n");
+  assert (state.input.cursor = 3);
+
   print_endline "test_wrap ok"

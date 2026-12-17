@@ -478,9 +478,11 @@ let () =
    | Some event -> assert (Tui_notty.is_ctrl 'c' event)
    | None -> assert false);
   Tui_notty.decoder_feed decoder "\027[13;2u";
-  (* shift+enter: return with shift *)
+  (* shift+enter: input.newline, not submit *)
   (match Tui_notty.decoder_next decoder with
-   | Some event -> assert (Tui_notty.is_return event)
+   | Some event ->
+       assert (Tui_notty.is_newline event);
+       assert (not (Tui_notty.is_return event))
    | None -> assert false);
   Tui_notty.decoder_feed decoder "\027[9;2u";
   (* shift+tab *)

@@ -345,8 +345,12 @@ let resume_term term =
   disable_cr_translation ();
   Notty_unix.Term.refresh term
 
+(* Plain return only: CR arrives as ASCII 'M' + ctrl alone.
+   Modified return (shift/ctrl/alt+return, input.newline) is
+   mapped to `Enter by the kitty decoder below, like ctrl+j
+   (LF). *)
 let is_return = function
-  | `Key (`ASCII ('M' | 'm'), mods) -> has_mod mods `Ctrl
+  | `Key (`ASCII ('M' | 'm'), mods) -> mods = [ `Ctrl ]
   | _ -> false
 
 let is_newline = function `Key (`Enter, _) -> true | _ -> false
@@ -639,7 +643,11 @@ let kitty_key_event codepoint mods : Notty.Unescape.event option =
   let has m = List.mem m mods in
   match codepoint with
   | 27 -> Some (`Key (`Escape, mods))
-  | 13 -> Some (`Key (`ASCII 'M', `Ctrl :: List.filter (fun m -> m <> `Ctrl) mods))
+  | 13 ->
+      (* return: plain submits (legacy CR shape), any modifier
+         is input.newline (shift/ctrl/alt+return) *)
+      if mods = [] then Some (`Key (`ASCII 'M', [ `Ctrl ]))
+      else Some (`Key (`Enter, mods))
   | 9 -> Some (`Key (`Tab, mods))
   | 127 -> Some (`Key (`Backspace, mods))
   | 57399 -> Some (`Key (`ASCII '0', mods)) (* kp_0 *)
@@ -650,7 +658,9 @@ let kitty_key_event codepoint mods : Notty.Unescape.event option =
   | 57411 -> Some (`Key (`ASCII '*', mods))
   | 57412 -> Some (`Key (`ASCII '-', mods))
   | 57413 -> Some (`Key (`ASCII '+', mods))
-  | 57414 -> Some (`Key (`ASCII 'M', `Ctrl :: mods)) (* kp_enter *)
+  | 57414 ->
+      if mods = [] then Some (`Key (`ASCII 'M', [ `Ctrl ]))
+      else Some (`Key (`Enter, mods)) (* kp_enter *)
   | 57415 -> Some (`Key (`ASCII '=', mods))
   | 57416 -> Some (`Key (`ASCII ',', mods))
   | 57344 -> Some (`Key (`Escape, mods))
