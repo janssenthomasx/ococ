@@ -1818,6 +1818,106 @@ module Media = struct
             r.data,
             Printf.sprintf "data:%s;base64,%s" media_type r.data )
     | Url _ | Ref _ -> None
+
+  (* media.test.ts: source round-trip through Media.from(asset.source)
+     and AssetSchema encoding. Transient url download headers never
+     enter the JSON form. *)
+  let source_to_json = function
+    | Bytes r ->
+        Json.Object
+          [
+            ("type", Json.String "bytes");
+            ("data", Json.String (base64_encode r.data));
+            ("mediaType", Json.String r.media_type);
+          ]
+    | Base64 r ->
+        Json.Object
+          [
+            ("type", Json.String "base64");
+            ("data", Json.String r.data);
+            ("mediaType", Json.String r.media_type);
+          ]
+    | Url r ->
+        Json.Object
+          ([
+             ("type", Json.String "url");
+             ("url", Json.String r.url);
+           ]
+          @ (match r.media_type with
+             | Some t -> [ ("mediaType", Json.String t) ]
+             | None -> [])
+          @
+          match r.expires_at with
+          | Some e -> [ ("expiresAt", Json.Number (Printf.sprintf "%g" e)) ]
+          | None -> [])
+    | Ref r ->
+        Json.Object
+          ([
+             ("type", Json.String "ref");
+             ("provider", Json.String r.provider);
+             ("id", Json.String r.id);
+           ]
+          @
+          match r.media_type with
+          | Some t -> [ ("mediaType", Json.String t) ]
+          | None -> [])
+
+  let source_of_json json =
+    let str k =
+      match Json.find k json with Some (Json.String s) -> Some s | _ -> None
+    in
+    match str "type" with
+    | Some "base64" -> (
+        match (str "data", str "mediaType") with
+        | Some data, Some media_type -> Some (Base64 { data; media_type })
+        | _ -> None)
+    | Some "bytes" -> (
+        match (str "data", str "mediaType") with
+        | Some data, Some media_type ->
+            Some (Bytes { data = Mime.base64_decode data; media_type })
+        | _ -> None)
+    | Some "url" -> (
+        match str "url" with
+        | Some url ->
+            Some
+              (Url
+                 {
+                   url = String.trim url;
+                   media_type = str "mediaType";
+                   expires_at =
+                     Option.bind (Json.find "expiresAt" json) Json.as_float;
+                 })
+        | None -> None)
+    | Some "ref" -> (
+        match (str "provider", str "id") with
+        | Some provider, Some id ->
+            Some (Ref { provider; id; media_type = str "mediaType" })
+        | _ -> None)
+    | _ -> None
+
+  let asset_to_json ?info asset =
+    Json.Object
+      ([ ("source", source_to_json asset.source) ]
+      @ match info with Some info -> [ ("info", info) ] | None -> [])
+
+  let kind asset = kind_of asset.media_type
+
+  let expires_at asset =
+    match asset.source with Url r -> r.expires_at | _ -> None
+
+  (* Local file references are request errors (construction and
+     decoding still succeed); read files with ai.file(path). *)
+  let local_file_rejection asset =
+    let is_file_uri value =
+      let lower = String.lowercase_ascii (String.trim value) in
+      starts_with lower "file:"
+    in
+    match asset.source with
+    | Url r when is_file_uri r.url ->
+        Some "local files cannot be sent by reference; read them with ai.file(path)"
+    | Ref r when is_file_uri r.id ->
+        Some "local files cannot be sent by reference; read them with ai.file(path)"
+    | _ -> None
 end
 
 (* Canonical message content parts routed by this replica

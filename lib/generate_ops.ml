@@ -1071,7 +1071,32 @@ let generate_transcription env payload =
   let* secret = require_secret resolved in
   match route_for resolved PM.Transcription with
   | None -> Error (unsupported_route resolved PM.Transcription)
-  | Some route ->
+  | Some route -> (
+      match
+        Ai_media_jobs.validate_transcription
+          (Ai_media_jobs.transcription_options ~route:route.PM.id
+             ~model:resolved.model.model_id
+             ~diarize:
+               (match Json.find "diarize" payload with
+                | Some (Json.Bool b) -> b
+                | _ -> false)
+             ?timestamps:(string_field payload "timestamps")
+             ?prompt:(string_field payload "prompt")
+             ?speakers:
+               (Option.bind (Json.find "speakers" payload) Json.as_int)
+             ())
+      with
+      | Error e ->
+          Error
+            (SM.Provider_request
+               {
+                 provider = ref.provider;
+                 reason = String.lowercase_ascii e.tag;
+                 message = e.message;
+                 status = None;
+                 retry_after_ms = None;
+               })
+      | Ok () ->
       let audio = Json.find "audio" payload in
       let audio_data =
         Option.bind audio (fun a -> string_field a "data")
@@ -1216,7 +1241,7 @@ let generate_transcription env payload =
            in
            poll 600
        | _ ->
-           Error (unsupported_route resolved PM.Transcription))
+           Error (unsupported_route resolved PM.Transcription)))
 
 (* ---------- generate.speech ---------- *)
 
@@ -1383,29 +1408,99 @@ let video_create env payload =
             | Some url when url <> "" -> url
             | _ -> default_base)
       in
-      let body =
-        Json.Object
-          ([
-             ("model", Json.String resolved.model.model_id);
-             ( "prompt",
-               Json.String
-                 (Option.value (string_field payload "prompt") ~default:"") );
-           ]
-          @ (match float_field payload "duration" with
-             | Some duration ->
-                 [ ("duration", Json.Number (Printf.sprintf "%g" duration)) ]
-             | None -> [])
-          @ (match string_field payload "aspect" with
-             | Some aspect -> [ ("aspect_ratio", Json.String aspect) ]
-             | None -> [])
-          @ (match string_field payload "resolution" with
-             | Some resolution -> [ ("resolution", Json.String resolution) ]
-             | None -> [])
-          @
-          match Json.find "sound" payload with
-          | Some (Json.Bool sound) -> [ ("sound", Json.Bool sound) ]
-          | _ -> [])
+      let frame_of name =
+        match Json.find name payload with
+        | Some (Json.String url) -> Some (Ai_media_jobs.frame_url url)
+        | Some (Json.Object _ as obj) ->
+            Some
+              {
+                Ai_media_jobs.url = string_field obj "url";
+                file_id = string_field obj "file_id";
+                media_type =
+                  (match string_field obj "mediaType" with
+                   | Some _ as t -> t
+                   | None -> string_field obj "mime");
+              }
+        | _ -> None
       in
+      let references =
+        match Json.find "references" payload with
+        | Some (Json.Array items) ->
+            List.filter_map
+              (function
+                | Json.String url -> Some (Ai_media_jobs.frame_url url)
+                | Json.Object _ as obj ->
+                    Some
+                      {
+                        Ai_media_jobs.url = string_field obj "url";
+                        file_id = string_field obj "file_id";
+                        media_type =
+                          (match string_field obj "mediaType" with
+                           | Some _ as t -> t
+                           | None -> string_field obj "mime");
+                      }
+                | _ -> None)
+              items
+        | _ -> []
+      in
+      let body_result =
+        if ref.provider = "xai" then
+          Ai_media_jobs.xai_video_body
+            (Ai_media_jobs.video_options ~model:resolved.model.model_id
+               ~prompt:
+                 (Option.value (string_field payload "prompt") ~default:"")
+               ?start_frame:(frame_of "start")
+               ?end_frame:(frame_of "end") ~references
+               ?duration:(float_field payload "duration")
+               ?aspect:(string_field payload "aspect")
+               ?resolution:(string_field payload "resolution")
+               ?sound:
+                 (match Json.find "sound" payload with
+                  | Some (Json.Bool sound) -> Some sound
+                  | _ -> None)
+               ?native:(Json.find "native" payload)
+               ())
+        else
+          Ok
+            (Json.Object
+               ([
+                  ("model", Json.String resolved.model.model_id);
+                  ( "prompt",
+                    Json.String
+                      (Option.value (string_field payload "prompt")
+                         ~default:"") );
+                ]
+               @ (match float_field payload "duration" with
+                  | Some duration ->
+                      [
+                        ( "duration",
+                          Json.Number (Printf.sprintf "%g" duration) );
+                      ]
+                  | None -> [])
+               @ (match string_field payload "aspect" with
+                  | Some aspect -> [ ("aspect_ratio", Json.String aspect) ]
+                  | None -> [])
+               @ (match string_field payload "resolution" with
+                  | Some resolution ->
+                      [ ("resolution", Json.String resolution) ]
+                  | None -> [])
+               @
+               match Json.find "sound" payload with
+               | Some (Json.Bool sound) -> [ ("sound", Json.Bool sound) ]
+               | _ -> []))
+      in
+      match body_result with
+      | Error e ->
+          Error
+            (SM.Provider_request
+               {
+                 provider = ref.provider;
+                 reason = String.lowercase_ascii e.tag;
+                 message = e.message;
+                 status = None;
+                 retry_after_ms = None;
+               })
+      | Ok body ->
       let request =
         Provider_transport.make_request ~url:(join_url base start_path)
           ~body:(Json.to_string body)
