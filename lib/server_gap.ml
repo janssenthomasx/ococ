@@ -208,6 +208,20 @@ type state = {
      config loader. None from the hook = no per-directory
      opinion, fall back to the process flag. *)
   mutable automation_directory_config : (string -> bool option) option;
+  (* Automation race guard (Server9): promoted on becoming leader,
+     demoted on losing it; a tick captures the generation and its
+     runs may not start after a demote. *)
+  automation_guard : Server9.race_guard;
+  (* Session asset follow (session/asset.ts): sessions a client
+     listed since this process started, kept current by durable
+     session events. Per-session mutex serializes its writer. *)
+  asset_follows : (string, Server9.follow) Hashtbl.t;
+  asset_follow_locks : (string, Mutex.t) Hashtbl.t;
+  (* Asset diff publication, fed by the handlers that own the
+     asset Info shape: type -> session -> row (None = removed id
+     in the type payload is handled by the hook). *)
+  mutable asset_publish :
+    (string -> string -> Sqlite_store.asset_row -> unit) option;
 }
 
 and automation_watch_update =
@@ -336,6 +350,10 @@ let make_state ?(password = None) ?(machines_enabled = false)
     automation_wake = None;
     automation_session_agent = None;
     automation_directory_config = None;
+    automation_guard = Server9.make_guard ();
+    asset_follows = Hashtbl.create 8;
+    asset_follow_locks = Hashtbl.create 8;
+    asset_publish = None;
   }
 
 let default_state = make_state ()
@@ -4457,15 +4475,169 @@ let push_watch state event = Push_sender.watch (push_watcher state) event
 
 let db_of state = state.db
 
+(* --- session asset follow (session/asset.ts) ---
+   Sessions a client listed are followed: durable session events
+   keep their asset index current without waiting for the next
+   list. A sequence gap (or a move) reindexes the whole session
+   via catchUp; a changed/settling message reindexes through the
+   same incremental catchUp; unchecked messages retry on a later
+   event once RETRY_AFTER has passed. Diff publication hides
+   staged-revert rows, as in list. *)
+
+let asset_follow_lock state session_id =
+  match Hashtbl.find_opt state.asset_follow_locks session_id with
+  | Some lock -> lock
+  | None ->
+      let lock = Mutex.create () in
+      Hashtbl.replace state.asset_follow_locks session_id lock;
+      lock
+
+let asset_follow state session_id =
+  match Hashtbl.find_opt state.asset_follows session_id with
+  | Some follow -> follow
+  | None ->
+      let follow = Server9.make_follow () in
+      (match state.db with
+       | Some db -> (
+           match Sqlite_store.event_latest_seq db session_id with
+           | Some seq -> Server9.set_follow_seq follow seq
+           | None -> ())
+       | None -> ());
+      Hashtbl.replace state.asset_follows session_id follow;
+      follow
+
+let asset_following state session_id =
+  Hashtbl.mem state.asset_follows session_id
+
+let set_asset_publish state hook = state.asset_publish <- Some hook
+
+let asset_publish_diff state session_id shown_before shown_after
+    (diff : Sqlite_store.asset_diff) =
+  let publish type_ row =
+    match state.asset_publish with
+    | Some hook -> hook type_ session_id row
+    | None ->
+        record_event state type_
+          (Json.Object
+             [
+               ("sessionID", Json.String session_id);
+               ("assetID", Json.String row.Sqlite_store.asset_id);
+             ])
+  in
+  List.iter
+    (fun row ->
+      if List.mem row.Sqlite_store.asset_id shown_after then
+        publish "session.asset.added" row)
+    diff.added;
+  List.iter
+    (fun row ->
+      if List.mem row.Sqlite_store.asset_id shown_after then
+        publish "session.asset.updated" row)
+    diff.updated;
+  List.iter
+    (fun row ->
+      if List.mem row.Sqlite_store.asset_id shown_before then
+        publish "session.asset.removed" row)
+    diff.removed
+
+(* catchUp under the session writer lock: reindex, publish the
+   diff, remember unchecked messages and back off their retry. *)
+let asset_follow_catch_up state session_id =
+  match state.db with
+  | None -> ()
+  | Some db ->
+      let follow = asset_follow state session_id in
+      let lock = asset_follow_lock state session_id in
+      Mutex.lock lock;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock lock)
+        (fun () ->
+          let shown db =
+            match Sqlite_store.list_session_assets db session_id with
+            | Ok rows ->
+                List.map
+                  (fun (row : Sqlite_store.asset_row) -> row.asset_id)
+                  rows
+            | Error _ -> []
+          in
+          let shown_before = shown db in
+          (match Sqlite_store.catch_up_session_assets db session_id with
+           | Ok diff ->
+               asset_publish_diff state session_id shown_before (shown db)
+                 diff
+           | Error _ -> ());
+          let unchecked =
+            Sqlite_store.session_unchecked_message_ids db session_id
+          in
+          Server9.reindex_result follow
+            ~message_ids:(Server9.unchecked_ids follow @ unchecked)
+            ~unchecked;
+          Server9.back_off follow ~environment_ready:true
+            ~unchecked_count:(List.length unchecked) ~now_ms:(now_ms ()))
+
+let asset_follow_event state ~type_ ~data ~seq =
+  match Json.find "sessionID" data with
+  | Some (Json.String session_id)
+    when Hashtbl.mem state.asset_follows session_id ->
+      if type_ = "session.deleted" then begin
+        Hashtbl.remove state.asset_follows session_id;
+        Hashtbl.remove state.asset_follow_locks session_id
+      end
+      else
+        let follow = asset_follow state session_id in
+        let cursor = Server9.follow_seq follow in
+        let stale =
+          match cursor with Some cursor -> seq <= cursor | None -> false
+        in
+        if not stale then begin
+          let gap =
+            match cursor with
+            | None -> true
+            | Some cursor -> seq <> cursor + 1
+          in
+          let changed =
+            List.mem type_
+              [
+                "session.synthetic";
+                "session.inbox.delivered";
+                "session.message.content.updated";
+                "session.tool.success";
+                "session.tool.failed";
+                "session.step.ended";
+                "session.step.failed";
+                (* settling: a run that ends settles its reply *)
+                "session.execution.succeeded";
+                "session.execution.failed";
+                "session.execution.interrupted";
+                "session.revert.committed";
+              ]
+          in
+          if
+            gap || type_ = "session.moved" || changed
+            || Server9.retry_due follow ~now_ms:(now_ms ())
+          then
+            (try asset_follow_catch_up state session_id
+             with exn ->
+               prerr_endline
+                 ("could not index session assets: "
+                  ^ Printexc.to_string exn));
+          Server9.set_follow_seq follow seq
+        end
+  | _ -> ()
+
 (* Durable bus append for session events (bus.ts publish with a
-   durable definition): aggregate is the session. *)
+   durable definition): aggregate is the session. Followed
+   sessions index the event as it lands (asset.ts subscribe). *)
 let record_durable state ~type_ ~data =
   match (state.db, Json.find "sessionID" data) with
   | Some db, Some (Json.String session_id)
-    when Protocol.is_durable_event_type type_ ->
-      ignore
-        (Sqlite_store.event_append db ~aggregate_id:session_id ~type_
-           ~data)
+    when Protocol.is_durable_event_type type_ -> (
+      match
+        Sqlite_store.event_append db ~aggregate_id:session_id ~type_ ~data
+      with
+      | Ok event ->
+          asset_follow_event state ~type_ ~data ~seq:event.seq
+      | Error _ -> ())
   | _ -> ()
 
 (* --- automation real execution (automation.ts run) --- *)
@@ -7124,15 +7296,26 @@ let automation_lease state =
     state.db
 
 let automation_claim state now =
-  match automation_lease state with
-  | None ->
-      state.automation_leadership <- `Leader;
-      true
-  | Some lease ->
-      let claimed = Kv.Leader_lease.claim lease now in
-      if claimed then state.automation_leadership <- `Leader
-      else state.automation_leadership <- `Follower;
-      claimed
+  let was_leader = state.automation_leadership = `Leader in
+  let claimed =
+    match automation_lease state with
+    | None -> true
+    | Some lease -> Kv.Leader_lease.claim lease now
+  in
+  if claimed then begin
+    state.automation_leadership <- `Leader;
+    (* Race guard: a fresh leadership term gets a new generation;
+       renewals within the term keep it. *)
+    if not was_leader then ignore (Server9.promote state.automation_guard)
+  end
+  else begin
+    state.automation_leadership <- `Follower;
+    if was_leader then Server9.demote state.automation_guard
+  end;
+  claimed
+
+let automation_guard_generation state =
+  Server9.guard_generation state.automation_guard
 
 (* Doorbell latch: ring opens it until the loop closes it at the
    top of an iteration; waiting is bounded by the caller's
@@ -7220,6 +7403,10 @@ let automation_demote state =
   Hashtbl.clear state.automation_watches;
   Mutex.unlock state.automation_mutex;
   automation_stop_heartbeat state;
+  (* Race guard: runs captured under the old generation may no
+     longer start; in-flight runs settle and record. *)
+  if state.automation_leadership = `Leader then
+    Server9.demote state.automation_guard;
   state.automation_leadership <- `Follower
 
 let automation_release_leader state =
@@ -7657,6 +7844,12 @@ let automation_tick state ~now =
     && not (flag_enabled state "automations")
   then []
   else
+    (* Race guard: capture the leadership generation this tick
+       belongs to. A demote mid-tick (generation moves) stops its
+       remaining runs from starting, even if the lease is
+       reclaimed before they claim. *)
+    let tick_generation = Server9.guard_generation state.automation_guard in
+    let tick_leading = Server9.guard_leading state.automation_guard in
     let automations = collection state "automation" in
     let eligible item =
       automation_item_enabled state item
@@ -7711,7 +7904,17 @@ let automation_tick state ~now =
                 (fun () ->
                   automation_with_slot state (fun () ->
                       (* Claimed for each run, not once per tick. *)
-                      if automation_claim state (now_ms ()) then
+                      if
+                        automation_claim state (now_ms ())
+                        && (if tick_leading then
+                              Server9.may_run state.automation_guard
+                                tick_generation
+                            else
+                              Server9.guard_leading state.automation_guard
+                              && Server9.guard_generation
+                                   state.automation_guard
+                                 <= tick_generation + 1)
+                      then
                         match automation_find state id with
                         | Some current when eligible current ->
                             let updated =

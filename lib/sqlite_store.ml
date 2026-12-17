@@ -2810,3 +2810,114 @@ let stats_compaction_usage store ~session_ids ~from_ms ~to_ms =
             usage_cost = number 5;
           }
     | _ -> None
+
+(* asset.ts unchecked: messages whose files could not be checked
+   (here: rows that fail to decode, so their assets stay stale
+   until a later event/list retries them). *)
+let session_unchecked_message_ids store session_id =
+  match
+    query store [ "id"; "session_id"; "type"; "seq"; "data" ]
+      ("FROM session_message WHERE session_id = " ^ sql_text session_id
+       ^ " ORDER BY seq ASC")
+  with
+  | Error _ -> []
+  | Ok rows ->
+      List.filter_map
+        (fun row ->
+          match row with
+          | [ Some id; _; _; _; _ ] -> (
+              match decode_message_row store row with
+              | Ok _ -> None
+              | Error _ -> Some id)
+          | _ -> None)
+        rows
+
+(* Stats main aggregation in SQL (session/stats.ts): sessions /
+   subagents / prompts / steps / tokens / cost over
+   session_message joined to session_v2, in one query. Fork rule:
+   a forked session counts only messages at or after its
+   creation. Prompts count parent-session user messages only;
+   steps count every assistant message. Token fields clamp at
+   zero per row. Returns None unless every requested session is
+   present in session_v2, so callers fall back to the memory
+   aggregation for stores the database does not back. *)
+type stats_main = {
+  main_sessions : int;
+  main_subagents : int;
+  main_prompts : int;
+  main_steps : int;
+  main_input : float;
+  main_output : float;
+  main_reasoning : float;
+  main_cache_read : float;
+  main_cache_write : float;
+  main_cost : float;
+}
+
+let stats_main_usage store ~session_ids ~from_ms ~to_ms =
+  if session_ids = [] then None
+  else
+    let ids = String.concat ", " (List.map sql_text session_ids) in
+    let present =
+      match
+        query store [ "COUNT(DISTINCT id)" ]
+          ("FROM session_v2 WHERE id IN (" ^ ids ^ ")")
+      with
+      | Ok [ [ Some count ] ] -> int_of_string_opt count
+      | _ -> None
+    in
+    match present with
+    | Some count when count = List.length session_ids ->
+        let clamped path =
+          "COALESCE(SUM(CASE WHEN m.type = 'assistant' THEN MAX(0, \
+           COALESCE(json_extract(m.data, '" ^ path ^ "'), 0)) ELSE 0 END), 0)"
+        in
+        let columns =
+          [
+            "COUNT(DISTINCT CASE WHEN s.parent_id IS NULL THEN s.id END)";
+            "COUNT(DISTINCT CASE WHEN s.parent_id IS NOT NULL THEN s.id END)";
+            "COALESCE(SUM(CASE WHEN m.type = 'user' AND s.parent_id IS \
+             NULL THEN 1 ELSE 0 END), 0)";
+            "COALESCE(SUM(CASE WHEN m.type = 'assistant' THEN 1 ELSE 0 \
+             END), 0)";
+            clamped "$.tokens.input";
+            clamped "$.tokens.output";
+            clamped "$.tokens.reasoning";
+            clamped "$.tokens.cache.read";
+            clamped "$.tokens.cache.write";
+            "COALESCE(SUM(CASE WHEN m.type = 'assistant' THEN \
+             COALESCE(json_extract(m.data, '$.cost'), 0) ELSE 0 END), 0)";
+          ]
+        in
+        (match
+           query store columns
+             ("FROM session_v2 s JOIN session_message m ON \
+               m.session_id = s.id WHERE s.id IN (" ^ ids ^ ")"
+              ^ " AND m.type IN ('user', 'assistant')"
+              ^ " AND m.time_created >= " ^ string_of_int from_ms
+              ^ " AND m.time_created < " ^ string_of_int to_ms
+              ^ " AND (s.fork_session_id IS NULL OR m.time_created >= \
+                 s.time_created)")
+         with
+        | Ok [ row ] ->
+            let number index =
+              match List.nth_opt row index with
+              | Some (Some raw) ->
+                  Option.value (float_of_string_opt raw) ~default:0.
+              | _ -> 0.
+            in
+            Some
+              {
+                main_sessions = int_of_float (number 0);
+                main_subagents = int_of_float (number 1);
+                main_prompts = int_of_float (number 2);
+                main_steps = int_of_float (number 3);
+                main_input = number 4;
+                main_output = number 5;
+                main_reasoning = number 6;
+                main_cache_read = number 7;
+                main_cache_write = number 8;
+                main_cost = number 9;
+              }
+        | _ -> None)
+    | _ -> None

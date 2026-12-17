@@ -2040,61 +2040,29 @@ let session_asset ctx request params =
           match Server_gap.db_of Server_gap.default_state with
           | None -> []
           | Some db ->
-              (* asset.ts list: catch the index up with the
-                 session's messages first, publishing the
-                 Added/Updated/Removed diff (staged-revert
-                 hidden rows stay unpublished until cleared). *)
-              let shown_before =
-                match Sqlite_store.list_session_assets db session_id with
-                | Ok rows ->
-                    List.map
-                      (fun (row : Sqlite_store.asset_row) -> row.asset_id)
-                      rows
-                | Error _ -> []
-              in
-              (match Sqlite_store.catch_up_session_assets db session_id with
-               | Ok diff ->
-                   let shown_after =
-                     match Sqlite_store.list_session_assets db session_id with
-                     | Ok rows ->
-                         List.map
-                           (fun (row : Sqlite_store.asset_row) -> row.asset_id)
-                           rows
-                     | Error _ -> []
-                   in
-                   let publish type_ data =
-                     Server_gap.record_event Server_gap.default_state type_
-                       data
-                   in
-                   let asset_event type_ row =
-                     publish type_
-                       (Json.Object
-                          [
-                            ("sessionID", Json.String session_id);
-                            ("asset", session_asset_info row);
-                          ])
-                   in
-                   List.iter
-                     (fun (row : Sqlite_store.asset_row) ->
-                       if List.mem row.asset_id shown_after then
-                         asset_event "session.asset.added" row)
-                     diff.added;
-                   List.iter
-                     (fun (row : Sqlite_store.asset_row) ->
-                       if List.mem row.asset_id shown_after then
-                         asset_event "session.asset.updated" row)
-                     diff.updated;
-                   List.iter
-                     (fun (row : Sqlite_store.asset_row) ->
-                       if List.mem row.asset_id shown_before then
-                         publish "session.asset.removed"
-                           (Json.Object
-                              [
-                                ("sessionID", Json.String session_id);
-                                ("assetID", Json.String row.asset_id);
-                              ]))
-                     diff.removed
-               | Error _ -> ());
+              (* asset.ts list: follow the session (durable events
+                 keep it current from here) and catch the index up
+                 first, publishing the Added/Updated/Removed diff
+                 (staged-revert hidden rows stay unpublished). *)
+              Server_gap.set_asset_publish Server_gap.default_state
+                (fun type_ sid row ->
+                  if type_ = "session.asset.removed" then
+                    Server_gap.record_event Server_gap.default_state type_
+                      (Json.Object
+                         [
+                           ("sessionID", Json.String sid);
+                           ("assetID", Json.String row.asset_id);
+                         ])
+                  else
+                    Server_gap.record_event Server_gap.default_state type_
+                      (Json.Object
+                         [
+                           ("sessionID", Json.String sid);
+                           ("asset", session_asset_info row);
+                         ]));
+              ignore (Server_gap.asset_follow Server_gap.default_state session_id);
+              Server_gap.asset_follow_catch_up Server_gap.default_state
+                session_id;
               (match Sqlite_store.list_session_assets db session_id with
                | Ok rows -> rows
                | Error _ -> [])
@@ -2437,20 +2405,47 @@ let session_stats ctx request =
         let tools = Hashtbl.create 16 in
         let tool_order = ref [] in
         let unnamed_tool_totals = ref (0, 0, 0, 0) in
+        (* Main totals from SQL aggregation when the database backs
+           these sessions (stats.ts); the memory loop below then
+           only feeds activity/models/tools. Compaction usage is
+           added on top either way. *)
+        let sql_main =
+          match Server_gap.db_of Server_gap.default_state with
+          | None -> None
+          | Some db ->
+              Sqlite_store.stats_main_usage db
+                ~session_ids:
+                  (List.map (fun session -> session.Session.id) sessions)
+                ~from_ms:from ~to_ms:to_
+        in
+        (match sql_main with
+         | Some main ->
+             prompts := main.Sqlite_store.main_prompts;
+             steps := main.Sqlite_store.main_steps;
+             tokens :=
+               {
+                 Session.input = int_of_float main.main_input;
+                 output = int_of_float main.main_output;
+                 reasoning = int_of_float main.main_reasoning;
+                 cache_read = int_of_float main.main_cache_read;
+                 cache_write = int_of_float main.main_cache_write;
+               };
+             cost := main.main_cost
+         | None -> ());
         List.iter
           (fun (session, message) ->
             match message with
             | Message.User _ ->
                 if session.Session.parentID = None then begin
                   Hashtbl.replace session_ids session.Session.id ();
-                  incr prompts
+                  if sql_main = None then incr prompts
                 end
                 else Hashtbl.replace subagent_ids session.Session.id ()
             | Message.Assistant assistant ->
                 if session.Session.parentID = None then
                   Hashtbl.replace session_ids session.Session.id ()
                 else Hashtbl.replace subagent_ids session.Session.id ();
-                incr steps;
+                if sql_main = None then incr steps;
                 let day =
                   stats_local_date timezone
                     (Int64.to_int (Message.time_created message))
@@ -2470,9 +2465,9 @@ let session_stats ctx request =
                         cache_write = 0.;
                       }
                 in
-                add_tokens message_tokens;
+                if sql_main = None then add_tokens message_tokens;
                 let message_cost = Option.value assistant.cost ~default:0. in
-                cost := !cost +. message_cost;
+                if sql_main = None then cost := !cost +. message_cost;
                 (* Rows without provider/model count as steps only;
                    an empty variant is no variant. *)
                 if

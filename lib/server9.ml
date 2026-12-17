@@ -37,6 +37,10 @@ let catch_up_needed follow ~latest =
   | Some seq when seq >= latest -> follow.unchecked <> []
   | _ -> true
 
+let follow_seq follow = follow.seq
+let set_follow_seq follow seq = follow.seq <- Some seq
+let unchecked_ids follow = follow.unchecked
+
 (* automation race: demote during in-flight run must not start
    new runs; tick generation guard. *)
 type race_guard = { mutable generation : int; mutable leading : bool }
@@ -45,6 +49,8 @@ let make_guard () = { generation = 0; leading = false }
 let promote g = g.leading <- true; g.generation <- g.generation + 1; g.generation
 let demote g = g.leading <- false; g.generation <- g.generation + 1
 let may_run g gen = g.leading && gen = g.generation
+let guard_generation g = g.generation
+let guard_leading g = g.leading
 
 (* stats main aggregation SQL: sessions/prompts/steps/tokens/cost
    in one query over session_v2 + message_v2 (stats.ts). *)
