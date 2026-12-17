@@ -1,5 +1,5 @@
 (* Batch26 tui19: panel render input/focus, dialog fit/tight,
-   leader config validation, OCaml plugin reactive slots. *)
+   leader config validation, JSX reactive approximation. *)
 
 open Ocaml_opencode_lib
 
@@ -10,28 +10,7 @@ let contains haystack needle =
   in
   n = 0 || go 0
 
-let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "ocaml" (* OCaml TUI plugins only; no JS host *)
-
-(* Compile an OCaml TUI plugin fixture (NDJSON protocol, see
-   docs/PLUGIN-OCAML.md) into [dir]/tui, as a plugin author
-   would; JS TUI plugins are no longer supported. *)
-let compile_tui_plugin dir source =
-  let rec find_repo path depth =
-    if Sys.file_exists (Filename.concat path "lib/json.ml") then path
-    else if depth = 0 then failwith "repo root not found"
-    else find_repo (Filename.dirname path) (depth - 1)
-  in
-  let repo = find_repo (Sys.getcwd ()) 6 in
-  let oc = open_out (Filename.concat dir "fixture.ml") in
-  output_string oc source;
-  close_out oc;
-  let command =
-    Printf.sprintf
-      "cp %s %s && cd %s && ocamlopt -thread -o tui unix.cmxa threads.cmxa json.ml fixture.ml"
-      (Filename.quote (Filename.concat repo "lib/json.ml"))
-      (Filename.quote dir) (Filename.quote dir)
-  in
-  if Sys.command command <> 0 then failwith "compile tui plugin fixture"
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* --- leader config (config/index.tsx leader.timeout) --- *)
   let cfg json =
@@ -176,133 +155,38 @@ let () =
   assert (state.screens.plugin_panel = None);
   assert (not state.plugin_panel_focused);
 
-  (* --- OCaml plugin: real input, reactive slots, callbacks --- *)
+  (* --- JS host: real input, reactive Show/For, callbacks --- *)
   let dir = Filename.temp_file "tui19" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
-  compile_tui_plugin dir {|
-let emit json =
-  print_string (Json.to_string json ^ "\n");
-  flush stdout
-
-let field name = function
-  | Json.Object fields -> List.assoc_opt name fields
-  | _ -> None
-
-let str_field name json =
-  match field name json with Some (Json.String s) -> s | _ -> ""
-
-let read_json () =
-  match Json.parse (input_line stdin) with
-  | Ok json -> json
-  | Error _ -> Json.Null
-
-let toast message = Json.Object [ ("message", Json.String message) ]
-
-let count = ref 1
-
-let slot_text input =
-  let name = str_field "name" input in
-  let session_id = str_field "sessionID" input in
-  let width =
-    match field "width" input with
-    | Some (Json.Number n) -> int_of_string n
-    | _ -> 0
-  in
-  let presentation = str_field "presentation" input in
-  let focused =
-    match field "focused" input with
-    | Some (Json.Bool b) -> b
-    | _ -> false
-  in
-  Printf.sprintf "name=%s sid=%s w=%d pres=%s foc=%b count=%d\n%s\n%s"
-    name session_id width presentation focused !count
-    (if !count > 1 then "big" else "small")
-    (if !count > 1 then "row-a\nrow-b" else "row-a")
-
-let () =
-  emit
-    (Json.Object
-       [
-         ("type", Json.String "panel_open");
-         ("name", Json.String "mypanel");
-         ("presentation", Json.String "panel");
-       ]);
-  emit
-    (Json.Object
-       [
-         ("type", Json.String "ready");
-         ("id", Json.String "panelplug");
-         ( "commands",
-           Json.Array
-             [
-               Json.Object
-                 [
-                   ("key", Json.String "panelplug.bump");
-                   ("id", Json.String "panelplug.bump");
-                   ("title", Json.String "Bump");
-                 ];
-             ] );
-         ("bindings", Json.Array []);
-         ("modes", Json.Array []);
-         ("toasts", Json.Array []);
-         ("slots", Json.Array [ Json.String "append:session.panel" ]);
-         ("slotTexts", Json.Array []);
-         ("pages", Json.Array []);
-       ]);
-  let rec loop () =
-    let msg = read_json () in
-    match str_field "type" msg with
-    | "slot_render" ->
-        let input =
-          match field "input" msg with
-          | Some input -> input
-          | None -> Json.Null
-        in
-        (match field "focused" input with
-         | Some (Json.Bool true) ->
-             emit
-               (Json.Object
-                  [
-                    ("type", Json.String "panel_toggle");
-                    ("presentation", Json.String "fullscreen");
-                  ])
-         | _ -> ());
-        emit
-          (Json.Object
-             [
-               ("type", Json.String "slot_texts_result");
-               ( "slotTexts",
-                 Json.Array
-                   [
-                     Json.Object
-                       [
-                         ("placement", Json.String "append");
-                         ("path", Json.String "session.panel");
-                         ("text", Json.String (slot_text input));
-                       ];
-                   ] );
-               ("toasts", Json.Array []);
-             ]);
-        loop ()
-    | "dispatch" ->
-        count := 2;
-        emit
-          (Json.Object
-             [
-               ("type", Json.String "result");
-               ("toasts", Json.Array []);
-             ]);
-        loop ()
-    | "cleanup" ->
-        emit
-          (Json.Object
-             [ ("type", Json.String "cleaned"); ("toasts", Json.Array []) ])
-    | _ -> loop ()
-  in
-  loop ()
+  let entry = Filename.concat dir "plugin.mjs" in
+  let oc = open_out entry in
+  output_string oc
+    {|
+let count = 1;
+export default {
+  id: "panelplug",
+  setup(ctx) {
+    ctx.ui.panel.open("mypanel");
+    ctx.ui.slot({
+      append: "session.panel",
+      render: (input) => {
+        if (input.focused) input.toggleFullscreen();
+        return { type: "box", props: { children: [
+          { type: "text", props: { children: `name=${input.name} sid=${input.sessionID} w=${input.width} pres=${input.presentation} foc=${input.focused} count=${count}` } },
+          { type: "Show", props: { when: () => count > 1, fallback: { type: "text", props: { children: "small" } }, children: { type: "text", props: { children: "big" } } } },
+          { type: "For", props: { each: () => ["a", "b"].slice(0, count), children: (item) => ({ type: "text", props: { children: "row-" + item } }) } },
+        ] } };
+      },
+    });
+    ctx.keymap.layer(() => ({ commands: [{
+      id: "panelplug.bump", title: "Bump",
+      run: () => { count = 2; },
+    }] }));
+  },
+};
 |};
-  let entry = Filename.concat dir "tui" in
+  close_out oc;
   (match Tui_plugin_js.load entry with
    | Error message -> failwith ("load: " ^ message)
    | Ok loaded ->
@@ -329,7 +213,7 @@ let () =
        assert (contains joined "row-a");
        assert (not (contains joined "row-b"));
        assert (events = []);
-       (* dispatch mutates plugin state; re-render is reactive *)
+       (* dispatch mutates the signal; re-render is reactive *)
        (match Tui_plugin_js.dispatch loaded ~id:"panelplug.bump" () with
         | Ok _ -> ()
         | Error message -> failwith ("dispatch: " ^ message));

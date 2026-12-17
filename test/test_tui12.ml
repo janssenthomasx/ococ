@@ -1,27 +1,6 @@
 open Ocaml_opencode_lib
 
-let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "ocaml" (* OCaml TUI plugins only; no JS host *)
-
-(* Compile an OCaml TUI plugin fixture (NDJSON protocol, see
-   docs/PLUGIN-OCAML.md) into [dir]/tui, as a plugin author
-   would; JS TUI plugins are no longer supported. *)
-let compile_tui_plugin dir source =
-  let rec find_repo path depth =
-    if Sys.file_exists (Filename.concat path "lib/json.ml") then path
-    else if depth = 0 then failwith "repo root not found"
-    else find_repo (Filename.dirname path) (depth - 1)
-  in
-  let repo = find_repo (Sys.getcwd ()) 6 in
-  let oc = open_out (Filename.concat dir "fixture.ml") in
-  output_string oc source;
-  close_out oc;
-  let command =
-    Printf.sprintf
-      "cp %s %s && cd %s && ocamlopt -thread -o tui unix.cmxa threads.cmxa json.ml fixture.ml"
-      (Filename.quote (Filename.concat repo "lib/json.ml"))
-      (Filename.quote dir) (Filename.quote dir)
-  in
-  if Sys.command command <> 0 then failwith "compile tui plugin fixture"
+let () = Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy" (* JS host coverage; product default is OCaml-only *)
 let () =
   (* knight-rider: 40ms frames, bidirectional with holds *)
   assert (Tui_message.knight_rider_position 0 = (0, true));
@@ -119,88 +98,34 @@ let () =
     = [ "ses_2"; "ses_3"; "ses_1" ]);
   assert (state.Tui_app.tab_dragging = None);
   assert (state.Tui_app.tabs.Tui_sidebar.active = "ses_1");
-  (* OCaml TUI plugin真加载: ready captures commands/toast/slot,
-     dispatch runs in the plugin, deactivate cleanup *)
+  (* JS TUI plugin真加载: setup captures commands/toast/slot,
+     dispatch runs in host, deactivate cleanup *)
   let dir = Filename.temp_file "tui-plugin" "" in
   Sys.remove dir;
   Unix.mkdir dir 0o755;
-  compile_tui_plugin dir {|
-let emit json =
-  print_string (Json.to_string json ^ "\n");
-  flush stdout
-
-let field name = function
-  | Json.Object fields -> List.assoc_opt name fields
-  | _ -> None
-
-let str_field name json =
-  match field name json with Some (Json.String s) -> s | _ -> ""
-
-let read_json () =
-  match Json.parse (input_line stdin) with
-  | Ok json -> json
-  | Error _ -> Json.Null
-
-let toast message = Json.Object [ ("message", Json.String message) ]
-
-let command =
-  Json.Object
-    [
-      ("key", Json.String "test.hello");
-      ("id", Json.String "test.hello");
-      ("title", Json.String "Hello");
-      ("palette", Json.Bool true);
-      ("slash", Json.String "hello");
-      ("aliases", Json.Array [ Json.String "hi" ]);
-    ]
-
-let () =
-  emit
-    (Json.Object
-       [
-         ("type", Json.String "ready");
-         ("id", Json.String "test-plugin");
-         ("commands", Json.Array [ command ]);
-         ("bindings", Json.Array []);
-         ("modes", Json.Array []);
-         ("toasts", Json.Array [ toast "hello from plugin" ]);
-         ("slots", Json.Array [ Json.String "append:sidebar.content" ]);
-         ("slotTexts", Json.Array []);
-         ("pages", Json.Array []);
-       ]);
-  let rec loop () =
-    let msg = read_json () in
-    match str_field "type" msg with
-    | "dispatch" ->
-        emit
-          (Json.Object
-             [
-               ("type", Json.String "result");
-               ( "toasts",
-                 Json.Array [ toast ("ran:" ^ str_field "input" msg) ] );
-               ("slotTexts", Json.Array []);
-             ]);
-        loop ()
-    | "slot_render" ->
-        emit
-          (Json.Object
-             [
-               ("type", Json.String "slot_texts_result");
-               ("slotTexts", Json.Array []);
-               ("toasts", Json.Array []);
-             ]);
-        loop ()
-    | "cleanup" ->
-        emit
-          (Json.Object
-             [
-               ("type", Json.String "cleaned");
-               ("toasts", Json.Array [ toast "cleaned" ]);
-             ])
-    | _ -> loop ()
-  in
-  loop ()
+  let entry = Filename.concat dir "index.mjs" in
+  let oc = open_out entry in
+  output_string oc
+    {|
+export default {
+  id: "test-plugin",
+  setup(context) {
+    context.ui.toast.show({ message: "hello from plugin" });
+    context.ui.slot({ append: "sidebar.content", render: () => null });
+    context.keymap.layer(() => ({
+      commands: [{
+        id: "test.hello",
+        title: "Hello",
+        palette: true,
+        slash: { name: "hello", aliases: ["hi"] },
+        run: (input) => context.ui.toast.show({ message: "ran:" + (input || "") }),
+      }],
+    }));
+    return () => context.ui.toast.show({ message: "cleaned" });
+  },
+};
 |};
+  close_out oc;
   (match Tui_plugin_js.load dir with
    | Error message -> failwith ("plugin load: " ^ message)
    | Ok loaded ->

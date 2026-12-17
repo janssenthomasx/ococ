@@ -1,4 +1,4 @@
-(* Batch21 tui14: OCaml TUI plugin slash/palette in the command table,
+(* Batch21 tui14: JS plugin slash/palette in the command table,
    session.tps toggle, onboarding dismissed persistence, tabs
    scope global, Personal workspace provider label. *)
 
@@ -56,7 +56,7 @@ let () =
   assert (hello.aliases = [ "hi" ]);
   assert hello.takes_arguments;
   assert (hello.description = Some "Say hello");
-  (* typed slash with arguments dispatches to the plugin,
+  (* typed slash with arguments dispatches to the plugin host,
      raw arguments preserved; alias works too *)
   let session = Session.create_new ~title:"T" () in
   ignore (Session.add_message session (Message.user "hi"));

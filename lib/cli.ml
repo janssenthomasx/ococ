@@ -8908,7 +8908,15 @@ let mini_command args =
                            ~directory:(Sys.getcwd ()) ~archived:false
                            ~limit:1 ()
                        with
-                       | session :: _ ->
+                       | listed :: _ ->
+                           (* list returns metadata for unloaded
+                              sessions; materialize the live session
+                              (with history) before continuing/forking *)
+                           let session =
+                             Option.value
+                               (Session_store.get ctx.store listed.Session.id)
+                               ~default:listed
+                           in
                            Ok
                              (if fork then
                                 Run_cmd.fork_session ctx.store session
@@ -9164,7 +9172,11 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
           match
             Session_store.list ctx.store ~parent:Session_store.Root ~limit:1 ()
           with
-          | session :: _ -> session
+          | listed :: _ ->
+              (* materialize with history; listed may be metadata *)
+              Option.value
+                (Session_store.get ctx.store listed.Session.id)
+                ~default:listed
           | [] -> Session.create_new ()
         else Session.create_new ()
   in
@@ -11745,7 +11757,14 @@ let stats_of_store store options range : Stats_debug.stats =
       }
   in
   List.iter
-    (fun (session : Session.t) ->
+    (fun (listed : Session.t) ->
+      (* listed may be metadata; scan history uncached, one
+         session at a time, without pinning it in the store *)
+      let session =
+        Option.value
+          (Session_store.load_uncached store listed.Session.id)
+          ~default:listed
+      in
       List.iter
         (fun message ->
           if in_range (Message.time_created message) then
@@ -15089,10 +15108,8 @@ let tui_plugin_registrations :
     (string, Tui_feature.tui_plugin_registration) Hashtbl.t =
   Hashtbl.create 16
 
-(* External TUI plugins are OCaml executables speaking NDJSON
-   (Tui_plugin_js): activate loads + setup, deactivate cleanup.
-   JS/TS TUI entries fail load with a migration error recorded
-   in tui_plugin_failed; Bun/Node is never spawned. *)
+(* External JS TUI plugins run in a bun/node host subprocess
+   (Tui_plugin_js): activate loads + setup, deactivate cleanup. *)
 let tui_plugin_hosts : (string, Tui_plugin_js.loaded) Hashtbl.t =
   Hashtbl.create 16
 

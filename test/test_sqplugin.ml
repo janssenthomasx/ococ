@@ -154,13 +154,10 @@ let () =
         | Error message -> failwith ("tui dispatch: " ^ message));
        Tui_plugin_js.deactivate loaded;
        check "tui deactivated" (not loaded.alive));
-  (* TUI JS entry: migration error, with no legacy escape hatch
-     (the JS TUI host is deleted, unlike the server transition). *)
-  Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "legacy";
+  (* TUI JS entry: migration error. *)
   (match Tui_plugin_js.load js_dir with
    | Error message ->
        check "tui migration error"
          (contains message "Migrate the plugin to OCaml")
    | Ok _ -> failwith "tui js plugin should not load");
-  Unix.putenv "OPENCODE_PLUGIN_RUNTIME" "ocaml";
   print_endline "test_sqplugin ok"

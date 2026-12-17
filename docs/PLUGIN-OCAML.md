@@ -88,8 +88,6 @@ JS/TS entries (`.js/.mjs/.cjs/.ts/...`, package.json JS
 entrypoints) fail with an explicit migration error naming
 the entry and the OCaml layout above — never silently
 skipped, and by default Bun/Node is never spawned.
-`OPENCODE_PLUGIN_RUNTIME=legacy` re-enables the server JS host
-as a temporary transition escape hatch only. The JS TUI plugin
-host is deleted: JS/TS TUI entries always fail with the
-migration error above, with no legacy escape hatch. `.ml`
-sources fail with a compile-first error.
+`OPENCODE_PLUGIN_RUNTIME=legacy` re-enables the JS host as a
+temporary transition escape hatch only; `.ml` sources fail
+with a compile-first error.
