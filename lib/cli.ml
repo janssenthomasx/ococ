@@ -1793,9 +1793,9 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
          | "opencode auth import" | "opencode session export"
          | "opencode mcp auth"
          | "opencode plugin check" | "opencode plugin update"
-         | "opencode machine update" | "opencode upgrade"
-         | "opencode debug paths" ->
+         | "opencode machine update" | "opencode upgrade" ->
              spec 0 (Some 1) []
+         | "opencode debug paths" -> spec 0 None []
          | "opencode mini" | "opencode auth list" | "opencode models"
          | "opencode session list" | "opencode acp" | "opencode stats"
          | "opencode serve" | "opencode mcp list"
@@ -1827,8 +1827,8 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
   match (!errors, arity_error, !validation) with
   | [], None, [] ->
       Ok { values = List.rev values; bools = List.rev bools; positionals }
+  | [], _, validation :: _ -> Error (format_errors [ validation ])
   | [], Some message, _ -> Error (format_errors [ message ])
-  | [], None, validation :: _ -> Error (format_errors [ validation ])
   | errors, _, _ -> Error (format_errors errors)
 
 let value_of parsed name = List.assoc_opt name parsed.values
