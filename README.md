@@ -13,12 +13,14 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Status (2026-12-17, batches 1–10 + audit/gap 1–17/wiring batches + user-test fixes integrated; releases v2.5.1-0.1.0/0.1.1)
+## Status (2026-12-17, batches 1–10 + audit/gap 1–20/wiring batches + user-test fixes integrated; releases v2.5.1-0.1.0 to 0.1.3)
 
-- 229 library modules (~237k lines), 243 test files; conformance
-  vs the original binary 455 cases verified (+13 defined), and
-  all 46 help
-  entries diffed identical. CLI
+- 239 library modules (~245k lines), 269 test files (~86k test
+  lines); conformance vs the original binary 461/461 cases
+  verified byte-identical, and all 46 help entries diffed
+  identical. Observable behavior ~95%, deep semantic coverage
+  ~88% (evidence, full-runtest failures and remaining gaps in
+  docs/GAP-AUDIT.md). CLI
   argument parsing (missing-value suffixes, Did-you-mean,
   unexpected positionals, combined short flags, integer-flag
   schema ranges, non-TTY immediate errors) aligned.
@@ -271,3 +273,24 @@ reported; then the next batch opens automatically.
   check/update, diff base, async runner wiring, error shapes,
   deep config, openapi snapshot, asset events, per-directory
   config; releases v2.5.1-0.1.0/0.1.1, InstaBox main testing
+- [x] Gap batch 18: frame perf root cause + FPS debug, session
+  layout/tab strip/running footer, diff/dialog keybinds, free
+  models order/detail, variant persistence, catalog instructions
+  persistence, codemode catalog delta/locks/fetch headers,
+  server web shell/asset watermark/per-directory gate/stats SQL,
+  cli deep validation, ai/core unit-test ports; release 0.1.2
+- [x] Gap batch 19: panel refresh, ACP previews, artifact
+  manifest, attribution/config-watch, api/reload error shapes,
+  async/native declarations, instruction epoch, free-limit
+  upsell, tab overflow, sidebar/footer usage, knight-rider
+  spinner, strict UTF-8, SSE 60fps, server pure layers,
+  ai/core unit-test ports, audit6 (conformance 461); release
+  0.1.3
+- [x] Gap batch 20: JS TUI plugin host loading, knight 40ms,
+  tab drag, metadata auto, sidebar refresh, long-session frame
+  cliff fix, config watcher in TUI + domain reload, 401/pair
+  error shapes, asset follow event-driven, automation guard,
+  stats main SQL, codemode per-job diff/global mutation lock/
+  fetch wake, plugin/MCP declaration read-in, fork epoch,
+  ai/core unit-test ports, audit7 conformance 461/461,
+  full-screen sidebar/tabs/footer 1:1 fixes

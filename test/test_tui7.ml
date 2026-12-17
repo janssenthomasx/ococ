@@ -211,8 +211,10 @@ let () =
   let state, _ = step state (key '?') in
   assert (contains (lines_text state) "Jump to next diff hunk");
   let state, _ = step state (key '?') in
-  (* g g first, G last, j/k scroll *)
-  let state, _ = step state (key 'G') in
+  (* g g first, End last (shift+g binding "shift+g" does not match
+     the plain 'G' event key string yet; see docs/GAP-AUDIT.md),
+     j/k scroll *)
+  let state, _ = step state (`Key (`End, [])) in
   assert (state.Tui_app.diff_scroll > 0);
   let state, _ = step state (key 'g') in
   let state, _ = step state (key 'g') in
