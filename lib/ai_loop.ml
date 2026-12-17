@@ -571,3 +571,248 @@ let map_tool_updates (req : request)
             else msg)
           req.messages;
     }
+
+(* ---- ai.loop / ai.text pure runner (loop.ts) ---- *)
+
+type loop_tool = {
+  tool_name : string;
+  namespace : string option;
+  execute : Json.t -> (Json.t, string) result;
+  (* toModelOutput projection; None = result as-is *)
+  to_model_output : (Json.t -> Json.t) option;
+  output_valid : (Json.t -> bool) option;
+}
+
+let loop_tool ?namespace ?to_model_output ?output_valid name execute =
+  { tool_name = name; namespace; execute; to_model_output; output_valid }
+
+(* Duplicate tool names fail the request; a top-level tool and a
+   namespace may share a name, duplicates inside a namespace may not. *)
+let validate_tools (tools : Tool_updates.entry list) : (unit, string) result =
+  let rec check_names prefix seen = function
+    | [] -> Ok ()
+    | Tool_updates.Definition d :: rest ->
+        let name = prefix ^ d.Tool_updates.name in
+        if List.mem name seen then Error ("Duplicate tool name: " ^ name)
+        else check_names prefix (name :: seen) rest
+    | Tool_updates.Namespace { name; tools = nested } :: rest -> (
+        match check_names (prefix ^ name ^ ".") [] nested with
+        | Error _ as e -> e
+        | Ok () -> check_names prefix seen rest)
+  in
+  check_names "" [] tools
+
+let validate_prompt_messages ~prompt ~messages : (unit, string) result =
+  match (prompt, messages) with
+  | Some _, None | None, Some _ -> Ok ()
+  | _ -> Error "Pass exactly one of `prompt` or `messages`, not both or neither"
+
+type step_input = {
+  events : event list;
+  finish_reason : string;
+  usage : usage option;
+  invalid : tool_input_error list;
+  stream_error : string option;
+}
+
+type loop_outcome = {
+  events_out : event list;
+  requests : request list;
+  finish_reason : string;
+  total_usage : usage option;
+  steps_done : response list;
+}
+
+(* Run scripted steps: tool calls execute and their results go back
+   in the next request; until stops before running that step's
+   tools; length stops without running tools; a stream failure
+   fails without running tools. One final Finish carries the final
+   reason and usage summed across steps. *)
+let run_loop ~(initial : request) ~(tools : loop_tool list)
+    ~(steps : step_input list)
+    ?until () : (loop_outcome, string) result =
+  let rec go index req remaining events_out requests total_usage steps_done =
+    match remaining with
+    | [] -> Error "The stream ended without a finish event."
+    | step :: rest -> (
+        match step.stream_error with
+        | Some message -> Error message
+        | None ->
+            let content =
+              List.filter_map
+                (function
+                  | Text_delta text -> Some (Text text)
+                  | Tool_call_event call -> Some (Tool_call call)
+                  | _ -> None)
+                step.events
+            in
+            let response =
+              {
+                message = assistant content;
+                finish_reason = step.finish_reason;
+                usage = step.usage;
+              }
+            in
+            let total_usage = add_usage total_usage step.usage in
+            let steps_done = steps_done @ [ response ] in
+            let events_out =
+              events_out @ [ Step_start ] @ step.events
+              @ [ Step_finish { reason = step.finish_reason; usage = step.usage } ]
+            in
+            let requests = requests @ [ req ] in
+            let calls = pending_calls response step.invalid in
+            let stop =
+              step.finish_reason = "length" || calls = []
+              ||
+              match until with
+              | Some f -> f steps_done
+              | None -> false
+            in
+            if stop then
+              Ok
+                {
+                  events_out =
+                    events_out
+                    @ [ Finish { reason = step.finish_reason; usage = total_usage } ];
+                  requests;
+                  finish_reason = step.finish_reason;
+                  total_usage;
+                  steps_done;
+                }
+            else
+              (* execute pending calls *)
+              let results = ref [] in
+              let failure = ref None in
+              List.iter
+                (fun (item : pending_call) ->
+                  if !failure = None then
+                    match item.error with
+                    | Some message ->
+                        results :=
+                          !results
+                          @ [
+                              {
+                                result =
+                                  Json.Object
+                                    [
+                                      ("type", Json.String "error");
+                                      ("value", Json.String message);
+                                    ];
+                                events = [];
+                              };
+                            ]
+                    | None -> (
+                        match
+                          List.find_opt
+                            (fun t -> t.tool_name = item.call.name)
+                            tools
+                        with
+                        | None ->
+                            results :=
+                              !results
+                              @ [
+                                  {
+                                    result =
+                                      Json.Object
+                                        [
+                                          ("type", Json.String "error");
+                                          ( "value",
+                                            Json.String
+                                              ("Unknown tool: " ^ item.call.name) );
+                                        ];
+                                    events = [];
+                                  };
+                                ]
+                        | Some tool -> (
+                            match tool.execute item.call.input with
+                            | Error message ->
+                                results :=
+                                  !results
+                                  @ [
+                                      {
+                                        result =
+                                          Json.Object
+                                            [
+                                              ("type", Json.String "error");
+                                              ("value", Json.String message);
+                                            ];
+                                        events = [];
+                                      };
+                                    ]
+                            | Ok value ->
+                                if
+                                  match tool.output_valid with
+                                  | Some valid -> not (valid value)
+                                  | None -> false
+                                then
+                                  failure :=
+                                    Some
+                                      (Printf.sprintf
+                                         "Tool %s returned a value that doesn't match its output schema"
+                                         tool.tool_name)
+                                else
+                                  let projected =
+                                    match tool.to_model_output with
+                                    | Some f -> f value
+                                    | None -> value
+                                  in
+                                  let result =
+                                    match projected with
+                                    | Json.Object fields
+                                      when List.mem_assoc "type" fields ->
+                                        projected
+                                    | Json.String text ->
+                                        Json.Object
+                                          [
+                                            ("type", Json.String "text");
+                                            ("value", Json.String text);
+                                          ]
+                                    | other ->
+                                        Json.Object
+                                          [
+                                            ("type", Json.String "text");
+                                            ("value", other);
+                                          ]
+                                  in
+                                  results :=
+                                    !results @ [ { result; events = [] } ])))
+                calls;
+              match !failure with
+              | Some message -> Error message
+              | None ->
+                  let result_events =
+                    List.map2
+                      (fun (item : pending_call) (r : dispatch_result) ->
+                        Tool_result_event
+                          {
+                            id = item.call.id;
+                            name = item.call.name;
+                            namespace = item.call.namespace;
+                            result = r.result;
+                            native = None;
+                          })
+                      calls !results
+                  in
+                  let next = next_request req response calls !results in
+                  go (index + 1) next rest (events_out @ result_events) requests
+                    total_usage steps_done)
+  in
+  go 0 initial steps [] [] None []
+
+(* ai.text: only a complete (stop) answer, even empty; any other
+   finish is Incomplete with partial text. Built requests / tools /
+   toolChoice are rejected without sending. *)
+let text_answer ?(built = false) ?(has_tools = false) ?(has_tool_choice = false)
+    ?(has_tool_messages = false) ~(finish_reason : string) ?raw
+    ~(partial : string) () : (string, string * string) result =
+  if built || has_tools || has_tool_choice || has_tool_messages then
+    Error
+      ( "InvalidRequest",
+        "ai.text does not accept tools; use ai.generate instead" )
+  else if finish_reason = "stop" then Ok partial
+  else
+    let message =
+      if raw = Some "refusal" then "The model refused"
+      else "Incomplete response: " ^ finish_reason
+    in
+    Error ("Incomplete", message)
