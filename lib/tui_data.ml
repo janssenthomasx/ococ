@@ -750,7 +750,6 @@ let stats_lines_of store =
       Printf.sprintf "sessions %d" (List.length sessions);
     ]
 
-let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
 (* diff-viewer working source: git diff HEAD in the session
    directory (vcs.diff mode working, context 12). Empty outside
    a repository. *)
@@ -792,7 +791,7 @@ let stats_input_of_store store =
   Tui_feature.stats_of_sessions ~from_ms ~to_ms
     (Session_store.list store ~limit:100000 ())
 
-let screens_of_env env =
+let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
   let config = Tui_effects.load_config (tui_config_path env.paths) in
   let sessions =
     open_sessions_of_store ~directory:env.directory
