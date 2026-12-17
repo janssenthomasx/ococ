@@ -38,6 +38,52 @@ let spinner_frame frame =
 
 (* --- small helpers --- *)
 
+(* Tail-recursive list ops for transcript-sized lists: a single
+   2MB assistant text is ~34k rendered lines, and stdlib
+   map_tail/concat_map/@ recurse per element -- on a 1MB stack
+   (low-spec ulimit / thread stacks) that overflowed the TUI. *)
+let map_tail = Tui_util.map_tail
+
+let concat_map_tail f xs =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | x :: rest -> go (List.rev_append (f x) acc) rest
+  in
+  go [] xs
+
+let concat_tail xss =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | xs :: rest -> go (List.rev_append xs acc) rest
+  in
+  go [] xss
+
+let append_tail xs ys = List.rev_append (List.rev xs) ys
+
+let filter_map_tail f xs =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | x :: rest -> (
+        match f x with
+        | Some y -> go (y :: acc) rest
+        | None -> go acc rest)
+  in
+  go [] xs
+
+let filteri_tail f xs =
+  let rec go i acc = function
+    | [] -> List.rev acc
+    | x :: rest -> go (i + 1) (if f i x then x :: acc else acc) rest
+  in
+  go 0 [] xs
+
+let mapi_tail f xs =
+  let rec go i acc = function
+    | [] -> List.rev acc
+    | x :: rest -> go (i + 1) (f i x :: acc) rest
+  in
+  go 0 [] xs
+
 let trim = String.trim
 
 let starts_with prefix s =
@@ -152,8 +198,8 @@ let turn_tokens_per_second messages (message : Message.t) =
   let start = turn_input_index messages end_index (turn_legacy messages) in
   let steps =
     messages
-    |> List.filteri (fun i _ -> i > start && i < end_index)
-    |> List.filter_map (function
+    |> filteri_tail (fun i _ -> i > start && i < end_index)
+    |> filter_map_tail (function
          | Message.Assistant _ as step -> Some step
          | _ -> None)
   in
@@ -178,7 +224,7 @@ let turn_tokens_per_second messages (message : Message.t) =
     | _ -> false
   in
   let durations =
-    List.filter_map
+    filter_map_tail
       (function
         | Message.Assistant
             { base; time_first_token; time_streamed = Some streamed; _ }
@@ -347,7 +393,7 @@ let wrap width text =
     if word = "" then [ "" ] else go word []
   in
   String.split_on_char '\n' text
-  |> List.concat_map (fun line ->
+  |> concat_map_tail (fun line ->
          if line = "" then [ "" ]
          else
            let words = String.split_on_char ' ' line in
@@ -697,14 +743,14 @@ let list_item line =
 (* Per-source-line render cache: block rendering is line-local
    apart from fence state, so a streaming reply reuses every
    completed line and only re-renders the growing tail line.
-   Bounded: oldest-first eviction past 16384 entries / 16MB. *)
+   Bounded: LRU eviction past 16384 entries / 8MB. *)
 type markdown_line_entry = {
   ml_theme : Tui_theme.t;
   ml_lines : string list;
   ml_fence : bool;
 }
 
-(* Bounded caches evict oldest-first via an insertion queue.
+(* Bounded caches evict least-recently-used first.
    Clearing the whole table past a bound (the old behavior)
    cliffs long sessions: once history exceeds the bound every
    frame misses everywhere and re-renders all markdown.
@@ -712,9 +758,18 @@ type markdown_line_entry = {
    alone let a few huge tool results pin hundreds of MB of
    rendered lines (memory red line: RSS must stay far under
    1G on low-spec machines). *)
+type 'a cache_node = {
+  cn_key : string;
+  mutable cn_value : 'a;
+  mutable cn_size : int;
+  mutable cn_prev : 'a cache_node option;
+  mutable cn_next : 'a cache_node option;
+}
+
 type 'a bounded_cache = {
-  bc_table : (string, 'a * int) Hashtbl.t;
-  bc_queue : string Queue.t;
+  bc_table : (string, 'a cache_node) Hashtbl.t;
+  mutable bc_head : 'a cache_node option; (* most recent *)
+  mutable bc_tail : 'a cache_node option; (* eviction end *)
   bc_entry_cap : int;
   bc_byte_cap : int;
   bc_size_of : 'a -> int;
@@ -727,38 +782,102 @@ let lines_bytes lines =
 let bounded_cache ~entry_cap ~byte_cap ~size_of =
   {
     bc_table = Hashtbl.create 256;
-    bc_queue = Queue.create ();
+    bc_head = None;
+    bc_tail = None;
     bc_entry_cap = entry_cap;
     bc_byte_cap = byte_cap;
     bc_size_of = size_of;
     bc_bytes = 0;
   }
 
+let cache_unlink cache node =
+  (match node.cn_prev with
+   | Some prev -> prev.cn_next <- node.cn_next
+   | None -> cache.bc_head <- node.cn_next);
+  (match node.cn_next with
+   | Some next -> next.cn_prev <- node.cn_prev
+   | None -> cache.bc_tail <- node.cn_prev);
+  node.cn_prev <- None;
+  node.cn_next <- None
+
+let cache_push_head cache node =
+  node.cn_prev <- None;
+  node.cn_next <- cache.bc_head;
+  (match cache.bc_head with
+   | Some head -> head.cn_prev <- Some node
+   | None -> cache.bc_tail <- Some node);
+  cache.bc_head <- Some node
+
+(* LRU: a hit promotes to head, so the visible/recent transcript
+   window survives eviction and only cold history re-renders.
+   FIFO evicted whatever was rendered first -- exactly the lines
+   a long session scrolls back to. *)
 let cache_find cache key =
-  Option.map fst (Hashtbl.find_opt cache.bc_table key)
+  match Hashtbl.find_opt cache.bc_table key with
+  | None -> None
+  | Some node ->
+      if cache.bc_head != Some node then begin
+        cache_unlink cache node;
+        cache_push_head cache node
+      end;
+      Some node.cn_value
 
 let cache_put cache key value =
   let size = cache.bc_size_of value + String.length key + 64 in
-  (match Hashtbl.find_opt cache.bc_table key with
-   | Some (_, old_size) -> cache.bc_bytes <- cache.bc_bytes - old_size
-   | None -> Queue.push key cache.bc_queue);
-  Hashtbl.replace cache.bc_table key (value, size);
-  cache.bc_bytes <- cache.bc_bytes + size;
-  while
-    (Hashtbl.length cache.bc_table > cache.bc_entry_cap
-    || cache.bc_bytes > cache.bc_byte_cap)
-    && not (Queue.is_empty cache.bc_queue)
-  do
-    let oldest = Queue.pop cache.bc_queue in
-    match Hashtbl.find_opt cache.bc_table oldest with
-    | Some (_, old_size) ->
-        Hashtbl.remove cache.bc_table oldest;
-        cache.bc_bytes <- cache.bc_bytes - old_size
+  (* A single huge entry (2MB assistant text renders to many MB
+     of ANSI lines) must not flush the whole cache and then pin
+     itself: skip caching past a quarter of the byte cap. It
+     re-renders on demand; everything else stays cached. *)
+  if size > cache.bc_byte_cap / 4 then begin
+    match Hashtbl.find_opt cache.bc_table key with
+    | Some node ->
+        cache_unlink cache node;
+        Hashtbl.remove cache.bc_table key;
+        cache.bc_bytes <- cache.bc_bytes - node.cn_size
     | None -> ()
-  done
+  end
+  else begin
+    (match Hashtbl.find_opt cache.bc_table key with
+     | Some node ->
+         cache.bc_bytes <- cache.bc_bytes - node.cn_size + size;
+         node.cn_value <- value;
+         node.cn_size <- size;
+         if cache.bc_head != Some node then begin
+           cache_unlink cache node;
+           cache_push_head cache node
+         end
+     | None ->
+         let node =
+           {
+             cn_key = key;
+             cn_value = value;
+             cn_size = size;
+             cn_prev = None;
+             cn_next = None;
+           }
+         in
+         Hashtbl.replace cache.bc_table key node;
+         cache_push_head cache node;
+         cache.bc_bytes <- cache.bc_bytes + size);
+    while
+      (Hashtbl.length cache.bc_table > cache.bc_entry_cap
+      || cache.bc_bytes > cache.bc_byte_cap)
+      && cache.bc_tail <> None
+    do
+      match cache.bc_tail with
+      | Some node ->
+          cache_unlink cache node;
+          Hashtbl.remove cache.bc_table node.cn_key;
+          cache.bc_bytes <- cache.bc_bytes - node.cn_size
+      | None -> ()
+    done
+  end
+
+let cache_stats cache =
+  (Hashtbl.length cache.bc_table, cache.bc_bytes, cache.bc_byte_cap)
 
 let markdown_line_cache =
-  bounded_cache ~entry_cap:16384 ~byte_cap:(16 * 1024 * 1024)
+  bounded_cache ~entry_cap:16384 ~byte_cap:(8 * 1024 * 1024)
     ~size_of:(fun entry -> lines_bytes entry.ml_lines)
 
 let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
@@ -789,7 +908,8 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
              go_uncached in_fence acc line rest cache_key)
   and go_uncached in_fence acc line rest cache_key =
         let finish next_fence rendered =
-          cache_put markdown_line_cache cache_key
+          if String.length line <= 1024 then
+            cache_put markdown_line_cache cache_key
             { ml_theme = theme; ml_lines = rendered; ml_fence = next_fence };
           go next_fence (List.rev_append rendered acc) rest
         in
@@ -812,7 +932,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
               in
               let wrapped = wrap width shown in
               finish false
-                (List.map
+                (map_tail
                    (fun l ->
                      Tui_theme.style ~enabled:color ~fg:md.heading
                        ~bold:true l)
@@ -835,7 +955,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                 in
                 let wrapped = wrap (max 1 (width - 2)) shown in
                 finish false
-                  (List.map
+                  (map_tail
                      (fun l ->
                        styled ~color md.block_quote "│ "
                        ^ inline_markdown ~color ~theme ~mode
@@ -855,7 +975,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                     in
                     let wrapped = wrap avail item in
                     let rendered =
-                      List.mapi
+                      mapi_tail
                         (fun i l ->
                           if i = 0 then
                             prefix ^ styled ~color marker_fg marker
@@ -870,7 +990,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                 | None ->
                     let wrapped = wrap width line in
                     finish false
-                      (List.map
+                      (map_tail
                          (inline_markdown ~color ~theme ~mode ~base_fg)
                          wrapped)
   in
@@ -888,7 +1008,7 @@ type diff_row =
 let parse_diff patch =
   let old_no = ref 0 and new_no = ref 0 in
   String.split_on_char '\n' patch
-  |> List.filter_map (fun line ->
+  |> filter_map_tail (fun line ->
          if starts_with "@@ " line || starts_with "@@-" line then begin
            (* @@ -a,b +c,d @@ *)
            let scan marker =
@@ -1008,7 +1128,7 @@ let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
                ~bg:d.background_context visible)
   in
   match view with
-  | Unified | Auto -> List.map unified_row rows
+  | Unified | Auto -> map_tail unified_row rows
   | Split ->
       (* Pair consecutive removed/added runs side by side. *)
       let half = max 10 (width / 2) in
@@ -1068,7 +1188,7 @@ let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
 
 (* --- message parts --- *)
 
-let indent3 lines = List.map (fun l -> "   " ^ l) lines
+let indent3 lines = map_tail (fun l -> "   " ^ l) lines
 
 let text_part_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(mode = Rendered) ~width text =
@@ -1188,7 +1308,7 @@ let reasoning_part_lines ?(color = true) ?(theme = Tui_theme.default)
           let body =
             markdown_lines ~color ~theme ~mode:markdown
               ~fg:theme.Tui_theme.text_muted ~width:body_width content
-            |> List.map (fun l ->
+            |> map_tail (fun l ->
                    "   " ^ styled ~color border_fg "┃"
                    ^ String.make body_pad ' ' ^ l)
           in
@@ -1206,7 +1326,7 @@ let reasoning_group_lines ?(color = true) ?(theme = Tui_theme.default)
     ~width parts =
   ignore width;
   let thoughts =
-    List.filter_map
+    filter_map_tail
       (function
         | Message.Reasoning { text; time_created; time_completed; _ } ->
             let content = reasoning_content text in
@@ -1297,7 +1417,7 @@ let tool_output = function
   | Message.Completed { content; _ } ->
       Some
         (content
-        |> List.map (function
+        |> map_tail (function
              | Message.ToolText { text } -> text
              | Message.ToolFile { uri; name; _ } ->
                  Option.value name ~default:uri)
@@ -1305,7 +1425,7 @@ let tool_output = function
   | Message.Error { content; _ } ->
       Some
         (Option.value content ~default:[]
-        |> List.map (function
+        |> map_tail (function
              | Message.ToolText { text } -> text
              | Message.ToolFile { uri; name; _ } ->
                  Option.value name ~default:uri)
@@ -1363,7 +1483,7 @@ let inline_tool_row ?(color = true) ?(theme = Tui_theme.default)
   | true, true, Some message ->
       row
       :: (String.split_on_char '\n' message
-         |> List.map (fun l -> "     " ^ styled ~color error_fg l))
+         |> map_tail (fun l -> "     " ^ styled ~color error_fg l))
   | _ -> [ row ]
 
 (* BlockTool: left border, raised background, padding 1 vertical /
@@ -1388,22 +1508,22 @@ let block_tool_lines ?(color = true) ?(theme = Tui_theme.default) ~width
             (Tui_theme.style ~enabled:color ~fg ~bg (Tui.truncate inner text)) ]
   in
   let body_lines =
-    List.map
+    map_tail
       (fun (visible, rendered) -> line visible rendered)
       body
   in
-  blank :: header_lines @ body_lines @ [ blank ]
+  blank :: append_tail header_lines (append_tail body_lines [ blank ])
 
 let plain_body ~color ~theme ?fg lines =
   let fg = Option.value fg ~default:theme.Tui_theme.text_base in
-  List.map (fun l -> (l, styled ~color fg l)) lines
+  map_tail (fun l -> (l, styled ~color fg l)) lines
 
 let collapse_output output max_lines =
   let lines = String.split_on_char '\n' output in
   if List.length lines <= max_lines then lines
   else
-    let visible = List.filteri (fun i _ -> i < max_lines) lines in
-    List.mapi
+    let visible = filteri_tail (fun i _ -> i < max_lines) lines in
+    mapi_tail
       (fun i l -> if i = max_lines - 1 then l ^ "…" else l)
       visible
 
@@ -1411,7 +1531,7 @@ let metadata_files metadata =
   match List.assoc_opt "files" metadata with
   | Some (Message.Array items) ->
       items
-      |> List.filter_map (function
+      |> filter_map_tail (function
            | Message.Object fields ->
                let patch = json_string fields "patch" in
                let path =
@@ -1479,8 +1599,8 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                  in
                  let command_lines =
                    wrap (max 1 (width - 7)) shown
-                   |> List.filteri (fun i _ -> i < 2)
-                   |> List.mapi (fun i l ->
+                   |> filteri_tail (fun i _ -> i < 2)
+                   |> mapi_tail (fun i l ->
                           ( l,
                             if running && i = 0 then
                               spinner_line ~color ~theme ~animations ~frame
@@ -1495,15 +1615,17 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                      |> plain_body ~color ~theme
                           ~fg:theme.Tui_theme.text_muted
                  in
-                 command_lines @ output_lines
+                 append_tail command_lines output_lines
            in
            let body =
              match (failed, error_message) with
              | true, Some message ->
                  body
-                 @ plain_body ~color ~theme
-                     ~fg:theme.Tui_theme.text_feedback_error.base
-                     (String.split_on_char '\n' message)
+                 |> fun lines ->
+                 append_tail lines
+                   (plain_body ~color ~theme
+                      ~fg:theme.Tui_theme.text_feedback_error.base
+                      (String.split_on_char '\n' message))
              | _ -> body
            in
            block_tool_lines ~color ~theme ~width body
@@ -1571,7 +1693,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
              let code = opt (str "content") in
              let code_lines =
                String.split_on_char '\n' code
-               |> List.mapi (fun i l ->
+               |> mapi_tail (fun i l ->
                       let no = Printf.sprintf "%3d " (i + 1) in
                       ( no ^ l,
                         styled ~color theme.Tui_theme.text_muted no
@@ -1592,11 +1714,11 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                in
                let diff =
                  diff_lines ~color ~theme ~width:(max 1 (width - 7)) patch
-                 |> List.map (fun l -> ("", l))
+                 |> map_tail (fun l -> ("", l))
                in
                (* visible width already accounted inside diff_lines *)
                let diff =
-                 List.map
+                 map_tail
                    (fun (_, l) ->
                      ( String.make (min (width - 5) (width - 5)) ' ', l ))
                    diff
@@ -1625,11 +1747,11 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                  []
            | files ->
                files
-               |> List.concat_map (fun (path, patch) ->
+               |> concat_map_tail (fun (path, patch) ->
                       let diff =
                         diff_lines ~color ~theme
                           ~width:(max 1 (width - 7)) patch
-                        |> List.map (fun l ->
+                        |> map_tail (fun l ->
                                (String.make (max 0 (width - 5)) ' ', l))
                       in
                       block_tool_lines ~color ~theme ~width
@@ -1674,7 +1796,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
            let calls =
              match List.assoc_opt "toolCalls" metadata with
              | Some (Message.Array items) ->
-                 List.filter_map
+                 filter_map_tail
                    (function
                      | Message.Object fields -> (
                          match
@@ -1689,7 +1811,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                                match List.assoc_opt "input" fields with
                                | Some (Message.Object input) ->
                                    input
-                                   |> List.filter_map
+                                   |> filter_map_tail
                                         (fun (key, value) ->
                                           match value with
                                           | Message.String v ->
@@ -1725,7 +1847,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
              | _ -> []
            in
            let call_rows =
-             List.map
+             map_tail
                (fun (summary, call_status) ->
                  let fg =
                    if call_status = "error" then
@@ -1742,7 +1864,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
            let changes =
              match List.assoc_opt "files" metadata with
              | Some (Message.Array items) ->
-                 List.filter_map
+                 filter_map_tail
                    (function
                      | Message.Object fields -> (
                          match
@@ -1766,7 +1888,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
            in
            let file_blocks =
              changes
-             |> List.concat_map (fun (file, st, patch, additions, deletions) ->
+             |> concat_map_tail (fun (file, st, patch, additions, deletions) ->
                     let label =
                       match st with
                       | "added" -> "# Created"
@@ -1777,7 +1899,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                       if st <> "deleted" && contains patch "@@" then
                         diff_lines ~color ~theme
                           ~width:(max 1 (width - 7)) patch
-                        |> List.map (fun l ->
+                        |> map_tail (fun l ->
                                (String.make (max 0 (width - 5)) ' ', l))
                       else
                         let additions =
@@ -1809,13 +1931,13 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
            row ~icon ~pending:"execute" ~complete:true
              ~spinner:(status = "streaming" || status = "running")
              "execute"
-           @ call_rows @ file_blocks
+           |> fun rows -> append_tail rows (append_tail call_rows file_blocks)
        | "todowrite" -> (
            let todos =
              match List.assoc_opt "todos" input with
              | Some (Message.Array items) ->
                  items
-                 |> List.filter_map (function
+                 |> filter_map_tail (function
                       | Message.Object fields ->
                           (match json_string fields "content" with
                            | Some content ->
@@ -1838,7 +1960,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
              in
              block_tool_lines ~color ~theme ~width ~header:"# Todos"
                (todos
-               |> List.map (fun (content, todo_status) ->
+               |> map_tail (fun (content, todo_status) ->
                       let fg =
                         match todo_status with
                         | "in_progress" ->
@@ -1880,7 +2002,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
               tool name, spinner while streaming/running. *)
            let args =
              input
-             |> List.filter_map (fun (key, value) ->
+             |> filter_map_tail (fun (key, value) ->
                     match value with
                     | Message.String s -> Some (key ^ "=" ^ s)
                     | Message.Int i -> Some (key ^ "=" ^ string_of_int i)
@@ -1947,24 +2069,24 @@ let user_lines ?(color = true) ?(theme = Tui_theme.default)
           if trim text = "" then []
           else
             wrap inner text
-            |> List.map (fun l ->
+            |> map_tail (fun l ->
                    line l
                      (Tui_theme.style ~enabled:color
                         ~fg:theme.Tui_theme.text_base ~bg l))
         in
         let skill_chips =
           skills
-          |> List.filter_map (function
+          |> filter_map_tail (function
                | Message.Object fields -> json_string fields "name"
                | _ -> None)
-          |> List.map (fun name ->
+          |> map_tail (fun name ->
                  let visible = " skill  " ^ name ^ " " in
                  line visible
                    (chip ~color ~theme ~label:"skill" ~value:name))
         in
         let file_chips =
           files
-          |> List.filter_map (function
+          |> filter_map_tail (function
                | Message.Object fields ->
                    let mime = Option.value (json_string fields "mime") ~default:"" in
                    let label =
@@ -1981,12 +2103,12 @@ let user_lines ?(color = true) ?(theme = Tui_theme.default)
                    in
                    Option.map (fun name -> (label, name)) name
                | _ -> None)
-          |> List.map (fun (label, name) ->
+          |> map_tail (fun (label, name) ->
                  let visible = " " ^ label ^ "  " ^ name ^ " " in
                  line visible (chip ~color ~theme ~label ~value:name))
         in
         let blank = line "" "" in
-        blank :: text_lines @ skill_chips @ file_chips @ [ blank ]
+        blank :: append_tail text_lines (append_tail skill_chips (append_tail file_chips [ blank ]))
   | _ -> []
 
 let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
@@ -2051,7 +2173,7 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
            | None -> "")
         ^ (if interrupted then muted " · interrupted" else "")
       in
-      error_lines @ [ footer ]
+      append_tail error_lines [ footer ]
   | _ -> []
 
 (* config session.thinking defaults to "hide"
@@ -2068,7 +2190,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
   | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
   | Message.Assistant { content; base; time_completed; _ } ->
       let rec render index acc = function
-        | [] -> List.concat (List.rev acc)
+        | [] -> concat_tail (List.rev acc)
         | Message.Reasoning _ :: _ as rest
           when thinking = Hide && not expanded_reasoning ->
             let rec take group = function
@@ -2082,7 +2204,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
             in
             let lines =
               if expanded then
-                List.concat_map
+                concat_map_tail
                   (fun part ->
                     reasoning_part_lines ~color ~theme ~thinking
                       ~expanded:true ~markdown ~animations ~frame
@@ -2126,12 +2248,13 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
                     (Int64.sub completed base.time_created)))
         | None, None -> None
       in
-      parts
-      @ (if parts = [] then [] else [ "" ])
-      @ assistant_footer_lines ~color ~theme ~agent_index ?model_name
+      append_tail parts
+        (append_tail
+           (if parts = [] then [] else [ "" ])
+           (assistant_footer_lines ~color ~theme ~agent_index ?model_name
           ?tokens_per_second:
             (if tps then tokens_per_second else None)
-          ?duration ~width message
+          ?duration ~width message))
   | Message.AgentSelected { agent; previous; _ } ->
       let text =
         match previous with
@@ -2209,8 +2332,8 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
       let shown = (if running then "" else "$ ") ^ command in
       let command_lines =
         wrap (max 1 (width - 7)) shown
-        |> List.filteri (fun i _ -> i < 2)
-        |> List.map (fun l ->
+        |> filteri_tail (fun i _ -> i < 2)
+        |> map_tail (fun l ->
                ( l,
                  if running then
                    spinner_line ~color ~theme ~animations ~frame
@@ -2236,7 +2359,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
               [ message ]
       in
       block_tool_lines ~color ~theme ~width
-        (command_lines @ output_lines @ error_lines)
+        (append_tail (append_tail command_lines output_lines) error_lines)
   | Message.Compaction { status; _ } -> (
       match status with
       | Message.Compaction_running _ ->
@@ -2282,8 +2405,9 @@ let reasoning_group_keys messages =
    once per (message, width, display params, theme). Messages
    with frame-dependent content (running/streaming tools,
    unfinished reasoning, running shell/compaction) bypass it so
-   spinners keep animating. Bounded: oldest-first eviction
-   past 8192 entries / 32MB (clear-all cliffed long sessions). *)
+   spinners keep animating. Bounded: LRU eviction past 8192
+   entries / 24MB (clear-all cliffed long sessions). Render
+   caches total 32MB, down from 48MB. *)
 type message_cache_entry = {
   cached_message : Message.t;
   cached_theme : Tui_theme.t;
@@ -2293,7 +2417,7 @@ type message_cache_entry = {
 }
 
 let message_cache =
-  bounded_cache ~entry_cap:8192 ~byte_cap:(32 * 1024 * 1024)
+  bounded_cache ~entry_cap:8192 ~byte_cap:(24 * 1024 * 1024)
     ~size_of:(fun entry -> lines_bytes entry.cached_lines)
 
 let message_static = function
@@ -2342,7 +2466,7 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
         in
         let group, b_rest = take [] b.content in
         let merged =
-          Message.Assistant { a with content = a.content @ group }
+          Message.Assistant { a with content = append_tail a.content group }
         in
         let b' = Message.Assistant { b with content = b_rest } in
         ignore tail;
@@ -2398,7 +2522,7 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
       ?model_name ?duration ?tokens_per_second ~width message
   in
   messages
-  |> List.map (fun message ->
+  |> map_tail (fun message ->
          let metric = metric_of message in
          let lines =
            if not (message_static message) then render_one message
@@ -2432,7 +2556,7 @@ let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
   message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ~width messages
-  |> List.concat_map (fun lines -> lines @ [ "" ])
+  |> concat_map_tail (fun lines -> append_tail lines [ "" ])
 
 (* Window over the chunk stream (each chunk followed by one
    blank separator line): returns (total_lines, offset_used,
@@ -2469,8 +2593,20 @@ let render_messages_window ?color ?theme ?thinking ?tps
           let skip = max 0 (offset - pos) in
           let take = min remaining (chunk_len - skip) in
           let visible =
-            lines @ [ "" ]
-            |> List.filteri (fun i _ -> i >= skip && i < skip + take)
+            (* drop/take stop early: filtering a 34k-line chunk
+               per frame to keep 40 rows is pure churn *)
+            let rec drop n = function
+              | [] -> []
+              | _ :: rest when n > 0 -> drop (n - 1) rest
+              | xs -> xs
+            in
+            let from_lines =
+              Tui_util.take_tail take (drop skip lines)
+            in
+            if skip + take > List.length lines
+               && List.length from_lines < take
+            then append_tail from_lines [ "" ]
+            else from_lines
           in
           slice (pos + chunk_len) (remaining - take)
             (List.rev_append visible acc) rest

@@ -965,6 +965,9 @@ let image_of_uri ~theme ~width ~height uri =
                      ~width ~height pixels)
             | _ -> None)
       in
+      (* decoded images are the largest retained objects in the
+         TUI; cap entries (clear-all is fine, preview re-decodes) *)
+      if Hashtbl.length image_cache >= 32 then Hashtbl.clear image_cache;
       Hashtbl.replace image_cache key result;
       result
 

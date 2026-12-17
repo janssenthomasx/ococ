@@ -463,7 +463,26 @@ let dim_line line =
   scan 0;
   Buffer.contents buf
 
-let dim_lines lines = Tui_util.map_tail dim_line lines
+(* Dimmed backdrop rows repeat verbatim across dialog frames
+   (only the spinner/footer row changes); memoize per line so a
+   static dialog does not re-allocate the whole dimmed screen
+   every frame. Bounded: clear past 1024 rows / long rows are
+   not retained. Frame output bytes are unchanged (span diff
+   already emits 0 for a static dialog). *)
+let dim_cache : (string, string) Hashtbl.t = Hashtbl.create 256
+
+let dim_line_cached line =
+  match Hashtbl.find_opt dim_cache line with
+  | Some dimmed -> dimmed
+  | None ->
+      let dimmed = dim_line line in
+      if String.length line <= 4096 then begin
+        if Hashtbl.length dim_cache >= 1024 then Hashtbl.clear dim_cache;
+        Hashtbl.replace dim_cache line dimmed
+      end;
+      dimmed
+
+let dim_lines lines = Tui_util.map_tail dim_line_cached lines
 
 let dim_image_of_lines ?default_bg ?width ?height lines =
   let default_bg =

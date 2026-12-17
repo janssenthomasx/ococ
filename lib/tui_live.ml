@@ -1145,7 +1145,9 @@ let transcript_lines ?color ~width ~height state =
       ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups
       ~frame:(state.frame / 2) ~width history
-    @ (match live_message state with
+    |> fun history_lines ->
+    List.rev_append (List.rev history_lines)
+      (match live_message state with
        | None -> []
        | Some message ->
            (* live parts only; the agent/model footer settles
@@ -1159,7 +1161,45 @@ let transcript_lines ?color ~width ~height state =
            (* no trailing spinner row: the only running animation
               outside thinking/tool headers is the prompt footer
               knight-rider (prompt/index.tsx) *)
-           List.filteri (fun i _ -> i < List.length lines - 1) lines)
+           Tui_util.take_tail (max 0 (List.length lines - 1)) lines)
+
+(* Total transcript rows without concatenating every rendered
+   line: metrics/scrollbar ask per frame, and building the full
+   line list just to count it churned tens of MB on long
+   sessions. Same total as [transcript_lines] length. *)
+let transcript_total ?color ~width ~height state =
+  let width = max 1 width and height = max 1 height in
+  let tui = state.app.tui in
+  let color = Option.value color ~default:tui.color_enabled in
+  let history = Session.history tui.session in
+  if history = [] && state.phase = Idle then
+    List.length
+      (Tui.render_lines ~color ~width ~height tui
+      |> List.filteri (fun i _ -> i < max 0 (height - 6)))
+  else
+    let hist_total, _, _ =
+      Tui_message.render_messages_window ~color ~theme:tui.theme
+        ?model_name:
+          (if tui.model_label <> "" then Some tui.model_label else None)
+        ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+        ~tps:tui.tps_show
+        ~expanded_groups:state.expanded_reasoning_groups
+        ~frame:(state.frame / 2) ~width ~height:0 ~offset:(Some 0)
+        history
+    in
+    let live_len =
+      match live_message state with
+      | None -> 0
+      | Some message ->
+          let lines =
+            Tui_message.message_lines ~color ~theme:tui.theme
+              ~thinking:
+                (if tui.thinking_show then Tui_message.Show else Hide)
+              ~frame:(state.frame / 2) ~width message
+          in
+          max 0 (List.length lines - 1)
+    in
+    hist_total + live_len
 
 (* Windowed session body: [Tui.pad width ""] :: transcript,
    sliced to [height] by [offset] (None = sticky bottom) and

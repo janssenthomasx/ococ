@@ -1697,9 +1697,7 @@ let transcript_metrics state =
   let height = height state in
   (* body window total includes the leading pad row *)
   let total =
-    1
-    + List.length
-        (Tui_live.transcript_lines ~width ~height state.live)
+    1 + Tui_live.transcript_total ~width ~height state.live
   in
   let strip = if (layout state).tabs_horizontal then 1 else 0 in
   let view =
@@ -5711,7 +5709,19 @@ let diff_body state =
       let body =
         Tui_feature.diff_body_lines ~files ~visible ~reviewed
       in
-      diff_body_cache := Some (files, visible, reviewed, body);
+      (* Retain only bounded bodies: a huge diff (generated
+         files) otherwise pins tens of MB for the whole session
+         after the panel closes. Past 8MB recompute per open. *)
+      let body_lines, _, _ = body in
+      let body_bytes =
+        List.fold_left
+          (fun acc line -> acc + String.length line + 32)
+          0 body_lines
+      in
+      diff_body_cache :=
+        (if body_bytes <= 8 * 1024 * 1024 then
+           Some (files, visible, reviewed, body)
+         else None);
       body
 
 let split_transform ~width lines =

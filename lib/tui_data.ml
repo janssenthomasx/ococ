@@ -42,6 +42,7 @@ let git_cached key compute =
   | None ->
       let value = compute () in
       Mutex.lock git_cache_mutex;
+      if Hashtbl.length git_cache >= 64 then Hashtbl.clear git_cache;
       Hashtbl.replace git_cache key (Unix.gettimeofday (), Obj.repr value);
       Mutex.unlock git_cache_mutex;
       value
