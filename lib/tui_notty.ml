@@ -209,7 +209,7 @@ let osc8 ~href text =
    row it occupies because each row's text carries its segment
    only when the URL itself is printed there. *)
 let link_at_lines lines ~x ~y =
-  match List.nth_opt lines y with
+  match (if y < 0 then None else List.nth_opt lines y) with
   | None -> None
   | Some line ->
       url_ranges line

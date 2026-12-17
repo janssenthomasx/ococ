@@ -821,7 +821,7 @@ let step_tabs state = function
       | Some tab -> activate state tab.session_id
       | None -> (state, No_tab_action))
   | Leader_digit n -> (
-      match List.nth_opt state.tabs (n - 1) with
+      match (if n < 1 then None else List.nth_opt state.tabs (n - 1)) with
       | Some tab -> activate state tab.session_id
       | None -> (state, No_tab_action))
   | Leader_w -> (
@@ -1193,7 +1193,9 @@ let step_composer composer key =
         in
         let next =
           List.nth list
-            ((index + direction + List.length list) mod List.length list)
+            (((index + direction) mod List.length list
+              + List.length list)
+             mod List.length list)
         in
         { composer with active_tab = next; chosen = true; selected = 0 }
     in

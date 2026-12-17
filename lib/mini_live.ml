@@ -232,13 +232,7 @@ let settle state ?error () =
                    {
                      m with
                      error =
-                       Some
-                         {
-                           Message.type_ = "unknown";
-                           message = text;
-                           status = None;
-                           retryAfterMs = None;
-                         };
+                       Some (Message.error_of_message text);
                    }
              | other -> other)
        in

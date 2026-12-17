@@ -3288,7 +3288,10 @@ let parse_powershell ?home ~cwd ~shell command =
                 let selected = prefix words in
                 let conventional = String.concat " " selected ^ " *" in
                 let end_ =
-                  List.nth_opt item.word_ends (List.length selected - 1)
+                  if selected = [] then None
+                  else
+                    List.nth_opt item.word_ends
+                      (List.length selected - 1)
                 in
                 let save =
                   match end_ with

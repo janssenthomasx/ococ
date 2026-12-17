@@ -1748,7 +1748,8 @@ let change_setting state dialog direction =
   | None -> (state, Continue)
   | Some item -> (
       match int_of_string_opt item.Tui_dialog.value with
-      | Some index when index < List.length Tui_dialogs.settings ->
+      | Some index
+        when index >= 0 && index < List.length Tui_dialogs.settings ->
           let setting = List.nth Tui_dialogs.settings index in
           if setting.Tui_dialogs.opens_picker && direction = 0 then
             ( open_dialog state Themes,
@@ -2288,7 +2289,8 @@ let select_dialog state kind value =
          already had the dialog closed by select_dialog, so
          rebuild it focused on the chosen setting first. *)
       match int_of_string_opt value with
-      | Some index when index < List.length Tui_dialogs.settings ->
+      | Some index
+        when index >= 0 && index < List.length Tui_dialogs.settings ->
           let _setting = List.nth Tui_dialogs.settings index in
           let state = open_dialog state Settings in
           (match state.dialog with
@@ -2859,7 +2861,10 @@ let step_connect_form state form key =
                                })),
                        Continue )
                  | Tui_dialog.Enter ->
-                     if form.cf_selected < List.length options then
+                     if
+                       form.cf_selected >= 0
+                       && form.cf_selected < List.length options
+                     then
                        connect_form_answer state form
                          (Some (snd (List.nth options form.cf_selected)))
                      else if field.custom
@@ -2941,7 +2946,10 @@ let step_connect_form state form key =
                                })),
                        Continue )
                  | Tui_dialog.Enter ->
-                     if form.cf_selected < List.length options then
+                     if
+                       form.cf_selected >= 0
+                       && form.cf_selected < List.length options
+                     then
                        let value = fst (List.nth options form.cf_selected) in
                        (* maxItems disables unselected rows *)
                        if
@@ -3501,7 +3509,10 @@ let step_connect_mouse state view kind ~x ~y =
               | Tui_dialog.Mouse_select _ ->
                   step_connect_view state view Tui_dialog.Enter
               | Tui_dialog.Mouse_footer index -> (
-                  match List.nth_opt dialog.footer_actions index with
+                  match
+                    (if index < 0 then None
+                     else List.nth_opt dialog.footer_actions index)
+                  with
                   | Some (_, "ctrl+r") ->
                       step_connect_view state view Tui_dialog.Ctrl_r
                   | Some (_, "ctrl+d") ->
@@ -3701,7 +3712,8 @@ let go_upsell_step_selected selected by =
     find 0 actions
   in
   let n = List.length actions in
-  List.nth actions ((index + by + n) mod n)
+  if n = 0 then selected
+  else List.nth actions (((index + by) mod n + n) mod n)
 
 (* DialogGoUpsell.run: subscribe opens the Go URL and replaces
    with the connect dialog; don't show again reports and clears;
@@ -3794,7 +3806,8 @@ let cycle_in order current by =
     in
     find 0 order
   in
-  List.nth order ((index + by + n) mod n)
+  if n = 0 then current
+  else List.nth order (((index + by) mod n + n) mod n)
 
 (* scrollbox keys shared by btw/goal/execute (useKeyboard /
    Keymap modal layers): up/down (+j/k where the original binds
@@ -4572,9 +4585,12 @@ let render_lines ?color ~width ~height state =
       in
       let body =
         List.init body_height (fun i ->
-            pad_line layout.tabs_width (List.nth tabs_lines i)
-            ^ pad_line layout.content_width (List.nth content i)
-            ^ pad_line layout.sidebar_width (List.nth sidebar_lines i))
+            let nth_or_empty lines =
+              Option.value (List.nth_opt lines i) ~default:""
+            in
+            pad_line layout.tabs_width (nth_or_empty tabs_lines)
+            ^ pad_line layout.content_width (nth_or_empty content)
+            ^ pad_line layout.sidebar_width (nth_or_empty sidebar_lines))
       in
       let lines =
         if strip = 1 then
@@ -4684,7 +4700,7 @@ let feature_panel_lines state kind =
 
 (* first occurrence of [label] covering cell (x, y) *)
 let label_at lines label ~x ~y =
-  match List.nth_opt lines y with
+  match (if y < 0 then None else List.nth_opt lines y) with
   | None -> false
   | Some line ->
       let n = String.length line and m = String.length label in
@@ -5130,7 +5146,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                    let state =
                      { state with dialog = Some (dialog_kind, dialog) }
                    in
-                   match List.nth_opt dialog.footer_actions index with
+                   match
+                    (if index < 0 then None
+                     else List.nth_opt dialog.footer_actions index)
+                  with
                    | Some (_, key) ->
                        let event =
                          if
@@ -6092,8 +6111,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                       Continue )
                 | Tui_dialog.Enter -> (
                     match
-                      List.nth_opt state.terminal_entries
-                        state.screen_scroll
+                      if state.screen_scroll < 0 then None
+                      else
+                        List.nth_opt state.terminal_entries
+                          state.screen_scroll
                     with
                     | Some (id, _) ->
                         ( close_dialog state,
@@ -6316,7 +6337,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     match current_file with
                     | None -> (state, Continue)
                     | Some index -> (
-                        match List.nth_opt files index with
+                        match
+                          (if index < 0 then None
+                           else List.nth_opt files index)
+                        with
                         | None -> (state, Continue)
                         | Some file ->
                             let reviewed =
@@ -7288,7 +7312,10 @@ let cursor_of_state state =
     in
     let lines = String.split_on_char '\n' before in
     let cursor_line = List.length lines - 1 in
-    let col = Tui.text_width (List.nth lines cursor_line) in
+    let col =
+      Tui.text_width
+        (Option.value (List.nth_opt lines cursor_line) ~default:"")
+    in
     let total_lines =
       List.length (String.split_on_char '\n' state.input.text)
     in

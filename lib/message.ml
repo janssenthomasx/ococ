@@ -109,6 +109,28 @@ type error = {
   retryAfterMs : int option;
 }
 
+(* to-session-error.ts classification for errors that reach a
+   surface as a bare message string: the free-usage refusal
+   (429 FreeUsageLimitError, wording from runner_provider) is
+   provider.free-limit, which drives the FreeLimitNotice and
+   the Go upsell; everything else stays unknown. *)
+let error_of_message message =
+  let contains needle =
+    let n = String.length message and m = String.length needle in
+    let rec go i =
+      i + m <= n && (String.sub message i m = needle || go (i + 1))
+    in
+    go 0
+  in
+  let type_ =
+    if
+      contains "FreeUsageLimitError"
+      || contains "Free usage limit reached"
+    then "provider.free-limit"
+    else "unknown"
+  in
+  { type_; message; status = None; retryAfterMs = None }
+
 (* TokenUsage.Info *)
 type tokens = {
   input : float;

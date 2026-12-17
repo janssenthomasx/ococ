@@ -134,7 +134,7 @@ let scan db ~prefix ?after ?limit () =
   if List.length rows <= limit then { entries; next = None }
   else
     let next =
-      match List.nth_opt page (limit - 1) with
+      match (if limit < 1 then None else List.nth_opt page (limit - 1)) with
       | Some [ Some key; _ ] -> Some key
       | _ -> None
     in

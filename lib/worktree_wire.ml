@@ -309,7 +309,9 @@ let selected_option state =
   match filtered state with
   | [] -> None
   | options ->
-      Some (List.nth options (min state.selected (List.length options - 1)))
+      Some
+        (List.nth options
+           (max 0 (min state.selected (List.length options - 1))))
 
 type dialog_action =
   | Dialog_continue

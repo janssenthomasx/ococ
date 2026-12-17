@@ -128,9 +128,7 @@ let record_turn_failure ?agent ?model session message =
         Option.value session.model
           ~default:{ Message.id = ""; providerID = ""; variant = None }
   in
-  let error =
-    { Message.type_ = "unknown"; message; status = None; retryAfterMs = None }
-  in
+  let error = Message.error_of_message message in
   ignore
     (add_message session
        (Message.assistant ~agent ~model ~finish:"error" ~error []));

@@ -1332,13 +1332,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                 in
                                 let idle_message =
                                   Message.idle
-                                    ~error:
-                                      {
-                                        Message.type_ = "unknown";
-                                        message;
-                                        status = None;
-                                        retryAfterMs = None;
-                                      }
+                                    ~error:(Message.error_of_message message)
                                     "failed"
                                 in
                                 ignore

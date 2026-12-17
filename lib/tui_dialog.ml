@@ -172,7 +172,10 @@ let visible_options (state : state) =
 let selected_option (state : state) =
   let options = visible_options state in
   if options = [] then None
-  else Some (List.nth options (min state.selected (List.length options - 1)))
+  else
+    Some
+      (List.nth options
+         (max 0 (min state.selected (List.length options - 1))))
 
 (* --- constructors mirroring each dialog --- *)
 

@@ -158,13 +158,7 @@ let finish_turn state =
       | Error message ->
           let assistant =
             Message.assistant
-              ~error:
-                {
-                  Message.type_ = "unknown";
-                  message;
-                  status = None;
-                  retryAfterMs = None;
-                }
+              ~error:(Message.error_of_message message)
               ?time_created:(started_ms state)
               ?time_first_token:turn.Turn.time_first_token
               ?time_streamed:turn.Turn.time_streamed
@@ -178,14 +172,9 @@ let finish_turn state =
           let error =
             if result.Turn.finish.reason = Turn.Error then
               Some
-                {
-                  Message.type_ = "unknown";
-                  message =
-                    Option.value result.Turn.finish.detail
-                      ~default:"The model returned an error.";
-                  status = None;
-                  retryAfterMs = None;
-                }
+                (Message.error_of_message
+                   (Option.value result.Turn.finish.detail
+                      ~default:"The model returned an error."))
             else None
           in
           let assistant =
@@ -213,13 +202,7 @@ let fail_turn state message =
   | Some turn ->
       let assistant =
         Message.assistant
-          ~error:
-            {
-              Message.type_ = "unknown";
-              message;
-              status = None;
-              retryAfterMs = None;
-            }
+          ~error:(Message.error_of_message message)
           ?time_created:(started_ms state)
           ?time_first_token:turn.Turn.time_first_token
           ?time_streamed:turn.Turn.time_streamed

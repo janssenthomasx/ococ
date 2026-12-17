@@ -372,7 +372,10 @@ let append_history state (entry : history_entry) =
    Moving while the shown entry was edited is refused. *)
 let history_move state direction =
   let next = state.history_index + direction in
-  if next < -List.length state.history || next > 0 then None
+  if
+    next < -List.length state.history || next > 0
+    || state.history_index < -List.length state.history
+  then None
   else if
     state.history_index < 0
     && state.text <> ""
@@ -760,7 +763,9 @@ let autocomplete_move state direction =
       let count = List.length ac.options in
       if count = 0 then state
       else
-        let selected = (ac.selected + direction + count) mod count in
+        let selected =
+          ((ac.selected + direction) mod count + count) mod count
+        in
         { state with autocomplete = Some { ac with selected } }
 
 type action =
@@ -825,7 +830,10 @@ let autocomplete_select state =
   match state.autocomplete with
   | None -> (state, Continue)
   | Some ac -> (
-      match List.nth_opt ac.options ac.selected with
+      match
+        (if ac.selected < 0 then None
+         else List.nth_opt ac.options ac.selected)
+      with
       | None -> (state, Continue)
       | Some opt -> (
           match ac.mode with
@@ -845,7 +853,10 @@ let autocomplete_select state =
 let autocomplete_complete state =
   match state.autocomplete with
   | Some ac -> (
-      match List.nth_opt ac.options ac.selected with
+      match
+        (if ac.selected < 0 then None
+         else List.nth_opt ac.options ac.selected)
+      with
       | Some opt when opt.is_directory && ac.mode = Reference ->
           let path =
             if String.ends_with ~suffix:"/" opt.value then opt.value

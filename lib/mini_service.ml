@@ -572,7 +572,8 @@ let form_unsupported (form : form) =
           | _ -> None)
       form.fields
 
-let form_current form state = List.nth_opt form.fields state.field
+let form_current form state =
+  if state.field < 0 then None else List.nth_opt form.fields state.field
 let form_confirm form state = state.field >= List.length form.fields
 
 let form_single form =
@@ -594,7 +595,12 @@ let form_move state form dir =
     List.length (form_rows field) + if form_custom field then 1 else 0
   in
   if total = 0 then state
-  else { state with selected = (state.selected + dir + total) mod total; error = "" }
+  else
+    {
+      state with
+      selected = ((state.selected + dir) mod total + total) mod total;
+      error = "";
+    }
 
 let form_set_field state form index =
   let bounded = max 0 (min (List.length form.fields) index) in
@@ -627,7 +633,10 @@ let form_pick state form =
       if state.selected = List.length rows && form_custom (Some field) then
         { state with editing = true; error = "" }
       else
-        (match List.nth_opt rows state.selected with
+        (match
+           (if state.selected < 0 then None
+            else List.nth_opt rows state.selected)
+         with
          | None -> state
          | Some row -> (
              match field.field_type with

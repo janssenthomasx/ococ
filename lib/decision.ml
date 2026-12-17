@@ -543,7 +543,10 @@ let to_answer question answer =
               (fun (key, probability) ->
                 let index = int_of_float (Option.value (float_of_string_opt key) ~default:0.) in
                 let label =
-                  match List.nth_opt levels index with
+                  match
+                    (if index < 0 then None
+                     else List.nth_opt levels index)
+                  with
                   | Some level ->
                       Option.value (str_field "label" level) ~default:key
                   | None -> key

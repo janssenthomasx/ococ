@@ -407,7 +407,8 @@ let jump_hunk ~anchors ~selected ~scroll_top offset =
     | _ -> -1
   in
   let content_top = scroll_top + 2 in
-  if selected_index <> -1 then List.nth_opt sorted (selected_index + offset)
+  if selected_index <> -1 && selected_index + offset >= 0 then
+    List.nth_opt sorted (selected_index + offset)
   else if offset = 1 then
     List.find_opt (fun (_, _, line) -> line > content_top) sorted
   else
