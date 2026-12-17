@@ -598,15 +598,18 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        allocations. Forced draws always paint. *)
     let draw_mutex = Mutex.create () in
     let last_draw_at = ref 0. in
-    let draw ?(force = false) () =
+    let fps_ema = ref 0. in
+    (* Caller holds draw_mutex. [force] bypasses the 30fps stream
+       throttle only; a full Term.refresh (whole-screen repaint)
+       happens solely on the placeholder<->typed transition, not
+       on every spinner tick. *)
+    let draw_locked ?(force = false) () =
       let now = Unix.gettimeofday () in
       if (not force) && now -. !last_draw_at < 0.033 then ()
       else begin
+      let interval = now -. !last_draw_at in
       last_draw_at := now;
-      Mutex.lock draw_mutex;
-      Fun.protect
-        ~finally:(fun () -> Mutex.unlock draw_mutex)
-        (fun () ->
+      let t0 = Unix.gettimeofday () in
       Notty_unix.Term.image term (Tui_app.image_of_state !state);
       (* Kitty/Sixel image preview rides over the cell frame; the
          Kitty image is deleted when the preview closes. *)
@@ -623,11 +626,23 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             graphics_shown := false
           end);
       let empty = !state.Tui_app.input.Tui_input.text = "" in
-      if force || empty <> !prev_input_empty then
-        Notty_unix.Term.refresh term;
+      if empty <> !prev_input_empty then Notty_unix.Term.refresh term;
       prev_input_empty := empty;
-      Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state))
+      Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state);
+      let frame_ms = (Unix.gettimeofday () -. t0) *. 1000. in
+      if interval > 0. && interval < 1. then begin
+        let fps = 1. /. interval in
+        fps_ema :=
+          if !fps_ema = 0. then fps else (!fps_ema *. 0.8) +. (fps *. 0.2)
+      end;
+      Tui_app.set_frame_stats ~fps:!fps_ema ~frame_ms
       end
+    in
+    let draw ?force () =
+      Mutex.lock draw_mutex;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock draw_mutex)
+        (fun () -> draw_locked ?force ())
     in
     let reader = Tui_notty.create_input_reader term in
     (* embedded terminal pane: pty registry + output buffer fed
@@ -682,8 +697,16 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             while !animating do
               Thread.delay 0.08;
               if !animating then begin
-                state := Tui_app.tick !state;
-                draw ~force:true ()
+                (* tick+draw atomically under the draw mutex: an
+                   unlocked tick could overwrite a fresher stream
+                   state with tick(stale), freezing the spinner
+                   and dropping tokens until the next event *)
+                Mutex.lock draw_mutex;
+                Fun.protect
+                  ~finally:(fun () -> Mutex.unlock draw_mutex)
+                  (fun () ->
+                    state := Tui_app.tick !state;
+                    draw_locked ~force:true ())
               end
             done)
           ()
@@ -696,7 +719,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
           (fun () ->
             Tui_app.drive
               ~on_render:(fun s ->
+                Mutex.lock draw_mutex;
                 state := s;
+                Mutex.unlock draw_mutex;
                 draw ())
               ~ask ~poll_interrupt ~transport !state prompt)
       in
@@ -708,7 +733,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     let connect_polling = ref false in
     (try
        let rec loop () =
-         draw ();
+         (* idle loop draws are never throttled: a skipped frame
+            would stay stale until the next keypress *)
+         draw ~force:true ();
          let timeout =
            if !state.Tui_app.terminal_active then Some 0.05
            else if !connect_polling then Some 0.5

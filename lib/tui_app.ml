@@ -275,6 +275,21 @@ type action =
   | Terminal_input of string
 
 let tui state = state.live.app.tui
+
+(* Debug FPS overlay: original app.debug toggles the renderer
+   debug overlay (app.tsx toggleDebugOverlay); OPENCODE_DEBUG_FPS=1
+   enables it at startup. Off by default, so the default screen
+   is unchanged. Stats are fed by the wiring draw loop. *)
+let debug_fps_enabled =
+  ref
+    (match Sys.getenv_opt "OPENCODE_DEBUG_FPS" with
+     | Some ("1" | "true") -> true
+     | _ -> false)
+
+let debug_fps_stats = ref (0., 0.)
+let toggle_debug_fps () = debug_fps_enabled := not !debug_fps_enabled
+let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
+
 let width state = state.live.app.width
 let height state = state.live.app.height
 let is_running state = Tui_live.is_running state.live
@@ -1483,6 +1498,9 @@ let plugin_toggle_revert state id =
 let rec dispatch_command state command =
   match command with
   | "app.exit" -> (state, Exit)
+  | "app.debug" ->
+      toggle_debug_fps ();
+      (state, Continue)
   | "session.new" | "session.clear" ->
       let current = (tui state).Tui.session in
       let fresh =
@@ -3728,13 +3746,28 @@ let prompt_lines ?color ~width ~height state =
     ]
 
 let content_lines ?color ~width ~height state =
-  let live_lines =
+  if Tui_live.awaiting_permission state.live then
     Tui_live.render_lines ?color ~width ~height state.live
-  in
-  if Tui_live.awaiting_permission state.live then live_lines
   else
-    let len = List.length live_lines in
-    let footer = if len = 0 then Tui.pad width "" else List.nth live_lines (len - 1) in
+    (* running footer is the interrupt hint row (tui_live bottom);
+       computing it directly avoids rendering the whole transcript
+       a second time just to take its last line *)
+    let footer =
+      let tui = tui state in
+      let color = Option.value color ~default:tui.Tui.color_enabled in
+      let armed = state.live.Tui_live.interrupt_armed_at <> None in
+      let hint =
+        Tui_message.interrupt_hint ~color ~theme:tui.Tui.theme ~armed ()
+      in
+      hint
+      ^ String.make
+          (max 0
+             (width
+             - Tui.text_width
+                 (if armed then "esc again to interrupt"
+                  else "esc interrupt")))
+          ' '
+    in
     (* independent transcript scroll state: full unsliced body,
        windowed by transcript_offset (None = sticky bottom) *)
     let body =
@@ -4227,9 +4260,33 @@ let render_lines ?color ~width ~height state =
           :: body
         else body
       in
-      Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
-        ~color_enabled:(tui state).Tui.color_enabled ~width
-        state.toast_queue lines)
+      let lines =
+        Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
+          ~color_enabled:(tui state).Tui.color_enabled ~width
+          state.toast_queue lines
+      in
+      if not !debug_fps_enabled then lines
+      else
+        match lines with
+        | [] -> lines
+        | first :: rest ->
+            let fps, frame_ms = !debug_fps_stats in
+            let label =
+              Printf.sprintf " %.1f fps %.1fms " fps frame_ms
+            in
+            let label_w = Tui.text_width label in
+            if width <= label_w then lines
+            else
+              let theme = (tui state).Tui.theme in
+              let styled_label =
+                Tui_theme.style
+                  ~enabled:
+                    (Option.value color
+                       ~default:(tui state).Tui.color_enabled)
+                  ~fg:theme.Tui_theme.text_feedback_warning.base
+                  ~bg:theme.Tui_theme.background_raised_base label
+              in
+              (Tui.pad (width - label_w) first ^ styled_label) :: rest)
 
 (* Cell-exact notty image: every panel and select dialog renders
    through Tui_pixel (dialog columns, button row, toast box,

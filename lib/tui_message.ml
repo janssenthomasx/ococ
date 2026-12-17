@@ -106,9 +106,12 @@ let wrap width text =
   let split_long word =
     let rec go s acc =
       if Tui.text_width s <= width then List.rev (s :: acc)
-      else go (String.sub s (String.length (Tui.truncate width s))
-                 (String.length s - String.length (Tui.truncate width s)))
-             (Tui.truncate width s :: acc)
+      else
+        let head = Tui.truncate width s in
+        go
+          (String.sub s (String.length head)
+             (String.length s - String.length head))
+          (head :: acc)
     in
     if word = "" then [ "" ] else go word []
   in
@@ -117,23 +120,33 @@ let wrap width text =
          if line = "" then [ "" ]
          else
            let words = String.split_on_char ' ' line in
-           let rec build current acc = function
+           (* incremental candidate width: re-measuring the whole
+              candidate per word is O(n^2) on a long streaming
+              paragraph *)
+           let rec build current current_w acc = function
              | [] -> List.rev (current :: acc)
              | word :: rest ->
-                 let candidate =
-                   if current = "" then word else current ^ " " ^ word
+                 let word_w = Tui.text_width word in
+                 let candidate_w =
+                   if current = "" then word_w
+                   else current_w + 1 + word_w
                  in
-                 if Tui.text_width candidate <= width then
-                   build candidate acc rest
-                 else if Tui.text_width word > width then
+                 if candidate_w <= width then
+                   build
+                     (if current = "" then word
+                      else current ^ " " ^ word)
+                     candidate_w acc rest
+                 else if word_w > width then
                    let chunks = split_long word in
                    let head = List.rev (List.tl (List.rev chunks)) in
-                   build (List.nth chunks (List.length chunks - 1))
+                   let last = List.nth chunks (List.length chunks - 1) in
+                   build last (Tui.text_width last)
                      (List.rev_append head (current :: acc))
                      rest
-                 else build word (current :: acc) rest
+                 else build word word_w (current :: acc) rest
            in
-           build "" [] words |> List.filter (fun l -> l <> "" || line = ""))
+           build "" 0 [] words
+           |> List.filter (fun l -> l <> "" || line = ""))
 
 let pad_to width visible rendered =
   rendered ^ String.make (max 0 (width - Tui.text_width visible)) ' '
@@ -178,9 +191,12 @@ let inline_markdown ~color ~theme ~mode ~base_fg text =
   let n = String.length text in
   let find_from pat start =
     let m = String.length pat in
+    let rec matches i j =
+      j >= m || (text.[i + j] = pat.[j] && matches i (j + 1))
+    in
     let rec go i =
       if i + m > n then None
-      else if String.sub text i m = pat then Some i
+      else if matches i 0 then Some i
       else go (i + 1)
     in
     go start
@@ -192,7 +208,7 @@ let inline_markdown ~color ~theme ~mode ~base_fg text =
   in
   let rec go i =
     if i >= n then ()
-    else if starts_with "**" (String.sub text i (n - i)) then
+    else if text.[i] = '*' && i + 1 < n && text.[i + 1] = '*' then
       match find_from "**" (i + 2) with
       | Some j when j > i + 2 ->
           let inner = String.sub text (i + 2) (j - i - 2) in
@@ -410,6 +426,19 @@ let list_item line =
 (* Block markdown: headings, blockquote, hr, lists, fenced code,
    paragraphs. [fg] overrides the base text color (reasoning body
    renders in text.muted). *)
+(* Per-source-line render cache: block rendering is line-local
+   apart from fence state, so a streaming reply reuses every
+   completed line and only re-renders the growing tail line.
+   Bounded: cleared past 8192 entries. *)
+type markdown_line_entry = {
+  ml_theme : Tui_theme.t;
+  ml_lines : string list;
+  ml_fence : bool;
+}
+
+let markdown_line_cache : (string, markdown_line_entry) Hashtbl.t =
+  Hashtbl.create 1024
+
 let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(mode = Rendered) ?fg ~width text =
   let md = theme.Tui_theme.markdown in
@@ -419,20 +448,40 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
   let rec go in_fence acc = function
     | [] -> List.rev acc
     | line :: rest ->
+        let cache_key =
+          Printf.sprintf "%d|%b|%s|%s|%b|%s" width color
+            (match mode with Rendered -> "r" | Source -> "s")
+            (match fg with
+             | Some c -> Printf.sprintf "%d,%d,%d" c.Tui_theme.r c.g c.b
+             | None -> "-")
+            in_fence line
+        in
+        (match Hashtbl.find_opt markdown_line_cache cache_key with
+         | Some entry when entry.ml_theme == theme ->
+             go entry.ml_fence (List.rev_append entry.ml_lines acc) rest
+         | _ ->
+             let before = List.length acc in
+             ignore before;
+             go_uncached in_fence acc line rest cache_key)
+  and go_uncached in_fence acc line rest cache_key =
+        let finish next_fence rendered =
+          if Hashtbl.length markdown_line_cache > 8192 then
+            Hashtbl.clear markdown_line_cache;
+          Hashtbl.replace markdown_line_cache cache_key
+            { ml_theme = theme; ml_lines = rendered; ml_fence = next_fence };
+          go next_fence (List.rev_append rendered acc) rest
+        in
         let t = trim line in
         if starts_with "```" t then
           (* fence line itself is concealed in rendered mode *)
-          let acc =
-            match mode with
-            | Rendered -> acc
-            | Source -> styled ~color md.code line :: acc
-          in
-          go (not in_fence) acc rest
+          finish (not in_fence)
+            (match mode with
+             | Rendered -> []
+             | Source -> [ styled ~color md.code line ])
         else if in_fence then
-          go in_fence
-            (syntax_line ~color ~theme (Tui.truncate width line) :: acc)
-            rest
-        else if t = "" then go false ("" :: acc) rest
+          finish in_fence
+            [ syntax_line ~color ~theme (Tui.truncate width line) ]
+        else if t = "" then finish false [ "" ]
         else
           match heading_level line with
           | Some (_, heading) ->
@@ -440,22 +489,20 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                 match mode with Rendered -> heading | Source -> line
               in
               let wrapped = wrap width shown in
-              go false
-                (List.rev_append
-                   (List.map
-                      (fun l ->
-                        Tui_theme.style ~enabled:color ~fg:md.heading
-                          ~bold:true l)
-                      wrapped)
-                   acc)
-                rest
+              finish false
+                (List.map
+                   (fun l ->
+                     Tui_theme.style ~enabled:color ~fg:md.heading
+                       ~bold:true l)
+                   wrapped)
           | None ->
               if is_hr line then
-                go false
-                  (styled ~color md.horizontal_rule
-                     (String.concat "" (List.init (min width 3) (fun _ -> "─")))
-                   :: acc)
-                  rest
+                finish false
+                  [
+                    styled ~color md.horizontal_rule
+                      (String.concat ""
+                         (List.init (min width 3) (fun _ -> "─")));
+                  ]
               else if starts_with "> " t || t = ">" then
                 let inner =
                   if t = ">" then ""
@@ -465,16 +512,13 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                   match mode with Rendered -> inner | Source -> t
                 in
                 let wrapped = wrap (max 1 (width - 2)) shown in
-                go false
-                  (List.rev_append
-                     (List.map
-                        (fun l ->
-                          styled ~color md.block_quote "│ "
-                          ^ inline_markdown ~color ~theme ~mode
-                              ~base_fg:md.block_quote l)
-                        wrapped)
-                     acc)
-                  rest
+                finish false
+                  (List.map
+                     (fun l ->
+                       styled ~color md.block_quote "│ "
+                       ^ inline_markdown ~color ~theme ~mode
+                           ~base_fg:md.block_quote l)
+                     wrapped)
               else
                 match list_item line with
                 | Some (indent, kind, item) ->
@@ -500,16 +544,13 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                             ^ inline_markdown ~color ~theme ~mode ~base_fg l)
                         wrapped
                     in
-                    go false (List.rev_append rendered acc) rest
+                    finish false rendered
                 | None ->
                     let wrapped = wrap width line in
-                    go false
-                      (List.rev_append
-                         (List.map
-                            (inline_markdown ~color ~theme ~mode ~base_fg)
-                            wrapped)
-                         acc)
-                      rest
+                    finish false
+                      (List.map
+                         (inline_markdown ~color ~theme ~mode ~base_fg)
+                         wrapped)
   in
   go false [] lines
 
@@ -1727,6 +1768,41 @@ let reasoning_group_keys messages =
     messages;
   List.rev !keys
 
+(* Completed-message render cache: history messages are immutable
+   and physically identical across frames, so their laid-out
+   lines (markdown parse + wrap + syntax highlight) are computed
+   once per (message, width, display params, theme). Messages
+   with frame-dependent content (running/streaming tools,
+   unfinished reasoning, running shell/compaction) bypass it so
+   spinners keep animating. Bounded: cleared past 1024 entries. *)
+type message_cache_entry = {
+  cached_message : Message.t;
+  cached_theme : Tui_theme.t;
+  cached_lines : string list;
+}
+
+let message_cache : (string, message_cache_entry) Hashtbl.t =
+  Hashtbl.create 256
+
+let message_static = function
+  | Message.Assistant { content; time_completed; _ } ->
+      List.for_all
+        (function
+          | Message.Tool { state; _ } -> (
+              match state with
+              | Message.Completed _ | Message.Error _ -> true
+              | Message.Streaming _ | Message.Running _ -> false)
+          | Message.Reasoning { time_completed = tc; _ } ->
+              tc <> None || time_completed <> None
+          | Message.Text _ | Message.Compaction_part _ -> true)
+        content
+  | Message.Shell { status; _ } -> status <> "running"
+  | Message.Compaction { status; _ } -> (
+      match status with Message.Compaction_running _ -> false | _ -> true)
+  | _ -> true
+
+let message_cache_id = Message.id
+
 let render_messages ?color ?theme ?thinking ?expanded_reasoning
     ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ~width messages =
@@ -1761,9 +1837,50 @@ let render_messages ?color ?theme ?thinking ?expanded_reasoning
   let messages =
     if thinking_mode = Hide then merge [] messages else messages
   in
+  let theme_value = Option.value theme ~default:Tui_theme.default in
+  let render_one message =
+    message_lines ?color ?theme ?thinking ?expanded_reasoning
+      ~expanded_groups ?markdown ?animations ?frame ?agent_index
+      ?model_name ?duration ~width message
+  in
   messages
   |> List.concat_map (fun message ->
-         message_lines ?color ?theme ?thinking ?expanded_reasoning
-           ~expanded_groups ?markdown ?animations ?frame ?agent_index
-           ?model_name ?duration ~width message
-         @ [ "" ])
+         let lines =
+           if not (message_static message) then render_one message
+           else begin
+             let key =
+               Printf.sprintf "%s|%d|%b|%s|%b|%s|%s|%b|%d|%s|%s"
+                 (message_cache_id message) width
+                 (Option.value color ~default:true)
+                 (match thinking_mode with Show -> "show" | Hide -> "hide")
+                 (Option.value expanded_reasoning ~default:false)
+                 (String.concat "," expanded_groups)
+                 (match markdown with
+                  | Some Source -> "source"
+                  | _ -> "rendered")
+                 (Option.value animations ~default:true)
+                 (Option.value agent_index ~default:0)
+                 (Option.value model_name ~default:"")
+                 (match duration with
+                  | Some d -> string_of_int d
+                  | None -> "")
+             in
+             match Hashtbl.find_opt message_cache key with
+             | Some entry
+               when entry.cached_message == message
+                    && entry.cached_theme == theme_value ->
+                 entry.cached_lines
+             | _ ->
+                 let lines = render_one message in
+                 if Hashtbl.length message_cache > 1024 then
+                   Hashtbl.clear message_cache;
+                 Hashtbl.replace message_cache key
+                   {
+                     cached_message = message;
+                     cached_theme = theme_value;
+                     cached_lines = lines;
+                   };
+                 lines
+           end
+         in
+         lines @ [ "" ])
