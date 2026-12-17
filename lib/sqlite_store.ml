@@ -1365,6 +1365,145 @@ let message_insert_sql session_id seq message =
              time_created time_created)
          parts)
 
+(* session/asset.ts assetRows: index what one message shows.
+   Drafts come from Session_asset.extract; candidate files are
+   checked in the local environment (workspace sessions are
+   unchecked: file drafts without bytes show nothing yet, hashed
+   drafts key by sha256). A file's appearances share
+   file:<environmentID>:<path>; duplicates within the message
+   show once. Blob columns resolve from blob_v2 by session+hash. *)
+let asset_basename path =
+  let rec go i =
+    if i < 0 then path
+    else if path.[i] = '/' || path.[i] = '\\' then
+      String.sub path (i + 1) (String.length path - i - 1)
+    else go (i - 1)
+  in
+  go (String.length path - 1)
+
+let asset_rows_sql store session_id seq message =
+  let directory, workspace_id =
+    match
+      query_one store [ "directory"; "workspace_id" ]
+        ("FROM session_v2 WHERE id = " ^ sql_text session_id)
+    with
+    | Ok (Some [ Some directory; workspace_id ]) -> (directory, workspace_id)
+    | _ -> (Sys.getcwd (), None)
+  in
+  let environment_id = Option.value workspace_id ~default:"local" in
+  let local = workspace_id = None in
+  let drafts =
+    Session_asset.extract ?home:(Sys.getenv_opt "HOME") message directory
+  in
+  let keys = Hashtbl.create 8 in
+  let blob_column column hash =
+    "(SELECT b." ^ column ^ " FROM blob_v2 b WHERE b.session_id = "
+    ^ sql_text session_id ^ " AND b.hash = " ^ sql_text hash
+    ^ " ORDER BY b.time_created ASC LIMIT 1)"
+  in
+  drafts
+  |> List.filter_map (fun (draft : Session_asset.draft) ->
+         let file =
+           match draft.candidates with
+           | None -> Some None
+           | Some candidates ->
+               if not local then None (* unchecked *)
+               else
+                 Some
+                   (List.find_map
+                      (fun candidate ->
+                        match Unix.stat candidate with
+                        | stat when stat.Unix.st_kind = Unix.S_REG ->
+                            Some (candidate, stat.Unix.st_size)
+                        | _ -> None
+                        | exception Unix.Unix_error _ -> None)
+                      candidates)
+         in
+         match file with
+         | None when draft.hash = None -> None
+         | _ ->
+             let file = Option.value file ~default:None in
+             let key =
+               match (file, draft.hash) with
+               | Some (path, _), _ ->
+                   Some ("file:" ^ environment_id ^ ":" ^ path)
+               | None, Some hash -> Some ("sha256:" ^ hash)
+               | None, None -> None
+             in
+             (match key with
+              | None -> None
+              | Some key when Hashtbl.mem keys key -> None
+              | Some key ->
+                  Hashtbl.add keys key ();
+                  let name =
+                    match draft.name with
+                    | Some name when draft.source = "tool" ->
+                        Some (asset_basename name)
+                    | Some _ as name -> name
+                    | None ->
+                        Option.map
+                          (fun (path, _) -> asset_basename path)
+                          file
+                  in
+                  let blob_id, bytes, width, height, duration =
+                    match draft.hash with
+                    | Some hash ->
+                        ( blob_column "id" hash,
+                          "COALESCE(" ^ blob_column "bytes" hash ^ ", "
+                          ^ (match draft.bytes with
+                             | Some bytes -> sql_int bytes
+                             | None -> "NULL")
+                          ^ ", "
+                          ^ (match file with
+                             | Some (_, size) -> sql_int size
+                             | None -> "NULL")
+                          ^ ")",
+                          blob_column "width" hash,
+                          blob_column "height" hash,
+                          blob_column "duration_ms" hash )
+                    | None ->
+                        ( "NULL",
+                          (match (draft.bytes, file) with
+                           | Some bytes, _ -> sql_int bytes
+                           | None, Some (_, size) -> sql_int size
+                           | None, None -> "NULL"),
+                          "NULL", "NULL", "NULL" )
+                  in
+                  Some
+                    ("INSERT OR REPLACE INTO session_asset (id, session_id, \
+                      message_id, seq, position, call_id, source, type, \
+                      mime, name, key, blob_id, path, environment_id, bytes, \
+                      width, height, duration_ms, text, time_created, \
+                      time_updated) VALUES ("
+                    ^ String.concat ", "
+                        [
+                          sql_text (Message.id message ^ ":" ^ draft.slot);
+                          sql_text session_id;
+                          sql_text (Message.id message);
+                          sql_int seq;
+                          sql_int draft.position;
+                          sql_text_opt draft.call_id;
+                          sql_text draft.source;
+                          sql_text draft.type_;
+                          sql_text draft.mime;
+                          sql_text_opt name;
+                          sql_text key;
+                          blob_id;
+                          sql_text_opt (Option.map fst file);
+                          (match file with
+                           | Some _ -> sql_text environment_id
+                           | None -> "NULL");
+                          bytes;
+                          width;
+                          height;
+                          duration;
+                          sql_text_opt draft.text;
+                          sql_int64 (Message.time_created message);
+                          sql_int64 (Message.time_created message);
+                        ]
+                    ^ ");")))
+  |> String.concat "\n"
+
 let append_message store session_id message =
   let* present = exists store "session_v2" session_id in
   if not present then Error (Not_found session_id)
@@ -1383,6 +1522,7 @@ let append_message store session_id message =
       "BEGIN IMMEDIATE;\n"
       ^ message_insert_sql session_id seq stored
       ^ "\n" ^ blob_refs_sql store session_id seq stored blobs
+      ^ "\n" ^ asset_rows_sql store session_id seq stored
       ^ "\nUPDATE session_v2 SET time_updated = "
       ^ sql_int64 (now_ms ())
       ^ " WHERE id = " ^ sql_text session_id ^ ";\nCOMMIT;"
@@ -1516,11 +1656,14 @@ let update_message store session_id message =
                part_insert_sql session_id (Message.id message) ordinal part
                  (Message.time_created message) now)
              parts)
-      ^ "\n"
+      ^ "\nDELETE FROM session_asset WHERE message_id = "
+      ^ sql_text (Message.id message) ^ ";\n"
       ^ release_refs_sql
           ("message_id = " ^ sql_text (Message.id message))
       ^ "\n"
       ^ blob_refs_sql store session_id seq stored blobs
+      ^ "\n"
+      ^ asset_rows_sql store session_id seq stored
       ^ "\nCOMMIT;"
     in
     let* _ = exec store script in
@@ -1537,7 +1680,8 @@ let delete_message store message_id =
     in
     let* _ =
       exec store
-        ("BEGIN IMMEDIATE;\n"
+        ("BEGIN IMMEDIATE;\nDELETE FROM session_asset WHERE message_id = "
+        ^ sql_text message_id ^ ";\n"
         ^ release_refs_sql ("message_id = " ^ sql_text message_id)
         ^ "\nDELETE FROM session_message WHERE id = " ^ sql_text message_id
         ^ ";\nCOMMIT;")
@@ -1565,7 +1709,8 @@ let save_session store ?location (session : Session.t) =
     referenced_hashes store ("r.session_id = " ^ sql_text session.Session.id)
   in
   let script =
-    "BEGIN IMMEDIATE;\n"
+    "BEGIN IMMEDIATE;\nDELETE FROM session_asset WHERE session_id = "
+    ^ sql_text session.Session.id ^ ";\n"
     ^ release_refs_sql ("session_id = " ^ sql_text session.Session.id)
     ^ "\nDELETE FROM session_message WHERE session_id = "
     ^ sql_text session.Session.id ^ ";\n"
@@ -1573,7 +1718,8 @@ let save_session store ?location (session : Session.t) =
         (List.mapi
            (fun seq (stored, blobs) ->
              message_insert_sql session.Session.id seq stored ^ "\n"
-             ^ blob_refs_sql store session.Session.id seq stored blobs)
+             ^ blob_refs_sql store session.Session.id seq stored blobs ^ "\n"
+             ^ asset_rows_sql store session.Session.id seq stored)
            stored_history)
     ^ "\nCOMMIT;"
   in
@@ -1718,6 +1864,8 @@ let remove_session store session_id =
           (List.concat_map
              (fun id ->
                [
+                 "DELETE FROM session_asset WHERE session_id = "
+                 ^ sql_text id ^ ";";
                  release_refs_sql ("session_id = " ^ sql_text id);
                  "DELETE FROM session_v2 WHERE id = " ^ sql_text id ^ ";";
                ])

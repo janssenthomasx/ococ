@@ -3,7 +3,7 @@
    aligned with opencode packages/core/src/machine/{join,noise,frames,
    link,identity,machines,wire}.ts and
    packages/server/src/handlers/machine.ts (link endpoint + file
-   read/list). X25519/Ed25519 go through the openssl CLI with raw
+   read/list). Ed25519 goes through the openssl CLI with raw; X25519 is the pure OCaml ladder
    32-byte keys wrapped in their fixed DER prefixes (identity.ts);
    AES-256-GCM and SHA-1 (WebSocket accept) are pure OCaml. *)
 
@@ -249,8 +249,6 @@ let hex_bytes hex =
 (* identity.ts fixed DER prefixes around a raw 32-byte seed/key. *)
 let ed25519_pkcs8 = hex_bytes "302e020100300506032b657004220420"
 let ed25519_spki = hex_bytes "302a300506032b6570032100"
-let x25519_pkcs8 = hex_bytes "302e020100300506032b656e04220420"
-let x25519_spki = hex_bytes "302a300506032b656e032100"
 
 let derive_public ~pkcs8 ~spki private_key =
   if String.length private_key <> 32 then None
@@ -267,29 +265,19 @@ let derive_public ~pkcs8 ~spki private_key =
 
 type key_pair = { public_key : string; private_key : string }
 
+(* x25519.ts software ladder (lib/x25519.ml), no openssl subprocess. *)
 let x25519_key_pair private_key =
-  match derive_public ~pkcs8:x25519_pkcs8 ~spki:x25519_spki private_key with
-  | Some public_key -> Some { public_key; private_key }
-  | None -> None
+  if String.length private_key <> 32 then None
+  else Some { public_key = X25519.derive_public_key private_key; private_key }
 
 let x25519_generate () = x25519_key_pair (random_bytes 32)
 
 let x25519_shared ~private_key ~public_key =
   if String.length private_key <> 32 || String.length public_key <> 32 then None
   else
-    with_temp_file (x25519_pkcs8 ^ private_key) (fun key_path ->
-        with_temp_file (x25519_spki ^ public_key) (fun peer_path ->
-            match
-              run_openssl
-                [ "pkeyutl"; "-derive"; "-inkey"; key_path; "-keyform"; "DER";
-                  "-peerkey"; peer_path; "-peerform"; "DER" ]
-                ~stdin:""
-            with
-            | Some shared when String.length shared = 32 ->
-                (* noise.ts refuses all-zero low-order outputs. *)
-                if String.for_all (fun c -> c = '\000') shared then None
-                else Some shared
-            | _ -> None))
+    let shared = X25519.scalar_mult private_key public_key in
+    (* noise.ts refuses all-zero low-order outputs. *)
+    if String.for_all (fun c -> c = '\000') shared then None else Some shared
 
 type identity = { seed : string; public_key : string }
 
