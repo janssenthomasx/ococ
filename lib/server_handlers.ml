@@ -1859,8 +1859,11 @@ let session_shell ctx request params =
                  admit_synthetic text None metadata;
                  Ok no_content))
 
+(* Session.wait delegates to SessionExecution.awaitIdle. *)
 let session_wait ctx params =
-  with_session ctx params (fun _session_id _session -> Ok no_content)
+  with_session ctx params (fun session_id _session ->
+      Session_execution.await_idle session_id;
+      Ok no_content)
 
 let session_background ctx params =
   with_session ctx params (fun _session_id _session -> Ok no_content)

@@ -2840,6 +2840,10 @@ async function rpcCall(rpcID, name, input) {
   const context = { error: (type, message, data) => new DeclaredError(type, message, data) };
   let parsed;
   try {
+    // An absent input crosses the JSON boundary as null; a method
+    // declared Schema.Undefined/Void still receives undefined.
+    if (input === null && method.input && (method.input.kind === "undefined" || method.input.kind === "void"))
+      input = undefined;
     parsed = await effectModule._parseValueSchema(method.input, input);
   } catch (e) {
     throw rpcFailure("rpc.invalid_input", e instanceof Error ? e.message : "Invalid RPC input");

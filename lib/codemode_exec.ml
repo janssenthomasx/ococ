@@ -5997,7 +5997,7 @@ let register_shell_durable host phases =
 (* diffs.ts changes/around: inner edit/patch/write changes join
    the running job's collector (thread-bound, per-job), recorded
    together with one [changed] report. Edit/patch metadata.files
-   must decode as FileDiff.Info[] whole or nothing counts; write
+   entries decode one by one (a bad entry drops alone); write
    needs its {path, content} input and the Created/Wrote line. *)
 let inner_changes name input settled =
   match settled.Tool_loop.outcome with
@@ -6007,8 +6007,7 @@ let inner_changes name input settled =
         | Some (Message.Array files) ->
             (* diffs.ts ChangedFile: file required; status,
                additions, deletions and patch all optional, status
-               defaulting to modified. One bad entry drops the
-               whole list, as a schema decode would. *)
+               defaulting to modified. *)
             let decode file =
               match file with
               | Message.Object fields -> (
@@ -6053,9 +6052,9 @@ let inner_changes name input settled =
                   | _ -> None)
               | _ -> None
             in
-            let decoded = List.map decode files in
-            if List.exists Option.is_none decoded then []
-            else List.filter_map Fun.id decoded
+            (* diffs.ts flatMaps decodeFile: an undecodable entry
+               drops alone, the rest still count. *)
+            List.filter_map decode files
         | _ -> []
       else if name = "write" then
         let args =

@@ -5514,8 +5514,6 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
    time, process-global. Shared by serve session.prompt and
    codemode fetch opencode:// session.prompt (fetch.ts), so an
    admitted prompt actually runs its turn. *)
-let wake_running : (string, unit) Hashtbl.t = Hashtbl.create 16
-let wake_mutex = Mutex.create ()
 
 (* Compaction wake: codemode fetch reads it through these hooks.
    The ctx form is installed with the other compaction hooks
@@ -5700,11 +5698,7 @@ let rec stream_turn ?ask ctx ~session ~agent_id ~model ~emit =
 and wake_session ctx ?current_session_id session_id =
   if current_session_id = Some session_id then ()
   else (
-    Mutex.lock wake_mutex;
-    let already = Hashtbl.mem wake_running session_id in
-    if not already then Hashtbl.replace wake_running session_id ();
-    Mutex.unlock wake_mutex;
-    if not already then
+    if Session_execution.begin_drain session_id then
       ignore
         (Thread.create
            (fun () ->
@@ -5792,9 +5786,7 @@ and wake_session ctx ?current_session_id session_id =
                            session message);
                     persist_session ctx session
               with _ -> ());
-             Mutex.lock wake_mutex;
-             Hashtbl.remove wake_running session_id;
-             Mutex.unlock wake_mutex)
+             Session_execution.finish_drain session_id)
            ()))
 
 (* Code Mode execute host for this session: real agent()/llm() over

@@ -153,8 +153,11 @@ let rec remove store session_id =
   | None -> Error (Not_found session_id)
   | Some _ ->
       let child_sessions = children store session_id in
-      (* Parent before children, as in the original remove. *)
+      (* Parent before children, as in the original remove. The
+         Deleted event settles the session's pending permission
+         asks (reject), children through the recursion below. *)
       Hashtbl.remove store.table session_id;
+      Permission.reject_session session_id;
       List.iter
         (fun child -> ignore (remove store (Session.id child)))
         child_sessions;

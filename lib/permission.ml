@@ -699,6 +699,35 @@ let remove_pending request_id =
   Hashtbl.remove waiters request_id;
   Mutex.unlock waiters_mutex
 
+(* Permission.forSession: pending asks raised by one session. *)
+let for_session session_id =
+  List.filter
+    (fun request -> request.session_id = session_id)
+    (pending_requests ())
+
+(* InteractionSettlement.settle on SessionEvent.Deleted: a deleted
+   session's pending asks are rejected at the owner, standalone
+   asks included, instead of staying unanswerable. Blocked waiters
+   wake with the reject; entries leave the pending set. *)
+let reject_session session_id =
+  Mutex.lock waiters_mutex;
+  let doomed =
+    Hashtbl.fold
+      (fun id waiter acc ->
+        if waiter.request.session_id = session_id then id :: acc else acc)
+      waiters []
+  in
+  List.iter
+    (fun id ->
+      match Hashtbl.find_opt waiters id with
+      | Some waiter ->
+          if waiter.answer = None then waiter.answer <- Some (Reject, None);
+          Hashtbl.remove waiters id
+      | None -> ())
+    doomed;
+  Condition.broadcast waiters_cond;
+  Mutex.unlock waiters_mutex
+
 (* Resolve a pending ask; returns false when unknown/already
    answered. Reject cascades to pending asks from the same
    session+message, matching the store reply semantics above. *)
