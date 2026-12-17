@@ -63,7 +63,7 @@ let () =
         channel = "latest";
       }
   in
-  assert (check (Ok {|{"version":"2.6.0"}|}) = Tui_screens.Update_available);
+  assert (check (Ok {|{"version":"2.6.0"}|}) = Tui_screens.Update_available_version "2.6.0");
   assert (check (Ok {|{"version":"2.5.1"}|}) = Tui_screens.Update_current);
   (match check (Error "offline") with
    | Tui_screens.Update_check_failed "offline" -> ()

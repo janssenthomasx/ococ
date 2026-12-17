@@ -323,6 +323,18 @@ type hooks = {
   on_update_action : Tui_screens.update_action -> unit;
   on_workspace_delete : string -> unit;
   on_workspace_refresh : unit -> unit;
+  (* dialog-fork/dialog-message effects: fork returns the new
+     session plus restored prompt; revert returns the restored
+     prompt once staged; copy writes the message text *)
+  on_fork :
+    Tui_app.state -> string option -> (Session.t * string option, string) result;
+  on_revert : Tui_app.state -> string -> (string option, string) result;
+  on_copy_message : Tui_app.state -> string -> bool;
+  (* plugins.tsx toggle/update/check *)
+  on_plugin_action : string -> (unit, string) result;
+  (* diff-viewer source switch: files + source detail *)
+  on_diff_source :
+    string -> Tui_feature.diff_file list * string option;
 }
 
 let default_hooks =
@@ -350,6 +362,17 @@ let default_hooks =
     on_update_action = (fun _ -> ());
     on_workspace_delete = (fun _ -> ());
     on_workspace_refresh = (fun () -> ());
+    on_fork = (fun _ _ -> Error "Fork unavailable");
+    on_revert = (fun _ _ -> Error "Revert unavailable");
+    on_copy_message =
+      (fun state message_id ->
+        match Tui_app.message_by_id state message_id with
+        | Some message ->
+            Tui_effects.copy_to_clipboard
+              (Tui_feature.message_copy_text message)
+        | None -> false);
+    on_plugin_action = (fun _ -> Ok ());
+    on_diff_source = (fun _ -> ([], None));
   }
 
 (* Real hooks over a Tui_data.env: settings/experiments persist to
@@ -396,6 +419,86 @@ let hooks_of_env (env : Tui_data.env) =
             Session.touch session;
             Ok ()
         | None -> Error ("Session not found: " ^ session_id));
+    on_fork =
+      (fun state before ->
+        let session = (Tui_app.tui state).Tui.session in
+        (* the live session may not be in the store yet *)
+        ignore (Session_store.put env.store session);
+        let restored =
+          match before with
+          | Some message_id -> (
+              match Tui_app.message_by_id state message_id with
+              | Some message -> Tui_feature.restored_prompt_text message
+              | None -> None)
+          | None -> None
+        in
+        let deep = Session_deep.make_state () in
+        match
+          Session_deep.fork deep env.store
+            ~session_id:(Session.id session) ~before
+            ~default_location:
+              {
+                Session_deep.directory = env.directory;
+                workspace_id = None;
+                project_id = Project_id.resolve env.directory;
+                subpath = None;
+              }
+        with
+        | Ok forked -> Ok (forked, restored)
+        | Error `Session_not_found -> Error "Session not found"
+        | Error (`Fork (Session_deep.Fork_message_not_found id)) ->
+            Error ("Message not found: " ^ id)
+        | Error (`Fork Session_deep.Fork_empty) ->
+            Error "Cannot fork an empty session");
+    on_revert =
+      (fun state message_id ->
+        let session = (Tui_app.tui state).Tui.session in
+        ignore (Session_store.put env.store session);
+        let restored =
+          match Tui_app.message_by_id state message_id with
+          | Some message -> Tui_feature.restored_prompt_text message
+          | None -> None
+        in
+        let deep = Session_deep.make_state () in
+        match
+          Session_deep.stage_revert deep env.store
+            ~session_id:(Session.id session) ~message_id
+        with
+        | Ok _ -> Ok restored
+        | Error Session_deep.Revert_busy -> Error "Session is busy"
+        | Error (Session_deep.Revert_message_not_found id) ->
+            Error ("Message not found: " ^ id));
+    on_diff_source =
+      (fun mode ->
+        let git args =
+          let command =
+            Printf.sprintf "git -C %s %s 2>/dev/null"
+              (Filename.quote env.directory) args
+          in
+          match Unix.open_process_in command with
+          | exception _ -> ""
+          | channel ->
+              let buffer = Buffer.create 8192 in
+              (try
+                 while true do
+                   Buffer.add_channel buffer channel 8192
+                 done
+               with End_of_file -> ());
+              ignore (Unix.close_process_in channel);
+              Buffer.contents buffer
+        in
+        match mode with
+        | "working" ->
+            ( Tui_feature.parse_patch (git "diff --no-color -U12 HEAD"),
+              Some "vs HEAD" )
+        | "committed" ->
+            ( Tui_feature.parse_patch
+                (git "diff --no-color -U12 HEAD^ HEAD"),
+              Some "vs HEAD^" )
+        | "turn" -> ([], None)
+        | _ ->
+            ( Tui_feature.parse_patch (git "diff --no-color -U12 HEAD"),
+              Some "vs HEAD" ));
   }
 
 (* Drop-in for Tui_live.run: same transport, same non-tty line
@@ -464,11 +567,29 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       prev_input_empty := empty;
       Notty_unix.Term.cursor term (Tui_app.cursor_of_state !state)
     in
-    let cleanup () = Tui_notty.release_term term in
+    let reader = Tui_notty.create_input_reader term in
+    (* embedded terminal pane: pty registry + output buffer fed
+       into the app VT screen on the loop tick *)
+    let pty_registry = Pty.make_registry ~directory () in
+    let pty_output = Buffer.create 8192 in
+    let pty_current : string option ref = ref None in
+    let pty_attachments : (string, Pty.attachment) Hashtbl.t =
+      Hashtbl.create 4
+    in
+    let cleanup () =
+      Tui_notty.release_input_reader reader;
+      Pty.shutdown pty_registry;
+      Tui_notty.release_term term
+    in
+    let next_event () =
+      match Tui_notty.reader_event reader term with
+      | Some event -> event
+      | None -> `End
+    in
     let drive prompt =
       let poll_interrupt _ =
-        if Notty_unix.Term.pending term then begin
-          let event = Notty_unix.Term.event term in
+        if Tui_notty.reader_pending reader then begin
+          let event = next_event () in
           let next, action = Tui_app.step_term_event !state event in
           state := next;
           action = Tui_app.Interrupt
@@ -482,7 +603,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       let ask _request =
         let rec wait () =
           draw ~force:true ();
-          let event = Notty_unix.Term.event term in
+          let event = next_event () in
           let next, action = Tui_app.step_term_event !state event in
           state := next;
           match action with
@@ -508,20 +629,28 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     (try
        let rec loop () =
          draw ();
-         let event =
-           if !connect_polling && not (Notty_unix.Term.pending term) then
-             match Unix.select [ Unix.stdin ] [] [] 0.5 with
-             | [], _, _ -> None
-             | _ -> Some (Notty_unix.Term.event term)
-             | exception Unix.Unix_error _ ->
-                 Some (Notty_unix.Term.event term)
-           else Some (Notty_unix.Term.event term)
+         let timeout =
+           if !state.Tui_app.terminal_active then Some 0.05
+           else if !connect_polling then Some 0.5
+           else None
          in
+         let event = Tui_notty.reader_event ?timeout reader term in
          match event with
          | None ->
-             let next, active = hooks.on_connect_poll !state in
-             state := next;
-             connect_polling := active;
+             if !state.Tui_app.terminal_active then begin
+               Pty.poll pty_registry;
+               if Buffer.length pty_output > 0 then begin
+                 let output = Buffer.contents pty_output in
+                 Buffer.clear pty_output;
+                 state := Tui_app.feed_terminal !state output;
+                 draw ()
+               end
+             end;
+             if !connect_polling then begin
+               let next, active = hooks.on_connect_poll !state in
+               state := next;
+               connect_polling := active
+             end;
              loop ()
          | Some event ->
          let next, action = Tui_app.step_term_event !state event in
@@ -539,22 +668,173 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Shell_command command ->
              ignore (hooks.on_shell command);
              loop ()
+         | Terminal_input bytes ->
+             (match !pty_current with
+              | Some id -> ignore (Pty.write pty_registry id bytes)
+              | None -> ());
+             loop ()
          | Command command ->
-             (* visible feedback for commands handled by the caller
-                (compact/undo/redo/copy/terminal/diff/plugins/stats/
-                reload/restart/custom): toast the command title *)
-             let title =
-               match
-                 List.find_opt
-                   (fun c -> c.Tui_slash.id = command)
-                   Tui_slash.registry
-               with
-               | Some c -> c.Tui_slash.title
-               | None -> command
+             let starts prefix =
+               String.length command > String.length prefix
+               && String.sub command 0 (String.length prefix) = prefix
              in
-             state := Tui_app.set_toast !state (Some title);
-             draw ~force:true ();
-             if hooks.on_command command then loop ()
+             let arg prefix =
+               String.sub command (String.length prefix)
+                 (String.length command - String.length prefix)
+             in
+             if command = "session.fork" || starts "session.fork:" then begin
+               draw ~force:true ();
+               let before =
+                 if command = "session.fork" then None
+                 else Some (arg "session.fork:")
+               in
+               (match hooks.on_fork !state before with
+                | Ok (forked, restored) ->
+                    state :=
+                      Tui_app.fork_settled !state forked
+                        ~restored_prompt:restored
+                | Error message ->
+                    state := Tui_app.fork_failed !state message);
+               draw ~force:true ();
+               loop ()
+             end
+             else if starts "session.revert:" then begin
+               (match hooks.on_revert !state (arg "session.revert:") with
+                | Ok restored ->
+                    state :=
+                      Tui_app.revert_settled !state
+                        ~restored_prompt:restored
+                | Error message ->
+                    state :=
+                      Tui_app.show_toast !state
+                        (Tui_screens.toast_make
+                           ~variant:Tui_screens.Toast_error
+                           ~duration_ms:5000 message));
+               loop ()
+             end
+             else if starts "message.copy:" then begin
+               if not (hooks.on_copy_message !state (arg "message.copy:"))
+               then
+                 state :=
+                   Tui_app.set_toast !state
+                     (Some "Failed to copy message");
+               loop ()
+             end
+             else if
+               starts "plugins.toggle:" || starts "dialog.plugins.update:"
+               || command = "dialog.plugins.check"
+             then begin
+               (match hooks.on_plugin_action command with
+                | Ok () -> ()
+                | Error message ->
+                    let message =
+                      if starts "plugins.toggle:" then
+                        "Failed to update plugin " ^ arg "plugins.toggle:"
+                      else message
+                    in
+                    state :=
+                      Tui_app.show_toast !state
+                        (Tui_screens.toast_make
+                           ~variant:Tui_screens.Toast_error message));
+               state := Tui_app.set_plugin_checking !state false;
+               state := Tui_app.set_plugin_updating !state [];
+               loop ()
+             end
+             else if starts "diff.source:" then begin
+               let files, detail =
+                 hooks.on_diff_source (arg "diff.source:")
+               in
+               state :=
+                 {
+                   !state with
+                   screens =
+                     {
+                       !state.screens with
+                       diff_files = files;
+                       diff_source_detail = detail;
+                     };
+                 };
+               state := Tui_app.open_panel !state Tui_app.Diff;
+               loop ()
+             end
+             else if command = "session.terminal" || starts "session.terminal:"
+             then begin
+               let existing =
+                 if starts "session.terminal:" then
+                   Pty.get pty_registry (arg "session.terminal:")
+                 else None
+               in
+               let info =
+                 match existing with
+                 | Some info -> Ok info
+                 | None ->
+                     Pty.create pty_registry
+                       {
+                         Pty.command = None;
+                         args = [];
+                         cwd = Some directory;
+                         title = None;
+                         env = [];
+                       }
+               in
+               (match info with
+                | Ok info ->
+                    pty_current := Some info.Pty.id;
+                    if not (Hashtbl.mem pty_attachments info.Pty.id) then
+                      (match
+                         Pty.attach pty_registry info.Pty.id ~cursor:(Some 0)
+                           ~on_data:(fun data ->
+                             Buffer.add_string pty_output data)
+                           ~on_end:(fun _ ->
+                             state :=
+                               Tui_app.set_terminal_failure !state
+                                 "Terminal disconnected")
+                       with
+                       | Ok attachment ->
+                           Hashtbl.replace pty_attachments info.Pty.id
+                             attachment;
+                           Buffer.add_string pty_output attachment.replay;
+                           attachment.activate ()
+                       | Error _ -> ());
+                    let width, height = Notty_unix.Term.size term in
+                    state :=
+                      Tui_app.open_terminal_pane !state
+                        ~title:info.Pty.title ~cols:width
+                        ~rows:(max 1 (height - 1));
+                    state :=
+                      Tui_app.set_terminal_entries !state
+                        (Pty.list pty_registry
+                         |> List.map (fun (i : Pty.info) -> (i.id, i.title)));
+                    Pty.poll pty_registry;
+                    if Buffer.length pty_output > 0 then begin
+                      let output = Buffer.contents pty_output in
+                      Buffer.clear pty_output;
+                      state := Tui_app.feed_terminal !state output
+                    end
+                | Error message ->
+                    state :=
+                      Tui_app.set_toast !state
+                        (Some ("Unable to load terminal: " ^ message)));
+               draw ~force:true ();
+               loop ()
+             end
+             else begin
+               (* visible feedback for commands handled by the caller
+                  (compact/undo/redo/reload/restart/custom): toast
+                  the command title *)
+               let title =
+                 match
+                   List.find_opt
+                     (fun c -> c.Tui_slash.id = command)
+                     Tui_slash.registry
+                 with
+                 | Some c -> c.Tui_slash.title
+                 | None -> command
+               in
+               state := Tui_app.set_toast !state (Some title);
+               draw ~force:true ();
+               if hooks.on_command command then loop ()
+             end
          | Activate_session session_id ->
              (match hooks.on_activate_session session_id with
               | Some session ->

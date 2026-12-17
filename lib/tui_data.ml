@@ -154,7 +154,7 @@ let update_state_of_check check =
                 Stats_debug.update_action ~current:check.current ~latest
                   Stats_debug.Policy_notify
                 = Stats_debug.Action_notify
-              then Tui_screens.Update_available
+              then Tui_screens.Update_available_version latest
               else Tui_screens.Update_current
           | _ -> Tui_screens.Update_check_failed "Invalid update response")
       | Error _ -> Tui_screens.Update_check_failed "Invalid update response")
@@ -751,6 +751,48 @@ let stats_lines_of store =
     ]
 
 let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
+(* diff-viewer working source: git diff HEAD in the session
+   directory (vcs.diff mode working, context 12). Empty outside
+   a repository. *)
+let diff_files_of_directory directory =
+  let command =
+    Printf.sprintf
+      "git -C %s diff --no-color -U12 HEAD 2>/dev/null"
+      (Filename.quote directory)
+  in
+  match Unix.open_process_in command with
+  | exception _ -> []
+  | channel ->
+      let buffer = Buffer.create 8192 in
+      (try
+         while true do
+           Buffer.add_channel buffer channel 8192
+         done
+       with End_of_file -> ());
+      ignore (Unix.close_process_in channel);
+      Tui_feature.parse_patch (Buffer.contents buffer)
+
+(* stats page: experimental.session.stats from Jan 1 local,
+   tools none. *)
+let stats_input_of_store store =
+  let now = Unix.localtime (Unix.gettimeofday ()) in
+  let jan1 =
+    Unix.mktime
+      {
+        now with
+        Unix.tm_mon = 0;
+        tm_mday = 1;
+        tm_hour = 0;
+        tm_min = 0;
+        tm_sec = 0;
+      }
+  in
+  let from_ms = fst jan1 *. 1000. in
+  let to_ms = Unix.gettimeofday () *. 1000. in
+  Tui_feature.stats_of_sessions ~from_ms ~to_ms
+    (Session_store.list store ~limit:100000 ())
+
+let screens_of_env env =
   let config = Tui_effects.load_config (tui_config_path env.paths) in
   let sessions =
     open_sessions_of_store ~directory:env.directory
@@ -794,6 +836,14 @@ let screens_of_env ?(plugin_lines = []) ?(terminal_lines = []) env =
     plugin_lines;
     stats_lines = stats_lines_of env.store;
     terminal_lines;
+    diff_files = diff_files_of_directory env.directory;
+    diff_source = "working";
+    diff_source_detail = Some "vs HEAD";
+    plugin_entries =
+      Tui_feature.sort_plugin_entries
+        (Tui_feature.builtin_plugin_entries
+           ~active:Tui_feature.builtin_tui_plugins);
+    stats_input = Some (stats_input_of_store env.store);
   }
 
 let usage_lines_of_env env =

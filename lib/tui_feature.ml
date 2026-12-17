@@ -1,0 +1,1170 @@
+(* Feature-plugin TUI surfaces, 1:1 semantic port of:
+   - feature-plugins/system/diff-viewer.tsx +
+     diff-viewer-file-tree-utils.ts (file tree, hunk/file jumps,
+     reviewed set, single-patch, source labels)
+   - feature-plugins/system/plugins.tsx (entry inventory, footer,
+     internal visibility, toggle/update/check affordances)
+   - feature-plugins/system/stats.tsx + stats-data.ts (poster:
+     big-digit tokens, activity calendar, metrics)
+   - routes/home.tsx UpdateNotification slot
+   - routes/session/dialog-message.tsx copy text +
+     prompt/restore.ts restored prompt + draft-stash append
+   - component/terminal-pane.tsx embedded terminal screen
+     (cell grid fed by pty output; key presses encoded back)
+   Pure data/logic; tui_app owns state/keys/render, tui_wiring
+   owns effects (fork/revert/clipboard/plugin/pty). *)
+
+(* ---------- dialog-message copy / prompt restore ---------- *)
+
+(* dialog-message.tsx Copy: user text, assistant text parts joined
+   by newline, other messages their text field, else "". *)
+let message_copy_text (message : Message.t) =
+  match message with
+  | Message.User m -> m.text
+  | Message.Assistant m ->
+      m.content
+      |> List.filter_map (function
+           | Message.Text { text; _ } -> Some text
+           | _ -> None)
+      |> String.concat "\n"
+  | Message.System m -> m.text
+  | Message.Synthetic m -> m.text
+  | Message.Skill m -> m.text
+  | _ -> ""
+
+(* prompt/restore.ts: a sent user prompt read back for the
+   composer. Text is restored verbatim; file/agent mentions ride
+   along in the message record (media bytes are re-read by the
+   caller when present). *)
+let restored_prompt_text (message : Message.t) =
+  match message with Message.User m -> Some m.text | _ -> None
+
+(* component/prompt/draft-stash.ts appendPrompt: restored text is
+   appended after anything already typed, separated by a blank
+   line; empty draft takes the restored text as-is. *)
+let append_prompt draft restored =
+  if draft = "" then restored
+  else if restored = "" then draft
+  else draft ^ "\n\n" ^ restored
+
+(* ---------- diff viewer (diff-viewer.tsx) ---------- *)
+
+type diff_file = {
+  file : string;
+  patch : string;
+  additions : int;
+  deletions : int;
+  status : string; (* added | deleted | modified *)
+}
+
+let diff_sources =
+  [
+    ("branch", "All", "Branch + local changes");
+    ("committed", "Committed", "Branch commits only");
+    ("working", "Uncommitted", "Local changes only");
+    ("turn", "Last turn", "Latest session turn");
+  ]
+
+let diff_source_label mode =
+  match List.find_opt (fun (id, _, _) -> id = mode) diff_sources with
+  | Some (_, label, _) -> label
+  | None -> mode
+
+let starts_with s prefix =
+  let n = String.length prefix in
+  String.length s >= n && String.sub s 0 n = prefix
+
+let strip_prefix s prefix =
+  if starts_with s prefix then
+    String.sub s (String.length prefix) (String.length s - String.length prefix)
+  else s
+
+(* Parse a unified diff (git diff output, possibly multi-file)
+   into DiffFile records: file from +++ b/<path> (--- a/<path>
+   for deletions), status from new/deleted file mode, counts
+   from +/- body lines. A bare patch without diff --git headers
+   becomes one file named by its +++ line. *)
+let parse_patch text =
+  let lines = String.split_on_char '\n' text in
+  let files = ref [] in
+  let current = ref None in
+  let flush () =
+    match !current with
+    | None -> ()
+    | Some (file, patch_lines, additions, deletions, status) ->
+        if file <> "" || patch_lines <> [] then
+          files :=
+            {
+              file;
+              patch = String.concat "\n" (List.rev patch_lines);
+              additions;
+              deletions;
+              status;
+            }
+            :: !files;
+        current := None
+  in
+  let ensure () =
+    match !current with
+    | Some _ -> ()
+    | None -> current := Some ("", [], 0, 0, "modified")
+  in
+  let update f =
+    ensure ();
+    match !current with Some c -> current := Some (f c) | None -> ()
+  in
+  List.iter
+    (fun line ->
+      if starts_with line "diff --git " then begin
+        flush ();
+        current := Some ("", [ line ], 0, 0, "modified")
+      end
+      else begin
+        ensure ();
+        update (fun (file, patch, add, del, status) ->
+            let file, status =
+              if starts_with line "new file mode" then (file, "added")
+              else if starts_with line "deleted file mode" then
+                (file, "deleted")
+              else if starts_with line "+++ " then
+                let path = strip_prefix (String.sub line 4 (String.length line - 4)) "b/" in
+                if path = "/dev/null" then (file, "deleted") else (path, status)
+              else if starts_with line "--- " && file = "" then
+                let path = strip_prefix (String.sub line 4 (String.length line - 4)) "a/" in
+                if path = "/dev/null" then (file, "added") else (path, status)
+              else (file, status)
+            in
+            let add, del =
+              if starts_with line "+" && not (starts_with line "+++") then
+                (add + 1, del)
+              else if starts_with line "-" && not (starts_with line "---")
+              then (add, del + 1)
+              else (add, del)
+            in
+            (file, line :: patch, add, del, status))
+      end)
+    lines;
+  flush ();
+  List.rev !files
+  |> List.filter (fun f -> f.file <> "" && String.trim f.patch <> "")
+
+(* Hunk header line indexes inside a patch (@@ -a,b +c,d @@). *)
+let hunk_starts patch =
+  String.split_on_char '\n' patch
+  |> List.mapi (fun i line -> (i, line))
+  |> List.filter_map (fun (i, line) ->
+         if starts_with line "@@ " || starts_with line "@@-" then Some i
+         else None)
+
+(* --- file tree (diff-viewer-file-tree-utils.ts) --- *)
+
+type tree_node = {
+  id : int;
+  name : string;
+  parent : int option;
+  mutable children : int list;
+  depth : int;
+  kind : [ `Directory | `File ];
+  file_index : int option;
+}
+
+type file_tree = { roots : int list; nodes : tree_node array }
+
+type tree_row = {
+  row_id : int;
+  row_depth : int;
+  row_kind : [ `Directory | `File ];
+  row_name : string;
+  row_file_index : int option;
+}
+
+let build_file_tree (files : diff_file list) : file_tree =
+  let nodes = ref [] in
+  let roots = ref [] in
+  let directory_by_path = Hashtbl.create 16 in
+  let add_node ~name ~parent ~depth ~kind ~file_index =
+    let id = List.length !nodes in
+    let node =
+      { id; name; parent; children = []; depth; kind; file_index }
+    in
+    nodes := !nodes @ [ node ];
+    (match parent with
+     | None -> roots := !roots @ [ id ]
+     | Some parent_id ->
+         let parent_node = List.nth !nodes parent_id in
+         parent_node.children <- parent_node.children @ [ id ]);
+    id
+  in
+  List.iteri
+    (fun file_index file ->
+      let segments =
+        String.split_on_char '/' file.file |> List.filter (fun s -> s <> "")
+      in
+      match segments with
+      | [] -> ()
+      | _ ->
+          let dirs = List.filteri (fun i _ -> i < List.length segments - 1) segments in
+          let parent, depth =
+            List.fold_left
+              (fun (parent, depth, path) segment ->
+                let path = if path = "" then segment else path ^ "/" ^ segment in
+                match Hashtbl.find_opt directory_by_path path with
+                | Some id -> (Some id, depth + 1, path)
+                | None ->
+                    let id =
+                      add_node ~name:segment ~parent ~depth
+                        ~kind:`Directory ~file_index:None
+                    in
+                    Hashtbl.replace directory_by_path path id;
+                    (Some id, depth + 1, path))
+              (None, 0, "") dirs
+            |> fun (parent, depth, _) -> (parent, depth)
+          in
+          ignore
+            (add_node
+               ~name:(List.nth segments (List.length segments - 1))
+               ~parent ~depth ~kind:`File ~file_index:(Some file_index)))
+    files;
+  let nodes = Array.of_list !nodes in
+  let compare_nodes left right =
+    let a = nodes.(left) and b = nodes.(right) in
+    if a.kind <> b.kind then if a.kind = `Directory then -1 else 1
+    else
+      match String.compare a.name b.name with
+      | 0 -> compare left right
+      | order -> order
+  in
+  let roots = List.sort compare_nodes !roots in
+  Array.iter
+    (fun node -> node.children <- List.sort compare_nodes node.children)
+    nodes;
+  { roots; nodes }
+
+let rec collapsed_chain tree id =
+  let node = tree.nodes.(id) in
+  match node.children with
+  | [ child ] when tree.nodes.(child).kind = `Directory ->
+      node :: collapsed_chain tree child
+  | _ -> [ node ]
+
+(* flattenFileTree: single-child directory chains collapse into
+   one "a/b/c" row; children show only when expanded (or when no
+   expanded set is given). *)
+let flatten_file_tree ?expanded tree =
+  let rows = ref [] in
+  let rec visit id depth =
+    let node = tree.nodes.(id) in
+    match node.kind with
+    | `File ->
+        rows :=
+          {
+            row_id = node.id;
+            row_depth = depth;
+            row_kind = `File;
+            row_name = node.name;
+            row_file_index = node.file_index;
+          }
+          :: !rows
+    | `Directory ->
+        let chain = collapsed_chain tree id in
+        let last = List.nth chain (List.length chain - 1) in
+        rows :=
+          {
+            row_id = node.id;
+            row_depth = depth;
+            row_kind = `Directory;
+            row_name =
+              String.concat "/" (List.map (fun n -> n.name) chain);
+            row_file_index = node.file_index;
+          }
+          :: !rows;
+        let is_expanded =
+          match expanded with
+          | None -> true
+          | Some set -> List.mem node.id set
+        in
+        if is_expanded then
+          List.iter (fun child -> visit child (depth + 1)) last.children
+  in
+  List.iter (fun root -> visit root 0) tree.roots;
+  List.rev !rows
+
+let all_expanded_directories tree =
+  Array.to_list tree.nodes
+  |> List.filter (fun node -> node.kind = `Directory)
+  |> List.map (fun node -> node.id)
+
+let toggle_directory tree expanded selected =
+  match selected with
+  | Some id
+    when id >= 0 && id < Array.length tree.nodes
+         && tree.nodes.(id).kind = `Directory ->
+      if List.mem id expanded then List.filter (fun x -> x <> id) expanded
+      else id :: expanded
+  | _ -> expanded
+
+(* Ancestor directories of a file node (fileTreeFileSelection). *)
+let file_parent_directories tree file_index =
+  match
+    Array.to_list tree.nodes
+    |> List.find_opt (fun node ->
+           node.kind = `File && node.file_index = Some file_index)
+  with
+  | None -> []
+  | Some node ->
+      let rec go acc = function
+        | None -> acc
+        | Some parent -> go (parent :: acc) tree.nodes.(parent).parent
+      in
+      go [] node.parent
+
+let ordered_patch_file_indexes rows =
+  List.filter_map (fun row -> row.row_file_index) rows
+
+let move_patch_file_index indexes current offset =
+  match indexes with
+  | [] -> None
+  | _ -> (
+      let position =
+        match current with
+        | None -> -1
+        | Some current ->
+            let rec find i = function
+              | [] -> -1
+              | x :: _ when x = current -> i
+              | _ :: rest -> find (i + 1) rest
+            in
+            find 0 indexes
+      in
+      if position = -1 then Some (List.hd indexes)
+      else
+        Some
+          (List.nth indexes
+             (max 0 (min (List.length indexes - 1) (position + offset)))))
+
+let show_file_tree enabled file_count = enabled && file_count > 0
+
+(* Rendered diff body: per visible file a header row (file,
+   +additions -deletions, reviewed mark) then patch lines.
+   Returns lines plus (file_index, header_line) and
+   (file_index, hunk_index, line) anchors for jump navigation,
+   mirroring patchNode/hunk node positions. *)
+let diff_body_lines ~files ~visible ~reviewed =
+  let lines = ref [] in
+  let file_anchors = ref [] in
+  let hunk_anchors = ref [] in
+  let push line = lines := line :: !lines in
+  List.iter
+    (fun file_index ->
+      match List.nth_opt files file_index with
+      | None -> ()
+      | Some file ->
+          let header_line = List.length !lines in
+          file_anchors := (file_index, header_line) :: !file_anchors;
+          push
+            (Printf.sprintf "%s%s  +%d -%d"
+               (if List.mem file.file reviewed then "✓ " else "")
+               file.file file.additions file.deletions);
+          let patch_lines = String.split_on_char '\n' file.patch in
+          List.iteri
+            (fun i line ->
+              if starts_with line "@@ " || starts_with line "@@-" then
+                hunk_anchors :=
+                  (file_index, List.length !hunk_anchors, List.length !lines)
+                  :: !hunk_anchors;
+              ignore i;
+              push line)
+            patch_lines;
+          push "")
+    visible;
+  ( List.rev !lines,
+    List.rev !file_anchors,
+    (* renumber hunks per file *)
+    let counts = Hashtbl.create 8 in
+    List.rev !hunk_anchors
+    |> List.map (fun (file_index, _, line) ->
+           let n = Option.value (Hashtbl.find_opt counts file_index) ~default:0 in
+           Hashtbl.replace counts file_index (n + 1);
+           (file_index, n, line)) )
+
+(* jumpRelativeHunk: from the selected hunk when the scroll
+   position still matches, else first hunk below / last above
+   the viewport top (contentTop = scrollTop + header height 2). *)
+let jump_hunk ~anchors ~selected ~scroll_top offset =
+  let sorted =
+    List.sort (fun (_, _, a) (_, _, b) -> compare a b) anchors
+  in
+  let selected_index =
+    match selected with
+    | Some (file_index, hunk_index, selected_scroll)
+      when selected_scroll = scroll_top ->
+        let rec find i = function
+          | [] -> -1
+          | (f, h, _) :: _ when f = file_index && h = hunk_index -> i
+          | _ :: rest -> find (i + 1) rest
+        in
+        find 0 sorted
+    | _ -> -1
+  in
+  let content_top = scroll_top + 2 in
+  if selected_index <> -1 then List.nth_opt sorted (selected_index + offset)
+  else if offset = 1 then
+    List.find_opt (fun (_, _, line) -> line > content_top) sorted
+  else
+    List.rev sorted
+    |> List.find_opt (fun (_, _, line) -> line < content_top)
+
+(* ---------- plugins dialog (plugins.tsx) ---------- *)
+
+type plugin_entry = {
+  key : string;
+  runtime : [ `Tui | `Server ];
+  internal : bool;
+  id : string option;
+  target : string;
+  status : string; (* active | inactive | failed *)
+  error : string option;
+  version : string option;
+  outdated : bool;
+  updating : bool;
+  local : bool;
+  package_target : string option;
+}
+
+let plugin_label entry =
+  match entry.id with Some id -> id | None -> entry.target
+
+let plugin_is_local_target target =
+  starts_with target "file://" || starts_with target "./"
+  || starts_with target "../"
+  || (String.length target > 0 && target.[0] = '/')
+
+let display_version version =
+  let is_hex c =
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+  in
+  let length = String.length version in
+  if (length = 40 || length = 64) && String.for_all is_hex version then
+    String.sub version 0 7
+  else version
+
+(* footer(): non-active status, local, package version,
+   update available — joined ", ". *)
+let plugin_footer entry =
+  let details =
+    (if entry.status = "active" then [] else [ entry.status ])
+    @ (if entry.local then [ "local" ] else [])
+    @ (match entry.version with
+       | Some version -> [ display_version version ]
+       | None -> [])
+    @ if entry.outdated then [ "update available" ] else []
+  in
+  match details with [] -> None | _ -> Some (String.concat ", " details)
+
+let plugin_updatable entry =
+  entry.runtime = `Server && entry.package_target <> None && entry.outdated
+  && not entry.updating
+
+(* entries(): TUI builtins+external sorted by label, then server
+   entries sorted by label. Internal entries hide unless shown
+   or failed. *)
+let sort_plugin_entries entries =
+  let by_label a b = String.compare (plugin_label a) (plugin_label b) in
+  let tui = List.filter (fun e -> e.runtime = `Tui) entries in
+  let server = List.filter (fun e -> e.runtime = `Server) entries in
+  List.sort by_label tui @ List.sort by_label server
+
+let visible_plugin_entries ~show_internal entries =
+  List.filter
+    (fun entry ->
+      show_internal || not entry.internal || entry.status = "failed")
+    entries
+
+(* Server entries from Plugin.info inventory (plugin.list):
+   packages without a server part are dropped unless failed. *)
+let plugin_entries_of_infos (infos : Plugin.info list) =
+  infos
+  |> List.filter (fun (info : Plugin.info) ->
+         info.features.server
+         || match info.state with Plugin.Failed _ -> true | Active -> false)
+  |> List.map (fun (info : Plugin.info) ->
+         let target, version, outdated, updating, package_target, local =
+           match info.source with
+           | Plugin.Package { target; version; outdated; updating } ->
+               (target, version, outdated, updating, Some target, false)
+           | Plugin.Local path -> (path, None, false, false, None, true)
+           | Plugin.Builtin -> ("builtin", None, false, false, None, false)
+           | Plugin.Sdk -> ("sdk", None, false, false, None, false)
+         in
+         let status, error =
+           match info.state with
+           | Plugin.Active -> ("active", None)
+           | Plugin.Failed { error; _ } -> ("failed", Some error)
+         in
+         {
+           key =
+             "server:"
+             ^ (match info.id with Some id -> id | None -> target);
+           runtime = `Server;
+           internal = info.source = Plugin.Builtin;
+           id = info.id;
+           target;
+           status;
+           error;
+           version;
+           outdated;
+           updating;
+           local;
+           package_target;
+         })
+
+(* Built-in TUI feature plugins registered by the original
+   (feature-plugins/system + home); opencode.plugins itself is
+   excluded from its own list. *)
+let builtin_tui_plugins =
+  [
+    "opencode.diff";
+    "opencode.stats";
+    "opencode.home";
+    "opencode.session";
+    "opencode.system";
+  ]
+
+let builtin_plugin_entries ~active =
+  builtin_tui_plugins
+  |> List.filter (fun id -> id <> "opencode.plugins")
+  |> List.map (fun id ->
+         {
+           key = "tui:" ^ id;
+           runtime = `Tui;
+           internal = true;
+           id = Some id;
+           target = id;
+           status = (if List.mem id active then "active" else "inactive");
+           error = None;
+           version = None;
+           outdated = false;
+           updating = false;
+           local = false;
+           package_target = None;
+         })
+
+(* ---------- stats poster (stats.tsx / stats-data.ts) ---------- *)
+
+type stats_input = {
+  tokens : float;
+  streak : int;
+  active_days : int;
+  sessions : int;
+  activity : Stats_debug.activity list;
+  range_from_ms : float;
+  range_to_ms : float;
+}
+
+(* Intl.NumberFormat en-US compact, maximumFractionDigits 1:
+   999, 1K, 1.2K, 3.4M, 5.6B, 7.8T (uppercase suffixes). *)
+let stats_number value =
+  let trim_decimal v =
+    let s = Printf.sprintf "%.1f" v in
+    if starts_with (String.sub s (max 0 (String.length s - 2)) (min 2 (String.length s))) ".0"
+       && String.length s >= 2
+       && String.sub s (String.length s - 2) 2 = ".0"
+    then String.sub s 0 (String.length s - 2)
+    else s
+  in
+  let abs = abs_float value in
+  if abs >= 1e12 then trim_decimal (value /. 1e12) ^ "T"
+  else if abs >= 1e9 then trim_decimal (value /. 1e9) ^ "B"
+  else if abs >= 1e6 then trim_decimal (value /. 1e6) ^ "M"
+  else if abs >= 1e3 then trim_decimal (value /. 1e3) ^ "K"
+  else string_of_int (int_of_float (floor (value +. 0.5)))
+
+let digit_rows = function
+  | '0' -> Some [ "111"; "101"; "101"; "101"; "111" ]
+  | '1' -> Some [ "010"; "110"; "010"; "010"; "111" ]
+  | '2' -> Some [ "111"; "001"; "111"; "100"; "111" ]
+  | '3' -> Some [ "111"; "001"; "111"; "001"; "111" ]
+  | '4' -> Some [ "101"; "101"; "111"; "001"; "001" ]
+  | '5' -> Some [ "111"; "100"; "111"; "001"; "111" ]
+  | '6' -> Some [ "111"; "100"; "111"; "101"; "111" ]
+  | '7' -> Some [ "111"; "001"; "010"; "010"; "010" ]
+  | '8' -> Some [ "111"; "101"; "111"; "101"; "111" ]
+  | '9' -> Some [ "111"; "101"; "111"; "001"; "111" ]
+  | '.' -> Some [ "0"; "0"; "0"; "0"; "1" ]
+  | 'K' -> Some [ "101"; "110"; "100"; "110"; "101" ]
+  | 'M' -> Some [ "10001"; "11011"; "10101"; "10001"; "10001" ]
+  | 'B' -> Some [ "110"; "101"; "110"; "101"; "110" ]
+  | 'T' -> Some [ "111"; "010"; "010"; "010"; "010" ]
+  | _ -> None
+
+let big_number_lines number =
+  let letters =
+    List.init (String.length number) (fun i -> digit_rows number.[i])
+  in
+  if List.exists (fun l -> l = None) letters then None
+  else
+    let letters = List.map Option.get letters in
+    Some
+      (List.init 5 (fun row ->
+           letters
+           |> List.map (fun char ->
+                  let cells = List.nth char row in
+                  String.concat ""
+                    (List.init (String.length cells) (fun i ->
+                         if cells.[i] = '1' then "██" else "  ")))
+           |> String.concat "  "))
+
+let month_short =
+  [| "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct";
+     "Nov"; "Dec" |]
+
+(* Intl.DateTimeFormat en-US {month:short, year:numeric}
+   formatRange: "Jan – Dec 2026" / "Dec 2025 – Jan 2026" /
+   same month "Jan 2026". *)
+let stats_dates ~from_ms ~to_ms =
+  let from = Unix.localtime (from_ms /. 1000.) in
+  let to_ = Unix.localtime (max from_ms (to_ms -. 1.) /. 1000.) in
+  let fy = from.Unix.tm_year + 1900 and ty = to_.Unix.tm_year + 1900 in
+  if fy = ty && from.Unix.tm_mon = to_.Unix.tm_mon then
+    Printf.sprintf "%s %d" month_short.(from.Unix.tm_mon) fy
+  else if fy = ty then
+    Printf.sprintf "%s – %s %d" month_short.(from.Unix.tm_mon)
+      month_short.(to_.Unix.tm_mon) fy
+  else
+    Printf.sprintf "%s %d – %s %d" month_short.(from.Unix.tm_mon) fy
+      month_short.(to_.Unix.tm_mon) ty
+
+let pad_right text width =
+  let w = Tui.text_width text in
+  if w >= width then text else text ^ String.make (width - w) ' '
+
+let center_line width text =
+  let w = Tui.text_width text in
+  if w >= width then text
+  else
+    let left = (width - w) / 2 in
+    String.make left ' ' ^ text ^ String.make (width - w - left) ' '
+
+(* StatsPoster lines at poster width (max 12, min 110,
+   terminal width - 8); compact when terminal height < 38
+   (logo hidden, gap 1). Logo lines are caller-rendered. *)
+let stats_poster_lines ~terminal_width ~terminal_height ~logo_lines stats =
+  let width = max 12 (min 110 (terminal_width - 8)) in
+  let compact = terminal_height < 38 in
+  let gap = if compact then [ "" ] else [ ""; "" ] in
+  let number = stats_number stats.tokens in
+  let header =
+    if width < 44 then [ "opencode / stats"; stats_dates ~from_ms:stats.range_from_ms ~to_ms:stats.range_to_ms ]
+    else
+      let dates =
+        stats_dates ~from_ms:stats.range_from_ms ~to_ms:stats.range_to_ms
+      in
+      [
+        pad_right "opencode / stats"
+          (max 0 (width - Tui.text_width dates))
+        ^ dates;
+      ]
+  in
+  let large =
+    match big_number_lines number with
+    | Some lines
+      when List.for_all (fun l -> Tui.text_width l <= width) lines ->
+        lines
+    | _ -> [ number ]
+  in
+  let calendar =
+    Stats_debug.activity_calendar ~activity:stats.activity
+      ~from_ms:stats.range_from_ms ~to_ms:stats.range_to_ms
+      ~max_weeks:((width - 4) / 2)
+  in
+  let months_line =
+    "    "
+    ^ (calendar.months
+       |> List.map (fun (label, span) ->
+              pad_right
+                (if String.length label <= span * 2 then label else "")
+                (span * 2))
+       |> String.concat "")
+  in
+  let day_rows =
+    [ "M"; "T"; "W"; "T"; "F"; "S"; "S" ]
+    |> List.mapi (fun day label ->
+           label ^ "   "
+           ^ (calendar.weeks
+              |> List.map (fun week ->
+                     let level = List.nth week day in
+                     if level < 0 then "  "
+                     else if level = 0 then "· "
+                     else "■ ")
+              |> String.concat ""))
+  in
+  let metrics =
+    [
+      (stats_number (float_of_int stats.streak) ^ " days", "best streak");
+      (stats_number (float_of_int stats.active_days), "active days");
+      (stats_number (float_of_int stats.sessions), "sessions");
+    ]
+  in
+  let metric_lines =
+    let cell = max 1 (width / 3) in
+    [
+      metrics
+      |> List.map (fun (value, _) -> center_line cell value)
+      |> String.concat "";
+      metrics
+      |> List.map (fun (_, label) -> center_line cell label)
+      |> String.concat "";
+    ]
+  in
+  header @ gap
+  @ (if compact then [] else logo_lines @ gap)
+  @ List.map (center_line width) large
+  @ [ center_line width "TOKENS" ]
+  @ gap
+  @ [ center_line width (String.trim months_line) ]
+  @ List.map (center_line width) day_rows
+  @ (if calendar.clipped then
+       [
+         center_line width
+           (Printf.sprintf "Your last %d weeks"
+              (List.length calendar.weeks));
+       ]
+     else [])
+  @ gap @ metric_lines @ gap
+  @ [ pad_right "" (max 0 (width - String.length "opencode.ai")) ^ "opencode.ai" ]
+
+(* Aggregate poster input from stored sessions (experimental
+   session.stats year-to-date shape): tokens from assistant
+   messages, activity steps per local day, streak = longest run
+   of active days, sessions = root sessions in range. *)
+let stats_of_sessions ~from_ms ~to_ms (sessions : Session.t list) =
+  let tokens = ref 0. in
+  let activity = Hashtbl.create 64 in
+  let in_range ms =
+    let ms = Int64.to_float ms in
+    ms >= from_ms && ms < to_ms
+  in
+  let counted_sessions =
+    List.filter
+      (fun (s : Session.t) -> s.parentID = None && in_range s.time_created)
+      sessions
+  in
+  List.iter
+    (fun (session : Session.t) ->
+      List.iter
+        (fun message ->
+          match message with
+          | Message.Assistant m when in_range m.base.time_created ->
+              let lt =
+                Unix.localtime (Int64.to_float m.base.time_created /. 1000.)
+              in
+              let day =
+                Printf.sprintf "%04d-%02d-%02d" (lt.tm_year + 1900)
+                  (lt.tm_mon + 1) lt.tm_mday
+              in
+              Hashtbl.replace activity day
+                (1 + Option.value (Hashtbl.find_opt activity day) ~default:0);
+              (match m.tokens with
+               | Some t ->
+                   tokens :=
+                     !tokens +. t.input +. t.output +. t.reasoning
+                     +. t.cache_read +. t.cache_write
+               | None -> ())
+          | _ -> ())
+        (Session.history session))
+    sessions;
+  let days =
+    Hashtbl.fold (fun day steps acc -> (day, steps) :: acc) activity []
+    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+  in
+  let ordinal_of_day day =
+    let y = int_of_string (String.sub day 0 4) in
+    let m = int_of_string (String.sub day 5 2) in
+    let d = int_of_string (String.sub day 8 2) in
+    Stats_debug.days_from_civil y m d
+  in
+  let streak =
+    let rec go best run prev = function
+      | [] -> max best run
+      | (day, _) :: rest ->
+          let ordinal = ordinal_of_day day in
+          let run = if prev = Some (ordinal - 1) then run + 1 else 1 in
+          go (max best run) run (Some ordinal) rest
+    in
+    go 0 0 None days
+  in
+  {
+    tokens = !tokens;
+    streak;
+    active_days = List.length days;
+    sessions = List.length counted_sessions;
+    activity =
+      List.map (fun (date, steps) -> { Stats_debug.date; steps }) days;
+    range_from_ms = from_ms;
+    range_to_ms = to_ms;
+  }
+
+(* ---------- home update notification (routes/home.tsx) ---------- *)
+
+type update_notification = {
+  kind : [ `Available | `Installed ];
+  version : string;
+  remote : bool;
+}
+
+(* UpdateNotification text: "/update to install vX",
+   "/exit restart to use vX", remote available shows
+   "remote server update available" (remote installed hidden). *)
+let update_notification_text notification =
+  if notification.remote then
+    match notification.kind with
+    | `Available -> Some "remote server update available"
+    | `Installed -> None
+  else
+    Some
+      (match notification.kind with
+       | `Available -> "/update to install v" ^ notification.version
+       | `Installed -> "/exit restart to use v" ^ notification.version)
+
+(* ---------- embedded terminal screen (terminal-pane.tsx) ---------- *)
+
+(* Cell grid fed by pty output. Handles printable UTF-8, CR/LF/
+   BS/TAB/BEL, CSI cursor movement/erase/insert/delete lines and
+   chars, scroll regions ignored, OSC/DCS/APC strings skipped,
+   SGR ignored (theme palette is applied by the pane chrome).
+   Scrollback keeps the last [scrollback] lines above the grid. *)
+type vt = {
+  mutable cols : int;
+  mutable rows : int;
+  mutable grid : string array array;
+  mutable cx : int;
+  mutable cy : int;
+  mutable scrollback : string list;
+  mutable pending : string;
+}
+
+let vt_create ~cols ~rows =
+  let cols = max 1 cols and rows = max 1 rows in
+  {
+    cols;
+    rows;
+    grid = Array.init rows (fun _ -> Array.make cols " ");
+    cx = 0;
+    cy = 0;
+    scrollback = [];
+    pending = "";
+  }
+
+let vt_resize vt ~cols ~rows =
+  let cols = max 1 cols and rows = max 1 rows in
+  let grid =
+    Array.init rows (fun y ->
+        Array.init cols (fun x ->
+            if y < vt.rows && x < vt.cols then vt.grid.(y).(x) else " "))
+  in
+  vt.cols <- cols;
+  vt.rows <- rows;
+  vt.grid <- grid;
+  vt.cx <- min vt.cx (cols - 1);
+  vt.cy <- min vt.cy (rows - 1)
+
+let vt_scroll_up vt =
+  let top = String.concat "" (Array.to_list vt.grid.(0)) in
+  vt.scrollback <- vt.scrollback @ [ top ];
+  if List.length vt.scrollback > 1000 then
+    vt.scrollback <-
+      List.filteri (fun i _ -> i >= List.length vt.scrollback - 1000)
+        vt.scrollback;
+  for y = 0 to vt.rows - 2 do
+    vt.grid.(y) <- vt.grid.(y + 1)
+  done;
+  vt.grid.(vt.rows - 1) <- Array.make vt.cols " "
+
+let vt_newline vt =
+  if vt.cy >= vt.rows - 1 then vt_scroll_up vt else vt.cy <- vt.cy + 1
+
+let vt_put vt text =
+  let width = max 1 (Tui.text_width text) in
+  if vt.cx + width > vt.cols then begin
+    vt.cx <- 0;
+    vt_newline vt
+  end;
+  vt.grid.(vt.cy).(vt.cx) <- text;
+  for i = 1 to width - 1 do
+    if vt.cx + i < vt.cols then vt.grid.(vt.cy).(vt.cx + i) <- ""
+  done;
+  vt.cx <- vt.cx + width;
+  if vt.cx >= vt.cols then begin
+    vt.cx <- 0;
+    vt_newline vt
+  end
+
+let vt_erase_line vt from to_ =
+  for x = max 0 from to min (vt.cols - 1) to_ do
+    vt.grid.(vt.cy).(x) <- " "
+  done
+
+let vt_csi vt params final =
+  let nums =
+    if params = "" then []
+    else
+      String.split_on_char ';' params
+      |> List.map (fun p ->
+             let p =
+               String.concat ""
+                 (List.filter_map
+                    (fun c ->
+                      if c >= '0' && c <= '9' then Some (String.make 1 c)
+                      else None)
+                    (List.init (String.length p) (String.get p)))
+             in
+             if p = "" then 0 else int_of_string p)
+  in
+  let arg index default =
+    match List.nth_opt nums index with
+    | Some n when n > 0 -> n
+    | _ -> default
+  in
+  match final with
+  | 'A' -> vt.cy <- max 0 (vt.cy - arg 0 1)
+  | 'B' -> vt.cy <- min (vt.rows - 1) (vt.cy + arg 0 1)
+  | 'C' -> vt.cx <- min (vt.cols - 1) (vt.cx + arg 0 1)
+  | 'D' -> vt.cx <- max 0 (vt.cx - arg 0 1)
+  | 'E' ->
+      vt.cy <- min (vt.rows - 1) (vt.cy + arg 0 1);
+      vt.cx <- 0
+  | 'F' ->
+      vt.cy <- max 0 (vt.cy - arg 0 1);
+      vt.cx <- 0
+  | 'G' | '`' -> vt.cx <- min (vt.cols - 1) (arg 0 1 - 1)
+  | 'H' | 'f' ->
+      vt.cy <- min (vt.rows - 1) (arg 0 1 - 1);
+      vt.cx <- min (vt.cols - 1) (arg 1 1 - 1)
+  | 'd' -> vt.cy <- min (vt.rows - 1) (arg 0 1 - 1)
+  | 'J' -> (
+      match arg 0 0 with
+      | 0 ->
+          vt_erase_line vt vt.cx (vt.cols - 1);
+          for y = vt.cy + 1 to vt.rows - 1 do
+            vt.grid.(y) <- Array.make vt.cols " "
+          done
+      | 1 ->
+          vt_erase_line vt 0 vt.cx;
+          for y = 0 to vt.cy - 1 do
+            vt.grid.(y) <- Array.make vt.cols " "
+          done
+      | _ ->
+          for y = 0 to vt.rows - 1 do
+            vt.grid.(y) <- Array.make vt.cols " "
+          done;
+          vt.scrollback <- [])
+  | 'K' -> (
+      match arg 0 0 with
+      | 0 -> vt_erase_line vt vt.cx (vt.cols - 1)
+      | 1 -> vt_erase_line vt 0 vt.cx
+      | _ -> vt_erase_line vt 0 (vt.cols - 1))
+  | 'L' ->
+      let n = arg 0 1 in
+      for _ = 1 to n do
+        for y = vt.rows - 1 downto vt.cy + 1 do
+          vt.grid.(y) <- vt.grid.(y - 1)
+        done;
+        vt.grid.(vt.cy) <- Array.make vt.cols " "
+      done
+  | 'M' ->
+      let n = arg 0 1 in
+      for _ = 1 to n do
+        for y = vt.cy to vt.rows - 2 do
+          vt.grid.(y) <- vt.grid.(y + 1)
+        done;
+        vt.grid.(vt.rows - 1) <- Array.make vt.cols " "
+      done
+  | 'P' ->
+      let n = arg 0 1 in
+      for x = vt.cx to vt.cols - 1 do
+        vt.grid.(vt.cy).(x) <-
+          (if x + n < vt.cols then vt.grid.(vt.cy).(x + n) else " ")
+      done
+  | '@' ->
+      let n = arg 0 1 in
+      for x = vt.cols - 1 downto vt.cx do
+        vt.grid.(vt.cy).(x) <-
+          (if x - n >= vt.cx then vt.grid.(vt.cy).(x - n) else " ")
+      done
+  | 'X' -> vt_erase_line vt vt.cx (vt.cx + arg 0 1 - 1)
+  | 'S' ->
+      for _ = 1 to arg 0 1 do
+        vt_scroll_up vt
+      done
+  | 's' -> ()
+  | 'u' -> ()
+  | _ -> ()
+
+let utf8_length first =
+  let code = Char.code first in
+  if code < 0x80 then 1
+  else if code >= 0xF0 then 4
+  else if code >= 0xE0 then 3
+  else if code >= 0xC0 then 2
+  else 1
+
+let vt_feed vt input =
+  let text = vt.pending ^ input in
+  vt.pending <- "";
+  let n = String.length text in
+  let i = ref 0 in
+  while !i < n do
+    let c = text.[!i] in
+    if c = '\027' then begin
+      if !i + 1 >= n then begin
+        vt.pending <- String.sub text !i (n - !i);
+        i := n
+      end
+      else
+        match text.[!i + 1] with
+        | '[' ->
+            let j = ref (!i + 2) in
+            while
+              !j < n
+              && not (text.[!j] >= '@' && text.[!j] <= '~')
+            do
+              incr j
+            done;
+            if !j >= n then begin
+              vt.pending <- String.sub text !i (n - !i);
+              i := n
+            end
+            else begin
+              vt_csi vt
+                (String.sub text (!i + 2) (!j - !i - 2))
+                text.[!j];
+              i := !j + 1
+            end
+        | ']' | 'P' | 'X' | '^' | '_' ->
+            (* string sequences end at BEL or ST *)
+            let j = ref (!i + 2) in
+            let stop = ref None in
+            while !j < n && !stop = None do
+              if text.[!j] = '\007' then stop := Some (!j + 1)
+              else if text.[!j] = '\027' && !j + 1 < n && text.[!j + 1] = '\\'
+              then stop := Some (!j + 2)
+              else incr j
+            done;
+            (match !stop with
+             | Some next -> i := next
+             | None ->
+                 vt.pending <- String.sub text !i (n - !i);
+                 i := n)
+        | '(' | ')' | '*' | '+' | '-' | '.' | '/' | '#' ->
+            if !i + 2 >= n then begin
+              vt.pending <- String.sub text !i (n - !i);
+              i := n
+            end
+            else i := !i + 3
+        | 'c' ->
+            for y = 0 to vt.rows - 1 do
+              vt.grid.(y) <- Array.make vt.cols " "
+            done;
+            vt.cx <- 0;
+            vt.cy <- 0;
+            vt.scrollback <- [];
+            i := !i + 2
+        | 'D' ->
+            vt_newline vt;
+            i := !i + 2
+        | 'E' ->
+            vt.cx <- 0;
+            vt_newline vt;
+            i := !i + 2
+        | 'M' ->
+            vt.cy <- max 0 (vt.cy - 1);
+            i := !i + 2
+        | _ -> i := !i + 2
+    end
+    else if c = '\r' then begin
+      vt.cx <- 0;
+      incr i
+    end
+    else if c = '\n' || c = '\011' || c = '\012' then begin
+      vt_newline vt;
+      incr i
+    end
+    else if c = '\008' then begin
+      vt.cx <- max 0 (vt.cx - 1);
+      incr i
+    end
+    else if c = '\t' then begin
+      vt.cx <- min (vt.cols - 1) (((vt.cx / 8) + 1) * 8);
+      incr i
+    end
+    else if Char.code c < 0x20 || c = '\127' then incr i
+    else begin
+      let length = utf8_length c in
+      if !i + length > n then begin
+        vt.pending <- String.sub text !i (n - !i);
+        i := n
+      end
+      else begin
+        vt_put vt (String.sub text !i length);
+        i := !i + length
+      end
+    end
+  done
+
+let vt_lines vt =
+  Array.to_list vt.grid
+  |> List.map (fun row ->
+         let line = String.concat "" (Array.to_list row) in
+         let rec trim_end i =
+           if i > 0 && line.[i - 1] = ' ' then trim_end (i - 1) else i
+         in
+         String.sub line 0 (trim_end (String.length line)))
+
+let vt_cursor vt = (vt.cx, vt.cy)
+
+(* Key press -> bytes for the pty (EmbeddedTerminalRenderable
+   handleKeyPress): text as-is, enter CR, ctrl letters control
+   codes, alt/meta ESC prefix, arrows CSI, shift+tab CSI Z. *)
+let key_to_bytes (event : Notty.Unescape.event) =
+  let has mods m = List.mem m mods in
+  match event with
+  | `Key (`ASCII c, mods) ->
+      if has mods `Ctrl then
+        let code = Char.code (Char.uppercase_ascii c) - 64 in
+        if code >= 0 && code < 32 then String.make 1 (Char.chr code) else ""
+      else if has mods `Meta then "\027" ^ String.make 1 c
+      else String.make 1 c
+  | `Key (`Uchar u, mods) ->
+      let buf = Buffer.create 4 in
+      Buffer.add_utf_8_uchar buf u;
+      let text = Buffer.contents buf in
+      if has mods `Meta then "\027" ^ text else text
+  | `Key (`Enter, _) -> "\r"
+  | `Key (`Escape, _) -> "\027"
+  | `Key (`Tab, mods) -> if has mods `Shift then "\027[Z" else "\t"
+  | `Key (`Backspace, _) -> "\127"
+  | `Key (`Arrow `Up, mods) ->
+      if has mods `Meta then "\027[1;3A" else "\027[A"
+  | `Key (`Arrow `Down, mods) ->
+      if has mods `Meta then "\027[1;3B" else "\027[B"
+  | `Key (`Arrow `Right, mods) ->
+      if has mods `Meta then "\027[1;3C" else "\027[C"
+  | `Key (`Arrow `Left, mods) ->
+      if has mods `Meta then "\027[1;3D" else "\027[D"
+  | `Key (`Home, _) -> "\027[H"
+  | `Key (`End, _) -> "\027[F"
+  | `Key (`Page `Up, _) -> "\027[5~"
+  | `Key (`Page `Down, _) -> "\027[6~"
+  | `Key (`Insert, _) -> "\027[2~"
+  | `Key (`Delete, _) -> "\027[3~"
+  | `Key (`Function n, _) ->
+      if n >= 1 && n <= 4 then
+        "\027O" ^ String.make 1 (Char.chr (Char.code 'P' + n - 1))
+      else
+        let code =
+          match n with
+          | 5 -> 15 | 6 -> 17 | 7 -> 18 | 8 -> 19 | 9 -> 20 | 10 -> 21
+          | 11 -> 23 | 12 -> 24 | _ -> 0
+        in
+        if code = 0 then "" else Printf.sprintf "\027[%d~" code
+  | _ -> ""

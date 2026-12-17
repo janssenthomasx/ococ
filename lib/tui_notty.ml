@@ -528,3 +528,334 @@ let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled
     cleanup ();
     0
   end
+
+(* --- kitty keyboard protocol (CSI u) ---
+   opentui enables progressive enhancement and parses CSI
+   codepoint;modifiers:event u sequences; notty's Unescape
+   discards them, so keys like ctrl+enter, shift+tab variants,
+   super-modified or release events were lost. This decoder
+   intercepts CSI-u (and CSI 1;mod:event letter/tilde forms)
+   before notty and maps them back to the same Unescape events
+   the rest of the TUI consumes: return is ASCII 'M' + ctrl
+   (is_return), tab/escape/backspace are specials, modifiers
+   shift=1 alt=2 ctrl=4 super=8 hyper=16 meta=32 (wire value
+   is 1 + bitmask). Release events (type 3) are dropped, as
+   opentui key handlers only act on press/repeat. *)
+
+let kitty_mods wire =
+  let bits = max 0 (wire - 1) in
+  (if bits land 1 <> 0 then [ `Shift ] else [])
+  @ (if bits land 2 <> 0 then [ `Meta ] else [])
+  @ (if bits land 4 <> 0 then [ `Ctrl ] else [])
+  @ if bits land (8 + 16 + 32) <> 0 then [ `Meta ] else []
+
+let kitty_key_event codepoint mods : Notty.Unescape.event option =
+  let mods = kitty_mods mods in
+  let has m = List.mem m mods in
+  match codepoint with
+  | 27 -> Some (`Key (`Escape, mods))
+  | 13 -> Some (`Key (`ASCII 'M', `Ctrl :: List.filter (fun m -> m <> `Ctrl) mods))
+  | 9 -> Some (`Key (`Tab, mods))
+  | 127 -> Some (`Key (`Backspace, mods))
+  | 57399 -> Some (`Key (`ASCII '0', mods)) (* kp_0 *)
+  | _ when codepoint >= 57400 && codepoint <= 57408 ->
+      Some (`Key (`ASCII (Char.chr (Char.code '1' + codepoint - 57400)), mods))
+  | 57409 -> Some (`Key (`ASCII '.', mods))
+  | 57410 -> Some (`Key (`ASCII '/', mods))
+  | 57411 -> Some (`Key (`ASCII '*', mods))
+  | 57412 -> Some (`Key (`ASCII '-', mods))
+  | 57413 -> Some (`Key (`ASCII '+', mods))
+  | 57414 -> Some (`Key (`ASCII 'M', `Ctrl :: mods)) (* kp_enter *)
+  | 57415 -> Some (`Key (`ASCII '=', mods))
+  | 57416 -> Some (`Key (`ASCII ',', mods))
+  | 57344 -> Some (`Key (`Escape, mods))
+  | 57345 -> Some (`Key (`Enter, mods))
+  | 57346 -> Some (`Key (`Tab, mods))
+  | 57347 -> Some (`Key (`Backspace, mods))
+  | 57348 -> Some (`Key (`Insert, mods))
+  | 57349 -> Some (`Key (`Delete, mods))
+  | 57350 -> Some (`Key (`Arrow `Left, mods))
+  | 57351 -> Some (`Key (`Arrow `Right, mods))
+  | 57352 -> Some (`Key (`Arrow `Up, mods))
+  | 57353 -> Some (`Key (`Arrow `Down, mods))
+  | 57354 -> Some (`Key (`Page `Up, mods))
+  | 57355 -> Some (`Key (`Page `Down, mods))
+  | 57356 -> Some (`Key (`Home, mods))
+  | 57357 -> Some (`Key (`End, mods))
+  | _ when codepoint >= 57364 && codepoint <= 57398 ->
+      Some (`Key (`Function (codepoint - 57363), mods))
+  | _ when codepoint >= 32 && codepoint < 127 ->
+      let c = Char.chr codepoint in
+      (* shift already applied by the terminal for printable
+         keys in disambiguate mode; ctrl letters keep the
+         notty convention (uppercase ASCII + ctrl) *)
+      if has `Ctrl then
+        Some (`Key (`ASCII (Char.uppercase_ascii c), mods))
+      else Some (`Key (`ASCII c, List.filter (fun m -> m <> `Shift) mods))
+  | _ when codepoint > 127 && Uchar.is_valid codepoint ->
+      Some (`Key (`Uchar (Uchar.of_int codepoint), mods))
+  | _ -> None
+
+(* Parse one CSI sequence body (between ESC [ and the final
+   byte). Returns Some event for kitty forms, None to let
+   notty handle the raw bytes. *)
+let parse_kitty_csi body final : Notty.Unescape.event option =
+  let fields =
+    String.split_on_char ';' body
+    |> List.map (fun field ->
+           String.split_on_char ':' field
+           |> List.map (fun part ->
+                  if part = "" then 0
+                  else int_of_string_opt part |> Option.value ~default:(-1)))
+  in
+  let field index sub =
+    match List.nth_opt fields index with
+    | Some parts -> (
+        match List.nth_opt parts sub with Some n -> n | None -> 0)
+    | None -> 0
+  in
+  let event_type = field 1 1 in
+  if event_type = 3 then Some (`Key (`ASCII '\000', [])) (* release: dropped by caller *)
+  else if final = 'u' then
+    let codepoint = field 0 0 in
+    let mods = match field 1 0 with 0 -> 1 | n -> n in
+    (* shifted codepoint (field 0 sub 1) wins for printable
+       shift keys when present *)
+    let codepoint =
+      match field 0 1 with
+      | shifted when shifted > 0 && codepoint >= 32 && codepoint < 127 ->
+          shifted
+      | _ -> codepoint
+    in
+    kitty_key_event codepoint mods
+  else if
+    List.mem final [ 'A'; 'B'; 'C'; 'D'; 'E'; 'F'; 'H'; 'P'; 'Q'; 'R'; 'S'; 'Z' ]
+    && (String.contains body ':' || field 0 0 = 1)
+  then
+    let mods = kitty_mods (match field 1 0 with 0 -> 1 | n -> n) in
+    let key =
+      match final with
+      | 'A' -> Some (`Arrow `Up)
+      | 'B' -> Some (`Arrow `Down)
+      | 'C' -> Some (`Arrow `Right)
+      | 'D' -> Some (`Arrow `Left)
+      | 'E' -> None
+      | 'F' -> Some `End
+      | 'H' -> Some `Home
+      | 'P' -> Some (`Function 1)
+      | 'Q' -> Some (`Function 2)
+      | 'R' -> Some (`Function 3)
+      | 'S' -> Some (`Function 4)
+      | 'Z' -> Some `Tab
+      | _ -> None
+    in
+    Option.map
+      (fun key ->
+        `Key
+          ( key,
+            if final = 'Z' && not (List.mem `Shift mods) then
+              `Shift :: mods
+            else mods ))
+      key
+  else if final = '~' && String.contains body ':' then
+    let mods = kitty_mods (match field 1 0 with 0 -> 1 | n -> n) in
+    let key =
+      match field 0 0 with
+      | 2 -> Some `Insert
+      | 3 -> Some `Delete
+      | 5 -> Some (`Page `Up)
+      | 6 -> Some (`Page `Down)
+      | 7 -> Some `Home
+      | 8 -> Some `End
+      | 11 -> Some (`Function 1)
+      | 12 -> Some (`Function 2)
+      | 13 -> Some (`Function 3)
+      | 14 -> Some (`Function 4)
+      | 15 -> Some (`Function 5)
+      | 17 -> Some (`Function 6)
+      | 18 -> Some (`Function 7)
+      | 19 -> Some (`Function 8)
+      | 20 -> Some (`Function 9)
+      | 21 -> Some (`Function 10)
+      | 23 -> Some (`Function 11)
+      | 24 -> Some (`Function 12)
+      | _ -> None
+    in
+    Option.map (fun key -> `Key (key, mods)) key
+  else None
+
+let is_release_sentinel = function
+  | `Key (`ASCII '\000', []) -> true
+  | _ -> false
+
+(* Incremental input decoder: kitty CSI sequences are extracted
+   from the byte stream, everything else feeds notty's
+   Unescape filter unchanged (mouse, paste, legacy keys). *)
+type input_decoder = {
+  filter : Notty.Unescape.t;
+  mutable pending : string;
+  mutable queue : Notty.Unescape.event list;
+}
+
+let create_input_decoder () =
+  { filter = Notty.Unescape.create (); pending = ""; queue = [] }
+
+let decoder_feed decoder bytes =
+  let text = decoder.pending ^ bytes in
+  decoder.pending <- "";
+  let n = String.length text in
+  let i = ref 0 in
+  let plain_start = ref 0 in
+  let flush_plain upto =
+    if upto > !plain_start then begin
+      let chunk = String.sub text !plain_start (upto - !plain_start) in
+      Notty.Unescape.input decoder.filter (Bytes.of_string chunk) 0
+        (String.length chunk);
+      (* drain immediately so plain and kitty events keep
+         their arrival order in one queue *)
+      let rec drain () =
+        match Notty.Unescape.next decoder.filter with
+        | `Await -> ()
+        | `End ->
+            decoder.queue <-
+              decoder.queue @ [ `Key (`ASCII '\004', [ `Ctrl ]) ]
+        | #Notty.Unescape.event as event ->
+            decoder.queue <- decoder.queue @ [ event ];
+            drain ()
+      in
+      drain ()
+    end
+  in
+  while !i < n do
+    if
+      text.[!i] = '\027' && !i + 1 < n && text.[!i + 1] = '['
+    then begin
+      let j = ref (!i + 2) in
+      while !j < n && not (text.[!j] >= '@' && text.[!j] <= '~') do
+        incr j
+      done;
+      if !j >= n then begin
+        flush_plain !i;
+        decoder.pending <- String.sub text !i (n - !i);
+        plain_start := n;
+        i := n
+      end
+      else begin
+        let body = String.sub text (!i + 2) (!j - !i - 2) in
+        match parse_kitty_csi body text.[!j] with
+        | Some event ->
+            flush_plain !i;
+            if not (is_release_sentinel event) then
+              decoder.queue <- decoder.queue @ [ event ];
+            i := !j + 1;
+            plain_start := !i
+        | None -> i := !j + 1
+      end
+    end
+    else incr i
+  done;
+  flush_plain n;
+  (* a lone trailing ESC may be the start of a kitty sequence
+     split across reads; hold it briefly via pending only when
+     it is the whole tail and more bytes may follow — notty
+     would otherwise emit Escape immediately. Legacy alt keys
+     arrive in one read, so only hold a single trailing ESC. *)
+  if n > 0 && text.[n - 1] = '\027' && decoder.pending = "" then
+    ()
+
+let decoder_next decoder =
+  match decoder.queue with
+  | event :: rest ->
+      decoder.queue <- rest;
+      Some event
+  | [] -> (
+      match Notty.Unescape.next decoder.filter with
+      | `Await -> None
+      | `End -> Some (`Key (`ASCII '\004', [ `Ctrl ]))
+      | #Notty.Unescape.event as event -> Some event)
+
+let decoder_pending decoder =
+  decoder.queue <> [] || Notty.Unescape.pending decoder.filter
+
+(* Push kitty progressive-enhancement flags (disambiguate +
+   report event types) on term creation, pop on release.
+   Terminals without support ignore both. *)
+let kitty_push = "\027[>3u"
+let kitty_pop = "\027[<u"
+
+let write_stdout text =
+  try
+    let bytes = Bytes.of_string text in
+    ignore (Unix.write Unix.stdout bytes 0 (Bytes.length bytes))
+  with Unix.Unix_error _ -> ()
+
+(* Blocking event reader over stdin with SIGWINCH resize,
+   replacing Notty_unix.Term.event so kitty sequences survive. *)
+type input_reader = {
+  decoder : input_decoder;
+  mutable resized : bool;
+  mutable last_size : int * int;
+}
+
+let create_input_reader term =
+  let reader =
+    {
+      decoder = create_input_decoder ();
+      resized = false;
+      last_size = Notty_unix.Term.size term;
+    }
+  in
+  (try
+     Sys.set_signal 28 (* SIGWINCH *)
+       (Sys.Signal_handle (fun _ -> reader.resized <- true))
+   with _ -> ());
+  write_stdout kitty_push;
+  reader
+
+let release_input_reader _reader = write_stdout kitty_pop
+
+let reader_pending reader = decoder_pending reader.decoder || reader.resized
+
+let reader_event ?timeout reader term : term_event option =
+  let rec loop deadline =
+    match decoder_next reader.decoder with
+    | Some event -> Some (event :> term_event)
+    | None ->
+        if reader.resized then begin
+          reader.resized <- false;
+          let size = Notty_unix.Term.size term in
+          if size <> reader.last_size then begin
+            reader.last_size <- size;
+            Some (`Resize size)
+          end
+          else loop deadline
+        end
+        else
+          let wait =
+            match deadline with
+            | None -> -1.
+            | Some deadline ->
+                max 0. (deadline -. Unix.gettimeofday ())
+          in
+          if wait = 0. && deadline <> None then None
+          else
+            match Unix.select [ Unix.stdin ] [] [] wait with
+            | [], _, _ -> None
+            | _ ->
+                let buffer = Bytes.create 8192 in
+                let count =
+                  try Unix.read Unix.stdin buffer 0 8192
+                  with Unix.Unix_error _ -> 0
+                in
+                if count = 0 then Some `End
+                else begin
+                  decoder_feed reader.decoder
+                    (Bytes.sub_string buffer 0 count);
+                  loop deadline
+                end
+            | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop deadline
+  in
+  let deadline =
+    Option.map (fun timeout -> Unix.gettimeofday () +. timeout) timeout
+  in
+  loop deadline

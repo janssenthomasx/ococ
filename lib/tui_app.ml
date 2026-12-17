@@ -26,7 +26,7 @@ type dialog_kind =
   | Palette | Models | Agents | Sessions | Themes | Connect
   | Variants | Mcps | Skills | Settings
   | Open | Workspaces | Experiments | Stash | Usage_select
-  | Timeline | Fork | Message_actions
+  | Timeline | Fork | Message_actions | Diff_source
 
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
@@ -173,6 +173,32 @@ type state = {
   workspace_changes_active : string;
   workspace_changes_confirm : string * string;
   message_target : string option;
+  (* feature-plugin surfaces (diff-viewer/plugins/stats/
+     terminal-pane/home update slot) *)
+  fork_pending : bool;
+  diff_selected : int option;
+  diff_scroll : int;
+  diff_reviewed : string list;
+  diff_tree : bool;
+  diff_single : bool;
+  diff_expanded : int list;
+  diff_hunk : (int * int * int) option;
+  diff_view : string;
+  diff_help : bool;
+  diff_g_pending : bool;
+  plugin_selected : int;
+  plugin_show_internal : bool;
+  plugin_detail : Tui_feature.plugin_entry option;
+  plugin_checking : bool;
+  plugin_updating : string list;
+  plugin_disabled : string list;
+  terminal_active : bool;
+  terminal_title : string;
+  terminal_screen : Tui_feature.vt option;
+  terminal_failure : string option;
+  terminal_entries : (string * string) list;
+  update_dismissed : bool;
+  update_hovered : bool;
   workspace_changes_title : string option;
   workspace_changes_message : string option;
   mouse_press : (int * int) option;
@@ -244,6 +270,7 @@ type action =
   | Export_result_close
   | Workspace_changes_choice of string
   | Workspace_changes_cancel
+  | Terminal_input of string
 
 let tui state = state.live.app.tui
 let width state = state.live.app.width
@@ -476,6 +503,30 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       workspace_changes_active = "yes";
       workspace_changes_confirm = ("confirm", "enter");
       message_target = None;
+      fork_pending = false;
+      diff_selected = None;
+      diff_scroll = 0;
+      diff_reviewed = [];
+      diff_tree = true;
+      diff_single = false;
+      diff_expanded = [];
+      diff_hunk = None;
+      diff_view = "split";
+      diff_help = false;
+      diff_g_pending = false;
+      plugin_selected = 0;
+      plugin_show_internal = false;
+      plugin_detail = None;
+      plugin_checking = false;
+      plugin_updating = [];
+      plugin_disabled = [];
+      terminal_active = false;
+      terminal_title = "";
+      terminal_screen = None;
+      terminal_failure = None;
+      terminal_entries = [];
+      update_dismissed = false;
+      update_hovered = false;
       workspace_changes_title = None;
       workspace_changes_message = None;
       mouse_press = None;
@@ -720,6 +771,27 @@ let open_dialog state kind =
           ~size:Tui_dialog.Large ~search_in_title:true ~flat:true
           (Tui_dialog.make_item ~value:"" ~title:"Full session" ()
            :: user_message_options state)
+    | Diff_source ->
+        (* diff-viewer openSwitchDiffDialog: sources + Base *)
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
+          ~title:"Diff source" ~title_placeholder:"Diff source"
+          ~search_in_title:true ~flat:true
+          (List.map
+             (fun (id, label, description) ->
+               Tui_dialog.make_item ~value:id
+                 ~title:(label ^ String.make (max 0 (11 - String.length label)) ' ')
+                 ~description
+                 ~current:(id = state.screens.diff_source)
+                 ())
+             Tui_feature.diff_sources
+           @ [
+               Tui_dialog.make_item ~value:"base"
+                 ~title:"Base       "
+                 ~description:
+                   (Option.value state.screens.diff_source_detail
+                      ~default:"Choose…")
+                 ();
+             ])
     | Message_actions ->
         (* dialog-message.tsx: Jump to / Revert / Copy / Fork *)
         Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
@@ -748,6 +820,27 @@ let close_dialog state =
   }
 
 let open_panel state kind =
+  let state =
+    match kind with
+    | Diff when not (match state.panel with Some (Diff, _) -> true | _ -> false) ->
+        let tree = Tui_feature.build_file_tree state.screens.diff_files in
+        {
+          state with
+          diff_expanded = Tui_feature.all_expanded_directories tree;
+          diff_help = false;
+          diff_g_pending = false;
+          diff_scroll = 0;
+          diff_selected = None;
+          diff_hunk = None;
+        }
+    | Plugins
+      when not (match state.panel with Some (Plugins, _) -> true | _ -> false) ->
+        { state with plugin_detail = None; plugin_selected = 0 }
+    | Stats
+      when not (match state.panel with Some (Stats, _) -> true | _ -> false) ->
+        { state with screen_scroll = 0 }
+    | _ -> state
+  in
   let tui = tui state in
   let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
   let panel =
@@ -1100,6 +1193,160 @@ let transcript_first state = set_transcript_offset state 0
 
 let transcript_last state = { state with transcript_offset = None }
 
+(* jumpToMessage (routes/session): scroll the transcript so the
+   message's first row is at the viewport top. Timeline/Fork
+   onMove preview and Message Actions Jump to share this. *)
+let message_line_offset state message_id =
+  let width = (layout state).content_width in
+  let tui = tui state in
+  let rec go offset = function
+    | [] -> None
+    | message :: rest ->
+        if Message.id message = message_id then Some offset
+        else
+          let lines =
+            Tui_message.message_lines ~color:tui.Tui.color_enabled
+              ~theme:tui.Tui.theme ~frame:state.live.frame ~width message
+          in
+          go (offset + List.length lines + 1) rest
+  in
+  go 0 (Session.history tui.Tui.session)
+
+let jump_to_message state message_id =
+  match message_line_offset state message_id with
+  | Some offset -> set_transcript_offset state offset
+  | None -> state
+
+(* DialogTimeline/DialogFork onMove: preview the focused user
+   message in the transcript behind the dialog. Full session
+   (empty value) does not move. *)
+let dialog_on_move state kind dialog =
+  match kind with
+  | Timeline | Fork -> (
+      match Tui_dialog.selected_option dialog with
+      | Some item when item.Tui_dialog.value <> "" ->
+          jump_to_message state item.Tui_dialog.value
+      | _ -> state)
+  | _ -> state
+
+(* Fork settle feeds (dialog-fork.tsx): pending spinner while
+   forking, then navigate to the fork with the restored prompt
+   in the composer and a success toast; failure clears with an
+   error toast. The caller performs the fork effect. *)
+let set_fork_pending state pending = { state with fork_pending = pending }
+
+let fork_settled state session ~restored_prompt =
+  let state = switch_session { state with fork_pending = false } session in
+  let state =
+    match restored_prompt with
+    | Some text when text <> "" ->
+        {
+          state with
+          input =
+            {
+              (Tui_input.create ~width:state.input.width ()) with
+              text;
+              cursor = String.length text;
+            };
+        }
+    | _ -> state
+  in
+  show_toast state
+    (Tui_screens.toast_make ~variant:Tui_screens.Toast_success
+       ~duration_ms:4000 "Forked session")
+
+let fork_failed state message =
+  show_toast
+    { state with fork_pending = false }
+    (Tui_screens.toast_make ~variant:Tui_screens.Toast_error
+       ~duration_ms:5000 message)
+
+(* Revert settle (dialog-message.tsx): the restored prompt is
+   appended to the composer only once the revert is staged. *)
+let revert_settled state ~restored_prompt =
+  match restored_prompt with
+  | Some text when text <> "" ->
+      let draft = state.input.text in
+      let text = Tui_feature.append_prompt draft text in
+      {
+        state with
+        input =
+          {
+            state.input with
+            text;
+            cursor = String.length text;
+            mode = Tui_input.Normal;
+          };
+      }
+  | _ -> state
+
+let message_by_id state message_id =
+  Session.history (tui state).Tui.session
+  |> List.find_opt (fun message -> Message.id message = message_id)
+
+(* --- terminal pane (component/terminal-pane.tsx) --- *)
+
+let open_terminal_pane state ~title ~cols ~rows =
+  {
+    state with
+    terminal_active = true;
+    terminal_title = title;
+    terminal_screen =
+      Some (Tui_feature.vt_create ~cols:(max 1 (cols - 2)) ~rows);
+    terminal_failure = None;
+    panel = None;
+    dialog = None;
+  }
+
+let close_terminal_pane state =
+  { state with terminal_active = false; terminal_screen = None }
+
+let feed_terminal state output =
+  (match state.terminal_screen with
+   | Some screen -> Tui_feature.vt_feed screen output
+   | None -> ());
+  state
+
+let resize_terminal state ~cols ~rows =
+  (match state.terminal_screen with
+   | Some screen ->
+       Tui_feature.vt_resize screen ~cols:(max 1 (cols - 2)) ~rows
+   | None -> ());
+  state
+
+let set_terminal_failure state failure =
+  { state with terminal_failure = Some failure }
+
+let set_terminal_entries state entries =
+  { state with terminal_entries = entries }
+
+(* --- plugins dialog effective entries --- *)
+
+let plugin_entries state =
+  state.screens.plugin_entries
+  |> List.map (fun (entry : Tui_feature.plugin_entry) ->
+         if entry.runtime = `Tui then
+           match entry.id with
+           | Some id when List.mem id state.plugin_disabled ->
+               { entry with status = "inactive" }
+           | Some _ when entry.status = "inactive" && entry.internal ->
+               { entry with status = "active" }
+           | _ -> entry
+         else if List.mem entry.key state.plugin_updating then
+           { entry with updating = true }
+         else entry)
+  |> Tui_feature.sort_plugin_entries
+
+let visible_plugin_entries state =
+  Tui_feature.visible_plugin_entries
+    ~show_internal:state.plugin_show_internal (plugin_entries state)
+
+let set_plugin_checking state checking =
+  { state with plugin_checking = checking }
+
+let set_plugin_updating state keys = { state with plugin_updating = keys }
+
+
 (* Command dispatch: commands this layer can perform itself
    (dialogs, sidebar, composer, theme, exit, editor) are done;
    everything else is returned for the caller, as Tui_live does. *)
@@ -1119,7 +1366,18 @@ let rec dispatch_command state command =
   | "diff.open" -> (open_panel state Diff, Continue)
   | "plugins.list" -> (open_panel state Plugins, Continue)
   | "stats.open" -> (open_panel state Stats, Continue)
-  | "session.terminal" -> (open_panel state Terminal, Continue)
+  | "session.terminal" ->
+      ( open_panel
+          {
+            state with
+            screen_scroll = List.length state.terminal_entries;
+          }
+          Terminal,
+        Continue )
+  | "terminal.toggle" ->
+      if state.terminal_active then (close_terminal_pane state, Continue)
+      else (open_panel state Terminal, Continue)
+  | "terminal.close" -> (close_terminal_pane state, Continue)
   | "session.find" ->
       (set_toast state (Some "Find in session"), Continue)
   | "command.palette.show" -> (open_dialog state Palette, Continue)
@@ -1568,18 +1826,49 @@ let select_dialog state kind value =
       let tabs, _ = Tui_sidebar.activate state.tabs value in
       ({ state with tabs }, Activate_session value)
   | Timeline ->
-      (* onSelect replaces with DialogMessage (dialog-timeline) *)
+      (* onSelect: onMove preview, then replace with
+         DialogMessage (dialog-timeline.tsx) *)
+      let state = jump_to_message state value in
       (open_dialog { state with message_target = Some value }
          Message_actions, Continue)
   | Fork ->
-      ( state,
+      (* dialog-fork.tsx fork(): pending spinner, caller forks
+         (before = selected message) and settles via
+         fork_settled/fork_failed *)
+      ( { state with fork_pending = true },
         Command
           (if value = "" then "session.fork"
            else "session.fork:" ^ value) )
+  | Diff_source ->
+      if value = "base" then (state, Command "diff.base")
+      else
+        ( {
+            state with
+            screens = { state.screens with diff_source = value };
+            diff_selected = None;
+            diff_scroll = 0;
+            diff_reviewed = [];
+            diff_hunk = None;
+          }
+          |> fun state -> open_panel state Diff,
+          Command ("diff.source:" ^ value) )
   | Message_actions -> (
       let target = Option.value state.message_target ~default:"" in
       match value with
-      | "session.fork" -> (open_dialog state Fork, Continue)
+      | "message.jump" ->
+          (* Jump to: dialog clears, transcript already previewed
+             by onMove; scroll again to be exact *)
+          (jump_to_message state target, Continue)
+      | "session.fork" ->
+          (* DialogFork with messageID forks immediately *)
+          ( { state with fork_pending = true },
+            Command ("session.fork:" ^ target) )
+      | "session.revert" ->
+          (* caller stages the revert, then revert_settled
+             appends the restored prompt *)
+          (state, Command ("session.revert:" ^ target))
+      | "message.copy" ->
+          (state, Command ("message.copy:" ^ target))
       | _ -> (state, Command (value ^ ":" ^ target)))
   | Themes -> set_theme state value
   | Connect -> open_connect_integration state value
@@ -3262,8 +3551,30 @@ let content_lines ?color ~width ~height state =
               Tui.logo_line ?color ~width (tui state) index)
             Tui.logo_left
       in
+      (* UpdateNotification slot: one centered row under the
+         logo gap when an update is available/installed and not
+         dismissed (routes/home.tsx) *)
+      let update_line =
+        if state.update_dismissed then []
+        else
+          match
+            Tui_screens.update_notification_of_state
+              ~remote:state.screens.update_remote
+              state.screens.update_state
+          with
+          | Some notification -> (
+              match Tui_feature.update_notification_text notification with
+              | Some text ->
+                  [
+                    Tui.pad width
+                      (Tui_feature.center_line width text);
+                  ]
+              | None -> [])
+          | None -> []
+      in
       let block =
-        logo @ [ Tui.pad width "" ] @ autocomplete @ composer @ prompt
+        logo @ [ Tui.pad width "" ] @ update_line @ autocomplete @ composer
+        @ prompt
       in
       let avail = max 0 (height - 1) in
       let slack = max 0 (avail - List.length block) in
@@ -3294,9 +3605,351 @@ let content_lines ?color ~width ~height state =
       in
       body @ bottom
 
+
+(* --- feature-plugin panel rendering --- *)
+
+let pad_line width line =
+  let line = Tui.truncate width line in
+  line ^ String.make (max 0 (width - Tui.text_width line)) ' '
+
+let diff_visible_files state =
+  let files = state.screens.diff_files in
+  let tree = Tui_feature.build_file_tree files in
+  let rows =
+    Tui_feature.flatten_file_tree ~expanded:state.diff_expanded tree
+  in
+  let ordered = Tui_feature.ordered_patch_file_indexes rows in
+  if not state.diff_single then ordered
+  else
+    match
+      (match state.diff_selected with
+       | Some index -> Some index
+       | None -> List.nth_opt ordered 0)
+    with
+    | Some index -> [ index ]
+    | None -> []
+
+let diff_body state =
+  Tui_feature.diff_body_lines ~files:state.screens.diff_files
+    ~visible:(diff_visible_files state) ~reviewed:state.diff_reviewed
+
+let split_transform lines =
+  let rec go acc = function
+    | [] -> List.rev acc
+    | line :: rest
+      when String.length line > 0 && line.[0] = '-'
+           && not (Tui_feature.starts_with line "---") -> (
+        match rest with
+        | next :: rest'
+          when String.length next > 0 && next.[0] = '+'
+               && not (Tui_feature.starts_with next "+++") ->
+            go ((line ^ " │ " ^ next) :: acc) rest'
+        | _ -> go (line :: acc) rest)
+    | line :: rest -> go (line :: acc) rest
+  in
+  go [] lines
+
+let diff_panel_lines ~width ~height state =
+  let files = state.screens.diff_files in
+  if state.diff_help then
+    [
+      "Diff shortcuts";
+      "";
+      "j/down  Move diff viewer down";
+      "k/up  Move diff viewer up";
+      "pagedown/ctrl+f  Page diff viewer down";
+      "pageup/ctrl+b  Page diff viewer up";
+      "ctrl+d  Scroll down half a page";
+      "ctrl+u  Scroll up half a page";
+      "gg/home  Go to the start of the diff";
+      "shift+g/end  Go to the end of the diff";
+      "]  Jump to next diff hunk";
+      "[  Jump to previous diff hunk";
+      "n/alt+down  Jump to next diff file";
+      "p/alt+up  Jump to previous diff file";
+      "m  Toggle selected diff file reviewed";
+      "b  Toggle diff viewer file tree";
+      "s  Toggle single patch view";
+      "d  Switch diff viewer source";
+      "v  Toggle diff viewer split or unified view";
+      "f  Toggle diff viewer full screen";
+      "?  Show more diff viewer shortcuts";
+      "escape/q  Close diff viewer";
+    ]
+    |> List.map (pad_line width)
+    |> fun lines ->
+    lines
+    @ List.init (max 0 (height - List.length lines)) (fun _ ->
+          pad_line width "")
+  else if files = [] then
+    let header =
+      Tui_feature.diff_source_label state.screens.diff_source
+      ^ (match state.screens.diff_source_detail with
+         | Some detail -> " · " ^ detail
+         | None -> "")
+    in
+    [ header; ""; "No changes to show" ]
+    |> List.map (pad_line width)
+    |> fun lines ->
+    lines
+    @ List.init (max 0 (height - List.length lines)) (fun _ ->
+          pad_line width "")
+  else
+    let reviewed_count =
+      List.length
+        (List.filter
+           (fun (f : Tui_feature.diff_file) ->
+             List.mem f.file state.diff_reviewed)
+           files)
+    in
+    let header =
+      Printf.sprintf "%s%s  %d/%d reviewed  ? help"
+        (Tui_feature.diff_source_label state.screens.diff_source)
+        (match state.screens.diff_source_detail with
+         | Some detail -> " · " ^ detail
+         | None -> "")
+        reviewed_count (List.length files)
+    in
+    let body, _, _ = diff_body state in
+    let body =
+      if state.diff_view = "split" && width >= 100 then
+        split_transform body
+      else body
+    in
+    let show_tree =
+      Tui_feature.show_file_tree state.diff_tree (List.length files)
+      && width >= 110
+    in
+    let tree_width =
+      if show_tree then max 30 (min 40 (width / 4)) else 0
+    in
+    let tree_lines =
+      if not show_tree then []
+      else
+        let tree = Tui_feature.build_file_tree files in
+        Tui_feature.flatten_file_tree ~expanded:state.diff_expanded tree
+        |> List.map (fun (row : Tui_feature.tree_row) ->
+               let indent = String.make (row.row_depth * 2) ' ' in
+               match row.row_kind with
+               | `Directory ->
+                   indent
+                   ^ (if List.mem row.row_id state.diff_expanded then "▾ "
+                      else "▸ ")
+                   ^ row.row_name
+               | `File ->
+                   let selected =
+                     row.row_file_index = state.diff_selected
+                   in
+                   let counts =
+                     match row.row_file_index with
+                     | Some index -> (
+                         match List.nth_opt files index with
+                         | Some file ->
+                             Printf.sprintf " +%d -%d" file.additions
+                               file.deletions
+                         | None -> "")
+                     | None -> ""
+                   in
+                   (if selected then "┃ " else "  ")
+                   ^ indent ^ row.row_name ^ counts)
+    in
+    let view_height = max 1 (height - 1) in
+    let max_scroll = max 0 (List.length body - view_height) in
+    let scroll = max 0 (min state.diff_scroll max_scroll) in
+    let body_window =
+      body
+      |> List.filteri (fun i _ -> i >= scroll && i < scroll + view_height)
+    in
+    let body_width = width - tree_width in
+    pad_line width header
+    :: List.init view_height (fun i ->
+           let tree_part =
+             if show_tree then
+               pad_line tree_width
+                 (Option.value (List.nth_opt tree_lines i) ~default:"")
+             else ""
+           in
+           tree_part
+           ^ pad_line body_width
+               (Option.value (List.nth_opt body_window i) ~default:""))
+
+let plugins_panel_lines ~width ~height state =
+  match state.plugin_detail with
+  | Some entry ->
+      [
+        Printf.sprintf "%s plugin error"
+          (match entry.runtime with `Tui -> "TUI" | `Server -> "Server");
+        "";
+        "Plugin: " ^ Tui_feature.plugin_label entry;
+        "Status: failed";
+        "Runtime: "
+        ^ (match entry.runtime with `Tui -> "tui" | `Server -> "server");
+        "Source: " ^ entry.target;
+        "";
+        Option.value entry.error ~default:"Unknown plugin error";
+        "";
+        "esc back";
+      ]
+      |> List.map (pad_line width)
+      |> fun lines ->
+      lines
+      @ List.init (max 0 (height - List.length lines)) (fun _ ->
+            pad_line width "")
+  | None ->
+      let entries = visible_plugin_entries state in
+      let selected =
+        max 0 (min state.plugin_selected (max 0 (List.length entries - 1)))
+      in
+      let rows = ref [] in
+      let category = ref None in
+      List.iteri
+        (fun i (entry : Tui_feature.plugin_entry) ->
+          let cat =
+            match entry.runtime with `Tui -> "TUI" | `Server -> "Server"
+          in
+          if !category <> Some cat then begin
+            category := Some cat;
+            rows := cat :: !rows
+          end;
+          let footer =
+            if entry.updating then "updating"
+            else Option.value (Tui_feature.plugin_footer entry) ~default:""
+          in
+          let gutter =
+            if entry.status = "failed" then "x " else "  "
+          in
+          rows :=
+            Printf.sprintf "%s%s%s%s"
+              (if i = selected then "┃ " else "  ")
+              gutter
+              (Tui_feature.plugin_label entry)
+              (if footer = "" then "" else "  " ^ footer)
+            :: !rows)
+        entries;
+      let body = List.rev !rows in
+      let focused = List.nth_opt entries selected in
+      let hints =
+        (match focused with
+         | Some entry when entry.error <> None && entry.runtime <> `Tui ->
+             "enter view error  "
+         | _ -> "")
+        ^ Printf.sprintf "ctrl+a %s internal"
+            (if state.plugin_show_internal then "hide" else "show")
+        ^ (match focused with
+           | Some entry when Tui_feature.plugin_updatable entry ->
+               "  ctrl+u update"
+           | _ -> "")
+        ^ if
+            List.exists
+              (fun (e : Tui_feature.plugin_entry) ->
+                e.runtime = `Server && e.package_target <> None)
+              (plugin_entries state)
+          then
+            "  ctrl+r "
+            ^ if state.plugin_checking then "checking for updates"
+              else "check for updates"
+          else ""
+      in
+      let lines =
+        "Plugins" :: ""
+        :: (if entries = [] then [ "No plugins installed" ] else body)
+        @ [ ""; hints ]
+      in
+      lines
+      |> List.map (pad_line width)
+      |> fun lines ->
+      let lines =
+        if List.length lines > height then
+          List.filteri (fun i _ -> i < height) lines
+        else lines
+      in
+      lines
+      @ List.init (max 0 (height - List.length lines)) (fun _ ->
+            pad_line width "")
+
+let stats_panel_lines ~width ~height state =
+  let lines =
+    match state.screens.stats_input with
+    | Some stats ->
+        let logo_lines =
+          List.mapi
+            (fun index _ ->
+              Tui.logo_line ~color:false ~width (tui state) index)
+            Tui.logo_left
+        in
+        Tui_feature.stats_poster_lines ~terminal_width:width
+          ~terminal_height:height ~logo_lines stats
+    | None ->
+        if state.screens.stats_lines <> [] then state.screens.stats_lines
+        else if state.usage_lines <> [] then state.usage_lines
+        else [ "opencode / stats"; ""; "Gathering your stats…" ]
+  in
+  let max_scroll = max 0 (List.length lines - height) in
+  let scroll = max 0 (min state.screen_scroll max_scroll) in
+  let window =
+    List.filteri (fun i _ -> i >= scroll && i < scroll + height) lines
+  in
+  List.map (pad_line width) window
+  @ List.init (max 0 (height - List.length window)) (fun _ ->
+        pad_line width "")
+
+let terminal_panel_lines ~width ~height state =
+  let entries =
+    state.terminal_entries
+    |> List.mapi (fun i (_, title) ->
+           (if i = state.screen_scroll then "┃ " else "  ") ^ title)
+  in
+  let new_marker =
+    if state.screen_scroll >= List.length state.terminal_entries then "┃ "
+    else "  "
+  in
+  let lines =
+    "Terminals" :: "" :: entries
+    @ [ new_marker ^ "+ New terminal"; ""; "enter select  esc back" ]
+  in
+  List.map (pad_line width) lines
+  @ List.init (max 0 (height - List.length lines)) (fun _ ->
+        pad_line width "")
+
+let terminal_pane_lines ~width ~height state =
+  let title =
+    if state.terminal_title = "" then "Terminal" else state.terminal_title
+  in
+  let body =
+    match state.terminal_failure with
+    | Some failure -> [ failure ]
+    | None -> (
+        match state.terminal_screen with
+        | Some screen -> Tui_feature.vt_lines screen
+        | None -> [])
+  in
+  let lines = ("┃ " ^ title) :: List.map (fun line -> " " ^ line) body in
+  let lines =
+    if List.length lines > height then
+      List.filteri (fun i _ -> i < height) lines
+    else lines
+  in
+  List.map (pad_line width) lines
+  @ List.init (max 0 (height - List.length lines)) (fun _ ->
+        pad_line width "")
+
+let fork_pending_lines ~width ~height _state =
+  let lines = [ "Fork session"; ""; "Forking session…" ] in
+  List.map (pad_line width) lines
+  @ List.init (max 0 (height - List.length lines)) (fun _ ->
+        pad_line width "")
+
 let render_lines ?color ~width ~height state =
   let width = max 1 width and height = max 1 height in
+  if state.fork_pending then fork_pending_lines ~width ~height state
+  else if state.terminal_active && state.panel = None && state.dialog = None
+  then terminal_pane_lines ~width ~height state
+  else
   match state.panel with
+  | Some (Diff, _) -> diff_panel_lines ~width ~height state
+  | Some (Plugins, _) -> plugins_panel_lines ~width ~height state
+  | Some (Stats, _) -> stats_panel_lines ~width ~height state
+  | Some (Terminal, _) -> terminal_panel_lines ~width ~height state
   | Some (_, panel) -> Tui_dialogs.render_panel_lines ~width ~height panel
   | None -> (
   match state.dialog with
@@ -3669,7 +4322,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                (* scrollbox wheel: move the selection into view *)
                let delta = match direction with `Down -> 3 | `Up -> -3 in
                let dialog = Tui_dialog.move dialog delta in
-               ( { state with dialog = Some (dialog_kind, dialog) },
+               ( dialog_on_move
+                   { state with dialog = Some (dialog_kind, dialog) }
+                   dialog_kind dialog,
                  Continue )
            | _, None -> (state, Continue)
            | _, Some mouse_kind -> (
@@ -3679,7 +4334,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                in
                match action with
                | Tui_dialog.Mouse_continue ->
-                   ( { state with dialog = Some (dialog_kind, dialog) },
+                   ( dialog_on_move
+                       { state with dialog = Some (dialog_kind, dialog) }
+                       dialog_kind dialog,
                      Continue )
                | Tui_dialog.Mouse_close -> (close_dialog state, Continue)
                | Tui_dialog.Mouse_select value ->
@@ -3718,6 +4375,57 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                in
                (move_transcript state delta, Continue)
            | _ when plain_click -> (
+               (* home UpdateNotification onMouseUp: remote
+                  dismisses, installed exits, available opens
+                  the update dialog *)
+               let home =
+                 Session.history (tui state).Tui.session = []
+                 && not (is_running state)
+               in
+               let update_click =
+                 if not home || state.update_dismissed then None
+                 else
+                   match
+                     Tui_screens.update_notification_of_state
+                       ~remote:state.screens.update_remote
+                       state.screens.update_state
+                   with
+                   | Some notification -> (
+                       match
+                         Tui_feature.update_notification_text notification
+                       with
+                       | None -> None
+                       | Some text ->
+                           let lines =
+                             render_lines ~color:false ~width:w ~height:h
+                               state
+                           in
+                           let rec find i = function
+                             | [] -> None
+                             | line :: rest ->
+                                 if
+                                   let lt = String.length text in
+                                   let rec contains j =
+                                     j + lt <= String.length line
+                                     && (String.sub line j lt = text
+                                         || contains (j + 1))
+                                   in
+                                   contains 0
+                                 then Some i
+                                 else find (i + 1) rest
+                           in
+                           (match find 0 lines with
+                            | Some row when row = y -> Some notification
+                            | _ -> None))
+                   | None -> None
+               in
+               match update_click with
+               | Some notification ->
+                   if notification.remote then
+                     ({ state with update_dismissed = true }, Continue)
+                   else if notification.kind = `Installed then (state, Exit)
+                   else dispatch_command state "opencode.update"
+               | None -> (
                (* clickedLink: plain left click on a URL opens it
                   (app.tsx onMouseUp, before copy-on-select) *)
                match
@@ -3748,7 +4456,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                        (match action with
                         | Some label -> (state, Toast_action label)
                         | None -> (state, Continue))
-                   | _ -> (state, Continue)))
+                   | _ -> (state, Continue))))
            | _ -> (
            (* toast hover pauses, click activates (ui/toast.tsx) *)
            match Tui_pixel.toast_box ~theme ~width:w state.toast_queue with
@@ -3823,6 +4531,53 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
          | Some text ->
              ({ state with paste_buffer = state.paste_buffer ^ text }, Continue)
          | None -> (state, Continue))
+      else if
+        state.terminal_active && state.panel = None && state.dialog = None
+        && state.connect_view = None
+      then
+        (* terminal-pane.tsx key intercept: every key goes to
+           the pty except the leader layer (ctrl+x t/up closes) *)
+        if state.live.app.leader = Tui_dialog.Leader_pending then
+          let app = state.live.app in
+          let state =
+            {
+              state with
+              live =
+                {
+                  state.live with
+                  app = { app with leader = Tui_dialog.Idle };
+                };
+            }
+          in
+          match Tui_notty.text_of_event event with
+          | Some "t" -> (close_terminal_pane state, Continue)
+          | _ -> (
+              match event with
+              | `Key (`Arrow `Up, _) ->
+                  (close_terminal_pane state, Continue)
+              | _ ->
+                  ( state,
+                    Terminal_input
+                      ("\024" ^ Tui_feature.key_to_bytes event) ))
+        else if Tui_notty.is_ctrl 'x' event then
+          let app = state.live.app in
+          ( {
+              state with
+              live =
+                {
+                  state.live with
+                  app =
+                    { app with leader = Tui_dialog.Leader_pending };
+                };
+            },
+            Continue )
+        else
+          let bytes =
+            if Tui_notty.is_return event then "\r"
+            else Tui_feature.key_to_bytes event
+          in
+          if bytes = "" then (state, Continue)
+          else (state, Terminal_input bytes)
       else if Tui_live.awaiting_permission state.live then
         let live, action = Tui_live.step_term_event ~now state.live event in
         let state = { state with live } in
@@ -4402,21 +5157,502 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                              Shell_output,
                            Continue )
                      | None -> (state, Continue)))
-            | (Compact | Terminal) as panel_kind -> (
+            | Compact -> (
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
                     (close_dialog state, Continue)
                 | Tui_dialog.Enter ->
-                    ( close_dialog state,
-                      Command
-                        (if panel_kind = Compact then "session.compact"
-                         else "session.terminal") )
+                    (close_dialog state, Command "session.compact")
                 | _ -> (state, Continue))
-            | Diff | Plugins | Stats -> (
+            | Terminal -> (
+                (* composer terminals tab: up/k previous, down/j
+                   next, return select (entries then + New) *)
+                let count = List.length state.terminal_entries + 1 in
                 match key with
-                | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
                     (close_dialog state, Continue)
+                | Tui_dialog.Up | Tui_dialog.Char "k" ->
+                    ( open_panel
+                        {
+                          state with
+                          screen_scroll =
+                            max 0 (state.screen_scroll - 1);
+                        }
+                        Terminal,
+                      Continue )
+                | Tui_dialog.Down | Tui_dialog.Char "j" ->
+                    ( open_panel
+                        {
+                          state with
+                          screen_scroll =
+                            min (count - 1) (state.screen_scroll + 1);
+                        }
+                        Terminal,
+                      Continue )
+                | Tui_dialog.Enter -> (
+                    match
+                      List.nth_opt state.terminal_entries
+                        state.screen_scroll
+                    with
+                    | Some (id, _) ->
+                        ( close_dialog state,
+                          Command ("session.terminal:" ^ id) )
+                    | None ->
+                        (close_dialog state, Command "session.terminal"))
                 | _ -> (state, Continue))
+            | Diff -> (
+                (* diff-viewer.tsx commands + config/keybind.ts
+                   diff.* bindings *)
+                let body, file_anchors, hunk_anchors = diff_body state in
+                let total = List.length body in
+                let view = max 1 (height state - 1) in
+                let max_scroll = max 0 (total - view) in
+                let clamp_scroll n = max 0 (min n max_scroll) in
+                let files = state.screens.diff_files in
+                let tree = Tui_feature.build_file_tree files in
+                let rows =
+                  Tui_feature.flatten_file_tree
+                    ~expanded:state.diff_expanded tree
+                in
+                let ordered =
+                  Tui_feature.ordered_patch_file_indexes rows
+                in
+                let current_file =
+                  match state.diff_selected with
+                  | Some index -> Some index
+                  | None ->
+                      file_anchors
+                      |> List.filter (fun (_, line) ->
+                             line <= state.diff_scroll + 1)
+                      |> List.rev
+                      |> List.find_map (fun (index, _) -> Some index)
+                      |> fun found ->
+                      (match found with
+                       | Some _ -> found
+                       | None -> List.nth_opt ordered 0)
+                in
+                let scroll_to_file index =
+                  match List.assoc_opt index file_anchors with
+                  | Some line ->
+                      {
+                        state with
+                        diff_selected = Some index;
+                        diff_scroll =
+                          clamp_scroll (if line > 0 then line - 1 else 0);
+                        diff_hunk = None;
+                        diff_expanded =
+                          List.sort_uniq compare
+                            (state.diff_expanded
+                            @ Tui_feature.file_parent_directories tree index);
+                      }
+                  | None -> { state with diff_selected = Some index }
+                in
+                let clear_selection state =
+                  {
+                    state with
+                    diff_hunk = None;
+                    diff_selected =
+                      (if state.diff_single then state.diff_selected
+                       else None);
+                  }
+                in
+                let reopen state = open_panel state Diff in
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Char "q" when not state.diff_g_pending ->
+                    (close_dialog state, Continue)
+                | Tui_dialog.Char "?" ->
+                    (reopen { state with diff_help = not state.diff_help },
+                     Continue)
+                | _ when state.diff_help -> (state, Continue)
+                | _
+                  when (match event with
+                        | `Key (`Arrow (`Down | `Up), mods) ->
+                            List.mem `Meta mods
+                        | _ -> false) ->
+                    let offset =
+                      match event with
+                      | `Key (`Arrow `Down, _) -> 1
+                      | _ -> -1
+                    in
+                    (match
+                       Tui_feature.move_patch_file_index ordered current_file
+                         offset
+                     with
+                     | None -> (state, Continue)
+                     | Some index ->
+                         if state.diff_single then
+                           ( reopen
+                               {
+                                 state with
+                                 diff_selected = Some index;
+                                 diff_scroll = 0;
+                                 diff_hunk = None;
+                               },
+                             Continue )
+                         else (reopen (scroll_to_file index), Continue))
+                | Tui_dialog.Down | Tui_dialog.Char "j" ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll = clamp_scroll (state.diff_scroll + 1);
+                          diff_g_pending = false;
+                        },
+                      Continue )
+                | Tui_dialog.Up | Tui_dialog.Char "k" ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll = clamp_scroll (state.diff_scroll - 1);
+                          diff_g_pending = false;
+                        },
+                      Continue )
+                | Tui_dialog.Page_down ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll = clamp_scroll (state.diff_scroll + view);
+                        },
+                      Continue )
+                | Tui_dialog.Page_up ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll = clamp_scroll (state.diff_scroll - view);
+                        },
+                      Continue )
+                | _ when Tui_notty.is_ctrl 'f' event ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll = clamp_scroll (state.diff_scroll + view);
+                        },
+                      Continue )
+                | _ when Tui_notty.is_ctrl 'b' event ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll = clamp_scroll (state.diff_scroll - view);
+                        },
+                      Continue )
+                | Tui_dialog.Ctrl_d ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll =
+                            clamp_scroll
+                              (state.diff_scroll + max 1 (view / 2));
+                        },
+                      Continue )
+                | _ when Tui_notty.is_ctrl 'u' event ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll =
+                            clamp_scroll
+                              (state.diff_scroll - max 1 (view / 2));
+                        },
+                      Continue )
+                | Tui_dialog.Home ->
+                    ( reopen
+                        { (clear_selection state) with diff_scroll = 0 },
+                      Continue )
+                | Tui_dialog.End | Tui_dialog.Char "G" ->
+                    ( reopen
+                        {
+                          (clear_selection state) with
+                          diff_scroll = max_scroll;
+                        },
+                      Continue )
+                | Tui_dialog.Char "g" ->
+                    if state.diff_g_pending then
+                      ( reopen
+                          {
+                            (clear_selection state) with
+                            diff_scroll = 0;
+                            diff_g_pending = false;
+                          },
+                        Continue )
+                    else
+                      (reopen { state with diff_g_pending = true }, Continue)
+                | Tui_dialog.Char "]" | Tui_dialog.Char "[" ->
+                    let offset = if key = Tui_dialog.Char "]" then 1 else -1 in
+                    (match
+                       Tui_feature.jump_hunk ~anchors:hunk_anchors
+                         ~selected:state.diff_hunk
+                         ~scroll_top:state.diff_scroll offset
+                     with
+                     | None -> (state, Continue)
+                     | Some (file_index, hunk_index, line) ->
+                         let scroll = clamp_scroll (max 0 (line - 2)) in
+                         ( reopen
+                             {
+                               state with
+                               diff_selected = Some file_index;
+                               diff_scroll = scroll;
+                               diff_hunk =
+                                 Some (file_index, hunk_index, scroll);
+                               diff_expanded =
+                                 List.sort_uniq compare
+                                   (state.diff_expanded
+                                   @ Tui_feature.file_parent_directories tree
+                                       file_index);
+                             },
+                           Continue ))
+                | Tui_dialog.Char "n" | Tui_dialog.Char "p" ->
+                    let offset = if key = Tui_dialog.Char "n" then 1 else -1 in
+                    (match
+                       Tui_feature.move_patch_file_index ordered current_file
+                         offset
+                     with
+                     | None -> (state, Continue)
+                     | Some index ->
+                         if state.diff_single then
+                           ( reopen
+                               {
+                                 state with
+                                 diff_selected = Some index;
+                                 diff_scroll = 0;
+                                 diff_hunk = None;
+                               },
+                             Continue )
+                         else (reopen (scroll_to_file index), Continue))
+                | Tui_dialog.Char "m" -> (
+                    match current_file with
+                    | None -> (state, Continue)
+                    | Some index -> (
+                        match List.nth_opt files index with
+                        | None -> (state, Continue)
+                        | Some file ->
+                            let reviewed =
+                              List.mem file.file state.diff_reviewed
+                            in
+                            let next_reviewed =
+                              if reviewed then
+                                List.filter
+                                  (fun name -> name <> file.file)
+                                  state.diff_reviewed
+                              else file.file :: state.diff_reviewed
+                            in
+                            let state =
+                              {
+                                state with
+                                diff_reviewed = next_reviewed;
+                                diff_hunk = None;
+                              }
+                            in
+                            if state.diff_single && not reviewed then
+                              match
+                                Tui_feature.move_patch_file_index ordered
+                                  (Some index) 1
+                              with
+                              | Some next when next <> index ->
+                                  ( reopen
+                                      {
+                                        state with
+                                        diff_selected = Some next;
+                                        diff_scroll = 0;
+                                      },
+                                    Continue )
+                              | _ ->
+                                  ( reopen
+                                      { state with diff_selected = Some index },
+                                    Continue )
+                            else
+                              ( reopen
+                                  { state with diff_selected = Some index },
+                                Continue )))
+                | Tui_dialog.Char "b" ->
+                    if width state < 110 then (state, Continue)
+                    else
+                      ( reopen { state with diff_tree = not state.diff_tree },
+                        Continue )
+                | Tui_dialog.Char "s" ->
+                    if state.diff_single then
+                      ( reopen
+                          { state with diff_single = false; diff_hunk = None },
+                        Continue )
+                    else
+                      ( reopen
+                          {
+                            state with
+                            diff_single = true;
+                            diff_selected = current_file;
+                            diff_scroll = 0;
+                            diff_hunk = None;
+                          },
+                        Continue )
+                | Tui_dialog.Char "d" ->
+                    (open_dialog state Diff_source, Continue)
+                | Tui_dialog.Char "v" ->
+                    if width state < 100 then (state, Continue)
+                    else
+                      ( reopen
+                          {
+                            state with
+                            diff_view =
+                              (if state.diff_view = "split" then "unified"
+                               else "split");
+                            diff_hunk = None;
+                          },
+                        Continue )
+                | Tui_dialog.Char "f" -> (state, Continue)
+                | Tui_dialog.Left | Tui_dialog.Right -> (
+                    (* file tree directory toggle for the selected
+                       file's parent chain *)
+                    match current_file with
+                    | None -> (state, Continue)
+                    | Some index ->
+                        let parents =
+                          Tui_feature.file_parent_directories tree index
+                        in
+                        (match List.rev parents with
+                         | parent :: _ ->
+                             ( reopen
+                                 {
+                                   state with
+                                   diff_expanded =
+                                     Tui_feature.toggle_directory tree
+                                       state.diff_expanded (Some parent);
+                                 },
+                               Continue )
+                         | [] -> (state, Continue)))
+                | _ -> (state, Continue))
+            | Plugins -> (
+                (* plugins.tsx: DialogSelect + ctrl+a internal,
+                   return toggle, space error, ctrl+u update,
+                   ctrl+r check *)
+                let entries = visible_plugin_entries state in
+                let count = List.length entries in
+                let selected =
+                  max 0 (min state.plugin_selected (max 0 (count - 1)))
+                in
+                let focused = List.nth_opt entries selected in
+                let reopen state = open_panel state Plugins in
+                match state.plugin_detail with
+                | Some _ -> (
+                    match key with
+                    | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                        ( reopen { state with plugin_detail = None },
+                          Continue )
+                    | _ -> (state, Continue))
+                | None -> (
+                    match key with
+                    | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                        (close_dialog state, Continue)
+                    | Tui_dialog.Down | Tui_dialog.Ctrl_n ->
+                        ( reopen
+                            {
+                              state with
+                              plugin_selected =
+                                min (max 0 (count - 1)) (selected + 1);
+                            },
+                          Continue )
+                    | Tui_dialog.Up | Tui_dialog.Ctrl_p ->
+                        ( reopen
+                            {
+                              state with
+                              plugin_selected = max 0 (selected - 1);
+                            },
+                          Continue )
+                    | Tui_dialog.Page_down ->
+                        ( reopen
+                            {
+                              state with
+                              plugin_selected =
+                                min (max 0 (count - 1)) (selected + 10);
+                            },
+                          Continue )
+                    | Tui_dialog.Page_up ->
+                        ( reopen
+                            {
+                              state with
+                              plugin_selected = max 0 (selected - 10);
+                            },
+                          Continue )
+                    | Tui_dialog.Home ->
+                        (reopen { state with plugin_selected = 0 }, Continue)
+                    | Tui_dialog.End ->
+                        ( reopen
+                            {
+                              state with
+                              plugin_selected = max 0 (count - 1);
+                            },
+                          Continue )
+                    | _ when Tui_notty.is_ctrl 'a' event ->
+                        ( reopen
+                            {
+                              state with
+                              plugin_show_internal =
+                                not state.plugin_show_internal;
+                              plugin_selected = 0;
+                            },
+                          Continue )
+                    | _ when Tui_notty.is_ctrl 'r' event ->
+                        if state.plugin_checking then (state, Continue)
+                        else
+                          ( reopen { state with plugin_checking = true },
+                            Command "dialog.plugins.check" )
+                    | _ when Tui_notty.is_ctrl 'u' event -> (
+                        match focused with
+                        | Some entry when Tui_feature.plugin_updatable entry ->
+                            ( reopen
+                                {
+                                  state with
+                                  plugin_updating =
+                                    entry.key :: state.plugin_updating;
+                                },
+                              Command
+                                ("dialog.plugins.update:"
+                                ^ Option.value entry.package_target
+                                    ~default:"") )
+                        | _ -> (state, Continue))
+                    | Tui_dialog.Char " " -> (
+                        match focused with
+                        | Some entry when entry.error <> None ->
+                            ( reopen { state with plugin_detail = Some entry },
+                              Continue )
+                        | _ -> (state, Continue))
+                    | Tui_dialog.Enter -> (
+                        match focused with
+                        | Some entry
+                          when entry.runtime = `Tui && entry.id <> None ->
+                            let id = Option.get entry.id in
+                            let disabled =
+                              if List.mem id state.plugin_disabled then
+                                List.filter (fun x -> x <> id)
+                                  state.plugin_disabled
+                              else id :: state.plugin_disabled
+                            in
+                            ( reopen
+                                { state with plugin_disabled = disabled },
+                              Command ("plugins.toggle:" ^ id) )
+                        | Some entry when entry.error <> None ->
+                            ( reopen { state with plugin_detail = Some entry },
+                              Continue )
+                        | _ -> (state, Continue))
+                    | _ -> (state, Continue)))
+            | Stats -> (
+                match key with
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                    (close_dialog state, Continue)
+                | _ ->
+                    let total =
+                      List.length
+                        (stats_panel_lines ~width:(width state)
+                           ~height:100000 state)
+                    in
+                    (match
+                       Tui_screens.scroll_step ~page:(height state)
+                         ~vim_keys:true state.screen_scroll total
+                         (height state) key
+                     with
+                     | Some offset ->
+                         ( open_panel
+                             { state with screen_scroll = offset } Stats,
+                           Continue )
+                     | None -> (state, Continue)))
             | Error_details -> (
                 match key with
                 | Tui_dialog.Escape ->
@@ -4571,7 +5807,12 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             in
             match action with
             | Tui_dialog.Continue ->
-                ({ state with dialog = Some (kind, dialog); panel = None; footer_hover = None }, Continue)
+                let state =
+                  dialog_on_move
+                    { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
+                    kind dialog
+                in
+                (state, Continue)
             | Tui_dialog.Close -> (close_dialog state, Continue)
             | Tui_dialog.Select value -> select_dialog state kind value)
         | None ->
@@ -5115,13 +6356,28 @@ let cursor_of_state state =
         (* routes/home.tsx centered block: spacer + logo + gap +
            autocomplete/composer + prompt padding row *)
         let logo = if height state < 12 then 0 else 4 in
+        let update_rows =
+          if state.update_dismissed then 0
+          else
+            match
+              Tui_screens.update_notification_of_state
+                ~remote:state.screens.update_remote
+                state.screens.update_state
+            with
+            | Some notification ->
+                if Tui_feature.update_notification_text notification <> None
+                then 1
+                else 0
+            | None -> 0
+        in
         let block =
-          logo + 1 + autocomplete + composer + shown + 4
+          logo + 1 + update_rows + autocomplete + composer + shown + 4
         in
         let avail = max 0 (height state - 1) in
         let slack = max 0 (avail - block) in
         let top = min slack (max 0 ((slack - 3) / 2) + 3) in
-        top + logo + 1 + autocomplete + composer + 1 + visible_index
+        top + logo + 1 + update_rows + autocomplete + composer + 1
+        + visible_index
       else height state - 5 - (shown - 1 - visible_index)
     in
     let home_left = if home then (content - min content 75) / 2 else 0 in

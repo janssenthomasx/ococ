@@ -532,8 +532,10 @@ let pair_panel ?theme ?color_enabled ~width load =
 type update_state =
   | Update_checking
   | Update_available
+  | Update_available_version of string
   | Update_installing of string (* version *)
   | Update_installed
+  | Update_installed_version of string
   | Update_current
   | Update_unavailable of string
   | Update_failed of string
@@ -541,17 +543,18 @@ type update_state =
 
 let update_title = function
   | Update_installing _ -> "Updating OpenCode"
-  | Update_available | Update_failed _ -> "Update available"
+  | Update_available | Update_available_version _ | Update_failed _ ->
+      "Update available"
   | _ -> "Update"
 
 let update_lines = function
   | Update_checking -> [ "Checking for updates…" ]
-  | Update_available ->
+  | Update_available | Update_available_version _ ->
       [
         "An update is available. After installing, you'll be prompted to restart OpenCode.";
       ]
   | Update_installing version -> [ "Installing OpenCode " ^ version ^ "…" ]
-  | Update_installed ->
+  | Update_installed | Update_installed_version _ ->
       [
         "Update successful! Restart closes OpenCode, then run opencode to use the new version.";
       ]
@@ -562,8 +565,8 @@ let update_lines = function
 (* buttons(): installing none; Skip always, then Update/Restart *)
 let update_buttons = function
   | Update_installing _ -> []
-  | Update_available -> [ "Skip"; "Update" ]
-  | Update_installed -> [ "Skip"; "Restart" ]
+  | Update_available | Update_available_version _ -> [ "Skip"; "Update" ]
+  | Update_installed | Update_installed_version _ -> [ "Skip"; "Restart" ]
   | _ -> [ "Skip" ]
 
 type update_action = Update_skip | Update_install | Update_restart | Update_none
@@ -571,13 +574,25 @@ type update_action = Update_skip | Update_install | Update_restart | Update_none
 let update_confirm state active =
   match (state, List.nth_opt (update_buttons state) active) with
   | _, Some "Skip" -> Update_skip
-  | Update_available, Some "Update" -> Update_install
-  | Update_installed, Some "Restart" -> Update_restart
+  | (Update_available | Update_available_version _), Some "Update" ->
+      Update_install
+  | (Update_installed | Update_installed_version _), Some "Restart" ->
+      Update_restart
   | _ -> Update_none
 
 let update_move state active step =
   let count = List.length (update_buttons state) in
   if count = 0 then active else (active + step + count) mod count
+
+(* routes/home.tsx UpdateNotification state from the update
+   check: available/installed with version; remote flag is set
+   by the caller for server-sourced updates. *)
+let update_notification_of_state ?(remote = false) = function
+  | Update_available_version version ->
+      Some { Tui_feature.kind = `Available; version; remote }
+  | Update_installed_version version ->
+      Some { Tui_feature.kind = `Installed; version; remote }
+  | _ -> None
 
 let update_panel ?theme ?color_enabled ~active state =
   let buttons =
@@ -1318,6 +1333,14 @@ type data = {
   plugin_lines : string list;
   stats_lines : string list;
   terminal_lines : string list;
+  (* structured feature-plugin data (diff-viewer/plugins/stats):
+     caller-fed, empty = empty state / lines fallback *)
+  diff_files : Tui_feature.diff_file list;
+  diff_source : string;
+  diff_source_detail : string option;
+  plugin_entries : Tui_feature.plugin_entry list;
+  stats_input : Tui_feature.stats_input option;
+  update_remote : bool;
 }
 
 let default_data =
@@ -1348,4 +1371,10 @@ let default_data =
     plugin_lines = [];
     stats_lines = [];
     terminal_lines = [];
+    diff_files = [];
+    diff_source = "branch";
+    diff_source_detail = None;
+    plugin_entries = [];
+    stats_input = None;
+    update_remote = false;
   }
