@@ -69,6 +69,11 @@ type context = {
     option;
   persist_session : (Session.t -> unit) option;
   remove_session : (string -> (unit, string) result) option;
+  (* Config load defect (e.g. OPENCODE_CONFIG pointing at a
+     directory): the original server still starts and location
+     services fail per request; defect-response.ts answers the
+     empty 500 with an UnknownError body + ref. *)
+  config_defect : string option;
 }
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
@@ -77,7 +82,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
     ?compaction_wake ?prompt_wake ?on_inbox_enqueued ?prompt_wake_inbox
-    ?prompt_hook ?persist_session ?remove_session store =
+    ?prompt_hook ?persist_session ?remove_session ?config_defect store =
   {
     store;
     directory;
@@ -101,6 +106,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     prompt_hook;
     persist_session;
     remove_session;
+    config_defect;
   }
 
 (* --- envelopes --- *)
@@ -154,6 +160,13 @@ let unknown_error () =
   error "UnknownError"
     [ ("ref", Json.String (unknown_error_ref ())) ]
     "Unexpected server error. Check server logs for details."
+
+(* middleware/defect-response.ts: an unanswered defect becomes a
+   500 UnknownError with a log ref (not the session-error wording). *)
+let defect_error () =
+  error "UnknownError"
+    [ ("ref", Json.String (unknown_error_ref ())) ]
+    "Server failed to handle the request. Check server logs for details."
 
 let invalid_request ?field message =
   error "InvalidRequestError"
@@ -4005,6 +4018,9 @@ let pv_middleware_operation = function
 
 let handler ctx (request : Http_server.request) (route : Protocol.route)
     params =
+  match ctx.config_defect with
+  | Some _ when route.operation <> "server.info" -> Some (defect_error ())
+  | _ ->
   register_gap_hooks ctx;
   let pv_error =
     let inbox_param_error =

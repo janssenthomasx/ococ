@@ -244,76 +244,206 @@ let clean_text text =
   go 0;
   Buffer.contents buf
 
-(* splash.ts entrySplashLayout: "▪ oc mini v<version> · <directory>",
-   metadata stages dropped from the right when they do not fit. *)
+(* splash.ts entrySplashLayout: stages label -> leaf -> version ->
+   progressively longer paths (…/b/c) -> full detail, stopping at
+   the first stage that does not fit (no backfilling). Label in
+   splash right (text.base), metadata in splash left (text.muted).
+   Height 2 with paddingTop 1. *)
+let entry_splash_layout ~width ~version ~detail ~mono =
+  let segments =
+    String.split_on_char '/' detail
+    |> List.concat_map (String.split_on_char '\\')
+    |> List.filter (fun seg -> seg <> "")
+  in
+  let leaf =
+    match List.rev segments with last :: _ -> last | [] -> detail
+  in
+  let separator = if mono then " - " else " \xc2\xb7 " in
+  let ellipsis = if mono then "..." else "\xe2\x80\xa6" in
+  let slash = if String.contains detail '\\' then "\\" else "/" in
+  let paths =
+    let rec suffixes index acc =
+      if index >= List.length segments then acc
+      else
+        let path =
+          ellipsis ^ slash
+          ^ String.concat slash
+              (List.filteri (fun i _ -> i >= index) segments)
+        in
+        suffixes (index + 1) (path :: acc)
+    in
+    (* segments.slice(1) mapped, reversed: shortest suffix first *)
+    suffixes 1 []
+    |> List.filter (fun path -> text_width path < text_width detail)
+  in
+  let label0 = truncate width "oc mini" in
+  let stages =
+    [ (Some (if mono then "[O] oc mini" else "\xe2\x96\xaa oc mini"), None, None) ]
+    @ (if leaf <> "" then [ (None, None, Some leaf) ] else [])
+    @ (if version <> "" then [ (None, Some version, None) ] else [])
+    @ List.map
+        (fun path -> (None, None, Some path))
+        (paths @ if detail <> "" then [ detail ] else [])
+  in
+  let layout = ref (label0, "", "") in
+  let metadata_of (_, version, path) =
+    (if version <> "" then " v" ^ version else "")
+    ^ if path <> "" then separator ^ path else ""
+  in
+  (try
+     List.iter
+       (fun (label, version, path) ->
+         let cur_label, cur_version, cur_path = !layout in
+         let next =
+           ( Option.value label ~default:cur_label,
+             Option.value version ~default:cur_version,
+             Option.value path ~default:cur_path )
+         in
+         if text_width (let l, _, _ = next in l ^ metadata_of next) <= width
+         then layout := next
+         else raise Exit)
+       stages
+   with Exit -> ());
+  let label, _, _ = !layout in
+  (label, metadata_of !layout)
+
 let entry_splash_lines ~width state =
   if not state.options.splash_show then []
   else
-    let label = if state.options.mono then "[O] oc mini" else "▪ oc mini" in
-    let separator = if state.options.mono then " - " else " · " in
-    let directory = state.options.directory in
-    let leaf =
-      match List.rev (String.split_on_char '/' directory) with
-      | last :: _ -> last
-      | [] -> directory
-    in
-    let candidates =
-      [
-        label
-        ^ (if state.options.version = "" then ""
-           else " v" ^ state.options.version)
-        ^ (if directory = "" then "" else separator ^ directory);
-        label
-        ^ (if state.options.version = "" then ""
-           else " v" ^ state.options.version)
-        ^ (if leaf = "" then "" else separator ^ leaf);
-        label
-        ^ (if state.options.version = "" then ""
-           else " v" ^ state.options.version);
-        label;
-      ]
-    in
-    let line =
-      match List.find_opt (fun s -> text_width s <= width) candidates with
-      | Some s -> s
-      | None -> truncate width label
+    let label, metadata =
+      entry_splash_layout ~width ~version:state.options.version
+        ~detail:state.options.directory ~mono:state.options.mono
     in
     let colored =
-      if String.length line >= String.length label
-         && String.sub line 0 (String.length label) = label
-      then
-        styled state mini_theme.text_base label
-        ^ styled state mini_theme.text_muted
-            (String.sub line (String.length label)
-               (String.length line - String.length label))
-      else styled state mini_theme.text_base line
+      styled state mini_theme.text_base label
+      ^ styled state mini_theme.text_muted metadata
     in
     [ pad width ""; pad width colored ]
 
-(* splash.ts exitSplash: Session title + Continue command. *)
+(* splash.ts title(): collapse whitespace, fallback, truncate 50. *)
+let splash_title text mono =
+  let buf = Buffer.create 64 in
+  let gap = ref false in
+  let trimmed = trim text in
+  String.iter
+    (fun c ->
+      if c = ' ' || c = '\n' || c = '\r' || c = '\t' then gap := true
+      else begin
+        if !gap && Buffer.length buf > 0 then Buffer.add_char buf ' ';
+        Buffer.add_char buf c;
+        gap := false
+      end)
+    trimmed;
+  let value = Buffer.contents buf in
+  if value = "" then "Untitled session"
+  else if mono then truncate 50 value
+  else if text_width value <= 50 then value
+  else truncate 49 value ^ "\xe2\x80\xa6"
+
+(* splash.ts exitSplash: go.right logo rows (slice 1) at left,
+   Session/Continue beside them; narrow drops to the wrapped
+   command only. *)
 let exit_splash_lines ~width state =
-  let title =
+  let raw_title =
     match state.session.Session.title with
-    | Some title when trim title <> "" -> trim title
-    | _ -> (
-        match
-          List.find_opt
-            (fun text -> trim text <> "")
-            state.history
-        with
-        | Some text -> trim text
-        | None -> "Untitled session")
+    | Some title -> title
+    | None -> (
+        match List.find_opt (fun text -> trim text <> "") state.history with
+        | Some text -> text
+        | None -> "")
   in
-  let title = truncate 50 title in
+  let title = splash_title raw_title state.options.mono in
   let command = "opencode mini -s " ^ Session.id state.session in
-  let wide = text_width ("Continue " ^ command) + 6 <= width in
-  if wide then
-    [
-      pad width "";
-      pad width ("      Session  " ^ title);
-      pad width ("      Continue " ^ command);
-    ]
-  else [ pad width ""; pad width command ]
+  let mark =
+    if state.options.mono then [ "[O]" ]
+    else [ "\xe2\x96\x88\xe2\x96\x80\xe2\x96\x80\xe2\x96\x88";
+           "\xe2\x96\x88__\xe2\x96\x88";
+           "\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80\xe2\x96\x80" ]
+  in
+  let body_left = text_width (List.hd mark) + 2 in
+  let label = "Continue " in
+  let wide = body_left + text_width (label ^ command) <= width in
+  if not wide then
+    (* command wraps by char at full width, bold right tone *)
+    let rec wrap text acc =
+      if text_width text <= width then List.rev (text :: acc)
+      else
+        let head = truncate width text in
+        wrap
+          (String.sub text (String.length head)
+             (String.length text - String.length head))
+          (head :: acc)
+    in
+    pad width ""
+    :: List.map
+         (fun line ->
+           pad width
+             (Tui_theme.style ~enabled:(color_enabled state)
+                ~fg:mini_theme.text_base ~bold:true line))
+         (wrap command [])
+  else
+    let draw row =
+      (* cells(): _ full shadow bg, ^ mix, ~ top shadow fg *)
+      let buf = Buffer.create 64 in
+      let rec go i =
+        if i < String.length row then
+          let c = row.[i] in
+          if c = '_' then begin
+            Buffer.add_string buf
+              (Tui_theme.style ~enabled:(color_enabled state)
+                 ~fg:mini_theme.text_muted
+                 ~bg:mini_theme.background_raised_base " ");
+            go (i + 1)
+          end
+          else if c = '^' then begin
+            Buffer.add_string buf
+              (Tui_theme.style ~enabled:(color_enabled state)
+                 ~fg:mini_theme.text_muted
+                 ~bg:mini_theme.background_raised_base "\xe2\x96\x80");
+            go (i + 1)
+          end
+          else if c = '~' then begin
+            Buffer.add_string buf
+              (Tui_theme.style ~enabled:(color_enabled state)
+                 ~fg:mini_theme.background_raised_base "\xe2\x96\x80");
+            go (i + 1)
+          end
+          else begin
+            let step =
+              let code = Char.code c in
+              if code < 0x80 then 1
+              else if code < 0xE0 then 2
+              else if code < 0xF0 then 3
+              else 4
+            in
+            Buffer.add_string buf
+              (styled state mini_theme.text_muted
+                 (String.sub row i step));
+            go (i + step)
+          end
+      in
+      go 0;
+      Buffer.contents buf
+    in
+    let rows =
+      List.mapi
+        (fun index row ->
+          let side =
+            if index = 0 then
+              styled state mini_theme.text_muted "Session  "
+              ^ Tui_theme.style ~enabled:(color_enabled state)
+                  ~fg:mini_theme.text_base ~bold:true title
+            else if index = 1 then
+              styled state mini_theme.text_muted label
+              ^ Tui_theme.style ~enabled:(color_enabled state)
+                  ~fg:mini_theme.text_base ~bold:true command
+            else ""
+          in
+          pad width (draw row ^ "  " ^ side))
+        mark
+    in
+    (* height = top(1) + max(mark rows, 2) *)
+    pad width "" :: rows
 
 (* entry.body.ts: user "› text" (mono "> text"), assistant markdown
    as-is, reasoning "Thinking:" mark, system trimmed. *)

@@ -86,6 +86,12 @@ let error message = log Error message
 let log_max_bytes = 50 * 1024 * 1024
 let log_keep_bytes = 25 * 1024 * 1024
 
+(* LOG_TRIM_INTERVAL: fileLogger forks trim immediately and repeats
+   it spaced one hour for the life of the process. *)
+let log_trim_interval_seconds = 3600.
+
+let trim_due ~last ~now = now -. last >= log_trim_interval_seconds
+
 let trim ?(max = log_max_bytes) ?(keep = log_keep_bytes) target =
   let lock = target ^ ".trim" in
   let acquired =

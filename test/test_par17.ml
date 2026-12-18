@@ -104,7 +104,7 @@ let () =
   let ic = open_in path in
   let healed = really_input_string ic (in_channel_length ic) in
   close_in ic;
-  assert (not (String.contains healed 'c' && String.length healed > 200));
+  assert (not (String.length healed >= 8 && String.sub healed (String.length healed - 8) 8 = "{corrupt"));
   (* clipboard probe does not hang *)
   let t0 = Unix.gettimeofday () in
   ignore (Prompt_attach.read_clipboard ());

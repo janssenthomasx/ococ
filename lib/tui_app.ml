@@ -4151,8 +4151,21 @@ let step_tabs_key state key =
 (* bracketed paste / clipboard text: attachment paths become chips
    (resolvePastedAttachments), SVG folds as pasted text *)
 let rec apply_paste_text state text =
-  match Prompt_attach.resolve_pasted text with
+  let video = state.screens.experiments_flag_enabled "rich_media" in
+  match Prompt_attach.resolve_pasted ~video text with
   | None ->
+      let state =
+        if video then
+          match Prompt_attach.oversized_video text with
+          | Some file ->
+              show_toast state
+                (Tui_screens.toast_make ~variant:Tui_screens.Toast_warning
+                   (Filename.basename file
+                   ^ " is over the attachment size limit, so its path was \
+                      pasted as text"))
+          | None -> state
+        else state
+      in
       (* plain text: insert directly. Routing back through
          step_input (Paste) re-enters apply_paste_text and loops
          forever (test_tui_app hang, plain bracketed paste). *)

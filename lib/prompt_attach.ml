@@ -44,9 +44,53 @@ type attachment =
   | Svg_text of { content : string; filename : string }
   | File_data of { uri : string; filename : string; path : string }
 
-let read_local path max_bytes =
+(* pathToFileURL: percent-encode everything outside the unreserved
+   set and the path separator. *)
+let file_url_of_path path =
+  let absolute =
+    if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
+    else path
+  in
+  let buf = Buffer.create (String.length absolute + 8) in
+  Buffer.add_string buf "file://";
+  String.iter
+    (fun c ->
+      if
+        (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c = '/' || c = '-' || c = '_' || c = '.' || c = '~'
+      then Buffer.add_char buf c
+      else Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
+    absolute;
+  Buffer.contents buf
+
+let absolute_path path =
+  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
+  else path
+
+(* readPastedAttachment: with rich media a video stays a path (stat
+   only, read at send); otherwise readLocalAttachment rejects it. *)
+let read_local ?(video = false) path max_bytes =
   match mime_of_path path with
   | None -> None
+  | Some mime
+    when video
+         && String.length mime >= 6
+         && String.sub mime 0 6 = "video/" -> (
+      try
+        let st = Unix.stat path in
+        if st.Unix.st_kind <> Unix.S_REG || st.Unix.st_size > max_bytes then
+          None
+        else
+          Some
+            (File_data
+               {
+                 uri = file_url_of_path path;
+                 filename = Filename.basename path;
+                 path = absolute_path path;
+               })
+      with _ -> None)
   | Some mime
     when not
            (String.length mime >= 6
@@ -212,7 +256,7 @@ let parse_filepaths value =
 
 (* resolvePastedAttachments: single path, else multi-path within the
    shared 20MB budget; any failure leaves the paste as text *)
-let resolve_pasted text =
+let resolve_pasted ?(video = false) text =
   let pasted = String.trim text in
   let filepath = normalize_filepath pasted in
   if
@@ -220,7 +264,7 @@ let resolve_pasted text =
     || (String.length filepath >= 8 && String.sub filepath 0 8 = "https://")
   then None
   else
-    match read_local filepath max_local_attachment_bytes with
+    match read_local ~video filepath max_local_attachment_bytes with
     | Some attachment -> Some [ attachment ]
     | None -> (
         let filepaths = parse_filepaths pasted in
@@ -229,12 +273,17 @@ let resolve_pasted text =
           let rec go remaining acc = function
             | [] -> Some (List.rev acc)
             | candidate :: rest -> (
-                match read_local candidate remaining with
+                match read_local ~video candidate remaining with
                 | None -> None
                 | Some attachment ->
                     let size =
                       match attachment with
                       | Svg_text { content; _ } -> String.length content
+                      | File_data { uri; path; _ }
+                        when String.length uri >= 5
+                             && String.sub uri 0 5 = "file:" ->
+                          (* video: budget on the stat size *)
+                          (try (Unix.stat path).Unix.st_size with _ -> 0)
                       | File_data { uri; _ } ->
                           (* base64 inflates 4/3; budget on raw approx *)
                           String.length uri * 3 / 4
@@ -243,7 +292,50 @@ let resolve_pasted text =
           in
           go max_local_attachment_bytes [] filepaths)
 
-(* promptAttachmentLabel: [Image N]/[PDF N], N past highest existing *)
+(* oversizedPastedVideo: the video that takes an otherwise
+   attachable paste over the limit, so the paste stays text and the
+   caller can warn. *)
+let oversized_video text =
+  let pasted = String.trim text in
+  let check files =
+    if files = [] then None
+    else
+      let sizes =
+        List.map
+          (fun file ->
+            match mime_of_path file with
+            | None -> None
+            | Some _ -> (
+                try
+                  let st = Unix.stat file in
+                  if st.Unix.st_kind = Unix.S_REG then Some st.Unix.st_size
+                  else None
+                with _ -> None))
+          files
+      in
+      if List.exists Option.is_none sizes then None
+      else
+        let total = ref 0 in
+        List.find_map
+          (fun (file, size) ->
+            total := !total + Option.value size ~default:0;
+            if
+              !total > max_local_attachment_bytes
+              &&
+              match mime_of_path file with
+              | Some mime ->
+                  String.length mime >= 6 && String.sub mime 0 6 = "video/"
+              | None -> false
+            then Some file
+            else None)
+          (List.combine files sizes)
+  in
+  match check [ normalize_filepath pasted ] with
+  | Some _ as found -> found
+  | None -> check (parse_filepaths pasted)
+
+(* promptAttachmentLabel: [Image N]/[PDF N]/[Video N], N past
+   highest existing; a pasted local video stays file: until sent. *)
 let label_for files uri =
   let kind =
     if String.length uri >= 11 && String.sub uri 0 11 = "data:image/" then
@@ -251,6 +343,18 @@ let label_for files uri =
     else if
       String.length uri >= 21 && String.sub uri 0 21 = "data:application/pdf;"
     then Some "PDF"
+    else if
+      (String.length uri >= 11 && String.sub uri 0 11 = "data:video/")
+      ||
+      let lower = String.lowercase_ascii uri in
+      String.length lower >= 5
+      && String.sub lower 0 5 = "file:"
+      && List.exists
+           (fun ext ->
+             let n = String.length lower and m = String.length ext in
+             n >= m && String.sub lower (n - m) m = ext)
+           [ ".mp4"; ".mov"; ".m4v" ]
+    then Some "Video"
     else None
   in
   match kind with
@@ -392,6 +496,171 @@ let read_clipboard () =
 
 let history_path state_dir = Filename.concat state_dir "prompt-history.jsonl"
 
+(* --- prompt-media (history.tsx persistablePrompt/prunePromptMedia):
+   history never keeps image/video bytes. A data: file without a
+   local path (or whose kept file was pruned) is written once under
+   state/prompt-media named by content hash; sending reads it back. *)
+
+let prompt_media_directory state_dir =
+  Filename.concat state_dir "prompt-media"
+
+(* keptVideoExtension: known mime -> its extension, else the subtype
+   stripped to word chars, + and -. *)
+let kept_extension mime =
+  let mime = String.lowercase_ascii mime in
+  let known =
+    List.find_map
+      (fun ext ->
+        if mime_of_path ("x" ^ ext) = Some mime then Some ext else None)
+      [ ".avif"; ".gif"; ".jpeg"; ".jpg"; ".m4v"; ".mov"; ".mp4"; ".pdf";
+        ".png"; ".svg"; ".webp" ]
+  in
+  match known with
+  | Some ext -> ext
+  | None ->
+      let subtype =
+        match String.index_opt mime '/' with
+        | Some i -> String.sub mime (i + 1) (String.length mime - i - 1)
+        | None -> mime
+      in
+      let buf = Buffer.create (String.length subtype + 1) in
+      Buffer.add_char buf '.';
+      String.iter
+        (fun c ->
+          if
+            (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c = '_' || c = '+' || c = '-'
+          then Buffer.add_char buf c)
+        subtype;
+      Buffer.contents buf
+
+let touch path =
+  try Unix.utimes path (Unix.gettimeofday ()) (Unix.gettimeofday ())
+  with _ -> ()
+
+(* writeVideo: content-named, written once via temp + rename; a file
+   that cannot be written keeps its bytes (None). *)
+let write_kept_media directory mime data =
+  let bytes = Mime.base64_decode data in
+  let file =
+    Filename.concat directory
+      (Provider_bedrock.sha256_hex bytes ^ kept_extension mime)
+  in
+  if Sys.file_exists file then begin
+    touch file;
+    Some file
+  end
+  else
+    let temporary =
+      Printf.sprintf "%s.%d.%d.tmp" file (Unix.getpid ())
+        (Random.int 1_000_000_000)
+    in
+    try
+      (try Unix.mkdir directory 0o755 with Unix.Unix_error _ -> ());
+      let oc = open_out_bin temporary in
+      output_string oc bytes;
+      close_out oc;
+      Unix.rename temporary file;
+      Some file
+    with _ ->
+      (try Sys.remove temporary with _ -> ());
+      None
+
+let data_media_uri uri =
+  (* ^data:((?:video|image)/[^;,]+);base64, *)
+  if String.length uri < 5 || String.sub uri 0 5 <> "data:" then None
+  else
+    match String.index_opt uri ';' with
+    | None -> None
+    | Some semi ->
+        let mime = String.sub uri 5 (semi - 5) in
+        let rest = String.sub uri semi (String.length uri - semi) in
+        if
+          (String.length mime >= 6
+           && (String.sub mime 0 6 = "video/"
+              || String.sub mime 0 6 = "image/"))
+          && String.length rest >= 8
+          && String.sub rest 0 8 = ";base64,"
+        then Some (mime, String.sub rest 8 (String.length rest - 8))
+        else None
+
+let persistable_entry state_dir (entry : Tui_input.history_entry) =
+  let directory = prompt_media_directory state_dir in
+  let files =
+    List.map
+      (fun (f : Tui_input.file_chip) ->
+        match data_media_uri f.uri with
+        | None -> f
+        | Some (mime, data) ->
+            let gone =
+              match f.path with
+              | Some path ->
+                  Filename.dirname path = directory
+                  && not (Sys.file_exists path)
+              | None -> false
+            in
+            let local =
+              if gone then write_kept_media directory mime data
+              else
+                match f.path with
+                | Some _ as path -> path
+                | None -> write_kept_media directory mime data
+            in
+            (match local with
+             | Some path ->
+                 { f with uri = file_url_of_path path; path = Some path }
+             | None -> f))
+      entry.files
+  in
+  { entry with files }
+
+(* prunePromptMedia: delete kept media no history/stash entry names,
+   past the 24h grace window; nothing deleted when a file cannot be
+   read (missing counts as empty). *)
+let prune_prompt_media state_dir =
+  let directory = prompt_media_directory state_dir in
+  let names =
+    try Array.to_list (Sys.readdir directory) with _ -> []
+  in
+  if names <> [] then
+    let read name =
+      let path = Filename.concat state_dir name in
+      try
+        let ic = open_in_bin path in
+        let data = really_input_string ic (in_channel_length ic) in
+        close_in ic;
+        Some data
+      with Sys_error _ ->
+        if Sys.file_exists path then None else Some ""
+    in
+    match (read "prompt-history.jsonl", read "prompt-stash.jsonl") with
+    | Some history, Some stash ->
+        let contains haystack needle =
+          let h = String.length haystack and n = String.length needle in
+          let rec go i =
+            i + n <= h
+            && (String.sub haystack i n = needle || go (i + 1))
+          in
+          n = 0 || go 0
+        in
+        List.iter
+          (fun name ->
+            if not (contains history name || contains stash name) then
+              let file = Filename.concat directory name in
+              try
+                let st = Unix.stat file in
+                if
+                  st.Unix.st_kind = Unix.S_REG
+                  && Unix.gettimeofday () -. st.Unix.st_mtime
+                     >= 24. *. 60. *. 60.
+                then Sys.remove file
+              with _ -> ())
+          names
+    | _ -> ()
+
+
 let entry_to_json (entry : Tui_input.history_entry) =
   let pasted =
     Json.Array
@@ -410,8 +679,60 @@ let entry_to_json (entry : Tui_input.history_entry) =
              ])
          entry.pasted)
   in
+  let mention_json start stop text =
+    Json.Object
+      [
+        ("start", Json.Number (string_of_int start));
+        ("end", Json.Number (string_of_int stop));
+        ("text", Json.String text);
+      ]
+  in
+  let agents =
+    List.filter_map
+      (fun (m : Tui_input.mention) ->
+        if m.kind = Tui_input.Agent then
+          Some
+            (Json.Object
+               [
+                 ("name", Json.String m.name);
+                 ("mention", mention_json m.start m.stop m.text);
+               ])
+        else None)
+      entry.mentions
+  in
+  let skills =
+    List.filter_map
+      (fun (m : Tui_input.mention) ->
+        if m.kind = Tui_input.Skill then
+          Some
+            (Json.Object
+               [
+                 ("id", Json.String m.name);
+                 ("mention", mention_json m.start m.stop m.text);
+               ])
+        else None)
+      entry.mentions
+  in
+  (* File/reference mentions are file parts in the original
+     (autocomplete insertPart): uri is the server file URL, name the
+     mentioned path, mention text "@path". *)
+  let mention_files =
+    List.filter_map
+      (fun (m : Tui_input.mention) ->
+        if m.kind = Tui_input.File || m.kind = Tui_input.Reference then
+          Some
+            (Json.Object
+               [
+                 ("uri", Json.String (file_url_of_path m.name));
+                 ("mention", mention_json m.start m.stop m.text);
+                 ("name", Json.String m.name);
+               ])
+        else None)
+      entry.mentions
+  in
   let files =
-    List.map
+    mention_files
+    @ List.map
       (fun (f : Tui_input.file_chip) ->
         Json.Object
           ([
@@ -430,7 +751,7 @@ let entry_to_json (entry : Tui_input.history_entry) =
           @ match f.path with
             | Some path -> [ ("path", Json.String path) ]
             | None -> []))
-      entry.files
+        entry.files
   in
   Json.Object
     ([
@@ -438,6 +759,8 @@ let entry_to_json (entry : Tui_input.history_entry) =
        ("pasted", pasted);
      ]
     @ (if files = [] then [] else [ ("files", Json.Array files) ])
+    @ (if agents = [] then [] else [ ("agents", Json.Array agents) ])
+    @ (if skills = [] then [] else [ ("skills", Json.Array skills) ])
     @
     match entry.mode with
     | Tui_input.Shell -> [ ("mode", Json.String "shell") ]
@@ -511,12 +834,63 @@ let entry_of_json json =
               items
         | _ -> []
       in
+      (* Mentions ride back: agents/skills arrays, and file parts
+         whose mention text is "@path" (attachment chips are
+         "[Image N]" etc. and stay files). *)
+      let mention_of item =
+        match Json.find "mention" item with
+        | Some mention -> (
+            match
+              ( Json.find "start" mention,
+                Json.find "end" mention,
+                Json.find "text" mention )
+            with
+            | Some (Json.Number start), Some (Json.Number stop), Some (Json.String text) ->
+                Some (int_of_string start, int_of_string stop, text)
+            | _ -> None)
+        | None -> None
+      in
+      let named_mentions key id_key kind =
+        match Json.find key json with
+        | Some (Json.Array items) ->
+            List.filter_map
+              (fun item ->
+                match (Json.find id_key item, mention_of item) with
+                | Some (Json.String name), Some (start, stop, text) ->
+                    Some { Tui_input.kind; name; start; stop; text }
+                | _ -> None)
+              items
+        | _ -> []
+      in
+      let file_mentions, files =
+        List.partition_map
+          (fun (f : Tui_input.file_chip) ->
+            if String.length f.label > 1 && f.label.[0] = '@' then
+              Left
+                {
+                  Tui_input.kind = Tui_input.File;
+                  name =
+                    Option.value f.name
+                      ~default:
+                        (String.sub f.label 1 (String.length f.label - 1));
+                  start = f.start;
+                  stop = f.stop;
+                  text = f.label;
+                }
+            else Right f)
+          files
+      in
+      let mentions =
+        file_mentions
+        @ named_mentions "agents" "name" Tui_input.Agent
+        @ named_mentions "skills" "id" Tui_input.Skill
+      in
       let mode =
         match Json.find "mode" json with
         | Some (Json.String "shell") -> Tui_input.Shell
         | _ -> Tui_input.Normal
       in
-      Some { Tui_input.text; mode; pasted; mentions = []; files }
+      Some { Tui_input.text; mode; pasted; mentions; files }
   | _ -> None
 
 let parse_history text =
@@ -555,10 +929,12 @@ let load_history state_dir =
   in
   let entries = parse_history text in
   if entries <> [] then write_history path entries;
+  prune_prompt_media state_dir;
   entries
 
 (* Append one entry; trimmed history rewrites the whole file *)
 let append_history state_dir entries entry =
+  let entry = persistable_entry state_dir entry in
   let duplicate =
     match List.rev entries with
     | last :: _ ->
@@ -573,6 +949,7 @@ let append_history state_dir entries entry =
     if excess > 0 then begin
       let trimmed = List.filteri (fun i _ -> i >= excess) entries in
       write_history (history_path state_dir) trimmed;
+      prune_prompt_media state_dir;
       trimmed
     end
     else begin
@@ -588,8 +965,48 @@ let append_history state_dir entries entry =
       entries
     end
 
+(* readKeptAttachments: a kept file: attachment is read back to
+   data: at send (video paste, prompt-media history). Unreadable
+   files are left out. Mime from the extension, video/<ext>
+   fallback as in the original. *)
+let kept_uri (f : Tui_input.file_chip) =
+  if String.length f.uri < 5 || String.sub f.uri 0 5 <> "file:" then
+    Some f.uri
+  else
+    match f.path with
+    | None -> Some f.uri
+    | Some path -> (
+        match read_bounded path max_local_attachment_bytes with
+        | None -> None
+        | Some content ->
+            let mime =
+              match mime_of_path path with
+              | Some mime
+                when String.length mime >= 6
+                     && (String.sub mime 0 6 = "video/"
+                        || String.sub mime 0 6 = "image/") ->
+                  mime
+              | _ ->
+                  let ext =
+                    match String.rindex_opt path '.' with
+                    | Some i ->
+                        String.lowercase_ascii
+                          (String.sub path (i + 1)
+                             (String.length path - i - 1))
+                    | None -> ""
+                  in
+                  "video/" ^ ext
+            in
+            Some ("data:" ^ mime ^ ";base64," ^ base64 content))
+
 (* Submit files payload (PromptInput.FileAttachment shape) *)
 let files_json (files : Tui_input.file_chip list) =
+  let files =
+    List.filter_map
+      (fun (f : Tui_input.file_chip) ->
+        Option.map (fun uri -> { f with uri }) (kept_uri f))
+      files
+  in
   match files with
   | [] -> None
   | _ ->

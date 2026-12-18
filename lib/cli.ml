@@ -1122,15 +1122,30 @@ let logged_args args =
    <log>/opencode.log; OPENCODE_PRINT_LOGS=1 also mirrors to
    stderr. Global directories are created first, as
    Global.acquire does before any command runs. *)
-let log_trimmed = ref false
+let log_trim_started = ref false
 
 let append_log_line line =
   try
     let paths = Global_paths.current () in
     Global_paths.ensure_directories paths;
-    if not !log_trimmed then begin
-      log_trimmed := true;
-      Logging.trim (Filename.concat paths.Global_paths.log "opencode.log")
+    if not !log_trim_started then begin
+      log_trim_started := true;
+      let target =
+        Filename.concat paths.Global_paths.log "opencode.log"
+      in
+      Logging.trim target;
+      (* fileLogger: repeat trim spaced LOG_TRIM_INTERVAL (1 hour)
+         for the life of the process, not only at first write. *)
+      ignore
+        (Thread.create
+           (fun () ->
+             let rec loop () =
+               Thread.delay Logging.log_trim_interval_seconds;
+               Logging.trim target;
+               loop ()
+             in
+             loop ())
+           ())
     end;
     let channel =
       open_out_gen
@@ -2526,7 +2541,13 @@ let load_config_only () =
     (paths, loaded.Config_load.config, loaded.Config_load.entries)
   with Sys_error _ as exn -> raise exn | _ -> (paths, Config.empty, [])
 
-let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
+(* Serve only: a config load defect (OPENCODE_CONFIG at a
+   directory) does not stop the server; requests answer the
+   defect 500 shape. CLI commands keep raising. *)
+let serve_config_defect : string option ref = ref None
+
+let load_context ?(defer_plugins = false) ?(defer_catalog = false)
+    ?(tolerate_config_defect = false) () =
   let paths = Global_paths.current () in
   let start = Sys.getcwd () in
   let config, config_entries =
@@ -2534,7 +2555,12 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
       let sources = discover_sources paths start in
       let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
       (loaded.Config_load.config, loaded.Config_load.entries)
-    with Sys_error _ as exn -> raise exn | _ -> (Config.empty, [])
+    with
+    | Sys_error message when tolerate_config_defect ->
+        serve_config_defect := Some message;
+        (Config.empty, [])
+    | Sys_error _ as exn -> raise exn
+    | _ -> (Config.empty, [])
   in
   (* Store_wiring owns the sqlite load/persist path (migration
      checks, session/credential caches). A database that cannot be
@@ -13616,7 +13642,7 @@ let serve_command args =
                          (/$bunfs/root/chunk-myhqv5h9.js:3:9409)" ])
              | Ok () ->
                  require_positionals ~help:serve_help ~max:0 parsed;
-                 let ctx = load_context () in
+                 let ctx = load_context ~tolerate_config_defect:true () in
                  let paths = Global_paths.current () in
                  let directory = Sys.getcwd () in
                  (* Database-backed services attach before serving:
@@ -13709,6 +13735,7 @@ let serve_command args =
                            | Error _ -> event))
                      ~config_entries:
                        (Server_seed.entries_json ctx.config_entries)
+                     ?config_defect:!serve_config_defect
                      ~persist_session:(persist_session ctx)
                      ~remove_session:(fun session_id ->
                        match ctx.wired with
