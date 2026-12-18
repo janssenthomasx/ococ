@@ -11456,7 +11456,76 @@ let acp_command args =
                        (Acp.prompt_response ~terminal:Acp.Succeeded ?finish
                           ()))
           in
-          let server = Acp.create_server ~version ~turn () in
+          (* acp/catalog.ts: models/modes/commands for
+             configOptions + available_commands_update. *)
+          let acp_catalog () =
+            ensure_catalog ctx;
+            let available =
+              Models_catalog.available_catalog ~getenv:Sys.getenv_opt
+                ~connected_ids:ctx.connected_ids ctx.catalog
+            in
+            let provider_name provider_id =
+              match
+                List.find_opt
+                  (fun (snap : Models_catalog.snapshot) ->
+                    snap.provider.id = provider_id)
+                  available
+              with
+              | Some snap -> snap.provider.name
+              | None -> provider_id
+            in
+            let models =
+              Models_catalog.available_models available
+              |> List.map (fun (model : Models_catalog.model_info) ->
+                     {
+                       Acp.provider_id = model.provider_id;
+                       provider_name = provider_name model.provider_id;
+                       model_id = model.id;
+                       model_name = model.name;
+                       variants =
+                         List.map
+                           (fun (variant : Models_catalog.variant) ->
+                             variant.id)
+                           model.variants;
+                     })
+            in
+            let modes =
+              Agent.list ctx.agents
+              |> List.filter (fun (agent : Agent.info) ->
+                     (agent.mode = Agent.Primary || agent.mode = Agent.All)
+                     && not agent.hidden)
+              |> List.map (fun (agent : Agent.info) ->
+                     {
+                       Acp.mode_id = agent.id;
+                       mode_name = agent.name;
+                       mode_description = agent.description;
+                     })
+            in
+            {
+              Acp.models;
+              modes;
+              default_model =
+                (match Models_catalog.available_models available with
+                | model :: _ -> Some (model.provider_id, model.id)
+                | [] -> None);
+              default_mode =
+                Option.map
+                  (fun (agent : Agent.info) -> agent.id)
+                  (Agent.selected_default ctx.agents);
+              commands =
+                List.map
+                  (fun (name, description) ->
+                    (name, Option.value description ~default:""))
+                  Server_seed.builtin_commands
+                @ List.map
+                    (fun (name, description) ->
+                      (name, Option.value description ~default:""))
+                    ctx.plugin_commands;
+            }
+          in
+          let server =
+            Acp.create_server ~version ~turn ~catalog:acp_catalog ()
+          in
           acp_store := Some server.Acp.store;
           acp_server := Some server;
           acp_child_sink :=

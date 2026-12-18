@@ -496,8 +496,38 @@ type turn =
   emit:(Json.t -> unit) ->
   (Json.t, rpc_error) result
 
+(* acp/catalog.ts Catalog + config-option.ts: models/modes the
+   client can pick from, wired by cli.ml from the live catalog.
+   Empty lists keep the injected config_options seam (tests). *)
+type catalog_model = {
+  provider_id : string;
+  provider_name : string;
+  model_id : string;
+  model_name : string;
+  variants : string list;
+}
+
+type catalog_mode = {
+  mode_id : string;
+  mode_name : string;
+  mode_description : string option;
+}
+
+type catalog = {
+  models : catalog_model list;
+  modes : catalog_mode list;
+  default_model : (string * string) option;
+  default_mode : string option;
+  commands : (string * string) list;
+}
+
+let empty_catalog =
+  { models = []; modes = []; default_model = None; default_mode = None;
+    commands = [] }
+
 type server = {
   version : string;
+  catalog : unit -> catalog;
   store : Session_store.t;
   attached : (string, attached) Hashtbl.t;
   mutable capabilities : capabilities;
@@ -523,12 +553,16 @@ type server = {
   mutable background_write : (Json.t -> unit) option;
   emit_mutex : Mutex.t;
   mutable next_request_id : int;
+  (* Notifications the original sends after the response
+     (available_commands_update / config_option_update on attach). *)
+  mutable after_response : Json.t list;
 }
 
 let create_server ?(version = default_version) ?(config_options = fun _ -> [])
-    ~turn () =
+    ?(catalog = fun () -> empty_catalog) ~turn () =
   {
     version;
+    catalog;
     store = Session_store.create_store ();
     attached = Hashtbl.create 16;
     capabilities = no_capabilities;
@@ -539,6 +573,7 @@ let create_server ?(version = default_version) ?(config_options = fun _ -> [])
     background_write = None;
     emit_mutex = Mutex.create ();
     next_request_id = 1;
+    after_response = [];
   }
 
 (* elicitation/create round trip (acp/elicitation.ts ask): only
@@ -1972,6 +2007,201 @@ let require_attached server session_id =
   | Some attached -> Ok attached
   | None -> Error (session_not_found session_id)
 
+
+(* config-option.ts configOptions: model select (sorted by
+   provider then name), effort select when the current model has
+   variants, mode select. Falls back to the injected seam when
+   no catalog is wired. *)
+let config_options_of server attached =
+  let catalog = server.catalog () in
+  if catalog.models = [] && catalog.modes = [] then
+    server.config_options attached
+  else
+    let session = attached.session in
+    let current =
+      match session.Session.model with
+      | Some model -> Some (model.Message.providerID, model.Message.id)
+      | None -> catalog.default_model
+    in
+    let advertised (provider, model) = provider ^ "/" ^ model in
+    let current_model =
+      Option.bind current (fun (provider, model) ->
+          List.find_opt
+            (fun (item : catalog_model) ->
+              item.provider_id = provider && item.model_id = model)
+            catalog.models)
+    in
+    let variants =
+      match current_model with Some item -> item.variants | None -> []
+    in
+    let current_variant =
+      match session.Session.model with
+      | Some model -> model.Message.variant
+      | None -> None
+    in
+    let select_variant =
+      match current_variant with
+      | Some variant when variant <> "default" && List.mem variant variants ->
+          variant
+      | _ -> "default"
+    in
+    let title_case variant =
+      String.split_on_char '_' variant
+      |> List.concat_map (String.split_on_char '-')
+      |> List.map (fun part ->
+             if part = "" then part
+             else
+               String.make 1 (Char.uppercase_ascii part.[0])
+               ^ String.sub part 1 (String.length part - 1))
+      |> String.concat " "
+    in
+    let sorted =
+      List.sort
+        (fun (a : catalog_model) (b : catalog_model) ->
+          match String.compare a.provider_id b.provider_id with
+          | 0 -> String.compare a.model_name b.model_name
+          | order -> order)
+        catalog.models
+    in
+    let model_option =
+      obj
+        [
+          ("id", str "model");
+          ("name", str "Model");
+          ("category", str "model");
+          ("type", str "select");
+          ( "currentValue",
+            str
+              (match current with
+              | Some ref -> advertised ref
+              | None -> "") );
+          ( "options",
+            arr
+              (List.map
+                 (fun (item : catalog_model) ->
+                   obj
+                     [
+                       ( "value",
+                         str (item.provider_id ^ "/" ^ item.model_id) );
+                       ( "name",
+                         str (item.provider_name ^ " / " ^ item.model_name)
+                       );
+                     ])
+                 sorted) );
+        ]
+    in
+    let effort_option =
+      if variants = [] then []
+      else
+        [
+          obj
+            [
+              ("id", str "effort");
+              ("name", str "Effort");
+              ( "description",
+                str "Available effort levels for this model" );
+              ("category", str "thought_level");
+              ("type", str "select");
+              ("currentValue", str select_variant);
+              ( "options",
+                arr
+                  (List.map
+                     (fun variant ->
+                       obj
+                         [
+                           ("value", str variant);
+                           ("name", str (title_case variant));
+                         ])
+                     (variants
+                     @ if List.mem "default" variants then []
+                       else [ "default" ])) );
+            ];
+        ]
+    in
+    let mode_option =
+      obj
+        [
+          ("id", str "mode");
+          ("name", str "Session Mode");
+          ("category", str "mode");
+          ("type", str "select");
+          ( "currentValue",
+            str
+              (match session.Session.agent with
+              | Some agent -> agent
+              | None -> Option.value catalog.default_mode ~default:"build")
+          );
+          ( "options",
+            arr
+              (List.map
+                 (fun (mode : catalog_mode) ->
+                   obj
+                     ([
+                        ("value", str mode.mode_id);
+                        ("name", str mode.mode_name);
+                      ]
+                     |> opt_field "description"
+                          (Option.map str mode.mode_description)))
+                 catalog.modes) );
+        ]
+    in
+    [ model_option ] @ effort_option @ [ mode_option ]
+
+let invalid_model ~provider_id ~model_id =
+  invalid_params
+    ~data:
+      (obj
+         [ ("providerId", str provider_id); ("modelId", str model_id) ])
+    ("model not found: " ^ model_id)
+
+let invalid_effort effort =
+  invalid_params
+    ~data:(obj [ ("effort", str effort) ])
+    ("effort not found: " ^ effort)
+
+let invalid_mode mode =
+  invalid_params
+    ~data:(obj [ ("mode", str mode) ])
+    ("mode not found: " ^ mode)
+
+
+(* sessions.ts attach: after new/load/resume/fork the client gets
+   available_commands_update then config_option_update. *)
+let queue_attach_updates server attached =
+  let catalog = server.catalog () in
+  if catalog.commands <> [] || catalog.models <> [] then begin
+    let session_id = attached.session.Session.id in
+    let commands =
+      catalog.commands @ [ ("compact", "Compact the session") ]
+    in
+    server.after_response <-
+      server.after_response
+      @ [
+          update_notification ~session_id
+            (obj
+               [
+                 ("sessionUpdate", str "available_commands_update");
+                 ( "availableCommands",
+                   arr
+                     (List.map
+                        (fun (name, description) ->
+                          obj
+                            [
+                              ("name", str name);
+                              ("description", str description);
+                            ])
+                        commands) );
+               ]);
+          update_notification ~session_id
+            (obj
+               [
+                 ("sessionUpdate", str "config_option_update");
+                 ( "configOptions",
+                   arr (config_options_of server attached) );
+               ]);
+        ]
+  end
+
 let additional_of params =
   Option.value (array_field "additionalDirectories" params) ~default:[]
   |> List.filter_map Json.as_string
@@ -1997,17 +2227,24 @@ let new_session server params =
   match session_params server params ~create:true with
   | Error e -> Error e
   | Ok attached ->
+      queue_attach_updates server attached;
       Ok
         (obj
            [
              ("sessionId", str attached.session.Session.id);
              ( "configOptions",
-               arr (server.config_options attached) );
+               arr (config_options_of server attached) );
            ])
 
 let get_existing server params =
   let session_id = Option.value (string_field "sessionId" params) ~default:"" in
   let cwd = Option.value (string_field "cwd" params) ~default:"" in
+  (* ACPClient.decodeSessionID: a non-"ses" id is an invalid
+     request on the sessionID field, before any lookup. *)
+  if
+    String.length session_id < 3 || String.sub session_id 0 3 <> "ses"
+  then Error (invalid_request ~field:"sessionID" "Invalid session ID")
+  else
   match parse_directories ~cwd (additional_of params) with
   | Error e -> Error e
   | Ok additional -> (
@@ -2038,13 +2275,15 @@ let load_session server ~emit params =
         (List.iter emit)
         (replay_pages ~compaction:server.capabilities.compaction
            ~cwd:attached.cwd attached.session);
-      Ok (obj [ ("configOptions", arr (server.config_options attached)) ])
+      queue_attach_updates server attached;
+      Ok (obj [ ("configOptions", arr (config_options_of server attached)) ])
 
 let resume_session server params =
   match get_existing server params with
   | Error e -> Error e
   | Ok attached ->
-      Ok (obj [ ("configOptions", arr (server.config_options attached)) ])
+      queue_attach_updates server attached;
+      Ok (obj [ ("configOptions", arr (config_options_of server attached)) ])
 
 (* session/fork: a new root session carrying a copy of the source
    history (fresh message ids, fork boundary recorded), inheriting
@@ -2092,11 +2331,12 @@ let fork_session server params =
           let attached =
             attach server forked source.cwd source.additional_directories
           in
+          queue_attach_updates server attached;
           Ok
             (obj
                [
                  ("sessionId", str forked.Session.id);
-                 ("configOptions", arr (server.config_options attached));
+                 ("configOptions", arr (config_options_of server attached));
                ]))
 
 let iso_of_ms ms =
@@ -2186,8 +2426,18 @@ let set_mode server params =
       match string_field "modeId" params with
       | None -> Error (invalid_request ~field:"modeId" "modeId is required")
       | Some mode ->
-          attached.session.Session.agent <- Some mode;
-          Ok (obj []))
+          let catalog = server.catalog () in
+          if
+            catalog.modes <> []
+            && not
+                 (List.exists
+                    (fun (item : catalog_mode) -> item.mode_id = mode)
+                    catalog.modes)
+          then Error (invalid_mode mode)
+          else begin
+            attached.session.Session.agent <- Some mode;
+            Ok (obj [])
+          end)
 
 let set_config_option server params =
   let session_id = Option.value (string_field "sessionId" params) ~default:"" in
@@ -2198,10 +2448,92 @@ let set_config_option server params =
         Option.value (string_field "configId" params) ~default:""
       in
       match field "value" params with
-      | Some (Json.String _) ->
-          Ok
-            (obj
-               [ ("configOptions", arr (server.config_options attached)) ])
+      | Some (Json.String value) -> (
+          (* config-option.ts resolveChange *)
+          let catalog = server.catalog () in
+          let session = attached.session in
+          let reply () =
+            Ok
+              (obj
+                 [ ("configOptions", arr (config_options_of server attached)) ])
+          in
+          if catalog.models = [] && catalog.modes = [] then reply ()
+          else
+            match config_id with
+            | "model" -> (
+                let provider_id, model_id =
+                  match String.index_opt value '/' with
+                  | Some index ->
+                      ( String.sub value 0 index,
+                        String.sub value (index + 1)
+                          (String.length value - index - 1) )
+                  | None -> (value, "")
+                in
+                match
+                  List.find_opt
+                    (fun (item : catalog_model) ->
+                      item.provider_id = provider_id
+                      && item.model_id = model_id)
+                    catalog.models
+                with
+                | None ->
+                    Error (invalid_model ~provider_id ~model_id:value)
+                | Some _ ->
+                    let variant =
+                      match session.Session.model with
+                      | Some model
+                        when model.Message.providerID = provider_id
+                             && model.Message.id = model_id ->
+                          model.Message.variant
+                      | _ -> None
+                    in
+                    session.Session.model <-
+                      Some
+                        {
+                          Message.id = model_id;
+                          providerID = provider_id;
+                          variant;
+                        };
+                    reply ())
+            | "effort" -> (
+                let current =
+                  match session.Session.model with
+                  | Some model ->
+                      Some (model.Message.providerID, model.Message.id)
+                  | None -> catalog.default_model
+                in
+                let item =
+                  Option.bind current (fun (provider, model) ->
+                      List.find_opt
+                        (fun (entry : catalog_model) ->
+                          entry.provider_id = provider
+                          && entry.model_id = model)
+                        catalog.models)
+                in
+                match (current, item) with
+                | Some (provider, model), Some entry
+                  when value = "default"
+                       || List.mem value entry.variants ->
+                    session.Session.model <-
+                      Some
+                        {
+                          Message.id = model;
+                          providerID = provider;
+                          variant = Some value;
+                        };
+                    reply ()
+                | _ -> Error (invalid_effort value))
+            | "mode" ->
+                if
+                  List.exists
+                    (fun (item : catalog_mode) -> item.mode_id = value)
+                    catalog.modes
+                then begin
+                  session.Session.agent <- Some value;
+                  reply ()
+                end
+                else Error (invalid_mode value)
+            | _ -> Error (unknown_config_option config_id))
       | _ -> Error (unknown_config_option config_id))
 
 let prompt server ~emit params =
@@ -2248,8 +2580,8 @@ let error_response id error =
 let method_not_found method_ =
   {
     code = -32601;
-    message = "Method not found: " ^ method_;
-    data = obj [];
+    message = "\"Method not found\": " ^ method_;
+    data = obj [ ("method", str method_) ];
   }
 
 (* Handle one decoded message. Returns response lines to write, in
@@ -2316,7 +2648,9 @@ let handle server message =
         | Ok result -> result_response id result
         | Error error -> error_response id error
       in
-      List.rev !notifications @ [ response ]
+      let after = server.after_response in
+      server.after_response <- [];
+      List.rev !notifications @ [ response ] @ after
 
 let handle_line server line =
   let trimmed = String.trim line in

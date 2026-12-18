@@ -931,6 +931,21 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
           match prepare_files ~directory options.files with
           | Error message -> fail message
           | Ok file_parts -> (
+              (* The sessionID schema (string starting with "ses")
+                 is validated by the session create/get route after
+                 message/file preparation and before model/agent
+                 resolution; an empty id fails on the create "id"
+                 field instead. *)
+              match options.session with
+              | Some session_id
+                when String.length session_id < 3
+                     || String.sub session_id 0 3 <> "ses" ->
+                  fail
+                    (Printf.sprintf
+                       "Expected a string starting with \"ses\"\n  at \
+                        [\"%s\"]"
+                       (if session_id = "" then "id" else "sessionID"))
+              | _ -> (
               let explicit_model =
                 match options.model with
                 | None -> Ok None
@@ -1430,7 +1445,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                   ~now:(Message.time_created idle_message)
                                   ~outcome:"succeeded" ~reason:"user";
                                 base_outcome
-                              end))))))
+                              end)))))))
 
 (* Convenience for cli wiring: parse then execute; parse
    failures are reported like run errors (help display stays in
