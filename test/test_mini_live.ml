@@ -93,7 +93,7 @@ let () =
   let state = L.on_turn_event state finish_event in
   let state, next, _ = L.finish_turn state in
   assert (match next with Some p -> p.Mini_service.shell | None -> false);
-  assert (contains (render state) "› git status");
+  assert (contains (render state) "$ git status");
   (* permission blocker replaces the footer during ask *)
   let session = Session.create "ses_perm" in
   let seen_footer = ref "" in

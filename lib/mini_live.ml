@@ -68,6 +68,7 @@ type action =
   | New_session
   | Compact
   | Settings
+  | Editor
   | Interrupt
   | Clear_screen
   | Command_palette
@@ -358,6 +359,19 @@ let interrupt_turn state =
 (* --- submit / queue --- *)
 
 let submit_text state ?delivery ?(shell = false) text =
+  (* /settings and /editor are local footer actions, never model
+     prompts (footer.prompt.tsx slash actions). *)
+  if
+    (not shell)
+    && (Mini.is_settings_command text || Mini.is_editor_command text)
+  then
+    let mini =
+      { state.mini with Mini.input = text; cursor = 0; mode = Mini.Normal }
+    in
+    let mini, _ = Mini.submit mini in
+    ( { state with mini },
+      if Mini.is_settings_command text then Settings else Editor )
+  else
   let prompt = Mini_service.prompt ~shell ?delivery text in
   match Mini_service.submit_decision state.queue prompt with
   | Mini_service.Ignore ->
@@ -714,6 +728,7 @@ let step_key state key =
            | Mini.New_session -> (state, New_session)
            | Mini.Compact -> (state, Compact)
            | Mini.Settings -> (state, Settings)
+           | Mini.Editor -> (state, Editor)
            | Mini.Interrupt ->
                let state, _next = interrupt_turn state in
                (state, Interrupt)

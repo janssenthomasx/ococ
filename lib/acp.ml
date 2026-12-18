@@ -3040,7 +3040,10 @@ let serve_stdio server ?(input = stdin) ?(output = stdout) () =
      main loop for input lines. *)
   let inbox_mutex = Mutex.create () in
   let inbox_ready = Condition.create () in
-  let inbox : Json.t Queue.t = Queue.create () in
+  (* Parse errors queue in input order too: writing them from the
+     reader thread let a later malformed line overtake responses
+     to earlier requests still being dispatched. *)
+  let inbox : (Json.t, unit) result Queue.t = Queue.create () in
   let waiters : (int, (Json.t, rpc_error) result option ref) Hashtbl.t =
     Hashtbl.create 8
   in
@@ -3099,14 +3102,16 @@ let serve_stdio server ?(input = stdin) ?(output = stdout) () =
                      | None -> false)
                  | _ -> false
                in
-               if not routed then Queue.add message inbox;
+               if not routed then Queue.add (Ok message) inbox;
                Condition.broadcast inbox_ready;
                Mutex.unlock inbox_mutex)
            | Error _ ->
-               if String.trim line <> "" then
-                 write
-                   (error_response Json.Null
-                      { code = -32700; message = "Parse error"; data = obj [] }));
+               if String.trim line <> "" then begin
+                 Mutex.lock inbox_mutex;
+                 Queue.add (Error ()) inbox;
+                 Condition.broadcast inbox_ready;
+                 Mutex.unlock inbox_mutex
+               end);
           go ())
     in
     go ()
@@ -3151,7 +3156,12 @@ let serve_stdio server ?(input = stdin) ?(output = stdout) () =
     Mutex.unlock inbox_mutex;
     match message with
     | None -> ()
-    | Some message ->
+    | Some (Error ()) ->
+        write
+          (error_response Json.Null
+             { code = -32700; message = "Parse error"; data = obj [] });
+        loop ()
+    | Some (Ok message) ->
         List.iter write (handle server message);
         loop ()
   in

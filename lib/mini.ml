@@ -30,6 +30,7 @@ type options = {
   footer_show : bool;
   splash_show : bool;
   show_timing : bool;
+  demo : bool;
 }
 
 let default_options =
@@ -48,6 +49,7 @@ let default_options =
     footer_show = true;
     splash_show = true;
     show_timing = false;
+    demo = false;
   }
 
 let default_replay_limit = 200
@@ -664,6 +666,7 @@ type action =
   | New_session
   | Compact
   | Settings
+  | Editor
   | Interrupt
   | Clear_screen
   | Command_palette
@@ -712,6 +715,8 @@ let submit state =
   else if state.mode <> Shell && is_exit_command text then (state, Exit)
   else if state.mode <> Shell && is_settings_command text then
     ({ state with input = ""; cursor = 0 }, Settings)
+  else if state.mode <> Shell && is_editor_command text then
+    ({ state with input = ""; cursor = 0 }, Editor)
   else if state.mode <> Shell && is_new_command text then begin
     (* /new creates a fresh session (new id, empty history); the
        old session keeps its history in the store. Clearing the
@@ -741,6 +746,25 @@ let submit state =
   else if state.mode <> Shell && is_compact_command text then
     ( push_history { state with input = ""; cursor = 0 } text,
       Compact )
+  else if state.mode = Shell then
+    (* Shell turns are not user prompts: no add_user (the command
+       must never reach the model as a prompt); scrollback shows
+       "$ cmd" (tool.ts shell start body), output stays in the
+       Shell message (shell_output defaults to hide). *)
+    let state =
+      push_history
+        {
+          state with
+          input = "";
+          cursor = 0;
+          first = false;
+          notice = "";
+          mode = Normal;
+          entries = state.entries @ [ { kind = System; text = "$ " ^ text } ];
+        }
+        text
+    in
+    (state, Shell_submit text)
   else begin
     Session.add_user state.session text;
     let state =
@@ -755,9 +779,7 @@ let submit state =
         }
         text
     in
-    if state.mode = Shell then
-      ({ state with mode = Normal }, Shell_submit text)
-    else (state, Submit text)
+    (state, Submit text)
   end
 
 let request_exit state =
@@ -777,7 +799,7 @@ let step state key =
         let chars = codepoints state.input in
         let kept = List.filteri (fun i _ -> i <> state.cursor) chars in
         ({ state with input = String.concat "" kept }, Continue)
-      else request_exit state
+      else (state, Continue)
   | Ctrl_l -> (state, Clear_screen)
   | Ctrl_p -> (state, Command_palette)
   | Ctrl_t -> (state, Variant_cycle)

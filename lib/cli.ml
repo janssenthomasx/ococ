@@ -10127,8 +10127,29 @@ let run_command args =
           }
         in
         let directory = Sys.getcwd () in
+        (* run.ts order: fork/worktree validation, merged message,
+           and file preparation all fail before execute() creates
+           a worktree or resolves the session target; errors go
+           through reportRunError (json line on stdout under
+           --format json, red UI error otherwise). *)
+        let preflight =
+          match Run_cmd.validate options with
+          | Error _ as error -> error
+          | Ok () -> (
+              match Run_cmd.prepare_message options piped with
+              | Error _ as error -> error
+              | Ok _ -> (
+                  match
+                    Run_cmd.prepare_files ~directory options.Run_cmd.files
+                  with
+                  | Error _ as error -> error
+                  | Ok _ -> Ok ()))
+        in
         let worktree_directory =
-          match options.Run_cmd.worktree with
+          match preflight with
+          | Error _ as error -> error
+          | Ok () -> (
+              match options.Run_cmd.worktree with
           | None -> Ok directory
           | Some worktree ->
               let wiring, project = worktree_wiring ctx ~directory in
@@ -10144,12 +10165,13 @@ let run_command args =
                | Ok location ->
                    print_endline (Worktree_wire.run_line location.root);
                    Ok location.directory
-               | Error error -> Error (Worktree.error_message error))
+               | Error error -> Error (Worktree.error_message error)))
         in
         let outcome =
           match worktree_directory with
           | Error message ->
-              prerr_endline ("Error: " ^ message);
+              Run_cmd.report_error ~sink ~format:options.Run_cmd.format
+                message;
               {
                 Run_cmd.exit_code = 1;
                 session_id = None;
@@ -10382,6 +10404,102 @@ let mini_live_terminal ctx ~options session =
                       { (!state).Mini_live.mini with Mini.agent = next ids };
                   }
           in
+
+          (* Shell turn (runtime.queue.ts): execute locally, record
+             a Shell message (never a user prompt), settle phase.
+             Output is stored on the message; scrollback shows
+             "$ cmd" only (shell_output defaults to hide). *)
+          let run_shell_text command =
+            let directory =
+              (!state).Mini_live.mini.Mini.session.Session.location
+                .Session.directory
+            in
+            let output, exit_code =
+              try
+                let ic, oc, ec =
+                  Unix.open_process_full
+                    (Printf.sprintf "cd %s && exec %s"
+                       (Filename.quote directory) command)
+                    (Unix.environment ())
+                in
+                close_out oc;
+                let buf = Buffer.create 4096 in
+                (try
+                   while true do
+                     Buffer.add_channel buf ic 4096
+                   done
+                 with End_of_file -> ());
+                let err_buf = Buffer.create 1024 in
+                (try
+                   while true do
+                     Buffer.add_channel err_buf ec 4096
+                   done
+                 with End_of_file -> ());
+                let status = Unix.close_process_full (ic, oc, ec) in
+                let code =
+                  match status with
+                  | Unix.WEXITED code -> code
+                  | Unix.WSIGNALED signal -> 128 + signal
+                  | Unix.WSTOPPED signal -> 128 + signal
+                in
+                (Buffer.contents buf ^ Buffer.contents err_buf, code)
+              with Unix.Unix_error (error, _, _) ->
+                (Unix.error_message error, 1)
+            in
+            let session = (!state).Mini_live.mini.Mini.session in
+            ignore
+              (Session.add_message session
+                 (Message.shell
+                    ~shellID:("shl_" ^ Message.Identifier.ascending ())
+                    ~command
+                    ~status:(if exit_code = 0 then "exited" else "exited")
+                    ~exit:(float_of_int exit_code)
+                    ~output:
+                      {
+                        Message.output;
+                        cursor = String.length output;
+                        size = String.length output;
+                        truncated = false;
+                      }
+                    ~time_completed:(Message.now_ms ()) ()));
+            persist_session ctx session;
+            state :=
+              {
+                !state with
+                Mini_live.mini =
+                  {
+                    (!state).Mini_live.mini with
+                    Mini.phase = Mini.Idle;
+                    status = "";
+                    mode = Mini.Normal;
+                  };
+                queue = Mini_service.finish_active (!state).Mini_live.queue;
+              };
+            paint ()
+          in
+          let show_settings () =
+            (* footer.command.tsx settings body rows; the panel is
+               a notice entry until the footer menu lands. *)
+            let mini = (!state).Mini_live.mini in
+            state :=
+              {
+                !state with
+                Mini_live.mini =
+                  {
+                    mini with
+                    Mini.entries =
+                      mini.Mini.entries
+                      @ [
+                          {
+                            Mini.kind = Mini.System;
+                            text =
+                              "Settings\nverbosity quiet\nthinking hide\ntools hide\nshell_output hide\nturn_summary show";
+                          };
+                        ];
+                  };
+              };
+            paint ()
+          in
           let original = Unix.tcgetattr input_fd in
           let raw =
             {
@@ -10401,11 +10519,91 @@ let mini_live_terminal ctx ~options session =
             close_input ()
           in
           let exit_now = ref false in
+
+          let open_editor () =
+            let editor =
+              match Sys.getenv_opt "VISUAL" with
+              | Some editor when editor <> "" -> editor
+              | _ -> (
+                  match Sys.getenv_opt "EDITOR" with
+                  | Some editor when editor <> "" -> editor
+                  | _ -> "vi")
+            in
+            let file = Filename.temp_file "opencode-mini" ".md" in
+            let draft = (!state).Mini_live.mini.Mini.input in
+            (try
+               let oc = open_out file in
+               output_string oc draft;
+               close_out oc;
+               Unix.tcsetattr input_fd Unix.TCSANOW original;
+               let code =
+                 Sys.command
+                   (editor ^ " " ^ Filename.quote file)
+               in
+               Unix.tcsetattr input_fd Unix.TCSANOW raw;
+               if code = 0 then begin
+                 let ic = open_in file in
+                 let text =
+                   really_input_string ic (in_channel_length ic)
+                 in
+                 close_in ic;
+                 let text =
+                   if
+                     String.length text > 0
+                     && text.[String.length text - 1] = '\n'
+                   then String.sub text 0 (String.length text - 1)
+                   else text
+                 in
+                 let mini = (!state).Mini_live.mini in
+                 state :=
+                   {
+                     !state with
+                     Mini_live.mini =
+                       {
+                         mini with
+                         Mini.input = text;
+                         cursor =
+                           List.length (Mini.codepoints text);
+                       };
+                   }
+               end
+               else
+                 state :=
+                   {
+                     !state with
+                     Mini_live.mini =
+                       {
+                         (!state).Mini_live.mini with
+                         Mini.notice = "failed to open editor";
+                       };
+                   }
+             with _ ->
+               (try Unix.tcsetattr input_fd Unix.TCSANOW raw with _ -> ());
+               state :=
+                 {
+                   !state with
+                   Mini_live.mini =
+                     {
+                       (!state).Mini_live.mini with
+                       Mini.notice = "failed to open editor";
+                     };
+                 });
+            (try Sys.remove file with _ -> ());
+            frame_height := 0;
+            paint ()
+          in
+          let handle_local_action = function
+            | Mini_live.Exit -> exit_now := true
+            | Mini_live.Settings -> show_settings ()
+            | Mini_live.Editor -> open_editor ()
+            | Mini_live.Shell_submit command -> run_shell_text command
+            | _ -> ()
+          in
           (try
              paint ();
              (match initial with
               | Some text when String.trim text <> "" ->
-                  if run_text text = Mini_live.Exit then exit_now := true
+                  handle_local_action (run_text text)
               | _ -> ());
              while not !exit_now do
                let key = Mini.read_key input_fd in
@@ -10423,7 +10621,7 @@ let mini_live_terminal ctx ~options session =
                      Mini_live.mini =
                        { mini with Mini.input = ""; cursor = 0 };
                    };
-                 if run_text text = Mini_live.Exit then exit_now := true
+                 handle_local_action (run_text text)
                end
                else begin
                  let next, action = Mini_live.step_key !state key in
@@ -10435,6 +10633,10 @@ let mini_live_terminal ctx ~options session =
                       printed := 0;
                       frame_height := 0
                   | Mini_live.Agent_cycle -> cycle_agent ()
+                  | Mini_live.Shell_submit command ->
+                      run_shell_text command
+                  | Mini_live.Settings -> show_settings ()
+                  | Mini_live.Editor -> open_editor ()
                   | Mini_live.New_session ->
                       printed := 0;
                       frame_height := 0;
@@ -10476,7 +10678,10 @@ let mini_command args =
             ("-p", "--prompt");
           ]
         ~bool_flags:
-          [ "--continue"; "-c"; "--fork"; "--replay"; "--no-replay" ]
+          [
+            "--continue"; "-c"; "--fork"; "--replay"; "--no-replay";
+            "--demo";
+          ]
         args
     with
     | Error message -> error_exit mini_help message
@@ -10592,6 +10797,7 @@ let mini_command args =
                    prompt = value_of parsed "--prompt";
                    directory = Sys.getcwd ();
                    version;
+                   demo = has_bool parsed "--demo";
                  }
                in
                let code = mini_live_terminal ctx ~options session in
