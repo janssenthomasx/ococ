@@ -1175,7 +1175,7 @@ let tick ?(now = Unix.gettimeofday ()) state =
    every history message plus the live turn, unsliced. The app
    layer windows these by its independent transcript scroll
    offset; [render_lines] below keeps the sticky-bottom slice. *)
-let transcript_lines ?color ~width ~height state =
+let transcript_lines ?color ?diff_view ~width ~height state =
   let width = max 1 width and height = max 1 height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
@@ -1191,7 +1191,7 @@ let transcript_lines ?color ~width ~height state =
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
       ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups
-      ~frame:(state.frame / 2) ~width history
+      ~frame:(state.frame / 2) ?diff_view ~width history
     |> fun history_lines ->
     List.rev_append (List.rev history_lines)
       (match live_message state with
@@ -1203,7 +1203,7 @@ let transcript_lines ?color ~width ~height state =
              Tui_message.message_lines ~color ~theme:tui.theme
                ~thinking:
                  (if tui.thinking_show then Tui_message.Show else Hide)
-               ~frame:(state.frame / 2) ~width message
+               ~frame:(state.frame / 2) ?diff_view ~width message
            in
            (* no trailing spinner row: the only running animation
               outside thinking/tool headers is the prompt footer
@@ -1214,7 +1214,7 @@ let transcript_lines ?color ~width ~height state =
    line: metrics/scrollbar ask per frame, and building the full
    line list just to count it churned tens of MB on long
    sessions. Same total as [transcript_lines] length. *)
-let transcript_total ?color ~width ~height state =
+let transcript_total ?color ?diff_view ~width ~height state =
   let width = max 1 width and height = max 1 height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
@@ -1231,7 +1231,7 @@ let transcript_total ?color ~width ~height state =
         ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
         ~tps:tui.tps_show
         ~expanded_groups:state.expanded_reasoning_groups
-        ~frame:(state.frame / 2) ~width ~height:0 ~offset:(Some 0)
+        ~frame:(state.frame / 2) ?diff_view ~width ~height:0 ~offset:(Some 0)
         history
     in
     let live_len =
@@ -1242,7 +1242,7 @@ let transcript_total ?color ~width ~height state =
             Tui_message.message_lines ~color ~theme:tui.theme
               ~thinking:
                 (if tui.thinking_show then Tui_message.Show else Hide)
-              ~frame:(state.frame / 2) ~width message
+              ~frame:(state.frame / 2) ?diff_view ~width message
           in
           max 0 (List.length lines - 1)
     in
@@ -1252,7 +1252,7 @@ let transcript_total ?color ~width ~height state =
    sliced to [height] by [offset] (None = sticky bottom) and
    padded when short. Only visible history lines are
    concatenated, so frame cost stays flat as history grows. *)
-let transcript_body_window ?color ?copied_id ~width ~height ~offset state =
+let transcript_body_window ?color ?copied_id ?diff_view ~width ~height ~offset state =
   let width = max 1 width and height = max 0 height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
@@ -1264,7 +1264,7 @@ let transcript_body_window ?color ?copied_id ~width ~height ~offset state =
         let lines =
           Tui_message.message_lines ~color ~theme:tui.theme
             ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
-            ~frame:state.frame ~width message
+            ~frame:state.frame ?diff_view ~width message
         in
         List.filteri (fun i _ -> i < List.length lines - 1) lines
         @ [
@@ -1283,7 +1283,7 @@ let transcript_body_window ?color ?copied_id ~width ~height ~offset state =
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
       ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups ~frame:state.frame
-      ~copy_icons:true ?copied_id
+      ~copy_icons:true ?copied_id ?diff_view
       ~width ~height:(height + List.length live)
       ~offset:
         (match offset with

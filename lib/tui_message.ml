@@ -1079,34 +1079,56 @@ type diff_row =
 
 let parse_diff patch =
   let old_no = ref 0 and new_no = ref 0 in
+  (* remaining old/new rows in the current hunk: a bare empty
+     line inside a hunk is a blank context line (opentui counts
+     it, util/diff splitRows), while the empty tail after the
+     final newline is not a row *)
+  let old_left = ref 0 and new_left = ref 0 in
   String.split_on_char '\n' patch
   |> filter_map_tail (fun line ->
          if starts_with "@@ " line || starts_with "@@-" line then begin
-           (* @@ -a,b +c,d @@ *)
+           (* @@ -a,b +c,d @@ (counts default to 1) *)
            let scan marker =
              match String.index_opt line marker with
-             | None -> 0
+             | None -> (0, 1)
              | Some i ->
                  let rec digits j acc =
                    if j < String.length line && line.[j] >= '0'
                       && line.[j] <= '9'
                    then digits (j + 1) ((acc * 10) + Char.code line.[j] - 48)
-                   else acc
+                   else (acc, j)
                  in
-                 digits (i + 1) 0
+                 let start, j = digits (i + 1) 0 in
+                 if j < String.length line && line.[j] = ',' then
+                   (start, fst (digits (j + 1) 0))
+                 else (start, 1)
            in
-           old_no := scan '-';
-           new_no := scan '+';
+           let old_start, old_count = scan '-' in
+           let new_start, new_count = scan '+' in
+           old_no := old_start;
+           new_no := new_start;
+           old_left := old_count;
+           new_left := new_count;
            Some (Hunk line)
          end
-         else if starts_with "+++ " line || starts_with "--- " line
-                 || starts_with "diff --git " line
-                 || starts_with "index " line
-                 || starts_with "\\ " line
-         then Some (Meta line)
+         else if
+           (* file headers are not diff rows: DiffRenderable
+              renders hunks only *)
+           starts_with "+++ " line || starts_with "--- " line
+           || starts_with "diff --git " line
+           || starts_with "index " line
+           || starts_with "new file" line
+           || starts_with "deleted file" line
+           || starts_with "old mode" line || starts_with "new mode" line
+           || starts_with "similarity " line
+           || starts_with "rename " line || starts_with "copy " line
+           || starts_with "Binary files" line
+           || starts_with "\\ " line
+         then None
          else if starts_with "+" line then begin
            let row = Added (!new_no, String.sub line 1 (String.length line - 1)) in
            incr new_no;
+           decr new_left;
            Some row
          end
          else if starts_with "-" line then begin
@@ -1114,9 +1136,10 @@ let parse_diff patch =
              Removed (!old_no, String.sub line 1 (String.length line - 1))
            in
            incr old_no;
+           decr old_left;
            Some row
          end
-         else if line = "" then None
+         else if line = "" && !old_left <= 0 && !new_left <= 0 then None
          else begin
            let text =
              if starts_with " " line then
@@ -1126,6 +1149,8 @@ let parse_diff patch =
            let row = Context (!old_no, !new_no, text) in
            incr old_no;
            incr new_no;
+           decr old_left;
+           decr new_left;
            Some row
          end)
 
@@ -1219,20 +1244,25 @@ let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
           (Tui_theme.style ~enabled:color ~bg:d.background_context
              (String.make half ' '))
       in
+      let context_cell no text =
+        cell " " text d.text_context d.background_context d.text_context
+          no d.background_context
+      in
       let rec go acc = function
         | [] -> List.rev acc
-        | Removed _ :: _ as rows ->
-            let rec take_removed acc = function
+        | (Removed _ | Added _) :: _ as rows ->
+            (* one change run (util/diff splitRows groups any
+               +/- run): removed pair line-by-line with added,
+               shorter side blank; an added-only run leaves the
+               left column blank *)
+            let rec take removed added = function
               | Removed (no, text) :: rest ->
-                  take_removed ((no, text) :: acc) rest
-              | rest -> (List.rev acc, rest)
+                  take ((no, text) :: removed) added rest
+              | Added (no, text) :: rest ->
+                  take removed ((no, text) :: added) rest
+              | rest -> (List.rev removed, List.rev added, rest)
             in
-            let removed, rest = take_removed [] rows in
-            let rec take_added acc = function
-              | Added (no, text) :: rest -> take_added ((no, text) :: acc) rest
-              | rest -> (List.rev acc, rest)
-            in
-            let added, rest = take_added [] rest in
+            let removed, added, rest = take [] [] rows in
             let count = max (List.length removed) (List.length added) in
             let paired =
               List.init count (fun i ->
@@ -1254,6 +1284,13 @@ let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
                   left ^ right)
             in
             go (List.rev_append paired acc) rest
+        | Context (old_no, new_no, text) :: rest ->
+            (* context appears in both columns, each with its
+               own line number *)
+            go
+              ((context_cell old_no text ^ context_cell new_no text)
+              :: acc)
+              rest
         | row :: rest -> go (unified_row row :: acc) rest
       in
       go [] rows
@@ -1618,8 +1655,17 @@ let metadata_files metadata =
   | _ -> []
 
 let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
-    ?(animations = true) ?(frame = 0) ?(error_expanded = false) ~width
+    ?(animations = true) ?(frame = 0) ?(error_expanded = false)
+    ?(diff_view = Auto) ~width
     (part : Message.assistant_content) =
+  (* Edit view: config diffs.view, auto = split when the full
+     session width > 120 (routes/session/index.tsx), not the
+     diff pane width *)
+  let diff_view =
+    match diff_view with
+    | Auto -> if width > 120 then Split else Unified
+    | view -> view
+  in
   match part with
   | Message.Tool { name; state; _ } ->
       let input = tool_input state in
@@ -1785,7 +1831,8 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                  match path with Some p -> p | None -> opt (str "path")
                in
                let diff =
-                 diff_lines ~color ~theme ~width:(max 1 (width - 7)) patch
+                 diff_lines ~color ~theme ~view:diff_view
+                   ~width:(max 1 (width - 7)) patch
                  |> map_tail (fun l -> ("", l))
                in
                (* visible width already accounted inside diff_lines *)
@@ -1821,7 +1868,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                files
                |> concat_map_tail (fun (path, patch) ->
                       let diff =
-                        diff_lines ~color ~theme
+                        diff_lines ~color ~theme ~view:diff_view
                           ~width:(max 1 (width - 7)) patch
                         |> map_tail (fun l ->
                                (String.make (max 0 (width - 5)) ' ', l))
@@ -1969,7 +2016,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                     in
                     let body =
                       if st <> "deleted" && contains patch "@@" then
-                        diff_lines ~color ~theme
+                        diff_lines ~color ~theme ~view:diff_view
                           ~width:(max 1 (width - 7)) patch
                         |> map_tail (fun l ->
                                (String.make (max 0 (width - 5)) ' ', l))
@@ -2268,7 +2315,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
     ?(expanded_groups = []) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
-    ?duration ?tokens_per_second ?copy_icon ~width (message : Message.t) =
+    ?duration ?tokens_per_second ?copy_icon ?diff_view ~width (message : Message.t) =
   match message with
   | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
   | Message.Assistant { content; base; time_completed; _ } ->
@@ -2315,7 +2362,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
               tail
         | (Message.Tool _ as part) :: tail ->
             render (index + 1)
-              (tool_part_lines ~color ~theme ~animations ~frame ~width part
+              (tool_part_lines ~color ~theme ~animations ~frame ?diff_view ~width part
               :: acc)
               tail
         | Message.Compaction_part _ :: tail -> render (index + 1) acc tail
@@ -2535,7 +2582,7 @@ let message_cache_id = Message.id
 let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
     ?expanded_reasoning
     ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?(copy_icons = false) ?copied_id ~width messages =
+    ?model_name ?duration ?(copy_icons = false) ?copied_id ?diff_view ~width messages =
   let thinking_mode = Option.value thinking ~default:Hide in
   (* Global grouping: an assistant message ending in reasoning
      followed by one starting with reasoning is one group; render
@@ -2594,6 +2641,11 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
       (Option.value agent_index ~default:0)
       (Option.value model_name ~default:"")
       (match duration with Some d -> string_of_int d | None -> "")
+      ^ "|"
+      ^ (match diff_view with
+         | Some Split -> "split"
+         | Some Unified -> "unified"
+         | _ -> "auto")
   in
   let metrics = turn_metrics_map messages in
   let metric_of message =
@@ -2620,7 +2672,7 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
     message_lines ?color ?theme ?thinking ~tps ?expanded_reasoning
       ~expanded_groups ?markdown ?animations ?frame ?agent_index
       ?model_name ?duration ?tokens_per_second
-      ?copy_icon:(copy_icon_of message) ~width message
+      ?copy_icon:(copy_icon_of message) ?diff_view ~width message
   in
   messages
   |> map_tail (fun message ->
@@ -2671,10 +2723,10 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
 
 let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ~width messages =
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages =
   message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ~width messages
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages
   |> map_tail snd
 
 (* (message id, footer row) for every assistant chunk, rows
@@ -2683,11 +2735,11 @@ let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
    glyph back to its message with this. *)
 let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ~width messages =
+    ?model_name ?duration ?diff_view ~width messages =
   let chunks =
     message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ~copy_icons:true ~width messages
+      ?model_name ?duration ~copy_icons:true ?diff_view ~width messages
   in
   let _, rows =
     List.fold_left
@@ -2705,10 +2757,10 @@ let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
 
 let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ~width messages =
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages =
   message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ~width messages
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages
   |> concat_map_tail (fun lines -> append_tail lines [ "" ])
 
 (* Window over the chunk stream (each chunk followed by one
@@ -2719,12 +2771,12 @@ let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
 let render_messages_window ?color ?theme ?thinking ?tps
     ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ~width ~height ~offset
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width ~height ~offset
     messages =
   let chunks =
     message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ?copy_icons ?copied_id ~width messages
+      ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages
   in
   let total =
     List.fold_left (fun acc lines -> acc + List.length lines + 1) 0 chunks

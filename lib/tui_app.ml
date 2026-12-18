@@ -384,6 +384,25 @@ let toast_active state = state.toast_queue.Tui_screens.current <> None
 
 let width state = state.live.app.width
 let height state = state.live.app.height
+
+(* config diffs.view (routes/session Edit + permission): the
+   string setting, plus the transcript enum form *)
+let diff_view_setting state =
+  match
+    state.settings_stored
+      (List.find
+         (fun (setting : Tui_dialogs.setting) ->
+           setting.path = [ "diffs"; "view" ])
+         Tui_dialogs.settings)
+  with
+  | Some (Tui_dialogs.SString value) -> value
+  | _ -> "auto"
+
+let diff_view_of_setting state =
+  match diff_view_setting state with
+  | "split" -> Tui_message.Split
+  | "unified" -> Tui_message.Unified
+  | _ -> Tui_message.Auto
 let is_running state = Tui_live.is_running state.live
 
 let leader_pending state =
@@ -890,7 +909,17 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       diff_single = false;
       diff_expanded = [];
       diff_hunk = None;
-      diff_view = "split";
+      diff_view =
+        (* diff-viewer view(): stored preference, else split *)
+        (match
+           settings_stored
+             (List.find
+                (fun (setting : Tui_dialogs.setting) ->
+                  setting.path = [ "diffs"; "view" ])
+                Tui_dialogs.settings)
+         with
+         | Some (Tui_dialogs.SString "unified") -> "unified"
+         | _ -> "split");
       diff_help = false;
       diff_g_pending = false;
       diff_base_status = `Idle;
@@ -1835,7 +1864,9 @@ let transcript_metrics state =
   let height = height state in
   (* body window total includes the leading pad row *)
   let total =
-    1 + Tui_live.transcript_total ~width ~height state.live
+    1
+    + Tui_live.transcript_total ~diff_view:(diff_view_of_setting state)
+        ~width ~height state.live
   in
   let strip = if (layout state).tabs_horizontal then 1 else 0 in
   let view =
@@ -1881,7 +1912,8 @@ let message_line_offset state message_id =
         else
           let lines =
             Tui_message.message_lines ~color:tui.Tui.color_enabled
-              ~theme:tui.Tui.theme ~frame:(state.live.frame / 2) ~width message
+              ~theme:tui.Tui.theme ~frame:(state.live.frame / 2)
+              ~diff_view:(diff_view_of_setting state) ~width message
           in
           go (offset + List.length lines + 1) rest
   in
@@ -5782,17 +5814,6 @@ let form_mouse_step state kind ~x ~y =
                  | None -> (state, None)))
          | _ -> (state, None))
 
-let diff_view_setting state =
-  match
-    state.settings_stored
-      (List.find
-         (fun (setting : Tui_dialogs.setting) ->
-           setting.path = [ "diffs"; "view" ])
-         Tui_dialogs.settings)
-  with
-  | Some (Tui_dialogs.SString value) -> value
-  | _ -> "auto"
-
 let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
      computing it unconditionally rendered the whole transcript
@@ -6105,7 +6126,8 @@ let content_lines_inner ?color ~width ~height state =
       let body_height = max 0 (height - List.length bottom) in
       let body =
         Tui_live.transcript_body_window ?color
-          ?copied_id:(Option.map fst state.copy_icon_copied) ~width
+          ?copied_id:(Option.map fst state.copy_icon_copied)
+          ~diff_view:(diff_view_of_setting state) ~width
           ~height:body_height ~offset:state.transcript_offset state.live
       in
       overlay_autocomplete
@@ -6152,26 +6174,100 @@ let diff_visible_files state =
 (* Retained across Review panel toggles/frames: recomputing the
    whole diff body every frame made open/close spike on large
    diffs (2.6.1 #72027 class). Keyed by physical identity of the
-   file list plus the visible/reviewed selections. *)
+   file list plus the visible/reviewed selections and the
+   render parameters (width/view/theme). *)
 let diff_body_cache :
-    (Tui_feature.diff_file list * int list * string list
+    (Tui_feature.diff_file list * int list * string list * int * string
+     * bool * Tui_theme.t
      * (string list * (int * int) list * (int * int * int) list))
     option
     ref =
   ref None
 
-let diff_body state =
+(* diff-viewer.tsx body: per visible file a header row, then
+   PatchDiff (line numbers, added/removed/context backgrounds,
+   split only for modified files when the patch pane is at
+   least MIN_SPLIT_WIDTH=100, unified for added/deleted). *)
+let diff_body ~width state =
   let files = state.screens.diff_files in
   let visible = diff_visible_files state in
   let reviewed = state.diff_reviewed in
+  let tui = tui state in
   match !diff_body_cache with
-  | Some (cached_files, cached_visible, cached_reviewed, body)
+  | Some
+      ( cached_files,
+        cached_visible,
+        cached_reviewed,
+        cached_width,
+        cached_view,
+        cached_color,
+        cached_theme,
+        body )
     when cached_files == files && cached_visible = visible
-         && cached_reviewed = reviewed ->
+         && cached_reviewed = reviewed && cached_width = width
+         && cached_view = state.diff_view
+         && cached_color = tui.Tui.color_enabled
+         && cached_theme == tui.Tui.theme ->
       body
   | _ ->
+      let show_tree =
+        Tui_feature.show_file_tree state.diff_tree (List.length files)
+        && width >= 110
+      in
+      let tree_width =
+        if show_tree then max 30 (min 40 (width / 4)) else 0
+      in
+      let pane = max 1 (width - tree_width) in
+      let lines = ref [] in
+      let line_count = ref 0 in
+      let file_anchors = ref [] in
+      let hunk_anchors = ref [] in
+      let push line =
+        lines := line :: !lines;
+        incr line_count
+      in
+      List.iter
+        (fun file_index ->
+          match List.nth_opt files file_index with
+          | None -> ()
+          | Some file ->
+              file_anchors := (file_index, !line_count) :: !file_anchors;
+              push
+                (Printf.sprintf "%s%s  +%d -%d"
+                   (if List.mem file.file reviewed then "✓ " else "")
+                   file.file file.additions file.deletions);
+              let view =
+                if file.status <> "modified" then Tui_message.Unified
+                else if state.diff_view = "split" && pane >= 100 then
+                  Tui_message.Split
+                else Tui_message.Unified
+              in
+              let rendered =
+                Tui_message.diff_lines ~color:tui.Tui.color_enabled
+                  ~theme:tui.Tui.theme ~view ~width:pane file.patch
+              in
+              let plain =
+                Tui_message.diff_lines ~color:false ~view ~width:pane
+                  file.patch
+              in
+              let hunk_index = ref 0 in
+              List.iter2
+                (fun styled plain_line ->
+                  if
+                    String.length plain_line >= 4
+                    && String.sub plain_line 0 4 = " @@ "
+                  then begin
+                    hunk_anchors :=
+                      (file_index, !hunk_index, !line_count)
+                      :: !hunk_anchors;
+                    incr hunk_index
+                  end;
+                  push styled)
+                rendered plain;
+              push "")
+        visible;
       let body =
-        Tui_feature.diff_body_lines ~files ~visible ~reviewed
+        (List.rev !lines, List.rev !file_anchors, List.rev !hunk_anchors)
       in
       (* Retain only bounded bodies: a huge diff (generated
          files) otherwise pins tens of MB for the whole session
@@ -6184,12 +6280,17 @@ let diff_body state =
       in
       diff_body_cache :=
         (if body_bytes <= 8 * 1024 * 1024 then
-           Some (files, visible, reviewed, body)
+           Some
+             ( files,
+               visible,
+               reviewed,
+               width,
+               state.diff_view,
+               tui.Tui.color_enabled,
+               tui.Tui.theme,
+               body )
          else None);
       body
-
-let split_transform ~width lines =
-  Tui_feature.split_diff_lines ~width lines
 
 let diff_panel_lines ~width ~height state =
   let files = state.screens.diff_files in
@@ -6259,12 +6360,7 @@ let diff_panel_lines ~width ~height state =
     let tree_width =
       if show_tree then max 30 (min 40 (width / 4)) else 0
     in
-    let body, _, _ = diff_body state in
-    let body =
-      if state.diff_view = "split" && width >= 100 then
-        split_transform ~width:(width - tree_width) body
-      else body
-    in
+    let body, _, _ = diff_body ~width state in
     let tree_lines =
       if not show_tree then []
       else
@@ -6853,6 +6949,7 @@ let copy_icon_hit state ~x ~y =
               ~tps:tui.Tui.tps_show
               ~expanded_groups:state.live.expanded_reasoning_groups
               ~frame:state.live.frame
+              ~diff_view:(diff_view_of_setting state)
               ~width:(transcript_inner_width state)
               (Session.history tui.Tui.session)
           in
@@ -8803,7 +8900,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             | Diff -> (
                 (* diff-viewer.tsx commands + config/keybind.ts
                    diff.* bindings *)
-                let body, file_anchors, hunk_anchors = diff_body state in
+                let body, file_anchors, hunk_anchors =
+                  diff_body ~width:(width state) state
+                in
                 let total = List.length body in
                 let view = max 1 (height state - 1) in
                 let max_scroll = max 0 (total - view) in
