@@ -64,6 +64,7 @@ type connect_form = {
   cf_error : string option;
   cf_opened : bool;
   cf_multi : string list;
+  cf_filter : string; (* DialogSelect search text for select fields *)
 }
 
 type connect_view =
@@ -131,6 +132,7 @@ type state = {
   skills : Tui_dialogs.skill_load;
   settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
   settings_current : string option; (* DialogConfig current *)
+  themes_return_settings : bool; (* theme picker opened from Settings *)
   form_prompt : Form_present.view option;
   (* session that owns the pending form (data.session.form.list
      is per session): switching tabs hides it, returning
@@ -692,6 +694,12 @@ let dialog_open state =
   || state.connect_view <> None
 
 (* config/index.tsx useNewDesigns: on unless turned off *)
+(* dialog-help.tsx: shortcut label from the keybind registry *)
+let palette_shortcut state =
+  match Tui_keybind.keys_for state.screens.keybinds "command.palette.show" with
+  | key :: _ -> key
+  | [] -> "ctrl+p"
+
 let new_designs state =
   List.assoc_opt "new-designs" state.screens.experiments_config
   <> Some false
@@ -1216,6 +1224,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       skills;
       settings_stored;
       settings_current = None;
+      themes_return_settings = false;
       form_prompt = None;
       form_owner = None;
       permission_owner = None;
@@ -2109,7 +2118,8 @@ let open_dialog state kind =
     | Skills -> Tui_dialogs.skill_dialog ~theme ~color_enabled state.skills
     | Settings ->
         Tui_dialogs.config_dialog ~theme ~color_enabled
-          ?current:state.settings_current ~stored:state.settings_stored ()
+          ?current:state.settings_current
+          ~new_designs:(new_designs state) ~stored:state.settings_stored ()
     | Open ->
         Tui_screens.open_dialog ~theme ~color_enabled
           ~now_ms:(Unix.gettimeofday () *. 1000.0) ~home:state.screens.home
@@ -2119,6 +2129,7 @@ let open_dialog state kind =
           state.screens.open_sessions state.screens.open_projects
     | Workspaces ->
         Tui_screens.workspaces_dialog ~theme ~color_enabled
+          ~load:state.screens.workspace_load
           ~roots:state.screens.workspace_roots
           ~current_directory:state.screens.workspace_current_directory
           ~sessions:state.screens.workspace_sessions
@@ -2132,7 +2143,8 @@ let open_dialog state kind =
     | Stash ->
         Tui_screens.stash_dialog ~theme ~color_enabled
           ~now_ms:(Unix.gettimeofday () *. 1000.0)
-          ~datetime:(fun _ -> "") ~to_delete:state.stash_to_delete
+          ~datetime:Tui_dialog.locale_datetime
+          ~to_delete:state.stash_to_delete
           state.screens.stash_entries
     | Themes ->
         let options =
@@ -2164,8 +2176,8 @@ let open_dialog state kind =
         (* dialog-fork.tsx: Full session first, then user messages
            newest first *)
         Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Sessions
-          ~title:"Fork session" ~title_placeholder:"Search messages"
-          ~size:Tui_dialog.Large ~search_in_title:true ~flat:true
+          ~title:"Fork session" ~title_placeholder:"Search"
+          ~size:Tui_dialog.Large ~flat:true
           (Tui_dialog.make_item ~value:"" ~title:"Full session" ()
            :: user_message_options state)
     | Diff_source ->
@@ -2196,7 +2208,8 @@ let open_dialog state kind =
           ~title:"Queued prompts"
           ~title_placeholder:"Search queued prompts" ~search_in_title:true
           ~flat:true
-          ~footer_actions:[ ("delete", "ctrl+d"); ("undo", "ctrl+u") ]
+          ~footer_actions:
+            [ ("delete", "ctrl+d"); ("undo", "ctrl+u"); ("steer", "enter") ]
           (List.mapi
              (fun i (index, entry) ->
                Tui_dialog.make_item ~value:(string_of_int index) ~title:entry.pending_text
@@ -2241,6 +2254,49 @@ let open_dialog state kind =
       diff_base_due = Some (Unix.gettimeofday (), "", true);
     }
   else state
+
+(* dialog-select.tsx preserveSelection: rebuilding a dialog
+   after an action (toggle/arm/delete) keeps the filter and the
+   selected value; without it stash/workspaces delete-arm on a
+   non-first row could never confirm. *)
+let reopen_dialog state kind =
+  let old =
+    match state.dialog with
+    | Some (old_kind, dialog) when old_kind = kind -> Some dialog
+    | _ -> None
+  in
+  let state = open_dialog state kind in
+  match (old, state.dialog) with
+  | Some old, Some (kind, dialog) ->
+      let dialog = { dialog with Tui_dialog.filter = old.Tui_dialog.filter } in
+      let options = Tui_dialog.visible_options dialog in
+      let selected =
+        match Tui_dialog.selected_option old with
+        | Some item ->
+            let rec find index = function
+              | [] ->
+                  max 0
+                    (min old.Tui_dialog.selected
+                       (List.length options - 1))
+              | (option : Tui_dialog.item) :: rest ->
+                  if option.value = item.value then index
+                  else find (index + 1) rest
+            in
+            find 0 options
+        | None -> 0
+      in
+      {
+        state with
+        dialog =
+          Some
+            ( kind,
+              {
+                dialog with
+                Tui_dialog.selected;
+                navigated = old.Tui_dialog.navigated;
+              } );
+      }
+  | _ -> state
 
 (* dialog-session-list.tsx rebuilds its options from the search
    signal, scope preference, pins and delete arm; preserve the
@@ -2298,7 +2354,7 @@ let open_panel state kind =
   let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
   let panel =
     match kind with
-    | Help -> Tui_dialogs.help_panel ~theme ~color_enabled "ctrl+p"
+    | Help -> Tui_dialogs.help_panel ~theme ~color_enabled (palette_shortcut state)
     | Status -> Tui_dialogs.status_panel ~theme ~color_enabled state.mcp_servers
     | Debug ->
         Tui_dialogs.debug_panel ~theme ~color_enabled ~new_designs:(new_designs state)
@@ -2388,7 +2444,13 @@ let open_panel state kind =
         (* dialog-worktree-name.tsx *)
         Tui_dialogs.make_panel ~theme ~color_enabled
           ~title:Worktree.name_dialog_title
-          ~footer_actions:[ ("submit", "enter") ]
+          ~footer_actions:
+            [
+              ( Worktree.name_dialog_generate_title
+                  ~new_designs:(new_designs state),
+                "tab" );
+              ("submit", "enter");
+            ]
           [ (if state.rename_text = "" then Worktree.name_dialog_placeholder
              else state.rename_text) ]
     | Goal_panel -> (
@@ -2775,10 +2837,83 @@ let dialog_on_move state kind dialog =
       | Some item when item.Tui_dialog.value <> "" ->
           jump_to_message state item.Tui_dialog.value
       | _ -> state)
+  | Models -> (
+      (* dialog-model.tsx favorite action title follows focus *)
+      match Tui_dialog.selected_option dialog with
+      | Some item ->
+          let title =
+            if item.Tui_dialog.footer = Some "*" then "unfavorite"
+            else "favorite"
+          in
+          {
+            state with
+            dialog =
+              Some
+                ( Models,
+                  {
+                    dialog with
+                    Tui_dialog.footer_actions =
+                      List.map
+                        (fun (name, key) ->
+                          if key = "ctrl+f" then (title, key)
+                          else (name, key))
+                        dialog.Tui_dialog.footer_actions;
+                  } );
+          }
+      | None -> state)
+  | Settings -> (
+      (* DialogSelectChoice footer + detail follow the focused
+         setting; rebuild preserving filter/selection *)
+      match Tui_dialog.selected_option dialog with
+      | Some item -> (
+          match int_of_string_opt item.Tui_dialog.value with
+          | Some index
+            when index >= 0 && index < List.length Tui_dialogs.settings ->
+              let setting = List.nth Tui_dialogs.settings index in
+              let tui = tui state in
+              let fresh =
+                Tui_dialogs.config_dialog ~theme:tui.Tui.theme
+                  ~color_enabled:tui.Tui.color_enabled
+                  ~new_designs:(new_designs state)
+                  ~selected_id:(Tui_dialogs.setting_id setting)
+                  ~stored:state.settings_stored ()
+              in
+              {
+                state with
+                dialog =
+                  Some
+                    ( Settings,
+                      {
+                        fresh with
+                        Tui_dialog.filter = dialog.Tui_dialog.filter;
+                        selected = dialog.Tui_dialog.selected;
+                        navigated = dialog.Tui_dialog.navigated;
+                      } );
+              }
+          | _ -> state)
+      | None -> state)
+  | Mcps -> (
+      (* dialog-mcp.tsx footer title/error hint follow focus *)
+      match Tui_dialog.selected_option dialog with
+      | Some item ->
+          {
+            state with
+            dialog =
+              Some
+                ( Mcps,
+                  {
+                    dialog with
+                    Tui_dialog.footer_actions =
+                      Tui_dialogs.mcp_footer_actions state.mcp_servers
+                        (Some item.Tui_dialog.value);
+                  } );
+          }
+      | None -> state)
   | Themes -> (
       (* dialog-theme-list.tsx: moving/filtering previews the
          theme live; esc restores the initial theme (dialog
-         current), enter confirms and persists *)
+         current), enter confirms and persists; clearing the
+         filter restores the initial theme and selection *)
       match Tui_dialog.selected_option dialog with
       | Some item ->
           let state, _ = set_theme state item.Tui_dialog.value in
@@ -2787,7 +2922,23 @@ let dialog_on_move state kind dialog =
           match dialog.Tui_dialog.current with
           | Some initial ->
               let state, _ = set_theme state initial in
-              { state with dialog = Some (Themes, dialog) }
+              let options = Tui_dialog.visible_options dialog in
+              let rec find index = function
+                | [] -> dialog.Tui_dialog.selected
+                | (option : Tui_dialog.item) :: rest ->
+                    if option.value = initial then index
+                    else find (index + 1) rest
+              in
+              {
+                state with
+                dialog =
+                  Some
+                    ( Themes,
+                      {
+                        dialog with
+                        Tui_dialog.selected = find 0 options;
+                      } );
+              }
           | None -> state))
   | _ -> state
 
@@ -2949,32 +3100,34 @@ let plugins_dialog state ?filter ?selected () =
     | None -> 0
   in
   let focused = List.nth_opt entries selected in
-  let footer_actions =
-    (match focused with
-     | Some entry when entry.error <> None && entry.runtime <> `Tui ->
-         [ ("view error", "enter") ]
-     | _ -> [])
+  (* plugins.tsx actions + footerHints grouped by
+     dialog-select.tsx: secondary (check for updates,
+     show/hide internal) left, primary (view error space,
+     enable/disable, update, view error enter) right *)
+  let secondary =
+    (if
+       List.exists
+         (fun (e : Tui_feature.plugin_entry) ->
+           e.runtime = `Server && e.package_target <> None)
+         (plugin_entries state)
+     then
+       [
+         ( (if state.plugin_checking then "checking for updates"
+            else "check for updates"),
+           "ctrl+r" );
+       ]
+     else [])
     @ [
         ( (if state.plugin_show_internal then "hide" else "show")
           ^ " internal",
           "ctrl+a" );
       ]
-    @ (if
-         List.exists
-           (fun (e : Tui_feature.plugin_entry) ->
-             e.runtime = `Server && e.package_target <> None)
-           (plugin_entries state)
-       then
-         [
-           ( (if state.plugin_checking then "checking for updates"
-              else "check for updates"),
-             "ctrl+r" );
-         ]
-       else [])
-    @ (match focused with
-       | Some entry when entry.runtime = `Tui && entry.error <> None ->
-           [ ("view error", "space") ]
-       | _ -> [])
+  in
+  let primary =
+    (match focused with
+     | Some entry when entry.runtime = `Tui && entry.error <> None ->
+         [ ("view error", "space") ]
+     | _ -> [])
     @ (match focused with
        | Some entry when entry.runtime = `Tui && entry.id <> None ->
            [
@@ -2982,11 +3135,17 @@ let plugins_dialog state ?filter ?selected () =
                "enter" );
            ]
        | _ -> [])
+    @ (match focused with
+       | Some entry when Tui_feature.plugin_updatable entry ->
+           [ ("update", "ctrl+u") ]
+       | _ -> [])
     @
     match focused with
-    | Some entry when Tui_feature.plugin_updatable entry ->
-        [ ("update", "ctrl+u") ]
+    | Some entry when entry.error <> None && entry.runtime <> `Tui ->
+        [ ("view error", "enter") ]
     | _ -> []
+  in
+  let footer_actions = secondary @ primary
   in
   let options =
     List.map
@@ -3008,7 +3167,7 @@ let plugins_dialog state ?filter ?selected () =
       ~color_enabled:tui.Tui.color_enabled ~kind:Tui_dialog.Commands
       ~title:"Plugins" ~title_placeholder:"Search"
       ~size:Tui_dialog.Large ~footer_actions
-      ~footer_secondary:(List.length footer_actions) options
+      ~footer_secondary:(List.length secondary) options
   in
   {
     dialog with
@@ -3032,6 +3191,37 @@ let open_plugins_dialog ?selected state =
     panel = None;
     footer_hover = None;
   }
+
+(* plugins.tsx detail: DialogErrorDetails in the same large
+   dialog; esc/onBack returns to the list. Context lines only
+   feed copy/investigate, not the visible body. *)
+let open_plugin_detail state entry index =
+  let runtime = match entry.Tui_feature.runtime with `Tui -> "tui" | `Server -> "server" in
+  let source = plugin_display_target entry in
+  let details : Tui_screens.error_details =
+    {
+      error_title =
+        (match entry.runtime with `Tui -> "TUI" | `Server -> "Server")
+        ^ " plugin error";
+      source = Some source;
+      error = Option.value entry.error ~default:"Unknown plugin error";
+      context =
+        Some
+          (Printf.sprintf "Plugin: %s\nStatus: failed\nRuntime: %s\nSource: %s"
+             (plugin_display_label entry) runtime source);
+      diagnostic_ref = None;
+    }
+  in
+  open_panel
+    {
+      state with
+      plugin_detail = Some entry;
+      plugin_selected = index;
+      error_copied = false;
+      screen_scroll = 0;
+      screens = { state.screens with error_details = Some details };
+    }
+    Error_details
 
 (* Rebuild after move/filter/toggle so footerHints follow the
    focused entry (plugins.tsx focusedEntry memo); selection is
@@ -4425,8 +4615,20 @@ let change_setting state dialog direction =
       | Some index
         when index >= 0 && index < List.length Tui_dialogs.settings ->
           let setting = List.nth Tui_dialogs.settings index in
-          if setting.Tui_dialogs.opens_picker && direction = 0 then
-            ( open_dialog state Themes,
+          if
+            setting.Tui_dialogs.opens_picker && direction = 0
+            && new_designs state
+          then
+            (* dialog-config.tsx: picker only in new designs;
+               legacy enter cycles. Picker close returns to
+               Settings current=theme.name. *)
+            ( open_dialog
+                {
+                  state with
+                  themes_return_settings = true;
+                  settings_current = Some "theme.name";
+                }
+                Themes,
               Setting_open_picker (Tui_dialogs.setting_id setting) )
           else
             let theme_names =
@@ -4559,6 +4761,8 @@ let change_setting state dialog direction =
                  let fresh =
                    Tui_dialogs.config_dialog ~theme:tui.Tui.theme
                      ~color_enabled:tui.Tui.color_enabled
+                     ~new_designs:(new_designs state)
+                     ~selected_id:(Tui_dialogs.setting_id setting)
                      ~stored:settings_stored ()
                  in
                  let dialog =
@@ -4676,6 +4880,7 @@ let connect_form_init form =
         cf_error = None;
         cf_opened = false;
         cf_multi = Connect.form_multi_initial field;
+        cf_filter = "";
       }
 
 let rec open_connect_method state (choice : Connect.choice) =
@@ -4740,6 +4945,7 @@ let rec open_connect_method state (choice : Connect.choice) =
                      cf_error = None;
                      cf_opened = false;
                      cf_multi = [];
+                     cf_filter = "";
                    }))),
         Continue )
   | _ -> open_connect_method_direct state choice
@@ -4879,10 +5085,7 @@ let select_dialog state kind value =
             in
             find 0 (visible_plugin_entries state)
           in
-          ( open_panel
-              { state with plugin_detail = Some entry; plugin_selected = index }
-              Plugins,
-            Continue )
+          (open_plugin_detail state entry index, Continue)
       | _ -> (open_plugins_dialog state, Continue))
   | Plugin_dialog -> (state, Continue)
   | Queued_prompts -> (
@@ -5081,7 +5284,12 @@ let select_dialog state kind value =
       | "message.copy" ->
           (state, Command ("message.copy:" ^ target))
       | _ -> (state, Command (value ^ ":" ^ target)))
-  | Themes -> set_theme state value
+  | Themes ->
+      let state, action = set_theme state value in
+      if state.themes_return_settings then
+        ( open_dialog { state with themes_return_settings = false } Settings,
+          action )
+      else (state, action)
   | Connect -> open_connect_integration state value
   | Variants ->
       let variant = Tui_dialogs.variant_value value in
@@ -5143,7 +5351,7 @@ let select_dialog state kind value =
                     { state.screens with experiments_config = config };
                 }
               in
-              (open_dialog state Experiments, Experiment_changed (id, next))
+              (reopen_dialog state Experiments, Experiment_changed (id, next))
           | Tui_screens.Experiment_env_locked message ->
               ( open_dialog
                   (show_toast state
@@ -5152,7 +5360,7 @@ let select_dialog state kind value =
                   Experiments,
                 Continue )
           | Tui_screens.Experiment_saving ->
-              (open_dialog state Experiments, Continue)))
+              (reopen_dialog state Experiments, Continue)))
   | Stash -> (state, Stash_selected value)
   | Usage_select ->
       if String.length value >= 3 && String.sub value 0 3 = "go:" then
@@ -6785,17 +6993,37 @@ let connect_form_answer state form value =
         connect_form_finish state form
       else (set_connect_view state (Some (Connect_form form)), Continue)
 
+(* util/form.ts formLabel: title ?? (external ? url : key) *)
+let form_field_label (field : Auth_login.form_field) =
+  match field.title with
+  | Some title when title <> "" -> title
+  | _ ->
+      if field.field_type = "external" then
+        Option.value field.url ~default:field.key
+      else field.key
+
+(* DialogSelect filter for form select fields: fuzzy over row
+   titles, returns original indices in result order *)
+let form_filter_indices titles filter =
+  if filter = "" then List.mapi (fun i _ -> i) titles
+  else
+    Fuzzy.go ~keys:(fun title -> [ Some title ])
+      ~score_fn:(fun scores _ _ -> List.fold_left ( +. ) 0.0 scores)
+      (String.lowercase_ascii filter) titles
+
 let step_connect_form state form key =
   match connect_form_current form with
   | None -> connect_form_finish state form
   | Some field -> (
-      let label =
-        Option.value field.title ~default:form.cf_title
-      in
+      let label = form_field_label field in
       ignore label;
       match key with
       | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
-          if form.cf_editing then
+          if form.cf_editing && field.field_type = "multiselect" then
+            (* multiselect customAnswer is its own DialogPrompt:
+               esc cancels the whole form *)
+            (close_connect state, Continue)
+          else if form.cf_editing then
             ( set_connect_view state
                 (Some (Connect_form { form with cf_editing = false })),
               Continue )
@@ -6813,10 +7041,17 @@ let step_connect_form state form key =
                     (fun (value, title) -> (title, Json.String value))
                     field.options
               in
-              let count =
-                List.length options
-                + (if field.custom then 1 else 0)
-                + if field.required then 0 else 1
+              let titles =
+                List.map fst options
+                @ (if field.custom then [ Connect.type_your_own_title ]
+                   else [])
+                @ if field.required then [] else [ Connect.skip_title ]
+              in
+              let visible = form_filter_indices titles form.cf_filter in
+              let count = List.length visible in
+              let selected_index =
+                Option.value (List.nth_opt visible form.cf_selected)
+                  ~default:(-1)
               in
               if form.cf_editing then
                 let prompt =
@@ -6880,7 +7115,10 @@ let step_connect_form state form key =
                                {
                                  form with
                                  cf_selected =
-                                   (form.cf_selected + count - 1) mod count;
+                                   (if count = 0 then 0
+                                    else
+                                      (form.cf_selected + count - 1)
+                                      mod count);
                                })),
                        Continue )
                  | Tui_dialog.Down | Tui_dialog.Ctrl_n ->
@@ -6890,29 +7128,62 @@ let step_connect_form state form key =
                                {
                                  form with
                                  cf_selected =
-                                   (form.cf_selected + 1) mod count;
+                                   (if count = 0 then 0
+                                    else (form.cf_selected + 1) mod count);
                                })),
                        Continue )
                  | Tui_dialog.Enter ->
                      if
-                       form.cf_selected >= 0
-                       && form.cf_selected < List.length options
+                       selected_index >= 0
+                       && selected_index < List.length options
                      then
                        connect_form_answer state form
-                         (Some (snd (List.nth options form.cf_selected)))
+                         (Some (snd (List.nth options selected_index)))
                      else if field.custom
-                             && form.cf_selected = List.length options
+                             && selected_index = List.length options
                      then
                        ( set_connect_view state
                            (Some
                               (Connect_form { form with cf_editing = true })),
                          Continue )
-                     else connect_form_answer state form None
+                     else if selected_index >= 0 then
+                       connect_form_answer state form None
+                     else (state, Continue)
+                 | Tui_dialog.Char text ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               {
+                                 form with
+                                 cf_filter = form.cf_filter ^ text;
+                                 cf_selected = 0;
+                               })),
+                       Continue )
+                 | Tui_dialog.Backspace ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               {
+                                 form with
+                                 cf_filter =
+                                   Tui_dialog.drop_last_char form.cf_filter;
+                                 cf_selected = 0;
+                               })),
+                       Continue )
                  | _ -> (state, Continue))
           | "multiselect" ->
               let options = field.options in
-              let count =
-                List.length options + (if field.custom then 1 else 0) + 1
+              let titles =
+                List.map snd options
+                @ (if field.custom then [ Connect.type_your_own_title ]
+                   else [])
+                @ [ Connect.continue_title ]
+              in
+              let visible = form_filter_indices titles form.cf_filter in
+              let count = List.length visible in
+              let selected_index =
+                Option.value (List.nth_opt visible form.cf_selected)
+                  ~default:(-1)
               in
               if form.cf_editing then
                 let prompt =
@@ -6926,23 +7197,26 @@ let step_connect_form state form key =
                 in
                 match key with
                 | Tui_dialog.Enter ->
-                    let value = String.trim form.cf_text in
-                    let multi =
-                      if value = "" || List.mem value form.cf_multi then
-                        form.cf_multi
-                      else form.cf_multi @ [ value ]
-                    in
-                    ( set_connect_view state
-                        (Some
-                           (Connect_form
-                              {
-                                form with
-                                cf_multi = multi;
-                                cf_editing = false;
-                                cf_text = "";
-                                cf_cursor = 0;
-                              })),
-                      Continue )
+                    (* customAnswer: empty enter stays, value not
+                       trimmed *)
+                    if form.cf_text = "" then (state, Continue)
+                    else
+                      let value = form.cf_text in
+                      let multi =
+                        if List.mem value form.cf_multi then form.cf_multi
+                        else form.cf_multi @ [ value ]
+                      in
+                      ( set_connect_view state
+                          (Some
+                             (Connect_form
+                                {
+                                  form with
+                                  cf_multi = multi;
+                                  cf_editing = false;
+                                  cf_text = "";
+                                  cf_cursor = 0;
+                                })),
+                        Continue )
                 | _ -> (
                     match connect_prompt_edit prompt key with
                     | Some prompt ->
@@ -6965,7 +7239,10 @@ let step_connect_form state form key =
                                {
                                  form with
                                  cf_selected =
-                                   (form.cf_selected + count - 1) mod count;
+                                   (if count = 0 then 0
+                                    else
+                                      (form.cf_selected + count - 1)
+                                      mod count);
                                })),
                        Continue )
                  | Tui_dialog.Down | Tui_dialog.Ctrl_n ->
@@ -6975,15 +7252,16 @@ let step_connect_form state form key =
                                {
                                  form with
                                  cf_selected =
-                                   (form.cf_selected + 1) mod count;
+                                   (if count = 0 then 0
+                                    else (form.cf_selected + 1) mod count);
                                })),
                        Continue )
                  | Tui_dialog.Enter ->
                      if
-                       form.cf_selected >= 0
-                       && form.cf_selected < List.length options
+                       selected_index >= 0
+                       && selected_index < List.length options
                      then
-                       let value = fst (List.nth options form.cf_selected) in
+                       let value = fst (List.nth options selected_index) in
                        (* maxItems disables unselected rows *)
                        if
                          (not (List.mem value form.cf_multi))
@@ -7002,12 +7280,13 @@ let step_connect_form state form key =
                                 (Connect_form { form with cf_multi = multi })),
                            Continue )
                      else if field.custom
-                             && form.cf_selected = List.length options
+                             && selected_index = List.length options
                      then
                        ( set_connect_view state
                            (Some
                               (Connect_form { form with cf_editing = true })),
                          Continue )
+                     else if selected_index < 0 then (state, Continue)
                      else
                        (* Continue is disabled while invalid *)
                        let value =
@@ -7019,6 +7298,27 @@ let step_connect_form state form key =
                        if Connect.form_validate_value field (Some value) <> None
                        then (state, Continue)
                        else connect_form_answer state form (Some value)
+                 | Tui_dialog.Char text ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               {
+                                 form with
+                                 cf_filter = form.cf_filter ^ text;
+                                 cf_selected = 0;
+                               })),
+                       Continue )
+                 | Tui_dialog.Backspace ->
+                     ( set_connect_view state
+                         (Some
+                            (Connect_form
+                               {
+                                 form with
+                                 cf_filter =
+                                   Tui_dialog.drop_last_char form.cf_filter;
+                                 cf_selected = 0;
+                               })),
+                       Continue )
                  | _ -> (state, Continue))
           | "external" -> (
               match key with
@@ -7119,7 +7419,7 @@ let step_connect_form state form key =
    the mouse layer so geometry cannot drift. String-choice custom
    and text fields render as their own views (None here). *)
 let connect_form_dialog state form (field : Auth_login.form_field) =
-  let title = Option.value field.title ~default:form.cf_title in
+  let title = form_field_label field in
   let tui = tui state in
   let build options =
     let dialog =
@@ -7127,7 +7427,11 @@ let connect_form_dialog state form (field : Auth_login.form_field) =
         ~color_enabled:tui.Tui.color_enabled ~kind:Tui_dialog.Commands
         ~title ~title_placeholder:"Search" options
     in
-    { dialog with Tui_dialog.selected = form.cf_selected }
+    {
+      dialog with
+      Tui_dialog.selected = form.cf_selected;
+      filter = form.cf_filter;
+    }
   in
   match field.field_type with
   | "boolean" | "string"
@@ -7142,7 +7446,10 @@ let connect_form_dialog state form (field : Auth_login.form_field) =
         else
           List.map
             (fun (value, label) ->
-              Tui_dialog.make_item ~value ~title:label ())
+              Tui_dialog.make_item ~value ~title:label
+                ?description:
+                  (List.assoc_opt value field.option_descriptions)
+                ())
             field.options
       in
       let options =
@@ -7167,6 +7474,8 @@ let connect_form_dialog state form (field : Auth_login.form_field) =
                 (Printf.sprintf "[%s] %s"
                    (if List.mem value form.cf_multi then "x" else " ")
                    label)
+              ?description:
+                (List.assoc_opt value field.option_descriptions)
               ~disabled:
                 (not (List.mem value form.cf_multi)
                 && (match field.max_items with
@@ -7235,7 +7544,22 @@ let step_connect_view state view key =
              control byte through dialog_key_of_event *)
           match key with
           | Tui_dialog.Ctrl_r ->
-              if selected = "add" then (state, Continue)
+              (* rename action hidden/disabled for identity accounts *)
+              let identity =
+                match connect_integration state integration_id with
+                | Some integration ->
+                    let members =
+                      Connect.members integration state.integrations
+                    in
+                    Connect.accounts members
+                    |> List.find_opt (fun account ->
+                           account.Connect.credential_id = selected)
+                    |> Option.map (fun account -> account.Connect.identity)
+                    |> Option.join
+                | None -> None
+              in
+              if selected = "add" || identity <> None then
+                (state, Continue)
               else
                 let label =
                   match connect_integration state integration_id with
@@ -11068,6 +11392,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                  x < lay.prompt_box_x
                  || x >= lay.prompt_box_x + lay.prompt_box_width
                  || y < lay.prompt_box_y
+                 || y >= lay.prompt_button_y + 2
                  || (y = lay.prompt_box_y + 1
                      && x
                         >= lay.prompt_box_x + lay.prompt_box_width
@@ -11214,6 +11539,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                         in
                         if
                           x < box_x || x >= box_x + bw || y < box_y
+                          || y >= box_y + 3 + List.length lines + 3
                           || (y = box_y + 1
                               && x
                                  >= box_x + bw
@@ -11243,6 +11569,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
            match kind with
            | `Release
              when x < box_x || x >= box_x + bw || y < box_y
+                  || y
+                     >= box_y + 3 + List.length panel.lines
+                        + (if panel.footer_actions = [] then 1 else 3)
                   || (y = box_y + 1
                       && x >= box_x + bw - Tui_dialog.dialog_inset - 3
                       && x < box_x + bw - Tui_dialog.dialog_inset) ->
@@ -11934,17 +12263,32 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                 | `Continue -> (state, Continue))
             | (Rename | Secret | Btw_prompt | Worktree_name) as panel_kind -> (
                 match key with
+                | Tui_dialog.Ctrl_c when state.rename_text <> "" ->
+                    (* ui/dialog.tsx: ctrl+c clears editor text first *)
+                    ( open_panel
+                        { state with rename_text = ""; rename_cursor = 0 }
+                        panel_kind,
+                      Continue )
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
                     (close_dialog { state with rename_text = "" }, Continue)
                 | Tui_dialog.Enter -> (
                     if panel_kind = Worktree_name then
+                      (* dialog-worktree-name.tsx onConfirm:
+                         slugify(value) || Slug.create() *)
+                      let slug = Worktree.slugify state.rename_text in
                       ( close_dialog
                           { state with rename_text = ""; rename_cursor = 0 },
                         Workspace_selected
-                          (Worktree.New (String.trim state.rename_text)) )
+                          (Worktree.New
+                             (if slug = "" then Worktree.slug_create ()
+                              else slug)) )
                     else if panel_kind = Btw_prompt then
                       let question = String.trim state.rename_text in
-                      if question = "" then (state, Continue)
+                      if question = "" then
+                        (* btw.tsx: empty confirm closes, no command *)
+                        ( close_dialog
+                            { state with rename_text = ""; rename_cursor = 0 },
+                          Continue )
                       else
                         ( open_btw
                             { state with rename_text = ""; rename_cursor = 0 }
@@ -11979,6 +12323,18 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                               rename_text = "";
                             },
                           Rename_submit (session_id, title) ))
+                | Tui_dialog.Tab when panel_kind = Worktree_name ->
+                    (* dialog.worktree.generate (tab): fill a
+                       random slug *)
+                    let slug = Worktree.slug_create () in
+                    ( open_panel
+                        {
+                          state with
+                          rename_text = slug;
+                          rename_cursor = String.length slug;
+                        }
+                        panel_kind,
+                      Continue )
                 | Tui_dialog.Backspace ->
                     let cursor =
                       max 0 (min state.rename_cursor
@@ -12358,8 +12714,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                         Continue )
                   | _ -> (state, Continue))
             | Status | Usage | Usage_model | Mcp_detail | Pair -> (
+                (* dialog-status/pair/usage: esc/ctrl+c only *)
                 match key with
-                | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
+                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
                     (close_dialog state, Continue)
                 | _ -> (state, Continue))
             | Highlights -> (
@@ -12418,6 +12775,19 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                           update_active =
                             Tui_screens.update_move update_state
                               state.update_active 1;
+                        }
+                        Update,
+                      Continue )
+                | Tui_dialog.Tab ->
+                    (* dialog-update.tsx: tab/shift+tab cycle buttons *)
+                    ( open_panel
+                        {
+                          state with
+                          update_active =
+                            Tui_screens.update_move update_state
+                              state.update_active
+                              (if Tui_notty.is_shift_tab event then -1
+                               else 1);
                         }
                         Update,
                       Continue )
@@ -12678,7 +13048,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
                     (close_dialog state, Continue)
-                | Tui_dialog.Char "c" | Tui_dialog.Char "o" -> (
+                | (Tui_dialog.Char "c" | Tui_dialog.Char "o")
+                  when new_designs state -> (
                     match state.screens.shell_view with
                     | None -> (state, Continue)
                     | Some view ->
@@ -13182,7 +13553,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                     | _ when bound state "dialog.plugins.error" event -> (
                         match focused with
                         | Some entry when entry.error <> None ->
-                            ( reopen { state with plugin_detail = Some entry },
+                            ( open_plugin_detail state entry selected,
                               Continue )
                         | _ -> (state, Continue))
                     | _ when bound state "plugins.toggle" event -> (
@@ -13200,14 +13571,14 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                                 { state with plugin_disabled = disabled },
                               Command ("plugins.toggle:" ^ id) )
                         | Some entry when entry.error <> None ->
-                            ( reopen { state with plugin_detail = Some entry },
+                            ( open_plugin_detail state entry selected,
                               Continue )
                         | _ -> (state, Continue))
                     | _ -> (state, Continue)))
             | Stats -> (
                 match key with
-                | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
-                    (close_dialog state, Continue)
+                | Tui_dialog.Escape -> (close_dialog state, Continue)
+                | Tui_dialog.Ctrl_c -> (state, Exit)
                 | _ ->
                     let total =
                       List.length
@@ -13226,6 +13597,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                      | None -> (state, Continue)))
             | Error_details -> (
                 match key with
+                | Tui_dialog.Escape when state.plugin_detail <> None ->
+                    ( open_plugins_dialog ~selected:state.plugin_selected
+                        { state with plugin_detail = None },
+                      Continue )
                 | Tui_dialog.Escape ->
                     (close_dialog state, Error_back)
                 | Tui_dialog.Ctrl_c -> (close_dialog state, Continue)
@@ -13292,7 +13667,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                           mcp_loading = name :: state.mcp_loading;
                         }
                       in
-                      (open_dialog state Mcps, Mcp_toggle name)))
+                      (reopen_dialog state Mcps, Mcp_toggle name)))
         | Some (Queued_prompts, dialog)
           when bound state "queued_prompt.delete" event
                || bound state "queued_prompt.undo" event -> (
@@ -13353,7 +13728,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                           if queued_for_current state = [] then
                             (close_dialog state, Continue)
                           else
-                            (open_dialog state Queued_prompts, Continue)
+                            (reopen_dialog state Queued_prompts, Continue)
                         end)))
         | Some (Stash, dialog) when Tui_notty.is_ctrl 'd' event -> (
             match Tui_dialog.selected_option dialog with
@@ -13364,7 +13739,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                     ~to_delete:state.stash_to_delete item.Tui_dialog.value
                 with
                 | Tui_screens.Stash_arm id ->
-                    ( open_dialog { state with stash_to_delete = Some id }
+                    ( reopen_dialog { state with stash_to_delete = Some id }
                         Stash,
                       Continue )
                 | Tui_screens.Stash_delete_now id ->
@@ -13373,7 +13748,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                         (fun entry -> entry.Tui_screens.stash_id <> id)
                         state.screens.stash_entries
                     in
-                    ( open_dialog
+                    ( reopen_dialog
                         {
                           state with
                           stash_to_delete = None;
@@ -13393,7 +13768,14 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
               Continue )
         | Some (Plugins_list, dialog)
           when bound state "dialog.plugins.check" event ->
-            if state.plugin_checking then (state, Continue)
+            if
+              state.plugin_checking
+              || not
+                   (List.exists
+                      (fun (e : Tui_feature.plugin_entry) ->
+                        e.runtime = `Server && e.package_target <> None)
+                      (plugin_entries state))
+            then (state, Continue)
             else
               ( rebuild_plugins_dialog
                   { state with plugin_checking = true } dialog,
@@ -13418,7 +13800,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
             (* space: view error action, TUI entries (server
                errors open on enter) *)
             match focused_plugin_entry state dialog with
-            | Some entry when entry.error <> None ->
+            | Some entry
+              when entry.error <> None && entry.runtime = `Tui ->
                 let index =
                   let rec find i = function
                     | [] -> 0
@@ -13428,14 +13811,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                   in
                   find 0 (visible_plugin_entries state)
                 in
-                ( open_panel
-                    {
-                      state with
-                      plugin_detail = Some entry;
-                      plugin_selected = index;
-                    }
-                    Plugins,
-                  Continue )
+                (open_plugin_detail state entry index, Continue)
             | _ -> (state, Continue))
         | Some (Sessions, _dialog) when Tui_notty.is_ctrl 'a' event ->
             let all_projects = not state.session_all_projects in
@@ -13542,7 +13918,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                         ~removing:state.workspace_removing selection
                     with
                     | Worktree.Arm_confirmation directory ->
-                        ( open_dialog
+                        ( reopen_dialog
                             {
                               state with
                               workspace_to_delete = Some directory;
@@ -13550,7 +13926,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                             Workspaces,
                           Continue )
                     | Worktree.Remove_now { directory; force = _ } ->
-                        ( open_dialog
+                        ( reopen_dialog
                             {
                               state with
                               workspace_to_delete = None;
@@ -13652,7 +14028,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                     | None -> state
                   else state
                 in
-                (close_dialog state, Continue)
+                if kind = Themes && state.themes_return_settings then
+                  ( open_dialog
+                      { state with themes_return_settings = false } Settings,
+                    Continue )
+                else (close_dialog state, Continue)
             | Tui_dialog.Select value -> select_dialog state kind value)
         | None ->
             if
@@ -13972,7 +14352,7 @@ let connect_view_image state view =
             ~width ~height ~title:form.cf_title
             ~message:Connect.connecting_external ()
       | Some field ->
-          let title = Option.value field.title ~default:form.cf_title in
+          let title = form_field_label field in
           (match connect_form_dialog state form field with
            | Some dialog ->
                Tui_pixel.connect_form_select_image ~base ~new_designs
@@ -13984,7 +14364,11 @@ let connect_view_image state view =
                  && field.custom
                then
                  let rows =
-                   List.map (fun (_, label) -> (label, None)) field.options
+                   List.map
+                     (fun (value, label) ->
+                       ( label,
+                         List.assoc_opt value field.option_descriptions ))
+                     field.options
                  in
                  Tui_pixel.connect_string_choice_image ~base ~new_designs
                    ~theme ~width ~height ~title
@@ -14002,7 +14386,8 @@ let connect_view_image state view =
                  Tui_pixel.connect_form_text_image ~base ~new_designs ~theme
                  ~width ~height ~title
                  ?placeholder:
-                   (if field.field_type = "string" then None else None)
+                   (if field.field_type = "string" then field.placeholder
+                    else None)
                  ?description:field.description ?error:form.cf_error
                  ~value:form.cf_text ~cursor:form.cf_cursor ()))
 
@@ -14057,7 +14442,8 @@ let image_of_state state =
         ~width ~height state.toast_queue viewer
   | Some (Help, _) ->
       Tui_pixel.help_image ~base:(base ())
-        ~new_designs:(new_designs state) ~theme ~width ~height "ctrl+p"
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        (palette_shortcut state)
   | Some (Status, _) ->
       Tui_pixel.status_image ~base:(base ()) ~theme ~width ~height
         state.mcp_servers

@@ -224,7 +224,7 @@ let dialog ?integration_id ?theme ?color_enabled list =
   in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
     ~title:dialog_title ~title_placeholder:"Search"
-    ~empty_view:empty_text options
+    ~empty_view:empty_text ~no_match_view:no_match_text options
 
 (* autoConnect: existing credentials open account management,
    otherwise straight to method selection. *)
@@ -424,9 +424,24 @@ let accounts_dialog ?theme ?color_enabled ~new_designs ?deleting
     if delete_hidden ~selected then []
     else [ (delete_action_title ~new_designs, delete_key) ]
   in
-  Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
-    ~title:integration.name ~title_placeholder:"Search"
-    ~current:selected ~footer_actions options
+  (* focusCurrent=false: selected is the focus, not the current
+     marker (that is the active account's ~current item flag) *)
+  let dialog =
+    Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
+      ~title:integration.name ~title_placeholder:"Search" ~footer_actions
+      options
+  in
+  let rec find index = function
+    | [] -> 0
+    | (item : Tui_dialog.item) :: rest ->
+        if item.value = selected then index else find (index + 1) rest
+  in
+  {
+    dialog with
+    Tui_dialog.selected =
+      find 0 (Tui_dialog.visible_options dialog);
+    navigated = true;
+  }
 
 (* selectMethod DialogSelect: filter only in the legacy design. *)
 let method_dialog ?theme ?color_enabled ~new_designs integration choices =

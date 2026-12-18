@@ -166,9 +166,21 @@ let skill_dialog ?theme ?color_enabled load =
                  ?detail:description ())
     | Loading | Failed _ -> []
   in
+  (* dialog-skill.tsx: no placeholder (default "Search"),
+     renderFilter off while loading/error, empty/noMatch views *)
+  let empty_view, render_filter =
+    match load with
+    | Loading -> ("Loading skills\xe2\x80\xa6", false)
+    | Failed message ->
+        ( "Could not load skills\n" ^ message
+          ^ "\nClose and reopen Skills to try again.",
+          false )
+    | Loaded _ -> ("No skills available", true)
+  in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
-    ~title:"Skills" ~title_placeholder:"Search skills"
-    ~size:Tui_dialog.Large options
+    ~title:"Skills" ~title_placeholder:"Search"
+    ~size:Tui_dialog.Large ~empty_view
+    ~no_match_view:"No skills found" ~render_filter options
 
 let skill_empty_lines = function
   | Loading -> [ "Loading skills…" ]
@@ -201,6 +213,20 @@ let mcp_toggle_title (server : mcp_server option) =
   | Some { status = "needs_auth"; _ } -> "sign in"
   | _ -> "connect"
 
+(* dialog-mcp.tsx actions/footerHints: toggle (space, primary,
+   title by focused status) then view error enter when the
+   focused server has an error *)
+let mcp_footer_actions (servers : mcp_server list) focused =
+  let server =
+    match focused with
+    | Some name -> List.find_opt (fun s -> s.name = name) servers
+    | None -> List.nth_opt servers 0
+  in
+  [ (mcp_toggle_title server, "space") ]
+  @ (match server with
+     | Some { error = Some _; _ } -> [ ("view error", "enter") ]
+     | _ -> [])
+
 let mcp_dialog ?theme ?color_enabled ?initial ?(loading = []) (servers : mcp_server list) =
   let servers =
     List.stable_sort (fun (a : mcp_server) (b : mcp_server) -> compare a.name b.name) servers
@@ -214,7 +240,8 @@ let mcp_dialog ?theme ?color_enabled ?initial ?(loading = []) (servers : mcp_ser
   in
   Tui_dialog.create ?theme ?color_enabled ?current:initial
     ~kind:Tui_dialog.Commands ~title:"MCP servers"
-    ~title_placeholder:"Search MCP servers" ~search_in_title:true options
+    ~title_placeholder:"Search MCP servers" ~search_in_title:true
+    ~footer_actions:(mcp_footer_actions servers initial) options
 
 type mcp_select =
   | Mcp_sign_in of string (* integrationID *)
@@ -552,16 +579,32 @@ let setting_change ?theme_names stored setting direction =
           if next = value then None else Some (SNumber next)
       | _ -> None)
 
-let config_dialog ?theme ?color_enabled ?current ~stored () =
+let config_dialog ?theme ?color_enabled ?current ?selected_id
+    ?(new_designs = true) ~stored () =
+  (* dialog-config.tsx: new designs show the selected setting
+     description in the detail area and a DialogSelectChoice
+     footer (selected: \xe2\x80\xb9 value \xe2\x80\xba, theme: value \xe2\x86\xb5;
+     unselected padded), no current marker, no footer hints.
+     Legacy: current marker + change \xe2\x86\x90/\xe2\x86\x92 hint. *)
+  let selected_id =
+    match selected_id with Some _ as value -> value | None -> current
+  in
   let options =
     settings
     |> List.mapi (fun index setting ->
+           let value = setting_display (stored setting) setting in
+           let footer =
+             if not new_designs then value
+             else if selected_id = Some (setting_id setting) then
+               if setting_id setting = "theme.name" then value ^ " \xe2\x86\xb5"
+               else "\xe2\x80\xb9 " ^ value ^ " \xe2\x80\xba"
+             else "  " ^ value ^ "  "
+           in
            Tui_dialog.make_item
              ~value:(string_of_int index) ~title:setting.title
              ~category:setting.category
              ~search_text:(String.concat " " setting.keywords)
-             ~footer:(setting_display (stored setting) setting)
-             ())
+             ~footer ~detail:setting.description ())
   in
   let current_index =
     match current with
@@ -575,10 +618,27 @@ let config_dialog ?theme ?color_enabled ?current ~stored () =
         in
         find 0 settings
   in
-  Tui_dialog.create ?theme ?color_enabled ?current:current_index
+  Tui_dialog.create ?theme ?color_enabled
+    ?current:(if new_designs then None else current_index)
     ~kind:Tui_dialog.Commands ~title:"Settings"
     ~title_placeholder:"Search settings" ~filter_threshold:0.7
-    ~search_in_title:true options
+    ~search_in_title:true
+    ~footer_actions:
+      (if new_designs then [] else [ ("change", "\xe2\x86\x90/\xe2\x86\x92") ])
+    options
+  |> fun dialog ->
+  (* focusTarget=current in both designs *)
+  match current_index with
+  | None -> dialog
+  | Some value ->
+      let rec find index = function
+        | [] -> dialog
+        | (item : Tui_dialog.item) :: rest ->
+            if item.value = value then
+              { dialog with Tui_dialog.selected = index; navigated = true }
+            else find (index + 1) rest
+      in
+      find 0 (Tui_dialog.visible_options dialog)
 
 (* --- DialogSessionRename (ui/dialog-prompt) --- *)
 

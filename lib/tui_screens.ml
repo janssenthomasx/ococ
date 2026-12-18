@@ -329,7 +329,8 @@ let workspaces_empty_lines = function
   | Workspaces_loading -> [ Worktree.dialog_empty_loading ]
   | Workspaces_loaded -> [ Worktree.dialog_empty_none ]
 
-let workspaces_dialog ?theme ?color_enabled ~roots ~current_directory ~sessions
+let workspaces_dialog ?theme ?color_enabled ?(load = Workspaces_loaded)
+    ?(session_route = true) ~roots ~current_directory ~sessions
     ~project_id ~home ~to_delete ~removing () =
   let options =
     Worktree.dialog_options ~roots ~current_directory ~sessions ~project_id
@@ -352,9 +353,24 @@ let workspaces_dialog ?theme ?color_enabled ~roots ~current_directory ~sessions
              ~current:(Some directory = current_directory)
              ())
   in
+  (* dialog-workspaces.tsx: default placeholder; actions
+     move(session route)/new/delete/refresh grouped
+     secondary(new,refresh) then primary(move,delete);
+     empty/noMatch views by load state *)
+  let secondary = [ ("new", "ctrl+a"); ("refresh", "ctrl+r") ] in
+  let primary =
+    (if session_route then [ ("move", "ctrl+m") ] else [])
+    @ [ ("delete", "ctrl+d") ]
+  in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
     ~size:Tui_dialog.Xlarge ~flat:true ~title:Worktree.dialog_title
-    ~title_placeholder:"Search worktrees…" items
+    ~title_placeholder:"Search"
+    ~footer_actions:(secondary @ primary)
+    ~footer_secondary:(List.length secondary)
+    ~empty_view:(String.concat "\n" (workspaces_empty_lines load))
+    ~no_match_view:"No worktrees found"
+    ~render_filter:(match load with Workspaces_failed _ -> false | _ -> true)
+    items
 
 let workspace_decode value =
   match String.rindex_opt value '\n' with
@@ -704,7 +720,7 @@ let experiments_dialog ?theme ?color_enabled ~config ~flag_enabled () =
              ())
   in
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
-    ~title:experiments_title ~title_placeholder:"Search experiments" items
+    ~title:experiments_title ~title_placeholder:"Search" items
 
 (* ---------- DialogStash ---------- *)
 
@@ -756,8 +772,10 @@ let stash_dialog ?theme ?color_enabled ~now_ms ~datetime ~to_delete entries =
                 else None)
              ())
   in
+  (* dialog-stash.tsx: default placeholder, delete footer action *)
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
-    ~title:stash_title ~title_placeholder:"Search stash" items
+    ~title:stash_title ~title_placeholder:"Search"
+    ~footer_actions:[ ("delete", stash_delete_shortcut) ] items
 
 type stash_delete_step = Stash_arm of string | Stash_delete_now of string
 

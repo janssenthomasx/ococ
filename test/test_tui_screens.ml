@@ -88,7 +88,7 @@ let () =
       ~home:"/home/u" ~to_delete:(Some "/repo-wt") ~removing:None ()
   in
   let lines = Tui_dialog.render_lines ~width:120 ~height:30 dialog in
-  assert (any_contains lines "Search worktrees");
+  assert (any_contains lines "Worktrees"); (* par84: default Search placeholder *)
   assert (any_contains lines "Current");
   assert (any_contains lines "Press ctrl+d again to confirm");
   assert (

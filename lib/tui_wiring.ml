@@ -3212,7 +3212,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                        !state.models
                    in
                    state :=
-                     Tui_app.open_dialog
+                     Tui_app.reopen_dialog
                        { !state with models } Tui_app.Models
                | None -> ());
               draw ~force:true ();

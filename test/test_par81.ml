@@ -55,9 +55,12 @@ let () =
        assert (dialog.Tui_dialog.title_placeholder = "Search");
        assert (dialog.Tui_dialog.size = Tui_dialog.Large);
        assert (not dialog.Tui_dialog.search_in_title);
+       (* par84: secondary (show internal) left, primary
+          (view error enter) right *)
        assert (
          dialog.Tui_dialog.footer_actions
-         = [ ("view error", "enter"); ("show internal", "ctrl+a") ]);
+         = [ ("show internal", "ctrl+a"); ("view error", "enter") ]);
+       assert (dialog.Tui_dialog.footer_secondary = 1);
        (match dialog.Tui_dialog.options with
         | [ item ] ->
             assert (item.Tui_dialog.category = Some "Server");

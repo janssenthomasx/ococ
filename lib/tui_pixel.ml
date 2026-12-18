@@ -3393,10 +3393,7 @@ let select_image ?base ?(new_designs = true) ~theme ~width ~height
     if state.hide_list then fill ~width:bw ~height:0 bg
     else if entry_images = [] then
       let message =
-        if state.filter <> "" && state.empty_view = None then
-          "No results found"
-        else
-          Option.value state.empty_view ~default:"No items available"
+        Tui_dialog.empty_message state
       in
       inset_row
         (paragraph
@@ -3665,14 +3662,17 @@ let connect_description_image ~(theme : Tui_theme.t) ~width ?instructions ?notic
 let connect_oauth_body_image ~(theme : Tui_theme.t) ~width ?url
     ?instructions ?notice ~message () =
   let bg = theme.Tui_theme.dialog_background_base in
+  (* OAuthView order: LinkRows, instructions, notice, message *)
   gap_rows ~bg ~width
     ((match url with
-      | Some _ ->
-          [
-            connect_description_image ~theme ~width ?instructions ?notice
-              ?url ();
-          ]
+      | Some url -> [ connect_link_rows_image ~theme ~width url ]
       | None -> [])
+    @ (match instructions with
+       | Some text -> [ paragraph ~fg:theme.text_muted ~bg ~width text ]
+       | None -> [])
+    @ (match notice with
+       | Some text -> [ paragraph ~fg:theme.text_muted ~bg ~width text ]
+       | None -> [])
     @ [ paragraph ~fg:theme.text_muted ~bg ~width message ])
 
 (* Mouse geometry for OAuthView, sharing the rendered body height:

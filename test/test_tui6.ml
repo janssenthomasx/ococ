@@ -131,7 +131,7 @@ let () =
   let state = make_state () in
   let state, _ = Tui_app.dispatch_command state "session.fork" in
   assert (dialog_kind state = Some Tui_app.Fork);
-  assert (contains (lines_text state) "Search messages");
+  assert (contains (lines_text state) "Fork session"); (* par84: title shown, default Search placeholder *)
   assert (contains (lines_text state) "Full session");
   let _, action = step state enter in
   assert (action = Tui_app.Command "session.fork");
