@@ -1,5 +1,7 @@
 # ocaml-opencode
 
+English | [简体中文](README_CN.md)
+
 OCaml 4.14.1 reimplementation of opencode: a 1:1 semantic replica.
 Everything user-visible mirrors opencode itself — commands, flags,
 defaults, config paths/format, provider/model naming, session/message
@@ -13,34 +15,57 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
-## Performance vs official opencode 性能对照 (2026-12-18, ococ 0.1.18 vs official v2.5.1)
+## Performance vs official opencode
 
-Same machine (Linux x86_64, 4 CPU, 8 GiB), same method, release
-binaries. Reproduce: `python3 bench/perf.py <ococ-bin-dir> ~/.opencode/bin/opencode`.
-Full method and caveats in `docs/BENCH.md`.
+![Performance chart](docs/assets/perf-en.svg)
 
-| Metric 指标 | ococ 0.1.18 | Official 官方 v2.5.1 | Ratio 倍率 |
-|---|---:|---:|---:|
-| Binary size 二进制体积 | 20.73 MiB + sqrequest 1.56 MiB = 22.30 MiB | 261.63 MiB | 11.7x smaller 小 |
-| Download package 下载包 | 7.59 MiB (.tgz) | not measured locally 本地无安装包 | — |
-| Install dir 安装目录占用 | 22.30 MiB (two files 两个文件) | 261.6 MiB (~/.opencode) | 11.7x smaller 小 |
-| Home disk after cold `models` 冷启动后数据目录 | 2.88 MiB | 1.32 MiB | official smaller 官方更小 |
-| `--version` median 启动中位 | 21.5 ms | 127.9 ms | 5.9x faster 快 |
-| `--help` median 启动中位 | 21.8 ms | 123.9 ms | 5.7x faster 快 |
-| `--help` peak RSS 峰值内存 | 24.5 MiB | 84.1 MiB | 3.4x less 少 |
-| `models` cold 冷启动 | 813 ms, 75.8 MiB | 4923 ms, 84.0 MiB | 6.1x faster 快 |
-| `models` hot 热启动 median | 94 ms, 46.1 MiB | 160 ms, 83.9 MiB | 1.7x faster 快 |
-| TUI first output 首帧输出 | 18–47 ms | 136–314 ms | faster 快 |
-| TUI idle RSS 空闲内存 (process tree 进程树) | 110–126 MiB | 173–575 MiB | less 少 |
-| TUI peak RSS 峰值内存 (5 s idle) | 133–147 MiB | 211–644 MiB | less 少 |
-| Long-session peak RSS 长会话峰值 | 134 MiB worst case 最坏 (docs/LOWMEM-512M.md) | not measured same-method 未同法测 | — |
-| Streaming frame cost 流式帧成本 | 2.52 ms avg, 60 fps cadence | not measured same-method 未同法测 | — |
+Two data sources, labelled honestly: **WSL** = user-measured on
+Windows WSL (ococ 0.1.16 vs official v2.6.3, same machine and
+working directory, 2026-12-18); **local** = same-machine,
+same-method release-binary measurements (ococ 0.1.18 vs official
+v2.5.1, reproduce with `python3 bench/perf.py`, method and
+caveats in `docs/BENCH.md`, charts via `python3 bench/charts.py`).
+
+### WSL measured (user, 2026-12-18)
+
+| Metric | ococ | Official v2.6.3 | Result |
+|---|---:|---:|---|
+| Binary size | 21 MB (21,658,696 B) | 258 MB (269,670,576 B) | 12.4x smaller |
+| Cold start `--version` / `--help` | 0.00–0.01 s | 0.06–0.07 s | ~6x faster |
+| Memory, fresh start | ~73 MB | frontend 199 MB + backend 330–356 MB | ~7x less |
+| Memory after 1h18m of real work | 254 MB (PSS 246 MB) | 185 + 348 = 533 MB | 2.1x less |
+| Memory peak | 248 MB | backend peak 530 MB | 2.1x less |
+| Processes | 1 main (+ sqrequest 9.6 MB) | 2 resident (frontend + serve backend) + pty daemon | no resident backend |
+| Idle CPU (3 s sample) | 5.3% (one core) | 0.3% + 1.0% = 1.3% | **official wins, quieter idle** |
+| Install dir | 21 MB in ~/.local/bin | ~/.opencode 316 MB (258 MB binary + 59 MB node_modules) | 15x smaller |
+| Shared data dir | ~/.local/share/opencode 302 MB | same directory shared | tie, not counted |
+
+Memory grows with long sessions (73 MB fresh → 254 MB after
+1h18m of heavy work); even then it is under half of official
+frontend+backend, and closing the window releases everything,
+while the official backend stays resident.
+
+### Local measured (2026-12-18, ococ 0.1.18 vs official v2.5.1)
+
+| Metric | ococ 0.1.18 | Official v2.5.1 | Ratio |
+|---|---:|---:|---|
+| Binary size | 20.73 MiB + sqrequest 1.56 MiB = 22.30 MiB | 261.63 MiB | 11.7x smaller |
+| Download package | 7.59 MiB (.tgz) | not measured locally | — |
+| Install dir | 22.30 MiB (two files) | 261.6 MiB (~/.opencode) | 11.7x smaller |
+| Home disk after cold `models` | 2.88 MiB | 1.32 MiB | **official smaller** |
+| `--version` / `--help` median | 21.5 / 21.8 ms | 127.9 / 123.9 ms | ~6x faster |
+| `--help` peak RSS | 24.5 MiB | 84.1 MiB | 3.4x less |
+| `models` cold / hot | 813 ms, 75.8 MiB / 94 ms | 4923 ms, 84.0 MiB / 160 ms | 6.1x / 1.7x faster |
+| TUI first output | 18–47 ms | 136–314 ms | faster |
+| TUI idle / peak RSS | 110–126 / 133–147 MiB | 173–575 / 211–644 MiB | less |
+| Long-session peak RSS | 134 MiB worst case (docs/LOWMEM-512M.md) | not measured same-method | — |
+| Streaming frame cost | 2.52 ms avg, 60 fps cadence | not measured same-method | — |
 
 Notes: no Bun/Node/curl needed (sqrequest is a separate OCaml
 program next to the executable; download both release assets into
 the same directory). Recommended minimum RAM 512 MiB; worst
 measured peak 134 MiB. Official TUI RSS varied widely between
-first and second runs (575 → 173 MiB idle), so ranges are shown.
+runs, so ranges are shown.
 
 ## Status (2026-12-17, batches 1–10 + audit/gap 1–22/wiring batches + user-test fixes integrated; releases v2.5.1-0.1.0 to 0.1.5)
 
