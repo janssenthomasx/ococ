@@ -99,6 +99,21 @@ type connect_view =
     }
   | Connect_form of connect_form
 
+(* component/prompt submit delivery (session/inbox.ts): Enter
+   steers -- admitted at once, promoted before the agent's next
+   model call even mid-work, shown as a pending row; leader+return
+   queues -- parked until the current work finishes, then one at
+   a time, shown in the queued dock above the composer. *)
+type delivery = Steer | Queue
+
+type pending_prompt = {
+  pending_session_id : string;
+  pending_id : string;
+  pending_text : string;
+  pending_files : Tui_input.file_chip list;
+  pending_delivery : delivery;
+}
+
 type state = {
   live : Tui_live.state;
   input : Tui_input.state;
@@ -136,10 +151,10 @@ type state = {
   theme_name : string;
   theme_mode : Tui_theme.mode;
   theme_error : string option;
-  (* prompts queued mid-turn, tagged with the session they were
-     typed for: a switch must neither drop them nor run them
-     against the wrong session's history *)
-  queued : (string * string * Tui_input.file_chip list) list;
+  (* prompts admitted mid-turn (steer/queue), tagged with the
+     session they were typed for: a switch must neither drop
+     them nor run them against the wrong session's history *)
+  queued : pending_prompt list;
   paste_buffer : string;
   debug_copied : bool;
   mcp_loading : string list;
@@ -376,6 +391,21 @@ let console_log line =
   Mutex.unlock console_mutex
 
 let console_captured () = !console_lines
+
+(* Host inbox admission for mid-turn prompts: the wiring/cli
+   admits the pending prompt into the session inbox at once, so
+   a steer promotes before the next model call (load_history)
+   and a queue stays parked. Update covers delivery change
+   (queue->steer, steer->queue) and cancel (delete/undo). *)
+let pending_admit_hook : (pending_prompt -> unit) ref = ref (fun _ -> ())
+
+let pending_update_hook :
+    (string -> string -> [ `Steer | `Queue | `Cancel ] -> unit) ref =
+  ref (fun _ _ _ -> ())
+
+let set_pending_hooks ~admit ~update =
+  pending_admit_hook := admit;
+  pending_update_hook := update
 let debug_fps_is_enabled () = !debug_fps_enabled
 let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
 
@@ -1462,11 +1492,23 @@ let diff_base_dialog state ~status names =
 (* routes/session openQueuedPrompts: this session's queued
    prompts in order, footer "i of n", actions delete (ctrl+d) /
    undo (ctrl+u); select steers (runs next). *)
-let queued_for_current state =
+let pending_in_history state entry =
+  Session.history (tui state).Tui.session
+  |> List.exists (fun message -> Message.id message = entry.pending_id)
+
+(* This session's still-pending prompts: a steer promoted at a
+   step boundary is already a history row, not pending. *)
+let pending_for_current state =
   let sid = Session.id (tui state).Tui.session in
   state.queued
   |> List.mapi (fun index entry -> (index, entry))
-  |> List.filter (fun (_, (session_id, _, _)) -> session_id = sid)
+  |> List.filter (fun (_, entry) ->
+         entry.pending_session_id = sid
+         && not (pending_in_history state entry))
+
+let queued_for_current state =
+  pending_for_current state
+  |> List.filter (fun (_, entry) -> entry.pending_delivery = Queue)
 
 let open_dialog state kind =
   let tui = tui state in
@@ -1641,8 +1683,8 @@ let open_dialog state kind =
           ~flat:true
           ~footer_actions:[ ("delete", "ctrl+d"); ("undo", "ctrl+u") ]
           (List.mapi
-             (fun i (index, (_, text, _)) ->
-               Tui_dialog.make_item ~value:(string_of_int index) ~title:text
+             (fun i (index, entry) ->
+               Tui_dialog.make_item ~value:(string_of_int index) ~title:entry.pending_text
                  ~footer:
                    (Printf.sprintf "%d of %d" (i + 1) count)
                  ())
@@ -2348,12 +2390,38 @@ let commit_staged_revert (session : Session.t) =
       session.Session.revert <- None;
       Session.touch session
 
-let admit_user ?files state text =
+let admit_user ?id ?files state text =
   let session = (tui state).Tui.session in
   commit_staged_revert session;
-  ignore
-    (Session.add_message session
-       (Message.user ?files:(Prompt_attach.files_json (Option.value files ~default:[])) text))
+  let already =
+    match id with
+    | Some id ->
+        Session.history session
+        |> List.exists (fun message -> Message.id message = id)
+    | None -> false
+  in
+  if not already then
+    ignore
+      (Session.add_message session
+         (Message.user ?id
+            ?files:(Prompt_attach.files_json (Option.value files ~default:[]))
+            text))
+
+(* Admit a mid-turn prompt: pending entry for the UI (steer row /
+   queued dock) plus host inbox admission, so a steer promotes
+   before the next model call and a queue stays parked. *)
+let admit_pending state ~delivery ~text ~files =
+  let entry =
+    {
+      pending_session_id = Session.id (tui state).Tui.session;
+      pending_id = Message.create_id ();
+      pending_text = text;
+      pending_files = files;
+      pending_delivery = delivery;
+    }
+  in
+  !pending_admit_hook entry;
+  { state with queued = state.queued @ [ entry ]; transcript_offset = None }
 
 (* Command dispatch: commands this layer can perform itself
    (dialogs, sidebar, composer, theme, exit, editor) are done;
@@ -2747,16 +2815,43 @@ let rec dispatch_command state command =
   | "session.aside" ->
       (set_toast state (Some "Usage: /btw <question>"), Continue)
   | "prompt.queue" ->
+      (* prompt/index.tsx submit("queue"): shell mode, exit words
+         and slash commands cannot be queued *)
       let text = String.trim state.input.Tui_input.text in
       if text = "" then (state, Continue)
-      else
-        ( { state with
-            queued =
-              state.queued
-              @ [ (Session.id (tui state).Tui.session, text, state.input.Tui_input.files) ];
-            input = Tui_input.create ~width:state.input.Tui_input.width ();
-          },
+      else if
+        state.input.Tui_input.mode = Tui_input.Shell
+        || text = "exit" || text = "quit" || text = ":q"
+        || (String.length text > 1 && text.[0] = '/'
+            && Tui_slash.resolve
+                 (match String.index_opt text ' ' with
+                  | Some i -> String.sub text 1 (i - 1)
+                  | None -> String.sub text 1 (String.length text - 1))
+               <> None)
+      then
+        ( show_toast state
+            (Tui_screens.toast_make ~variant:Tui_screens.Toast_warning
+               "This prompt cannot be queued"),
           Continue )
+      else
+        let files = state.input.Tui_input.files in
+        let state =
+          admit_pending state ~delivery:Queue ~text ~files
+        in
+        let state =
+          { state with
+            input = Tui_input.create ~width:state.input.Tui_input.width ();
+          }
+        in
+        if is_running state then (state, Continue)
+        else begin
+          (* idle boundary: the queued prompt is picked up at
+             once (inbox plan reach "input") *)
+          let entry = List.hd (List.rev state.queued) in
+          admit_user ~id:entry.pending_id ~files state text;
+          let live = Tui_live.begin_turn state.live text in
+          ({ state with live }, Submit text)
+        end
   | "session.tab.close" | "session.tab.reopen" ->
       let key =
         if command = "session.tab.close" then Tui_sidebar.Leader_w
@@ -3398,13 +3493,19 @@ let select_dialog state kind value =
           match List.nth_opt state.queued index with
           | None -> (state, Continue)
           | Some entry ->
-              let rest =
-                state.queued
-                |> List.mapi (fun i e -> (i, e))
-                |> List.filter (fun (i, _) -> i <> index)
-                |> List.map snd
+              (* mutatePending("steer"): delivery change in the
+                 inbox, promoted before the next model call *)
+              !pending_update_hook entry.pending_session_id
+                entry.pending_id `Steer;
+              let queued =
+                List.mapi
+                  (fun i e ->
+                    if i = index then
+                      { e with pending_delivery = Steer }
+                    else e)
+                  state.queued
               in
-              ({ state with queued = entry :: rest }, Continue)))
+              ({ state with queued }, Continue)))
   | Palette -> dispatch_command state value
   | Models ->
       let provider, model =
@@ -3743,14 +3844,11 @@ let submit_prompt_inner ?(files = []) state text =
     if connected then (state, Continue)
     else (open_dialog state Connect, Connect_prompt_warning)
   else if is_running state then
-    (* runtime.queue: a prompt submitted mid-turn queues, it does
-       not start a parallel turn *)
-    ( { state with
-        queued =
-          state.queued @ [ (Session.id (tui state).Tui.session, text, files) ];
-        transcript_offset = None;
-      },
-      Continue )
+    (* prompt/index.tsx submit() defaults to steer: admitted at
+       once as a pending row, delivered before the agent's next
+       model call even mid-work -- not a parallel turn, and not
+       parked until the turn ends (that is leader+return queue) *)
+    (admit_pending state ~delivery:Steer ~text ~files, Continue)
   else begin
     admit_user ~files state text;
     let app = state.live.app in
@@ -4035,16 +4133,55 @@ let diff_base_timeout state =
   | Some (due, _, _) -> Some (max 0.01 (due -. Unix.gettimeofday ()))
   | None -> None
 
-(* After a turn settles, the next queued prompt submits at once:
-   only the head, and only when it was typed for the session now
-   current -- a prompt queued for another session stays held
-   until that session is current again. *)
+(* After a turn settles, pending prompts for the current session
+   deliver in inbox-plan order: steers first (one that no step
+   boundary promoted -- the turn ended first), then one queued
+   prompt; the rest stay parked for the next settle. A prompt
+   typed for another session stays held until that session is
+   current again. Entries already promoted into history drop. *)
+let next_pending state session_id =
+  let queued =
+    List.filter
+      (fun entry ->
+        entry.pending_session_id <> session_id
+        || not (pending_in_history state entry))
+      state.queued
+  in
+  let mine =
+    List.filter
+      (fun entry -> entry.pending_session_id = session_id)
+      queued
+  in
+  let next =
+    match
+      List.find_opt
+        (fun entry -> entry.pending_delivery = Steer)
+        mine
+    with
+    | Some _ as entry -> entry
+    | None -> (
+        match mine with entry :: _ -> Some entry | [] -> None)
+  in
+  match next with
+  | None -> ({ state with queued }, None)
+  | Some entry ->
+      ( { state with
+          queued =
+            List.filter
+              (fun e -> e.pending_id <> entry.pending_id)
+              queued;
+        },
+        Some entry )
+
 let dequeue state =
-  match state.queued with
-  | (session_id, text, files) :: rest
-    when session_id = Session.id (tui state).Tui.session ->
-      submit_prompt ~files { state with queued = rest } text
-  | _ -> (state, Continue)
+  let session_id = Session.id (tui state).Tui.session in
+  match next_pending state session_id with
+  | state, Some entry ->
+      admit_user ~id:entry.pending_id ~files:entry.pending_files state
+        entry.pending_text;
+      let live = Tui_live.begin_turn state.live entry.pending_text in
+      ({ state with live }, Submit entry.pending_text)
+  | state, None -> (state, Continue)
 
 let finish_turn state =
   let live, _error = Tui_live.finish_turn state.live in
@@ -4103,9 +4240,10 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
         !state with
         queued =
           List.map
-            (fun (session_id, text, files) ->
-              if session_id = "" then (current, text, files)
-              else (session_id, text, files))
+            (fun entry ->
+              if entry.pending_session_id = "" then
+                { entry with pending_session_id = current }
+              else entry)
             !state.queued;
       }
   in
@@ -4183,9 +4321,10 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
                   next with
                   queued =
                     List.mapi
-                      (fun index (session_id, text, files) ->
-                        if index >= known then (target, text, files)
-                        else (session_id, text, files))
+                      (fun index entry ->
+                        if index >= known then
+                          { entry with pending_session_id = target }
+                        else entry)
                       next.queued;
                 }
           in
@@ -4313,29 +4452,29 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
               };
           };
       };
-    match !state.queued with
-    | (session_id, text, files) :: rest
-      when session_id = Session.id drive_session ->
-        state := { !state with queued = rest };
-        admit_user ~files !state text;
-        state :=
-          { !state with live = Tui_live.begin_turn !state.live text };
-        run text
-    | _ ->
+    let run_next session_id =
+      match next_pending !state session_id with
+      | next_state, Some entry ->
+          state := next_state;
+          admit_user ~id:entry.pending_id ~files:entry.pending_files
+            !state entry.pending_text;
+          state :=
+            { !state with
+              live = Tui_live.begin_turn !state.live entry.pending_text;
+            };
+          Some (run entry.pending_text)
+      | next_state, None ->
+          state := next_state;
+          None
+    in
+    match run_next (Session.id drive_session) with
+    | Some result -> result
+    | None ->
         if !pending <> [] then begin
           apply_pending ();
-          match !state.queued with
-          | (session_id, text, files) :: rest
-            when session_id = Session.id (tui !state).Tui.session ->
-              state := { !state with queued = rest };
-              admit_user ~files !state text;
-              state :=
-                {
-                  !state with
-                  live = Tui_live.begin_turn !state.live text;
-                };
-              run text
-          | _ -> result
+          match run_next (Session.id (tui !state).Tui.session) with
+          | Some result -> result
+          | None -> result
         end
         else result
   in
@@ -4643,6 +4782,21 @@ and apply_clipboard state content =
 and step_input state key =
   match key with
   | Tui_input.Paste text -> apply_paste_text state text
+  | Tui_input.Enter
+    when String.trim state.input.Tui_input.text = ""
+         && state.input.Tui_input.autocomplete = None
+         && queued_for_current state <> [] ->
+      (* onEmptySubmit: blank Enter steers the next queued prompt *)
+      let index, entry = List.hd (queued_for_current state) in
+      !pending_update_hook entry.pending_session_id entry.pending_id
+        `Steer;
+      let queued =
+        List.mapi
+          (fun i e ->
+            if i = index then { e with pending_delivery = Steer } else e)
+          state.queued
+      in
+      ({ state with queued }, Continue)
   | _ ->
   let input, action =
     Tui_input.step_with_candidates state.input state.candidates key
@@ -6417,6 +6571,54 @@ let form_mouse_step state kind ~x ~y =
                  | None -> (state, None)))
          | _ -> (state, None))
 
+(* QueuedPromptDock (routes/session/index.tsx): above the
+   composer, left border, raised background, "N queued \u{00b7}
+   next" truncated to one row, marginBottom 1. Steer pending
+   rows render in the transcript instead (UserMessage with
+   border.base while delivery is pending). *)
+let queued_dock_lines ?color ~width state =
+  match queued_for_current state with
+  | [] -> []
+  | queued ->
+      let theme = (tui state).Tui.theme in
+      let count = List.length queued in
+      let next =
+        (snd (List.hd queued)).pending_text
+        |> String.map (fun c -> if c = '\n' then ' ' else c)
+      in
+      let label = Printf.sprintf "%d queued" count in
+      let inner = max 1 (width - 1 - 4) in
+      let visible =
+        Tui.truncate inner (label ^ " \u{00b7} " ^ next)
+      in
+      let rendered =
+        styled ?color state ~fg:theme.Tui_theme.text_base label
+        ^ styled ?color state ~fg:theme.Tui_theme.text_muted
+            (String.sub visible (String.length label)
+               (String.length visible - String.length label))
+      in
+      let bg = theme.Tui_theme.background_raised_base in
+      [
+        styled ?color state ~fg:theme.Tui_theme.border_base "\u{2503}"
+        ^ styled ?color state ~bg
+            ("  " ^ rendered
+            ^ String.make (max 0 (inner - Tui.text_width visible)) ' '
+            ^ "  ");
+        Tui.pad width "";
+      ]
+
+let steer_pending_lines ?color ~width state =
+  pending_for_current state
+  |> List.filter (fun (_, entry) -> entry.pending_delivery = Steer)
+  |> List.concat_map (fun (_, entry) ->
+         Tui_message.message_lines
+           ~color:(Option.value color ~default:(tui state).Tui.color_enabled)
+           ~theme:(tui state).Tui.theme ~pending:true ~width
+           (Message.user ~id:entry.pending_id
+              ?files:
+                (Prompt_attach.files_json entry.pending_files)
+              entry.pending_text))
+
 let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
      computing it unconditionally rendered the whole transcript
@@ -6710,6 +6912,7 @@ let content_lines_inner ?color ~width ~height state =
         lines
     else
       let composer_top = slot_compose state "session.composer.top" [] in
+      let dock = queued_dock_lines ?color ~width state in
       let bottom =
         if state.form_prompt <> None then
           List.map (Tui.pad width) composer_top
@@ -6725,15 +6928,18 @@ let content_lines_inner ?color ~width ~height state =
           @ [ Tui.pad width "" ]
         else
           List.map (Tui.pad width) composer_top
-          @ composer @ prompt @ prompt_footer @ [ Tui.pad width "" ]
+          @ dock @ composer @ prompt @ prompt_footer
+          @ [ Tui.pad width "" ]
       in
       let body_height = max 0 (height - List.length bottom) in
       let body =
         Tui_live.transcript_body_window ?color
           ?copied_id:(Option.map fst state.copy_icon_copied)
           ~diff_view:(diff_view_of_setting state)
-          ~diff_wrap:(diff_wrap_of_setting state) ~width
-          ~height:body_height ~offset:state.transcript_offset state.live
+          ~diff_wrap:(diff_wrap_of_setting state)
+          ~pending_lines:(steer_pending_lines ?color ~width state)
+          ~width ~height:body_height ~offset:state.transcript_offset
+          state.live
       in
       overlay_autocomplete
         ~prompt_start:
@@ -10236,7 +10442,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                 | Some index -> (
                     match List.nth_opt state.queued index with
                     | None -> (state, Continue)
-                    | Some (_, text, files) ->
+                    | Some entry ->
                         let undo =
                           bound state "queued_prompt.undo" event
                         in
@@ -10250,7 +10456,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                                  "Leave shell mode before undoing a \
                                   queued prompt"),
                             Continue )
-                        else
+                        else begin
+                          !pending_update_hook
+                            entry.pending_session_id entry.pending_id
+                            `Cancel;
                           let queued =
                             state.queued
                             |> List.mapi (fun i e -> (i, e))
@@ -10268,9 +10477,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                                       (Tui_input.create
                                          ~width:state.input.width ())
                                       with
-                                      text;
-                                      cursor = String.length text;
-                                      files;
+                                      text = entry.pending_text;
+                                      cursor =
+                                        String.length entry.pending_text;
+                                      files = entry.pending_files;
                                     };
                                 }
                             else state
@@ -10278,7 +10488,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           if queued_for_current state = [] then
                             (close_dialog state, Continue)
                           else
-                            (open_dialog state Queued_prompts, Continue))))
+                            (open_dialog state Queued_prompts, Continue)
+                        end)))
         | Some (Stash, dialog) when Tui_notty.is_ctrl 'd' event -> (
             match Tui_dialog.selected_option dialog with
             | None -> (state, Continue)

@@ -334,7 +334,13 @@ let () =
   (* queue a follow-up while the first turn is running *)
   let state, action = Tui_app.submit_prompt state "queued follow-up" in
   assert (action = Tui_app.Continue);
-  assert (state.Tui_app.queued = [ (Session.id session, "queued follow-up", []) ]);
+  assert
+    (match state.Tui_app.queued with
+     | [ entry ] ->
+         entry.Tui_app.pending_session_id = Session.id session
+         && entry.pending_text = "queued follow-up"
+         && entry.pending_delivery = Tui_app.Steer
+     | _ -> false);
   let state, _result =
     Tui_app.drive ~transport:failing_first state "first"
   in
@@ -352,7 +358,12 @@ let () =
   let state, _ = Tui_app.submit_prompt state "a2" in
   let state, _ = Tui_app.submit_prompt state "a3 queued" in
   let state = Tui_app.switch_session state b in
-  assert (state.Tui_app.queued = [ (Session.id a, "a3 queued", []) ]);
+  assert
+    (match state.Tui_app.queued with
+     | [ entry ] ->
+         entry.Tui_app.pending_session_id = Session.id a
+         && entry.pending_text = "a3 queued"
+     | _ -> false);
   let state, action = Tui_app.dequeue state in
   assert (action = Tui_app.Continue);
   assert (count "a3 queued" (texts b) = 0);

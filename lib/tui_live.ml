@@ -1304,7 +1304,7 @@ let transcript_total ?color ?diff_view ?diff_wrap ~width ~height state =
    sliced to [height] by [offset] (None = sticky bottom) and
    padded when short. Only visible history lines are
    concatenated, so frame cost stays flat as history grows. *)
-let transcript_body_window ?color ?copied_id ?diff_view ?diff_wrap ~width ~height ~offset state =
+let transcript_body_window ?color ?copied_id ?diff_view ?diff_wrap ?(pending_lines = []) ~width ~height ~offset state =
   let width = max 1 width and height = max 0 height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
@@ -1343,6 +1343,7 @@ let transcript_body_window ?color ?copied_id ?diff_view ?diff_wrap ~width ~heigh
          | Some offset -> Some (max 0 (offset - 1)))
       history
   in
+  let live = live @ pending_lines in
   let total = 1 + hist_total + List.length live in
   let max_offset = max 0 (total - height) in
   let offset =

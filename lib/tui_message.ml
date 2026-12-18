@@ -3376,9 +3376,11 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
     ?(expanded_groups = []) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
-    ?duration ?tokens_per_second ?copy_icon ?diff_view ?diff_wrap ~width (message : Message.t) =
+    ?duration ?tokens_per_second ?copy_icon ?diff_view ?diff_wrap
+    ?(pending = false) ~width (message : Message.t) =
   match message with
-  | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
+  | Message.User _ ->
+      user_lines ~color ~theme ~agent_index ~pending ~width message
   | Message.Assistant { content; base; time_completed; _ } ->
       let rec render index acc = function
         | [] -> concat_tail (List.rev acc)

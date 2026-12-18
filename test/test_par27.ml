@@ -105,8 +105,25 @@ let () =
   (* session.queued_prompts dialog: list, steer, delete, undo *)
   let session, state = make_state () in
   let sid = Session.id session in
+  let pending id text =
+    {
+      Tui_app.pending_session_id = sid;
+      pending_id = id;
+      pending_text = text;
+      pending_files = [];
+      pending_delivery = Tui_app.Queue;
+    }
+  in
   let state =
-    { state with queued = [ (sid, "queued one", []); (sid, "queued two", []) ] }
+    {
+      state with
+      queued =
+        [
+          pending "msg_q1" "queued one";
+          pending "msg_q2" "queued two";
+          pending "msg_q3" "queued three";
+        ];
+    }
   in
   let state, action =
     Tui_app.dispatch_command state "session.queued_prompts"
@@ -115,27 +132,30 @@ let () =
   assert_
     (match state.dialog with
      | Some (Tui_app.Queued_prompts, dialog) ->
-         List.length dialog.options = 2
+         List.length dialog.options = 3
          && dialog.title = "Queued prompts"
      | _ -> false)
     "queued dialog options";
-  (* select second: steers to front, dialog closes *)
+  (* select second: delivery becomes steer, dialog closes *)
   let state, _ = Tui_app.select_dialog state Tui_app.Queued_prompts "1" in
   assert_ (state.dialog = None) "steer closes dialog";
   assert_
     (match state.queued with
-     | (_, "queued two", _) :: (_, "queued one", _) :: [] -> true
+     | [ one; two; _three ] ->
+         one.pending_delivery = Tui_app.Queue
+         && two.pending_text = "queued two"
+         && two.pending_delivery = Tui_app.Steer
      | _ -> false)
-    "steer moves to front";
+    "steer changes delivery";
   (* ctrl+d deletes, ctrl+u undoes into the input *)
   let state, _ = Tui_app.dispatch_command state "session.queued_prompts" in
   let ctrl_d = `Key (`ASCII 'd', [ `Ctrl ]) in
   let state, _ = Tui_app.step_term_event state ctrl_d in
-  assert_ (List.length state.queued = 1) "ctrl+d deletes queued";
+  assert_ (List.length state.queued = 2) "ctrl+d deletes queued";
   let ctrl_u = `Key (`ASCII 'u', [ `Ctrl ]) in
   let state, _ = Tui_app.step_term_event state ctrl_u in
-  assert_ (state.queued = []) "ctrl+u removes queued";
-  assert_ (state.input.text = "queued one") "ctrl+u restores input";
+  assert_ (List.length state.queued = 1) "ctrl+u removes queued";
+  assert_ (state.input.text = "queued three") "ctrl+u restores input";
   assert_ (state.dialog = None) "last queued closes dialog";
   (* empty queue: command is a no-op (enabled guard) *)
   let state, action =

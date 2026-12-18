@@ -440,8 +440,8 @@ let id message = (base_of message).id
 
 let time_created message = (base_of message).time_created
 
-let user ?metadata ?files ?agents ?skills text =
-  User { base = base ?metadata (); text; files; agents; skills }
+let user ?id ?metadata ?files ?agents ?skills text =
+  User { base = base ?id ?metadata (); text; files; agents; skills }
 
 let system ?metadata ?description text =
   System { base = base ?metadata (); text; description }

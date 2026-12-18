@@ -371,12 +371,31 @@ let rec message_json_of_json = function
    while history loads never read it, so the model never saw the
    result it was promised. Compaction/move controls stay queued
    for their own boundary consumers. Returns how many landed. *)
-let promote_inbox state (session : Session.t) =
-  let items =
+(* session/inbox.ts plan: a step boundary ([`Steer]) promotes
+   steers only -- queued prompts stay parked; the idle boundary
+   ([`Input]) also promotes one queued prompt when no steers
+   are waiting. *)
+let promote_inbox ?(reach = `Steer) state (session : Session.t) =
+  let pending =
     inbox_list state session.Session.id
     |> List.filter (fun item ->
            item.kind = "user" || item.kind = "synthetic")
     |> List.sort (fun a b -> compare a.enqueued_seq b.enqueued_seq)
+  in
+  let steers =
+    List.filter (fun item -> item.delivery = "steer") pending
+  in
+  let items =
+    if steers <> [] then steers
+    else
+      match reach with
+      | `Steer -> []
+      | `Input -> (
+          match
+            List.find_opt (fun item -> item.delivery = "queue") pending
+          with
+          | Some item -> [ item ]
+          | None -> [])
   in
   let promoted = ref 0 in
   List.iter
@@ -427,7 +446,11 @@ let promote_inbox state (session : Session.t) =
                    {
                      base;
                      text;
-                     files = None;
+                     files =
+                       (match Json.find "files" item.payload with
+                        | Some (Json.Array files) when files <> [] ->
+                            Some (List.map message_json_of_json files)
+                        | _ -> None);
                      agents = None;
                      skills = None;
                    }

@@ -1239,6 +1239,11 @@ type hooks = {
   (* setup-time ui.dialog requests queued by plugin hosts *)
   on_plugin_pending_dialogs :
     (Tui_plugin_js.dialog_request -> Json.t) -> bool;
+  (* mid-turn prompt admission (steer/queue) into the session
+     inbox, and delivery change / cancel *)
+  on_pending_admit : Tui_app.pending_prompt -> unit;
+  on_pending_update :
+    string -> string -> [ `Steer | `Queue | `Cancel ] -> unit;
 }
 
 let default_hooks =
@@ -1291,6 +1296,8 @@ let default_hooks =
     on_refresh_data = (fun () -> None);
     on_startup_data = (fun () -> None);
     on_plugin_pending_dialogs = (fun _ -> false);
+    on_pending_admit = (fun _ -> ());
+    on_pending_update = (fun _ _ _ -> ());
   }
 
 (* Real hooks over a Tui_data.env: settings/experiments persist to
@@ -1458,6 +1465,8 @@ let hooks_of_env (env : Tui_data.env) =
 let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     ?(auto = false) ?(data = empty_data) ?(hooks = default_hooks) ~transport
     session =
+  Tui_app.set_pending_hooks ~admit:hooks.on_pending_admit
+    ~update:hooks.on_pending_update;
   let directory =
     match directory with Some d -> d | None -> Sys.getcwd ()
   in

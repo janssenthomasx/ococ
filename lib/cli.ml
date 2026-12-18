@@ -6855,7 +6855,7 @@ let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
          | _ -> ignore (Session_store.put ctx.store session));
         (* Admitted inbox items (background notices, resume:false
            prompts) land in history before the turn reads it. *)
-        if Session_deep.promote_inbox ctx.deep session > 0 then
+        if Session_deep.promote_inbox ~reach:`Input ctx.deep session > 0 then
           persist_session ctx session;
         maybe_generate_title ctx ~session ~model;
         let emit =
@@ -9939,6 +9939,58 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       ~hooks:
         {
           (Tui_wiring.hooks_of_env env) with
+          on_pending_admit =
+            (fun (entry : Tui_app.pending_prompt) ->
+              (* session.inbox admission: steer promotes before
+                 the next model call, queue stays parked *)
+              let rec json_of_message = function
+                | Message.Null -> Json.Null
+                | Message.Bool value -> Json.Bool value
+                | Message.Int value -> Json.Number (string_of_int value)
+                | Message.Float value ->
+                    Json.Number (Printf.sprintf "%g" value)
+                | Message.String value -> Json.String value
+                | Message.Array items ->
+                    Json.Array (List.map json_of_message items)
+                | Message.Object fields ->
+                    Json.Object
+                      (List.map
+                         (fun (key, value) ->
+                           (key, json_of_message value))
+                         fields)
+              in
+              let payload =
+                Json.Object
+                  ([ ("text", Json.String entry.pending_text) ]
+                  @
+                  match Prompt_attach.files_json entry.pending_files with
+                  | Some files ->
+                      [ ("files", Json.Array (List.map json_of_message files)) ]
+                  | None -> [])
+              in
+              ignore
+                (Session_deep.admit ctx.deep
+                   ~session_id:entry.pending_session_id
+                   ~id:entry.pending_id ~kind:"user" ~payload
+                   ~delivery:
+                     (match entry.pending_delivery with
+                      | Tui_app.Steer -> "steer"
+                      | Tui_app.Queue -> "queue")
+                   ~admitted_after:0));
+          on_pending_update =
+            (fun session_id inbox_id action ->
+              match action with
+              | `Cancel ->
+                  Session_deep.cancel_inbox ctx.deep ~session_id
+                    ~inbox_id
+              | `Steer ->
+                  ignore
+                    (Session_deep.change_delivery ctx.deep ~session_id
+                       ~inbox_id ~delivery:"steer")
+              | `Queue ->
+                  ignore
+                    (Session_deep.change_delivery ctx.deep ~session_id
+                       ~inbox_id ~delivery:"queue"));
           on_session_changed =
             (fun session ->
               current_session := session;
