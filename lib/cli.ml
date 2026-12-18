@@ -1085,28 +1085,51 @@ let log_level_rank () =
       | _ -> 1)
   | None -> 1
 
-let print_logs_start args =
-  if Sys.getenv_opt "OPENCODE_PRINT_LOGS" = Some "1" then begin
-    let seed =
-      int_of_float (Unix.gettimeofday () *. 1000.) lxor Unix.getpid ()
+(* logging.ts: every start appends the cli starting line to
+   <data>/log/opencode.log; --print-logs also mirrors to stderr. *)
+let append_log_line line =
+  try
+    let paths = Global_paths.current () in
+    Global_paths.ensure_dirs paths;
+    let oc =
+      open_out_gen [ Open_append; Open_creat; Open_text ] 0o644
+        (Filename.concat paths.Global_paths.log "opencode.log")
     in
-    let run_id = Printf.sprintf "%08x" (seed land 0xffffffff) in
-    print_logs_state := Some (run_id, args);
-    if log_level_rank () <= 1 then
-      Printf.eprintf
-      "timestamp=%s level=INFO run=%s message=\"cli starting\" \
-       version=%s channel=%s local=false args=\"%s\" role=cli\n"
-      (log_timestamp ()) run_id version app_channel (log_args args)
+    output_string oc line;
+    close_out oc
+  with _ -> ()
+
+let print_logs_start args =
+  let seed =
+    int_of_float (Unix.gettimeofday () *. 1000.) lxor Unix.getpid ()
+  in
+  let run_id = Printf.sprintf "%08x" (seed land 0xffffffff) in
+  print_logs_state := Some (run_id, args);
+  if log_level_rank () <= 1 then begin
+    let line =
+      Printf.sprintf
+        "timestamp=%s level=INFO run=%s message=\"cli starting\" \
+         version=%s channel=%s local=false args=\"%s\" role=cli\n"
+        (log_timestamp ()) run_id version app_channel (log_args args)
+    in
+    append_log_line line;
+    if Sys.getenv_opt "OPENCODE_PRINT_LOGS" = Some "1" then
+      prerr_string line
   end
 
 let print_logs_failed cause =
   match !print_logs_state with
   | None -> ()
   | Some (run_id, args) when log_level_rank () <= 3 ->
-      Printf.eprintf
-        "timestamp=%s level=ERROR run=%s message=\"cli process \
-         failed\" cause=\"%s\" args=\"%s\" role=cli\n"
-        (log_timestamp ()) run_id cause (log_args args)
+      let line =
+        Printf.sprintf
+          "timestamp=%s level=ERROR run=%s message=\"cli process \
+           failed\" cause=\"%s\" args=\"%s\" role=cli\n"
+          (log_timestamp ()) run_id cause (log_args args)
+      in
+      append_log_line line;
+      if Sys.getenv_opt "OPENCODE_PRINT_LOGS" = Some "1" then
+        prerr_string line
   | Some _ -> ()
 
 (* Handler failure with the original's stack frames (Cause.pretty
@@ -18124,8 +18147,25 @@ let rec run argv =
      starts; optional missing -> one warning line. --help,
      --version and completions never depend on them. *)
   let dep_gate args =
+    (* Management/query commands never gate on system deps and
+       never print the first-run list (the original prints
+       nothing extra for them; uninstall must work even when a
+       required tool is missing). The marker is not written, so
+       the first real startup still lists dependencies. *)
+    let management =
+      match args with
+      | first :: _ ->
+          List.mem first
+            [
+              "auth"; "models"; "session"; "debug"; "stats"; "service";
+              "mcp"; "plugin"; "upgrade"; "update"; "uninstall"; "api";
+              "reload"; "machine"; "pair"; "login"; "logout";
+            ]
+      | [] -> false
+    in
     let exempt =
-      List.exists
+      management
+      || List.exists
         (fun a ->
           a = "--help" || a = "-h" || a = "--version" || a = "-v"
           || a = "--completions")
@@ -18193,6 +18233,9 @@ let rec run argv =
   in
   (match Array.to_list argv with
    | _ :: args ->
+       (* global.ts acquire creates the global directories on
+          every start, including --help/--version. *)
+       Global_paths.ensure_dirs (Global_paths.current ());
        (* Diagnostic log file (OPENCODE_DEBUG_LOG=1 or
           --log-level debug|all): path printed to stderr. *)
        Debug_log.init ~args ~version ();

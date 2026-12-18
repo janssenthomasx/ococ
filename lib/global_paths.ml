@@ -93,3 +93,20 @@ let names =
     "repos" ]
 
 let get paths name = List.assoc_opt name (entries paths)
+
+(* global.ts acquire: data/config/state/log/bin/repos/tmp are
+   created recursively on every CLI start (even --help). *)
+let ensure_dirs paths =
+  let rec mkdir_p dir =
+    if dir <> "" && dir <> "." && dir <> "/" then begin
+      if not (Sys.file_exists dir) then begin
+        mkdir_p (Filename.dirname dir);
+        try Unix.mkdir dir 0o755
+        with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+      end
+    end
+  in
+  List.iter
+    (fun dir -> try mkdir_p dir with _ -> ())
+    [ paths.data; paths.config; paths.state; paths.log; paths.bin;
+      paths.repos; paths.tmp ]
