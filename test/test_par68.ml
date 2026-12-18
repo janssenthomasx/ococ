@@ -461,6 +461,8 @@ let () =
           tools_async = None;
           reasoning_block_binding = None;
           tools_freeform = None;
+          tools_updates = [];
+          system_updates = None;
         };
       variants = [];
       released = 1_700_000_000_000.;
