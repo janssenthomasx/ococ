@@ -6406,8 +6406,12 @@ let render_lines_base ?color ~width ~height state =
       let tabs_lines =
         if layout.tabs_width = 0 then List.init body_height (fun _ -> "")
         else
-          Tui_sidebar.render_tabs ?color ~width:layout.tabs_width
-            ~height:body_height
+          Tui_sidebar.render_tabs ?color
+            ?hovered:
+              (match state.tab_dragging with
+               | Some _ as dragging -> dragging
+               | None -> state.tab_hovered)
+            ~width:layout.tabs_width ~height:body_height
             (match state.tab_preview with
              | Some (session_id, index) ->
                  {
@@ -6806,6 +6810,16 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             { state with mouse_press = Some (x, y); text_selection = None }
         | _ -> state
       in
+      let state =
+        if kind = `Drag && state.tab_dragging = None then
+          let layout = layout_of ~width:(width state) state in
+          let over_tabs =
+            if layout.tabs_horizontal then y = 0
+            else x < layout.tabs_width
+          in
+          if over_tabs then state else { state with tab_hovered = None }
+        else state
+      in
       (* onMouseUp semantics with a small movement tolerance:
          a real trackpad click often releases a cell or two from
          the press cell, and requiring the exact cell made card
@@ -7059,9 +7073,58 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                        else Some (source, target));
                   },
                   Continue )
-            | None -> (state, Continue))
+            | None ->
+                let hovered =
+                  Option.map
+                    (fun (_, tab) -> tab.Tui_sidebar.session_id)
+                    hit
+                in
+                ( {
+                    state with
+                    tab_hovered = hovered;
+                    tab_marquee_offset =
+                      (if hovered = state.tab_hovered then
+                         state.tab_marquee_offset
+                       else 0);
+                  },
+                  Continue ))
         | `Release when state.tab_dragging <> None -> (
             let source = Option.get state.tab_dragging in
+            (* close glyph: one cell in from the rail right edge on
+               the tab title row, only while hovered (session-tabs
+               rail) *)
+            let close_hit =
+              if state.tab_did_drag then None
+              else
+                match hit with
+                | Some (_, tab)
+                  when tab.Tui_sidebar.session_id = source
+                       && x = strip_layout.tabs_width - 2 ->
+                    let compact =
+                      strip_layout.tabs_width
+                      < Tui_sidebar.tabs_compact_breakpoint
+                    in
+                    if compact then None else Some tab
+                | _ -> None
+            in
+            match close_hit with
+            | Some tab ->
+                let tabs_state, _ =
+                  Tui_sidebar.close_tab_by_id state.tabs
+                    tab.Tui_sidebar.session_id
+                in
+                ( {
+                    state with
+                    tabs = tabs_state;
+                    tab_hovered = None;
+                    tab_dragging = None;
+                    tab_preview = None;
+                    tab_did_drag = false;
+                  },
+                  Command
+                    ("session.tab.closed:" ^ tab.Tui_sidebar.session_id)
+                )
+            | None ->
             let tabs_state =
               match state.tab_preview with
               | Some (id, at) when id = source && state.tab_did_drag ->

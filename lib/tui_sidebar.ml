@@ -1115,7 +1115,7 @@ let step_tabs state = function
 
 (* Vertical rail: paddingTop 1, gap 1 between tabs; each tab is a
    number+title row and a detail row (compact: one row, ⌕ control). *)
-let render_tabs ?color ?(width = sidebar_width) ~height state =
+let render_tabs ?color ?hovered ?(width = sidebar_width) ~height state =
   let width = max 1 width and height = max 1 height in
   let theme = state.theme in
   let bg = theme.background_raised_base in
@@ -1134,10 +1134,15 @@ let render_tabs ?color ?(width = sidebar_width) ~height state =
     List.mapi
          (fun index tab ->
            let selected = tab.session_id = state.active in
+           let is_hovered = hovered = Some tab.session_id in
            let tab_bg =
-             if selected then theme.background_raised_high else bg
+             if selected || is_hovered then theme.background_raised_high
+             else bg
            in
-           let fg = if selected then theme.text_base else theme.text_muted in
+           let fg =
+             if selected || is_hovered then theme.text_base
+             else theme.text_muted
+           in
            let marker =
              match tab.unread with
              | Some Error_unread -> "●"
@@ -1153,10 +1158,24 @@ let render_tabs ?color ?(width = sidebar_width) ~height state =
              let prefix =
                Printf.sprintf "%-*d " number_width (index + 1)
              in
-             let title_width = max 1 (width - text_width prefix - 1) in
+             let title_width =
+               max 1 (width - text_width prefix - 1 - if is_hovered then 2 else 0)
+             in
+             let title_line =
+               prefix ^ truncate title_width (tab_title tab)
+             in
+             let title_line =
+               if is_hovered && width >= 4 then
+                 truncate (width - 2)
+                   (title_line
+                   ^ String.make
+                       (max 0 (width - 2 - text_width title_line))
+                       ' ')
+                 ^ "\u{2715} "
+               else title_line
+             in
              [
-               line tab_bg fg selected
-                 (prefix ^ truncate title_width (tab_title tab));
+               line tab_bg fg selected title_line;
                line tab_bg theme.text_muted false
                  (String.make (text_width prefix) ' '
                   ^ truncate title_width tab.detail);
@@ -1361,11 +1380,17 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
   let cell_width = layout.hl_cell_width in
   let cell tab =
     let selected = tab.session_id = state.active in
+    (* session-tabs.tsx tabBackground: selected raised, hovered or
+       dragging actionHovered (raised.high), else base; hovered
+       title text.base *)
+    let is_hovered = hovered = Some tab.session_id in
     let bg =
-      if selected then theme.background_raised_high
+      if selected || is_hovered then theme.background_raised_high
       else theme.background_base
     in
-    let fg = if selected then theme.text_base else theme.text_muted in
+    let fg =
+      if selected || is_hovered then theme.text_base else theme.text_muted
+    in
     let title = Option.value tab.title ~default:new_session_tab_title in
     let marker =
       if tab.draft then "+"
@@ -1376,7 +1401,6 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
         | None -> if tab.busy then "\u{25cf}" else " "
     in
     let prefix = " " ^ marker ^ " " in
-    let is_hovered = hovered = Some tab.session_id in
     let title_width = max 1 (cell_width - 3 - if is_hovered then 2 else 0) in
     let title =
       if is_hovered then marquee_text title title_width marquee_offset
@@ -1387,7 +1411,7 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
     let cell_text = visible_text ^ String.make pad ' ' in
     let cell_text =
       if is_hovered && cell_width >= 4 then
-        truncate (cell_width - 2) cell_text ^ "\u{00d7} "
+        truncate (cell_width - 2) cell_text ^ "\u{2715} "
       else cell_text
     in
     Tui_theme.style ~enabled ~fg ~bg cell_text

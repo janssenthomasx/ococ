@@ -1021,11 +1021,24 @@ let disable_cr_translation () =
       { tc with c_icrnl = false; c_inlcr = false; c_igncr = false }
   with Unix.Unix_error _ -> ()
 
+(* notty enables 1002 (button-event) only, so plain mouse moves
+   never arrive and hover states (tab highlight + close glyph,
+   footer/toast hover) are dead. opentui tracks any-event (1003);
+   enable it ourselves and decode the move reports below. *)
+let write_stdout_early text =
+  try
+    let bytes = Bytes.of_string text in
+    ignore (Unix.write Unix.stdout bytes 0 (Bytes.length bytes))
+  with Unix.Unix_error _ -> ()
+
 let create_term () =
   disable_cr_translation ();
-  Notty_unix.Term.create ~mouse:true ~bpaste:true ()
+  let term = Notty_unix.Term.create ~mouse:true ~bpaste:true () in
+  write_stdout_early "\027[?1003h";
+  term
 
 let release_term term =
+  write_stdout_early "\027[?1003l";
   Notty_unix.Term.release term;
   match !saved_tc with
   | Some tc ->
@@ -1038,7 +1051,8 @@ let release_term term =
    CR setting before refreshing, or Enter breaks again. *)
 let resume_term term =
   disable_cr_translation ();
-  Notty_unix.Term.refresh term
+  Notty_unix.Term.refresh term;
+  write_stdout_early "\027[?1003h"
 
 (* Plain return only: CR arrives as ASCII 'M' + ctrl alone.
    Modified return (shift/ctrl/alt+return, input.newline) is
@@ -1565,6 +1579,30 @@ let decoder_feed decoder bytes =
           flush_plain !i;
           i := !j + 1;
           plain_start := !i
+        end
+        else if
+          String.length body > 0 && body.[0] = '<'
+          && (text.[!j] = 'M' || text.[!j] = 'm')
+        then begin
+          (* SGR mouse: notty drops no-button motion (button 35),
+             which is exactly the hover move opentui reports.
+             Map it to Drag; other buttons keep notty decoding. *)
+          let fields =
+            String.split_on_char ';'
+              (String.sub body 1 (String.length body - 1))
+            |> List.map int_of_string_opt
+          in
+          match fields with
+          | [ Some button; Some x; Some y ]
+            when button land 32 <> 0 && button land 3 = 3
+                 && button land 64 = 0 ->
+              flush_plain !i;
+              decoder.queue <-
+                decoder.queue
+                @ [ `Mouse (`Drag, (x - 1, y - 1), []) ];
+              i := !j + 1;
+              plain_start := !i
+          | _ -> i := !j + 1
         end
         else
         match parse_kitty_csi body text.[!j] with
