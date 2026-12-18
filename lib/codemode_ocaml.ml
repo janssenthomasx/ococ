@@ -27,8 +27,13 @@
      agent.start()/llm() in the original.
    - Bun.file_text/Bun.file_bytes/Bun.file_exists/Bun.file_stat/
      Bun.delete "path", Bun.write { path; data; append?;
-     createPath? }, Bun.glob { cwd?; dot? }: bun extension
-     (full codemode).
+     createPath? }, Bun.glob { pattern; cwd?; dot?; absolute?;
+     onlyFiles? }: bun extension (full codemode).
+   - Path.join ["a"; "b"] / Path.resolve ["a"] / Path.relative
+     ("a", "c") / Path.normalize/dirname/basename/extname/parse/
+     format/isAbsolute/matchesGlob, Path.sep, Path.delimiter,
+     Path.posix.* / Path.win32.*: path extension (full codemode);
+     resolve/relative resolve from the session directory.
    - repl mode: top-level let bindings persist across calls
      (redeclarable), seeded from [context.bindings].
    - inputs.<name>, session_id: input blocks / calling session.
@@ -393,6 +398,9 @@ and parse_postfix p =
              | Var (("List" | "String" | "Json") as m) ->
                  go (Builtin_expr (m ^ "." ^ field))
              | Var "Bun" -> go (Builtin_expr ("bun_" ^ field))
+             | Var ("Path" | "path") -> go (Builtin_expr ("path_" ^ field))
+             | Builtin_expr ("path_posix" | "path_win32" as flavor) ->
+                 go (Builtin_expr (flavor ^ "_" ^ field))
              | Var "agent" when field = "start" ->
                  go (Builtin_expr "agent_start")
              | _ -> go (Field (e, field)))
@@ -546,6 +554,7 @@ let looks_like_ocaml src =
   || contains "Bun.file_" || contains "Bun.write {"
   || contains "Bun.glob {" || contains "Bun.delete "
   || contains "inputs."
+  || contains "Path."
   || contains " ^ "
 
 (* ---------- evaluator ---------- *)
@@ -568,6 +577,9 @@ type context = {
   (* Repl bindings carried in from earlier calls (empty when the
      repl extension is off). *)
   bindings : (string * value) list;
+  (* Session working directory for Path.resolve/relative
+     (path.ts workingContext); "" = no Location. *)
+  directory : string;
 }
 
 let json_of_value = function
@@ -608,7 +620,8 @@ let rec eval ctx env = function
             | "worker_stop" | "worker_close")
             when List.mem "agents" ctx.extensions ->
               Builtin name
-          | "session_id" -> Json (Message.String ctx.session_id)
+          | "session_id" | "sessionID" ->
+              Json (Message.String ctx.session_id)
           | "inputs" ->
               Json
                 (Message.Object
@@ -617,7 +630,25 @@ let rec eval ctx env = function
                       ctx.inputs))
           | _ -> error "unbound value %s" name))
   | Tool path -> Builtin ("tool:" ^ path)
-  | Builtin_expr name -> Builtin name
+  | Builtin_expr name -> (
+      (* Path.sep / Path.delimiter are values, not functions *)
+      match name with
+      | "path_sep" | "path_delimiter" | "path_posix_sep"
+      | "path_posix_delimiter" | "path_win32_sep" | "path_win32_delimiter" ->
+          if not (List.mem "path" ctx.extensions) then
+            error "unbound value Path"
+          else
+            let flavor =
+              if String.length name > 11 && String.sub name 5 6 = "win32_" then
+                Codemode_path.Win32
+              else Codemode_path.Posix
+            in
+            Json
+              (Message.String
+                 (if Filename.check_suffix name "delimiter" then
+                    Codemode_path.delimiter flavor
+                  else Codemode_path.sep flavor))
+      | _ -> Builtin name)
   | Field (e, field) -> (
       match json_of_value (eval ctx env e) with
       | Message.Object fields -> (
@@ -738,6 +769,9 @@ and apply_builtin ctx env name arg_expr =
   end
   else
     match name with
+    | "lostNative" ->
+        error
+          "This binding was a function saved from an earlier session and            cannot be called; redefine it."
     | "search" -> Json (ctx.search (arg_json ()))
     | "log" ->
         ctx.log (as_string (arg_json ()));
@@ -819,6 +853,28 @@ and apply_builtin ctx env name arg_expr =
         (match ctx.host_call name args with
          | Ok json -> Json json
          | Error message -> error "%s" message)
+    | _ when String.length name > 5 && String.sub name 0 5 = "path_" ->
+        if not (List.mem "path" ctx.extensions) then
+          error "unbound value Path"
+        else
+          let rest = String.sub name 5 (String.length name - 5) in
+          let flavor, fn, base =
+            if String.length rest > 6 && String.sub rest 0 6 = "posix_" then
+              ( Codemode_path.Posix,
+                String.sub rest 6 (String.length rest - 6),
+                "/" )
+            else if String.length rest > 6 && String.sub rest 0 6 = "win32_" then
+              ( Codemode_path.Win32,
+                String.sub rest 6 (String.length rest - 6),
+                "\\" )
+            else (Codemode_path.Posix, rest, ctx.directory)
+          in
+          if (fn = "resolve" || fn = "relative") && base = "" then
+            error "Code Mode path needs a Location."
+          else
+            (match Codemode_path.call flavor ~base fn (arg_json ()) with
+             | Ok json -> Json json
+             | Error message -> error "%s" message)
     | _
       when String.length name > 4 && String.sub name 0 4 = "bun_" ->
         if not (List.mem "bun" ctx.extensions) then
@@ -888,10 +944,17 @@ and partial_concat sep =
    replaces, later wins), for the repl to persist. A binding whose
    value is a closure/builtin is returned as-is; the caller turns
    it into a LostNative placeholder when saving. *)
+(* Parse errors fail before anything runs (repl.ts failedBeforeRun:
+   no bindings change); runtime errors keep the bindings made
+   before the error, as the original commits them. *)
+exception Parse_failure of string
+
 let run_with_bindings ctx code =
+  let collected = ref [] in
   try
-    let program = parse code in
-    let collected = ref [] in
+    let program =
+      try parse code with Eval_error message -> raise (Parse_failure message)
+    in
     let rec top env = function
       | Let (name, bound, body) ->
           let value = eval ctx env bound in
@@ -904,10 +967,9 @@ let run_with_bindings ctx code =
       | expr -> eval ctx env expr
     in
     let value = top ctx.bindings program in
-    Ok (json_of_value value, List.rev !collected)
-  with Eval_error message -> Error message
+    (Ok (json_of_value value), List.rev !collected)
+  with
+  | Parse_failure message -> (Error message, [])
+  | Eval_error message -> (Error message, List.rev !collected)
 
-let run ctx code =
-  match run_with_bindings ctx code with
-  | Ok (value, _bindings) -> Ok value
-  | Error message -> Error message
+let run ctx code = fst (run_with_bindings ctx code)

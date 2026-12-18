@@ -1539,6 +1539,15 @@ type host = {
   mutable repl_bindings :
     (string, (string * Codemode_ocaml.value) list) Hashtbl.t;
   repl_mutex : Mutex.t;
+  (* Session working directory (path.ts workingContext). *)
+  mutable directory : string;
+  (* repl.ts persistence: SQLite store + agents profile for the
+     codemode_repl_session row; None = memory only (tests). *)
+  mutable repl_db : Sqlite_store.t option;
+  mutable repl_agents : bool;
+  (* Per-cell input bindings (tool.ts bindings): seed env only,
+     never persisted into repl_bindings. *)
+  mutable seed_bindings : (string * Codemode_ocaml.value) list;
 }
 
 (* Tool kinds by path: read and websearch are idempotent in the
@@ -1569,30 +1578,172 @@ let set_fetch_permission host ~authorize ~assert_not_denied ?api_authorize () =
 
 let set_file_authorize host authorize = host.file_authorize <- Some authorize
 
-let repl_get host ~session_id =
-  Mutex.lock host.repl_mutex;
-  let bindings =
-    Option.value (Hashtbl.find_opt host.repl_bindings session_id) ~default:[]
-  in
-  Mutex.unlock host.repl_mutex;
-  bindings
+let set_directory host directory = host.directory <- directory
+
+let set_repl_db host db ~agents =
+  host.repl_db <- Some db;
+  host.repl_agents <- agents
+
+(* repl.ts modeKey + build identity for the metadata column: a row
+   written under another profile/build is discarded on load. *)
+let repl_mode_key host =
+  "full:" ^ if host.repl_agents then "agents" else "plain"
+
+let repl_build = "ocaml-1"
 
 let binding_to_json = function
   | Codemode_ocaml.Json json -> json
   | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _ ->
       Message.Object [ ("$lostNative", Message.Bool true) ]
 
+(* Root blob encoding: tagged per binding so user data that happens
+   to look like {$lostNative:true} round-trips as data. *)
+let repl_root_encode bindings =
+  Codemode.json_compact
+    (Message.Object
+       [
+         ("v", Message.Int 1);
+         ( "bindings",
+           Message.Object
+             (List.map
+                (fun (name, value) ->
+                  ( name,
+                    match value with
+                    | Codemode_ocaml.Json json ->
+                        Message.Object [ ("data", json) ]
+                    | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _ ->
+                        Message.Object [ ("lostNative", Message.Bool true) ] ))
+                bindings) );
+       ])
+
+let repl_root_decode root =
+  match Json.parse root with
+  | Error _ -> None
+  | Ok json -> (
+      match message_of_json json with
+      | Message.Object fields -> (
+          match List.assoc_opt "bindings" fields with
+          | Some (Message.Object entries) ->
+              Some
+                (List.filter_map
+                   (fun (name, entry) ->
+                     match entry with
+                     | Message.Object [ ("data", json) ] ->
+                         Some (name, Codemode_ocaml.Json json)
+                     | Message.Object [ ("lostNative", Message.Bool true) ] ->
+                         Some (name, Codemode_ocaml.Builtin "lostNative")
+                     | _ -> None)
+                   entries)
+          | _ -> None)
+      | _ -> None)
+
+let repl_delete_row host ~session_id =
+  match host.repl_db with
+  | None -> ()
+  | Some db ->
+      ignore
+        (Sqlite_store.exec db
+           ("DELETE FROM codemode_repl_session WHERE session_id = "
+           ^ Sqlite_store.sql_text session_id ^ ";"))
+
+(* repl.ts saveRow: one row per session, metadata {mode, build}.
+   Save failures keep the in-memory bindings (dirty retry next
+   cell) instead of failing the execute call. *)
+let repl_commit host ~session_id bindings =
+  match host.repl_db with
+  | None -> ()
+  | Some db ->
+      if bindings = [] then repl_delete_row host ~session_id
+      else
+        let root = repl_root_encode bindings in
+        let metadata =
+          Codemode.json_compact
+            (Message.Object
+               [
+                 ("mode", Message.String (repl_mode_key host));
+                 ("build", Message.String repl_build);
+               ])
+        in
+        ignore
+          (Sqlite_store.exec db
+             (Printf.sprintf
+                "INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) VALUES (%s, 0, %s, %d, %s, %Ld) ON CONFLICT(session_id) DO UPDATE SET root_blob = excluded.root_blob, bytes = excluded.bytes, metadata = excluded.metadata, time_updated = excluded.time_updated;"
+                (Sqlite_store.sql_text session_id)
+                (Sqlite_store.sql_text root)
+                (String.length root)
+                (Sqlite_store.sql_text metadata)
+                (Message.now_ms ())))
+
+(* repl.ts restore: mode/build mismatch or an undecodable root
+   discards the row (fresh + replaced); a DB read error keeps it. *)
+let repl_load host ~session_id =
+  match host.repl_db with
+  | None -> []
+  | Some db -> (
+      match
+        Sqlite_store.query_one db [ "root_blob"; "metadata" ]
+          ("FROM codemode_repl_session WHERE session_id = "
+          ^ Sqlite_store.sql_text session_id)
+      with
+      | Error _ -> []
+      | Ok None -> []
+      | Ok (Some [ Some root; metadata ]) ->
+          let metadata_ok =
+            match metadata with
+            | Some text -> (
+                match Json.parse text with
+                | Ok json -> (
+                    match message_of_json json with
+                    | Message.Object fields ->
+                        List.assoc_opt "mode" fields
+                        = Some (Message.String (repl_mode_key host))
+                        && List.assoc_opt "build" fields
+                           = Some (Message.String repl_build)
+                    | _ -> false)
+                | Error _ -> false)
+            | None -> false
+          in
+          if not metadata_ok then (
+            repl_delete_row host ~session_id;
+            [])
+          else
+            (match repl_root_decode root with
+             | Some bindings -> bindings
+             | None ->
+                 repl_delete_row host ~session_id;
+                 [])
+      | Ok (Some _) -> [])
+
+let repl_get host ~session_id =
+  Mutex.lock host.repl_mutex;
+  let cached = Hashtbl.find_opt host.repl_bindings session_id in
+  Mutex.unlock host.repl_mutex;
+  match cached with
+  | Some bindings -> bindings
+  | None ->
+      let bindings = repl_load host ~session_id in
+      Mutex.lock host.repl_mutex;
+      (match Hashtbl.find_opt host.repl_bindings session_id with
+       | Some existing ->
+           Mutex.unlock host.repl_mutex;
+           existing
+       | None ->
+           Hashtbl.replace host.repl_bindings session_id bindings;
+           Mutex.unlock host.repl_mutex;
+           bindings)
+
 let repl_put host ~session_id bindings =
+  let base = repl_get host ~session_id in
   Mutex.lock host.repl_mutex;
   let merged =
     List.fold_left
       (fun acc (name, value) -> (name, value) :: List.remove_assoc name acc)
-      (Option.value (Hashtbl.find_opt host.repl_bindings session_id)
-         ~default:[])
-      bindings
+      base bindings
+    |> List.rev
   in
-  Hashtbl.replace host.repl_bindings session_id (List.rev merged);
-  Mutex.unlock host.repl_mutex
+  Hashtbl.replace host.repl_bindings session_id merged;
+  Mutex.unlock host.repl_mutex;
+  repl_commit host ~session_id merged
 
 (* OCaml codemode only: creating a host never spawns Bun/Node.
    [?runtime] is accepted and ignored for call-site compatibility
@@ -1619,6 +1770,10 @@ let spawn ?runtime:_ ~entries ~handler ?(limits = no_limits) ?api () =
     diffs = make_diff_collector ();
     repl_bindings = Hashtbl.create 4;
     repl_mutex = Mutex.create ();
+    directory = "";
+    repl_db = None;
+    repl_agents = false;
+    seed_bindings = [];
   }
 
 (* No host process to stop; kept for call-site compatibility. *)
@@ -2070,7 +2225,16 @@ let bun_call host method_name params =
                   patch = None;
                 };
               Message.Null))
-  | "bun_write" ->
+  | "bun_write" -> (
+      (* bun.ts write data whitelist: string/number/bool convert to
+         text; anything else is the original TypeError, never a
+         silent empty write. *)
+      match field_of params "data" with
+      | Some (Message.Object _ | Message.Array _ | Message.Null) ->
+          Error
+            (diagnostic "ExecutionFailure"
+               "Bun.write expects a string, a Uint8Array, an ArrayBuffer, a BunFile, or a Response as the data to write.")
+      | _ ->
       (* bun.ts put: mutation lock from reading the file to writing
          it; the diff built for the change is recorded (append
          counts only what it adds, without reading the file). *)
@@ -2088,7 +2252,14 @@ let bun_call host method_name params =
                 else try bun_read_file path with _ -> ""
               in
               if create_path then bun_mkdir_p (Filename.dirname path);
-              let data = string_field params "data" in
+              let data =
+                match field_of params "data" with
+                | Some (Message.String data) -> data
+                | Some (Message.Int n) -> string_of_int n
+                | Some (Message.Float f) -> Printf.sprintf "%g" f
+                | Some (Message.Bool b) -> string_of_bool b
+                | _ -> ""
+              in
               let data =
                 if field_of params "dataBase64" = Some (Message.Bool true)
                 then
@@ -2145,49 +2316,104 @@ let bun_call host method_name params =
                        deletions = Some diff.deletions;
                        patch = Some diff.patch;
                      });
-              Message.Int (String.length data)))
-  | "bun_glob" ->
-      let cwd = string_field params "cwd" in
-      let cwd = if cwd = "" then "." else cwd in
-      (match bun_authorize host ~action:"read" ~path:cwd with
-      | Error message -> Error (diagnostic "ExecutionFailure" message)
-      | Ok () -> (
-          try
-            let dot = field_of params "dot" = Some (Message.Bool true) in
-            let entries = ref [] in
-            let rec walk dir prefix =
-              let names =
-                try Sys.readdir dir with _ -> if prefix = "" then raise Exit else [||]
-              in
-              Array.iter
-                (fun name ->
-                  let rel = if prefix = "" then name else prefix ^ "/" ^ name in
-                  let full = Filename.concat dir name in
-                  let kind =
-                    try (Unix.lstat full).Unix.st_kind with _ -> Unix.S_REG
-                  in
-                  let type_ =
-                    match kind with
-                    | Unix.S_LNK -> "symlink"
-                    | Unix.S_DIR -> "directory"
-                    | _ -> "file"
-                  in
-                  entries :=
-                    Message.Object
-                      [
-                        ("path", Message.String rel);
-                        ("type", Message.String type_);
-                      ]
-                    :: !entries;
-                  if
-                    type_ = "directory"
-                    && (dot || not (String.length name > 0 && name.[0] = '.'))
-                  then walk full rel)
-                names
-            in
-            walk cwd "";
-            Ok (Message.Array (List.rev !entries))
-          with exn -> Error (bun_node_error "scandir" cwd exn)))
+              Message.Int (String.length data))))
+  | "bun_glob" -> (
+      (* bun.ts Glob: pattern + scan({cwd,dot,absolute,onlyFiles})
+         returning matched path strings; unsupported options throw
+         the original TypeError wording. No pattern keeps the
+         legacy directory listing shape. *)
+      let unknown =
+        match params with
+        | Message.Object fields ->
+            List.find_opt
+              (fun (name, _) ->
+                not
+                  (List.mem name
+                     [ "pattern"; "cwd"; "dot"; "absolute"; "onlyFiles"; "path" ]))
+              fields
+        | _ -> None
+      in
+      match unknown with
+      | Some (name, _) ->
+          Error
+            (diagnostic "ExecutionFailure"
+               (Printf.sprintf
+                  "A Bun.Glob scan does not support the \"%s\" option in Code Mode. Supported options: cwd, dot, absolute, onlyFiles."
+                  name))
+      | None ->
+          let cwd = string_field params "cwd" in
+          let cwd = if cwd = "" then "." else cwd in
+          (match bun_authorize host ~action:"read" ~path:cwd with
+           | Error message -> Error (diagnostic "ExecutionFailure" message)
+           | Ok () -> (
+               try
+                 let dot = field_of params "dot" = Some (Message.Bool true) in
+                 let pattern =
+                   match field_of params "pattern" with
+                   | Some (Message.String pattern) -> Some pattern
+                   | _ -> None
+                 in
+                 let only_files =
+                   field_of params "onlyFiles" <> Some (Message.Bool false)
+                 in
+                 let absolute =
+                   field_of params "absolute" = Some (Message.Bool true)
+                 in
+                 let entries = ref [] in
+                 let rec walk dir prefix =
+                   let names =
+                     try Sys.readdir dir
+                     with _ -> if prefix = "" then raise Exit else [||]
+                   in
+                   Array.iter
+                     (fun name ->
+                       let rel =
+                         if prefix = "" then name else prefix ^ "/" ^ name
+                       in
+                       let full = Filename.concat dir name in
+                       let kind =
+                         try (Unix.lstat full).Unix.st_kind
+                         with _ -> Unix.S_REG
+                       in
+                       let type_ =
+                         match kind with
+                         | Unix.S_LNK -> "symlink"
+                         | Unix.S_DIR -> "directory"
+                         | _ -> "file"
+                       in
+                       let hidden =
+                         String.length name > 0 && name.[0] = '.'
+                       in
+                       (match pattern with
+                        | None ->
+                            entries :=
+                              Message.Object
+                                [
+                                  ("path", Message.String rel);
+                                  ("type", Message.String type_);
+                                ]
+                              :: !entries
+                        | Some pattern ->
+                            if
+                              (not only_files || type_ <> "directory")
+                              && (dot || not hidden)
+                              && Codemode_path.matches_glob
+                                   Codemode_path.Posix rel pattern
+                            then
+                              entries :=
+                                Message.String
+                                  (if absolute then
+                                     Codemode_path.resolve Codemode_path.Posix
+                                       ~base:(Sys.getcwd ()) [ cwd; rel ]
+                                   else rel)
+                                :: !entries);
+                       if type_ = "directory" && (dot || not hidden) then
+                         walk full rel)
+                     names
+                 in
+                 walk cwd "";
+                 Ok (Message.Array (List.rev !entries))
+               with exn -> Error (bun_node_error "scandir" cwd exn))))
   | other ->
       Error (diagnostic "ExecutionFailure" ("unknown reverse method " ^ other))
 
@@ -2764,38 +2990,72 @@ let fetch_init args =
     | Some (Message.String m) -> Ok (String.uppercase_ascii m)
     | Some _ -> Error "fetch method must be a string"
   in
+  let stringify = function
+    | Message.String s -> Some s
+    | Message.Int n -> Some (string_of_int n)
+    | Message.Float f -> Some (Printf.sprintf "%g" f)
+    | Message.Bool b -> Some (string_of_bool b)
+    | _ -> None
+  in
   let headers =
     match field "headers" with
+    | None | Some Message.Null -> Ok []
     | Some (Message.Object fields) ->
-        List.filter_map
-          (fun (name, value) ->
-            match value with
-            | Message.String value -> Some (name, value)
-            | _ -> None)
-          fields
+        List.fold_left
+          (fun acc (name, value) ->
+            match (acc, stringify value) with
+            | Ok pairs, Some value -> Ok (pairs @ [ (name, value) ])
+            | Ok _, None ->
+                Error
+                  (Printf.sprintf
+                     "The \"headers.%s\" property must be of type string"
+                     name)
+            | Error _, _ -> acc)
+          (Ok []) fields
     | Some (Message.Array pairs) ->
-        List.filter_map
-          (function
-            | Message.Array [ Message.String name; Message.String value ] ->
-                Some (name, value)
-            | _ -> None)
-          pairs
-    | _ -> []
+        List.fold_left
+          (fun acc pair ->
+            match (acc, pair) with
+            | Ok pairs, Message.Array [ Message.String name; value ] -> (
+                match stringify value with
+                | Some value -> Ok (pairs @ [ (name, value) ])
+                | None ->
+                    Error "The \"headers\" entries must be string pairs")
+            | Ok _, _ -> Error "The \"headers\" entries must be string pairs"
+            | Error _, _ -> acc)
+          (Ok []) pairs
+    | Some _ -> Error "The \"headers\" property must be an object or array"
   in
+  (* fetch.ts: body whitelist, checked before permission; null is
+     no body; GET/HEAD with a body is rejected by global fetch. *)
   let body =
     match field "body" with
-    | Some (Message.String body) -> Some body
-    | Some other -> Some (Codemode.json_compact other)
-    | None -> None
+    | None | Some Message.Null -> Ok None
+    | Some (Message.String body) -> Ok (Some body)
+    | Some _ ->
+        Error
+          "A fetch body must be a string, a Uint8Array, an ArrayBuffer,            URLSearchParams, or a file from Bun.file()."
   in
   let redirect =
     match field "redirect" with
-    | Some (Message.String r) -> r
-    | _ -> "follow"
+    | None -> Ok "follow"
+    | Some (Message.String ("follow" | "manual" | "error" as r)) -> Ok r
+    | Some (Message.String r) ->
+        Error
+          (Printf.sprintf
+             "The \"redirect\" property must be \"follow\", \"manual\", or               \"error\", got \"%s\""
+             r)
+    | Some _ -> Error "The \"redirect\" property must be a string"
   in
-  match method_ with
-  | Error message -> Error message
-  | Ok method_ -> Ok (url, method_, headers, body, redirect)
+  match (method_, headers, body, redirect) with
+  | Error message, _, _, _ -> Error message
+  | _, Error message, _, _ -> Error message
+  | _, _, Error message, _ -> Error message
+  | _, _, _, Error message -> Error message
+  | Ok method_, Ok headers, Ok body, Ok redirect ->
+      if (method_ = "GET" || method_ = "HEAD") && body <> None then
+        Error "Request with GET/HEAD method cannot have body"
+      else Ok (url, method_, headers, body, redirect)
 
 (* Resolve a redirect Location against the current URL (RFC 3986
    subset: absolute, scheme-relative, absolute-path, relative). *)
@@ -2847,7 +3107,11 @@ let perform_fetch
     with
     | Error message -> Error (diagnostic "ExecutionFailure" message)
     | Ok collected ->
-        if collected.Http_engine.timed_out then
+        if collected.Http_engine.too_large then
+          Error
+            (diagnostic "ExecutionFailure"
+               "fetch response body exceeded the 64MiB limit")
+        else if collected.Http_engine.timed_out then
           Error
             (diagnostic "ExecutionFailure"
                (Printf.sprintf "fetch timed out after %dms"
@@ -3107,7 +3371,10 @@ let execute_ocaml host ~session_id ~mode parsed =
       log = (fun message -> logs := !logs @ [ message ]);
       extensions = Codemode.run_extensions mode;
       host_call = direct_host_call host;
-      bindings = (if mode.repl then repl_get host ~session_id else []);
+      bindings =
+        host.seed_bindings
+        @ (if mode.repl then repl_get host ~session_id else []);
+      directory = host.directory;
     }
   in
   host.calls <- [];
@@ -3115,7 +3382,7 @@ let execute_ocaml host ~session_id ~mode parsed =
     with_collector host.diffs (fun () ->
         Codemode_ocaml.run_with_bindings ctx parsed.Codemode.code)
   with
-  | Ok (value, made) ->
+  | Ok value, made ->
       if mode.repl then repl_put host ~session_id made;
       let value, logs, truncated =
         truncate_output host.limits value !logs
@@ -3123,7 +3390,8 @@ let execute_ocaml host ~session_id ~mode parsed =
       host.calls <- !calls;
       Success
         { value; warnings = []; logs; truncated; tool_calls = !calls }
-  | Error message ->
+  | Error message, made ->
+      if mode.repl && made <> [] then repl_put host ~session_id made;
       host.calls <- !calls;
       Failure
         {
@@ -3261,16 +3529,14 @@ let execute_ocaml_journaled host run ~session_id ~mode ~timeout_ms parsed =
             | Some entry, Ok _ ->
                 let outcome =
                   perform_fetch
+                    (* fetch.ts: redirect checks happen inside the
+                       one fetch host call; they must not consume
+                       journal seqs (resume would misalign). *)
                     ~check:(fun ~url ~redirected_from ->
-                      diag_result
-                        (call "fetch_check"
-                           (Message.Object
-                              [
-                                ("url", Message.String url);
-                                ( "redirectedFrom",
-                                  Message.String redirected_from );
-                              ]))
-                      |> Result.map (fun _ -> ()))
+                      match host.fetch_assert_not_denied with
+                      | Some assert_not_denied ->
+                          assert_not_denied ~url ~redirected_from
+                      | None -> Ok ())
                     ~url:(Codemode_fetch.strip_fragment url) ~method_
                     ~headers ~body ~redirect
                 in
@@ -3328,20 +3594,24 @@ let execute_ocaml_journaled host run ~session_id ~mode ~timeout_ms parsed =
           Mutex.unlock mutex);
       extensions = Codemode.run_extensions mode;
       host_call;
-      bindings = (if mode.repl then repl_get host ~session_id else []);
+      bindings =
+        host.seed_bindings
+        @ (if mode.repl then repl_get host ~session_id else []);
+      directory = host.directory;
     }
   in
   match
     with_collector host.diffs (fun () ->
         Codemode_ocaml.run_with_bindings ctx parsed.Codemode.code)
   with
-  | Ok (value, made) ->
+  | Ok value, made ->
       if mode.repl then repl_put host ~session_id made;
       let value, logs, truncated = truncate_output host.limits value !logs in
       host.calls <- calls_of_run run;
       Success
         { value; warnings = []; logs; truncated; tool_calls = host.calls }
-  | Error message ->
+  | Error message, made ->
+      if mode.repl && made <> [] then repl_put host ~session_id made;
       host.calls <- calls_of_run run;
       let error =
         match !last_diagnostic with
@@ -3352,11 +3622,11 @@ let execute_ocaml_journaled host run ~session_id ~mode ~timeout_ms parsed =
 
 let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings ?diffs
     code =
-  (match bindings with
-  | Some (Message.Object fields) when mode.repl ->
-      repl_put host ~session_id
-        (List.map (fun (name, json) -> (name, Codemode_ocaml.Json json)) fields)
-  | _ -> ());
+  host.seed_bindings <-
+    (match bindings with
+     | Some (Message.Object fields) ->
+         List.map (fun (name, json) -> (name, Codemode_ocaml.Json json)) fields
+     | _ -> []);
   (match diffs with Some collector -> host.diffs <- collector | None -> ());
   host.diffs.diff_calls <-
     Some
@@ -3445,6 +3715,8 @@ type program = {
     (action:string -> path:string -> (unit, string) result) option;
   repl_store :
     (string, (string * Codemode_ocaml.value) list) Hashtbl.t option;
+  directory : string;
+  repl_db : Sqlite_store.t option;
   resume_state : suspended_state option;
   mutex : Mutex.t;
   cond : Condition.t;
@@ -3456,7 +3728,8 @@ let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
     ?(session_id = "") ?run_id ?(limits = no_limits) ?bindings
     ?(hooks = no_hooks) ?(snapshot_hooks = []) ?agent_durable
     ?fetch_authorize ?fetch_assert_not_denied ?api_authorize ?file_authorize
-    ?repl_store ?(diffs = make_diff_collector ()) code =
+    ?repl_store ?(directory = "") ?repl_db
+    ?(diffs = make_diff_collector ()) code =
   validate_limits limits;
   let run_id = Option.value run_id ~default:(new_run_id ()) in
   {
@@ -3484,6 +3757,8 @@ let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
     api_authorize;
     file_authorize;
     repl_store;
+    directory;
+    repl_db;
     resume_state = None;
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -3502,7 +3777,7 @@ let program_tool_kind program path =
 let resume_program ~entries ~handler ?api ?mode ?(hooks = no_hooks)
     ?(snapshot_hooks = []) ?agent_durable ?fetch_authorize
     ?fetch_assert_not_denied ?api_authorize ?file_authorize ?repl_store
-    (state : suspended_state) =
+    ?(directory = "") ?repl_db (state : suspended_state) =
   {
     entries;
     handler;
@@ -3528,6 +3803,8 @@ let resume_program ~entries ~handler ?api ?mode ?(hooks = no_hooks)
     api_authorize;
     file_authorize;
     repl_store;
+    directory;
+    repl_db;
     resume_state = Some state;
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -3658,13 +3935,16 @@ and run_program_started program state =
       (match program.repl_store with
       | Some store -> host.repl_bindings <- store
       | None -> ());
-      (match program.bindings with
-      | Some (Message.Object fields) when program.mode.repl ->
-          repl_put host ~session_id:program.session_id
-            (List.map
+      host.directory <- program.directory;
+      host.repl_db <- program.repl_db;
+      host.repl_agents <- program.mode.agents;
+      host.seed_bindings <-
+        (match program.bindings with
+         | Some (Message.Object fields) ->
+             List.map
                (fun (name, json) -> (name, Codemode_ocaml.Json json))
-               fields)
-      | _ -> ());
+               fields
+         | _ -> []);
       host.diffs <- program.diffs;
       program.diffs.diff_calls <-
         Some
@@ -4355,10 +4635,20 @@ let session_save host ~session_id ?max_bytes () =
 let restore host ?mode:_ snap =
   match snap.bindings with
   | Message.Object fields ->
-      repl_put host ~session_id:snap.session_id
-        (List.map
-           (fun (name, json) -> (name, Codemode_ocaml.Json json))
-           fields)
+      let bindings =
+        List.map
+          (fun (name, json) ->
+            ( name,
+              match json with
+              | Message.Object [ ("$lostNative", Message.Bool true) ] ->
+                  Codemode_ocaml.Builtin "lostNative"
+              | json -> Codemode_ocaml.Json json ))
+          fields
+      in
+      Mutex.lock host.repl_mutex;
+      Hashtbl.replace host.repl_bindings snap.session_id bindings;
+      Mutex.unlock host.repl_mutex;
+      repl_commit host ~session_id:snap.session_id bindings
   | _ -> ()
 
 let bindings host ~session_id =
@@ -4395,7 +4685,8 @@ let session_trim _host ~session_id:_ ?all:_ () =
 let drop_session host ~session_id =
   Mutex.lock host.repl_mutex;
   Hashtbl.remove host.repl_bindings session_id;
-  Mutex.unlock host.repl_mutex
+  Mutex.unlock host.repl_mutex;
+  repl_delete_row host ~session_id
 
 (* ---------- handoff signal + snapshot store ----------
 
@@ -4722,8 +5013,8 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs cod
                   ?fetch_assert_not_denied:host.fetch_assert_not_denied
                   ?api_authorize:host.api_authorize
                   ?file_authorize:host.file_authorize
-                  ~repl_store:host.repl_bindings
-                  ~snapshot_hooks:
+                  ~repl_store:host.repl_bindings ~directory:host.directory
+                  ?repl_db:host.repl_db ~snapshot_hooks:
                     (Hashtbl.fold
                        (fun name hook acc -> (name, hook) :: acc)
                        host.snapshot_hooks [])
@@ -5749,7 +6040,8 @@ let execute_tool_full (host : host) ~session_id ?(mode = Codemode.plain_mode)
             ?fetch_assert_not_denied:host.fetch_assert_not_denied
             ?api_authorize:host.api_authorize
             ?file_authorize:host.file_authorize
-            ~repl_store:host.repl_bindings
+            ~repl_store:host.repl_bindings ~directory:host.directory
+                  ?repl_db:host.repl_db
             ~snapshot_hooks:
               (Hashtbl.fold
                  (fun name hook acc -> (name, hook) :: acc)
@@ -5904,7 +6196,8 @@ let resume_job (host : host) ~session_id ~job_id =
                 ?fetch_assert_not_denied:host.fetch_assert_not_denied
                 ?api_authorize:host.api_authorize
                 ?file_authorize:host.file_authorize
-                ~repl_store:host.repl_bindings
+                ~repl_store:host.repl_bindings ~directory:host.directory
+                  ?repl_db:host.repl_db
                 ~snapshot_hooks:
                   (Hashtbl.fold
                      (fun name hook acc -> (name, hook) :: acc)

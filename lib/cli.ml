@@ -8184,6 +8184,12 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
        under codemode_agents, shell over a session registry in the
        data shell directory, hooks from the plugin wiring when one
        is loaded. *)
+    Codemode_exec.set_directory host (session_directory session);
+    (match ctx.wired with
+     | Some wired ->
+         Codemode_exec.set_repl_db host (Store_wiring.db wired)
+           ~agents:mode.agents
+     | None -> ());
     if mode.agents then
       Codemode_exec.set_agent_durable host
         (Codemode_agents_wire.agent_durable env);
