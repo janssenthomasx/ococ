@@ -1482,13 +1482,14 @@ type composer = {
   active_tab : composer_tab_id;
   chosen : bool;
   entries : (composer_tab_id * string list) list;
+  entry_ids : (composer_tab_id * string list) list;
   selected : int;
   theme : Tui_theme.t;
   color_enabled : bool;
 }
 
 let create_composer ?(open_ = false) ?(registered = [ Subagents; Shell ])
-    ?default_tab ?(entries = []) ?(theme = Tui_theme.default)
+    ?default_tab ?(entries = []) ?(entry_ids = []) ?(theme = Tui_theme.default)
     ?(color_enabled = true) () =
   let registered =
     List.filter (fun id -> List.mem id registered) composer_tab_order
@@ -1505,6 +1506,7 @@ let create_composer ?(open_ = false) ?(registered = [ Subagents; Shell ])
     active_tab;
     chosen = false;
     entries;
+    entry_ids;
     selected = 0;
     theme;
     color_enabled;

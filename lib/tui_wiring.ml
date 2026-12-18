@@ -184,13 +184,20 @@ let agents_of_registry registry =
          | None -> None
          | Some agent -> Some (agent.id, agent.description))
 
-(* context/local.tsx visible agents with config color overrides *)
+(* context/local.tsx visible agents (!hidden, subagents included)
+   with config color overrides; color index is into this list *)
 let agent_colors_of_registry registry =
   Agent.list registry
   |> List.filter_map (fun (agent : Agent.info) ->
-         match Agent.selectable (Some agent) with
-         | None -> None
-         | Some agent -> Some (agent.id, agent.color))
+         if agent.hidden then None else Some (agent.id, agent.color))
+
+(* autocomplete.tsx @agent candidates: subagent + all agents
+   (!hidden && mode !== "primary"), shown as @id, no description *)
+let mention_agents_of_registry registry =
+  Agent.list registry
+  |> List.filter_map (fun (agent : Agent.info) ->
+         if agent.hidden || agent.mode = Agent.Primary then None
+         else Some (agent.id, None))
 
 (* util/session-title-fallback withTimestampedFallback *)
 let session_title_fallback (session : Session.t) =
@@ -396,7 +403,7 @@ let candidates_of ?(files = true) ~plugin_commands ~directory ~agents
       List.map
         (fun (id, description) ->
           {
-            Tui_input.display = id;
+            Tui_input.display = "@" ^ id;
             value = id;
             description;
             kind = Tui_input.OAgent;
@@ -722,7 +729,7 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
       (let t = Unix.gettimeofday () in
        let result =
          candidates_of ~files:(not light) ~plugin_commands ~directory
-           ~agents:agent_list ~commands ()
+           ~agents:(mention_agents_of_registry agents) ~commands ()
        in
        timing_log "data_of.candidates" t;
        result);
@@ -824,17 +831,24 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
           data.models
     | _ -> None
   in
-  let agent_id = Option.value agent ~default:"build" in
+  (* context/local.tsx current(): no explicit choice falls back
+     to agents().at(0), i.e. the selected default (default_agent
+     config / build / first selectable), list order puts it first *)
+  let agent_id =
+    Option.value agent
+      ~default:
+        (match data.agents with (id, _) :: _ -> id | [] -> "build")
+  in
   let agent_index =
     let rec go i = function
       | [] -> 0
       | (id, _) :: _ when id = agent_id -> i
       | _ :: rest -> go (i + 1) rest
     in
-    go 0 data.agents
+    go 0 data.agent_colors
   in
   let tui =
-    Tui.create ?agent ?model ?provider
+    Tui.create ~agent:agent_id ?model ?provider
       ?agent_color_override:
         (Option.value (List.assoc_opt agent_id data.agent_colors)
            ~default:None)
@@ -3056,7 +3070,32 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              state := next;
              connect_polling := active;
              loop ()
-         | Composer_select _ | Composer_interrupt _ -> loop ()
+         | Composer_select (tab, index) ->
+             (match
+                List.nth_opt
+                  (Option.value
+                     (List.assoc_opt tab (!state).composer.entry_ids)
+                     ~default:[])
+                  index
+              with
+             | Some session_id -> (
+                 match hooks.on_activate_session !state session_id with
+                 | Some session ->
+                     state := Tui_app.switch_session !state session
+                 | None -> ())
+             | None -> ());
+             loop ()
+         | Composer_interrupt (tab, index) ->
+             (match
+                List.nth_opt
+                  (Option.value
+                     (List.assoc_opt tab (!state).composer.entry_ids)
+                     ~default:[])
+                  index
+              with
+             | Some session_id -> ignore (Session_execution.interrupt session_id)
+             | None -> ());
+             loop ()
          | Variant_selected variant ->
              let tui = (!state).live.app.tui in
              if tui.Tui.provider <> "" && tui.Tui.model <> "" then

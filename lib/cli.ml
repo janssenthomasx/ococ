@@ -3816,6 +3816,8 @@ let with_subagent_jobs f =
   Mutex.unlock subagent_jobs_mutex;
   result
 
+(* subagent-completion.ts text(): last assistant message only,
+   text parts joined with a blank line, empty parts dropped *)
 let last_assistant_text (session : Session.t) =
   Session.history session
   |> List.rev
@@ -3824,10 +3826,14 @@ let last_assistant_text (session : Session.t) =
            let texts =
              List.filter_map
                (function
-                 | Message.Text { text; _ } -> Some text | _ -> None)
+                 | Message.Text { text; _ } when text <> "" -> Some text
+                 | _ -> None)
                message.content
            in
-           if texts = [] then None else Some (String.concat "\n" texts)
+           Some
+             (match texts with
+             | [] -> "Subagent completed without a text response."
+             | _ -> String.concat "\n\n" texts)
        | _ -> None)
 
 (* Wake an idle session after a background notice lands in its
@@ -3838,15 +3844,28 @@ let wake_for_notice ctx session_id =
   if not (Session_execution.is_active session_id) then
     Option.iter (fun wake -> wake ctx session_id) !notice_wake_hook
 
-(* background-result notice for a settled subagent, admitted into
-   the parent inbox (synthetic, steer) unless claimed/cancelled. *)
+(* background-result notice for a settled subagent
+   (subagent-completion.ts deliver): admitted into the parent
+   inbox (synthetic, steer) unless claimed. *)
 let deliver_subagent_notice ctx job child_id =
-  let state = if job.status = "error" then "error" else "completed" in
-  let body = Option.value job.body ~default:state in
+  let state =
+    match job.status with
+    | "error" -> "error"
+    | "cancelled" -> "cancelled"
+    | _ -> "completed"
+  in
+  let body =
+    Option.value job.body
+      ~default:
+        (match state with
+        | "error" -> "Subagent failed"
+        | "cancelled" -> "Subagent cancelled"
+        | _ -> "Subagent completed without a text response.")
+  in
   let text =
     Printf.sprintf
-      "<background-result kind=\"subagent\" id=\"%s\" state=\"%s\">\n%s\n</background-result>"
-      child_id state body
+      "<background-result kind=\"subagent\" sessionID=\"%s\" state=\"%s\" description=\"%s\">\n%s\n</background-result>"
+      child_id state job.description body
   in
   ignore
     (Session_deep.admit ctx.deep ~session_id:job.parent_id
@@ -3856,11 +3875,13 @@ let deliver_subagent_notice ctx job child_id =
          (Json.Object
             [
               ("text", Json.String text);
+              ("description", Json.String job.description);
               ( "metadata",
                 Json.Object
                   [
                     ("source", Json.String "subagent");
                     ("childID", Json.String child_id);
+                    ("agent", Json.String job.agent);
                     ("state", Json.String state);
                   ] );
             ])
@@ -3987,21 +4008,15 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
                         job.completed_ms <-
                           Some (int_of_float (Unix.gettimeofday () *. 1000.));
                         job.body <-
-                          (match
-                             Session_store.get ctx.store
-                               recovery.child_session_id
-                           with
-                          | Some child -> (
-                              match last_assistant_text child with
-                              | Some text -> Some text
-                              | None -> (
-                                  match outcome with
-                                  | Error message -> Some message
-                                  | Ok () -> None))
-                          | None -> (
-                              match outcome with
-                              | Error message -> Some message
-                              | Ok () -> None));
+                          (match outcome with
+                          | Error message -> Some message
+                          | Ok () -> (
+                              match
+                                Session_store.get ctx.store
+                                  recovery.child_session_id
+                              with
+                              | Some child -> last_assistant_text child
+                              | None -> None));
                         not job.claimed))
                 in
                 acp_child_status ctx
@@ -4027,6 +4042,9 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
            Tool_task.Subagent.execute ~store:ctx.store ~agents:ctx.agents
              ~authorize ~parent_session_id:session.Session.id
              ~depth_limit:(subagent_depth_limit ctx) ~wait ~join
+             ~resolve_model:(fun input ->
+               Result.map Tool_task.Subagent.model_ref_of_agent
+                 (Models_catalog.resolve_ref ctx.catalog input))
              ~is_running ~start_job tool_input
          with
         | Error message -> Error message

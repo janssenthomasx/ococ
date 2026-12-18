@@ -1013,7 +1013,7 @@ let sync_agent_color state =
       Tui.agent_color_override =
         Option.value (List.assoc_opt agent state.agent_colors)
           ~default:None;
-      agent_index = index 0 state.agents;
+      agent_index = index 0 state.agent_colors;
     }
   in
   { state with live = { state.live with app = { app with tui } } }
@@ -1101,7 +1101,25 @@ let switch_session state (session : Session.t) =
     if session.location.directory = "" then app.tui.directory
     else session.location.directory
   in
-  let tui = { app.tui with Tui.session; input = ""; directory } in
+  (* context/local.tsx current(): per-session agent/model win
+     over the global choice when the session carries them *)
+  let tui =
+    let tui = { app.tui with Tui.session; input = ""; directory } in
+    let tui =
+      match session.agent with
+      | Some agent -> { tui with Tui.agent }
+      | None -> tui
+    in
+    match session.model with
+    | Some (model : Message.model_ref) ->
+        {
+          tui with
+          Tui.provider = model.providerID;
+          model = model.id;
+          variant = model.variant;
+        }
+    | None -> tui
+  in
   (* stash the outgoing tab's prompt draft, restore the target's:
      clicking between tabs must not eat typed-but-unsent text *)
   let outgoing = Session.id app.tui.Tui.session in
@@ -1153,12 +1171,22 @@ let switch_session state (session : Session.t) =
         })
   in
   let tabs =
+    (* session-tabs.tsx: tabs normalize to the root session;
+       entering a child keeps the parent tab current *)
+    let tab_id =
+      match session.parentID with
+      | Some parent
+        when List.exists
+               (fun (tab : Tui_sidebar.tab) -> tab.session_id = parent)
+               state.tabs.Tui_sidebar.tabs ->
+          parent
+      | _ -> Session.id session
+    in
     if
       List.exists
-        (fun (tab : Tui_sidebar.tab) ->
-          tab.session_id = Session.id session)
+        (fun (tab : Tui_sidebar.tab) -> tab.session_id = tab_id)
         state.tabs.Tui_sidebar.tabs
-    then fst (Tui_sidebar.activate state.tabs (Session.id session))
+    then fst (Tui_sidebar.activate state.tabs tab_id)
     else if Session.history session = [] then
       (* session.new lands on the home draft tab *)
       {
@@ -1181,7 +1209,7 @@ let switch_session state (session : Session.t) =
         active = Session.id session;
       }
   in
-  { state with tabs }
+  sync_agent_color { state with tabs }
 
 (* --- dialogs --- *)
 
@@ -1775,10 +1803,13 @@ let open_usage state =
   | Tui_dialogs.Usage_limits_view _ -> open_dialog state Usage_select
   | _ -> open_panel state Usage
 
-(* agent.cycle (shift+tab): next selectable agent in list order. *)
-let cycle_agent state =
+(* agent.cycle (shift+tab) / agent.cycle.reverse: next/previous
+   selectable agent in list order, wrapping; a current agent
+   outside the list (hidden) cycles to the first (reverse: last).
+   Empty list is a silent no-op (local.tsx move). *)
+let cycle_agent_dir state direction =
   match state.agents with
-  | [] -> (state, Command "agent.cycle")
+  | [] -> (state, Continue)
   | agents ->
       let ids = List.map fst agents in
       let current = (tui state).Tui.agent in
@@ -1789,13 +1820,27 @@ let cycle_agent state =
             if id = current then following else next rest
       in
       let agent =
-        if List.mem current ids then next ids else List.hd ids
+        if direction >= 0 then
+          if List.mem current ids then next ids else List.hd ids
+        else
+          let reversed = List.rev ids in
+          if List.mem current ids then
+            let rec prev = function
+              | [] -> List.hd reversed
+              | [ _ ] -> List.hd reversed
+              | id :: (following :: _ as rest) ->
+                  if id = current then following else prev rest
+            in
+            prev reversed
+          else List.hd reversed
       in
       let app = state.live.app in
       let tui = { app.tui with Tui.agent } in
       ( sync_agent_color
           { state with live = { state.live with app = { app with tui } } },
         Agent_selected agent )
+
+let cycle_agent state = cycle_agent_dir state 1
 
 (* variant.cycle (ctrl+t, model-preference.ts cycleModelVariant):
    named variants in order, wrapping back to default (None). *)
@@ -2114,6 +2159,64 @@ let admit_user ?files state text =
 (* Command dispatch: commands this layer can perform itself
    (dialogs, sidebar, composer, theme, exit, editor) are done;
    everything else is returned for the caller, as Tui_live does. *)
+(* session.child.first: open the composer on the subagents tab
+   with the current root's descendant sessions (family tree from
+   the sessions snapshot); pressing again closes it outside a
+   child session (routes/session/index.tsx). *)
+let open_subagents_composer state =
+  let session = (tui state).Tui.session in
+  if state.composer.open_ && session.Session.parentID = None then
+    ( { state with composer = { state.composer with open_ = false } },
+      Continue )
+  else
+    let parent_of id =
+      match
+        List.find_opt
+          (fun (e : Tui_dialog.session_entry) -> e.id = id)
+          state.sessions
+      with
+      | Some entry -> entry.parent_id
+      | None -> if id = Session.id session then session.parentID else None
+    in
+    let rec root_of id =
+      match parent_of id with Some parent -> root_of parent | None -> id
+    in
+    let root = root_of (Session.id session) in
+    let descendants =
+      List.filter
+        (fun (e : Tui_dialog.session_entry) ->
+          e.id <> root && root_of e.id = root && not e.archived)
+        state.sessions
+    in
+    let labels =
+      List.map
+        (fun (e : Tui_dialog.session_entry) ->
+          (match e.gutter with Some g -> g ^ " " | None -> "") ^ e.title)
+        descendants
+    in
+    let ids = List.map (fun (e : Tui_dialog.session_entry) -> e.id) descendants in
+    ( {
+        state with
+        composer =
+          {
+            state.composer with
+            open_ = true;
+            active_tab = Tui_sidebar.Subagents;
+            entries =
+              (Tui_sidebar.Subagents, labels)
+              :: List.filter
+                   (fun (tab, _) -> tab <> Tui_sidebar.Subagents)
+                   state.composer.entries;
+            entry_ids =
+              (Tui_sidebar.Subagents, ids)
+              :: List.filter
+                   (fun (tab, _) -> tab <> Tui_sidebar.Subagents)
+                   state.composer.entry_ids;
+            selected = 0;
+          };
+      },
+      Continue )
+
 let rec dispatch_command state command =
   if
     String.length command > 8 && String.sub command 0 8 = "setting:"
@@ -2423,6 +2526,11 @@ let rec dispatch_command state command =
           plugin_panel_focused = state.screens.plugin_panel <> None;
         },
         Continue )
+  | "session.child.first" -> open_subagents_composer state
+  | "session.parent" -> (
+      match (tui state).Tui.session.Session.parentID with
+      | Some parent -> (state, Activate_session parent)
+      | None -> (state, Continue))
   | "composer.toggle" ->
       ( { state with
           composer =
@@ -2430,6 +2538,7 @@ let rec dispatch_command state command =
         },
         Continue )
   | "agent.cycle" -> cycle_agent state
+  | "agent.cycle.reverse" -> cycle_agent_dir state (-1)
   | "prompt.editor" ->
       (state, Open_editor (Tui_input.expanded_text state.input))
   | "session.toggle.scrollbar" ->
@@ -9795,8 +9904,19 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           };
                       },
                       Continue )
+                  else if
+                    bound state "session.child.first" event
+                    && Tui_input.expanded_text state.input = ""
+                  then open_subagents_composer state
+                  else if
+                    bound state "session.parent" event
+                    && Tui_input.expanded_text state.input = ""
+                    && (tui state).Tui.session.Session.parentID <> None
+                  then dispatch_command state "session.parent"
                   else if bound state "agent.cycle" event then
                     cycle_agent state
+                  else if bound state "agent.cycle.reverse" event then
+                    cycle_agent_dir state (-1)
                   else if bound state "variant.cycle" event then
                     cycle_variant state
                   else if bound state "open.menu" event then
