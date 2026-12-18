@@ -315,9 +315,16 @@ let default_location ctx =
   }
 
 let location_of ctx session =
+  (* Default from the session row itself, not the server cwd. *)
   Option.value
     (Session_deep.location_of ctx.deep (Session.id session))
-    ~default:(default_location ctx)
+    ~default:
+      {
+        Session_deep.directory = session.Session.location.directory;
+        workspace_id = session.Session.location.workspaceID;
+        project_id = session.Session.projectID;
+        subpath = session.Session.subpath;
+      }
 
 (* Session.Info: location/projectID/subpath follow the session's
    moved location; fork and revert appear once staged/forked. *)
@@ -358,7 +365,15 @@ let info_json ctx session =
         | Some revert -> [ ("revert", Session_deep.revert_json revert) ]
         | None -> []
       in
-      Json.Object (fields @ extra)
+      (* extra overrides base keys in place, no duplicates *)
+      let merged =
+        List.map
+          (fun (key, value) ->
+            (key, Option.value (List.assoc_opt key extra) ~default:value))
+          fields
+        @ List.filter (fun (key, _) -> not (List.mem_assoc key fields)) extra
+      in
+      Json.Object merged
   | other -> other
 
 let param params name = List.assoc_opt name params
@@ -496,101 +511,158 @@ let list_cursor_parse raw =
 (* --- session list --- *)
 
 let session_list ctx request =
-  let order =
-    match Http_server.query_param request "order" with
-    | None | Some "desc" -> Ok Session_store.Desc
-    | Some "asc" -> Ok Session_store.Asc
-    | Some _ ->
-        Error (invalid_request ~field:"order" "order must be asc or desc")
-  in
-  let* order = order in
   let* limit = query_int request "limit" in
   let limit = Option.value limit ~default:50 in
   if limit < 1 then
     Error (kind_error "Query" "Expected a value greater than 0\n  at [\"limit\"]")
   else
-    let parent =
-      match Http_server.query_param request "parentID" with
-      | None -> Session_store.All
-      | Some "null" -> Session_store.Root
-      | Some parent_id -> Session_store.Parent parent_id
-    in
-    let search = Http_server.query_param request "search" in
-    (* Cursor carries the anchor; other filters still apply here,
-       unlike the original where the cursor carries its filters. *)
-    let anchor =
+    (* Cursor carries all filters + order + anchor (schema/session.ts);
+       with a cursor, query filters other than limit are ignored. *)
+    let cursor =
       match Http_server.query_param request "cursor" with
       | None -> Ok None
       | Some raw -> (
-          match base64url_decode raw with
-          | Some text -> (
-              match Json.parse text with
-              | Ok json -> (
-                  match
-                    ( Json.find "anchor" json |> Option.map (Json.find "id")
-                      |> Option.join,
-                      Json.find "anchor" json
-                      |> Option.map (Json.find "direction")
-                      |> Option.join )
-                  with
-                  | Some (Json.String id), Some (Json.String direction) ->
-                      Ok (Some (id, direction))
-                  | _ -> Error (invalid_cursor "Invalid cursor"))
-              | Error _ -> Error (invalid_cursor "Invalid cursor"))
-          | None -> Error (invalid_cursor "Invalid cursor"))
+          match list_cursor_parse raw with
+          | Ok cursor -> Ok (Some cursor)
+          | Error _ -> Error (invalid_cursor "Invalid cursor"))
     in
-    let* anchor = anchor in
-    let all =
-      Session_store.list ctx.store ~order ~parent ?search ~limit:max_int ()
-      |> List.filter (fun session ->
-             match Http_server.query_param request "directory" with
-             | None -> true
-             | Some directory ->
-                 session.Session.location.Session.directory = directory)
-    in
-    let window =
-      match anchor with
-      | None -> all
-      | Some (id, direction) ->
-          let rec drop = function
-            | [] -> []
-            | session :: rest ->
-                if Session.id session = id then
-                  if direction = "next" then rest else all
-                else drop rest
+    let* cursor = cursor in
+    let filters =
+      match cursor with
+      | Some c ->
+          Ok
+            ( (match c.order with
+               | Some "asc" -> Session_store.Asc
+               | _ -> Session_store.Desc),
+              (match c.parent_id with
+               | None -> Session_store.All
+               | Some None -> Session_store.Root
+               | Some (Some parent) -> Session_store.Parent parent),
+              c.search, c.archived, c.directory, c.project, c.subpath )
+      | None -> (
+          let order =
+            match Http_server.query_param request "order" with
+            | None | Some "desc" -> Ok Session_store.Desc
+            | Some "asc" -> Ok Session_store.Asc
+            | Some _ ->
+                Error
+                  (invalid_request ~field:"order" "order must be asc or desc")
           in
-          drop all
+          let archived =
+            match Http_server.query_param request "archived" with
+            | None -> Ok None
+            | Some "true" -> Ok (Some true)
+            | Some "false" -> Ok (Some false)
+            | Some _ ->
+                Error
+                  (kind_error "Query"
+                     "Expected \"true\" | \"false\"\n  at [\"archived\"]")
+          in
+          match (order, archived) with
+          | Ok order, Ok archived ->
+              Ok
+                ( order,
+                  (match Http_server.query_param request "parentID" with
+                   | None -> Session_store.All
+                   | Some "null" -> Session_store.Root
+                   | Some parent -> Session_store.Parent parent),
+                  Http_server.query_param request "search",
+                  archived,
+                  Http_server.query_param request "directory",
+                  Http_server.query_param request "project",
+                  Http_server.query_param request "subpath" )
+          | Error e, _ -> Error e
+          | _, Error e -> Error e)
     in
-    let page = Session_store.take limit window in
-    let cursor direction session =
+    let* order, parent, search, archived, directory, project, subpath =
+      filters
+    in
+    (* subpath only applies together with project (store.ts). *)
+    let subpath = if project = None then None else subpath in
+    let all =
+      Session_store.list ctx.store ~order ~parent ?search ?directory
+        ?project_id:project
+        ?subpath:(if subpath = Some "" then None else subpath)
+        ?archived ~limit:max_int ()
+      |> List.filter (fun session ->
+             (* subpath="" also matches root rows: path null and
+                directory = project worktree (here: server dir). *)
+             match (project, subpath) with
+             | Some _, Some "" ->
+                 session.Session.subpath = Some ""
+                 || (session.Session.subpath = None
+                    && session.Session.location.Session.directory
+                       = (ctx : context).directory)
+             | _ -> true)
+    in
+    (* (time_updated, id) tuple boundary in sort order. *)
+    let key session =
+      (Int64.to_float session.Session.time_updated, Session.id session)
+    in
+    let before_anchor session anchor_time anchor_id =
+      let time, id = key session in
+      match order with
+      | Session_store.Asc ->
+          time < anchor_time || (time = anchor_time && id < anchor_id)
+      | Session_store.Desc ->
+          time > anchor_time || (time = anchor_time && id > anchor_id)
+    in
+    let after_anchor session anchor_time anchor_id =
+      let time, id = key session in
+      match order with
+      | Session_store.Asc ->
+          time > anchor_time || (time = anchor_time && id > anchor_id)
+      | Session_store.Desc ->
+          time < anchor_time || (time = anchor_time && id < anchor_id)
+    in
+    let page =
+      match cursor with
+      | None -> Session_store.take limit all
+      | Some c when c.anchor_direction = "next" ->
+          all
+          |> List.filter (fun s -> after_anchor s c.anchor_time c.anchor_id)
+          |> Session_store.take limit
+      | Some c ->
+          (* previous: nearest page before anchor, in sort order *)
+          let before =
+            List.filter
+              (fun s -> before_anchor s c.anchor_time c.anchor_id)
+              all
+          in
+          let n = List.length before in
+          List.filteri (fun i _ -> i >= n - limit) before
+    in
+    let make_cursor direction session =
       list_cursor_make
         {
           search;
           order =
-            Some (match order with Session_store.Asc -> "asc" | Desc -> "desc");
-          parent_id = None;
-          archived = None;
-          directory = None;
-          project = None;
-          subpath = None;
+            Some
+              (match order with Session_store.Asc -> "asc" | Desc -> "desc");
+          parent_id =
+            (match parent with
+             | Session_store.All -> None
+             | Session_store.Root -> Some None
+             | Session_store.Parent parent -> Some (Some parent));
+          archived;
+          directory;
+          project;
+          subpath;
           anchor_id = Session.id session;
           anchor_time = Int64.to_float session.Session.time_updated;
           anchor_direction = direction;
         }
     in
+    (* Non-empty page: both cursors present; empty page: neither. *)
     let cursor_fields =
-      [
-        ( "previous",
-          match page with
-          | first :: _ when anchor <> None ->
-              Json.String (cursor "previous" first)
-          | _ -> Json.Null );
-        ( "next",
-          match List.rev page with
-          | last :: _ when List.length window > limit ->
-              Json.String (cursor "next" last)
-          | _ -> Json.Null );
-      ]
+      match page with
+      | [] -> []
+      | first :: _ ->
+          let last = List.nth page (List.length page - 1) in
+          [
+            ("previous", Json.String (make_cursor "previous" first));
+            ("next", Json.String (make_cursor "next" last));
+          ]
     in
     Ok
       (Http_server.json_response
@@ -1028,9 +1100,23 @@ let session_messages ctx request params =
               else Session_store.Desc
             in
             let type_ = Http_server.query_param request "type" in
-            match
-              Session_store.messages ctx.store session_id ~order ?type_ ()
-            with
+            let valid_types =
+              [ "agent-switched"; "model-switched"; "location-switched";
+                "user"; "synthetic"; "system"; "skill"; "shell";
+                "assistant"; "compaction"; "idle" ]
+            in
+            if
+              match type_ with
+              | Some t -> not (List.mem t valid_types)
+              | None -> false
+            then
+              Error
+                (kind_error "Query"
+                   "Expected a literal\n  at [\"type\"]")
+            else
+            (* Anchor locates by seq in the unfiltered order;
+               type filters after the boundary (store.ts). *)
+            match Session_store.messages ctx.store session_id ~order () with
             | Error (Session_store.Not_found id) ->
                 Error (session_not_found id)
             | Ok all ->
@@ -1058,19 +1144,26 @@ let session_messages ctx request params =
                                               rest))
                                     all
                                 in
-                                let len = List.length before in
-                                if len <= limit then before
-                                else
-                                  List.filteri
-                                    (fun i _ -> i >= len - limit)
-                                    before
+                                before
                             else drop rest
                       in
                       drop all
                 in
+                let window =
+                  match type_ with
+                  | None -> window
+                  | Some wanted ->
+                      List.filter
+                        (fun m -> Message.type_name m = wanted)
+                        window
+                in
                 let page =
                   match decoded with
-                  | Some (_, _, "previous") -> window
+                  | Some (_, _, "previous") ->
+                      let len = List.length window in
+                      if len <= limit then window
+                      else
+                        List.filteri (fun i _ -> i >= len - limit) window
                   | _ -> Session_store.take limit window
                 in
                 let cursor_fields =
@@ -1156,26 +1249,45 @@ let server_info ctx =
   Ok (Http_server.json_response (Json.Object fields))
 
 let model_list ctx request =
+  (* ArrayEnsure: each types value is one type, commas not split.
+     Grouped in request order, deduped (core/model.ts). *)
   let types =
     request.Http_server.query
     |> List.filter_map (fun (name, value) ->
            if name = "types" then Some value else None)
-    |> List.concat_map (String.split_on_char ',')
   in
-  let wanted model =
-    let type_ =
-      match Json.find "type" model with
-      | Some (Json.String type_) -> Some type_
-      | _ -> None
-    in
+  let type_of model =
+    match Json.find "type" model with
+    | Some (Json.String type_) -> Some type_
+    | _ -> None
+  in
+  let models =
     match types with
-    | [] -> type_ = None || type_ = Some "chat"
-    | _ -> (
-        match type_ with
-        | Some type_ -> List.mem type_ types
-        | None -> false)
+    | [] ->
+        List.filter
+          (fun m -> type_of m = None || type_of m = Some "chat")
+          ctx.models
+    | _ ->
+        let seen = ref [] in
+        List.concat_map
+          (fun wanted ->
+            List.filter
+              (fun m ->
+                type_of m = Some wanted
+                &&
+                let key =
+                  ( Json.find "providerID" m,
+                    Json.find "id" m )
+                in
+                if List.mem key !seen then false
+                else begin
+                  seen := key :: !seen;
+                  true
+                end)
+              ctx.models)
+          types
   in
-  Ok (location_response ctx (Json.Array (List.filter wanted ctx.models)))
+  Ok (location_response ctx (Json.Array models))
 
 let model_default ctx =
   Ok
@@ -1194,7 +1306,7 @@ let provider_get ctx params =
   match param params "providerID" with
   | None -> Error (invalid_request "providerID is required")
   | Some provider_id -> (
-      match find_by_id (ctx.providers @ ctx.all_providers) provider_id with
+      match find_by_id ctx.all_providers provider_id with
       | Some provider -> Ok (location_response ctx provider)
       | None ->
           Error
@@ -3361,8 +3473,24 @@ let session_import ctx request =
   | _ ->
       Error (invalid_request "info and messages are required")
 
-let session_export ctx params =
+let session_export ctx request params =
+  let sanitize =
+    match Http_server.query_param request "sanitize" with
+    | None | Some "false" -> Ok false
+    | Some "true" -> Ok true
+    | Some _ ->
+        Error
+          (kind_error "Query"
+             "Expected a boolean\n  at [\"sanitize\"]")
+  in
+  let* sanitize = sanitize in
   with_session ctx params (fun _session_id session ->
+      let messages =
+        Session.history session
+        |> List.filter Session_cmd.is_settled
+        |> List.map (fun m ->
+               if sanitize then Session_cmd.sanitize_message m else m)
+      in
       Ok
         (data_response
            (Json.Object
@@ -3370,7 +3498,11 @@ let session_export ctx params =
                 ("info", info_json ctx session);
                 ( "messages",
                   Json.Array
-                    (List.map (fun m -> Session_cmd.json_of_message_json (Message_json.to_json m)) (Session.history session)) );
+                    (List.map
+                       (fun m ->
+                         Session_cmd.json_of_message_json
+                           (Message_json.to_json m))
+                       messages) );
               ])))
 
 let session_diff ctx request params =
@@ -4315,7 +4447,8 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
         Some (session_instructions_remove ctx params)
     | "session.generate" -> Some (session_generate ctx request params)
     | "experimental.session.import" -> Some (session_import ctx request)
-    | "experimental.session.export" -> Some (session_export ctx params)
+    | "experimental.session.export" ->
+        Some (session_export ctx request params)
     | "session.diff" -> Some (session_diff ctx request params)
     | "form.list" -> Some (form_list ctx)
     | "model.list" -> Some (model_list ctx request)

@@ -531,7 +531,7 @@ let matches ~parent ~search ~directory ~project_id ~subpath ~archived session =
       | Some false -> session.Session.time_archived = None)
   &&
   match search with
-  | None -> true
+  | None | Some "" -> true
   | Some pattern ->
       Option.fold ~none:false
         ~some:(title_matches ("%" ^ pattern ^ "%"))

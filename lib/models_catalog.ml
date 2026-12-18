@@ -233,7 +233,11 @@ let rec merge_json base overlay =
           (fun acc (key, value) ->
             match List.assoc_opt key acc with
             | Some existing ->
-                (key, merge_json existing value) :: List.remove_assoc key acc
+                List.map
+                  (fun (k, v) ->
+                    if k = key then (k, merge_json existing value)
+                    else (k, v))
+                  acc
             | None -> acc @ [ (key, value) ])
           left right
       in
@@ -254,10 +258,17 @@ let merge_headers base overlay =
         (List.fold_left
            (fun acc (key, value) ->
              let lower = String.lowercase_ascii key in
-             List.filter
-               (fun (other, _) -> String.lowercase_ascii other <> lower)
-               acc
-             @ [ (key, value) ])
+             if
+               List.exists
+                 (fun (other, _) -> String.lowercase_ascii other = lower)
+                 acc
+             then
+               List.map
+                 (fun (other, old) ->
+                   if String.lowercase_ascii other = lower then (key, value)
+                   else (other, old))
+                 acc
+             else acc @ [ (key, value) ])
            left right)
 
 (* --- models.dev source decoding --- *)
@@ -2418,126 +2429,152 @@ let variant_to_json (variant : variant) =
      @ opt_field "headers" headers_to_json variant.headers
      @ opt_field "body" Fun.id variant.body)
 
+(* Model.Info encode order (schema/model.ts): id, modelID,
+   providerID, canonical?, type?, family?, name, compatibility?,
+   package?, realtime?, settings?, headers?, body?, capabilities,
+   variants, experimental?, time, cost, status, enabled, limit. *)
 let model_to_json (model : model_info) =
+  let compatibility =
+    (match model.capabilities.reasoning_updates with
+     | Some updates -> [ ("supportsEffortUpdates", Json.Bool updates) ]
+     | None -> [])
+    @ (match model.capabilities.reasoning_block_binding with
+       | Some binding ->
+           [ ("supportsThinkingBlockBinding", Json.Bool binding) ]
+       | None -> [])
+  in
+  let experimental =
+    (match model.speed with
+     | Some (base, speed_id, faster) ->
+         [
+           ( "speed",
+             Json.Object
+               [
+                 ("base", Json.String base);
+                 ("id", Json.String speed_id);
+                 ("faster", Json.Bool faster);
+               ] );
+         ]
+     | None -> [])
+    @ (match model.promotion with
+       | Some (factor, until) ->
+           [
+             ( "promotion",
+               Json.Object
+                 [
+                   ("factor", json_number factor);
+                   ("until", Json.String until);
+                 ] );
+           ]
+       | None -> [])
+  in
   Json.Object
     ([
        ("id", Json.String model.id);
        ("modelID", Json.String model.model_id);
        ("providerID", Json.String model.provider_id);
-       ("type", Json.String model.type_);
-       ("name", Json.String model.name);
-       ( "capabilities",
-         Json.Object
-           ([
-              ("tools", Json.Bool model.capabilities.tools);
-              ( "input",
-                Json.Array
-                  (List.map (fun s -> Json.String s) model.capabilities.input)
-              );
-              ( "output",
-                Json.Array
-                  (List.map (fun s -> Json.String s) model.capabilities.output)
-              );
-            ]
-            @ opt_field "temperature"
-                (fun value -> Json.Bool value)
-                model.capabilities.temperature) );
-     ]
-     @ (let compatibility =
-          (match model.capabilities.reasoning_updates with
-           | Some updates -> [ ("supportsEffortUpdates", Json.Bool updates) ]
-           | None -> [])
-          @ (match model.capabilities.reasoning_block_binding with
-             | Some binding ->
-                 [ ("supportsThinkingBlockBinding", Json.Bool binding) ]
-             | None -> [])
-          @ (match model.capabilities.tools_async with
-             | Some async_ -> [ ("supportsAsyncTools", Json.Bool async_) ]
-             | None -> [])
-        in
-        if compatibility = [] then []
-        else [ ("compatibility", Json.Object compatibility) ])
-     @ [
-       ("variants", Json.Array (List.map variant_to_json model.variants));
-       ("time", Json.Object [ ("released", json_number model.released) ]);
-       ("cost", Json.Array (List.map cost_to_json model.cost));
-       ("status", Json.String model.status);
-       ("enabled", Json.Bool model.enabled);
-       ( "limit",
-         Json.Object
-           ([ ("context", json_number (float_of_int model.limit_context)) ]
-            @ opt_field "input"
-                (fun value -> json_number (float_of_int value))
-                model.limit_input
-            @ [ ("output", json_number (float_of_int model.limit_output)) ]) );
      ]
      @ opt_field "canonical" (fun s -> Json.String s) model.canonical
-     @ opt_field "family" (fun s -> Json.String s) model.family
+     @ [ ("type", Json.String model.type_) ]
+     @ opt_field "family" (fun s -> Json.String s)
+         (match model.family with Some "" -> None | other -> other)
+     @ [ ("name", Json.String model.name) ]
+     @ (if compatibility = [] then []
+        else [ ("compatibility", Json.Object compatibility) ])
      @ opt_field "package" (fun s -> Json.String s) model.package
      @ opt_field "settings" Fun.id model.settings
      @ opt_field "headers" headers_to_json model.headers
      @ opt_field "body" Fun.id model.body
-     @
-     (let experimental =
-        (match model.speed with
-         | Some (base, speed_id, faster) ->
-             [
-               ( "speed",
-                 Json.Object
-                   [
-                     ("base", Json.String base);
-                     ("id", Json.String speed_id);
-                     ("faster", Json.Bool faster);
-                   ] );
-             ]
-         | None -> [])
-        @ (match model.promotion with
-           | Some (factor, until) ->
-               [
-                 ( "promotion",
-                   Json.Object
-                     [
-                       ("factor", json_number factor);
-                       ("until", Json.String until);
-                     ] );
-               ]
-           | None -> [])
-      in
-      if experimental = [] then []
-      else [ ("experimental", Json.Object experimental) ]))
+     @ [
+         ( "capabilities",
+           Json.Object
+             ([
+                ("tools", Json.Bool model.capabilities.tools);
+              ]
+              @ opt_field "freeform"
+                  (fun formats ->
+                    Json.Array (List.map (fun f -> Json.String f) formats))
+                  model.capabilities.tools_freeform
+              @ [
+                  ( "input",
+                    Json.Array
+                      (List.map
+                         (fun s -> Json.String s)
+                         model.capabilities.input) );
+                  ( "output",
+                    Json.Array
+                      (List.map
+                         (fun s -> Json.String s)
+                         model.capabilities.output) );
+                ]
+              @ opt_field "temperature"
+                  (fun value -> Json.Bool value)
+                  model.capabilities.temperature) );
+         ("variants", Json.Array (List.map variant_to_json model.variants));
+       ]
+     @ (if experimental = [] then []
+        else [ ("experimental", Json.Object experimental) ])
+     @ [
+         ("time", Json.Object [ ("released", json_number model.released) ]);
+         ("cost", Json.Array (List.map cost_to_json model.cost));
+         ("status", Json.String model.status);
+         ("enabled", Json.Bool model.enabled);
+         ( "limit",
+           Json.Object
+             ([ ("context", json_number (float_of_int model.limit_context)) ]
+              @ opt_field "input"
+                  (fun value -> json_number (float_of_int value))
+                  model.limit_input
+              @ [ ("output", json_number (float_of_int model.limit_output)) ])
+         );
+       ])
 
+(* Model.snapshot merge (core/model.ts): canonical/package/settings/
+   headers/body inherit from the provider. *)
+let snapshot_model (provider : provider_info) (model : model_info) =
+  {
+    model with
+    canonical =
+      (match provider.canonical with
+       | Some _ as canonical -> canonical
+       | None -> model.canonical);
+    package =
+      (match model.package with
+       | Some _ as package -> package
+       | None ->
+           if provider.package = "" then None else Some provider.package);
+    settings =
+      merge_overlay (model_settings provider.settings)
+        (model_settings model.settings);
+    headers = merge_headers provider.headers model.headers;
+    body = merge_overlay provider.body model.body;
+  }
+
+let snapshot_model_json provider model =
+  model_to_json (snapshot_model provider model)
+
+(* Provider.Info encode order (schema/provider.ts): id, canonical?,
+   integrationID?, name, activation, package, compatibility?,
+   settings?, headers?, body?, experimental?{identity?}. *)
 let provider_to_json (provider : provider_info) =
-  (* Provider.Info encode order (v2.5.1 probe): id,
-     integrationID, name, activation, package, settings with
-     apiKey before baseURL. *)
-  let settings =
-    match provider.settings with
-    | Some (Json.Object fields) ->
-        let api_key = List.assoc_opt "apiKey" fields in
-        let rest = List.remove_assoc "apiKey" fields in
-        Some
-          (Json.Object
-             ((match api_key with
-               | Some value -> [ ("apiKey", value) ]
-               | None -> [])
-             @ rest))
-    | other -> other
-  in
   Json.Object
-    ([
-       ("id", Json.String provider.id);
-       ( "integrationID",
-         Json.String
-           (Option.value provider.integration_id ~default:provider.id) );
-       ("name", Json.String provider.name);
-       ("activation", Json.String (activation_to_string provider.activation));
-       ("package", Json.String provider.package);
-     ]
+    ([ ("id", Json.String provider.id) ]
      @ opt_field "canonical" (fun s -> Json.String s) provider.canonical
-     @ opt_field "settings" Fun.id settings
+     @ opt_field "integrationID" (fun s -> Json.String s)
+         provider.integration_id
+     @ [
+         ("name", Json.String provider.name);
+         ( "activation",
+           Json.String (activation_to_string provider.activation) );
+         ("package", Json.String provider.package);
+       ]
+     @ opt_field "settings" Fun.id provider.settings
      @ opt_field "headers" headers_to_json provider.headers
      @ opt_field "body" Fun.id provider.body
-     @ opt_field "identity" (fun s -> Json.String s) provider.identity)
+     @ opt_field "experimental"
+         (fun identity ->
+           Json.Object [ ("identity", Json.String identity) ])
+         provider.identity)
 
 let snapshot_to_json (snapshot : snapshot) =
   Json.Object

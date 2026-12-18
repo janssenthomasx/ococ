@@ -5363,6 +5363,141 @@ let mcp_skill_registry () =
              Mcp_wiring.get_skill registry ~server ~uri)
            (Mcp_wiring.skills registry))
 
+(* Builtin skills (plugin/skill.ts, codemode-agents.ts): registered
+   first, config/MCP skills override by id keeping position. *)
+let builtin_skills ctx =
+  let paths = Global_paths.current () in
+  let api = flag_enabled ctx "opencode_api" in
+  let opencode_content =
+    if not api then Skill_builtins.opencode_md
+    else
+      (* Replace ## [API] section up to ## [Client]. *)
+      let content = Skill_builtins.opencode_md in
+      let find needle =
+        let n = String.length content and m = String.length needle in
+        let rec go i =
+          if i + m > n then None
+          else if String.sub content i m = needle then Some i
+          else go (i + 1)
+        in
+        go 0
+      in
+      match (find "## [API]", find "## [Client]") with
+      | Some start, Some stop when stop > start ->
+          String.sub content 0 start
+          ^ Skill_builtins.opencode_api_md ^ "\n"
+          ^ String.sub content stop (String.length content - stop)
+      | _ -> content
+  in
+  let plugins =
+    Option.value ctx.config.Config.plugins ~default:[]
+    |> List.filter_map (function
+         | Json.String name -> Some name
+         | Json.Object fields -> (
+             match List.assoc_opt "package" fields with
+             | Some (Json.String name) -> Some name
+             | _ -> None)
+         | _ -> None)
+    |> List.sort String.compare
+  in
+  let env name =
+    match Sys.getenv_opt name with
+    | Some value when value <> "" -> Some value
+    | _ -> None
+  in
+  let terminal =
+    [ ("TERM_PROGRAM", env "TERM_PROGRAM"); ("TERM", env "TERM");
+      ("COLORTERM", env "COLORTERM") ]
+    |> List.filter_map (fun (name, value) ->
+           Option.map (fun value -> name ^ "=" ^ value) value)
+    |> function
+    | [] -> "Unavailable: terminal environment variables are not set"
+    | parts -> String.concat ", " parts
+  in
+  let shell =
+    match env "SHELL" with
+    | Some shell -> shell
+    | None -> (
+        match env "ComSpec" with
+        | Some shell -> shell
+        | None ->
+            Option.value (env "COMSPEC")
+              ~default:"Unavailable: shell environment variable is not set")
+  in
+  let uname args =
+    try
+      let ic = Unix.open_process_in ("uname " ^ args ^ " 2>/dev/null") in
+      let line = try input_line ic with End_of_file -> "" in
+      ignore (Unix.close_process_in ic);
+      String.trim line
+    with _ -> ""
+  in
+  let os_type =
+    match uname "-s" with
+    | "Linux" -> "Linux"
+    | "Darwin" -> "Darwin"
+    | other -> other
+  in
+  let platform =
+    match String.lowercase_ascii os_type with
+    | "linux" -> "linux"
+    | "darwin" -> "darwin"
+    | other -> other
+  in
+  let arch =
+    match uname "-m" with
+    | "x86_64" -> "x64"
+    | "aarch64" | "arm64" -> "arm64"
+    | other -> other
+  in
+  let report_content =
+    String.concat "\n"
+      [
+        Skill_builtins.report_md;
+        "";
+        "## Runtime Diagnostics Snapshot";
+        "";
+        "These values were captured when the built-in report skill was registered. Verify them before publishing.";
+        "";
+        "- opencode version: " ^ version;
+        "- install/channel: " ^ app_channel;
+        Printf.sprintf "- OS: %s %s (%s %s)" os_type (uname "-r") platform
+          arch;
+        "- Terminal: " ^ terminal;
+        "- Shell: " ^ shell;
+        "- Active plugins: "
+        ^ (if plugins = [] then "None found in config"
+           else String.concat ", " plugins);
+        "- Log directory: " ^ paths.Global_paths.log;
+      ]
+  in
+  let skill id name description content files : Instructions.skill =
+    {
+      id;
+      name;
+      description = Some description;
+      autoinvoke = None;
+      path = "skill://" ^ id ^ "/SKILL.md";
+      content;
+      files;
+    }
+  in
+  [
+    skill "opencode" "OpenCode" Skill_builtins.opencode_description
+      opencode_content
+      (if api then Skill_builtins.opencode_api_files else []);
+    skill "report" "Report" Skill_builtins.report_description
+      report_content [];
+  ]
+  @
+  if flag_enabled ctx "codemode_agents" then
+    [
+      skill "codemode-agents" "Code Mode agents"
+        Skill_builtins.codemode_agents_description
+        Skill_builtins.codemode_agents_md [];
+    ]
+  else []
+
 let skills_of ?directory ctx =
   let paths = Global_paths.current () in
   let directory = Option.value directory ~default:(Sys.getcwd ()) in
@@ -5373,7 +5508,10 @@ let skills_of ?directory ctx =
       ~configured:(Option.value ctx.config.Config.skills ~default:[])
       ~home:paths.home ~location:directory
   in
-  let local = Instructions.load_skills sources in
+  let local =
+    Instructions.merge_skills
+      [ builtin_skills ctx; Instructions.load_skills sources ]
+  in
   match mcp_skill_registry () with
   | None -> local
   | Some registry ->
@@ -14317,15 +14455,49 @@ let server_catalog_lists ctx =
     Models_catalog.available_catalog ~getenv:Sys.getenv_opt
       ~connected_ids:ctx.connected_ids ctx.catalog
   in
-  let models =
-    (* Model.available: enabled models, newest release first,
-       preferred free models first when only free are available. *)
-    Models_catalog.all_models available
-    |> List.filter (fun (model : Models_catalog.model_info) -> model.enabled)
-    |> List.sort (fun (a : Models_catalog.model_info) b ->
+  let paired =
+    List.concat_map
+      (fun (snapshot : Models_catalog.snapshot) ->
+        List.map (fun model -> (snapshot.provider, model)) snapshot.models)
+      available
+    |> List.filter (fun (_, (model : Models_catalog.model_info)) ->
+           model.enabled
+           && Models_catalog.speed_offered available model)
+    |> List.sort (fun (_, (a : Models_catalog.model_info)) (_, b) ->
            compare b.released a.released)
-    |> Models_catalog.prefer_free
-    |> List.map Models_catalog.model_to_json
+  in
+  let models =
+    (* Model.available: preferFree judged on chat models only. *)
+    let chat =
+      List.filter_map
+        (fun (_, (model : Models_catalog.model_info)) ->
+          if model.type_ = "chat" then Some model else None)
+        paired
+    in
+    let preferred = Models_catalog.prefer_free chat in
+    let reordered =
+      if preferred = chat then paired
+      else
+        let pick_ids = List.map (fun (m : Models_catalog.model_info) -> (m.provider_id, m.id)) preferred in
+        let picked =
+          List.filter_map
+            (fun key ->
+              List.find_opt
+                (fun (_, (m : Models_catalog.model_info)) ->
+                  (m.provider_id, m.id) = key)
+                paired)
+            pick_ids
+        in
+        picked
+        @ List.filter
+            (fun (_, (m : Models_catalog.model_info)) ->
+              not (List.mem (m.provider_id, m.id) pick_ids))
+            paired
+    in
+    List.map
+      (fun (provider, model) ->
+        Models_catalog.snapshot_model_json provider model)
+      reordered
   in
   let providers =
     List.map
@@ -14341,8 +14513,16 @@ let server_catalog_lists ctx =
   in
   let default_model =
     Option.bind (default_model_ref ctx) (fun (ref : Message.model_ref) ->
-        Models_catalog.find_model available ref.providerID ref.id
-        |> Option.map Models_catalog.model_to_json)
+        List.find_map
+          (fun (snapshot : Models_catalog.snapshot) ->
+            if snapshot.provider.id <> ref.providerID then None
+            else
+              List.find_opt
+                (fun (m : Models_catalog.model_info) ->
+                  m.id = ref.id || m.model_id = ref.id)
+                snapshot.models
+              |> Option.map (Models_catalog.snapshot_model_json snapshot.provider))
+          available)
   in
   (models, providers, all_providers, default_model)
 
@@ -14399,7 +14579,8 @@ let seed_server_lists ctx paths directory =
         ~configured:(Option.value ctx.config.Config.skills ~default:[])
         ~home:paths.home ~location:directory
     in
-    Instructions.load_skills sources
+    Instructions.merge_skills
+      [ builtin_skills ctx; Instructions.load_skills sources ]
   in
   let mcp_registry =
     Mcp_wiring.of_config ~directory ~version

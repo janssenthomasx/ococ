@@ -89,7 +89,11 @@ module Skill = struct
      drop SKILL.md files, sort, sample 10. A skill whose path is
      not SKILL.md lists no files. *)
   let prepare_files (skill : Instructions.skill) =
-    if Filename.basename skill.path <> "SKILL.md" then []
+    if skill.files <> [] then
+      skill.files |> List.map fst |> List.sort String.compare
+      |> List.filteri (fun index _ -> index < 10)
+      |> List.map (fun file -> Filename.dirname skill.path ^ "/" ^ file)
+    else if Filename.basename skill.path <> "SKILL.md" then []
     else
       let directory = Filename.dirname skill.path in
       let rec walk dir acc =

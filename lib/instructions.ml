@@ -332,6 +332,7 @@ type skill = {
   autoinvoke : bool option;
   path : string;
   content : string;
+  files : (string * string) list;
 }
 
 type source =
@@ -1681,6 +1682,7 @@ let parse_skill_file ~directory ~filepath content =
               autoinvoke;
               path = filepath;
               content = body;
+              files = [];
             })
 
 let load_skill_directory directory =
@@ -1795,7 +1797,17 @@ let to_model_output skill files =
 let prepare skill =
   let directory = skill_directory skill in
   let files =
-    if Filename.basename skill.path = "SKILL.md" && not (is_uri skill.path) then
+    if skill.files <> [] then
+      skill.files |> List.map fst |> List.sort String.compare
+      |> (fun list ->
+           let rec take count = function
+             | [] -> []
+             | _ :: _ when count = 0 -> []
+             | item :: rest -> item :: take (count - 1) rest
+           in
+           take 10 list)
+      |> List.map (fun file -> directory ^ "/" ^ file)
+    else if Filename.basename skill.path = "SKILL.md" && not (is_uri skill.path) then
       scan_pattern directory "**/*"
       |> List.filter (fun file ->
              Filename.basename file <> "SKILL.md"

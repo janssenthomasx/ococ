@@ -614,6 +614,7 @@ let skill id name description autoinvoke : Instructions.skill =
     autoinvoke;
     path = "/skills/" ^ id ^ "/SKILL.md";
     content = name ^ " guidance";
+    files = [];
   }
 
 let () =

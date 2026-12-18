@@ -92,6 +92,7 @@ let () =
           autoinvoke = Some false;
           path = "/skills/demo/SKILL.md";
           content = "body";
+          files = [];
         };
       ]
   in

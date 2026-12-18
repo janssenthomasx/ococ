@@ -53,6 +53,7 @@ let () =
       autoinvoke = None;
       path = Filename.concat skill_dir "SKILL.md";
       content = "# Demo\nDo the thing.\n";
+      files = [];
     }
   in
   (match

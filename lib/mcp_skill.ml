@@ -381,6 +381,7 @@ let materialize registry (skill, id) =
         autoinvoke = None;
         path = Instructions.uri ~file:manifest_name id;
         content;
+        files = [];
       })
     content
 

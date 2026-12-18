@@ -3038,11 +3038,77 @@ let serve_file_bytes request ~path ~mime ~mtime body =
           body = String.sub body start (finish - start + 1);
         }
 
+(* decodeURIComponent: strict percent + UTF-8 validation, '+' stays. *)
+let strict_decode_uri s =
+  let hex c =
+    match c with
+    | '0' .. '9' -> Char.code c - Char.code '0'
+    | 'a' .. 'f' -> Char.code c - Char.code 'a' + 10
+    | 'A' .. 'F' -> Char.code c - Char.code 'A' + 10
+    | _ -> -1
+  in
+  let buf = Buffer.create (String.length s) in
+  let rec go i =
+    if i >= String.length s then Some (Buffer.contents buf)
+    else if s.[i] = '%' then
+      if i + 2 >= String.length s then None
+      else
+        let hi = hex s.[i + 1] and lo = hex s.[i + 2] in
+        if hi < 0 || lo < 0 then None
+        else begin
+          Buffer.add_char buf (Char.chr ((hi * 16) + lo));
+          go (i + 3)
+        end
+    else begin
+      Buffer.add_char buf s.[i];
+      go (i + 1)
+    end
+  in
+  match go 0 with
+  | None -> None
+  | Some decoded ->
+      if String.is_valid_utf_8 decoded then Some decoded else None
+
+(* WHATWG URL pathname normalization on literal segments only:
+   '.'/'%2e' dropped, '..' variants pop, backslash is a separator.
+   Encoded separators (%2F) are not segments and survive. *)
+let url_normalize_pathname path =
+  let path = String.map (fun c -> if c = '\\' then '/' else c) path in
+  let is_dot seg =
+    let l = String.lowercase_ascii seg in
+    l = "." || l = "%2e"
+  in
+  let is_dotdot seg =
+    let l = String.lowercase_ascii seg in
+    l = ".." || l = "%2e%2e" || l = ".%2e" || l = "%2e."
+  in
+  let segments = String.split_on_char '/' path in
+  let trailing =
+    match List.rev segments with
+    | last :: _ -> last = "" || is_dot last || is_dotdot last
+    | [] -> false
+  in
+  let stack =
+    List.fold_left
+      (fun acc seg ->
+        if is_dot seg then acc
+        else if is_dotdot seg then
+          match acc with _ :: rest -> rest | [] -> acc
+        else seg :: acc)
+      [] segments
+    |> List.rev
+  in
+  let joined = String.concat "/" stack in
+  if trailing && joined <> "" && joined.[String.length joined - 1] <> '/'
+  then joined ^ "/"
+  else joined
+
 let fs_read state request params =
   let directory = location_directory state request in
-  (* decodeRequestPath: pathname after /api/fs/read/ (13 chars). *)
+  (* decodeRequestPath (fs.ts): new URL(url).pathname.slice(13),
+     then decodeURIComponent; failure echoes the encoded raw. *)
   let raw =
-    let path = request.Http_server.path in
+    let path = url_normalize_pathname request.Http_server.path in
     let prefix = "/api/fs/read/" in
     if
       String.length path >= String.length prefix
@@ -3050,61 +3116,53 @@ let fs_read state request params =
     then
       String.sub path (String.length prefix)
         (String.length path - String.length prefix)
+    else if path = "/api/fs/read" then ""
     else Option.value (List.assoc_opt "*" params) ~default:""
   in
-  let relative =
-    (* Lexical normalization for display + resolution: ./ and
-       internal ../ collapse (v2.5.1 probe); leading ../ stays
-       and fails containment below. *)
-    let decoded = Http_server.percent_decode raw in
-    if String.length decoded > 0 && decoded.[0] = '/' then decoded
-    else
-      let segments =
-        List.fold_left
-          (fun acc segment ->
-            match (acc, segment) with
-            | acc, ("" | ".") -> acc
-            | _ :: rest, ".." -> rest
-            | acc, segment -> segment :: acc)
-          [] (String.split_on_char '/' decoded)
-      in
-      String.concat "/" (List.rev segments)
-  in
-  if String.contains relative '\x00' then file_not_found relative
-  else
-    let absolute = resolve_path directory relative in
-    if not (path_contains (normalize_path directory) absolute) then
-      file_not_found relative
-    else
-      (* Symlink containment against the real location root. *)
-      let real_root =
-        try Unix.realpath directory with Unix.Unix_error _ -> directory
-      in
-      let real_target =
-        try Some (Unix.realpath absolute) with Unix.Unix_error _ -> None
-      in
-      match real_target with
-      | None -> file_not_found relative
-      | Some target when not (path_contains real_root target) ->
-          file_not_found relative
-      | Some target -> (
-          match
-            (try Some (Unix.stat target) with Unix.Unix_error _ -> None)
-          with
-          | Some stat when stat.Unix.st_kind = Unix.S_REG -> (
-              match read_file_bytes target with
-              | Some body ->
-                  serve_file_bytes request ~path:relative
-                    ~mime:
-                      (Option.value (Mime.extension_media_type target)
-                         ~default:"application/octet-stream")
-                    ~mtime:
-                      (if stat.Unix.st_mtime > 0. then
-                         Some stat.Unix.st_mtime
-                       else None)
-                    body
-              | None -> file_not_found relative)
-          | _ -> file_not_found relative)
+  match strict_decode_uri raw with
+  | None -> file_not_found raw
+  | Some display ->
+      (* Display is the decoded input verbatim; only resolution
+         normalizes (path.resolve in filesystem.ts). *)
+      if String.contains display '\x00' then file_not_found display
+      else
+        let absolute = resolve_path directory display in
+        if not (path_contains (normalize_path directory) absolute) then
+          file_not_found display
+        else
+          let real_root =
+            try Unix.realpath directory with Unix.Unix_error _ -> directory
+          in
+          let real_target =
+            try Ok (Unix.realpath absolute)
+            with Unix.Unix_error (err, _, _) -> Error err
+          in
+          match real_target with
+          | Error (Unix.ENOENT | Unix.ENOTDIR) -> file_not_found display
+          | Error _ -> error "UnknownError" [] "Unknown error"
+          | Ok target when not (path_contains real_root target) ->
+              file_not_found display
+          | Ok target -> (
+              match
+                (try Ok (Unix.stat target)
+                 with Unix.Unix_error (err, _, _) -> Error err)
+              with
+              | Error (Unix.ENOENT | Unix.ENOTDIR) -> file_not_found display
+              | Error _ -> error "UnknownError" [] "Unknown error"
+              | Ok stat when stat.Unix.st_kind = Unix.S_REG -> (
+                  match read_file_bytes target with
+                  | Some body ->
+                      serve_file_bytes request ~path:display
+                        ~mime:
+                          (Option.value (Mime.extension_media_type target)
+                             ~default:"application/octet-stream")
+                        ~mtime:
+                          (if stat.Unix.st_mtime > 0. then
+                             Some stat.Unix.st_mtime
+                           else None)
+                        body
+                  | None -> error "UnknownError" [] "Unknown error")
+              | Ok _ -> file_not_found display)
 
 let fs_list state request =
   let directory = location_directory state request in
@@ -4181,6 +4239,26 @@ let skill_file state request params =
         [ ("skill", Json.String skill_id) ]
         ("Skill not found: " ^ skill_id)
   | Some skill -> (
+      (* SKILL.md returns the body (content), frontmatter stripped;
+         virtual builtin files come from the embedded set. *)
+      if relative = "SKILL.md" then
+        match string_field skill "content" with
+        | Some body ->
+            serve_file_bytes request ~path:relative
+              ~mime:"text/markdown" ~mtime:None body
+        | None -> file_not_found relative
+      else if
+        string_field skill "path" = Some "skill://opencode/SKILL.md"
+        && (match string_field skill "content" with
+            | Some content -> (let n = String.length content in let rec go i = i + 11 <= n && (String.sub content i 11 = "opencode://" || go (i + 1)) in go 0)
+            | None -> false)
+      then
+        match List.assoc_opt relative Skill_builtins.opencode_api_files with
+        | Some body ->
+            serve_file_bytes request ~path:relative
+              ~mime:"text/markdown" ~mtime:None body
+        | None -> file_not_found relative
+      else
       let base =
         match string_field skill "location" with
         | Some location -> Filename.dirname location
